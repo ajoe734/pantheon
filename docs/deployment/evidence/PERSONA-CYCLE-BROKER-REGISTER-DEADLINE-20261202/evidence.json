@@ -1,0 +1,79 @@
+{
+  "task_id": "PERSONA-CYCLE-BROKER-REGISTER-DEADLINE-20261202",
+  "problem_class": "RC2 WP2.3 a persona's day; persona-loop domain",
+  "source_status": "local validation passed; ready for independent exact-head review",
+  "registration_timeout_seconds": 90,
+  "covered_adapter_bounds_seconds": {
+    "main._gateway_state_agent_runner": 60,
+    "persona_tool_broker.http_capability_get": 8,
+    "margin": 22
+  },
+  "record_read_timeout_seconds": "unchanged: default 15, caller overrides preserved",
+  "behavior": [
+    "Only register_run uses BROKER_REGISTER_TIMEOUT_SECONDS; real HTTP headers and body share the deadline.",
+    "Registration duration is measured in a finally block for success and failure, independently for initial and revision turns.",
+    "Registration failures retain tool_broker_unavailable:broker_unreachable:TimeoutError; no retry or model turn is bought after a failed registration."
+  ],
+  "local_validation": [
+    {
+      "command": "timeout 180 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3 -m pytest integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py -q --disable-warnings --maxfail=2",
+      "exit_status": 0,
+      "result": "167 passed, 1 warning in 124.96s"
+    },
+    {
+      "command": "timeout 180 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3 -m pytest services/openclaw-gateway-adapter/test_persona_tool_broker.py -q --disable-warnings --maxfail=2",
+      "exit_status": 0,
+      "result": "43 passed, 4 skipped, 1 warning in 7.10s"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_status": 0,
+      "result": "382 entries; passed true; failures []"
+    },
+    {
+      "command": "python3 /tmp/test_persona_register_probe.py (local harness executes the committed probe_python in subprocesses against synthetic owner-envelope JSON)",
+      "exit_status": 0,
+      "result": "5 checks passed: three valid persona packets accepted; missing persona, missing elapsed, broker timeout and nonterminal packet each fail closed. This is local synthetic validation, not hosted proof."
+    },
+    {
+      "command": "git diff --check",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "cadence_and_hosted_count": "Existing weekday 10:00Z daily cycle, 3 trading personas; at most initial plus revision registration per cycle.",
+    "packet_growth": "One initial integer plus at most one revision integer per cycle; conservative 128 additional serialized bytes/cycle, <=384 bytes/day at 3 personas.",
+    "cap": "Existing packet store: default 30 days and 1000 records (PANTHEON_OODA_PACKET_RETENTION_DAYS / PANTHEON_OODA_PACKET_MAX_RECORDS); <=11,520 added bytes at 3 cycles/day for 30 days; <=128,000 added bytes at the record cap.",
+    "cleanup": "Existing append_ooda_packet and first-start compact_ooda_packet_store prune and dedupe; elapsed fields are removed with their packet; no separate files or cleanup job.",
+    "storage_manifest": "Already registered: docs/operations/storage-manifest.json, compose_path /data/bff/ooda_packets.json, owner persona, task PERSONA-OODA-PACKET-STORE-BOUNDED-20261117. No new writer identity.",
+    "serial_delay": "At most 90 seconds per registration before the next persona can proceed (two registrations, at most 180 seconds, if a revision is needed); model-turn and existing owner-read budgets remain separate."
+  },
+  "hosted_acceptance": {
+    "status": "pending deployment and next weekday 10:00Z cycle",
+    "prerequisites": "A Root must serve this task and #8242; verify exact hosted manifest and all expected steady services before running the read-only probe on persona-1's owner file.",
+    "path": "/data/bff/ooda_packets.json",
+    "command": "python3 -c 'import json,sys; exec(compile(json.load(open(sys.argv[1]))[\"hosted_acceptance\"][\"probe_python\"], \"broker-register-acceptance\", \"exec\"))' docs/deployment/evidence/PERSONA-CYCLE-BROKER-REGISTER-DEADLINE-20261202/evidence.json /data/bff/ooda_packets.json YYYY-MM-DD",
+    "probe_python": "import json, sys\nfrom datetime import datetime, timezone\nfrom pathlib import Path\n\npath, day = sys.argv[2:4]\nassert datetime.fromisoformat(day).weekday() < 5, \"weekday cycle required\"\nnames = {\"persona-2448c7053e33ea48da47\": \"青禾\", \"persona-ee7112a829d38b9135ac\": \"衡岳\", \"persona-6507750312870d03a241\": \"澄川\"}\nrecords = json.loads(Path(path).read_text(encoding=\"utf-8\"))\nassert isinstance(records, list), \"expected owner JSON packet envelopes\"\npackets = [r.get(\"payload\", r) for r in records]\nresults = []\nfor pid, name in names.items():\n    rows = []\n    for p in packets:\n        producer = p.get(\"producer\", {})\n        stamp = producer.get(\"cron_run_at_ms\")\n        if pid not in p.get(\"persona_ids\", []) or not isinstance(stamp, (int, float)):\n            continue\n        at = datetime.fromtimestamp(stamp / 1000, timezone.utc)\n        if at.date().isoformat() == day and at.hour == 10:\n            rows.append(p)\n    assert rows, name + \": no 10:00Z cycle packet\"\n    p = max(rows, key=lambda p: p.get(\"updated_at\", \"\"))\n    producer, cycle = p[\"producer\"], p.get(\"persona_cycle\", {})\n    assert producer.get(\"channel\") == \"openclaw_cron_dispatch\" and producer.get(\"fabricated\") is False, name + \": not an ordinary cron run\"\n    assert producer.get(\"workflow_id\") == \"pantheon.persona.daily-cycle\", name + \": wrong workflow\"\n    assert cycle.get(\"phase\") == \"terminal\", name + \": cycle not terminal\"\n    assert not str(cycle.get(\"failure_reason\") or \"\").startswith(\"tool_broker_unavailable\"), name + \": broker unavailable\"\n    elapsed = cycle.get(\"broker_register_elapsed_ms\")\n    assert type(elapsed) is int and elapsed >= 0, name + \": elapsed missing or invalid\"\n    row = {\"persona_id\": pid, \"name\": name, \"packet_id\": p[\"packet_id\"], \"broker_register_elapsed_ms\": elapsed, \"failure_reason\": cycle.get(\"failure_reason\")}\n    if \"revision_broker_register_elapsed_ms\" in cycle:\n        value = cycle[\"revision_broker_register_elapsed_ms\"]\n        assert type(value) is int and value >= 0, name + \": revision elapsed invalid\"\n        row[\"revision_broker_register_elapsed_ms\"] = value\n    results.append(row)\nprint(json.dumps({\"day\": day, \"personas\": results}, ensure_ascii=False))\n",
+    "three_elapsed_values": null,
+    "limitations": "Local tests are simulated/local HTTP evidence; no hosted measurement, deployed or accepted claim is made. Run only after the next scheduled cycle finishes; never force a cycle for this probe."
+  },
+  "residual_findings": [
+    {
+      "class": "RC3",
+      "finding": "Every registration still spawns a Node CLI to read the entire agent registry (several hundred MB); already identified in task brief, outside timeout scope.",
+      "disposition": "Handoff to persona-loop coordinator for RC3 register ownership; this change only covers existing registration bounds."
+    }
+  ],
+  "test_scenarios": {
+    "slow_registration_success": "Injected POST simulates 20 seconds (> old 15, < new 90), forwards to actual local adapter fixture; cycle proceeds and persisted packet reports 20000 ms.",
+    "registration_timeout": "Injected POST exceeds 90-second contract and raises TimeoutError at deadline; persisted packet reports 90000 ms and existing failure reason, no turn/proposals/retry.",
+    "real_transport_timeout": "Real local HTTP POST with response headers withheld is stopped by a scaled 0.05-second registration deadline and returns broker_unreachable:TimeoutError.",
+    "read_budget": "Registration stays 90 seconds while record reads retain both default 15 seconds and injected 2-second override.",
+    "revision": "Direct revision success/failure preserve separate 24000 ms timing without overwriting initial timing; ordinary full revision-cycle test persists both integer fields."
+  },
+  "base_refresh": "Rebased onto dev including #8260 problem-register row; refresh changed only docs/operations/problem-register.md, none of the tested product/test files."
+}

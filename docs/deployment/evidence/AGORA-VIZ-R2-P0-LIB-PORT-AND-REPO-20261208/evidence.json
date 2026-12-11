@@ -1,0 +1,36 @@
+{
+  "task_id": "AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208",
+  "scope": "backend_code_tests_and_manifest",
+  "changes": {
+    "request_scoped_store": "PostgresTradingRoomStore no longer hydrates mutable state into self. Every call builds a private working TradingRoomStore from the connection snapshot, runs the unchanged method body on it, writes back through the same connection and drops it. The __getattribute__ interception and _inside_persisted_call flag are removed; mutator/reader delegates are generated explicitly. LibraryRelationalCodec is created per call (its row-diff snapshot was also shared instance state).",
+    "transaction_py": "transaction.py: ContextVar-scoped UnitOfWork (one connection, one COMMIT / ROLLBACK), store.transaction() joined by every store call and by nested transactions, advisory-lock key per SD 1.1 step 1 (first 8 bytes SHA-256 of canonical JSON array, signed 64-bit). Memory double: RLock + rollback snapshot.",
+    "workspace_revision_port_py": "workspace_revision_port.py: narrow WorkspaceRevisionPort protocol + StoreWorkspaceRevisionPort adapter; TradingRoomService.persist_workspace_with_version commits through the port.",
+    "atomic_receipts": "idempotent_receipt_call now runs advisory key lock -> replay lookup -> mutation -> receipt insert inside ONE store.transaction(); a fault before the receipt rolls the mutation back (no duplicate proposal on retry).",
+    "exact_immutable_replay": "No truncation stub: bodies <= 3500 B stay inline; larger exact bodies (<= 262144 B, else 413 before commit) are stored once in trading_room_idempotency_payloads (immutable_refs descriptor, FK RESTRICT, sha256/byte verification on read, lazy load). commit_workspace_mutation receipts now carry workspaceSnapshot/versionSnapshot so a v2 replay after a v3 mutation returns the exact v2 body and ETag.",
+    "library_repository_py": "PostgresLibraryRepository.search: tenant/user/role/group ACL (owner scope, tenant_published, publisher, grants, collection->asset readability), scope/kind/renderer/data_source/compatibility/publisher/category/tag filters, token text match, ORDER BY updated_at DESC,search_row_id DESC, keyset cursor + LIMIT, COUNT after the ACL, all in SQL. MemoryLibraryRepository is the parity test double. Not yet wired into LibraryService (owned by AGORA-VIZ-R2-P0-LIB-DOMAIN-AND-ENTITLEMENT-BE-20261208).",
+    "storage_manifest": "docs/operations/storage-manifest.json Library entry: migration_spec (sha256 249ba6ee...e9f2), restore_proof, runtime_budget_proof, readers incl. transaction.py/library_repository.py; scripts/check_storage_manifest.py passed=true"
+  },
+  "verification": {
+    "database": "REAL PostgreSQL 16.15 (postgres:16-alpine container), psycopg 3.3.9, TEST_DATABASE_URL=postgresql://postgres:***@127.0.0.1:57993/postgres, fresh agora_* schema per test",
+    "pytest_trading_room": "services/control-plane/bff/agora/trading_room: 170 passed, 0 skipped (baseline 161 before the new tests; 160 at the previous task)",
+    "new_pg_tests": [
+      "test_same_instance_concurrent_writes_and_reads_lose_nothing (6 threads, one store instance, restart read-back)",
+      "test_uncommitted_write_is_invisible_to_other_requests_and_rolls_back_cleanly",
+      "test_pre_receipt_fault_rolls_back_mutation_and_retry_creates_exactly_one_proposal",
+      "test_workspace_v2_replay_after_v3_returns_exact_v2_body_and_etag",
+      "test_large_response_receipt_is_exact_immutable_payload_not_a_truncation_stub (immutable_refs, replay after restart, 409 on mismatch)",
+      "test_sql_repository_acl_filter_sort_and_keyset_pagination_match_memory_double",
+      "test_sql_repository_pushes_acl_and_limit_into_the_query_not_python"
+    ],
+    "new_memory_tests": ["test_memory_pre_receipt_fault_rolls_back_and_retry_creates_exactly_one_proposal", "test_memory_large_receipt_is_exact_not_truncated_and_oversize_fails_pre_commit"],
+    "pytest_adjacent": "bff/tests/test_agora_paper_intent_execution.py test_agora_router.py test_agora_paper_book_readback.py: 80 passed"
+  },
+  "known_limits": [
+    "LibraryService still reads through library_read/store; PostgresLibraryRepository is delivered and proven but not yet wired (downstream task retires library_pg/library_store shared dict flow).",
+    "Within a single store call the working copy still hydrates the caller's tenant rows (O(tenant rows)); only the new repository is index-selective. Receipt payload artifacts are loaded lazily.",
+    "tenant_retained_bytes counts Workspace receipts only when Workspace state is loaded; one existing test was adjusted to compute it under the library-only scope now that receipts are exact instead of 4 KiB stubs.",
+    "Legacy rows that were already stored as _truncated stubs remain unrecoverable (migration defect per SD 1.6); decoders keep their legacy fallback.",
+    "No hosted-scale or concurrency-at-scale measurement; the container PostgreSQL is a local test instance.",
+    "Lock ordering is per SD 1.1 for idempotency key then tenant advisory then trading-room-v1 row; a cross-tenant deadlock stress test was not run."
+  ]
+}

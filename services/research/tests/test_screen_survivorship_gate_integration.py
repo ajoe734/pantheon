@@ -76,6 +76,17 @@ def _store(governed, tmp_path, *, last_session, tpex_sessions=None, drop_tpex_su
     root = tmp_path / "store"
     shutil.copytree(governed, root)
     if drop_tpex_suspension:  # the TPEx official list is missing; nothing replaces it
+        from services.source_ingestion.daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+        susp_store = KeyedDatasetStore(root, KEYED_DATASETS["tw_trading_suspension"])
+        kept_rows = []
+        for part in susp_store.partitions():
+            for row in susp_store.records(part):
+                if (row.get("metadata") or {}).get("normalized_row", {}).get("venue") != "TPEx":
+                    kept_rows.append(row)
+            susp_store.delete_partition(part)
+        if kept_rows:
+            susp_store.write_records(kept_rows, ingest_run_id="drop-tpex")
         for path in (root / "normalized" / "tw_trading_suspension").rglob("*.jsonl*"):
             kept = [line for line in path.read_text().splitlines()
                     if json.loads(line)["metadata"]["normalized_row"]["venue"] != "TPEx"]

@@ -1,0 +1,123 @@
+{
+  "task_id": "TEMPLATE-PASS-GOVERNANCE-WIRING-20261210",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "base_dev_sha": "ef9b9393cdee5d7e447a5533172f3536c9308d7a",
+  "base_head_before_evidence": "20638f32a945e1feb0fd8f26383e287dd9a3a00e",
+  "python_provision": "python3 scripts/dev/provision_python_distribution.py (via $PANTHEON_DEPENDENCY_PYTHON)",
+  "runtime_budget": {
+    "writers_added": "dev-paper-principal-issuer writes 2 additional mode-0600 JWT files under /issued/research-orchestrator-svc/ (mounted read-only at /run/pantheon-principals/RESEARCH_GOVERNANCE_PROPOSER_TOKEN and RESEARCH_GOVERNANCE_GATE_TOKEN)",
+    "cadence": "Rewritten atomically in place by existing dev-paper-principal-issuer hourly refresh (REFRESH_SECONDS=3600, TTL_SECONDS=86400); no new job or store",
+    "size_and_count_at_hosted_scale": "2 files for 1 service, ~600 bytes each (~1.2 KB total)",
+    "growth_per_day": "0 bytes/day (atomic in-place replacement via os.replace)",
+    "cap": "Fixed 2-file set per CONSUMER_FILES['research-orchestrator-svc']",
+    "cleanup": "Removed by existing scripts/issue_dev_paper_principals.py revoke_files on withdrawal"
+  },
+  "validation": {
+    "principal_and_compose_contracts": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_issue_dev_paper_principals.py scripts/test_dev_paper_principal_renewal.py scripts/test_persona_cycle_owner_ports_compose_contract.py scripts/test_current_l12_compose_wiring.py",
+      "result": "165 passed"
+    },
+    "combined_wiring_registration_principal_compose_reverification": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_template_pass_governance_wiring.py services/research/tests/test_candidate_registration.py scripts/test_issue_dev_paper_principals.py scripts/test_dev_paper_principal_renewal.py scripts/test_persona_cycle_owner_ports_compose_contract.py scripts/test_current_l12_compose_wiring.py",
+      "result": "175 passed (byte-identical implementation tree verified at 20638f32a945e1feb0fd8f26383e287dd9a3a00e)"
+    },
+    "post_fix_targeted_wiring_and_regressions": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_template_pass_governance_wiring.py services/research/tests/test_candidate_registration.py scripts/test_persona_cycle_owner_ports_compose_contract.py scripts/test_dev_paper_principal_renewal.py scripts/test_current_l12_compose_wiring.py",
+        "result": "58 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_card_admission_production_integration.py",
+        "result": "6 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_pool_evolution_integration.py",
+        "result": "9 passed"
+      }
+    ],
+    "full_research_suite_99_files": {
+      "services_research_tests_shard_0_11_files": {
+        "files": [
+          "services/research/tests/test_alpha_template_evaluation.py",
+          "services/research/tests/test_candidate_pool_parity.py",
+          "services/research/tests/test_evolution_gate_executor.py",
+          "services/research/tests/test_intraday_bars.py",
+          "services/research/tests/test_p2c_backtest_experiment_workflow.py",
+          "services/research/tests/test_pool_admission.py",
+          "services/research/tests/test_query_plan.py",
+          "services/research/tests/test_research_orchestrator_compose_activation.py",
+          "services/research/tests/test_research_single_owner_routes.py",
+          "services/research/tests/test_retrieval_influence_case_file.py",
+          "services/research/tests/test_template_pass_governance_wiring.py"
+        ],
+        "result": "169 passed"
+      },
+      "services_research_tests_shard_1_11_files": {
+        "files": [
+          "services/research/tests/test_alpha_template_schedule.py",
+          "services/research/tests/test_candidate_registration.py",
+          "services/research/tests/test_family_state_frequency.py",
+          "services/research/tests/test_meeting_action_tickets.py",
+          "services/research/tests/test_persona_cycle_demand_integration.py",
+          "services/research/tests/test_pool_evolution_integration.py",
+          "services/research/tests/test_rebaseline_next_open.py",
+          "services/research/tests/test_research_orchestrator_http_service.py",
+          "services/research/tests/test_retrain_executor_real_auth.py",
+          "services/research/tests/test_reviewed_memory_writeback.py",
+          "services/research/tests/test_vectorbt_intraday.py"
+        ],
+        "result": "163 passed, 116 skipped, 6 failed on pre-fix head 85f3474ff; after fix commit c1ccac495, test_pool_evolution_integration.py passed 9/9 (eliminating 5/6 failures); remaining 1 failure is pre-existing on origin/dev (see residual R2)"
+      },
+      "services_research_tests_shard_2_10_files": {
+        "files": [
+          "services/research/tests/test_alpha_template_snapshot_loader.py",
+          "services/research/tests/test_card_admission_production_integration.py",
+          "services/research/tests/test_governed_market_dataset.py",
+          "services/research/tests/test_memory_writeback_wiring.py",
+          "services/research/tests/test_persona_demand_routes_auth.py",
+          "services/research/tests/test_portfolio_envelope_parity.py",
+          "services/research/tests/test_regime_research_route.py",
+          "services/research/tests/test_research_postgres_event_store.py",
+          "services/research/tests/test_retrain_oos_gate.py",
+          "services/research/tests/test_screen_survivorship_gate_integration.py"
+        ],
+        "result": "143 passed, 1 failed on pre-fix head 85f3474ff; after fix commit c1ccac495, test_card_admission_production_integration.py passed 6/6 (0 remaining failures)"
+      },
+      "services_research_tests_shard_3_10_files": {
+        "files": [
+          "services/research/tests/test_backtest_owner_readback.py",
+          "services/research/tests/test_daily_next_open_parity.py",
+          "services/research/tests/test_hypothesis_card_gate_candidate.py",
+          "services/research/tests/test_p2b_statsmodels_worker.py",
+          "services/research/tests/test_persona_market_data_service.py",
+          "services/research/tests/test_portfolio_target_parity.py",
+          "services/research/tests/test_research_demand.py",
+          "services/research/tests/test_research_runs_page.py",
+          "services/research/tests/test_retrain_search_update.py",
+          "services/research/tests/test_template_demand_search.py"
+        ],
+        "result": "128 passed, 1 skipped"
+      },
+      "services_research_core_submodules_28_files": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/alpha_replication services/research/replication services/research/strategy_spec services/research/experiment_orchestrator services/research/experiments services/research/adapters services/research/ingest services/research/test_research_demand_case_file_search.py",
+        "result": "461 passed"
+      },
+      "services_research_framework_and_regime_submodules_29_files": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/finrl services/research/imitation services/research/mlflow services/research/qlib services/research/quantlib services/research/regime services/research/rllib services/research/statsmodels services/research/vectorbt",
+        "result": "440 passed, 1 skipped, 2 failed (both failures are ModuleNotFoundError: No module named 'mlflow' in services/research/mlflow/test_security_boundary.py; mlflow is not installed in worker-test-python)"
+      }
+    },
+    "repo_guards": {
+      "commit_trailers": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto --task-id TEMPLATE-PASS-GOVERNANCE-WIRING-20261210 (passed)",
+      "runtime_mirror_guard": "git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status (passed)"
+    }
+  },
+  "hosted_proof_command_for_coordinator": "docker compose exec -T research-orchestrator-svc python -c \"import os,urllib.request,urllib.error;vars=['PANTHEON_GOVERNANCE_URL','RESEARCH_GOVERNANCE_PROPOSER_ID','RESEARCH_GOVERNANCE_GATE_ID','RESEARCH_GOVERNANCE_PROPOSER_TOKEN_FILE','RESEARCH_GOVERNANCE_GATE_TOKEN_FILE'];print({'present':{k:bool(os.environ.get(k)) for k in vars},'raw_tokens_absent':all(k not in os.environ for k in ('RESEARCH_GOVERNANCE_PROPOSER_TOKEN','RESEARCH_GOVERNANCE_GATE_TOKEN')),'files_exist':{k:os.path.isfile(os.environ.get(k,'')) for k in vars[3:]}});t=open(os.environ['RESEARCH_GOVERNANCE_PROPOSER_TOKEN_FILE']).read().strip();r=urllib.request.Request(os.environ['PANTHEON_GOVERNANCE_URL'].rstrip('/')+'/api/governance/approvals/does-not-exist-0',headers={'Authorization':'Bearer '+t});\ntry: print('status',urllib.request.urlopen(r,timeout=10).status)\nexcept urllib.error.HTTPError as e: print('status',e.code)\"",
+  "residual_findings": [
+    "R1: Principal ids (RESEARCH_GOVERNANCE_PROPOSER_ID, RESEARCH_GOVERNANCE_GATE_ID) reach research-orchestrator-svc via issuer env output, matching alpha-replication-worker; compose defaults them to empty until issued.",
+    "R2: Pre-existing failure on origin/dev (outside task scope): services/research/tests/test_persona_cycle_demand_integration.py::test_risk_oppose_becomes_operator_decision_and_never_admits fails with assert 'read_failed' == 'queued' after PR #8718 (507d1be34, POOL-TRIAL-ADMISSION-OPERATOR-DECISION-READBACK-20261210) added _trial_operator_gate in services/persona/pool_autonomy_cycle.py without updating that Research integration test harness.",
+    "R3: services/research/main.py (_execute_legacy_member_requalification, line 3308) instantiates TemplateCandidateRegistrar without explicitly passing governance_url or env=owner.env; handled cleanly in candidate_registration.py via _owner_call_env without editing services/research/main.py (currently owned by CARD-GATE-EVALUATION-READY-20261210 in review). Follow-up cleanup can pass governance_url and env=owner.env explicitly once main.py is free.",
+    "R4: Environmental note: services/research/mlflow/test_security_boundary.py (2 tests) fails with ModuleNotFoundError: No module named 'mlflow' in the shared worker-test-python venv because mlflow is installed only in the CI research-venv."
+  ]
+}

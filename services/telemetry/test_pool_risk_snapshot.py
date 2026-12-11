@@ -31,7 +31,7 @@ def _weekdays(count, start=date(2026, 10, 27)):
 
 
 def valuation(day, equity, *, notional=1000.0, limit=2.0, runtime="rt-paper-001", binding="rtb-paper-001",
-              created=None, fills=1, risk_off=0.10, digest="d" * 64):
+              created=None, fills=1, risk_off=0.10, digest="d" * 64, warn=None, version="3"):
     """A pnl_snapshot in the recorded Paper shape (mark as_of is the bar date, calendar evidence on the mark)."""
     at = f"{day.isoformat()}T00:00:00Z"
     event = _event("pnl_snapshot", created_at=created or f"{day.isoformat()}T06:00:00Z")
@@ -48,9 +48,10 @@ def valuation(day, equity, *, notional=1000.0, limit=2.0, runtime="rt-paper-001"
                        "calendar_evidence": copy.deepcopy(CALENDAR)}],
         "position_facts": [{"symbol": "2330.TW", "quantity": notional / 1000.0, "multiplier": 1.0,
                             "mark_price": 1000.0, "notional": notional}],
-        "risk_policy_facts": {"risk_policy_id": "pol-1", "risk_policy_version": "3",
+        "risk_policy_facts": {"risk_policy_id": "pol-1", "risk_policy_version": version,
                               "risk_policy_digest": digest, "gross_limit": limit,
-                              "drawdown_risk_off": risk_off},
+                              "drawdown_risk_off": risk_off,
+                              **({"drawdown_warn": warn} if warn is not None else {})},
     })
     return event
 
@@ -517,3 +518,323 @@ def test_owner_valuation_wins_over_idle_row_and_filled_pool_writes_no_row_before
     open_row = open_store.get("rt-open")["pool_risk_snapshots"][0]
     assert open_row["equity"] is None and open_row["gross_exposure"] is None
     assert open_row["nulls"]["equity"] == "no_known_owner_valuation"
+
+
+def _ladder_series(store, equities, *, warn=0.05, risk_off=0.10, versions=None):
+    days = _weekdays(len(equities))
+    for i, (day, equity) in enumerate(zip(days, equities)):
+        store.project_event(valuation(day, equity, warn=warn, risk_off=risk_off,
+                                      version=(versions or {}).get(i, "3")))
+    return days
+
+
+def test_ladder_state_drawdown_limit_and_utilisation_are_recorded_for_a_policy_with_a_ladder(tmp_path):
+    store = make(tmp_path)
+    _ladder_series(store, [100000.0, 96000.0, 94000.0, 97000.0, 98000.0, 89000.0, 101000.0])
+    rows = rows_of(store)
+    assert [r["ladder_state"] for r in rows] == [
+        "normal", "normal", "halved", "halved", "normal", "reduce_only", "reduce_only"]
+    for row in rows:
+        assert row["drawdown_limit"] == 0.10 and row["drawdown_warn_limit"] == 0.05
+        assert row["drawdown_utilisation"] == pytest.approx(row["drawdown_pct"] / 0.10)
+        assert "ladder_state" not in row["nulls"] and "drawdown_utilisation" not in row["nulls"]
+    assert rows[2]["drawdown_pct"] == pytest.approx(0.06)
+    # the observation rows pool health reads carry the limit
+    observed = store.get("rt-paper-001")["pool_observations"]
+    assert all(o["drawdown_limit"] == 0.10 for o in observed)
+
+
+def test_ladder_reduce_only_clears_and_the_peak_resets_only_when_a_new_policy_version_is_bound(tmp_path):
+    store = make(tmp_path)
+    _ladder_series(store, [100000.0, 89000.0, 95000.0, 99000.0, 99000.0],
+                   versions={3: "4", 4: "4"})
+    rows = rows_of(store)
+    assert [r["ladder_state"] for r in rows] == ["normal", "reduce_only", "reduce_only", "normal", "normal"]
+    assert rows[3]["peak_equity"] == 99000.0 and rows[3]["drawdown_pct"] == 0.0  # peak reset at the new version
+
+
+def test_ladder_replay_and_out_of_order_converge_and_one_event_per_state_change(tmp_path, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger=prs.__name__)
+    store = make(tmp_path)
+    equities = [100000.0, 94000.0, 98000.0, 89000.0]
+    days = _weekdays(len(equities))
+    events = [valuation(d, e, warn=0.05) for d, e in zip(days, equities)]
+    for event in (events[0], events[1], events[2], events[3], events[3], events[1], events[2]):
+        store.project_event(event)
+    restarted = RuntimeSummaryProjectionStore(path=str(tmp_path / "s.json"))
+    restarted.project_event(events[3])
+    assert [r["ladder_state"] for r in rows_of(restarted)] == ["normal", "halved", "normal", "reduce_only"]
+    emitted = [json.loads(r.getMessage().split(" ", 1)[1]) for r in caplog.records
+               if r.getMessage().startswith(prs.LADDER_EVENT_NAME)]
+    assert [(e["from"], e["to"]) for e in emitted] == [("normal", "halved"), ("halved", "normal"),
+                                                       ("normal", "reduce_only")]
+    last = emitted[-1]
+    assert last["pool_id"] == POOL and last["as_of"] == days[3].isoformat()
+    assert last["drawdown_pct"] == pytest.approx(0.11) and last["peak_equity"] == 100000.0
+    assert last["thresholds"] == {"warn": 0.05, "risk_off": 0.10}
+
+
+def test_pool_health_drawdown_utilisation_is_known_once_twenty_rows_exist(tmp_path):
+    pool_policy = _pool_health_module()
+    store = make(tmp_path)
+    _ladder_series(store, [100000.0 - i * 100 for i in range(20)])
+    health = pool_policy.pool_health([], {}, store.get("rt-paper-001")["pool_observations"], pool_policy.load_policy())
+    assert health["drawdown_utilisation"]["status"] == "known"
+
+
+def test_policy_without_a_ladder_keeps_ladder_state_null_with_a_reason(tmp_path):
+    store = make(tmp_path)
+    for i, d in enumerate(_weekdays(3)):
+        store.project_event(valuation(d, 100000.0 - i * 100))
+    row = rows_of(store)[-1]
+    assert row["ladder_state"] is None and row["nulls"]["ladder_state"] == "policy_drawdown_ladder_missing"
+
+
+# --- keep the day's resolved policy when a later event could not read it -------------------------
+
+def _unavail(event, reason="CapitalPoolReadError", *, created=None, event_id=None):
+    event = copy.deepcopy(event)
+    event["metadata"]["risk_policy_facts"] = {"unavailable_reason": reason}
+    if created:
+        event["created_at"] = created
+    event["event_id"] = event_id or event["event_id"] + "-unavail"
+    return event
+
+
+def test_resolved_then_unavailable_same_day_keeps_policy_and_records_reason(tmp_path):
+    store = make(tmp_path)
+    day = _weekdays(1)[0]
+    first = valuation(day, 100000.0, warn=0.05, risk_off=0.10)
+    store.project_event(first)
+    store.project_event(_unavail(first, created=f"{day.isoformat()}T07:00:00Z"))
+    store.project_event(_unavail(first, created=f"{day.isoformat()}T07:00:00Z", event_id="replay"))
+    (row,) = rows_of(store)
+    assert row["drawdown_limit"] == 0.10 and row["gross_limit"] == 2.0 and row["ladder_state"] == "normal"
+    assert row["policy_ref"]["risk_policy_id"] == "pol-1"
+    assert row["policy_unavailable"]["reason"] == "CapitalPoolReadError"
+    assert row["policy_unavailable"]["observed_at"] == f"{day.isoformat()}T07:00:00Z"
+
+
+def test_resolved_then_unavailable_for_an_idle_pool_keeps_policy(tmp_path):
+    store = make(tmp_path)
+    day = date(2026, 11, 25)
+    store.project_event(_idle_state_snapshot(day, created=f"{day.isoformat()}T01:00:00Z"))
+    bad = _idle_state_snapshot(day, created=f"{day.isoformat()}T06:30:00Z")
+    bad["event_id"] = "rss-bad"
+    bad["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+    store.project_event(bad)
+    hb = _event("heartbeat", created_at=f"{day.isoformat()}T07:00:00Z")
+    hb.update(runtime_id="rt-3252fa75", event_id="hb-after")
+    store.project_event(hb)
+    served = store.get("rt-3252fa75")
+    (row,) = served["pool_risk_snapshots"]
+    assert row["drawdown_limit"] == 0.10 and row["ladder_state"] == "normal"
+    assert row["policy_ref"]["risk_policy_id"] == "rp-paper-low-v2"
+    assert row["policy_unavailable"]["reason"] == "RiskPolicyError"
+
+
+@pytest.mark.parametrize("failing", ["runtime_state_snapshot", "heartbeat"])
+def test_idle_row_written_before_a_failed_policy_read_records_the_failure(tmp_path, failing):
+    store = make(tmp_path)
+    day = date(2026, 11, 25)
+    store.project_event(_idle_state_snapshot(day, created=f"{day.isoformat()}T01:00:00Z"))
+    hb0 = _event("heartbeat", created_at=f"{day.isoformat()}T06:00:00Z")
+    hb0.update(runtime_id="rt-3252fa75", event_id="hb-before")
+    store.project_event(hb0)
+    (row,) = store.get("rt-3252fa75")["pool_risk_snapshots"]
+    assert row["drawdown_limit"] == 0.10 and row["ladder_state"] == "normal"
+    assert row.get("policy_unavailable") is None
+
+    if failing == "runtime_state_snapshot":
+        bad = _idle_state_snapshot(day, created=f"{day.isoformat()}T06:30:00Z")
+        bad["event_id"] = "rss-bad"
+    else:
+        bad = _event("heartbeat", created_at=f"{day.isoformat()}T06:30:00Z")
+        bad.update(runtime_id="rt-3252fa75", event_id="hb-bad")
+    bad["metadata"] = {**(bad.get("metadata") or {}), "risk_policy_facts": {"unavailable_reason": "RiskPolicyError"}}
+    store.project_event(bad)
+
+    hb = _event("heartbeat", created_at=f"{day.isoformat()}T07:00:00Z")
+    hb.update(runtime_id="rt-3252fa75", event_id="hb-after")
+    raw_after = store.project_event(hb)
+    (row,) = store.get("rt-3252fa75")["pool_risk_snapshots"]
+    assert row["drawdown_limit"] == 0.10 and row["ladder_state"] == "normal"
+    assert row["policy_ref"]["risk_policy_id"] == "rp-paper-low-v2"
+    assert row["policy_unavailable"] == {
+        "reason": "RiskPolicyError",
+        "observed_at": f"{day.isoformat()}T06:30:00Z",
+    }
+
+    # Replay of the heartbeat stays unchanged (idempotent).
+    raw_replay = store.project_event({**hb, "event_id": "hb-replay"})
+    assert raw_replay[prs.ROWS_KEY] == raw_after[prs.ROWS_KEY]
+    assert raw_replay[prs.LAST_WRITE_KEY] == raw_after[prs.LAST_WRITE_KEY]
+    _, outcome = prs.upsert([dict(r) for r in raw_after[prs.ROWS_KEY]], dict(raw_after[prs.ROWS_KEY][0]), rank=1)
+    assert outcome == "unchanged"
+
+
+def test_idle_backfill_does_not_stamp_todays_policy_unavailable_on_past_days(tmp_path):
+    days = _weekdays(3)
+    start_at = f"{days[0].isoformat()}T00:00:00Z"
+
+    # Case 1: past days newly inserted by backfill on a day whose policy read failed.
+    store_new = RuntimeSummaryProjectionStore(path=str(tmp_path / "new.json"))
+    store_new.project_event(
+        _idle_state_snapshot(days[2], created=f"{days[2].isoformat()}T01:00:00Z", effective_at=start_at)
+    )
+    bad = _idle_state_snapshot(days[2], created=f"{days[2].isoformat()}T06:30:00Z", effective_at=start_at)
+    bad["event_id"] = "rss-bad-new"
+    bad["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+    store_new.project_event(bad)
+    rows_new = store_new.get("rt-3252fa75")["pool_risk_snapshots"]
+    assert [r["as_of"] for r in rows_new] == [d.isoformat() for d in days]
+    assert rows_new[0].get("policy_unavailable") is None
+    assert rows_new[1].get("policy_unavailable") is None
+    assert rows_new[2]["policy_unavailable"] == {
+        "reason": "RiskPolicyError",
+        "observed_at": f"{days[2].isoformat()}T06:30:00Z",
+    }
+
+    # Case 2: past days already existed before today's failed read.
+    store_existing = RuntimeSummaryProjectionStore(path=str(tmp_path / "existing.json"))
+    store_existing.project_event(
+        _idle_state_snapshot(days[1], created=f"{days[1].isoformat()}T06:00:00Z", effective_at=start_at)
+    )
+    hb2 = _event("heartbeat", created_at=f"{days[2].isoformat()}T06:00:00Z")
+    hb2.update(runtime_id="rt-3252fa75", event_id="hb-day2-ok")
+    store_existing.project_event(hb2)
+    bad2 = _idle_state_snapshot(days[2], created=f"{days[2].isoformat()}T06:30:00Z", effective_at=start_at)
+    bad2["event_id"] = "rss-bad-existing"
+    bad2["metadata"]["risk_policy_facts"] = {"unavailable_reason": "CapitalPoolReadError"}
+    store_existing.project_event(bad2)
+    rows_existing = store_existing.get("rt-3252fa75")["pool_risk_snapshots"]
+    assert [r["as_of"] for r in rows_existing] == [d.isoformat() for d in days]
+    assert rows_existing[0].get("policy_unavailable") is None
+    assert rows_existing[1].get("policy_unavailable") is None
+    assert rows_existing[2]["policy_unavailable"] == {
+        "reason": "CapitalPoolReadError",
+        "observed_at": f"{days[2].isoformat()}T06:30:00Z",
+    }
+
+
+def test_policy_key_keeps_last_resolved_facts_and_records_unavailability_separately():
+    current = {}
+    prs._store_policy(current, {"risk_policy_id": "p", "risk_policy_version": "1", "risk_policy_digest": "x",
+                                "drawdown_risk_off": 0.1}, "runtime_state_snapshot", "t1")
+    prs._store_policy(current, {"unavailable_reason": "RiskPolicyError"}, "runtime_state_snapshot", "t2")
+    kept = current[prs.POLICY_KEY]
+    assert kept["risk_policy_digest"] == "x" and kept["drawdown_risk_off"] == 0.1
+    assert kept["_unavailable"] == {"reason": "RiskPolicyError", "observed_at": "t2"}
+    prs._store_policy(current, {"risk_policy_id": "p", "risk_policy_version": "2", "risk_policy_digest": "y"},
+                      "runtime_state_snapshot", "t3")
+    assert "_unavailable" not in current[prs.POLICY_KEY] and current[prs.POLICY_KEY]["risk_policy_digest"] == "y"
+    fresh = {}
+    prs._store_policy(fresh, {"unavailable_reason": "E"}, "runtime_state_snapshot", "t")
+    assert fresh[prs.POLICY_KEY].get("risk_policy_digest") is None
+
+
+def test_unavailable_then_resolved_gives_the_resolved_row(tmp_path):
+    store = make(tmp_path)
+    day = _weekdays(1)[0]
+    first = valuation(day, 100000.0, warn=0.05, risk_off=0.10)
+    store.project_event(_unavail(first))
+    (row,) = rows_of(store)
+    assert row["drawdown_limit"] is None
+    store.project_event(first)
+    (row,) = rows_of(store)
+    assert row["drawdown_limit"] == 0.10 and row["ladder_state"] == "normal"
+    assert row["policy_ref"].get("unavailable_reason") is None
+
+
+def test_unavailable_only_stays_null_fail_closed(tmp_path):
+    store = make(tmp_path)
+    day = _weekdays(1)[0]
+    store.project_event(_unavail(valuation(day, 100000.0, warn=0.05, risk_off=0.10)))
+    (row,) = rows_of(store)
+    assert row["drawdown_limit"] is None and row["gross_limit"] is None and row["ladder_state"] is None
+    assert row["policy_ref"]["unavailable_reason"] == "CapitalPoolReadError"
+    assert "policy_unavailable" not in row
+
+
+def test_out_of_order_older_resolved_and_newer_unavailable_converge_in_both_orders(tmp_path):
+    day = _weekdays(1)[0]
+    older_resolved = valuation(day, 100000.0, warn=0.05, risk_off=0.10, created=f"{day.isoformat()}T06:00:00Z")
+    newer_unavail = _unavail(
+        valuation(day, 90000.0, warn=0.05, risk_off=0.10, created=f"{day.isoformat()}T07:00:00Z"),
+        reason="CapitalPoolReadError",
+        created=f"{day.isoformat()}T07:00:00Z",
+        event_id="v-newer-unavail",
+    )
+    newer_unavail["pnl_as_of"] = f"{day.isoformat()}T01:00:00Z"
+    newer_unavail["metadata"]["valuation_as_of"] = f"{day.isoformat()}T01:00:00Z"
+
+    store_in_order = RuntimeSummaryProjectionStore(path=str(tmp_path / "in_order.json"))
+    store_in_order.project_event(copy.deepcopy(older_resolved))
+    store_in_order.project_event(copy.deepcopy(newer_unavail))
+    (row_in_order,) = rows_of(store_in_order)
+
+    store_reversed = RuntimeSummaryProjectionStore(path=str(tmp_path / "reversed.json"))
+    store_reversed.project_event(copy.deepcopy(newer_unavail))
+    store_reversed.project_event(copy.deepcopy(older_resolved))
+    (row_reversed,) = rows_of(store_reversed)
+
+    for row in (row_in_order, row_reversed):
+        assert row["equity"] == 90000.0
+        assert row["valuation_as_of"] == f"{day.isoformat()}T01:00:00Z"
+        assert row["drawdown_limit"] == 0.10
+        assert row["drawdown_warn_limit"] == 0.05
+        assert row["gross_limit"] == 2.0
+        assert row["policy_ref"]["risk_policy_id"] == "pol-1"
+        assert row["ladder_state"] == "reduce_only"
+        assert row["policy_unavailable"] == {
+            "reason": "CapitalPoolReadError",
+            "observed_at": f"{day.isoformat()}T07:00:00Z",
+        }
+
+    # Both arrival orders converge on identical row content (previous_digest depends on revision-1 order).
+    comparable = lambda r: {k: v for k, v in r.items() if k != "previous_digest"}
+    assert comparable(row_in_order) == comparable(row_reversed)
+
+    # Replaying either event after convergence is idempotent.
+    raw_before = store_reversed.project_event({**copy.deepcopy(older_resolved), "event_id": "replay-older"})
+    raw_after = store_reversed.project_event({**copy.deepcopy(newer_unavail), "event_id": "replay-newer"})
+    assert raw_before[prs.ROWS_KEY] == raw_after[prs.ROWS_KEY]
+
+
+@pytest.mark.parametrize("failure_time", ["06:30:00Z", "01:00:00Z"])
+def test_idle_day_with_only_failed_policy_read_stays_fail_closed_while_heartbeat_only_day_carries(tmp_path, failure_time):
+    store = make(tmp_path)
+    day1, day2, day3 = date(2026, 11, 25), date(2026, 11, 26), date(2026, 11, 27)
+    store.project_event(_idle_state_snapshot(day1, created=f"{day1.isoformat()}T06:00:00Z"))
+
+    # Day 2: only a failed policy read (no resolved policy seen on day2).
+    bad_day2 = _idle_state_snapshot(day2, created=f"{day2.isoformat()}T{failure_time}")
+    bad_day2["event_id"] = "rss-day2-bad"
+    bad_day2["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+    raw_bad = store.project_event(bad_day2)
+    assert raw_bad[prs.POLICY_KEY]["risk_policy_id"] == "rp-paper-low-v2"
+    assert raw_bad[prs.POLICY_KEY]["_unavailable"] == {
+        "reason": "RiskPolicyError",
+        "observed_at": f"{day2.isoformat()}T{failure_time}",
+    }
+
+    hb_day2 = _event("heartbeat", created_at=f"{day2.isoformat()}T07:00:00Z")
+    hb_day2.update(runtime_id="rt-3252fa75", event_id="hb-day2")
+    store.project_event(hb_day2)
+
+    # Day 3: heartbeat-only day with no failed read keeps carrying the last resolved policy cleanly.
+    hb_day3 = _event("heartbeat", created_at=f"{day3.isoformat()}T06:00:00Z")
+    hb_day3.update(runtime_id="rt-3252fa75", event_id="hb-day3")
+    store.project_event(hb_day3)
+
+    rows = store.get("rt-3252fa75")["pool_risk_snapshots"]
+    assert [r["as_of"] for r in rows] == [day1.isoformat(), day2.isoformat(), day3.isoformat()]
+    r1, r2, r3 = rows
+    assert r1["drawdown_limit"] == 0.10 and r1["ladder_state"] == "normal" and r1.get("policy_unavailable") is None
+    assert r2["drawdown_limit"] is None and r2["gross_limit"] is None and r2["ladder_state"] is None
+    assert r2["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}
+    assert "policy_unavailable" not in r2
+    assert r3["drawdown_limit"] == 0.10 and r3["ladder_state"] == "normal"
+    assert r3["policy_ref"]["risk_policy_id"] == "rp-paper-low-v2"
+    assert "policy_unavailable" not in r3

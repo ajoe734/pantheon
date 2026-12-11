@@ -1,82 +1,53 @@
-# Tool Catalog 與 Connector Onboarding｜重用原生目錄，不建立第二套工具管理中心
+# Tool Catalog 與 Connector Onboarding｜以既有 OSS Adapter 為唯一計算來源
 
-版本 1.0 · 2026-12-01 · P0/P1/P2/P3 共用規格。
+版本 2.0 · 2026-12-02。
 
-## 1. 目錄責任邊界
+## 1. 目錄權責
 
-本案不新增 Pantheon 自己的 MCP catalog service，也不複製 OpenClaw 工具目錄。OpenClaw 在當次 run 建立 effective tool catalog；Pantheon 只提供治理所需的能力摘要、授權決議、connector 信任登錄及歷史證據引用。
+- OpenClaw runtime：當次 runner 的 effective tool catalog、Tool Search、MCP client 和實際 invocation。
+- Pantheon Persona Policy / Capability Snapshot：租戶、人格、purpose、profile revision、scope 的治理投影。
+- BFF `mcp_servers.json` / `mcp_tools.json`：管理端登錄與匯入 metadata；不是 MCP protocol endpoint。
+- Research Worker Gateway：目前為 FastAPI REST capabilities/jobs/status/cancel API；它不是 MCP server。若要 MCP，優先在此既有服務內增加薄 protocol façade，或由同一 owner 維護的薄 sidecar proxy；不得建立第二份 worker registry/job store。
+- OSS Adapter / Worker：既有計算能力與 activation gate 的唯一 owner。
+- Research / Experiment：唯一研究產物及正式實驗 owner。
 
-| 資訊 | 唯一權威 | Persona 可見範圍 |
-|---|---|---|
-| 當次 OpenClaw/plugin/MCP/client tool 清單與 schema | OpenClaw runtime effective catalog | 當次 runner 已允許的工具 |
-| Persona Tool Profile、purpose、scope、revision | 既有 Persona Policy/profile owner | 自身 session 綁定的摘要與 revision |
-| Governance approval/revoke | Governance | 自己提出 request 的可公開狀態 |
-| Connector publisher、來源、artifact/version digest | 現有整合維運與供應鏈流程 | 已審核公開描述，不暴露 secret 或內網 URL |
-| 資料與研究產物 | Source/Research owner | 依資料權限讀取的 dataset/artifact refs |
-| 工具成本與品質 | 真正產生 invocation/billing/experiment 的 owner receipts | Persona 私有聚合經驗，不讀其他租戶原始紀錄 |
+## 2. 既有能力優先映射
 
-Capability snapshot 是有時間戳的唯讀投影，不是 catalog 真相。
+| Agent-facing capability | 現有 owner / OSS | wrapper 要做什麼 | 前置 |
+|---|---|---|---|
+| market_data.get_snapshot | Source Ingestion、daily-bars store、governed_market_dataset | 呼叫既有讀取 owner，回傳 point-in-time snapshot/manifest | Source license、PIT、tenant data grant |
+| quant_research.run_alpha | Qlib adapter/worker | 只映射已實作的 alpha workflow | Qlib activation + production dataset proof |
+| quant_research.run_diagnostics | statsmodels adapter/worker | 映射已實作的 cointegration、VAR/VECM、regime diagnostics | statsmodels activation criteria |
+| pricing.run_analytics | QuantLib adapter/worker | 映射 option pricing、Greeks、fixed income | QuantLib activation criteria |
+| backtest.run | vectorbt adapter/worker | 映射既有 backtest config / worker | vectorbt activation criteria + governed dataset |
+| ml.train_policy | FinRL/RLlib/Ray Tune | 僅映射已啟用的研究訓練操作 | 各元件 activation gate、compute budget |
+| experiment.read_result | Research / Experiment Authority | 讀既有 task/run/artifact | formal task 要有 approved immutable StrategySpec |
 
-## 2. Tool descriptor 最小欄位
+以上 tool names 是建議語意名稱，不是已存在的 MCP tool 名稱。每一項必須先證明 underlying adapter、worker、activation、真實 call、owner readback。
 
-| 欄位 | 說明 | 來源與規則 |
-|---|---|---|
-| tool_id | 有 namespace 的唯一識別 | OpenClaw effective catalog；禁止同名覆蓋 |
-| source_kind | openclaw/plugin/mcp/client/pantheon_broker | Runtime |
-| publisher_ref、server_id | 發布者及已審核 server 身分 | 維運登錄；不使用模型自述 |
-| tool_version、schema_digest | 工具版本與輸入輸出 schema digest | 發布來源及 runtime describe |
-| summary、capability_tags | 能力摘要、用途與限制 | 維運審核後供搜尋 |
-| input_schema_ref、output_contract_ref | 輸入輸出格式 | Runtime describe 或 owner contract |
-| data_classes、data_scope | 可處理資料類型及範圍 | Data owner/grant |
-| effect_class | read-only、sandbox compute、research write、external side effect | Pantheon owner 分類；不由 tool annotation 自行宣告 |
-| network_class、sandbox_class | 網路出口及隔離級別 | 部署與執行環境證據 |
-| cost_model、quota_ref、latency_observation | 費用單位、額度與實測延遲 | Billing/owner receipt；無證據 unknown |
-| availability_state | available/degraded/unavailable/unknown | 即時 probe，帶觀測時間 |
-| approval_state、effective_scope_ref | 核准狀態與 grant 引用 | Governance/profile owner |
-| evidence_refs、last_verified_at | 版本、相容性、資安、品質證據及最近驗證時間 | Owner receipts |
+## 3. 開發順序
 
-## 3. Discovery、request、enable、invoke 分離
+1. 盤點 `services/persona/oss_runtime.py` 每個 component 的真實 backend、fixtures、offline backends、source refs、artifact owner；將其當作能力 inventory / composition evidence，不直接暴露整個 dispatcher。
+2. 盤點 Research Worker Gateway worker registry、activation flags、preflight、worker entrypoint、REST dispatch policy。Deferred worker 不能透過 MCP 呼叫；須走原元件 activation task。
+3. 確認 BFF MCP registry 的 server endpoint、import metadata 與 OpenClaw runtime MCP config 是否為同一實際 server；目前不得假設。
+4. 定義最小 tool schemas，一個 tool 對應一個業務能力，不逐一暴露 OSS 內部函式。
+5. 使用官方 MCP Python SDK 在既有 Research Worker Gateway 增加受控 MCP façade，映射到該 Gateway 的既有 REST/API/owner service。若需 sidecar，必須證明同進程無法滿足 transport/security/deploy，sidecar 不持有 canonical state。
+6. 由 OpenClaw 真實 runner handshake/list/describe/call，核對 session identity、profile revision、schema digest、worker activation 和 owner readback。
+7. 把工具版本、SDK、MCP protocol、OpenClaw pinned version 加入 OSS-A 相容性矩陣。
 
-1. Discover：Agent 用當次 runner 原生 Tool Search 找有效目錄。
-2. Understand：Agent describe 候選，取得 schema、資料範圍、作用、成本及限制。
-3. Assess：Agent 對照假說，說明必要能力、替代方案及預期產物。
-4. Request：無合適工具時走 P1 ToolCapabilityRequest。Agent 不提供安裝命令、私有 endpoint、secret 或 profile patch。
-5. Onboard：只有維運 owner 能核驗供應商、來源、授權、server binary/image、transport、network egress、版本及 schema。
-6. Enable：Governance 核准具體 capability/version/scope/expiry，既有 profile owner 套用 revision 並讀回 Gateway。
-7. Invoke：OpenClaw 正常 policy 與工具 owner 再驗；每次調用附 session、purpose、tenant、profile revision、idempotency 與 budget。
-8. Evaluate/Retire：P3 經驗提出偏好或退役建議；Governance/維運 owner 決定，profile owner 撤權及清除配置。
+## 4. 禁止的重複實作
 
-## 4. Connector onboarding 檢查清單
+- 不新增 market data database、stats engine、backtest engine、ML/RL engine。
+- 不從 MCP server 直接 import 其他服務內部 Python modules，跨越 service boundary。
+- 不複製 worker registry、job store、Experiment Authority 或 artifact store。
+- 不把 BFF registry 的 imported status 當 runtime ready。
+- 不把 stub、fixture、offline mock、manual handoff 當 production backend。
+- 不因某個 OSS 已安裝就把所有操作開放；以 tool-level、scope-level 最小權限。
 
-| 順序 | 必查內容 | 拒絕條件 |
-|---|---|---|
-| 來源 | 官方 repo/release、publisher、license、維護狀態、CVE、簽章/checksum | 來源不明、license 不可接受、無風險接受的停止維護 |
-| 執行方式 | remote MCP 或 stdio；固定 endpoint/image/command；協定版本 | 模型可任意提供 URL、command、redirect 或啟動參數 |
-| 網路 | egress allowlist、DNS/IP/redirect 控制、阻擋 metadata/control plane/敏感內網、TLS | SSRF、任意內網存取或無法限制出站 |
-| 身分與秘密 | 專用 workload identity、短效 token、audience 限制、rotation | 共用 operator token、agent 可讀 secret、憑證進 prompt |
-| 工具行為 | input/output schema、side effect、資料分類、rate limit、成本 | 副作用不明、輸出不可分類、無預算 |
-| 資料 | tenant/data ACL、license、地域、保存/刪除、資料權利 | 跨 tenant、超授權用途、無法履行留存規定 |
-| 沙盒 | CPU/RAM/disk/process/time/output cap、掛載、網路、清理 | host root、docker socket、任意檔案或未受限網路 |
-| 測試 | handshake/list/describe/call、錯誤、timeout、revoke、prompt injection、schema drift、重啟 | 只有 fixture 通過，無真實 server/owner readback |
-| 核准 | publisher/server/version/schema digest、scope、owner、expiry、rollback ref、reviewer | 無 owner、撤權或回滾路徑 |
+## 5. Connector 信任與啟用
 
-## 5. MCP / Tool Search 特別限制
+外部 MCP connector 必須檢查官方來源、publisher、license、版本/digest、transport、網路出口、secret principal、schema、side effects、tenant/data scope、cost、timeout、revocation、rollback。工具描述及輸出是不可信資料。Agent 可提出 request，不能自行提供任意 endpoint/command/secret。Server/schema/版本變更要重新測試與評估授權。
 
-- OpenClaw Tool Search 的 code bridge 只提供 search/describe/call；不是任意 Node shell，也不應用來安裝套件或開網路。依實際部署版本驗證。
-- MCP annotations（例如 read-only/destructive hints）不能取代 Pantheon side-effect 分類與授權。
-- MCP resources/prompts 未經核准不得因 server 已連線就自動暴露。
-- Schema digest、工具名稱、publisher/server 身分、scope、副作用改變，均需重新評估；不沿用舊 grant 盲目放行。
-- 授權以最小 tool/capability 為單位；不因一項研究需求就給整個 server 全部工具。
-- 搜尋結果按當次 effective policy 過濾；不得暴露其他 tenant 或隱藏工具名稱。
+## 6. 退役
 
-## 6. 退役與刪除
-
-退役 connector 前查 OpenClaw config、plugin registry、MCP server entry、profile references、active sessions、pending subagents、Research artifacts、secret mounts、network allowlists、monitoring jobs 及 docs。依序停止新工作、撤權、處置在途工作、確認舊 session 不能調用、撤除 secret/egress、刪除設定及無消費者 adapter。保留不含 secret 的歷史版本與 artifact provenance。工具從目錄消失不代表可刪除歷史研究產物。
-
-## 7. 驗收案例
-- 搜尋到已撤權工具：受控狀態可見，invoke 被拒。
-- MCP 回傳 readOnlyHint 卻嘗試寫入：owner policy 阻止副作用。
-- 新 connector 使用同名工具但 schema digest 不同：不得自動覆蓋舊工具。
-- Connector endpoint redirect 到內網 metadata：出站政策拒絕並留 audit。
-- 新版工具增加輸出欄位：舊 consumer schema contract 測試阻擋發布。
-- 工具從 profile 移除後，舊 session、子代理及重播請求均無法調用。
+先停止新工作、撤權、處理 in-flight jobs、確認舊 sessions/children 不能呼叫，再撤 secret/egress、刪除設定及無消費者 wrapper。保留歷史 artifact provenance。移除 MCP wrapper 不代表移除 underlying OSS；移除 OSS 也不能先於所有 consumer 遷移。

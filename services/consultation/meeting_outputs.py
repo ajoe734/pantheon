@@ -16,6 +16,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -1236,7 +1237,7 @@ ACTION_PAGE_SIZE = 8
 ACTION_REVIEW_PAGE_SIZE = 1
 ACTION_EVIDENCE_REFS = 8
 ACTION_SNAPSHOT_MAX_BYTES = 8192
-ACTION_STATES = frozenset({"open", "in_progress", "waiting_for_input", "submitted", "returned", "accepted"})
+ACTION_STATES = frozenset({"open", "in_progress", "waiting_for_input", "submitted", "returned", "accepted", "superseded"})
 
 
 def _action_headers(tenant_id: str, key: str | None = None) -> dict[str, str]:
@@ -1304,13 +1305,529 @@ def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
     if "required_data" in origin:
         row["required_data"] = copy.deepcopy(origin["required_data"])
     due = origin.get("due_at")
-    row["overdue"] = bool(due and str(due) < _iso(_utc_now()) and row["state"] != "accepted")
+    row["overdue"] = bool(due and str(due) < _iso(_utc_now()) and row["state"] not in {"accepted", "superseded"})
     if len(json.dumps(row, ensure_ascii=True).encode()) > ACTION_SNAPSHOT_MAX_BYTES:
         # Preserve identity, criteria and continuation link; never pretend omitted evidence was read.
         row.update(evidence_refs=[], review_decision=None, input_request=None, evidence_omitted=True)
     if len(json.dumps(row, ensure_ascii=True).encode()) > ACTION_SNAPSHOT_MAX_BYTES:
         raise MeetingOutputRoutingError("research_ticket_projection_exceeds_budget", status_code=502)
     return row
+
+
+SOURCE_IDENTITY_FIELDS = ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id")
+
+
+def source_identity(ref: Mapping[str, Any]) -> dict:
+    return {k: ref[k] for k in SOURCE_IDENTITY_FIELDS if k in ref}
+
+
+def select_action_source(ref: Mapping[str, Any], available: Sequence[Mapping[str, Any]]) -> dict:
+    """Resolve only supplied identities. A bare mutable ID must never pick the last snapshot."""
+    matches = [r for r in available if all(r.get(k) == ref.get(k) for k in ("kind", "artifact_id"))
+               and all(ref[k] == r.get(k) for k in SOURCE_IDENTITY_FIELDS[2:] if k in ref)]
+    unique = {json.dumps(source_identity(r), sort_keys=True): r for r in matches}
+    if len(unique) != 1:
+        raise ValueError("ambiguous_analysis_reference" if unique else "unapproved_analysis_reference")
+    return source_identity(next(iter(unique.values())))
+
+
+_FIXED_PUBLIC_SOURCE_REASONS: frozenset[str] = frozenset(
+    {
+        "meeting_source_scope_mismatch",
+        "meeting_source_not_resolved",
+        "private_source_forbidden",
+        "test_source_forbidden",
+        "unproven_memory_sharing_scope",
+        "prior_submission_not_source_support",
+        "meeting_source_content_missing",
+    }
+)
+
+
+def is_search_case_item(item: Mapping[str, Any]) -> bool:
+    """Return True iff ``item`` is authoritatively owned by Search.
+
+    Retains legitimate legacy Search aliases (``source_owner='search'``,
+    ``kind='search_excerpt'``, ``source_kind='search_excerpt'``, or an
+    unowned/wrapper-defaulted ``evidence:search_excerpt:*`` item). An explicit
+    non-Search authoritative owner (for example a Research-owned note carrying
+    the dependent ``evidence_bundle_id`` it analysed) is not reassigned to
+    Search.
+    """
+    if not isinstance(item, Mapping):
+        return False
+    owner = str(item.get("source_owner") or "").strip().lower()
+    kind = str(item.get("kind") or "").strip().lower()
+    source_kind = str(item.get("source_kind") or "").strip().lower()
+    if owner == "search" or kind == "search_excerpt" or source_kind == "search_excerpt":
+        return True
+    item_id = str(item.get("item_id") or item.get("id") or "").strip()
+    recorded_by = str(item.get("recorded_by") or "").strip().lower()
+    return item_id.startswith("evidence:search_excerpt:") and (
+        not owner or owner == "consultation" or (bool(recorded_by) and owner == recorded_by)
+    )
+
+
+def normalize_public_source_error(exc: Exception) -> str:
+    """Map a shared-item validation exception to a fixed leak-free reason code."""
+    if isinstance(exc, ValueError):
+        reason = str(exc).strip()
+        if reason.startswith("search_source_") or reason in _FIXED_PUBLIC_SOURCE_REASONS:
+            return reason
+        return "search_source_owner_invalid_response"
+    return "search_source_owner_unavailable"
+
+
+def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
+                            env: Mapping[str, str], *, persona_reader: bool,
+                            persona_id: str | None = None) -> None:
+    """Check frozen Search provenance at the existing authenticated Search owner.
+
+    Minutes remain immutable. Neither an excerpt's wording nor absence of test
+    flags in an old case proves that its upstream record is eligible. Both the
+    formal chair backend and the ordinary Persona reader share this exact
+    Search citation read through the common CaseFile client.
+    """
+    from services.knowledge.case_file import (
+        resolve_search_citation,
+        search_owner_from_env,
+        search_timeout_seconds,
+    )
+
+    sid = item.get("source_id")
+    bundle_id = item.get("evidence_bundle_id")
+    if (not isinstance(sid, str) or not 0 < len(sid) <= 256
+            or not isinstance(bundle_id, str) or not 0 < len(bundle_id) <= 256):
+        raise ValueError("search_source_identity_unavailable")
+    effective_persona = str(persona_id or "").strip() or "committee"
+    endpoint = search_owner_from_env(env, persona_reader=persona_reader)
+    endpoint_base = endpoint.base_url if endpoint is not None else ""
+    raw_token = endpoint.token.strip() if endpoint is not None and endpoint.token else ""
+    if raw_token.lower().startswith("bearer "):
+        raw_token = raw_token[7:].strip()
+    principal_fp = hashlib.sha256(
+        f"{int(bool(persona_reader))}\x00{endpoint_base}\x00{raw_token}".encode("utf-8")
+    ).hexdigest()
+    key = (
+        "search_source",
+        tenant,
+        sid,
+        bundle_id,
+        effective_persona,
+        bool(persona_reader),
+        principal_fp,
+    )
+    if key not in cache:
+        if sum(isinstance(k, tuple) and k[0] == "search_source" for k in cache) >= 64:
+            raise ValueError("search_source_read_budget_exceeded")
+        try:
+            budget_seconds = min(10.0, search_timeout_seconds(env))
+            deadline = cache.setdefault(("search_deadline", tenant), time.monotonic() + budget_seconds)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("search_source_read_budget_exceeded")
+            receipt = resolve_search_citation(
+                endpoint,
+                knowledge_object_id=sid,
+                evidence_bundle_id=bundle_id,
+                tenant_id=tenant,
+                persona_id=effective_persona,
+                timeout=remaining,
+                env=env,
+            )
+            # Cache only the eligibility receipt, never another copy of Source text.
+            if receipt.get("eligible") is True:
+                cache[key] = {"eligible": True}
+            else:
+                cache[key] = ValueError(str(receipt.get("reason") or "search_source_owner_invalid_response"))
+        except ValueError as exc:
+            # Only our fixed reasons may reach the public case, never JSON/error bodies.
+            reason = str(exc)
+            if reason.startswith("search_source_") or reason in {"test_source_forbidden", "private_source_forbidden"}:
+                cache[key] = ValueError(reason)
+            else:
+                cache[key] = ValueError("search_source_owner_invalid_response")
+        except Exception:
+            cache[key] = ValueError("search_source_owner_unavailable")
+    saved = cache[key]
+    if isinstance(saved, Exception):
+        raise saved
+
+
+def validate_public_meeting_item(
+    item: Mapping[str, Any],
+    *,
+    meeting: Mapping[str, Any],
+    case_file: Mapping[str, Any],
+    tenant: str,
+    item_id: str | None = None,
+    source_cache: dict | None = None,
+    env: Mapping[str, str] | None = None,
+    persona_reader: bool = False,
+    allow_meeting_action_ref: bool = False,
+) -> str:
+    """Validate one frozen shared case/evidence item under the single public source policy.
+
+    Shared by ``public_meeting_source`` (chair and ordinary note readback) and
+    formal deliberation prompt/citation screening (opening + late chair evidence)
+    so owner identification, scope/visibility/test rules, non-empty excerpt
+    content, and exact authenticated Search readback stay identical.
+    """
+    if meeting.get("tenant_id") != tenant:
+        raise ValueError("meeting_source_scope_mismatch")
+    if not isinstance(item, Mapping):
+        raise ValueError("meeting_source_not_resolved")
+    resolved_item_id = str(
+        item_id if item_id is not None else (item.get("item_id") or item.get("id") or "")
+    ).strip()
+    if not resolved_item_id:
+        raise ValueError("meeting_source_not_resolved")
+    if str(item.get("status") or "").strip().lower() in {"unavailable", "denied", "missing", "error"}:
+        raise ValueError("meeting_source_not_resolved")
+
+    subject = case_file.get("subject") if isinstance(case_file.get("subject"), Mapping) else {}
+    subject_fields = item.get("subject_fields") if isinstance(item.get("subject_fields"), Mapping) else {}
+    for value in (meeting, case_file, subject, item, subject_fields):
+        if not isinstance(value, Mapping):
+            continue
+        if value.get("tenant_id", tenant) != tenant:
+            raise ValueError("meeting_source_scope_mismatch")
+        if (
+            value.get("memory_layer") == "persona_private"
+            or value.get("relevance_scope") == "persona_private"
+            or value.get("visibility") == "private"
+            or value.get("visibility_scope") == "private"
+            or value.get("private") is True
+        ):
+            raise ValueError("private_source_forbidden")
+        if (
+            value.get("is_test") is True
+            or value.get("test_only") is True
+            or value.get("data_origin") in {"test", "fixture", "synthetic"}
+        ):
+            raise ValueError("test_source_forbidden")
+
+    if (
+        item.get("source_owner") == "memory"
+        and item.get("memory_layer") != "institutional"
+        and item.get("relevance_scope") != "persona_and_committee"
+    ):
+        raise ValueError("unproven_memory_sharing_scope")
+
+    if not allow_meeting_action_ref and (
+        item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+        or item.get("source_kind") == "meeting_action"
+        or resolved_item_id.startswith("meeting_action:")
+    ):
+        raise ValueError("prior_submission_not_source_support")
+
+    excerpt = str(item.get("excerpt") or "")
+    stripped_excerpt = excerpt.strip()
+    if not stripped_excerpt or stripped_excerpt in {
+        resolved_item_id,
+        str(item.get("source_id") or "").strip(),
+    }:
+        raise ValueError("meeting_source_content_missing")
+
+    if is_search_case_item(item):
+        effective_persona_id = str(
+            subject.get("persona_id")
+            or meeting.get("chair_persona_id")
+            or meeting.get("persona_id")
+            or "committee"
+        ).strip() or "committee"
+        _archived_search_source(
+            item,
+            tenant,
+            {} if source_cache is None else source_cache,
+            os.environ if env is None else env,
+            persona_reader=persona_reader,
+            persona_id=effective_persona_id,
+        )
+    return excerpt
+
+
+def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str, *,
+                          source_cache: dict | None = None, env: Mapping[str, str] | None = None,
+                          persona_reader: bool = False) -> dict:
+    """The frozen shared case, never a live URL, private bank or prior submitted note."""
+    if meeting.get("tenant_id") != tenant:
+        raise ValueError("meeting_source_scope_mismatch")
+    case = meeting.get("case_file") or {}
+    items = [i for g in (case.get("groups") or {}).values() for i in g.get("items", [])
+             if isinstance(i, Mapping) and i.get("item_id") == item_id]
+    if len(items) != 1 or not case.get("digest"):
+        raise ValueError("meeting_source_not_resolved")
+    excerpt = validate_public_meeting_item(
+        items[0],
+        meeting=meeting,
+        case_file=case,
+        tenant=tenant,
+        item_id=item_id,
+        source_cache=source_cache,
+        env=env,
+        persona_reader=persona_reader,
+        allow_meeting_action_ref=False,
+    )
+    ref = {"kind": "meeting_case_item", "artifact_id": item_id, "checksum": case["digest"],
+           "meeting_id": meeting["meeting_id"], "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
+    if case.get("case_file_id"):
+        ref["case_file_id"] = case["case_file_id"]
+    return ref
+
+
+def validate_return_source(ticket: Mapping[str, Any], review: Mapping[str, Any], meeting: Mapping[str, Any]) -> None:
+    """Join Research's actual return to Consultation's submitted snapshot and structured chair decision."""
+    origin = ticket["meeting_action"]
+    series = meeting.get("meeting_series") or {}
+    tid, rev = ticket["ticket_id"], review.get("submission_revision")
+    snapshots = [s for s in meeting.get("prior_actions") or [] if s.get("action_id") == tid]
+    decisions = [r for r in (meeting.get("synthesis") or {}).get("action_reviews") or []
+                 if r.get("action_id") == tid]
+    if (meeting.get("meeting_id") != review.get("review_source")
+            or meeting.get("tenant_id") != ticket["tenant_id"] or meeting.get("status") != "closed"
+            or any(series.get(k) != origin.get(k) for k in ("meeting_type", "subject_ref"))):
+        raise ValueError("review_source_scope_mismatch")
+    if (review.get("decision") != "return" or review.get("reviewed_by") == ticket.get("owner")
+            or review.get("reviewed_by") != (ticket.get("reviewer_id") or origin.get("reviewer_id"))
+            or type(rev) is not int or rev < 1 or len(snapshots) != 1 or len(decisions) != 1):
+        raise ValueError("review_source_return_unbound")
+    snapshot, decision = snapshots[0], decisions[0]
+    refs = lambda rows: {(r.get("kind"), r.get("artifact_id"), r.get("checksum"), r.get("tenant_id"))
+                         for r in rows or [] if isinstance(r, Mapping)}
+    if (snapshot.get("ticket_id") != tid or snapshot.get("meeting_id") != origin["meeting_id"]
+            or snapshot.get("state") != "submitted" or snapshot.get("revision") != rev
+            or snapshot.get("owner") != ticket["owner"] or snapshot.get("assignee") != ticket["owner"]
+            or snapshot.get("assignee_kind") != origin.get("assignee_kind")
+            or snapshot.get("evidence_available") is not True
+            or not refs(ticket.get("evidence_refs"))
+            or refs(snapshot.get("evidence_refs")) != refs(ticket.get("evidence_refs"))
+            or decision.get("decision") != "return" or decision.get("submitted_revision") != rev
+            or decision.get("reason") != review.get("reason")
+            or any(s.get("acceptance_criterion") != origin.get("acceptance_criterion") for s in (snapshot, decision))
+            or refs(decision.get("evidence_refs")) != refs(ticket.get("evidence_refs"))):
+        raise ValueError("review_source_return_unbound")
+
+
+def _source_meeting(mid: str, tenant: str, cache: dict) -> dict:
+    if mid not in cache:
+        if sum(isinstance(k, str) for k in cache) >= 8:
+            raise ValueError("source_meeting_read_budget_exceeded")
+        try:
+            from services.consultation.client import ConsultationServiceClient
+            client = ConsultationServiceClient(
+                base_url=ConsultationServiceClient.resolve_base_url() or "http://consultation-svc:8096",
+                token=configured_service_token("CONSULTATION_SERVICE_TOKEN"),
+                tenant_id=tenant, service_actor="consultation-svc", timeout_seconds=10)
+            meeting = client.get_meeting(urllib.parse.quote(mid, safe=""), max_response_bytes=1048576)
+            if not meeting or meeting.get("meeting_id") != mid or meeting.get("tenant_id") != tenant:
+                raise ValueError("meeting_source_scope_mismatch")
+            cache[mid] = meeting
+        except Exception as exc:
+            cache[mid] = exc
+    if isinstance(cache[mid], Exception):
+        raise cache[mid]
+    return cache[mid]
+
+
+def _note_meeting_sources(note: Mapping[str, Any], ticket: Mapping[str, Any], tenant: str,
+                          cache: dict) -> list[dict]:
+    """Read only the issuing case and the return preceding this note's actual submission.
+
+    The model cannot choose an owner lookup. Historical notes keep their own
+    return even after a later chair replaces the current review_decision.
+    """
+    refs = note.get("source_refs") or []
+    selected = [r for r in refs if isinstance(r, Mapping) and r.get("kind") == "meeting_case_item"]
+    if not selected:
+        return []
+    if len(refs) > 8:
+        raise ValueError("evidence_reference_budget_exceeded")
+    origin = ticket["meeting_action"]
+    events = ticket.get("lifecycle_history") or []
+    submitted = next((e for e in events if e.get("action") == "submit"
+                      and any(r.get("artifact_id") == note.get("note_id")
+                              and r.get("checksum") == note.get("_meeting_digest")
+                              for r in e.get("evidence_refs") or [])), {})
+    returned = next((e for e in reversed(events) if e.get("action") == "return"
+                     and e.get("revision", 0) < submitted.get("revision", 0)), {})
+    meetings, failures = [], []
+    # Always derive the IDs from Research, including for legacy bare citations.
+    for mid, review in ((origin["meeting_id"], None),
+                        ((returned.get("review_decision") or {}).get("review_source"),
+                         returned.get("review_decision"))):
+        if not mid:
+            continue
+        try:
+            source = _source_meeting(mid, tenant, cache)
+            if review:
+                validate_return_source({**ticket, "evidence_refs": returned["evidence_refs"]}, review, source)
+            meetings.append(source)
+        except Exception as exc:
+            failures.append({"meeting_id": mid, "reason": str(exc) if isinstance(exc, ValueError)
+                             else "consultation_owner_unavailable"})
+    results = []
+    for ref in selected:
+        record = {"reference": source_identity(ref), "status": "unavailable"}
+        candidates, rejected = [], []
+        for source in meetings:
+            try:
+                candidates.append(public_meeting_source(source, ref.get("artifact_id"), tenant,
+                                                        source_cache=cache))
+            except ValueError as exc:
+                rejected.append(str(exc))
+        try:
+            # Missing a candidate case must not make an ambiguous legacy ID look unique.
+            if failures and not ref.get("meeting_id"):
+                raise ValueError("source_snapshot_unavailable")
+            identity = select_action_source(ref, candidates)
+            resolved = next(r for r in candidates if source_identity(r) == identity)
+            record.update(status="ok", **resolved)
+        except ValueError as exc:
+            record["reason"] = str(exc)
+            if rejected:
+                record["source_reasons"] = sorted(set(rejected))
+            if failures:
+                record["unavailable"] = failures
+        results.append(record)
+    return results
+
+
+_SHARED_ACTION_CONTEXT_BUDGET_BYTES = 524288
+
+
+def read_same_meeting_waited_ticket(
+    meeting: Mapping[str, Any],
+    ticket_id: str,
+    *,
+    expected_revision: int | None = None,
+    transport: HttpTransport | None = None,
+) -> dict[str, Any]:
+    """Read one waited Research ticket (including a ticket issued by this meeting itself).
+
+    Unlike ``read_meeting_actions`` (which excludes this meeting's own tickets from prior
+    meetings), same-meeting in-round wait explicitly reads by ``meeting_id``, ``ticket_id``
+    and revision, verifies tenant/scope/evidence digest, and returns a snapshot + verified
+    evidence item ready for ``record_chair_new_evidence`` and chair synthesis review.
+    """
+    clean_tid = str(ticket_id or "").strip()
+    tenant = str(meeting.get("tenant_id") or "").strip()
+    series = meeting.get("meeting_series") if isinstance(meeting.get("meeting_series"), Mapping) else None
+    if not clean_tid or not tenant:
+        return {"status": "unavailable", "reason": "waited_ticket_identity_missing"}
+    try:
+        reply = _action_request(
+            "GET",
+            "/api/research/tickets/" + urllib.parse.quote(clean_tid, safe=""),
+            tenant,
+            transport=transport,
+        )
+        ticket = _ticket_receipt(reply, tenant, ticket_id=clean_tid, origin=series)
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+        return {"status": "denied" if status in {401, 403} else "unavailable", "reason": reason}
+
+    state = str(ticket.get("action_state") or "")
+    rev = ticket.get("revision")
+    if state != "submitted":
+        return {"status": "pending", "state": state, "revision": rev, "ticket_id": clean_tid}
+    if expected_revision is not None and rev != expected_revision:
+        return {"status": "unavailable", "reason": "waited_ticket_revision_mismatch", "revision": rev, "ticket_id": clean_tid}
+
+    snapshot = action_snapshot(ticket)
+    refs = snapshot.get("evidence_refs") or []
+    if not refs:
+        return {"status": "unavailable", "reason": "waited_ticket_no_submitted_evidence", "revision": rev, "ticket_id": clean_tid}
+
+    evidence_records: list[dict[str, Any]] = []
+    evidence_items: list[dict[str, Any]] = []
+    for ref in refs:
+        kind, aid = ref.get("kind"), str(ref.get("artifact_id") or "")
+        if kind not in {"research_note", "research_artifact"} or not aid:
+            return {"status": "unavailable", "reason": "unsupported_evidence_owner", "revision": rev, "ticket_id": clean_tid}
+        path = "/api/research/" + ("notes/" if kind == "research_note" else "artifacts/")
+        try:
+            saved = _action_request("GET", path + urllib.parse.quote(aid, safe=""), tenant, transport=transport)
+            if kind == "research_note":
+                binding = saved.get("_meeting_binding") or {}
+                if binding.get("tenant_id") != tenant or binding.get("ticket_id") != clean_tid:
+                    raise MeetingOutputRoutingError("evidence_binding_mismatch", status_code=502)
+                content = {"title": saved.get("title"), "body": saved.get("body"), "source_refs": saved.get("source_refs")}
+                checksum = saved.get("_meeting_digest")
+                excerpt = str(saved.get("body") or saved.get("title") or aid).strip()[:800]
+            else:
+                if saved.get("tenant_id") != tenant:
+                    raise MeetingOutputRoutingError("evidence_tenant_mismatch", status_code=502)
+                content = {k: saved[k] for k in ("artifact_id", "title", "summary", "result", "metrics") if k in saved}
+                checksum = saved.get("checksum")
+                if not any(saved.get(k) for k in ("summary", "result", "metrics")):
+                    raise MeetingOutputRoutingError("artifact_metadata_only_result_not_read", status_code=502)
+                excerpt = str(saved.get("summary") or saved.get("title") or aid).strip()[:800]
+            if not content or not checksum or checksum != ref.get("checksum"):
+                raise MeetingOutputRoutingError("evidence_changed_or_missing", status_code=502)
+            if len(json.dumps(content).encode()) > 16384:
+                raise MeetingOutputRoutingError("evidence_content_exceeds_budget", status_code=502)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+            return {"status": "unavailable", "reason": reason, "revision": rev, "ticket_id": clean_tid}
+        evidence_records.append({"action_id": clean_tid, "artifact_id": aid, "status": "ok",
+                                 "content": content, "checksum": checksum})
+        evidence_items.append({
+            "item_id": f"research:{clean_tid}:rev{rev}:{aid}",
+            "kind": kind,
+            "source_owner": "research-svc",
+            "source_id": aid,
+            "excerpt": excerpt,
+            "ticket_id": clean_tid,
+            "revision": rev,
+            "artifact_id": aid,
+            "checksum": checksum,
+            "tenant_id": tenant,
+        })
+    snapshot["evidence_available"] = True
+    return {
+        "status": "ok",
+        "ticket_id": clean_tid,
+        "revision": rev,
+        "snapshot": snapshot,
+        "evidence_records": evidence_records,
+        "evidence_items": evidence_items,
+    }
+
+
+def _read_named_original(meeting: Mapping[str, Any], series: Mapping[str, Any], tenant: str,
+                         transport: HttpTransport | None) -> dict | None:
+    """Read the one Research ticket a Persona explicitly named, ahead of the paged lanes.
+
+    Returns None when the meeting names no original (legacy and background-citation meetings keep
+    the lane behaviour). Otherwise a status receipt; only status "ok" carries a ``_snapshot`` that
+    the caller places first. A missing, foreign, changed-version or own-meeting ticket is reported
+    with its exact reason and never replaced by another ticket from the same series."""
+    ticket_id = meeting.get("continue_ticket_id")
+    if not isinstance(ticket_id, str) or not ticket_id:
+        return None
+    expected = meeting.get("submission_revision")
+    receipt: dict[str, Any] = {"ticket_id": ticket_id, "expected_revision": expected}
+    try:
+        reply = _action_request("GET", "/api/research/tickets/" + urllib.parse.quote(ticket_id, safe=""),
+                                tenant, transport=transport)
+        ticket = _ticket_receipt(reply, tenant, ticket_id=ticket_id, origin=series)
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+        receipt.update(status="denied" if status in {401, 403} else "unavailable", reason=reason)
+        return receipt
+    receipt["revision"] = ticket.get("revision")
+    if ticket["meeting_action"].get("meeting_id") == meeting.get("meeting_id"):
+        receipt.update(status="unavailable", reason="named_original_is_this_meetings_own_ticket")
+    elif expected is not None and ticket.get("revision") != expected:
+        receipt.update(status="unavailable", reason="named_original_revision_changed")
+    else:
+        snapshot = action_snapshot(ticket)
+        snapshot["named_original"] = True
+        receipt.update(status="ok", _snapshot=snapshot)
+    return receipt
 
 
 def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport | None = None) -> dict:
@@ -1335,6 +1852,14 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
         tokens = {}
         started_at = _iso(_utc_now())
     completed = set(scan.get("completed_lanes") or []) if scan.get("started_at") else set()
+    named_original = _read_named_original(meeting, series, tenant, transport)
+    named_id = None
+    if named_original:
+        if named_original["status"] == "ok":
+            named_id = named_original["ticket_id"]
+            items.append(named_original.pop("_snapshot"))
+        else:
+            failures.append(str(named_original.get("reason") or "named_original_unavailable"))
     for lane, states in (("outstanding", "open,in_progress,waiting_for_input,returned"),
                          ("submitted", "submitted"), ("reviewed", "accepted")):
         if lane in completed:
@@ -1362,7 +1887,8 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
             page_items = []
             for raw in rows:
                 ticket = _ticket_receipt(raw, tenant, origin=series)
-                if ticket["meeting_action"].get("meeting_id") != meeting.get("meeting_id"):
+                if (ticket["meeting_action"].get("meeting_id") != meeting.get("meeting_id")
+                        and ticket["ticket_id"] != named_id):
                     page_items.append(action_snapshot(ticket))
             items.extend(page_items)
             pages[lane] = {"status": "ok", "next_page_token": info.get("next_page_token"),
@@ -1376,7 +1902,8 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     # Each lane has an independent eight-read allocation. No ticket is deferred
     # merely because another lane used its allocation; at most 24 owner reads.
     evidence = []
-    for item in sorted(items, key=lambda a: a["state"] != "submitted"):
+    source_meetings, source_tickets = {}, {}
+    for item in sorted(items, key=lambda a: (not a.get("named_original"), a["state"] != "submitted")):
         refs = item.get("evidence_refs") or []
         item["evidence_available"] = bool(refs)
         if item["state"] not in {"submitted", "accepted", "returned"}:
@@ -1408,23 +1935,67 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                 if len(json.dumps(content).encode()) > 16384:
                     raise MeetingOutputRoutingError("evidence_content_exceeds_budget", status_code=502)
                 record.update(status="ok", content=content, checksum=checksum)
+                if kind == "research_note" and any(isinstance(r, Mapping) and r.get("kind") == "meeting_case_item"
+                                                    for r in saved.get("source_refs") or []):
+                    tid = item["action_id"]
+                    if tid not in source_tickets:
+                        try:
+                            source_tickets[tid] = _ticket_receipt(_action_request(
+                                "GET", "/api/research/tickets/" + urllib.parse.quote(tid, safe=""),
+                                tenant, transport=transport), tenant, ticket_id=tid,
+                                origin={**series, "meeting_id": item["meeting_id"]})
+                            if source_tickets[tid].get("owner") != item.get("owner"):
+                                raise MeetingOutputRoutingError("evidence_owner_mismatch", status_code=502)
+                        except Exception as exc:
+                            source_tickets[tid] = exc
+                    if isinstance(source_tickets[tid], Exception):
+                        record["source_status"] = "unavailable"
+                        raise source_tickets[tid]
+                    sources = _note_meeting_sources(saved, source_tickets[tid], tenant, source_meetings)
+                    record["source_evidence"] = sources
+                    record["source_status"] = "ok" if all(r["status"] == "ok" for r in sources) else "partial"
             except Exception as exc:
                 item["evidence_available"] = False
                 record["reason"] = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
             evidence.append(record)
     result = {"status": "degraded" if failures and items else "unavailable" if failures else "ok",
               "items": items, "pages": pages, "evidence": evidence,
+              **({"named_original": named_original} if named_original else {}),
               "scan": {"started_at": started_at, "page_tokens": dict(tokens),
                        "completed_lanes": sorted(completed),
                        "evidence_failed": bool(scan.get("evidence_failed")) if scan.get("started_at") else False}}
-    if len(json.dumps(result).encode()) > 524288:
+    if len(json.dumps(result).encode()) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
         for record in evidence:
             record.pop("content", None)
             record.update(status="unavailable", reason="shared_action_context_byte_budget")
         for item in items:
             item["evidence_available"] = False
+        if isinstance(named_original, dict) and named_original.get("status") == "ok":
+            named_original.update(status="unavailable", reason="shared_action_context_byte_budget")
         result["status"] = "degraded"
     return result
+
+
+def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str | None:
+    """Reserve Research ticket references, also protecting loaded legacy IDs.
+
+    Evidence citations remain valid support for distinct work. A ticket identity
+    itself is a continuation, never an independent source of new work. Research
+    write_owner._create_meeting_ticket issues rt-action- plus 32 lowercase hex
+    digits. Reserve that exact namespace without looking up an unloaded ID:
+    pagination, outages and foreign/nonexistent IDs must behave identically.
+    """
+    if not isinstance(source, str) or not source.strip() or len(source) > 256:
+        return "invalid_source_action_id"
+    identities = {row[key] for row in meeting.get("prior_actions") or []
+                  if isinstance(row, Mapping) for key in ("action_id", "ticket_id")
+                  if isinstance(row.get(key), str) and row[key]}
+    source = source.strip()
+    if source in identities or source.removeprefix("meeting_action:") in identities:
+        return "source_action_id_is_prior_ticket_use_action_reviews"
+    if re.fullmatch(r"rt-action-[0-9a-f]{32}", source.removeprefix("meeting_action:")):
+        return "source_action_id_is_unresolved_research_ticket_reference"
+    return None
 
 
 def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path | None = None,
@@ -1437,6 +2008,58 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
         raise ValueError("at most 8 adopted actions per meeting")
     results = []
     for action in actions:
+        source = action.get("source_action_id")
+        error = action_source_identity_error(source, meeting)
+        key = f"meeting-action:{tenant}:{mid}:{source}"
+        saved = ledger.get(key) or {}
+        if error and saved.get("receipt"):
+            # Delivered history is evidence, including historical duplicates.
+            # Never erase it or silently claim its Research ticket was resolved.
+            action.update(copy.deepcopy(saved["receipt"]))
+            results.append(action)
+            continue
+        if error:
+            delivered = next((r for r in [action, *(meeting.get("actions") or [])]
+                              if r.get("source_action_id") == source and r.get("ticket_id")
+                              and r.get("action_id") == r["ticket_id"]
+                              and not r.get("dispatch_error")
+                              and (r.get("downstream") or {}).get("id") == r["ticket_id"]
+                              and (r.get("downstream") or {}).get("target") == "research_tickets"), None)
+            if delivered is not None:
+                action.update(copy.deepcopy(delivered))
+                results.append(action)
+                continue
+            if saved.get("request") is not None:
+                # An older producer may have committed its POST and lost the
+                # response before saving a receipt. Resolve that uncertainty
+                # by the existing deterministic Research identity, never POST
+                # the now-refused source again or hide an open duplicate.
+                digest = hashlib.sha256(json.dumps([tenant, mid, str(source).strip()],
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+                tid = "rt-action-" + digest[:32]
+                try:
+                    ticket = _ticket_receipt(_action_request("GET", "/api/research/tickets/" + tid,
+                        tenant, transport=transport), tenant, ticket_id=tid,
+                        origin=saved["request"]["meeting_action"])
+                    if ticket.get("owner") != saved["request"].get("owner"):
+                        raise MeetingOutputRoutingError("research_owner_assignment_mismatch", status_code=502)
+                    receipt = {"action_id": tid, "ticket_id": tid, "state": ticket["action_state"],
+                               "downstream": action_snapshot(ticket)["downstream"], "dispatch_error": None}
+                    ledger.put(key, {"request": saved["request"], "receipt": receipt})
+                    action.update(receipt)
+                    results.append(action)
+                    continue
+                except Exception as exc:
+                    if not isinstance(exc, MeetingOutputRoutingError) or exc.status_code != 404:
+                        action.update(state="dispatch_pending",
+                                      dispatch_error="prior_ticket_source_dispatch_receipt_unresolved")
+                        results.append(action)
+                        continue
+            # Terminal refusal, not an owner outage. In particular do not block
+            # the valid action_reviews in this same frozen chair response.
+            action.update(state="rejected", rejection_reason=error, dispatch_error=None)
+            results.append(action)
+            continue
         # Also guard frozen decisions from older producers/retries. A model's
         # username is not delivery evidence; leave it visibly unresolved and
         # do not create an unreachable ticket or reuse a misleading receipt.
@@ -1451,10 +2074,9 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
                 action.update(state="dispatch_pending", dispatch_error=error)
                 results.append(action)
                 continue
-        source = str(action["source_action_id"])
-        key = f"meeting-action:{tenant}:{mid}:{source}"
-        saved = ledger.get(key) or {}
         if saved.get("receipt"):
+            # Ordinary receipt replay follows the existing human validations.
+            # Only identity-collision history is read back before those checks.
             action.update(copy.deepcopy(saved["receipt"]))
             results.append(action)
             continue
@@ -1470,7 +2092,10 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
         # structured origin fields; no separate human-task store is involved.
         description = (action["human_requirement"] if action["assignee_kind"] == "human"
                        else action["acceptance_criterion"])
-        body = {"title": action["deliverable"][:256], "description": description,
+        subject = action.get("subject")
+        title = (subject.strip() if isinstance(subject, str) and subject.strip() and len(subject) <= 120
+                 else action["deliverable"][:256])
+        body = {"title": title, "description": description,
                 "priority": "normal", "owner": action["assignee"], "meeting_action": origin}
         # Keep the original request even after a process restart; divergent replay must fail at the owner.
         if saved.get("request") is not None and saved["request"] != body:

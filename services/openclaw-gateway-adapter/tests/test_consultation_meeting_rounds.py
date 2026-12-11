@@ -713,6 +713,8 @@ def test_absent_preread_still_fetches_memory(tmp_path):
 
 @pytest.mark.parametrize("shared_source", [None, "env", "file"])
 def test_memory_token_fallback_keeps_actor_and_roles_aligned(tmp_path, monkeypatch, shared_source):
+    # 2026-12-10: a configured adapter file now wins over the shared variables
+    # (previously shared won); token, actor and roles still come from one identity.
     import consultation_provider as cp
 
     for name in ("PANTHEON_MEMORY_AUTH_TOKEN", "PANTHEON_MEMORY_AUTH_TOKEN_FILE",
@@ -720,6 +722,7 @@ def test_memory_token_fallback_keeps_actor_and_roles_aligned(tmp_path, monkeypat
         monkeypatch.setenv(name, "")
     adapter_file = tmp_path / "adapter-token"
     adapter_file.write_text("synthetic-adapter-token\n")
+    adapter_file.chmod(0o600)
     monkeypatch.setenv("OPENCLAW_ADAPTER_MEMORY_TOKEN_FILE", str(adapter_file))
     monkeypatch.setenv("PANTHEON_OPENCLAW_MEMORY_ACTOR_ID", "adapter-reader")
     monkeypatch.setenv("PANTHEON_OPENCLAW_MEMORY_ACTOR_ROLES", "persona_memory_reader, researcher")
@@ -738,25 +741,38 @@ def test_memory_token_fallback_keeps_actor_and_roles_aligned(tmp_path, monkeypat
     assert cp._default_committee_memory_fetcher(TENANT, "persona-alpha", "s1", "decision") == {"hits": []}
     url, params = calls[0]
     assert url == "http://memory.invalid"
-    assert params["auth_token"] == ("synthetic-shared-token" if shared_source else "synthetic-adapter-token")
-    assert params["actor_id"] == ("shared-reader" if shared_source else "adapter-reader")
-    assert params["actor_roles"] == (["consultation_session"] if shared_source else ["persona_memory_reader", "researcher"])
+    assert params["auth_token"] == "synthetic-adapter-token"
+    assert params["actor_id"] == "adapter-reader"
+    assert params["actor_roles"] == ["persona_memory_reader", "researcher"]
     assert params["timeout_seconds"] == 15.0
     assert params["scope"] == "both" and params["persona_id"] == "persona-alpha"
-    if not shared_source:
-        adapter_file.write_text("synthetic-rotated-token\n")
-        assert cp._memory_auth_token() == "synthetic-rotated-token"
+    adapter_file.write_text("synthetic-rotated-token\n")
+    adapter_file.chmod(0o600)
+    assert cp._memory_auth_token() == "synthetic-rotated-token"
 
 
-def test_configured_missing_shared_token_file_does_not_downgrade_to_adapter(tmp_path, monkeypatch):
+def test_shared_variables_work_when_no_adapter_file(tmp_path, monkeypatch):
     import consultation_provider as cp
 
-    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", "")
-    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN_FILE", str(tmp_path / "missing-shared"))
-    adapter_file = tmp_path / "adapter-token"
-    adapter_file.write_text("synthetic-adapter-token")
-    monkeypatch.setenv("OPENCLAW_ADAPTER_MEMORY_TOKEN_FILE", str(adapter_file))
-    with pytest.raises(FileNotFoundError):
+    monkeypatch.delenv("OPENCLAW_ADAPTER_MEMORY_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", "synthetic-shared-token")
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN_FILE", "")
+    monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory.invalid")
+    calls = []
+    monkeypatch.setattr(cp, "fetch_canonical_memory", lambda url, **kw: calls.append(kw) or {"hits": []})
+    cp._default_committee_memory_fetcher(TENANT, "persona-alpha", "s1", "decision")
+    assert calls[0]["auth_token"] == "synthetic-shared-token"
+    assert calls[0]["actor_id"] == "consultation-provider" and calls[0]["actor_roles"] == ["operator"]
+
+
+def test_configured_missing_adapter_file_never_falls_back_to_shared(tmp_path, monkeypatch):
+    # Replaces test_configured_missing_shared_token_file_does_not_downgrade_to_adapter:
+    # the old expectation (shared file wins, missing shared file raises) is inverted.
+    import consultation_provider as cp
+
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", "synthetic-shared-token")
+    monkeypatch.setenv("OPENCLAW_ADAPTER_MEMORY_TOKEN_FILE", str(tmp_path / "missing-adapter"))
+    with pytest.raises(RuntimeError):
         cp._memory_auth_token()
 
 
@@ -785,6 +801,12 @@ def test_normal_chair_provider_schema_carries_explicit_adoption_and_prior_result
     assert 'Real saved comparison costs 12 bps' in prompt
     assert 'Round suggestions are advisory' in prompt and 'criterion' in prompt
     assert 'zero proposals is valid' in prompt and 'can_receive_persona_action' in prompt
+    assert 'decision=return' in prompt and 'correction required' in prompt
+    assert 'Never repeat a prior action_id or ticket_id' in prompt
+    assert 'same assignee' in prompt and 'prior research as cited support' in prompt
+    assert 'reserved even when their prior_actions page is not loaded' in prompt
+    assert 'never invent an action_review from an unloaded reference' in prompt
+    assert 'prior_actions_source.named_original' in prompt and 'never substitute another ticket' in prompt
     assert 'execution_authority=none' in prompt
     schema = _extract_prompt_schema(prompt)['properties']['event_content']
     jsonschema.validate(event, schema)

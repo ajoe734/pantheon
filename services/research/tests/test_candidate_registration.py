@@ -71,9 +71,9 @@ def recorded_screen_contribution(monkeypatch):
                                                                               "rule": "recorded outcome"})
 
 
-# A screened template is two family trials in the gate (screen variant + whole-boundary entry variant;
-# replication/gate.py trial_accounting). It was one while the template carried no screen. Still charged once.
-SCREENED_EVALUATION_TRIALS = 2
+# The candidate here comes from compile_template and carries the unmodified default screen, so its gate
+# evaluation is one family trial (#8483 changed this from two). Still charged once across replay.
+DEFAULT_SCREENED_EVALUATION_TRIALS = 1
 
 
 def _recorded_dataset() -> dict[str, Any]:
@@ -227,6 +227,17 @@ class OwnerEnvironment:
         }.items():
             monkeypatch.setenv("PANTHEON_RESEARCH_" + key, value)
             monkeypatch.setenv("PANTHEON_REGISTRY_" + key, value)
+
+        # Governance wiring the deployed orchestrator carries (TEMPLATE-PASS-GOVERNANCE-WIRING-20261210):
+        # files only, never raw token values in the environment (so tests deleting *_FILE fail closed).
+        monkeypatch.setenv("PANTHEON_GOVERNANCE_URL", "http://governance.test")
+        monkeypatch.setenv("RESEARCH_GOVERNANCE_PROPOSER_ID", "research-orchestrator")
+        monkeypatch.setenv("RESEARCH_GOVERNANCE_GATE_ID", "automated-replication-gate")
+        for token_var in ("RESEARCH_GOVERNANCE_PROPOSER_TOKEN", "RESEARCH_GOVERNANCE_GATE_TOKEN"):
+            token_path = tmp_path / token_var
+            token_path.write_text(f"unit-{token_var.lower()}", encoding="utf-8")
+            token_path.chmod(0o600)
+            monkeypatch.setenv(token_var + "_FILE", str(token_path))
 
         self.data_dir = tmp_path / "alpha"
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -601,15 +612,17 @@ def test_registration_retry_after_transient_owner_failure_does_not_recharge_fami
     # First run: gate passes (trial count = 1), governance fails mid-registration.
     first = search.run(demand)
     family = f"template:{template['origin']['library']}:{template['family']}"
-    assert raw_gate.get_family_total_trial_count(family) == SCREENED_EVALUATION_TRIALS
-    assert first["discovery"]["template_search"]["reason"].startswith("template_search_unavailable:RuntimeError")
+    assert raw_gate.get_family_total_trial_count(family) == DEFAULT_SCREENED_EVALUATION_TRIALS
+    # A failed registration no longer fails the search run: the attempt stays admitted with the error on its receipt.
+    assert first["discovery"]["template_search"]["reason"] == "search_completed"
     assert first["discovery"]["template_search"]["attempts"][artifact["artifact_id"]]["status"] == "admitted"
     assert "registration" not in first["discovery"]["template_search"]["attempts"][artifact["artifact_id"]]
+    assert "governance_temporarily_unreachable" in first["discovery"]["template_search"]["attempts"][artifact["artifact_id"]]["registration_error"]
 
     # Second run (replay after recovery): completes registration without re-charging the family trial counter!
     fail_governance = False
     second = search.run(demand)
-    assert raw_gate.get_family_total_trial_count(family) == SCREENED_EVALUATION_TRIALS
+    assert raw_gate.get_family_total_trial_count(family) == DEFAULT_SCREENED_EVALUATION_TRIALS
     assert second["discovery"]["template_search"]["reason"] == "search_completed"
     reg = second["discovery"]["template_search"]["attempts"][artifact["artifact_id"]]["registration"]
     assert reg["status"] == "approved"

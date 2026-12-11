@@ -7,8 +7,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import shutil
-import socket
 import subprocess
 import sys
 from typing import Any
@@ -27,6 +25,7 @@ from scripts.telemetry_heartbeat_reclaim import (
     validate_reclaim_tables,
 )
 from services.telemetry.batch_writer import WriteResult
+from scripts.disposable_container import PostgresUnavailable, postgres_container
 from services.telemetry.heartbeat_retention import HEARTBEAT_SUMMARY_TABLE
 from services.telemetry.ingest_svc import (
     INFRASTRUCTURE_HEALTH_SCHEMA_VERSION,
@@ -49,64 +48,20 @@ def pg_cluster():
     if explicit:
         yield explicit
         return
-    if shutil.which("docker") is None:
-        pytest.skip("Docker not available for live PostgreSQL tests")
-    probe = subprocess.run(["docker", "info"], capture_output=True, text=True, check=False)
-    if probe.returncode != 0:
-        pytest.skip("Docker daemon not reachable for live PostgreSQL tests")
-
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
-    cname = f"pantheon-hb-reclaim-{uuid.uuid4().hex[:10]}"
-    started = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-d",
-            "--name",
-            cname,
-            "-e",
-            "POSTGRES_PASSWORD=postgres",
-            "-e",
-            "POSTGRES_USER=postgres",
-            "-e",
-            "POSTGRES_DB=postgres",
-            "-p",
-            f"127.0.0.1:{port}:5432",
-            "postgres:16-alpine",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if started.returncode != 0:
-        pytest.skip(f"Failed to start PostgreSQL container: {started.stderr}")
-    dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
-    import time
     import asyncpg  # type: ignore[import]
 
-    deadline = time.monotonic() + 15
-    connected = False
-    while time.monotonic() < deadline:
-        try:
-            async def _probe():
-                conn = await asyncpg.connect(dsn, timeout=1.0)
-                await conn.close()
+    def _connect(dsn):
+        async def _probe():
+            conn = await asyncpg.connect(dsn, timeout=1.0)
+            await conn.close()
 
-            asyncio.run(_probe())
-            connected = True
-            break
-        except Exception:
-            time.sleep(0.2)
-    if not connected:
-        subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
-        pytest.skip("PostgreSQL container did not become healthy in time")
+        asyncio.run(_probe())
+
     try:
-        yield dsn
-    finally:
-        subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
+        with postgres_container("pantheon-hb-reclaim", _connect) as dsn:
+            yield dsn
+    except PostgresUnavailable as exc:
+        pytest.skip(str(exc))
 
 
 async def _create_migrated_db(admin_dsn: str, db_name: str) -> str:
@@ -893,3 +848,44 @@ def test_reclaim_reports_and_applies_14d_telemetry_events_retention(
         "evt-reclaim-14d-pnl-anchor-keep",
         "evt-reclaim-14d-sig-5d-keep",
     }
+
+    # TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC 7: reclaim dry-run and
+    # rebuild_runtime_summaries_from_db obtain the exact same keep set via the shared
+    # bounded anchor code path (telemetry_retention_14d_anchors).
+    async def _verify_shared_anchor_code_path() -> None:
+        from services.telemetry.heartbeat_retention import (
+            rebuild_runtime_summaries_from_db,
+            resolve_protected_telemetry_anchor_event_ids,
+        )
+
+        conn = await asyncpg.connect(db_dsn)
+        try:
+            stored_anchor_ids = {
+                str(r["event_id"])
+                for r in await conn.fetch(
+                    "SELECT DISTINCT event_id FROM public.telemetry_retention_14d_anchors"
+                )
+            }
+            resolved_ids = await resolve_protected_telemetry_anchor_event_ids(conn)
+            assert stored_anchor_ids == resolved_ids
+            post_plan = await run_reclaim(
+                db_dsn,
+                tables=[CANONICAL_TELEMETRY_TABLE],
+                apply=False,
+                now=now,
+                retention_days=3,
+                infra_health_retention_days=7,
+                telemetry_events_retention_days=14,
+                free_disk_bytes_override=50_000_000,
+            )
+            assert post_plan["protected_telemetry_anchor_event_ids_count"] == len(resolved_ids)
+            assert post_plan["telemetry_events_rows_to_delete"] == 0
+            summary_store, _ = await rebuild_runtime_summaries_from_db(
+                conn,
+                summary_store_path=str(tmp_path / "reclaim_rebuild_summaries.json"),
+            )
+            assert summary_store.list(tenant_id="tenant-dev", now=now)
+        finally:
+            await conn.close()
+
+    asyncio.run(_verify_shared_anchor_code_path())

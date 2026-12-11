@@ -982,9 +982,121 @@ def test_default_chip_requirements_provision_independent_idempotent_daily_instan
     assert counts == (_line_count(tmp_path / 'connector_config.jsonl'), _line_count(tmp_path / 'connector_schedule.jsonl'))
 
 
-@pytest.mark.parametrize('cid', ['tw-official-tpex-institutional-flow', 'tw-taifex-institutional-positions', 'tw-taifex-put-call', 'tw-taifex-tx-daily'])
+@pytest.mark.parametrize('cid', ['tw-official-tpex-institutional-flow', 'tw-official-twse-industry-classification', 'tw-official-tpex-industry-classification', 'tw-taifex-institutional-positions', 'tw-taifex-put-call', 'tw-taifex-tx-daily'])
 def test_chip_profile_cannot_provision_an_unrelated_dataset(tmp_path, cid):
     reconciler, connectors, schedules = _reconciler(tmp_path)
     result = reconciler.reconcile_persona(_persona(connector_candidates=[cid], dataset='tw_price_daily'))
     assert result.actions[0].status == 'unsupported'
     assert connectors.get_config(cid) is None
+
+
+@pytest.mark.parametrize(
+    ("connector_id", "dataset", "provider_name"),
+    [
+        ("tw-taifex-futures-options-chip", "taifex_ssf_contracts", "TAIFEX"),
+        ("tw-finmind-broker-daily-report", "tw_broker_top", "FinMind"),
+    ],
+)
+def test_taifex_and_broker_connectors_are_reconciler_allowlisted_by_exact_id(
+    tmp_path: Path, connector_id: str, dataset: str, provider_name: str,
+) -> None:
+    reconciler, connectors, schedules = _reconciler(tmp_path)
+    assert connector_id in reconciler.provider_factories
+    persona = _persona(connector_candidates=[connector_id], dataset=dataset)
+
+    first = reconciler.reconcile_persona(persona)
+    assert first.summary["mutated"] == 1
+    assert first.summary["conflicts"] == 0
+    action = first.actions[0]
+    assert action.connector_id == connector_id
+    assert action.details["policy_gate_results"]["require_connector_approved"]["passed"] is True
+    cfg = connectors.get_config(connector_id)
+    assert cfg is not None
+    assert cfg.connector.provider == provider_name
+    assert cfg.fetch["allow_empty"] is False
+    assert cfg.fetch["request"]["dataset"] == dataset
+    if connector_id == "tw-finmind-broker-daily-report":
+        assert cfg.fetch["max_records"] == 1000
+        assert "approval_status" not in cfg.connector.metadata
+        assert "approval_authority" not in cfg.connector.metadata
+    marker = cfg.connector.metadata["persona_source_reconciliation"]
+    assert marker["managed_by"] == "persona_source_provisioning_reconciler"
+    assert marker["desired_state_sha256"]
+    assert schedules.get_schedule(connector_id).enabled is True
+
+    # Idempotent on repeat reconcile and rejects unrelated datasets or non-TW markets.
+    second = reconciler.reconcile_persona(persona)
+    assert second.summary["satisfied"] == 1
+    assert second.actions[0].connector_action == "verified"
+
+    wrong_ds = _persona(connector_candidates=[connector_id], dataset="tw_price_daily")
+    assert reconciler.reconcile_persona(wrong_ds).actions[0].status == "unsupported"
+    wrong_mkt = _persona(connector_candidates=[connector_id], dataset=dataset)
+    wrong_mkt["required_data_sources"][0]["market"] = "US"
+    assert reconciler.reconcile_persona(wrong_mkt).actions[0].status == "unsupported"
+
+
+@pytest.mark.parametrize(
+    "other_taifex_dataset",
+    ["taifex_futures_chip", "taifex_options_chip", "taifex_tx_daily"],
+)
+def test_taifex_ssf_connector_rejects_other_taifex_datasets(
+    tmp_path: Path, other_taifex_dataset: str,
+) -> None:
+    """N1: tw-taifex-futures-options-chip is allowlisted solely for taifex_ssf_contracts;
+    futures/options/TX daily have their own dedicated profile connectors."""
+    reconciler, connectors, schedules = _reconciler(tmp_path)
+    result = reconciler.reconcile_persona(
+        _persona(
+            connector_candidates=["tw-taifex-futures-options-chip"],
+            dataset=other_taifex_dataset,
+        )
+    )
+    assert result.summary["unsupported"] == 1
+    assert result.actions[0].status == "unsupported"
+    assert connectors.get_config("tw-taifex-futures-options-chip") is None
+    assert schedules.get_schedule("tw-taifex-futures-options-chip") is None
+
+
+@pytest.mark.parametrize(
+    ("custom_id", "provider_name", "dataset"),
+    [
+        ("tw-finmind-unapproved-custom", "FinMind", "tw_broker_top"),
+        ("tw-taifex-unapproved-custom", "TAIFEX", "taifex_ssf_contracts"),
+    ],
+)
+def test_require_connector_approved_does_not_infer_approval_from_provider_name(
+    tmp_path: Path, custom_id: str, provider_name: str, dataset: str,
+) -> None:
+    reconciler, connectors, schedules = _reconciler(tmp_path)
+    assert custom_id not in reconciler.provider_factories
+    unapproved = SourceConnector(
+        connector_id=custom_id,
+        source_type="market",
+        provider=provider_name,
+        license_scope="vendor_research",
+        metadata={"source_class": "research_grade"},
+    )
+    connectors.upsert_config(
+        unapproved,
+        {"mode": "static_records", "records": [], "allow_empty": True, "empty_reason": "test"},
+    )
+    result = reconciler.reconcile_persona(_persona(connector_candidates=[custom_id], dataset=dataset))
+    assert result.summary["conflicts"] == 1
+    assert result.actions[0].connector_action == "policy_gate_failed"
+    assert result.actions[0].details["failed_policy_gates"] == ["require_connector_approved"]
+    assert schedules.get_schedule(custom_id) is None
+
+
+def test_finmind_broker_requirement_skips_when_token_is_not_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FINMIND_API_TOKEN", raising=False)
+    reconciler, connectors, schedules = _reconciler(tmp_path)
+    result = reconciler.reconcile_persona(
+        _persona(connector_candidates=["tw-finmind-broker-daily-report"], dataset="tw_broker_top")
+    )
+    assert result.summary["skipped"] == 1
+    assert result.actions[0].connector_action == "finmind_credential_not_configured"
+    assert connectors.get_config("tw-finmind-broker-daily-report") is None
+    assert schedules.get_schedule("tw-finmind-broker-daily-report") is None

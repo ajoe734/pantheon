@@ -1,0 +1,15 @@
+{
+  "task": "PAPER-DECISION-MARK-SESSION-OPEN-REVERT-20261210",
+  "action": "git revert -m 1 200e5f472 (#8666); evidence file of #8666 kept; #8660 untouched",
+  "operator_agreement": "2026-12-10T16:41:33Z (5724fc3b conversation)",
+  "reason": "hosted 2026-12-10T01:16Z: 12-09 member book rows had no open source; paper_signal_producer deferred settle replaces market_data, dropping open/open_source",
+  "files_changed": 5,
+  "diff": "16 insertions, 279 deletions",
+  "grep_removed_symbols_in_services_execution": "no matches",
+  "tests": {
+    "targeted": "test_paper_signal_producer, test_member_virtual_book, test_paper_runtime, test_current_artifact_signal, test_portfolio_envelope_parity: 462 passed, 139 subtests (vectorbt installed in /tmp/pantheon-research-venv-20261208, parity test passed)",
+    "full_research": "python -m pytest -q -n 10 services/research: 1 failed, 1540 passed, 117 skipped in 505s",
+    "full_research_failure": "test_persona_cycle_demand_integration.py::test_risk_oppose_becomes_operator_decision_and_never_admits (receipt operator_decision status read_failed); operator-decision queue/persona path, touches no file in this revert; not compared against a plain-dev run"
+  },
+  "acceptance_8": "pending coordinator read-only check after first settled session post-deploy"
+}

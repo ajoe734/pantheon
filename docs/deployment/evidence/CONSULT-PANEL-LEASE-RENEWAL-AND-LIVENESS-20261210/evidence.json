@@ -1,0 +1,30 @@
+{
+  "task": "CONSULT-PANEL-LEASE-RENEWAL-AND-LIVENESS-20261210",
+  "status": "implemented_not_merged_not_deployed",
+  "hosted_acceptance": "not done; coordinator-owned after a release containing this task (acceptance 9)",
+  "changes": {
+    "shared_wait": "workflow_executor._await_with_lease: renews at most every lease_seconds/3, always joins the call; used by panel ensure, panel case file, panel contribution, single-provider contribution, meeting ensure/obtain (the old _provider_call loop and the two inline panel loops are replaced) and the dead-letter ensure probe (no lease, liveness only). A stale renewal raises StaleWorkflowClaim from the wait, the call is joined, nothing is saved.",
+    "stuck_call_rule": "after 2 x timeout_seconds (replay read + POST) a still-running provider call stops renewing and refreshing (the call is still joined) so a hung executor ages out; the case-file composition has no budget (each owner read is bounded by its own urllib timeout)",
+    "liveness": "run_tick(progress=...) installs a refresh callback used from the executor thread only: on every lease renewal, before each claim_next, between dead-letter rows/probes. main() writes the last ended tick's record unchanged plus progress_at and tick_in_progress=true; status and last_success_at are never advanced by a refresh; the tick-end write is unchanged. No background thread."
+  },
+  "liveness_gap": {
+    "longest_gap_between_refreshes_healthy_tick_seconds": 45,
+    "formula": "lease_seconds / 3 (poll, 40 s at lease 120) + 5 s refresh throttle (_PROGRESS_MIN_INTERVAL_SECONDS); limit is 90 s",
+    "bound": "the poll interval inside the shared wait, and a renewal/claim/probe boundary between every non-wrapped step. A non-wrapped API call (_api_get/_api_post, timeout_seconds 180 s) that itself hangs longer than ~45 s of the 90 s margin makes the container unhealthy by design (stuck executor must turn unhealthy); healthy calls return in well under that",
+    "defaults_unchanged": "lease 120 s, timeout 180 s, health age limit 90 s and docker-compose.yml are not changed"
+  },
+  "loop_truth": {
+    "finding": "services/loop-control/projector.py _controller_status reports 'degraded: controller lease expired' when lease_expires_at <= now, so an expired loop lease during a long tick is NOT harmless",
+    "resolution": "the same progress refresh also calls LoopControllerWriter.record_heartbeat(loop_id) (liveness-only; writer.py does not set success/tick for non-Loop12) which renews the lease (interval + timeout + 1 = 196 s at defaults) at the refresh cadence, so the lease is covered for any tick length while the executor is alive"
+  },
+  "runtime_budget": {
+    "health_file_writes_per_minute": "idle tick: 1 per 15 s interval (unchanged, 4/min); long provider call: about 1.5/min (one per 40 s renewal); worst case 12/min (5 s throttle)",
+    "loop_heartbeat_writes_per_minute": "same as the refresh, at most 12/min worst case, 0 when DATABASE_URL is unset",
+    "added": "no new file, table, job or setting; the same workflow-health.json and loop_control row"
+  },
+  "tests": {
+    "services/consultation/tests/test_panel_lease_renewal.py": "panel saves a 146 s answer against a 120 s lease on the first attempt with one provider call (fails on the old code); stale renewal stops the claim and saves nothing; tick with three 150 s calls keeps gaps <= 90 s on a fake clock and never advances status/last_success_at; call hanging past its budget stops refreshing",
+    "scripts/test_consultation_healthcheck_contract.py": "exact compose command: progress record healthy at age 60 s and unhealthy at 120 s",
+    "suite": "scripts/test_consultation_healthcheck_contract.py + services/consultation: 620 passed, 18 skipped; existing meeting renewal test unchanged and passing; no test weakened or deleted"
+  }
+}

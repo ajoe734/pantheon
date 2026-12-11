@@ -1,0 +1,14 @@
+{
+  "schema_version": "pantheon.agora.viz-v22-hosted-evidence.v1",
+  "status": "pending",
+  "reason": "Runner and workflow delivered but NOT executed against the hosted pair: sandboxed fleet workers hold no DEV_BFF_DEV_LOGIN_* / DEV_DEPLOY_SSH_* secrets. Dispatch .github/workflows/agora-viz-v23-hosted-proof.yml (environment: dev) to produce the real evidence.json artifact. Acceptance is NOT claimed.",
+  "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"},
+  "runner": "scripts/run_agora_viz_v23_hosted_proof.py",
+  "workflow": ".github/workflows/agora-viz-v23-hosted-proof.yml",
+  "validated_by": "scripts/verify_agora_viz_v22_hosted_acceptance.py",
+  "inputs_required_for_acceptance": [
+    "fixtures.json: widget_payload, template_payload, vega_widget_payload, plugin_widget_payload, workspace_ids.peer, plugin_widget_ids, probes[] for Data V2/PIT/Factor/Vega/Plugin D1/contract keys, writer_budget_sql, hosted_active_users",
+    "static-evidence.json: merged.pull_requests, retirement_ledger, strategy_lenses"
+  ],
+  "fail_closed": "keys without a live probe are written false and listed in unproven_keys; the run exits 1 until every key is observed."
+}

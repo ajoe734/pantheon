@@ -1,0 +1,84 @@
+{
+  "task_id": "SEARCH-HYBRID-SEMANTIC-HNSW-INDEX-SCAN-20261208",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "recorded_utc": "2026-12-08",
+  "register_class": "RC2 case-file package: 'Case-file evidence asks Search for source types it does not index' (acceptance blocker of CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207 #8552 and PROBE-CASE-FILE-RESEARCH-FIXED-INSTANT-20261207 #8567)",
+  "merge_target": "dev",
+  "base_sha": "e74042124c74c4ef6f7f942777e21c54c969164e",
+  "delivery_states": {
+    "source": "implemented_and_locally_verified",
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "independent_review": "Pending assigned independent reviewer Claude exact-head decision in canonical TaskStore."
+  },
+  "change": {
+    "services/search/pg_retrieval.py": [
+      "Semantic mode raw_sem CTE and hybrid mode semantic_raw CTE now ORDER BY (embedding <=> %(query_vector)s::vector) ASC alone (removing the secondary updated_at DESC inside the candidate CTE so idx_search_retrieval_embedding HNSW index is eligible).",
+      "Post-LIMIT tie-breaks remain intact: semantic mode preserves ROW_NUMBER() OVER (ORDER BY sem_score DESC, updated_at DESC) AS sem_rank plus explicit outer ORDER BY sem_score DESC, updated_at DESC (ensuring exact distance order even under relaxed_order); hybrid mode preserves semantic ROW_NUMBER() OVER (ORDER BY sem_score DESC) AS sem_rank and final ORDER BY f.raw_rrf DESC, p.updated_at DESC.",
+      "For mode in ('semantic', 'hybrid'), the query transaction issues transaction-local settings before executing the query: SET LOCAL hnsw.iterative_scan = relaxed_order, SET LOCAL hnsw.ef_search = min(1000, max(40, candidate_limit_or_top_k)), SET LOCAL enable_sort = off, and SET LOCAL jit = off.",
+      "Why enable_sort=off and jit=off are required alongside removing updated_at DESC: testing on real PostgreSQL 16 + pgvector 0.8.0 at hosted scale (18,815 rows, both 25 MB and simulated 800 MB heap) proved that the byte-identical eligibility WHERE clause (~18 predicates including cardinality(role_scope) = 0, entitlement_tags, and _test_origin_sql_predicate() SubPlans) collapses PostgreSQL's row estimate to rows=1 (< LIMIT), causing PostgreSQL to still pick Seq Scan + Sort or Bitmap Heap Scan (idx_search_retrieval_tenant) + Sort over all 18,815 vectors unless sort-based full-table alternatives are deprioritized; jit=off prevents the synthetic disabled-sort cost on small outer sorts from triggering LLVM JIT compilation. All four GUCs have context=user and succeed under SET ROLE pantheon_retrieval."
+    ],
+    "services/search/tests/test_pg_retrieval.py": [
+      "Added TestPostgresRetrievalBackend.test_semantic_and_hybrid_candidate_plans_use_hnsw_index verifying via live pgvector EXPLAIN (with zero test-only planner overrides) that filtered semantic and hybrid candidate queries use Index Scan using idx_search_retrieval_embedding.",
+      "Added TestPostgresRetrievalBackend.test_filtered_minority_eligible_query_returns_top_k_in_distance_order with 120 closer ineligible rows (exceeding ef_search=40 and hybrid candidate_limit=60) and 6 farther eligible rows in an isolated tenant (cleaned up in finally), verifying both semantic and hybrid return exact top_k=5 eligible rows in strict ascending distance order.",
+      "Added database-free TestSemanticCandidateHnswQueryShape verifying distance-only candidate ORDER BY, preserved post-LIMIT tie-breaks, transaction-local HNSW/planner SET LOCAL ordering across limits (including 1000 cap and untouched keyword/full_text modes), and byte-identical WHERE eligibility predicates."
+    ],
+    "untouched": [
+      "WHERE clause eligibility predicates (tenant, access, license, entitlement, sensitivity, persona, workspace, role, capital_pool, source_type, asset_class, strategy_id, event_time, available_time, test-origin) remain byte-identical",
+      "lexical_raw and keyword/full_text branches",
+      "services/knowledge/case_file.py (8 s case-file bound)",
+      "statement_timeout=10000 in PostgresRetrievalBackend._get_connection"
+    ]
+  },
+  "runtime_budget": {
+    "new_recurring_job": false,
+    "new_emitter": false,
+    "new_persistent_writer": false,
+    "storage_manifest_change_required": false,
+    "retrieval_query_log_impact": "None; retrieval_query_log rows unchanged in count and size; query path only."
+  },
+  "acceptance_mapping": {
+    "1_defect": "Addresses hosted dev 2026-12-08 search_gateway:owner_timeout:8s / statement_timeout on post-#8552 case-file hybrid queries.",
+    "2_cause": "Verified on real PostgreSQL 16 + pgvector 0.8.0 (18,815 rows): old ORDER BY (embedding <=> ...) ASC, updated_at DESC cannot use idx_search_retrieval_embedding even with enable_sort=off, scanning 18,815 rows (126,569 buffers, 251.7 ms locally); distance-only ORDER BY with transaction-local HNSW iterative scan + enable_sort=off + jit=off switches semantic_raw to Index Scan using idx_search_retrieval_embedding (554 buffers, 1.48 ms locally — 170x faster, 228x fewer buffers).",
+    "3_change": "Both raw_sem and semantic_raw order by distance alone; post-LIMIT tie-breaks preserved; SET LOCAL hnsw.iterative_scan = relaxed_order and hnsw.ef_search >= candidate_limit (capped at 1000) plus enable_sort=off and jit=off issued in transaction for semantic/hybrid only; WHERE clause, lexical branch, case_file.py 8s bound, and 10s statement_timeout untouched.",
+    "4_tests": "All required pgvector DB and database-free tests added in services/search/tests/test_pg_retrieval.py and verified against both exact pgvector 0.8.0 and localhost:25432 (pgvector 1.0.0, 6,000 rows), plus existing services/search test suites.",
+    "5_runtime_budget": "None (query path only; no job, emitter, or persistent writer).",
+    "6_delivery": "Pending merge to dev, hosted dev Root deployment, post-deploy weekday persona cycle latency < 3000 ms with non-test search_excerpt (read-only by persona-loop owner 77b586b6), and probe:case-file-research-evidence exit 0."
+  },
+  "validation": [
+    {
+      "batch": "database-free-unit-tests-pg-retrieval",
+      "command": ".venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_pg_retrieval.py",
+      "exit_status": 0,
+      "result": "3 passed, 9 skipped (DB-only tests executed in real pgvector containers below), 0 failed in 1.05s"
+    },
+    {
+      "batch": "real-pgvector-0.8.0-pg16-full-suite-and-negative-controls",
+      "command": "pgvector/pgvector:0.8.0-pg16 + pantheon-search-r2-test:local (offline intfloat/multilingual-e5-large + jieba + dict.txt.big): python3 -m unittest -v services.search.tests.test_pg_retrieval + negative controls",
+      "exit_status": 0,
+      "result": "Ran 12 tests in 6.261s OK (12 passed, 0 skipped, 0 failed); pgvector_version=0.8.0; OLD_PLAN_USES_HNSW=False; ITERATIVE_OFF_ROWS=0 (confirming iterative_scan=off starves the 6 eligible rows behind 120 closer ineligible rows while relaxed_order returns all 5 in exact distance order)"
+    },
+    {
+      "batch": "localhost-25432-pgvector-1.0.0-6000-rows-full-suite",
+      "command": "pantheon-search-r2-test:local --network host against 127.0.0.1:25432/pantheon_search: python3 -m unittest -v services.search.tests.test_pg_retrieval",
+      "exit_status": 0,
+      "result": "Ran 12 tests in 7.289s OK (12 passed, 0 skipped, 0 failed)"
+    },
+    {
+      "batch": "hosted-scale-18815-row-pgvector-0.8.0-explain-analyze",
+      "command": "pgvector/pgvector:0.8.0-pg16 (18,815 rows, tenant-dev, collector_public_web): EXPLAIN (ANALYZE, BUFFERS) hybrid & semantic comparison",
+      "exit_status": 0,
+      "result": "semantic_raw improved from Seq Scan + Sort (126,569 buffers, 251.7 ms) to Index Scan using idx_search_retrieval_embedding (554 buffers, 1.48 ms); hybrid total improved from 270.5 ms / 127,823 buffers to 31.2 ms / 2,827 buffers; simulated 800 MB heap confirmed HNSW=False without enable_sort=off and HNSW=True with enable_sort=off + jit=off."
+    },
+    {
+      "batch": "existing-services-search-test-suites",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/ --ignore=services/search/tests/test_qdrant_backend.py --ignore=services/search/tests/test_zh_segmentation.py && .venv-pantheon/bin/python3 -m pytest -q services/search/test_index_pipeline.py services/search/test_index_scheduler_worker.py services/search/test_postgres_store.py services/search/test_retriever_mixed_tz_sort.py + zh_segmentation check in pantheon-search-r2-test:local",
+      "exit_status": 0,
+      "result": "269 passed, 29 skipped, 4 subtests passed in 66.05s + 58 passed, 2 skipped in 6.08s + ZH_SEGMENTATION_CHECKS_OK; 0 failed"
+    }
+  ],
+  "residual_findings": [],
+  "no_vm_ssh_or_operator_keys": true
+}

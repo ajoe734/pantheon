@@ -40,7 +40,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from services.persona.pool_publish_port import PoolPublishPort
+from services.persona.pool_publish_port import OPERATOR_APPROVED, OPERATOR_CLOSED, PoolPublishPort
 
 DECISIONS = ("open_demand", "admit_trial", "reweight", "remove", "propose_mutate", "propose_widen", "no_action")
 MEASURE_BY_REASON = {"low_risk_budget_utilisation": "gross_utilisation",
@@ -49,6 +49,24 @@ MEASURE_BY_REASON = {"low_risk_budget_utilisation": "gross_utilisation",
 TRIED_OUTCOMES = ("admission_refused", "removed")
 WIDEN_AFTER_TRIED_FAMILIES = 3
 TRIAL_REVIEW_DAYS = 20
+
+
+def dataset_ids(items: Any, reasons: list[str] | None = None) -> set[str]:
+    """Normalise string or mapping dataset items to dataset ids; skip (and name) items without one."""
+    if isinstance(items, (str, Mapping)):
+        items = [items]
+    out: set[str] = set()
+    try:
+        seq = list(items or [])
+    except TypeError:
+        seq = []
+    for i, item in enumerate(seq):
+        ident = item.get("dataset") if isinstance(item, Mapping) else item
+        if isinstance(ident, str) and ident.strip():
+            out.add(ident.strip())
+        elif reasons is not None:
+            reasons.append(f"dataset_id_missing:item_{i}")
+    return out
 
 
 def _now() -> str:
@@ -103,6 +121,7 @@ def decide(*, pool, health, open_demands, candidates, tried, now_day) -> dict[st
 class PoolAutonomyCycle:
     def __init__(self, ports: Any, *, now: Callable[[], str] = _now) -> None:
         self.ports, self.now = ports, now
+        self._step = "observe"
 
     def run(self, persona: Mapping[str, Any], observe: Mapping[str, Any], packet_id: str) -> dict[str, Any]:
         """Run one cycle. Never raises: a failure is recorded so other personas continue."""
@@ -111,10 +130,13 @@ class PoolAutonomyCycle:
         pool = observe.get("pool")
         if not pool or "strategy_pool" in observe.get("unavailable", []):
             return {**base, "status": "skipped", "reason": "no_strategy_pool"}
+        self._step = "observe"
         try:
             return {**base, **self._run(persona, observe, pool, packet_id)}
         except Exception as exc:  # noqa: BLE001 - isolation between personas
-            return {**base, "status": "failed", "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            step = self._step
+            return {**base, "status": "failed", "step": step,
+                    "reason": f"{step}: {type(exc).__name__}: {str(exc)[:200]}"}
 
     def _run(self, persona, observe, pool, packet_id) -> dict[str, Any]:
         ports, pid = self.ports, persona["persona_id"]
@@ -141,16 +163,21 @@ class PoolAutonomyCycle:
                   "short_measures": short_measures(pool, health), "open_demands": [d["demand_id"] for d in demands if d["status"] == "open"],
                   "candidate_count": len(candidates), "tried_families": tried}
         # Decide
+        self._step = "decide"
         decision = decide(pool=pool, health=health, open_demands=demands,
                           candidates=[c for c in candidates if not c.get("family") or str(c["family"]).lower() not in failed_families],
                           tried=tried, now_day=self.now())
         # Act
+        self._step = "act"
         receipts, learned = self._act(persona, pool, observe, health, decision, tried, packet_id)
         # Discovery: each open demand drives the existing persona strategy discovery (design 6.6)
+        self._step = "discover"
         discovery = self._discover(persona, pool)
         # Publish: every applied pool version that changes what runs goes through the owner chain (R6).
+        self._step = "publish"
         publication = self._publish(persona, packet_id)
         # Learn
+        self._step = "learn"
         self._learn(persona, learned, packet_id, memory_errors)
         learned = pre_learned + learned
         return {"status": "completed", "observe": {"pool_version": pool["pool_version"], "members": len(pool["members"]),
@@ -158,7 +185,7 @@ class PoolAutonomyCycle:
                 "decide": {k: v for k, v in decision.items() if k not in ("candidate", "member")}
                          | ({"candidate_ref": decision["candidate"]["artifact_ref"]} if "candidate" in decision else {}),
                 "act": {"receipts": receipts, "paper_only": True, "discovery": discovery, "publication": publication}, "learn": {"memory_entries": [e["outcome"] for e in learned], "memory_write_errors": memory_errors,
-                "tried_families": sorted({e["family"] for e in learned if e.get("family") and e["outcome"] in TRIED_OUTCOMES})}}
+                "tried_families": sorted({str(e["family"]) for e in learned if e.get("family") and e["outcome"] in TRIED_OUTCOMES})}}
 
     def _discover(self, persona, pool) -> list[dict[str, Any]]:
         """Run discovery for every open demand; one demand's failure never stops the others.
@@ -307,8 +334,8 @@ class PoolAutonomyCycle:
                 "envelope_artifact_id": receipt.get("envelope_artifact_id"),
                 "deployment_plan_id": receipt.get("deployment_plan_id"), "note": receipt.get("note")}
 
-    OPERATOR_APPROVED = ("approved", "executed")
-    OPERATOR_CLOSED = ("rejected", "canceled", "cancelled", "superseded")
+    OPERATOR_APPROVED = OPERATOR_APPROVED
+    OPERATOR_CLOSED = OPERATOR_CLOSED
 
     def _publication_operator_gate(self, persona, pool, consult) -> dict[str, Any] | None:
         """An escalated envelope publication waits for, and then follows, the operator's decision.
@@ -378,19 +405,55 @@ class PoolAutonomyCycle:
                                    "artifact_ref": cand["artifact_ref"],
                                    "detail": f"risk consultation {state}: {consult.get('request_id')}"})
         elif state == "operator":
-            receipt = {**base, **ids, "status": "operator_decision_required", "reason": consult["reason"]}
-            try:
-                receipt["operator_decision"] = ports.queue_operator_decision(persona, pool, cand, consult)
-            except Exception as exc:  # noqa: BLE001 - still never auto-admitted
-                receipt["queue_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
-            out["receipts"].append(receipt)
-            out["learned"].append({"outcome": "admission_operator_decision", "family": cand.get("family"),
-                                   "artifact_ref": cand["artifact_ref"], "detail": consult["reason"]})
+            self._trial_operator_gate(persona, pool, cand, consult, base, ids, out)
         elif state == "verified":
             out["memo_id"], out["pool_version"] = consult["memo_id"], consult["pool_version"]
         else:
             out["receipts"].append({**base, **ids, "status": "not_attempted", "reason": "consultation_state_unknown:" + str(state)})
         return out
+
+    def _trial_operator_gate(self, persona, pool, cand, consult, base, ids, out) -> None:
+        """An escalated trial admission waits for, and then follows, the operator's decision.
+
+        Same read and binding check as the publication gate (``read_operator_decision``). Approved or
+        executed -> ``out['operator_decision_id']`` (the caller admits); closed -> ``operator_rejected``,
+        nothing queued again; absent -> queued once; anything else, or unreadable -> held.
+        """
+        ports = self.ports
+        receipt = {**base, **ids, "status": "operator_decision_required", "reason": consult["reason"]}
+        learn = {"outcome": "admission_operator_decision", "family": cand.get("family"),
+                 "artifact_ref": cand["artifact_ref"], "detail": consult["reason"]}
+        try:
+            decision = ports.trial_admission_operator_decision(persona, cand, consult) \
+                if hasattr(ports, "trial_admission_operator_decision") else None
+        except Exception as exc:  # noqa: BLE001 - an unreadable decision is never an approval
+            receipt["operator_decision"] = {"status": "read_failed", "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+            out["receipts"].append(receipt)
+            out["learned"].append(learn)
+            return
+        if decision is None:
+            try:
+                receipt["operator_decision"] = ports.queue_operator_decision(persona, pool, cand, consult)
+            except Exception as exc:  # noqa: BLE001 - still never auto-admitted
+                receipt["queue_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+            out["receipts"].append(receipt)
+            out["learned"].append(learn)
+            return
+        state = decision["decision_state"]
+        if state in self.OPERATOR_APPROVED:
+            out["operator_decision_id"], out["pool_version"] = decision["decision_id"], consult.get("pool_version")
+            return
+        if state in self.OPERATOR_CLOSED:
+            receipt.update(status="operator_rejected", reason=decision.get("note") or "operator_" + state,
+                           operator_decision={"decision_id": decision["decision_id"], "status": state,
+                                              "actor_id": decision.get("actor_id")})
+            out["learned"].append({**learn, "outcome": "admission_operator_rejected",
+                                   "detail": receipt["reason"]})
+        else:
+            receipt["operator_decision"] = {"decision_id": decision["decision_id"], "status": "awaiting_operator",
+                                            "decision_state": state}
+            out["learned"].append(learn)
+        out["receipts"].append(receipt)
 
     def _act(self, persona, pool, observe, health, decision, tried, packet_id):
         ports, kind = self.ports, decision["kind"]
@@ -398,17 +461,18 @@ class PoolAutonomyCycle:
         learned: list[dict[str, Any]] = []
         if kind == "open_demand":
             body = {"persona_id": persona["persona_id"], "mandate": persona.get("mandate") or persona.get("name") or persona["persona_id"],
-                    "missing_datasets": ports.missing_datasets(persona, pool), "tried_families": tried,
+                    "missing_datasets": sorted({str(d) for d in ports.missing_datasets(persona, pool)}), "tried_families": tried,
                     "short_measure": decision["short_measure"], "pool_version": pool["pool_version"],
                     "evidence_ref": f"ooda://{packet_id}"}
             result = ports.open_demand(persona, body)
-            receipts.append({"route": "research:persona-demands", "demand_id": result["demand_id"], "created": result.get("created", True)})
+            receipts.append({"route": "research:persona-demands", "demand_id": result["demand_id"], "created": result.get("created", True),
+                             **({"reasons": list(skipped)} if (skipped := getattr(ports, "last_missing_reasons", None)) else {})})
         elif kind == "admit_trial":
             cand = decision["candidate"]
             gate = self._consult_gate(persona, pool, cand, packet_id)
             receipts.extend(gate["receipts"])
             learned.extend(gate["learned"])
-            if not gate.get("memo_id"):
+            if not gate.get("memo_id") and not gate.get("operator_decision_id"):
                 return receipts, learned
             try:
                 dataset = ports.admission_dataset(persona, cand)
@@ -425,7 +489,9 @@ class PoolAutonomyCycle:
                 return receipts, learned
             result = ports.decide_pool(persona, {
                 "expected_version": pool["pool_version"], "execution_context": "paper", "action": "admit",
-                "initiated_by": "persona", "consultation_memo_id": gate["memo_id"],
+                "initiated_by": "persona",
+                **({"consultation_memo_id": gate["memo_id"]} if gate.get("memo_id")
+                   else {"operator_decision_id": gate["operator_decision_id"]}),
                 "consultation_pool_version": gate["pool_version"],
                 "candidate": {"artifact_ref": cand["artifact_ref"], "checksum": cand["checksum"],
                               **({"demand_ref": cand["demand_ref"]} if cand.get("demand_ref") else {})},
@@ -433,7 +499,9 @@ class PoolAutonomyCycle:
                 "observations": observe.get("observations", []), "dataset": dataset})
             status = (result.get("decision") or {}).get("status")
             receipts.append({"route": "persona:strategy-pool/decisions", "action": "admit", "status": status,
-                             "consultation_memo_id": gate["memo_id"], "pool_version": result.get("pool_version"), "reasons": (result.get("decision") or {}).get("reasons", [])})
+                             **({"consultation_memo_id": gate["memo_id"]} if gate.get("memo_id")
+                                else {"operator_decision_id": gate["operator_decision_id"]}),
+                             "pool_version": result.get("pool_version"), "reasons": (result.get("decision") or {}).get("reasons", [])})
             learned.append({"outcome": "admitted" if status == "applied" else "admission_refused",
                             "family": cand.get("family"), "artifact_ref": cand["artifact_ref"],
                             "detail": "; ".join((result.get("decision") or {}).get("reasons", []))})
@@ -900,11 +968,19 @@ class HttpPoolCyclePorts(PoolPublishPort):
             return None
 
     def missing_datasets(self, persona, pool):
-        have = set()
+        """Required dataset ids not provided by a live member. Never raises on item shape.
+
+        Items may be strings or mappings carrying ``dataset``; an item without an id is skipped
+        and named in ``self.last_missing_reasons``.
+        """
+        reasons: list[str] = []
+        have: set[str] = set()
         for m in pool["members"]:
             if m["stage"] != "removed":
-                have |= set(((self._entry(persona, m["artifact_ref"]).get("metadata") or {}).get("data_sources")) or [])
-        return sorted(set(persona.get("required_data_sources") or []) - have)
+                have |= dataset_ids((self._entry(persona, m["artifact_ref"]).get("metadata") or {}).get("data_sources"), reasons)
+        required = dataset_ids(persona.get("required_data_sources"), reasons)
+        self.last_missing_reasons = sorted(set(reasons))
+        return sorted(required - have)
 
     def admission_dataset(self, persona, candidate):
         if self.dataset_loader is None:
@@ -983,10 +1059,9 @@ class HttpPoolCyclePorts(PoolPublishPort):
 
     def queue_operator_decision(self, persona, pool, cand, consult):
         """Turn the admission into an operator decision through the existing governance queue (evolution proposals)."""
-        decision_id = "trial-admission-op-" + hashlib.sha256(
-            f"{consult['decision_id']}|{consult['reason']}".encode()).hexdigest()[:24]
+        decision_id = self.trial_admission_operator_decision_id(consult)
         body = {"decision_id": decision_id, "tenant_id": persona["tenant_id"], "target_type": "persona",
-                "target_id": persona["persona_id"], "target_version": str(pool["pool_version"]),
+                "target_id": persona["persona_id"], "target_version": str(consult.get("pool_version") or pool["pool_version"]),
                 "action_type": "flag_for_review", "created_by_id": "persona-svc", "created_by_role": "evolution_controller",
                 "persona_id": persona["persona_id"],
                 "rationale": f"Paper trial admission of {cand['artifact_ref']} needs an operator decision: {consult['reason']}",

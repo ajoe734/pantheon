@@ -1,0 +1,134 @@
+Command: timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_ptj_004_trade_journal.py services/control-plane/bff/test_trade_journal_owner_reads.py services/memory/test_lesson_governance_api.py
+Exit: 0
+........................................................................ [ 86%]
+...........                                                              [100%]
+=============================== warnings summary ===============================
+../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+services/control-plane/bff/test_trade_journal_owner_reads.py::test_shipped_browser_decisions_actual_memory_and_restart
+services/control-plane/bff/test_trade_journal_owner_reads.py::test_shipped_browser_decisions_actual_memory_and_restart
+  /tmp/pantheon-worker-worktrees/pantheon/bff-trade-lesson-decision-actions-20261203/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+83 passed, 3 warnings in 47.67s
+
+Offline probe cases: successful original-set join, mismatched state rejected, missing session exits 77.
+{
+  "at": "2026-12-03T17:28:01.793165+00:00",
+  "method": "GET only",
+  "rows": [
+    {
+      "persona_id": "persona-6507750312870d03a241",
+      "original_candidates": 5,
+      "candidates": [
+        {
+          "candidate_id": "persona-6507750312870d03a241-0",
+          "review_state": "proposed",
+          "receipt_present": false
+        },
+        {
+          "candidate_id": "persona-6507750312870d03a241-1",
+          "review_state": "proposed",
+          "receipt_present": false
+        },
+        {
+          "candidate_id": "persona-6507750312870d03a241-2",
+          "review_state": "proposed",
+          "receipt_present": false
+        },
+        {
+          "candidate_id": "persona-6507750312870d03a241-3",
+          "review_state": "proposed",
+          "receipt_present": false
+        },
+        {
+          "candidate_id": "persona-6507750312870d03a241-4",
+          "review_state": "proposed",
+          "receipt_present": false
+        }
+      ]
+    },
+    {
+      "persona_id": "persona-2448c7053e33ea48da47",
+      "original_candidates": 4,
+      "candidates": [
+        {
+          "candidate_id": "persona-2448c7053e33ea48da47-0",
+          "review_state": "proposed",
+          "receipt_present": false
+        },
+        {
+          "candidate_id": "persona-2448c7053e33ea48da47-1",
+          "review_state": "proposed",
+          "receipt_present": false
+        },
+        {
+          "candidate_id": "persona-2448c7053e33ea48da47-2",
+          "review_state": "proposed",
+          "receipt_present": false
+        },
+        {
+          "candidate_id": "persona-2448c7053e33ea48da47-3",
+          "review_state": "proposed",
+          "receipt_present": false
+        }
+      ]
+    }
+  ],
+  "status": "passed",
+  "release": {
+    "frontend_sha": "fixture-fe",
+    "expected_bff": "fixture-bff",
+    "served_bff": "fixture-bff",
+    "root_run": null
+  }
+}
+{
+  "at": "2026-12-03T17:28:01.793672+00:00",
+  "method": "GET only",
+  "rows": [],
+  "status": "failed",
+  "release": {
+    "frontend_sha": "fixture-fe",
+    "expected_bff": "fixture-bff",
+    "served_bff": "fixture-bff",
+    "root_run": null
+  },
+  "reason": "candidate state differs from Memory"
+}
+{
+  "at": "2026-12-03T17:28:01.793950+00:00",
+  "method": "GET only",
+  "rows": [],
+  "status": "not_run",
+  "release": {
+    "frontend_sha": "fixture-fe",
+    "expected_bff": "fixture-bff",
+    "served_bff": "fixture-bff",
+    "root_run": null
+  },
+  "reason": "legitimate_operator_session_not_supplied"
+}
+OFFLINE_PROBE_CASES_PASSED
+
+Command: timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py
+Exit: 0
+First attempt: timeout 60, exit 124, not passed. Final bounded retry follows:
+.................................................................s...... [ 40%]
+........................................................................ [ 80%]
+....................................                                     [100%]
+=============================== warnings summary ===============================
+services/research/strategy_spec/normalizer.py:21
+services/research/strategy_spec/normalizer.py:21
+  /tmp/pantheon-worker-worktrees/pantheon/bff-trade-lesson-decision-actions-20261203/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+179 passed, 1 skipped, 3 warnings in 91.97s (0:01:31)

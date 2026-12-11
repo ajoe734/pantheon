@@ -769,3 +769,395 @@ def test_inactive_canonical_object_is_not_treated_as_missing(tmp_path):
         again = pipeline.run(triggered_by="scheduled_refresh")
         assert again.incremental_count == 0
     assert len(backend.indexed_batches) == 1
+
+
+def test_index_record_projects_upstream_test_origin_and_entitlement_tags_and_clears_on_correction():
+    from services.search.filters import INDEX_TEST_ORIGIN_METADATA_KEY
+    from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+
+    repo = InMemoryEvidenceRepository()
+    src = SourceRecord(
+        source_id="src-up-1",
+        connector_id="conn-ordinary",
+        source_type="paper",
+        title="Deployed E2E wording discussion",
+        content_ref="note://research/up-1",
+        metadata={"tenant_id": "tenant-x"},
+    )
+    item = EvidenceItem(
+        evidence_item_id="evi-up-1",
+        source_id=src.source_id,
+        item_type="text_chunk",
+        content_ref="note://research/up-1",
+        citation_label="cite-up-1",
+        body="Meaningful wording resembling test run_token without test provenance.",
+        metadata={"tenant_id": "tenant-x", "e2e_run_token": "tok-item-only"},
+    )
+    bundle = EvidenceBundle(
+        evidence_bundle_id="evb-up-1",
+        source_ids=[src.source_id],
+        evidence_item_ids=[item.evidence_item_id],
+        summary="Bundle",
+        citation_refs=[item.citation_label],
+        confidence=1.0,
+        license_scope="collector_public_web",
+        access_scope=["research"],
+        created_by="source-ingest",
+        entitlement_tags=["paper-research"],
+        metadata={"tenant_id": "tenant-x"},
+    )
+    ko = KnowledgeObject(
+        knowledge_object_id="ko-up-1",
+        source_id=src.source_id,
+        evidence_item_id=item.evidence_item_id,
+        evidence_bundle_id=bundle.evidence_bundle_id,
+        title=src.title,
+        text=item.body,
+        source_type="paper",
+        license_scope="collector_public_web",
+        access_scope=["research"],
+        environment_scope=["paper"],
+        metadata={"tenant_id": "tenant-x"},
+    )
+    repo.add_source_record(src)
+    repo.add_evidence_item(item)
+    repo.add_bundle(bundle)
+    repo.add_knowledge_object(ko)
+
+    # Upstream-only marker on EvidenceItem projects _index_test_origin=True without mutating ko.metadata.
+    rec_marked = _knowledge_object_to_retrieval_record(ko, repo)
+    assert rec_marked.metadata.get(INDEX_TEST_ORIGIN_METADATA_KEY) is True
+    assert rec_marked.metadata.get("entitlement_tags") == ["paper-research"]
+    assert INDEX_TEST_ORIGIN_METADATA_KEY not in ko.metadata
+
+    # When corrected (upstream marker removed), re-indexing clears _index_test_origin.
+    clean_item = EvidenceItem(
+        evidence_item_id="evi-up-1",
+        source_id=src.source_id,
+        item_type="text_chunk",
+        content_ref="note://research/up-1",
+        citation_label="cite-up-1",
+        body=item.body,
+        metadata={"tenant_id": "tenant-x"},
+    )
+    repo.add_evidence_item(clean_item)
+    rec_clean = _knowledge_object_to_retrieval_record(ko, repo)
+    assert INDEX_TEST_ORIGIN_METADATA_KEY not in rec_clean.metadata
+    assert rec_clean.metadata.get("entitlement_tags") == ["paper-research"]
+
+
+def test_incremental_pipeline_refreshes_bundle_and_item_provenance_and_entitlement_drift(tmp_path):
+    """Normal incremental runs detect in-place EvidenceBundle/EvidenceItem provenance and
+    entitlement corrections via indexed_document_eligibility_states without force_full."""
+    from services.knowledge.evidence import EvidenceBundle, EvidenceItem, JsonlEvidenceRepository, KnowledgeObject
+    from services.search.filters import INDEX_TEST_ORIGIN_METADATA_KEY
+    from services.source_ingestion.connectors import SourceRecord
+
+    class _TrackingBackend:
+        def __init__(self) -> None:
+            self.rows: dict[tuple[str, str], Any] = {}
+            self.index_calls: list[list[str]] = []
+
+        def index_documents(self, records):
+            self.index_calls.append([r.id for r in records])
+            for r in records:
+                self.rows[(r.tenant_id, r.id)] = r
+            return len(records)
+
+        def indexed_document_eligibility_states(self, tenant_id: str, document_ids):
+            out = {}
+            for doc_id in document_ids:
+                rec = self.rows.get((tenant_id, doc_id))
+                if rec is None:
+                    continue
+                meta = dict(rec.metadata or {})
+                out[doc_id] = (
+                    bool(rec.is_active),
+                    bool(meta.get(INDEX_TEST_ORIGIN_METADATA_KEY) is True),
+                    tuple(sorted(str(v).strip() for v in (meta.get("entitlement_tags") or ()) if str(v).strip())),
+                    str(rec.license_scope or "internal"),
+                )
+            return out
+
+    repo = JsonlEvidenceRepository(tmp_path / "evidence.jsonl")
+    src = SourceRecord(
+        source_id="src-corr-1",
+        connector_id="conn-ordinary",
+        source_type="paper",
+        title="2330 momentum corrected",
+        content_ref="note://research/corr-1",
+        metadata={"tenant_id": "tenant-c"},
+    )
+    item = EvidenceItem(
+        evidence_item_id="evi-corr-1",
+        source_id=src.source_id,
+        item_type="text_chunk",
+        content_ref="note://research/corr-1",
+        citation_label="cite-corr-1",
+        body="2330 momentum study",
+        metadata={"tenant_id": "tenant-c"},
+    )
+    bundle = EvidenceBundle(
+        evidence_bundle_id="evb-corr-1",
+        source_ids=[src.source_id],
+        evidence_item_ids=[item.evidence_item_id],
+        summary="Bundle",
+        citation_refs=[item.citation_label],
+        confidence=1.0,
+        license_scope="internal",
+        access_scope=["research"],
+        created_by="source-ingest",
+        entitlement_tags=[],
+        metadata={"tenant_id": "tenant-c", "data_origin": "fixture"},
+    )
+    ko = KnowledgeObject(
+        knowledge_object_id="ko-corr-1",
+        source_id=src.source_id,
+        evidence_item_id=item.evidence_item_id,
+        evidence_bundle_id=bundle.evidence_bundle_id,
+        title=src.title,
+        text=item.body,
+        source_type="paper",
+        license_scope="internal",
+        access_scope=["research"],
+        environment_scope=["paper"],
+        metadata={"tenant_id": "tenant-c"},
+        created_at="2026-04-30T01:00:00Z",
+    )
+    repo.add_source_record(src)
+    repo.add_evidence_item(item)
+    repo.add_bundle(bundle)
+    repo.add_knowledge_object(ko)
+
+    backend = _TrackingBackend()
+    pipeline = IncrementalIndexPipeline(repo, _make_pipeline_store(tmp_path), retrieval_backend=backend)
+    first = pipeline.run(triggered_by="initial")
+    assert first.incremental_count == 1
+    assert backend.rows[("tenant-c", "ko-corr-1")].metadata.get(INDEX_TEST_ORIGIN_METADATA_KEY) is True
+
+    # Unchanged run does zero work.
+    noop = pipeline.run(triggered_by="noop")
+    assert noop.incremental_count == 0
+
+    # Remove bundle fixture marker in place WITHOUT changing KO or timestamps.
+    clean_bundle = EvidenceBundle(**{**bundle.to_dict(), "metadata": {"tenant_id": "tenant-c"}})
+    repo.add_bundle(clean_bundle)
+    second = pipeline.run(triggered_by="bundle_corrected")
+    assert second.incremental_count == 1
+    assert INDEX_TEST_ORIGIN_METADATA_KEY not in backend.rows[("tenant-c", "ko-corr-1")].metadata
+
+    # Update bundle entitlement_tags in place -> normal incremental detects and refreshes.
+    ent_bundle = EvidenceBundle(**{**clean_bundle.to_dict(), "entitlement_tags": ["paper-research"]})
+    repo.add_bundle(ent_bundle)
+    third = pipeline.run(triggered_by="entitlement_updated")
+    assert third.incremental_count == 1
+    assert backend.rows[("tenant-c", "ko-corr-1")].metadata.get("entitlement_tags") == ["paper-research"]
+
+    # Add upstream-only item marker later -> normal incremental detects and marks test origin.
+    bad_item = EvidenceItem(**{**item.to_dict(), "metadata": {"tenant_id": "tenant-c", "e2e_run_token": "tok-new"}})
+    repo.add_evidence_item(bad_item)
+    fourth = pipeline.run(triggered_by="item_disallowed")
+    assert fourth.incremental_count == 1
+    assert backend.rows[("tenant-c", "ko-corr-1")].metadata.get(INDEX_TEST_ORIGIN_METADATA_KEY) is True
+
+    # Next unchanged run converges back to 0.
+    converged = pipeline.run(triggered_by="post_converged")
+    assert converged.incremental_count == 0
+
+
+def test_streaming_audit_refreshes_bundle_provenance_drift_within_bounds(tmp_path):
+    """Streaming Phase C rolling audit detects in-place bundle provenance/entitlement changes
+    in bounded pages without forcing a full rebuild."""
+    from services.knowledge.evidence import EvidenceBundle, EvidenceItem, InMemoryEvidenceRepository, KnowledgeObject
+    from services.search.filters import INDEX_TEST_ORIGIN_METADATA_KEY
+    from services.source_ingestion.connectors import SourceRecord
+
+    class _StreamingRepo(InMemoryEvidenceRepository):
+        def fetch_knowledge_object_page(self, after_append_id, limit=None, *, max_append_id=None, touched_since=None):
+            objs = sorted(self.list_knowledge_objects(), key=lambda o: o.knowledge_object_id)
+            rows = [(idx + 1, obj) for idx, obj in enumerate(objs)]
+            out = [
+                (aid, obj)
+                for aid, obj in rows
+                if aid > after_append_id and (max_append_id is None or aid <= max_append_id)
+            ]
+            if touched_since is not None:
+                return []  # simulate KO-only touched_since missing bundle-only in-place edit
+            return out[: (limit or 256)]
+
+        def count_knowledge_objects(self, after_append_id=0, *, max_append_id=None, indexable_only=False):
+            objs = sorted(self.list_knowledge_objects(), key=lambda o: o.knowledge_object_id)
+            return sum(
+                1
+                for idx, _ in enumerate(objs, start=1)
+                if idx > after_append_id and (max_append_id is None or idx <= max_append_id)
+            )
+
+    class _TrackingBackend:
+        def __init__(self) -> None:
+            self.rows: dict[tuple[str, str], Any] = {}
+
+        def index_documents(self, records):
+            for r in records:
+                self.rows[(r.tenant_id, r.id)] = r
+            return len(records)
+
+        def indexed_document_eligibility_states(self, tenant_id: str, document_ids):
+            out = {}
+            for doc_id in document_ids:
+                rec = self.rows.get((tenant_id, doc_id))
+                if rec is None:
+                    continue
+                meta = dict(rec.metadata or {})
+                out[doc_id] = (
+                    bool(rec.is_active),
+                    bool(meta.get(INDEX_TEST_ORIGIN_METADATA_KEY) is True),
+                    tuple(sorted(str(v).strip() for v in (meta.get("entitlement_tags") or ()) if str(v).strip())),
+                    str(rec.license_scope or "internal"),
+                )
+            return out
+
+    repo = _StreamingRepo()
+    src = SourceRecord(
+        source_id="src-st-1", connector_id="conn-ordinary", source_type="paper",
+        title="2330 streaming", content_ref="note://research/st-1", metadata={"tenant_id": "tenant-s"},
+    )
+    item = EvidenceItem(
+        evidence_item_id="evi-st-1", source_id=src.source_id, item_type="text_chunk",
+        content_ref="note://research/st-1", citation_label="cite-st-1", body="2330 streaming body",
+        metadata={"tenant_id": "tenant-s"},
+    )
+    bundle = EvidenceBundle(
+        evidence_bundle_id="evb-st-1", source_ids=[src.source_id], evidence_item_ids=[item.evidence_item_id],
+        summary="Bundle", citation_refs=[item.citation_label], confidence=1.0,
+        license_scope="internal", access_scope=["research"], created_by="source-ingest",
+        metadata={"tenant_id": "tenant-s", "data_origin": "fixture"},
+    )
+    ko = KnowledgeObject(
+        knowledge_object_id="ko-st-1", source_id=src.source_id, evidence_item_id=item.evidence_item_id,
+        evidence_bundle_id=bundle.evidence_bundle_id, title=src.title, text=item.body,
+        source_type="paper", license_scope="internal", access_scope=["research"],
+        environment_scope=["paper"], metadata={"tenant_id": "tenant-s"},
+        created_at="2026-04-30T01:00:00Z",
+    )
+    repo.add_source_record(src)
+    repo.add_evidence_item(item)
+    repo.add_bundle(bundle)
+    repo.add_knowledge_object(ko)
+
+    backend = _TrackingBackend()
+    pipeline = IncrementalIndexPipeline(repo, _make_pipeline_store(tmp_path), retrieval_backend=backend, max_batch_size=4)
+    first = pipeline.run(triggered_by="initial")
+    assert first.incremental_count == 1
+    assert backend.rows[("tenant-s", "ko-st-1")].metadata.get(INDEX_TEST_ORIGIN_METADATA_KEY) is True
+
+    # Remove bundle fixture marker in place -> streaming Phase C rolling audit detects and repairs.
+    repo.add_bundle(EvidenceBundle(**{**bundle.to_dict(), "metadata": {"tenant_id": "tenant-s"}}))
+    repaired = pipeline.run(triggered_by="audit_tick_1")
+    if repaired.incremental_count == 0:
+        repaired = pipeline.run(triggered_by="audit_tick_2")
+    assert repaired.incremental_count == 1
+    assert INDEX_TEST_ORIGIN_METADATA_KEY not in backend.rows[("tenant-s", "ko-st-1")].metadata
+    assert pipeline.run(triggered_by="audit_converged").incremental_count == 0
+
+
+def test_streaming_pipeline_detects_page_key_drift_and_runs_bounded_retire(tmp_path, monkeypatch):
+    """Database-free contract: Phase C detects source_dedupe_key drift via indexed_document_page_keys
+    and Phase D calls retire_superseded_duplicates with the configured batch cap."""
+    from services.knowledge.evidence import EvidenceBundle, EvidenceItem, InMemoryEvidenceRepository, KnowledgeObject
+    from services.source_ingestion.connectors import SourceRecord
+
+    class _StreamingRepo(InMemoryEvidenceRepository):
+        def fetch_knowledge_object_page(self, after_append_id, limit=None, *, max_append_id=None, touched_since=None):
+            objs = sorted(self.list_knowledge_objects(), key=lambda o: o.knowledge_object_id)
+            if touched_since is not None:
+                return []
+            return [
+                (idx, obj)
+                for idx, obj in enumerate(objs, start=1)
+                if idx > after_append_id and (max_append_id is None or idx <= max_append_id)
+            ][: (limit or 256)]
+
+        def count_knowledge_objects(self, after_append_id=0, *, max_append_id=None, indexable_only=False):
+            return sum(
+                1
+                for idx in range(1, len(self.list_knowledge_objects()) + 1)
+                if idx > after_append_id and (max_append_id is None or idx <= max_append_id)
+            )
+
+    class _RetireAndKeyBackend:
+        def __init__(self) -> None:
+            self.rows: dict[tuple[str, str], Any] = {}
+            self.retire_calls: list[tuple[str, int]] = []
+            self.remaining = 25
+
+        def index_documents(self, records):
+            for r in records:
+                self.rows[(r.tenant_id, r.id)] = r
+            return len(records)
+
+        def indexed_document_eligibility_states(self, tenant_id, document_ids):
+            return {
+                doc_id: (True, False, (), str(self.rows[(tenant_id, doc_id)].license_scope or "internal"))
+                for doc_id in document_ids
+                if (tenant_id, doc_id) in self.rows
+            }
+
+        def indexed_document_page_keys(self, tenant_id, document_ids):
+            return {
+                doc_id: str((self.rows[(tenant_id, doc_id)].metadata or {}).get("source_dedupe_key") or "").strip() or None
+                for doc_id in document_ids
+                if (tenant_id, doc_id) in self.rows
+            }
+
+        def retire_superseded_duplicates(self, tenant_id: str, limit: int) -> dict[str, int]:
+            self.retire_calls.append((tenant_id, limit))
+            retired = min(self.remaining, limit)
+            self.remaining -= retired
+            return {"retired": retired, "remaining": self.remaining}
+
+    repo = _StreamingRepo()
+    src = SourceRecord(
+        source_id="src-rk-1", connector_id="conn-cmoney", source_type="social",
+        title="cmoney", content_ref="https://www.cmoney.tw/forum/stock/2330", metadata={"tenant_id": "default"},
+    )
+    item = EvidenceItem(
+        evidence_item_id="evi-rk-1", source_id=src.source_id, item_type="text_chunk",
+        content_ref=src.content_ref, citation_label="cite-rk-1", body="2330", metadata={"tenant_id": "default"},
+    )
+    bundle = EvidenceBundle(
+        evidence_bundle_id="evb-rk-1", source_ids=[src.source_id], evidence_item_ids=[item.evidence_item_id],
+        summary="b", citation_refs=[item.citation_label], confidence=1.0, license_scope="internal",
+        access_scope=["research"], created_by="source-ingest", metadata={"tenant_id": "default"},
+    )
+    ko = KnowledgeObject(
+        knowledge_object_id="ko-rk-1", source_id=src.source_id, evidence_item_id=item.evidence_item_id,
+        evidence_bundle_id=bundle.evidence_bundle_id, title="cmoney", text="2330", source_type="social",
+        license_scope="internal", access_scope=["research"], environment_scope=["paper"],
+        metadata={"tenant_id": "default", "source_dedupe_key": "url:https://www.cmoney.tw/forum/stock/2330"},
+        created_at="2026-12-09T00:00:00Z",
+    )
+    repo.add_source_record(src)
+    repo.add_evidence_item(item)
+    repo.add_bundle(bundle)
+    repo.add_knowledge_object(ko)
+
+    monkeypatch.setenv("SEARCH_INDEX_RETIRE_BATCH_SIZE", "15")
+    backend = _RetireAndKeyBackend()
+    pipeline = IncrementalIndexPipeline(repo, _make_pipeline_store(tmp_path), retrieval_backend=backend, max_batch_size=4)
+    pipeline.run(triggered_by="init")
+    assert backend.retire_calls == [("default", 15)]
+    assert pipeline.last_retire_stats == {"retired": 15, "remaining": 10}
+
+    # Re-key in place without changing updated_at -> Phase C detects key drift and Phase D finishes draining backlog.
+    repo.add_knowledge_object(KnowledgeObject(**{
+        **ko.to_dict(),
+        "metadata": {"tenant_id": "default", "source_dedupe_key": "url:https://www.cmoney.tw/forum/stock/2330#article-1"},
+    }))
+    rekey_run = pipeline.run(triggered_by="rekey")
+    if rekey_run.incremental_count == 0:
+        rekey_run = pipeline.run(triggered_by="rekey-2")
+    assert rekey_run.incremental_count == 1
+    assert backend.rows[("default", "ko-rk-1")].metadata["source_dedupe_key"].endswith("#article-1")
+    assert pipeline.last_retire_stats["remaining"] == 0
+

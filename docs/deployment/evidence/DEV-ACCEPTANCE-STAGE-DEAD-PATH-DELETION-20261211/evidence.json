@@ -1,0 +1,65 @@
+{
+  "task": "DEV-ACCEPTANCE-STAGE-DEAD-PATH-DELETION-20261211",
+  "generated_by": "Claude",
+  "generated_at": "2026-12-11",
+  "base": "origin/dev ea4eb09fc",
+  "acceptance_job_steps_before": [
+    "Checkout exact deployed backend release",
+    "Checkout pinned lease controller",
+    "Plan acceptance checks",
+    "Prepare pinned direct SSH transport",
+    "Prepare fixed trusted command path",
+    "Record acceptance pending",
+    "Publish pending verdict beside the hosted deployment manifest",
+    "Checkout deployed frontend for the management crawl",
+    "Prepare management crawl dependencies (no credentials)",
+    "Acquire qualification lease and start identity-bound heartbeat",
+    "Run acceptance checks and probes",
+    "Record frontend gate failure for the unchanged served frontend",
+    "Stop heartbeat and release the acceptance lease",
+    "Publish verdict beside the hosted deployment manifest",
+    "Upload acceptance verdict"
+  ],
+  "acceptance_job_steps_after": [
+    "Checkout exact deployed backend release",
+    "Checkout pinned lease controller",
+    "Prepare pinned direct SSH transport",
+    "Prepare fixed trusted command path",
+    "Checkout deployed frontend for the management crawl",
+    "Prepare management crawl dependencies (no credentials)",
+    "Run acceptance checks and probes",
+    "Record frontend gate failure for the unchanged served frontend",
+    "Upload acceptance verdict"
+  ],
+  "steps_removed": [
+    "Plan acceptance checks",
+    "Record acceptance pending",
+    "Publish pending verdict beside the hosted deployment manifest",
+    "Acquire qualification lease and start identity-bound heartbeat",
+    "Stop heartbeat and release the acceptance lease",
+    "Publish verdict beside the hosted deployment manifest"
+  ],
+  "only_six_named_steps_differ": true,
+  "fixture_verdict_comparison": {
+    "command": "python3 -I <old|new scripts/dev_acceptance_stage.py> run --probes-dir <3 fixture probes: exit 0, 77, 1> --state-probes acceptance/state_probes.json --backend-sha a*40 --frontend-sha b*40 --fe-url http://127.0.0.1:9 --bff-url http://127.0.0.1:9 --verdict-out <file>",
+    "old": "scripts/dev_acceptance_stage.py at origin/dev ea4eb09fc",
+    "new": "this branch",
+    "identical_apart_from_generatedAt_and_per_check_seconds": true,
+    "verdict": "failed: deployed-pair-identity failed (unreachable), probe:bad failed, probe:ok passed, probe:skip skipped"
+  },
+  "residual_findings": [
+    "A stage crash before the verdict is written now leaves no verdict artifact instead of a pending one.",
+    "scripts/dev_environment_lease.py qualification mode stays: two Agora hosted proof workflows use it.",
+    "The 'Record frontend gate failure for the unchanged served frontend' step stays for step 4.",
+    "Hosted file <DEV_DEPLOY_WORKTREE parent>/acceptance/latest.json on the dev VM is left in place and is no longer updated; coordinator to remove it in a hosted change.",
+    "The 'Checkout pinned lease controller' step of the acceptance job stays (outside the six named steps); it is now unused by the job and can go with a later contract."
+  ],
+  "delivery": {
+    "merged": "when the PR merges",
+    "deployed": "pending: first nonprod-deploy run dispatched after merge",
+    "accepted": "pending: that Root's verdict artifact and job log (run and job ids to be cited then)"
+  },
+  "preexisting_failures_unchanged": [
+    "scripts/test_dev_environment_lease_deploy_contract.py::test_dev_root_phase_failure_prevents_release_admission_and_switch fails identically on origin/dev"
+  ]
+}
