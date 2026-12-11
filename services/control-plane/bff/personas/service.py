@@ -6512,10 +6512,13 @@ def _reconcile_paper_enrollment_once() -> int:
     return enrolled
 
 
-# --- paper risk renewal liveness state (in-memory only; no stored field, table or job) ---
+# --- paper risk renewal liveness & outcome state (in-memory only; no stored field, table or job) ---
 PAPER_RISK_RENEWAL_STALE_SECONDS = 30 * 60
+PAPER_RISK_RENEWAL_EXPIRING_SOON_SECONDS = 4 * 60 * 60
+PAPER_RISK_RENEWAL_HEALTHY_STATUSES = frozenset({"not_due", "renewed", "not_applicable"})
 _PAPER_RISK_RENEWAL_STATE_LOCK = threading.Lock()
 _PAPER_RISK_RENEWAL_PROCESS_STARTED_AT = datetime.now(timezone.utc)
+_PAPER_RISK_RENEWAL_STARTUP_PROPOSER_CHECKED = False
 _PAPER_RISK_RENEWAL_STATE: Dict[str, Any] = {
     "last_completed_at": None,
     "last_error": None,
@@ -6524,10 +6527,71 @@ _PAPER_RISK_RENEWAL_STATE: Dict[str, Any] = {
 }
 
 
-def _record_paper_risk_renewal_check(persona_id: str, *, error: Optional[str] = None) -> None:
-    stamp = datetime.now(timezone.utc)
+def _sanitize_renewal_text(value: Any, *, limit: int = 300) -> Optional[str]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[redacted]", text)
+    return text[:limit]
+
+
+def _parse_renewal_timestamp(value: Any) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _check_paper_risk_renewal_proposer_on_startup() -> bool:
+    """Check renewal proposer config once at BFF startup; log missing variable names only."""
+    global _PAPER_RISK_RENEWAL_STARTUP_PROPOSER_CHECKED
+    from ..persona_provisioning_coordinator import renewal_proposer_missing_env_vars
+
+    missing = renewal_proposer_missing_env_vars()
+    should_log = False
     with _PAPER_RISK_RENEWAL_STATE_LOCK:
-        _PAPER_RISK_RENEWAL_STATE["pools"][persona_id] = {"checked_at": stamp, "error": error}
+        if not _PAPER_RISK_RENEWAL_STARTUP_PROPOSER_CHECKED:
+            _PAPER_RISK_RENEWAL_STARTUP_PROPOSER_CHECKED = True
+            should_log = bool(missing)
+    if should_log:
+        log.warning(
+            "Paper risk policy renewal proposer is not configured at startup; "
+            "renewals cannot run (missing: %s)",
+            ", ".join(missing),
+        )
+    return not missing
+
+
+def _record_paper_risk_renewal_check(
+    persona_id: str,
+    *,
+    error: Optional[str] = None,
+    reference: Optional[Mapping[str, Any]] = None,
+) -> None:
+    stamp = datetime.now(timezone.utc)
+    ref = reference if isinstance(reference, Mapping) else {}
+    status = _sanitize_renewal_text(ref.get("status"), limit=80)
+    reason = _sanitize_renewal_text(ref.get("reason"), limit=300)
+    approval_expires_at = _sanitize_renewal_text(ref.get("approval_expires_at"), limit=64)
+    next_check_at = _sanitize_renewal_text(ref.get("next_check_at"), limit=64)
+    pool_error = _sanitize_renewal_text(error, limit=200)
+    if not pool_error and status and status not in PAPER_RISK_RENEWAL_HEALTHY_STATUSES:
+        pool_error = status
+    with _PAPER_RISK_RENEWAL_STATE_LOCK:
+        _PAPER_RISK_RENEWAL_STATE["pools"][persona_id] = {
+            "checked_at": stamp,
+            "error": pool_error,
+            "status": status,
+            "reason": reason,
+            "approval_expires_at": approval_expires_at,
+            "next_check_at": next_check_at,
+        }
 
 
 def _record_paper_risk_renewal_pass_completed() -> None:
@@ -6537,7 +6601,9 @@ def _record_paper_risk_renewal_pass_completed() -> None:
 
 
 def paper_risk_renewal_status(now: Optional[datetime] = None) -> Dict[str, Any]:
-    """Read-only liveness of the renewal check (surfaced on /bff/healthz; never a gate)."""
+    """Read-only liveness and outcome status of the renewal check (surfaced on /bff/healthz; never a gate)."""
+    from ..persona_provisioning_coordinator import renewal_proposer_missing_env_vars
+
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
 
     def fmt(value: Optional[datetime]) -> Optional[str]:
@@ -6545,32 +6611,62 @@ def paper_risk_renewal_status(now: Optional[datetime] = None) -> Dict[str, Any]:
 
     with _PAPER_RISK_RENEWAL_STATE_LOCK:
         last = _PAPER_RISK_RENEWAL_STATE["last_completed_at"]
-        pools = dict(_PAPER_RISK_RENEWAL_STATE["pools"])
+        pools = {k: dict(v) for k, v in _PAPER_RISK_RENEWAL_STATE["pools"].items()}
         error = _PAPER_RISK_RENEWAL_STATE["last_error"]
         abandoned = int(_PAPER_RISK_RENEWAL_STATE["abandoned_passes"])
     reference = last or _PAPER_RISK_RENEWAL_PROCESS_STARTED_AT
     limit = timedelta(seconds=PAPER_RISK_RENEWAL_STALE_SECONDS)
+    expiring_limit = timedelta(seconds=PAPER_RISK_RENEWAL_EXPIRING_SOON_SECONDS)
+    missing_proposer_vars = list(renewal_proposer_missing_env_vars())
+    proposer_configured = len(missing_proposer_vars) == 0
+
+    pool_payloads: Dict[str, Dict[str, Any]] = {}
+    any_pool_degraded = False
+    for key, value in sorted(pools.items()):
+        status = value.get("status")
+        pool_error = value.get("error")
+        if not pool_error and status and status not in PAPER_RISK_RENEWAL_HEALTHY_STATUSES:
+            pool_error = status
+        expires_dt = _parse_renewal_timestamp(value.get("approval_expires_at"))
+        expiring_without_renewal = bool(
+            expires_dt is not None
+            and status not in {"renewed", "not_applicable"}
+            and (expires_dt - now) < expiring_limit
+        )
+        if pool_error or expiring_without_renewal:
+            any_pool_degraded = True
+        entry: Dict[str, Any] = {
+            "last_checked_at": fmt(value["checked_at"]),
+            "stale": (now - value["checked_at"]) > limit,
+            "status": status,
+            "reason": value.get("reason"),
+            "approval_expires_at": value.get("approval_expires_at"),
+            "next_check_at": value.get("next_check_at"),
+            "expiring_without_renewal": expiring_without_renewal,
+        }
+        if pool_error:
+            entry["error"] = pool_error
+        pool_payloads[key] = entry
+
+    degraded = bool(error or not proposer_configured or any_pool_degraded)
     return {
         "last_completed_check_at": fmt(last),
         "stale": (now - reference) > limit,
         "stale_after_seconds": PAPER_RISK_RENEWAL_STALE_SECONDS,
         "last_error": error,
         "abandoned_passes": abandoned,
-        "pools": {
-            key: {
-                "last_checked_at": fmt(value["checked_at"]),
-                "stale": (now - value["checked_at"]) > limit,
-                **({"error": value["error"]} if value.get("error") else {}),
-            }
-            for key, value in sorted(pools.items())
-        },
+        "proposer_configured": proposer_configured,
+        **({"missing_proposer_env": missing_proposer_vars} if missing_proposer_vars else {}),
+        "degraded": degraded,
+        "pools": pool_payloads,
     }
 
 
 def _reset_paper_risk_renewal_state_for_tests() -> None:
-    global _PAPER_RISK_RENEWAL_PROCESS_STARTED_AT
+    global _PAPER_RISK_RENEWAL_PROCESS_STARTED_AT, _PAPER_RISK_RENEWAL_STARTUP_PROPOSER_CHECKED
     with _PAPER_RISK_RENEWAL_STATE_LOCK:
         _PAPER_RISK_RENEWAL_PROCESS_STARTED_AT = datetime.now(timezone.utc)
+        _PAPER_RISK_RENEWAL_STARTUP_PROPOSER_CHECKED = False
         _PAPER_RISK_RENEWAL_STATE.update(
             {"last_completed_at": None, "last_error": None, "abandoned_passes": 0, "pools": {}}
         )
@@ -6583,6 +6679,7 @@ def _reconcile_paper_risk_policy_renewal_once() -> int:
     so safe under restart and concurrent replicas; an unavailable Governance leaves the old approval in place
     and is retried on the next due check.
     """
+    from ..persona_provisioning_coordinator import PAPER_RISK_RENEWAL_REFERENCE
 
     renewed = 0
     try:
@@ -6597,21 +6694,48 @@ def _reconcile_paper_risk_policy_renewal_once() -> int:
         if _is_trader_paper_book_ledger_row(record):
             # The book's own ensure call owns its paper risk policy gate.
             continue
+        prev_ref = (record.references or {}).get(PAPER_RISK_RENEWAL_REFERENCE)
+        prev_ref_mapping = prev_ref if isinstance(prev_ref, Mapping) else None
         if record.state != "succeeded" or not PersonaProvisioningCoordinator.paper_risk_renewal_due(
-            (record.references or {}).get("paper_risk_policy_renewal"), now
+            prev_ref_mapping, now
         ):
             if record.state == "succeeded":
-                _record_paper_risk_renewal_check(record.persona_id)
+                _record_paper_risk_renewal_check(record.persona_id, reference=prev_ref_mapping)
             continue
+        prev_checked_at = str(prev_ref_mapping.get("checked_at") or "").strip() if prev_ref_mapping else ""
+        prev_next_check = str(prev_ref_mapping.get("next_check_at") or "").strip() if prev_ref_mapping else ""
         try:
             coordinator = _chain_paper_capital_coordinator(record.tenant_id)
-            coordinator.reconcile_paper_risk_policy_renewal(record, now=now)
+            updated = coordinator.reconcile_paper_risk_policy_renewal(record, now=now)
             renewed += 1
-            _record_paper_risk_renewal_check(record.persona_id)
+            ref_record = updated if updated is not None else record
+            new_ref = (getattr(ref_record, "references", None) or {}).get(PAPER_RISK_RENEWAL_REFERENCE)
+            ref_mapping = new_ref if isinstance(new_ref, Mapping) else None
+            _record_paper_risk_renewal_check(record.persona_id, reference=ref_mapping)
+            if ref_mapping is not None:
+                status = _sanitize_renewal_text(ref_mapping.get("status"), limit=80)
+                new_checked_at = str(ref_mapping.get("checked_at") or "").strip()
+                new_next_check = str(ref_mapping.get("next_check_at") or "").strip()
+                attempt_recorded = bool(
+                    (new_checked_at and new_checked_at != prev_checked_at)
+                    or (new_next_check and new_next_check != prev_next_check)
+                    or (prev_ref_mapping is None and bool(status))
+                )
+                if attempt_recorded and status and status not in PAPER_RISK_RENEWAL_HEALTHY_STATUSES:
+                    reason = _sanitize_renewal_text(ref_mapping.get("reason"), limit=300) or "unknown"
+                    log.warning(
+                        "Paper risk policy renewal did not complete for %s: status=%s reason=%s",
+                        record.persona_id,
+                        status,
+                        reason,
+                    )
         except Exception as exc:
-            log.warning("Paper risk policy renewal failed for %s: %s", record.persona_id, exc)
+            sanitized_exc = _sanitize_renewal_text(f"{exc.__class__.__name__}: {exc}", limit=200) or "error"
+            log.warning("Paper risk policy renewal failed for %s: %s", record.persona_id, sanitized_exc)
             _record_paper_risk_renewal_check(
-                record.persona_id, error=f"{exc.__class__.__name__}: {exc}"[:200]
+                record.persona_id,
+                error=sanitized_exc,
+                reference=prev_ref_mapping,
             )
     _record_paper_risk_renewal_pass_completed()
     return renewed
@@ -6924,6 +7048,7 @@ async def _run_paper_risk_renewal_pass_bounded(timeout_seconds: float) -> bool:
 
 
 async def _paper_risk_renewal_loop() -> None:
+    _check_paper_risk_renewal_proposer_on_startup()
     interval = max(1, int(os.getenv("PANTHEON_PAPER_RISK_RENEWAL_CHECK_SECONDS", "15")))
     bound = max(5, int(os.getenv("PANTHEON_PAPER_RISK_RENEWAL_PASS_TIMEOUT_SECONDS", "120")))
     while True:
@@ -6941,6 +7066,7 @@ async def _persona_provisioning_reconciler_loop() -> None:
         1,
         int(os.getenv("PANTHEON_PERSONA_PROVISIONING_RECONCILE_SECONDS", "5")),
     )
+    _check_paper_risk_renewal_proposer_on_startup()
     # Renewal gets its own task (no lifespan edit needed); it dies with this loop's cancellation.
     renewal_task = asyncio.create_task(_paper_risk_renewal_loop(), name="bff-paper-risk-renewal")
     try:

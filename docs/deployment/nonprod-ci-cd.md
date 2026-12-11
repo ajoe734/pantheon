@@ -261,11 +261,29 @@ A dev deploy is build, switch and stack health
 (`docs/deployment/SD_DEV_DEPLOY_ACCEPTANCE_SPLIT_2026-11-17.md` section 3.1).
 
 **Blocking set** (a failure rolls back / compensates, as before): admission and
-identity, the environment lease, the prior-artifact baseline and candidate seal;
+identity, the pre-lease FE/BFF pair contract check (see below), the environment lease, the prior-artifact baseline and candidate seal;
 build, migration bootstrap, `compose up`, `/readyz` at the exact SHA, source SHA,
 the auth gate, ingress, the exact component deployment check; the public BFF
 smoke (health, exact version, CORS); frontend build, artifact authentication,
 atomic switch and final verify.
+
+**Pair contract check before the lease.** The `deploy-dev` step
+`Check exact FE/BFF pair contract before any dev switch` runs after
+`Resolve exact execute-plans dev payload` and before
+`Generate immutable exact-pair admission before any dev switch`, so before the
+lease and before any hosted change. It runs the requested frontend commit's own
+`scripts/contract-drift-check.mjs` (default read-only check mode, Node built-ins
+only: no install, no network) with `PANTHEON_CONTRACT_ROOT` set to the `.target`
+checkout of the requested backend commit. The frontend files come from a detached
+`git worktree` of `.agora-frontend` at the resolved frontend SHA under `RUNNER_TEMP`,
+so `.agora-frontend` stays on the frontend ref for later steps; the step removes the
+worktree whether the check passes or fails. A nonzero exit ends the job with one line
+naming the backend SHA, the frontend SHA and the script's last message; later steps,
+the lease and the `coordinate-dev-release` job do not run. There is no skip input,
+flag, `if`, or `continue-on-error`. Manual and automatic dispatches share this one
+check; the automatic pair selector does not carry a copy. Task:
+DEV-DEPLOY-PAIR-CONTRACT-PRECHECK-20261211 (register RC1 WP1.6 step 2a); evidence:
+`docs/deployment/evidence/DEV-DEPLOY-PAIR-CONTRACT-PRECHECK-20261211/evidence.json`.
 
 **Advisory set** (runs after the switch; records its real result; never rolls
 back, never fails the deploy job and is not part of `complete_success`):

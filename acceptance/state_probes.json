@@ -4,7 +4,7 @@
   "probes": [
     {"id": "persona-pool-refill", "owner": "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209", "reason": "judges whether an emptied persona pool reaches a new running member; answer depends on daily pool cycles and operator decisions"},
     {"id": "discovery-pipeline", "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125", "reason": "judges the latest discovery daily-cycle outcome (strategies passed, last success); answer comes from the daily cycle, not the release"},
-    {"id": "case-file-research-evidence", "owner": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207", "reason": "needs case files created by daily cycles or meetings after a fixed instant citing research excerpts; accumulates after the deploy"},
+    {"id": "case-file-research-evidence", "owner": "CASE-FILE-EVIDENCE-REAL-QUESTION-20261210", "reason": "needs case files written by the question-aware composer on natural daily cycles and meetings; relevance of cited pages accumulates after the deploy"},
     {"id": "case-file-research-demand-evidence", "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208", "reason": "waits for a natural research-demand citation after a fixed instant"},
     {"id": "persona-member-book-official-open", "owner": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201", "reason": "depends on official daily bars and session settlement of member books, a daily ledger"},
     {"id": "meeting-action-followthrough", "owner": "MEETING-ACTION-TWO-MEETING-PROOF-20261123", "reason": "needs two natural meetings to be observed; pending until they happen"},

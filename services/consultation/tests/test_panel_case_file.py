@@ -340,6 +340,8 @@ def test_meeting_case_file_search_carries_consult_and_owned_meeting_id(tmp_path,
             return {"retrieval_mode": "hybrid", "results": []}
         if path.endswith("/strategy-pool"):
             return {"pool_version": 1, "members": []}
+        if path.endswith("/instruments"):  # empty pool: the persona record names the watched instrument
+            return {"persona_id": "persona-alpha", "instruments": ["2330.TWSE"]}
         return {}
 
     monkeypatch.setattr(wf.decision_case, "http_json", owners_http)

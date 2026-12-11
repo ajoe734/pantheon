@@ -2889,7 +2889,7 @@ def test_governed_calendar_2027_is_twse_only_and_tpex_is_not_relabelled() -> Non
 
 
 import json
-from datetime import timezone
+from datetime import date, timezone
 from pathlib import Path
 
 
@@ -3055,7 +3055,7 @@ def test_point_in_time_and_readers_on_a_hosted_shaped_store_after_30_days(tmp_pa
     got = read_industry_classifications(tmp_path)
     assert got["2330"] == "24" and got["6488"] == "24" and len(got) == 1098 + 900
     assert read_industry_classifications(tmp_path, underlying="2330") == {"2330": "24"}
-    assert read_industry_classifications(tmp_path, as_of_trading_day="2026-12-09") == {}   # nothing before the first observation
+    assert read_industry_classifications(tmp_path, as_of_trading_day="2026-12-09") is None   # nothing before the first observation
     assert normalized_dataset_base(tmp_path, "tw_industry_classification").is_dir()
     observations = []
     for path in normalized_dataset_base(tmp_path, "tw_industry_classification").rglob("*.jsonl"):
@@ -3098,3 +3098,151 @@ def test_stored_history_is_capped_per_venue_and_cleaned_with_its_raw_file(tmp_pa
     raw = [p for p in _tree(tmp_path) if "raw" in p.parts]
     assert len(normalized) == len(raw) == INDUSTRY_RETAINED_LISTS_PER_VENUE
     assert all(f"r{n}.jsonl" not in {p.name for p in normalized} for n in range(3))   # the oldest three are gone
+
+
+# --- PAPER-RISK-INDUSTRY-LATEST-LIST-20261210: the reader takes the newest stored list of EACH venue -------------------
+_SHAPE = {"TWSE": (_IND_TWSE, 1098, "2330"), "TPEx": (_IND_TPEX, 900, "6488")}
+
+
+def _code(venue, n=0):
+    """Code of one company for change number ``n`` (0 = the first list): 2330 and 6488 are 24, one other company moves."""
+    return lambda i: "24" if i == 0 else (f"{n + 10:02d}" if i == 5 and n else f"{(i % 20) + 1:02d}")
+
+
+def _store(writer, clock, venue, *, n=0, at=None, drop=()):
+    cid, count, _ = _SHAPE[venue]
+    if at is not None:
+        clock.value = at
+    payload = _industry_payload(venue, count, code_for=_code(venue, n))
+    key = "公司代號" if venue == "TWSE" else "SecuritiesCompanyCode"
+    payload = [row for row in payload if row[key] not in drop]
+    return _industry_run(cid, payload, writer, f"{venue}-{n}-{clock.value.isoformat()}")[1]
+
+
+def _both_stored_on_the_first_day(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    _store(writer, clock, "TWSE")
+    _store(writer, clock, "TPEx")
+    return clock, writer
+
+
+@pytest.mark.parametrize("changing,steady,steady_symbol", [("TPEx", "TWSE", "2330"), ("TWSE", "TPEx", "6488")])
+def test_a_venue_that_did_not_change_is_still_read_after_the_other_changed_on_ten_later_days(
+    tmp_path, monkeypatch, changing, steady, steady_symbol
+):
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    for n in range(1, 11):                                   # ten more days, each a new complete list of one venue
+        _store(writer, clock, changing, n=n, at=clock.value.replace(day=10 + n))
+    got = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
+    assert got[steady_symbol] == "24" and got["2330"] == "24" and got["6488"] == "24"
+    assert len(got) == 1098 + 900
+    # 90 days without any write: nothing about the lists changes, the newest list of each venue is still the answer
+    assert read_industry_classifications(tmp_path, underlying=steady_symbol, as_of_trading_day="2027-03-20") == {steady_symbol: "24"}
+    assert len(read_industry_classifications(tmp_path, as_of_trading_day="2027-03-20")) == 1098 + 900
+
+
+def test_after_90_days_without_a_write_both_venues_are_read(tmp_path, monkeypatch):
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+
+    clear_market_fact_cache()
+    _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    got = read_industry_classifications(tmp_path, as_of_trading_day="2027-03-10")
+    assert (got["2330"], got["6488"], len(got)) == ("24", "24", 1098 + 900)
+
+
+def test_a_reclassification_is_seen_from_its_day_and_a_removed_company_is_gone(tmp_path, monkeypatch):
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    _store(writer, clock, "TWSE", n=1, at=clock.value.replace(day=20), drop=("1110",))   # 1106 moves, 1110 delisted
+    before = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-19")
+    after = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
+    assert "1110" in before and "1110" not in after
+    old = _industry_payload("TWSE", 1098, code_for=_code("TWSE", 0))[5]["公司代號"]
+    assert (before[old], after[old]) == ("06", "11")
+    assert before["6488"] == after["6488"] == "24" and len(after) == len(before) - 1
+
+
+def test_a_list_observed_late_utc_belongs_to_the_next_taipei_day(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)          # observed 2026-12-10T02:00Z
+    late = datetime(2026, 12, 10, 22, 30, tzinfo=timezone.utc)                    # 2026-12-11 06:30 in Taipei
+    _store(writer, clock, "TWSE", n=1, at=late)
+    stored = sorted(p.parent.name for p in Path(tmp_path).rglob("*.jsonl") if "normalized" in p.parts)
+    assert stored.count("date=2026-12-10") == 3                                   # partition = UTC date of the observation
+    old = _industry_payload("TWSE", 1098)[5]["公司代號"]
+    assert read_industry_classifications(tmp_path, underlying=old, as_of_trading_day="2026-12-10") == {old: "06"}
+    assert read_industry_classifications(tmp_path, underlying=old, as_of_trading_day="2026-12-11") == {old: "11"}
+
+
+def test_one_venue_missing_still_returns_the_other_and_warns_once_neither_is_none(tmp_path, monkeypatch, caplog):
+    import logging
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    clear_market_fact_cache()
+    assert read_industry_classifications(tmp_path, as_of_trading_day="2026-12-10") is None
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    _store(writer, clock, "TWSE")
+    with caplog.at_level(logging.WARNING):
+        got = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-10")
+    assert len(got) == 1098 and got["2330"] == "24"
+    warned = [r.getMessage() for r in caplog.records if "no readable industry classification list" in r.getMessage()]
+    assert len(warned) == 1 and "TPEx" in warned[0] and "TWSE" not in warned[0]
+    assert read_industry_classifications(tmp_path, as_of_trading_day="2026-12-09") is None   # before the first observation
+
+
+def test_an_unreadable_file_is_logged_with_its_error_class_and_the_result_is_not_cached(tmp_path, monkeypatch, caplog):
+    import logging
+    from services.execution.lean_runtime.instrument_candidates import (
+        clear_market_fact_cache, market_fact_cache_stats, read_industry_classifications)
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    _store(writer, clock, "TWSE", n=1, at=clock.value.replace(day=12))
+    newest = max((p for p in Path(tmp_path).rglob("*.jsonl") if "normalized" in p.parts), key=lambda p: p.parent.name)
+    newest.write_text('{"metadata": {"normalized_row": {"venue": "TWSE"\n', encoding="utf-8")   # cut in the middle of a row
+    with caplog.at_level(logging.WARNING):
+        got = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
+    assert got["2330"] == "24" and got["6488"] == "24"            # the older complete TWSE list answers
+    assert any("JSONDecodeError" in r.getMessage() and newest.name in r.getMessage() for r in caplog.records)
+    assert market_fact_cache_stats()["entries"] == 0               # not kept: the next call reads again
+    newest.unlink()
+    assert len(read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")) == 1098 + 900
+    assert market_fact_cache_stats()["entries"] == 1
+
+
+def test_the_stored_two_digit_text_is_returned_and_the_newest_list_is_the_only_file_opened(tmp_path, monkeypatch):
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+    from services.source_ingestion.market_data_storage import latest_stored_industry_codes
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    for n in range(1, 6):
+        _store(writer, clock, "TWSE", n=n, at=clock.value.replace(day=10 + n))
+    first = _industry_payload("TWSE", 1098)[1]["公司代號"]                          # code_for(1) == "02"; i = 0 is 2330
+    assert latest_stored_industry_codes(tmp_path, "TWSE")[first] == "02"
+    opened = []
+    real_open = Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self.name), real_open(self, *a, **k))[1])
+    assert latest_stored_industry_codes(tmp_path, "TWSE") == latest_stored_industry_codes(tmp_path, "twse")
+    assert len(opened) == 2                                                            # one file per call, 6 are stored
+    opened.clear()
+    assert latest_stored_industry_codes(tmp_path, "TWSE", as_of=date(2026, 12, 12))["2330"] == "24"
+    assert len(opened) == 1
+    codes = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
+    assert codes[first] == "02" and codes["2330"] == "24"
+    assert all(len(v) == 2 and v.isdigit() for v in codes.values())

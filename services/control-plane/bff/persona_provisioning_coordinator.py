@@ -58,6 +58,28 @@ PAPER_RISK_RENEWAL_THRESHOLD = timedelta(hours=8)  # renew when less than this m
 PAPER_RISK_RENEWAL_ATTEMPT_INTERVAL = timedelta(hours=1)  # at most one attempt per pool per hour
 PAPER_RISK_RENEWAL_DECISION_INTERVAL = timedelta(hours=12)  # at most one new decision per pool per 12 h
 PAPER_RISK_RENEWAL_REFERENCE = "paper_risk_policy_renewal"
+
+
+def renewal_proposer_missing_env_vars(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Return missing or unusable renewal proposer env variable names (never values or paths)."""
+    source = os.environ if env is None else env
+    missing: list[str] = []
+    if not str(source.get("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID") or "").strip():
+        missing.append("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID")
+    token_file = str(source.get("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE") or "").strip()
+    if token_file:
+        from services.service_token_file import configured_service_token
+
+        try:
+            usable = bool(configured_service_token("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN", source))
+        except RuntimeError:
+            usable = False
+        if not usable:
+            missing.append("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE")
+    elif not str(source.get("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN") or "").strip():
+        missing.append("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN")
+        missing.append("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE")
+    return tuple(missing)
 MAX_PENDING_SUPERSEDE = 16  # bound of the pending paper policy proposals scanned per pool
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _UNKNOWN_SOURCE_COMMIT = "0" * 40
@@ -2887,12 +2909,10 @@ class PersonaProvisioningCoordinator:
         proposer = self.governance_proposer
         actor = self.governance_proposer_actor_id
         if proposer is None:
-            env_id = os.getenv("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID", "").strip()
-            has_token = bool(os.getenv("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN", "").strip()
-                             or os.getenv("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE", "").strip())
-            if env_id and has_token:
+            if not renewal_proposer_missing_env_vars():
                 from .persona_paper_enrollment import HttpGovernanceProposer
 
+                env_id = os.getenv("PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID", "").strip()
                 proposer, actor = HttpGovernanceProposer(tenant_id=tenant_id), env_id
         return proposer, str(actor or getattr(proposer, "governance_subject", None) or self.governance_actor_id)
 
@@ -3116,7 +3136,10 @@ class PersonaProvisioningCoordinator:
                 "checked_at": _format_owner_time(now),
                 "next_check_at": _format_owner_time(self._renewal_next_check(outcome, now)),
                 "approval_id": outcome.get("approval_id"),
-                "approval_expires_at": outcome.get("approval_expires_at"),
+                "approval_expires_at": (
+                    outcome.get("approval_expires_at")
+                    or (previous.get("approval_expires_at") if outcome.get("status") != "not_applicable" else None)
+                ),
                 "last_attempt_at": _format_owner_time(now) if attempted else previous.get("last_attempt_at"),
                 "last_decision_at": _format_owner_time(now) if decided else previous.get("last_decision_at"),
                 **({"reason": outcome["reason"]} if outcome.get("reason") else {}),

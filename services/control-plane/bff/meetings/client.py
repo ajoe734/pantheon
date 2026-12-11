@@ -1212,7 +1212,8 @@ def _shape_evidence_search(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     query = _bounded_text(group.get("search_query"), 500)
     request_ref = _bounded_text(group.get("search_request_id"), 128)
-    if not query and not request_ref:
+    question = group.get("question") if isinstance(group.get("question"), Mapping) else None
+    if not query and not request_ref and question is None:
         return None
     items = group.get("items") if isinstance(group.get("items"), list) else []
     status = _bounded_text(group.get("status"), 32) or ("ok" if items else "empty")
@@ -1220,8 +1221,21 @@ def _shape_evidence_search(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         {"owner": _bounded_text(u.get("owner"), 64), "reason": _bounded_text(u.get("reason"), 200)}
         for u in (group.get("unavailable") or [])[:5] if isinstance(u, Mapping)
     ]
-    return {"status": status, "query": query, "request_ref": request_ref,
-            "result_count": len(items), "unavailable": unavailable}
+    shaped: Dict[str, Any] = {"status": status, "query": query, "request_ref": request_ref,
+                              "result_count": len(items), "unavailable": unavailable}
+    if question is not None:
+        # The question the composer recorded and the public excerpts it found, so a reader can judge relevance
+        # without the raw case file; private memory never enters the evidence group.
+        shaped["reason"] = _bounded_text(group.get("reason"), 64)
+        shaped["question"] = dict(question)
+        shaped["items"] = [
+            {"item_id": _bounded_text(i.get("item_id"), 160), "kind": _bounded_text(i.get("kind"), 32),
+             "excerpt": _bounded_text(i.get("excerpt"), 600), "source_id": _bounded_text(i.get("source_id"), 160),
+             "page_ref": _bounded_text(i.get("page_ref"), 256),
+             "citations": [c for c in (i.get("citations") or []) if isinstance(c, str)][:3]}
+            for i in items[:8] if isinstance(i, Mapping) and not _is_private_memory_item(i)
+        ]
+    return shaped
 
 
 def shape_meeting_detail(

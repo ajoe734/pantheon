@@ -743,6 +743,8 @@ class ProducerComposeEnvironmentTest(unittest.TestCase):
                                         "symbol": sym,
                                         "industry_code": int(code),
                                         "industry_code_raw": code,
+                                        "venue": "TWSE",
+                                        "observed_at": "2026-11-24T02:00:00Z",
                                     }
                                 },
                             }

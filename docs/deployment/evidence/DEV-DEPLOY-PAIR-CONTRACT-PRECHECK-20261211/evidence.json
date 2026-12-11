@@ -1,0 +1,82 @@
+{
+  "task_id": "DEV-DEPLOY-PAIR-CONTRACT-PRECHECK-20261211",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "register_row": "RC1 WP1.6 step 2a",
+  "delivery_state": "source change only; not merged, not deployed, not accepted",
+  "change": {
+    "workflow": ".github/workflows/nonprod-deploy.yml",
+    "step": "Check exact FE/BFF pair contract before any dev switch",
+    "position": "after Resolve exact execute-plans dev payload; before Generate immutable exact-pair admission before any dev switch, Acquire shared dev environment lease and every hosted change",
+    "tests": "scripts/test_nonprod_deploy_pair_contract_precheck.py (6 tests: order, no skip or soft fail, read-only invocation, pass, fail line with both SHAs and script message, crash fails closed; the worktree is removed and .agora-frontend does not move)"
+  },
+  "pair_runs": {
+    "method": "shared clones of execute-plans and pantheon; detached frontend worktree at the frontend SHA; PANTHEON_CONTRACT_ROOT = backend checkout at the backend SHA; node scripts/contract-drift-check.mjs with no arguments; no npm install; 2026-12-11 on the development host",
+    "node_version": "v22.23.2 (development host; the runner uses the Node preinstalled on ubuntu-latest, no setup-node, the script imports Node built-ins only)",
+    "results": [
+      {
+        "backend": "dced98806aafef2737aee86912d555504b8cf743",
+        "frontend": "a3a7e322b88cc057f710a639b54c3bccc7f8c4da",
+        "origin": "Root 48490847004",
+        "exit": 1,
+        "seconds": 0.05,
+        "message": "[contract-drift] Pantheon Agora bundle not found. Set PANTHEON_CONTRACT_ROOT to a pantheon checkout containing services/control-plane/specs/agora/bundle_index.v1_17.json"
+      },
+      {
+        "backend": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+        "frontend": "0568a17c4b2a23deef8da1df801a819bca151c0f",
+        "origin": "Root 94 (48203338889)",
+        "exit": 1,
+        "seconds": 0.47,
+        "message": "[contract-drift] src/lib/bff-v1/agora/types.ts is stale against the Pantheon Agora bundle. Run PANTHEON_CONTRACT_ROOT=<pantheon> npm run contract:drift:update and commit the result."
+      },
+      {
+        "backend": "f497a72e9b23a29bd6a2f7d6e0d326b8a30710ec",
+        "frontend": "95a26459a635cc591d1bfb9b0dab843a249f9d2a",
+        "origin": "hosted pair before this task",
+        "exit": 0,
+        "seconds": 1.03,
+        "message": "[contract-drift] Agora bundle aligned: 60 schemas, 99 routes, 92 sha256 entries, 3 widget registry releases (753f8f2e7066)."
+      },
+      {
+        "backend": "1520b2bdc368e15e72b1bc92c79a63a514ea8b65",
+        "frontend": "453e04844f673ecfb2b306f6d9fe89e288409c8e",
+        "origin": "origin/dev tips of both repositories at the resubmitted handoff (frontend tip read with git ls-remote)",
+        "exit": 0,
+        "seconds": 1.04,
+        "message": "[contract-drift] Agora bundle aligned: 61 schemas, 99 routes, 94 sha256 entries, 4 widget registry releases (a05e896e8fbe)."
+      }
+    ]
+  },
+  "existing_tests": {
+    "ran": "every test file that names nonprod-deploy.yml, with and without the change",
+    "result": "no existing assertion needed an edit and none was weakened; the failures that remain are identical on origin/dev: scripts/test_auto_deploy_dev_pair.py (2), scripts/test_deploy_nonprod_bootstrap_contract.py (3), scripts/test_deploy_nonprod_env_parity.py (3), scripts/test_dev_environment_lease_deploy_contract.py::test_dev_root_phase_failure_prevents_release_admission_and_switch (1, deploy script text), scripts/test_ppl_alloc_009_deploy_proof_gate.py (2), scripts/test_source_ingest_deploy_diagnostics_contract.py (2), services/trade_journey/test_lifecycle_projector_compose.py (1); they assert deploy_nonprod_vm.sh and reader-inventory text, not this workflow step. The development host was the only runner used; CI on the PR head is the authority.",
+    "ci_test_inventory": "unchanged: the new test file is collected by the test sweep"
+  },
+  "residual_findings": [
+    "step 2b: agora_compat_manifest.py runs with their exceptions and the v1_13 handoff binding stay (release identity still comes from them)",
+    "the automatic pair selector is unchanged; a failed pair is already not retried, so no second copy of the check was added",
+    "the frontend gate's own contract check after the switch stays (step 4)",
+    "the Node version on the runner is not pinned by this change",
+    "a frontend commit older than the check script's existence fails the step (node cannot find the script); that is a pair that must not deploy",
+    "test_dev_environment_lease_guard.py has an apparent timing race (see ci_returns); the file is outside this task's artifacts and needs its own task: wait for the extended expiresAt in state.json instead of the mock server's put_count"
+  ],
+  "delivery": {
+    "merged": "pending PR",
+    "deployed": "pending: the first nonprod-deploy run dispatched after the merge that executes the new step; run and job ids go here",
+    "accepted": "pending: that Root's log shows the check passed before Acquire shared dev environment lease and the Root reached the frontend switch"
+  },
+  "ci_returns": [
+    {
+      "head": "300ce39518d6c82dec453eb8717cc6cd101f451a",
+      "run": 48689720563,
+      "job": 149675599247,
+      "job_name": "Smoke acceptance",
+      "result": "1 failed, 1360 passed, 2 skipped, 2 deselected",
+      "failed_test": "scripts/test_dev_environment_lease_guard.py::test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_at_without_starving_command",
+      "analysis": "inferred from source and the failure values, not reproduced: the mock server increments put_count before it sends the PUT response, and the test reads state.json as soon as put_count >= 1, so it can read the file before the heartbeat writes the renewal. The value read (02:30:58Z) equals the initial expiry (now + 30 s). This task changes neither that test nor the lease scripts.",
+      "local_rerun": "the same test, unmodified, on merge commit 66efe4c0a: 1 passed",
+      "action": "merged origin/dev 1520b2bdc and pushed a new head for a new full CI run; no code or test change"
+    }
+  ]
+}

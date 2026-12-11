@@ -33,6 +33,7 @@ def demand_route(tmp_path, monkeypatch):
     routes = {
         "/api/registry/strategies/a/entries": [],
         "/api/registry/strategies/b/entries": [],
+        "/api/personas/p1/instruments": {"persona_id": "p1", "instruments": ["2330.TWSE"]},
         "/api/personas/p1/strategy-pool/versions": {"versions": [], "refusals": []},
         "/api/personas/p1/strategy-pool": {"pool_version": 2, "members": []},
         "/api/memory/retrieve": {"retrieval_mode": "hybrid", "hits": [{
@@ -107,7 +108,8 @@ def test_next_demand_cites_prior_failure_through_real_route(demand_route):
             assert "tw-margin" in query["query"][0]
             assert query["actor_id"] == ["research-service"]
         if call[1].startswith("/api/search/v2/query"):
-            assert "tw-margin" in call[3]["query"]
+            # the question names the persona's underlying, never the internal dataset key
+            assert "2330" in call[3]["query"] and "tw-margin" not in call[3]["query"]
 
 
 def test_duplicate_demand_does_not_retrieve_or_overwrite_context(demand_route):
@@ -331,8 +333,14 @@ def test_each_missing_owner_credential_gives_its_own_reason_and_demand_still_ope
     (directory / ISSUED[owner]).unlink()
     demand = post(client)
     assert demand["created"] and demand["status"] == "open"
-    # only that owner (plus the never-issued search owner), each with its own reason
-    assert refused_owners(demand) == {owner: {"http_401:credential_missing"}, **SEARCH_NOT_ISSUED}
+    if owner == "persona":
+        # no instruments readable and no registry underlying/mechanism: there is no question, Search is not called
+        assert refused_owners(demand) == {"persona": {"http_401:credential_missing"}}
+        evidence = demand["case_file"]["groups"]["evidence"]
+        assert evidence["status"] == "empty" and evidence["reason"] == "no_question"
+    else:
+        # only that owner (plus the never-issued search owner), each with its own reason
+        assert refused_owners(demand) == {owner: {"http_401:credential_missing"}, **SEARCH_NOT_ISSUED}
     assert demand["case_file_id"] and demand["case_file_digest"]
     assert demand["retrieval_influence"]["selected_memory_refs"] == ([] if owner == "memory" else ["prior-failure"])
     assert module.research_demand_store.list(TENANT)[0]["demand_id"] == demand["demand_id"]
@@ -343,8 +351,9 @@ def test_wrong_tenant_is_refused_by_the_issued_principals_and_nothing_is_fabrica
     demand = module.research_demand_store.open("tenant-other", BODY)
     assert not seen  # no owner accepted a tenant-dev credential for another tenant
     assert demand["status"] == "open"
-    assert refused_owners(demand) == {
-        **{o: {"http_403:tenant_denied"} for o in ("registry", "persona", "memory")}, **SEARCH_NOT_ISSUED}
+    # the denied instruments read leaves no question, so Search is not called
+    assert refused_owners(demand) == {o: {"http_403:tenant_denied"} for o in ("registry", "persona", "memory")}
+    assert demand["case_file"]["groups"]["evidence"]["reason"] == "no_question"
     assert demand["retrieval_influence"]["selected_memory_refs"] == []
     assert demand["retrieval_influence"]["selected_evidence_refs"] == []
     assert demand["case_file"]["groups"]["lessons"]["items"] == []

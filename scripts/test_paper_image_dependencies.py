@@ -31,6 +31,8 @@ ENTRY_MODULES = (
     "services/execution/lean_runtime/instrument_candidates.py",
     "services/source_ingestion/daily_bars_reader.py",
     "services/source_ingestion/daily_bars_store.py",
+    # PAPER-RISK-INDUSTRY-LATEST-LIST-20261210: the sector reader takes the newest stored list of each venue from here.
+    "services/source_ingestion/market_data_storage.py",
 )
 # import name -> distribution name where they differ
 DIST = {"yaml": "pyyaml", "jwt": "pyjwt", "dateutil": "python-dateutil"}

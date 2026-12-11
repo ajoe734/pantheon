@@ -922,15 +922,17 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         q2, out2 = self._search_body(OP, replace(subject(), question="Should the concentration cap be lowered?"))
         plain, out_plain = self._search_body(OP, subject())
         self.assertNotEqual(q1["query"], q2["query"])
-        self.assertTrue(q1["query"].startswith("Why did exits lag in March?"))
-        self.assertIn(subject().strategy_family, q1["query"])
+        # CASE-FILE-EVIDENCE-REAL-QUESTION: the typed question is now part of a sentence about the company and
+        # mechanism (it no longer leads with the strategy family, an internal name).
+        self.assertIn("Why did exits lag in March?", q1["query"])
+        self.assertNotIn(subject().strategy_family, q1["query"].split())
         for body, out in ((q1, out1), (q2, out2)):
             items = out["groups"]["evidence"]["items"]
             self.assertTrue(items)
             self.assertTrue(all(i["subject_fields"]["search_query"] == body["query"] for i in items))
-        # existing consumers: no question -> identical query and no query field on items
-        self.assertEqual(plain["query"], cf.lesson_query(subject())[0])
-        self.assertTrue(all("search_query" not in i["subject_fields"] for i in out_plain["groups"]["evidence"]["items"]))
+        # no typed question: the sentence is built from the underlying only, and lesson_query is untouched
+        self.assertEqual(plain["query"], "Recent news, filings and research about 台積電 (2330)")
+        self.assertEqual(cf.lesson_query(subject())[0], "momentum 2330 equity trial admission")
         import jsonschema
         from pathlib import Path
         schema = json.loads(Path(cf.__file__).with_name("case_file.schema.json").read_text())
@@ -988,7 +990,10 @@ class CaseFileSearchSourceTypesTests(unittest.TestCase):
         for owner_fact_type in ("market", "telemetry", "alpha_db", "repo"):
             self.assertNotIn(owner_fact_type, sent)
         # Other evidence request fields and questionless digest remain unchanged.
-        self.assertEqual(body["query"], cf.lesson_query(subject())[0])
+        # The evidence query is the real question now; the memory lesson query is unchanged.
+        self.assertEqual(body["query"], "Recent news, filings and research about 台積電 (2330)")
+        self.assertEqual(cf.lesson_query(subject())[0], "momentum 2330 equity trial admission")
+        self.assertEqual(body["keyword_terms"], ["台積電", "2330"])
         self.assertEqual(body["top_k"], cf.Budgets().max_items_per_group)
         self.assertIs(body["require_citations"], True)
         self.assertEqual(body["caller_decision_type"], subject().decision_type)
@@ -996,7 +1001,10 @@ class CaseFileSearchSourceTypesTests(unittest.TestCase):
         self.assertNotIn("search_query", out["groups"]["evidence"])
         self.assertEqual(
             out["digest"],
-            "3077faeb867f242f9fcadd907091fbd7d9e9cc6b794c39c412dc2ae15c5e98f4",
+            # Re-pinned: the evidence group now records its typed ``question`` object (new field), so the body of
+            # the same inputs hashes differently. Facts, history and lessons groups are asserted unchanged in
+            # test_case_file_question.py.
+            "d59fd61ce697e0b27bd4ba74fa0d44838700c09c571a6e18fd24cee3cdc49df5",
         )
 
     def test_case_file_production_module_does_not_import_source_ingestion(self):
@@ -1258,7 +1266,10 @@ class CaseFileSearchCitationResolutionTests(unittest.TestCase):
                         headers = {"X-Tenant-Id": tenant_id}
                         if endpoint and endpoint.token:
                             headers["Authorization"] = f"Bearer {endpoint.token}"
-                        resp = client.post(path, json=body, headers=headers)
+                        # The in-memory jsonl backend has no any-term keyword leg (Postgres only); this test is about
+                        # access alignment, so the keyword terms are not sent to it.
+                        resp = client.post(path, json={k: v for k, v in body.items() if k != "keyword_terms"},
+                                           headers=headers)
                         if resp.status_code >= 400:
                             raise cf.OwnerUnavailable(f"http_{resp.status_code}")
                         return resp.json()
