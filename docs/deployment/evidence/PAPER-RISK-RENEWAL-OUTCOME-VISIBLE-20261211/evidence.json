@@ -1,0 +1,58 @@
+{
+  "task": "PAPER-RISK-RENEWAL-OUTCOME-VISIBLE-20261211",
+  "status": "implemented_not_merged_not_deployed",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "cause": {
+    "summary": "After settings-losing restores on 2026-12-10 08:18Z and 2026-12-11 03:16Z, operator-bff started with PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID empty; _renewal_proposer returned no proposer; renew_paper_risk_policy_approval returned governance_unavailable (reason: no governance proposer principal configured); reconcile stored that silently on the ledger reference and retried hourly while _reconcile_paper_risk_policy_renewal_once marked the pool check clean in _PAPER_RISK_RENEWAL_STATE."
+  },
+  "changes": {
+    "coordinator": {
+      "file": "services/control-plane/bff/persona_provisioning_coordinator.py",
+      "details": [
+        "Added renewal_proposer_missing_env_vars(env=None) checking PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID, PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN, and PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE (via configured_service_token so a missing, unreadable, empty, or unsafe token file fails closed); returns variable names only, never values or paths.",
+        "Updated _renewal_proposer to reuse renewal_proposer_missing_env_vars() so an unusable token file fails closed consistently with governance_unavailable instead of failing at proposal readback.",
+        "Updated reconcile_paper_risk_policy_renewal to preserve previous approval_expires_at when a transient non-not_applicable failure occurs before the approval is read, keeping expiring_without_renewal accurate during owner outages."
+      ]
+    },
+    "service": {
+      "file": "services/control-plane/bff/personas/service.py",
+      "details": [
+        "Updated _reconcile_paper_risk_policy_renewal_once to read the stored paper_risk_policy_renewal ledger reference on both due attempts and non-due ticks (and preserve prior reference on exceptions) and record it into in-memory _PAPER_RISK_RENEWAL_STATE.",
+        "Per-pool paper_risk_renewal_status() payload now surfaces status, reason, approval_expires_at, next_check_at, expiring_without_renewal (True when approval expires in <4 h without a renewed outcome), and error (set whenever status is outside {not_due, renewed, not_applicable} or reconcile raises).",
+        "Top-level paper_risk_renewal_status() payload now surfaces proposer_configured, missing_proposer_env (variable names only, when missing), and degraded.",
+        "Emits one warning log per pool per failed attempt with sanitized status and reason (Bearer tokens redacted); skips logging on non-due ticks and lease-contention skips.",
+        "Added one-shot startup check _check_paper_risk_renewal_proposer_on_startup invoked from _persona_provisioning_reconciler_loop and _paper_risk_renewal_loop, logging one warning naming missing variable names only with no secret value."
+      ]
+    },
+    "unchanged": [
+      "24 h approval validity and 8 h renewal threshold",
+      "Compose and deployment configuration",
+      "Readiness status computation (paper_risk_renewal stays informational on /bff/healthz and /bff/readyz; no deploy gate)",
+      "Existing tests in services/control-plane/bff/tests/test_paper_risk_renewal_pass_liveness.py",
+      "Problem register (docs/operations/problem-register.md)"
+    ]
+  },
+  "runtime_budget": {
+    "storage": "in-memory process state only; no new stored field, table, queue, cache, image, temp directory, or recurring job",
+    "logging": "at most one warning log line per pool per hour on non-healthy attempt outcomes, plus at most one startup warning line per process start when proposer configuration is missing or unusable"
+  },
+  "tests": {
+    "pre_fix_red_on_origin_dev": "services/control-plane/bff/tests/test_paper_risk_renewal_outcome_visible.py: 13 failed on unmodified origin/dev (d29123f66)",
+    "post_fix_batch_1": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_paper_risk_renewal_outcome_visible.py services/control-plane/bff/tests/test_paper_risk_renewal_pass_liveness.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_persona_enrollment_proposer_principal.py services/control-plane/bff/tests/test_persona_paper_enrollment.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py",
+      "result": "128 passed in 57.14s (exit 0)",
+      "new_tests_count": 14
+    },
+    "post_fix_batch_2": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+      "result": "12 passed in 45.43s (exit 0)"
+    }
+  },
+  "residual": [
+    "Retaining PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID across deploy restore belongs to the settings-loss class in docs/operations/problem-register.md (out of scope for this task).",
+    "Single-process in-memory visibility: each BFF replica reports its own in-memory pool checks, refreshed from the shared ledger reference on each pass.",
+    "Pre-existing test harness defect outside task scope: services/governance/test_approval_authority_postgres.py imports bare approval_decision, causing ModuleNotFoundError if test_paper_risk_policy_gate_real_chain.py is collected before a test module that puts services/governance on sys.path; passes cleanly when run alongside test_paper_risk_policy_renewal.py.",
+    "Hosted acceptance (acceptance item 9: proposer_configured true and every trading pool renewed or not_due on a release containing this task) is owned by the coordinator after deploy; do not report accepted until that probe passes on hosted dev."
+  ]
+}
