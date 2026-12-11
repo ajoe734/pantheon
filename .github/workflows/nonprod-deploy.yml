@@ -302,6 +302,33 @@ jobs:
           echo "sha=${requested}" >> "${GITHUB_OUTPUT}"
           echo "ref=${FRONTEND_REF}" >> "${GITHUB_OUTPUT}"
 
+      # Runs before the lease and any hosted change.  The checker is the requested
+      # frontend commit's own, read against the requested backend source, in its
+      # read-only mode (Node built-ins only: no install, no network).
+      - name: Check exact FE/BFF pair contract before any dev switch
+        id: pair_contract
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          backend_sha="${{ steps.target.outputs.sha }}"
+          frontend_sha="${{ steps.frontend.outputs.sha }}"
+          frontend_repo="${GITHUB_WORKSPACE}/.agora-frontend"
+          scratch="$(mktemp -d "${RUNNER_TEMP%/}/pantheon-pair-contract.XXXXXX")"
+          trap 'rm -rf -- "${scratch}"; git -C "${frontend_repo}" worktree prune' EXIT
+          # A separate worktree: .agora-frontend stays on the frontend ref for later steps.
+          git -C "${frontend_repo}" worktree add --quiet --detach "${scratch}/frontend" "${frontend_sha}"
+          status=0
+          (
+            cd "${scratch}/frontend"
+            PANTHEON_CONTRACT_ROOT="${GITHUB_WORKSPACE}/.target" node scripts/contract-drift-check.mjs
+          ) > "${scratch}/check.log" 2>&1 || status=$?
+          cat "${scratch}/check.log"
+          if (( status != 0 )); then
+            # The script's last message starts at its last [contract-drift] line.
+            message="$(awk '/^\[contract-drift\]/ { text = "" } NF { text = text (text == "" ? "" : " ") $0 } END { print text }' "${scratch}/check.log")"
+            echo "FE/BFF pair contract check failed (exit ${status}): backend ${backend_sha} frontend ${frontend_sha}: ${message}" >&2
+            exit "${status}"
+          fi
+
       - name: Generate immutable exact-pair admission before any dev switch
         id: release_admission
         working-directory: .agora-gate-controller

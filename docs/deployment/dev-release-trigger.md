@@ -293,3 +293,24 @@ inventoried reader covers `docs/operations/` or `docs/reviews/`. The reader guar
 required checks, workflows and failed-pair rule are unchanged; no new job or writer.
 Hosted acceptance (first docs/operations-only candidate skips with the audit-free basis and
 dispatches no Root; next code change still dispatches) is pending and recorded in evidence.
+
+## An incompatible pair ends the Root before the lease
+
+Task: DEV-DEPLOY-PAIR-CONTRACT-PRECHECK-20261211 (register RC1 / WP1.6 step 2a;
+operator decision 2026-12-09T04:03:01Z: compare before deploy, dispatch no incompatible pair).
+
+`deploy-dev` in `nonprod-deploy.yml` runs the requested frontend commit's own
+`contract-drift-check.mjs` against the requested backend source before
+`Generate immutable exact-pair admission before any dev switch`, the lease and every
+hosted change. A nonzero exit fails the Root with `FE/BFF pair contract check failed
+(exit N): backend <sha> frontend <sha>: <script message>`. The workflow comes from the
+dev tip at dispatch, so the next dispatch after the merge carries it. The check sits in
+the Root, not in `scripts/auto_deploy_dev_pair.py`, so manual and automatic dispatches
+pass through the same step. The selector's existing rule that a failed pair is not
+retried waits for a new commit on either side; no older backend is substituted and
+there is no skip flag. Roots that failed this way: Root 48490847004 (`dced98806` +
+`a3a7e322b`) and Root 94 / 48203338889 (`9e2fdd15d` + `0568a17c4`) are both rejected
+by the check. Out of scope (step 2b and later): the `agora_compat_manifest.py` runs and
+their exceptions, the v1_13 handoff binding, and the frontend gate's own contract check.
+
+Evidence: `docs/deployment/evidence/DEV-DEPLOY-PAIR-CONTRACT-PRECHECK-20261211/evidence.json`.
