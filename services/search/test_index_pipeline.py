@@ -1161,3 +1161,232 @@ def test_streaming_pipeline_detects_page_key_drift_and_runs_bounded_retire(tmp_p
     assert backend.rows[("default", "ko-rk-1")].metadata["source_dedupe_key"].endswith("#article-1")
     assert pipeline.last_retire_stats["remaining"] == 0
 
+
+def test_indexable_excludes_all_market_objects_and_preserves_other_types():
+    """AC1: _indexable rejects any source_type=='market' (and collector_market_bundle)
+    while keeping news, social, paper, macro, filing, and internal_note indexable."""
+    for stype in ("market", "MARKET", " market "):
+        ko = KnowledgeObject(
+            knowledge_object_id=f"ko-{stype.strip()}",
+            source_id="src-1",
+            evidence_item_id="evi-1",
+            evidence_bundle_id="evb-1",
+            title="Market row",
+            text="close=1065",
+            source_type=stype,
+            license_scope="official_reference",
+            access_scope=["research"],
+            environment_scope=["paper"],
+            metadata={},
+        )
+        assert IncrementalIndexPipeline._indexable(ko) is False
+
+    for stype in ("news", "social", "paper", "macro", "filing", "internal_note"):
+        ko = KnowledgeObject(
+            knowledge_object_id=f"ko-{stype}",
+            source_id="src-1",
+            evidence_item_id="evi-1",
+            evidence_bundle_id="evb-1",
+            title=f"{stype} row",
+            text="research body",
+            source_type=stype,
+            license_scope="collector_public_web",
+            access_scope=["research"],
+            environment_scope=["paper"],
+            metadata={},
+        )
+        assert IncrementalIndexPipeline._indexable(ko) is True
+
+
+def test_streaming_phase_a_skips_1000_market_objects_even_without_sql_prefilter(tmp_path):
+    """AC4 (database-free): even when a streaming repository yields market rows from
+    fetch_knowledge_object_page, Phase A skips 1,000 market objects and indexes the news
+    object behind them in the first run without embedding any market row."""
+
+    class _UnfilteredStreamingRepo(InMemoryEvidenceRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self._rows: list[tuple[int, KnowledgeObject]] = []
+
+        def append_ko(self, ko: KnowledgeObject) -> None:
+            self.add_knowledge_object(ko)
+            self._rows.append((len(self._rows) + 1, ko))
+
+        def fetch_knowledge_object_page(self, after_append_id, limit=None, *, max_append_id=None, touched_since=None):
+            size = limit or 200
+            return [
+                (aid, obj)
+                for aid, obj in self._rows
+                if aid > after_append_id and (max_append_id is None or aid <= max_append_id)
+            ][:size]
+
+        def count_knowledge_objects(self, after_append_id=0, *, max_append_id=None, indexable_only=False):
+            return sum(
+                1
+                for aid, obj in self._rows
+                if aid > after_append_id
+                and (max_append_id is None or aid <= max_append_id)
+                and (not indexable_only or IncrementalIndexPipeline._indexable(obj))
+            )
+
+    repo = _UnfilteredStreamingRepo()
+    ts = "2026-12-06T00:00:00Z"
+    for i in range(1000):
+        src = SourceRecord(
+            source_id=f"src-m-{i}", connector_id="tw_official_twse", source_type="market",
+            title=f"TWSE {i}", content_ref=f"twse://2330/{i}",
+        )
+        item = EvidenceItem(
+            evidence_item_id=f"evi-m-{i}", source_id=src.source_id, item_type="market_snapshot",
+            content_ref=src.content_ref, citation_label=f"c-m-{i}", body=f"close={1000 + i}",
+        )
+        bundle = EvidenceBundle(
+            evidence_bundle_id=f"evb-m-{i}", source_ids=[src.source_id], evidence_item_ids=[item.evidence_item_id],
+            summary="m", citation_refs=[item.citation_label], confidence=1.0,
+            license_scope="official_reference", access_scope=["research"], created_by="source-ingest",
+        )
+        ko = KnowledgeObject(
+            knowledge_object_id=f"ko-m-{i:04d}", source_id=src.source_id,
+            evidence_item_id=item.evidence_item_id, evidence_bundle_id=bundle.evidence_bundle_id,
+            title=src.title, text=item.body, source_type="market", license_scope="official_reference",
+            access_scope=["research"], environment_scope=["paper"], metadata={"created_at": ts},
+        )
+        repo.add_source_record(src)
+        repo.add_evidence_item(item)
+        repo.add_bundle(bundle)
+        repo.append_ko(ko)
+
+    news_src = SourceRecord(
+        source_id="src-news-1001", connector_id="conn-cnyes", source_type="news",
+        title="2330 news", content_ref="https://news.cnyes.com/1001",
+    )
+    news_item = EvidenceItem(
+        evidence_item_id="evi-news-1001", source_id=news_src.source_id, item_type="text_chunk",
+        content_ref=news_src.content_ref, citation_label="c-news-1001", body="TSMC 2330 revenue growth",
+    )
+    news_bundle = EvidenceBundle(
+        evidence_bundle_id="evb-news-1001", source_ids=[news_src.source_id], evidence_item_ids=[news_item.evidence_item_id],
+        summary="n", citation_refs=[news_item.citation_label], confidence=1.0,
+        license_scope="collector_public_web", access_scope=["research"], created_by="source-ingest",
+    )
+    news_ko = KnowledgeObject(
+        knowledge_object_id="ko-news-1001", source_id=news_src.source_id,
+        evidence_item_id=news_item.evidence_item_id, evidence_bundle_id=news_bundle.evidence_bundle_id,
+        title=news_src.title, text=news_item.body, source_type="news", license_scope="collector_public_web",
+        access_scope=["research"], environment_scope=["paper"], metadata={"created_at": "2026-12-11T08:00:00Z"},
+    )
+    repo.add_source_record(news_src)
+    repo.add_evidence_item(news_item)
+    repo.add_bundle(news_bundle)
+    repo.append_ko(news_ko)
+
+    backend = _FakeBackend()
+    pipeline = IncrementalIndexPipeline(repo, _make_pipeline_store(tmp_path), retrieval_backend=backend, max_batch_size=16)
+    snap = pipeline.run(triggered_by="first_run")
+
+    assert snap.incremental_count == 1
+    assert snap.backlog_remaining == 0
+    assert backend.docs == {"ko-news-1001"}
+    assert backend.indexed_batches == [["ko-news-1001"]]
+
+
+def test_freshness_status_stale_when_waiting_backlog_older_than_sla(tmp_path):
+    """Additional requirement: freshness_status must report stale when a waiting indexable
+    object is older than freshness_sla_seconds even if the latest run just finished, while
+    preserving all existing BFF reader fields and ignoring waiting market objects."""
+    now = datetime.now(timezone.utc)
+    four_days_ago = (now - timedelta(days=4)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    five_days_ago = (now - timedelta(days=5)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    repo = _make_repo_with_objects(["ko-1", "ko-2", "ko-3"], created_at=four_days_ago)
+    # Add a 5-day-old market object that must NOT affect backlog_count or freshness
+    m_src = SourceRecord(
+        source_id="src-mkt", connector_id="twse", source_type="market", title="M", content_ref="twse://2330",
+    )
+    m_item = EvidenceItem(
+        evidence_item_id="evi-mkt", source_id="src-mkt", item_type="market_snapshot",
+        content_ref="twse://2330", citation_label="twse:2330", body="close=1065",
+    )
+    m_bundle = EvidenceBundle(
+        evidence_bundle_id="evb-mkt", source_ids=["src-mkt"], evidence_item_ids=["evi-mkt"],
+        summary="m", citation_refs=["twse:2330"], confidence=1.0,
+        license_scope="official_reference", access_scope=["operator"], created_by="test",
+    )
+    m_ko = KnowledgeObject(
+        knowledge_object_id="ko-mkt-old", source_id="src-mkt", evidence_item_id="evi-mkt",
+        evidence_bundle_id="evb-mkt", title="M", text="close=1065", source_type="market",
+        license_scope="official_reference", access_scope=["operator"], environment_scope=["paper"],
+        metadata={"created_at": five_days_ago},
+    )
+    repo.add_source_record(m_src)
+    repo.add_evidence_item(m_item)
+    repo.add_bundle(m_bundle)
+    repo.add_knowledge_object(m_ko)
+
+    store = _make_pipeline_store(tmp_path)
+    pipeline = IncrementalIndexPipeline(repo, store, freshness_sla_seconds=3600, max_batch_size=1, chunk_size=1)
+
+    # First run indexes 1 of 3 paper objects right now; 2 paper objects remain waiting (4 days old)
+    snap = pipeline.run(triggered_by="scheduled_refresh")
+    assert snap.incremental_count == 1
+    assert snap.backlog_remaining == 2
+
+    status = pipeline.freshness_status()
+    assert status["status"] == "stale"
+    assert status["is_fresh"] is False
+    assert status["within_sla"] is False
+    assert status["seconds_since_last_run"] < 10
+    assert status["backlog_count"] == 2
+    assert status["oldest_waiting_object_at"] == four_days_ago
+    assert status["oldest_waiting_age_seconds"] >= 4 * 86400 - 60
+    assert status["staleness_seconds"] >= status["oldest_waiting_age_seconds"]
+    assert status["last_run_at"] == status["last_indexed_at"]
+    assert status["sla_seconds"] == 3600
+    assert status["last_pipeline_run_id"] == snap.pipeline_run_id
+    assert status["last_indexed_count"] == 1
+    assert status["last_triggered_by"] == "scheduled_refresh"
+
+    # Drain remaining 2 paper objects -> only 5-day-old market object remains -> fresh!
+    pipeline.run(triggered_by="scheduled_refresh")
+    pipeline.run(triggered_by="scheduled_refresh")
+    after = pipeline.freshness_status()
+    assert after["backlog_count"] == 0
+    assert after["oldest_waiting_object_at"] is None
+    assert after["oldest_waiting_age_seconds"] is None
+    assert after["status"] == "fresh"
+    assert after["is_fresh"] is True
+    assert after["within_sla"] is True
+
+
+def test_phase_d_retirement_runs_even_when_embedding_hits_time_budget(tmp_path, monkeypatch):
+    """AC2: bounded Phase D retirement runs within the run time budget and is never starved
+    when a slow embedding chunk exhausts the embedding budget."""
+    import time as _time
+
+    class _SlowEmbedAndRetireBackend:
+        def __init__(self) -> None:
+            self.retire_calls: list[tuple[str, int]] = []
+            self.indexed: list[str] = []
+
+        def index_documents(self, records):
+            _time.sleep(0.05)  # exceeds tiny 0.02s budget on first chunk
+            self.indexed.extend(r.id for r in records)
+            return len(records)
+
+        def retire_superseded_duplicates(self, tenant_id: str, limit: int) -> dict[str, int]:
+            self.retire_calls.append((tenant_id, limit))
+            return {"retired": min(10, limit), "remaining": 50}
+
+    repo = _make_repo_with_objects(["ko-s1", "ko-s2", "ko-s3", "ko-s4"])
+    backend = _SlowEmbedAndRetireBackend()
+    monkeypatch.setenv("SEARCH_INDEX_RETIRE_BATCH_SIZE", "25")
+    pipeline = IncrementalIndexPipeline(
+        repo, _make_pipeline_store(tmp_path), retrieval_backend=backend,
+        max_batch_size=4, chunk_size=2, time_budget_seconds=0.02,
+    )
+    snap = pipeline.run(triggered_by="scheduled_refresh")
+    assert snap.incremental_count == 2  # stopped after 1 chunk due to 0.02s budget
+    assert backend.retire_calls == [("default", 25)]
+    assert pipeline.last_retire_stats == {"retired": 10, "remaining": 50}
+
+

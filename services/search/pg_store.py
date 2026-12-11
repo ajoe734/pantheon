@@ -77,6 +77,12 @@ _KO_NOT_COLLECTOR_BUNDLE = (
     "NOT (payload->>'source_type' = 'market' AND "
     "COALESCE(payload->'metadata'->>'collector_market_bundle', '') NOT IN ('', 'false', 'False', '0'))"
 )
+# Exclude all market knowledge objects (including numeric Collector bundles) from the research
+# search index; source records stay untouched in source_evidence for market-data readers.
+_KO_INDEXABLE_SQL = (
+    "COALESCE(lower(btrim(payload->>'source_type')), '') <> 'market' AND "
+    f"{_KO_NOT_COLLECTOR_BUNDLE}"
+)
 _STREAM_PAGE_SIZE = int(os.getenv("SEARCH_EVIDENCE_STREAM_PAGE_SIZE", "200") or 200)
 _STREAM_LIST_CAP = int(os.getenv("SEARCH_EVIDENCE_LIST_CAP", "2000") or 2000)
 _SUMMARY_TTL_SECONDS = float(os.getenv("SEARCH_EVIDENCE_SUMMARY_TTL_SECONDS", "30") or 30)
@@ -333,11 +339,14 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
         *,
         max_append_id: int | None = None,
         touched_since: str | None = None,
+        indexable_only: bool = False,
     ) -> list[tuple[int, KnowledgeObject]]:
         """At most ``limit`` (<= page size) knowledge objects above ``after_append_id``, append order.
 
         ``touched_since`` is a conservative SQL prefilter (date prefix of the effective time) for
         objects that were updated in place; callers still apply the exact timestamp comparison.
+        When ``indexable_only`` is true, non-indexable rows (``source_type = 'market'`` and
+        ``collector_market_bundle``) are skipped in SQL so scans pass over them in O(1) pages.
         """
         size = max(1, min(int(limit or _STREAM_PAGE_SIZE), _STREAM_PAGE_SIZE))
         where = "record_type = 'knowledge_object' AND append_id > %s"
@@ -345,6 +354,8 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
         if max_append_id is not None:
             where += " AND append_id <= %s"
             params.append(int(max_append_id))
+        if indexable_only:
+            where += f" AND {_KO_INDEXABLE_SQL}"
         if touched_since:
             where += (
                 f" AND ({_KO_EFFECTIVE_TIME_EXPR} !~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' "
@@ -373,9 +384,31 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
             where += " AND append_id <= %s"
             params.append(int(max_append_id))
         if indexable_only:
-            where += f" AND {_KO_NOT_COLLECTOR_BUNDLE}"
+            where += f" AND {_KO_INDEXABLE_SQL}"
         rows = self._query(f"SELECT count(*) FROM {self.table} WHERE {where}", tuple(params))
         return int(rows[0][0] if rows and isinstance(rows[0], tuple) else (list(rows[0].values())[0] if rows else 0))
+
+    def indexable_backlog_summary(self, after_append_id: int = 0) -> tuple[int, str | None]:
+        """Return (waiting_indexable_count, oldest_waiting_effective_time_iso) above after_append_id.
+
+        Uses one aggregate over knowledge objects above the Phase A cursor; market rows are
+        excluded so freshness reflects waiting research objects only.
+        """
+        where = f"record_type = 'knowledge_object' AND append_id > %s AND {_KO_INDEXABLE_SQL}"
+        rows = self._query(
+            f"SELECT count(*), MIN(NULLIF({_KO_EFFECTIVE_TIME_EXPR}, '')) "
+            f"FROM {self.table} WHERE {where}",
+            (int(after_append_id),),
+        )
+        if not rows:
+            return 0, None
+        row = rows[0]
+        if isinstance(row, tuple):
+            count, oldest = row[0], row[1]
+        else:
+            vals = list(row.values())
+            count, oldest = vals[0], vals[1]
+        return int(count or 0), (str(oldest) if oldest else None)
 
     def _cached(self, key: str, compute: Any) -> Any:
         now = time.monotonic()

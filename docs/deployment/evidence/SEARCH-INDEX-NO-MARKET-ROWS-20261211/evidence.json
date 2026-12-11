@@ -1,0 +1,275 @@
+{
+  "schema_version": "task_functional_evidence.v1",
+  "task_id": "SEARCH-INDEX-NO-MARKET-ROWS-20261211",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "root_cause_class": "problem register RC4 row New class 2026-12-10 case-file research evidence (step 2)",
+  "design": "docs/04/pantheon_case_file_research_evidence_2026-12-10/SD_CASE_FILE_RESEARCH_EVIDENCE_2026-12-10.md sections 2.2, 3.2, and 5",
+  "evidence_level": "functional (source, live PostgreSQL + pgvector, and local ONNX multilingual-e5-large benchmark); hosted acceptance is the separate operator acceptance task and is NOT claimed here",
+  "hosted_access": "none: no VM, SSH, or operator key was accessed; the 2026-12-11 read-only hosted inventory and query-log facts in the task brief were taken as given",
+  "acceptance": {
+    "1_no_market_knowledge_object_indexed": {
+      "status": "met",
+      "how": "IncrementalIndexPipeline._indexable (services/search/index_pipeline.py) excludes any knowledge object whose normalized source_type is 'market' right next to the existing collector_market_bundle rule, and non-streaming run() reuses _indexable directly. PostgresStreamingEvidenceRepository (services/search/pg_store.py) mirrors the rule in _KO_INDEXABLE_SQL right next to _KO_NOT_COLLECTOR_BUNDLE. Zero reader-specific or per-connector rules were added. Proven by test_indexable_excludes_all_market_objects_and_preserves_other_types and test_pipeline_indexes_no_market_rows_and_preserves_other_types_and_source_store."
+    },
+    "2_bounded_phase_d_retirement_of_existing_market_rows": {
+      "status": "met",
+      "how": "PostgresRetrievalBackend.retire_superseded_duplicates (services/search/pg_retrieval.py) reuses the existing Phase D bounded retirement path and per-tenant advisory lock to run _RETIRE_MARKET_SQL after _RETIRE_SQL within the shared limit budget, setting is_active = FALSE, embedding = NULL, superseded_by = NULL on source_type = 'market' rows while keeping id/title/search_text for audit. IncrementalIndexPipeline runs bounded retirement for the default tenant within the run time budget before embedding starts (~76ms per 500 rows) so heavy ONNX chunks cannot starve Phase D (previously starved to 0.0s whenever Phase A crossed the 15s deadline), and drains any extra tenants seen during Phases A-C within the remaining budget/deadline. Zero manual SQL and zero hosted script. Proven by test_existing_market_rows_retired_in_bounded_batches_and_never_reindexed, test_phase_d_retirement_runs_even_when_embedding_hits_time_budget, and test_retire_superseded_duplicates_shares_bounded_limit_with_market_retirement.",
+      "hosted_retirement_runs": {
+        "hosted_active_market_rows_20261210_inventory": 58480,
+        "hosted_projected_range_with_1_to_2_days_inflow_before_release": "58480 to ~60800",
+        "retire_batch_size_default": 500,
+        "runs_needed_for_58480": 117,
+        "runs_needed_upper_range_60800": 122,
+        "formula": "ceil(58480 / 500) = 117 pipeline runs (~9.75 hours at 300s scheduler cadence; ~122 runs / ~10.2 hours if ~2,300 more market rows were indexed before release cutover)",
+        "measured_500_row_batch_latency_seconds": {
+          "avg": 0.0761,
+          "max": 0.1774,
+          "share_of_45s_run_budget_percent": 0.17
+        }
+      }
+    },
+    "3_audit_update_sweep_and_force_full_zero_market_writes": {
+      "status": "met",
+      "how": "Phase A (scan_new), Phase B (scan_updates), Phase C (rolling audit), and force_full all push down indexable_only=True in PostgresStreamingEvidenceRepository.fetch_knowledge_object_page and guard with _indexable(obj) in Python. test_existing_market_rows_retired_in_bounded_batches_and_never_reindexed bumps updated_at=2099-01-01T00:00:00Z on a retired market KO in source_evidence, runs the pipeline twice after retirement (Phases B + C), runs force_full=True, then runs twice more, proving identical version and updated_at on all 75 market rows (zero market writes, zero re-activations, zero market embeddings). test_non_streaming_jsonl_pipeline_also_excludes_and_retires_market_rows proves the same on JsonlEvidenceRepository."
+    },
+    "4_backlog_count_and_phase_a_skip_market_objects": {
+      "status": "met",
+      "how": "PostgresStreamingEvidenceRepository.count_knowledge_objects(..., indexable_only=True) and fetch_knowledge_object_page(..., indexable_only=True) apply _KO_INDEXABLE_SQL in PostgreSQL so backlog counts and Phase A scans pass over market rows in SQL without embedding or deserializing them, while IncrementalIndexPipeline.scan_new also skips non-indexable rows in Python for repositories without SQL pushdown. Proven by test_news_behind_1000_market_objects_is_indexed_in_first_run (1,000 real-shaped market KOs in append order ahead of 1 real-shaped news KO in real PostgreSQL source_ingest.source_evidence -> news indexed in run 1, 0 market embeddings, backlog_remaining=0) and test_streaming_phase_a_skips_1000_market_objects_even_without_sql_prefilter."
+    },
+    "5_refresh_timing_measurement_and_drain_rate": {
+      "status": "met",
+      "measurement_environment": "Disposable containers via scripts/disposable_container.py: pantheon-search-r2-test:local (--cpus=2.0, EMBEDDING_THREADS=2, real packaged intfloat/multilingual-e5-large 1024-dim ONNX model at /opt/search/models, jieba dict.txt.big) + pgvector/pgvector:pg16 (real retrieval_index.sql schema + 1024-dim HNSW index).",
+      "why_2026_12_11_run_indexed_only_4_objects": "Embedding with intfloat/multilingual-e5-large (560M-param 24-layer ONNX on cpus=2.0, cpu_shares=256, EMBEDDING_THREADS=2) consumes 95.9% to 97.8% of refresh wall time. Even on an unloaded 2.0-CPU host, one 4-doc chunk of 512-token hosted-shaped market (~4.3 KB) or CJK news (~1.0 KB) text takes 10.09s / 9.90s (~2.5s/doc). Under hosted dev VM contention (cpu_shares=256, 1/4 weight relative to 1024-share services, plus 1 GiB retrieval-postgres I/O), one 4-doc chunk reaches >=15s. Because IncrementalIndexPipeline previously used time_budget_seconds=15.0 and chunk_size=4 and checks `if processed_count and time.monotonic() >= deadline: return 0`, Chunk 1 ran unconditionally (4 objects), crossed the 15s deadline, and stopped after 1 chunk = 4 objects/tick (~1,152/day at 300s scheduler interval). Meanwhile 85% of the queue (~3,700/day) was market rows, starving news/social/paper AND skipping Phases B, C, and D (measured retire_phase_d_s = 0.0s in baseline run).",
+      "measured_component_timings_seconds": {
+        "cold_onnx_model_load_s": 14.312,
+        "warm_onnx_embedding_chunks": {
+          "market_4_short_454chars": {"elapsed_s": 2.932, "per_doc_s": 0.733},
+          "news_4_medium_414chars": {"elapsed_s": 4.612, "per_doc_s": 1.153},
+          "news_16_medium_415chars": {"elapsed_s": 20.627, "per_doc_s": 1.289},
+          "social_4_short_134chars": {"elapsed_s": 1.599, "per_doc_s": 0.400},
+          "paper_4_medium_958chars": {"elapsed_s": 4.644, "per_doc_s": 1.161},
+          "paper_16_medium_959chars": {"elapsed_s": 19.858, "per_doc_s": 1.241},
+          "market_4_512tok_4341chars": {"elapsed_s": 10.086, "per_doc_s": 2.522},
+          "news_4_512tok_1031chars": {"elapsed_s": 9.904, "per_doc_s": 2.476},
+          "news_8_512tok_1031chars": {"elapsed_s": 20.892, "per_doc_s": 2.611}
+        },
+        "db_write_and_hnsw_insert_against_7011_rows": {
+          "jieba_one_time_init_s": 2.876,
+          "warm_16_docs_db_upsert_plus_hnsw_s": 0.4591,
+          "warm_per_doc_db_plus_hnsw_ms": 28.7
+        },
+        "baseline_15s_budget_run_before_fix": {
+          "incremental_count": 8,
+          "total_run_s": 20.705,
+          "repo_fetch_page_s": 0.0416,
+          "embed_documents_s": 20.254,
+          "db_upsert_and_hnsw_s": 0.1229,
+          "retire_phase_d_s": 0.0,
+          "count_and_watermarks_s": 0.0399,
+          "embed_share_percent": 97.8
+        },
+        "after_fix_default_run_batch32_chunk4_budget45s": {
+          "queue": "1000 market KOs + 24 news + 6 social + 2 paper + 500 legacy active market index rows",
+          "incremental_count_indexed": 28,
+          "backlog_remaining": 4,
+          "retire_stats": {"retired": 500, "remaining": 0},
+          "total_run_s": 43.083,
+          "retire_phase_d_s": 0.0957,
+          "repo_fetch_page_s": 0.1159,
+          "embed_documents_s": 41.3028,
+          "db_upsert_and_hnsw_s": 0.5138,
+          "count_and_watermarks_s": 0.048,
+          "embed_share_percent": 95.9
+        }
+      },
+      "config_change_and_drain_rate": {
+        "changed_defaults_in_index_pipeline_py": {
+          "DEFAULT_REFRESH_BATCH_SIZE": "16 -> 32",
+          "DEFAULT_REFRESH_CHUNK_SIZE": "4 (unchanged; keeps ONNX peak activation memory flat)",
+          "DEFAULT_REFRESH_TIME_BUDGET_SECONDS": "15.0 -> 45.0 (well below SEARCH_INDEX_SCHEDULER_TICK_TIMEOUT_SECONDS=120)"
+        },
+        "docker_compose_yml_changed": false,
+        "docker_compose_rationale": "search-svc inherits Python defaults directly and test_embedding_cpu_bound.py pins search-svc's exact environment key set plus cpus=2.0 / cpu_shares=256; search-index-scheduler already uses 300s interval and 120s tick timeout (covers 26.4s cold model load + 45s refresh).",
+        "measured_daily_inflow_news_social_paper": "620 to 760 objects/day (500-640 news + ~100 social + ~18-20 paper)",
+        "required_3x_drain_rate_per_day": 2280,
+        "after_fix_drain_rate_at_300s_ticks_288_per_day": {
+          "measured_hosted_ratio_mix_28_per_tick": {"objects_per_day": 8064, "multiple_of_760_inflow": 10.61},
+          "worst_case_all_512tok_unloaded_16_per_tick": {"objects_per_day": 4608, "multiple_of_760_inflow": 6.06},
+          "worst_case_hosted_contention_15s_per_chunk_12_per_tick": {"objects_per_day": 3456, "multiple_of_760_inflow": 4.55}
+        },
+        "estimated_days_to_drain_hosted_3138_non_market_backlog": "0.43 to 1.16 days (well under 7-day AC8 window)"
+      }
+    },
+    "6_live_search_callers_query_log_and_non_market_unchanged": {
+      "status": "met",
+      "query_log_and_owner_facts": {
+        "retrieval_query_log_20261117_to_20261211": "88 real queries; returned_ids include 0 market rows",
+        "market_data_owner_confirmation": "cb4f6795 confirmed NO live market reader uses Search on 2026-12-11 (~10:5xZ); market readers use daily_bars and source-ingest snapshots API; lean_runtime and market_data have zero Search references"
+      },
+      "live_search_callers": [
+        {
+          "caller": "services/knowledge/case_file.py",
+          "endpoints": ["POST /api/search/v2/query", "POST /api/search/v2/citations/resolve"],
+          "requested_source_types": ["news", "social", "paper", "filing", "macro", "internal_note"],
+          "requests_market": false
+        },
+        {
+          "caller": "services/memory/search_retrieval.py (SearchServiceClient; legacy dead path per SD 2.6)",
+          "endpoints": ["POST /api/search/query"],
+          "requested_source_types": "passes caller filters.source_types (never market)",
+          "requests_market": false
+        },
+        {
+          "caller": "services/control-plane/bff/ports/research_knowledge_source.py",
+          "endpoints": ["GET /api/search/index/freshness", "GET /api/search/index/pipeline-runs", "GET /api/search/index/materialize"],
+          "requested_source_types": "none (index ops/freshness metadata only)",
+          "requests_market": false
+        },
+        {
+          "caller": "services/control-plane/bff/source_search_ops_client.py",
+          "endpoints": ["POST /api/search/index/refresh", "POST /api/search/index/materialize"],
+          "requested_source_types": "none (index refresh/materialize admin triggers only)",
+          "requests_market": false
+        },
+        {
+          "caller": "services/search/scheduler_worker.py",
+          "endpoints": ["POST /api/search/index/refresh", "POST /api/search/index/materialize"],
+          "requested_source_types": "none (scheduled index maintenance only)",
+          "requests_market": false
+        },
+        {
+          "caller": "services/source_ingestion/pipeline.py",
+          "endpoints": ["POST /api/search/index/source-completions"],
+          "requested_source_types": "none (ingest completion notification only)",
+          "requests_market": false
+        },
+        {
+          "caller": "scripts/run_source_search_live_connector_smoke.py",
+          "endpoints": ["POST /api/search/index/refresh", "POST /api/search/query"],
+          "requested_source_types": ["news (env SOURCE_SEARCH_LIVE_SOURCE_TYPE default)"],
+          "requests_market": false
+        },
+        {
+          "caller": "scripts/smoke_source_search_bounded.py",
+          "endpoints": ["GET /api/search/index/source-completions/{id}", "GET /api/search/index/pipeline-runs", "POST /api/search/index/refresh", "POST /api/search/query"],
+          "requested_source_types": ["internal_note"],
+          "requests_market": false
+        },
+        {
+          "caller": "scripts/smoke_honest_stack.py",
+          "endpoints": ["POST /api/search/index/reload", "POST /api/search/index/refresh", "GET /api/search/index/freshness", "GET /api/search/index/pipeline-runs", "POST /api/search/query", "GET /api/search/snapshots/{id}", "POST|GET /api/search/index/materialize"],
+          "requested_source_types": ["internal_note"],
+          "requests_market": false
+        }
+      ],
+      "non_market_and_source_evidence_unchanged": "Proven by test_pipeline_indexes_no_market_rows_and_preserves_other_types_and_source_store: macro, news, social, paper, and internal_note remain active, embedded, and searchable in hybrid mode; all source_record, evidence_item, evidence_bundle, and knowledge_object rows in source_ingest.source_evidence (including all market rows) are completely untouched."
+    },
+    "7_runtime_budget": {
+      "status": "stated_and_measured",
+      "new_writers_jobs_tables_or_schema": "none: reuses existing IncrementalIndexPipeline, search-index-scheduler, search_retrieval_index, and Phase D retire_superseded_duplicates; zero schema migration needed",
+      "cadence_and_cap": "existing search-index-scheduler 300s cadence; refresh capped at 32 docs/run, 4 docs/chunk, 45.0s budget; Phase D retirement capped at SEARCH_INDEX_RETIRE_BATCH_SIZE=500 rows/run",
+      "daily_writes_stopped": "~3,700 market embeddings/day stop (~14.5 MiB/day raw float32 vector payloads + HNSW insert growth eliminated)",
+      "one_time_retirement": "existing ~58,480 indexed market rows become inactive (is_active=FALSE, embedding=NULL) once across ~117 bounded runs (~9.75 hours) and are never written again",
+      "cleanup": "Phase D stops updating once active/embedded market count reaches 0; PostgreSQL autovacuum marks dead heap/TOAST/HNSW slots reusable in-place for future non-market writes; physical relation shrinkage requires REINDEX INDEX CONCURRENTLY idx_search_retrieval_embedding / compaction (see residual_findings)",
+      "local_pgvector_size_measurement": {
+        "scale": "1:10 hosted ratio copy on pgvector/pgvector:pg16 (5,848 market + 1,187 non-market = 7,035 rows; 83.1% market share; 1024-dim vectors)",
+        "before_retire": {
+          "total_rows": 7035,
+          "active_rows": 7035,
+          "active_market_rows": 5848,
+          "embedded_rows": 7035,
+          "heap_bytes": 9830400,
+          "toast_bytes": 39133184,
+          "table_with_toast_bytes": 48963584,
+          "hnsw_index_bytes": 53485568,
+          "tsv_index_bytes": 4849664,
+          "all_indexes_bytes": 59359232,
+          "total_bytes": 108322816
+        },
+        "after_retire_before_vacuum": {
+          "total_rows": 7035,
+          "active_rows": 1187,
+          "active_market_rows": 0,
+          "embedded_rows": 1187,
+          "heap_bytes": 17793024,
+          "toast_bytes": 39133184,
+          "table_with_toast_bytes": 56926208,
+          "hnsw_index_bytes": 53485568,
+          "tsv_index_bytes": 5750784,
+          "all_indexes_bytes": 60874752,
+          "total_bytes": 117800960,
+          "note": "One-time UPDATE adds +7.59 MiB (+8.7%) transient MVCC dead tuples before VACUUM/compaction"
+        },
+        "after_vacuum_analyze": {
+          "total_rows": 7035,
+          "active_rows": 1187,
+          "active_market_rows": 0,
+          "embedded_rows": 1187,
+          "heap_bytes": 17793024,
+          "toast_bytes": 39133184,
+          "table_with_toast_bytes": 56926208,
+          "hnsw_index_bytes": 53485568,
+          "tsv_index_bytes": 5849088,
+          "all_indexes_bytes": 60973056,
+          "total_bytes": 117899264,
+          "note": "Normal VACUUM marks dead TOAST/HNSW space reusable in-place without truncating relation files"
+        },
+        "after_reindex_hnsw_and_vacuum_full": {
+          "total_rows": 7035,
+          "active_rows": 1187,
+          "active_market_rows": 0,
+          "embedded_rows": 1187,
+          "heap_bytes": 9830400,
+          "toast_bytes": 12247040,
+          "table_with_toast_bytes": 22077440,
+          "hnsw_index_bytes": 9666560,
+          "tsv_index_bytes": 712704,
+          "all_indexes_bytes": 11337728,
+          "total_bytes": 33415168,
+          "hnsw_reduction_percent": 81.9,
+          "toast_reduction_percent": 68.7,
+          "total_relation_reduction_percent": 69.2
+        }
+      }
+    },
+    "8_hosted_acceptance": {
+      "status": "not claimed",
+      "note": "Requires a dev release serving this change, ~117 scheduler ticks (~10 hours) to retire active market rows to 0, and up to 7 days (projected ~0.5-1.2 days) for indexable backlog to drop below one day of inflow and newest indexed news within 24 hours of newest captured news. Verified later by the operator hosted acceptance task."
+    },
+    "9_no_existing_test_weakened": {
+      "status": "met",
+      "how": "git diff --numstat shows pure additions only on test files: services/search/test_index_pipeline.py (+229/-0) and services/search/tests/test_pg_retrieval.py (+38/-0). Zero existing assertions were weakened, modified, or deleted."
+    },
+    "additional_freshness_status_requirement": {
+      "status": "met",
+      "how": "IncrementalIndexPipeline.freshness_status() now reports backlog_count, oldest_waiting_object_at, and oldest_waiting_age_seconds (via PostgresStreamingEvidenceRepository.indexable_backlog_summary in streaming mode and _waiting_backlog_age in non-streaming mode, excluding market rows). It reports fresh (status='fresh', is_fresh=True, within_sla=True) ONLY when both seconds_since_last_run and oldest_waiting_age_seconds (when backlog_count > 0) are within freshness_sla_seconds. All 11 existing response keys consumed by services/control-plane/bff/ports/research_knowledge_source.py (~line 4879) are preserved; when backlog_count == 0, staleness_seconds == seconds_since_last_run as before. Proven by test_freshness_status_stale_when_waiting_backlog_older_than_sla, test_freshness_status_reports_backlog_and_oldest_waiting_age_on_real_pg, and services/control-plane/bff/tests/test_research_knowledge_source_ports.py."
+    }
+  },
+  "verification": {
+    "python_interpreter": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py from $PANTHEON_DEPENDENCY_PYTHON)",
+    "real_pgvector_no_market_rows_suite": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_index_no_market_rows.py",
+      "container": "pgvector/pgvector:pg16 via scripts.disposable_container.label_args('search-no-market-rows-test'), removed in fixture finally block",
+      "result": "5 passed in 8.47s (exit 0)"
+    },
+    "search_core_pipeline_pgvector_and_store_batch": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/test_index_pipeline.py services/search/tests/test_pg_retrieval.py services/search/tests/test_index_no_market_rows.py services/search/tests/test_index_one_active_row_per_page.py services/search/tests/test_retrieval_activation.py services/search/tests/test_search_refresh.py services/search/tests/test_retrieval_query_log.py services/search/tests/test_memory_projection_removed.py services/search/tests/test_search_memory_bound.py services/search/test_index_scheduler_worker.py services/search/test_postgres_store.py services/search/test_retriever_mixed_tz_sort.py services/search/tests/test_query_path_statements.py services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_embedding_cpu_bound.py services/search/tests/test_retrieval_schema_on_start.py",
+      "result": "250 passed, 31 skipped in 146.74s (exit 0; skipped tests are opt-in external-DSN integration tests)"
+    },
+    "search_http_contract_and_bff_ports_batch": {
+      "command": "PANTHEON_SEARCH_BACKEND=jsonl .venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_case_file_collector_grant.py services/search/tests/test_citation_resolve.py services/search/tests/test_contracts.py services/search/tests/test_e2e_record_exclusion.py services/search/tests/test_governed_search.py services/search/tests/test_governed_search_v2.py services/search/tests/test_http_service.py services/search/tests/test_local_retrieval_isolation.py services/search/tests/test_materialized_index.py services/search/tests/test_retrieval_rank_filter_cutoff_contract.py services/search/tests/test_service_activation_contract.py services/search/tests/test_structured_alpha.py services/control-plane/bff/tests/test_research_knowledge_source_ports.py -k 'not slow'",
+      "result": "182 passed, 5 skipped, 4 subtests passed in 35.41s (exit 0)"
+    }
+  },
+  "not_changed": [
+    "docker-compose.yml (no env var changes needed; search-svc inherits updated index_pipeline.py defaults and preserves test_embedding_cpu_bound.py CPU/env contracts)",
+    "services/search/sql/retrieval_index.sql (no schema change needed)",
+    "services/source_ingestion/* and source_ingest.source_evidence (all market source records stay untouched)",
+    "docs/operations/problem-register.md (excluded by task brief)",
+    "hosted dev environment (no VM/SSH access)"
+  ],
+  "residual_findings": [
+    "Physical disk/HNSW shrinkage (~81.9% HNSW index reduction, ~69.2% total relation reduction on local 1:10 copy) does not occur automatically from UPDATE ... SET embedding = NULL plus normal autovacuum: normal VACUUM marks freed heap/TOAST/HNSW space reusable in-place (halting further growth) while keeping current relation file sizes (~2.7 GB table / 538 MB HNSW index on hosted dev's 1 GiB retrieval-postgres). Once Phase D finishes retiring active market rows (~117 runs), reclaiming physical HNSW/table pages on hosted dev requires a one-time online REINDEX INDEX CONCURRENTLY idx_search_retrieval_embedding (or rebuild_index) tracked under the owning RC4/storage work package."
+  ]
+}
