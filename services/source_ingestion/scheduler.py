@@ -1865,15 +1865,6 @@ def typed_failure_for_exception(exc: Exception) -> dict[str, Any]:
             "egress_denial": payload,
         }
     error_type = type(exc).__name__
-    if getattr(exc, "typed_code", None):  # e.g. an empty official industry list
-        return {
-            "schema_version": "source_ingest_typed_failure.v1",
-            "category": "persistence",
-            "code": exc.typed_code,
-            "error_type": error_type,
-            "retryable": False,
-            **(getattr(exc, "typed_detail", None) or {}),
-        }
     lowered = error_type.lower()
     if "credential" in lowered or "auth" in lowered:
         category, code, retryable = "credential", "credential_unavailable", False
@@ -1970,13 +1961,6 @@ class IngestionScheduler:
                 run.normalized_count = sum(1 for record in batch.records if not record.is_rejected)
                 run.rejected_count = sum(1 for record in batch.records if record.is_rejected)
                 if run.raw_count == 0 and not batch.empty_ok:
-                    from .chip_publication_schedule import is_company_profile_connector
-                    if is_company_profile_connector(connector_id):
-                        from .connector_definitions import TW_CHIP_REFRESH_PROFILES
-                        from .market_data_storage import IndustryClassificationListRefused
-                        raise IndustryClassificationListRefused(
-                            "/".join(str(v).upper() for v in TW_CHIP_REFRESH_PROFILES[connector_id]["venues"]),
-                            0, None, "empty")
                     raise SourceEvidenceError(
                         "scheduled ingest returned zero rows without explicit no-new-data marker"
                     )

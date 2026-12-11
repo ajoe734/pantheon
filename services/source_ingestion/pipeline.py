@@ -1307,6 +1307,22 @@ class IngestPipelineService:
             "receipt": receipt.to_dict() if receipt is not None else None,
         }
 
+    @staticmethod
+    def _empty_industry_list_failure(connector: SourceConnector, result: Any) -> Any:
+        """A genuinely empty official industry list carries its own typed reason, not the generic zero-row rejection."""
+        from .chip_publication_schedule import is_company_profile_connector
+        failure = result.typed_failure
+        if (result.run.status.value != "failed" or result.run.raw_count != 0 or not failure
+                or failure.get("code") != "source_evidence_rejected"
+                or not is_company_profile_connector(connector.connector_id)):
+            return result
+        from .connector_definitions import TW_CHIP_REFRESH_PROFILES
+        from .market_data_storage import INDUSTRY_LIST_REFUSED_CODE
+        venues = "/".join(str(v).upper() for v in TW_CHIP_REFRESH_PROFILES[connector.connector_id]["venues"])
+        return replace(result, typed_failure={
+            **failure, "category": "persistence", "code": INDUSTRY_LIST_REFUSED_CODE, "retryable": False,
+            "venue": venues, "received": 0, "stored": None, "reason": "empty"})
+
     def run_job(
         self,
         *,
@@ -1340,6 +1356,7 @@ class IngestPipelineService:
             frontier_id=frontier_id,
             defer_commit=True,
         )
+        result = self._empty_industry_list_failure(connector, result)
         evidence_refs: dict[str, Any] = {
             "source_ids": [],
             "evidence_item_ids": [],

@@ -43,7 +43,7 @@
   "hosted_acceptance_pending": "criterion 8: market-data coordinator after the serving Root",
   "review_fix_20261211": {
     "fetch_failure": "write_run skips the list guard for failed/rejected runs; a TimeoutError keeps network_transport_failure retryable=True",
-    "empty_official_response": "scheduler zero-row check raises IndustryClassificationListRefused for company-profile connectors; receipt code industry_classification_list_incomplete (stored count unknown there)",
+    "empty_official_response": "run_job re-types the scheduler zero-row failure of company-profile connectors; receipt code industry_classification_list_incomplete (stored count unknown there)",
     "receipt_detail": "typed_failure carries venue, received, stored, reason",
     "tests": "test_industry_classification_storage_guard.py: run_job receipt, fetch timeout, refresh outcome summary; 99 passed in guard+taiwan connectors suites"
   }
