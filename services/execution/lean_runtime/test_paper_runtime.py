@@ -12202,3 +12202,114 @@ class TestAgoraTraderIntentRiskGateRejectionRecord(unittest.TestCase):
                 lifecycle_outbox_path=Path(tmpdir) / "outbox.json",
             )
             self.assertIs(worker._algo._signal_store, store)
+
+
+class TestRiskFactsSingleSourceGate(unittest.TestCase):
+    """PAPER-RISK-FACTS-SINGLE-SOURCE-20261210: decision and gate read the same used facts."""
+
+    POLICY = {
+        "risk_policy_id": "rp-facts-3", "version": "3.0", "status": "active",
+        "allowed_stages": ["paper"], "allowed_asset_classes": ["equity", "future"],
+        "gross_limit": 3.0, "net_limit": 3.0, "max_leverage": 3.0, "max_single_name_weight": 0.5,
+        "max_sector_exposure": {"24": 0.5, "*": 0.5}, "turnover_limit": 0.3,
+        "liquidity_constraints": {"max_order_pct_adv": 0.5},
+        "metadata": {"tenant_id": "tenant-dev", "explicit_policy": True},
+    }
+
+    def _root(self):
+        from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache
+
+        clear_market_fact_cache()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        ind = root / "normalized" / "tw_industry_classification" / "date=2026-11-24"
+        ind.mkdir(parents=True)
+        row = {"symbol": "2330", "industry_code": 24, "industry_code_raw": "24", "venue": "TWSE",
+               "observed_at": "2026-11-24T02:00:00Z"}
+        (ind / "ingest-ind.jsonl").write_text(json.dumps(
+            {"source_id": "tw_official_industry_classification", "metadata": {"normalized_row": row}}) + "\n")
+        write_daily_bars_store(root, [f"2026-11-{d:02d}" for d in range(1, 21)], {"2330": 10_000.0})
+        return root
+
+    def _algo(self, events, state_path):
+        return PaperExecutionAlgorithm(
+            initial_cash=100_000.0, event_sink=events.append, persona_binding_id="pcb-facts-1",
+            capital_pool_id="pool-facts", capital_pool_reader=lambda _p: {
+                "pool_id": "pool-facts", "tenant_id": "tenant-dev", "status": "active", "currency": "TWD",
+                "budget": 100_000.0, "single_runtime_enforced": True,
+                "metadata": {"tenant_id": "tenant-dev", "risk_policy": self.POLICY, "risk_policy_explicit": True}},
+            risk_policy=self.POLICY, in_process_broker=True, state_path=state_path)
+
+    def _order(self, algo, root, side, qty, signal_id):
+        algo.SetCurrentSignalContext({
+            "market_price": 1000.0, "market_price_as_of": "2026-11-30T09:00:00+08:00",
+            "market_price_source": "source-ingest://snapshots/2330", "as_of_trading_day": "2026-11-27",
+            "normalized_root": str(root)})
+        algo.SubmitTaiwanBrokerOrder("2330.TW", signal_id=signal_id, side=side, quantity=qty,
+                                     quantity_type="SHARES", action=side.upper())
+
+    def test_a_fill_written_after_taiwan_midnight_counts_in_its_price_session_and_survives_a_restart(self) -> None:
+        from services.execution.lean_runtime.expression_inputs import build_expression_inputs
+        from services.capital.risk_policy import RiskPolicy
+
+        root = self._root()
+        state = str(Path(tempfile.mkdtemp()) / "ledger.json")
+        events: list[Any] = []
+        # written 2026-11-30T23:38Z = 2026-12-01 in Taiwan; its price is the 2026-11-30 open.
+        with patch("services.execution.lean_runtime.paper_runtime._iso_now", return_value="2026-11-30T23:38:21Z"):
+            algo = self._algo(events, state)
+            self.assertTrue(algo.BindPerformanceBinding("pcb-facts-1"))  # a production ledger is bound to its binding
+            self._order(algo, root, "buy", 6.0, "sig-2330-open")
+        self.assertEqual(events[-1].event_type, "paper_fill_simulated")
+        self.assertEqual(algo._turnover_by_session, {"2026-11-30": 6000.0})
+
+        self.enterContext(patch.dict(os.environ, {"PANTHEON_TAIFEX_SSF_NORMALIZED_ROOT": str(root)}))
+        policy = RiskPolicy.from_mapping(self.POLICY)
+        pool = {"pool_id": "pool-facts", "budget": 100_000.0, "metadata": {}}
+        restarted = self._algo([], state)  # restarted from its ledger file
+        self.assertTrue(restarted.BindPerformanceBinding("pcb-facts-1"))
+        for runtime in (algo, restarted):
+            book = runtime.published_ledger_book()
+            gate_used, _ = runtime._resolve_prior_turnover_notional(policy, session="2026-11-30")
+            gate_sector, _ = runtime._resolve_sector_classifications(["2330"], as_of_trading_day="2026-11-27")
+            gate_adv = runtime._resolve_order_avg_daily_volume("2330", "eq:2330", "cash_share",
+                                                               as_of_trading_day="2026-11-27")
+            summary = {"ledger_fill_count": 1, "ledger_cash": 94_000.0, "positions": [],
+                       "ledger_book": {"account_facts": book}}
+            budget = build_expression_inputs(
+                pool=pool, policy=policy, summary=summary, normalized_root=str(root),
+                as_of_trading_day="2026-11-27", fill_session="2026-11-30", symbols=["2330"])["risk_budget"]
+            self.assertEqual((runtime._turnover_by_session, gate_used), ({"2026-11-30": 6000.0}, 6000.0))
+            self.assertEqual(budget["turnover_used_notional"], gate_used)
+            self.assertEqual(budget["sector_by_underlying"], {"2330": gate_sector["2330"]})
+            self.assertEqual(budget["avg_daily_volume_by_underlying"], {"2330": gate_adv})
+            # one session later the 11-30 fill is outside a one-session window, on both sides
+            self.assertEqual(runtime._resolve_prior_turnover_notional(policy, session="2026-12-01"), (0.0, False))
+
+    def test_an_unpublished_book_blocks_an_increase_and_still_allows_a_reduce(self) -> None:
+        root = self._root()
+        events: list[Any] = []
+        algo = self._algo(events, None)
+        self._order(algo, root, "buy", 6.0, "sig-open")
+        self.assertEqual(events[-1].event_type, "paper_fill_simulated")
+        algo._turnover_by_session = None  # a refused or not yet rebuilt ledger
+        self._order(algo, root, "buy", 1.0, "sig-more")
+        self.assertEqual(events[-1].event_type, "order_rejection")
+        self.assertEqual(events[-1].metadata["reason"], "turnover_unavailable")
+        self._order(algo, root, "sell", 6.0, "sig-close")
+        self.assertEqual(events[-1].event_type, "paper_fill_simulated")
+
+    def test_a_refused_runtime_ledger_load_is_turnover_unavailable_for_the_gate(self) -> None:
+        from services.capital.risk_policy import RiskPolicy
+
+        root = self._root()
+        state = Path(tempfile.mkdtemp()) / "ledger.json"
+        state.write_text("{not json")
+        algo = self._algo([], str(state))
+        self.assertTrue(algo._state_load_error)
+        policy = RiskPolicy.from_mapping(self.POLICY)
+        self.assertEqual(algo._resolve_prior_turnover_notional(policy, session="2026-11-30"), (None, True))
+        algo._turnover_by_session = {}  # live memory must not be trusted over a refused ledger
+        self.assertEqual(algo._resolve_prior_turnover_notional(policy, session="2026-11-30"), (None, True))
+
