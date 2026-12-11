@@ -3,12 +3,13 @@
 # acceptance-compose-service: paper-fleet-reconciler
 """Read-only: the telemetry ledger_book equals the runtime ledger file for every current paper account.
 
-RC4 WP4.4 step 1. For each current paper account (the one active or paused paper binding of a runtime):
+RC4 WP4.4 steps 1 and 2. For each current paper account (the one active or paused paper binding of a runtime):
   - the ledger file (revision, cash, position rows, binding_lineage, turnover_by_session) equals the
     telemetry summary key ``ledger_book`` (the published book);
-  - summary ``positions`` agree with the ledger rows on quantity, average price and costs within 1e-6
-    (realized_pnl per row is reported and never judged: an account recovered with a closed segment books
-    it only in the account totals).
+  - summary ``positions`` agree with the ledger rows on quantity, average price and costs within 1e-6, and on
+    gross_realized_pnl (row realized_pnl) and realized_pnl (row realized_pnl minus costs);
+  - summary positions_status is not "unavailable" while the book is not refused, and
+    paper_account_lineage_binding_ids equals the book binding_lineage.
 A difference is re-read for up to 60 seconds (the next heartbeat tick publishes a changed book) before it
 is reported. Exit 0: every account equal and at least one open row. 77: inputs unavailable, or every
 account flat (nothing to compare). 1: any difference or missing book. Runs with the container's own
@@ -100,6 +101,10 @@ def compare_account(saved, summary):
                 if not close(want.get(key), got.get(key)):
                     diffs.append("rows")
     positions = summary.get("positions")
+    if not stored.get("refusal") and summary.get("positions_status") == "unavailable":
+        diffs.append("summary_positions_status")
+    if summary.get("paper_account_lineage_binding_ids") != book.get("binding_lineage"):
+        diffs.append("summary_lineage")
     if erows is not None:
         if not isinstance(positions, list):
             diffs.append("summary_positions_unavailable")
@@ -116,6 +121,11 @@ def compare_account(saved, summary):
                                            ("costs", "costs", "summary_costs")):
                     if not close(row.get(ours), other.get(theirs)):
                         diffs.append(code)
+                if not close(row.get("realized_pnl"), other.get("gross_realized_pnl")):
+                    diffs.append("summary_gross_realized_pnl")
+                if (not isinstance(row.get("realized_pnl"), (int, float)) or not isinstance(row.get("costs"), (int, float))
+                        or not close(row["realized_pnl"] - row["costs"], other.get("realized_pnl"))):
+                    diffs.append("summary_realized_pnl")
     return sorted(set(diffs))
 
 
@@ -175,10 +185,7 @@ def judge(args, sleep=time.sleep, clock=time.monotonic):
             rows = open_rows(saved)
             if rows:
                 holders.append(runtime_id)
-            realized = [{"instrument_id": r.get("instrument_id"), "ledger_realized_pnl": r.get("realized_pnl")}
-                        for r in rows]
-            report.append({"runtime_id": runtime_id, "open_rows": len(rows), "differences": diffs,
-                           "realized_pnl_reported_not_judged": realized})
+            report.append({"runtime_id": runtime_id, "open_rows": len(rows), "differences": diffs})
             failed = failed or bool(diffs)
         if not failed or clock() >= deadline:
             break
