@@ -54,6 +54,9 @@ def search_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     calls: list[dict] = []
 
     def fake_http_json(endpoint, path, *, tenant_id, method="GET", body=None, params=None, timeout=15.0):
+        if path.endswith("/instruments"):
+            # A demand has no strategy artifacts: the underlying comes from the persona record (hosted shape).
+            return {"persona_id": BODY["persona_id"], "instruments": ["2330.TWSE"]}
         if path != "/api/search/v2/query":
             raise cf.OwnerUnavailable("owner_unconfigured")
         calls.append({"token": endpoint.token if endpoint else None, "body": body})

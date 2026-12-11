@@ -327,7 +327,7 @@ def test_case_file_composer_attribution_reaches_existing_query_logger(
     with client_factory(backend) as client:
         cf, bridge, sent = _case_file_bridge(client)
         subject = cf.Subject(decision_type=decision_type, persona_id="p1", tenant_id="t1",
-                             strategy_family="fam-a", member_artifact_refs=("reg-1",))
+                             strategy_family="fam-a", underlyings=("2330.TWSE",), member_artifact_refs=("reg-1",))
         caller = cf.Caller(actor_id="svc-case-file", actor_roles=("researcher",), session_id="s-1",
                            source_event_id=source_event_id)
         with mock.patch.object(cf, "http_json", bridge):

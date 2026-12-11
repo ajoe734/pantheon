@@ -1260,8 +1260,9 @@ def compose_meeting_case_file(
             tenant_id=tenant_id or "default",
             strategy_family=meeting_code or "consult",
             member_artifact_refs=tuple(bounded_registry_refs),
-            # The meeting's actual question drives the Search evidence query.
-            question=str(topic or ""),
+            # Only a question typed by a person joins the Search evidence sentence. A topic written by the meeting
+            # triggers (convened by a persona) is a title, not a question, and is never sent.
+            question="" if str((convened_by or {}).get("kind") or "").strip() == "persona" else str(topic or ""),
         ),
         caller,
         eff_owners,
@@ -1587,7 +1588,9 @@ def compose_meeting_case_file(
             grp.pop("reason", None)
         else:
             grp["status"] = "ok" if g_items else "empty"
-            grp.pop("reason", None)
+            if g_items:
+                # An empty group keeps its reason (e.g. evidence no_question).
+                grp.pop("reason", None)
 
     all_items: List[Dict[str, Any]] = []
     for g_name in decision_case.GROUPS:

@@ -355,3 +355,20 @@ def test_evolution_case_file_search_carries_decision_type_and_owned_decision_id(
     assert body["caller_decision_type"] == "evolution_proposal"
     assert body["source_event_id"] == "evd-attr-1"
     assert body["request_id"] == "case-file-evd-attr-1" and body["retrieval_mode"] == "hybrid"
+
+
+def _cf_groups(evidence):
+    empty = {"status": "empty", "items": [], "truncated": False, "unavailable": []}
+    return {"groups": {"facts": dict(empty), "similar_history": dict(empty), "lessons": dict(empty),
+                       "evidence": evidence}}
+
+
+def test_no_question_evidence_is_not_a_refusal_but_a_search_failure_still_is():
+    no_question = {"status": "empty", "reason": "no_question", "items": [], "truncated": False, "unavailable": [],
+                   "question": {"version": "evidence_question.v1", "missing": ["underlying", "mechanism"]}}
+    executor.validate_case_file_availability(_cf_groups(no_question))  # does not raise
+    failed = {"status": "unavailable", "reason": "search_gateway:timeout", "items": [], "truncated": False,
+              "unavailable": [{"owner": "search_gateway", "reason": "timeout"}]}
+    with pytest.raises(executor.ExecutorRefusal) as err:
+        executor.validate_case_file_availability(_cf_groups(failed))
+    assert "case_file_unavailable:evidence:search_gateway:timeout" in str(err.value)

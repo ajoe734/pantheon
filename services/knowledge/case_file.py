@@ -21,11 +21,14 @@ import base64
 import hashlib
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from services.service_token_file import configured_service_token
@@ -322,6 +325,10 @@ class _Group:
     def __init__(self, name: str):
         self.name, self.items, self.unavailable, self.truncated = name, [], [], False
         self.search = None  # the bounded Search request actually sent (question-driven queries only)
+        self.reason = ""  # set on an empty group that was deliberately not queried (evidence: no_question)
+        self.question: Optional[dict] = None  # evidence only: the typed question the request was built from
+        self.known_underlyings: list = []  # facts only: codes read from registry entries
+        self.known_mechanisms: list = []  # facts only: strategy logic kinds read from registry entries
 
     def missing(self, owner: str, reason: str) -> None:
         self.unavailable.append({"owner": owner, "reason": reason})
@@ -339,6 +346,10 @@ class _Group:
                "unavailable": list(self.unavailable)}
         if status == "unavailable":
             out["reason"] = "; ".join(f"{u['owner']}:{u['reason']}" for u in self.unavailable)
+        elif status == "empty" and self.reason:
+            out["reason"] = self.reason
+        if self.question:
+            out["question"] = self.question
         if with_search and self.search:
             out.update(self.search)
         return out
@@ -371,11 +382,132 @@ def lesson_query(subject: Subject) -> tuple:
     return " ".join(t for t in terms if t), tags
 
 
-def evidence_query(subject: Subject) -> str:
-    """Search query for the evidence group: the actual question first, then the strategy terms."""
-    query, _tags = lesson_query(subject)
-    question = " ".join(str(subject.question or "").split())[:MAX_QUESTION_CHARS]
-    return f"{question} {query}".strip() if question else query
+QUESTION_VERSION = "evidence_question.v1"
+NO_QUESTION_REASON = "no_question"
+_MAX_QUESTION_UNDERLYINGS = 4
+_MAX_KEYWORD_TERMS = 8
+_MECHANISM_FILLER = frozenset({"close", "to", "of", "and", "the", "on", "by", "based", "for", "in", "a"})
+_SECURITY_VOCABULARY = Path(__file__).resolve().parents[1] / "source_ingestion" / "l2_relevance_vocabulary.json"
+_CODE_RE = re.compile(r"^(?:[0-9]{4,6}[A-Z]?|[A-Z]{1,5})$")
+# Internal identifiers that must never reach a Search query: persona/strategy/artifact/meeting/run ids, ISO weeks,
+# meeting type codes, snake_case names (families, dataset keys), long hex/uuid fragments.
+INTERNAL_ID_PATTERNS = (
+    re.compile(r"(?i)\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8,}[a-z0-9-]*\b"),
+    re.compile(r"(?i)\b(?:persona|strategy|artifact|meeting|casefile|backtest|demand|packet|decision|run|pcb)[-_:][\w:-]{3,}"),
+    re.compile(r"(?i)\b\d{4}-?W\d{2}\b"),
+    re.compile(r"\bMT-\d\b"),
+    re.compile(r"\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b"),
+    re.compile(r"(?i)\b[0-9a-f]{12,}\b"),
+)
+
+
+def contains_internal_id(text: Any) -> bool:
+    return any(p.search(str(text or "")) for p in INTERNAL_ID_PATTERNS)
+
+
+def _scrub_internal_ids(text: Any) -> str:
+    out = str(text or "")
+    for pattern in INTERNAL_ID_PATTERNS:
+        out = pattern.sub(" ", out)
+    return " ".join(out.replace("()", " ").split())
+
+
+@lru_cache(maxsize=1)
+def _security_names_by_code() -> Mapping[str, str]:
+    """code -> name from the checked-in L2 vocabulary (no new list, no model); unreadable file => codes only."""
+    try:
+        raw = json.loads(_SECURITY_VOCABULARY.read_text(encoding="utf-8")).get("security_names") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out: dict = {}
+    for name, code in raw.items():
+        out.setdefault(str(code).strip(), str(name).strip())
+    return out
+
+
+def normalize_underlying(value: Any) -> str:
+    """``2330.TWSE`` -> ``2330``; anything that is not a plausible bare security code -> ""."""
+    code = str(value or "").strip().split(".")[0].upper()
+    return code if _CODE_RE.match(code) else ""
+
+
+def _mechanism_terms(kind: str) -> list:
+    return [w for w in str(kind or "").lower().replace("-", "_").split("_")
+            if len(w) >= 3 and w not in _MECHANISM_FILLER and w.isalpha()]
+
+
+def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[str] = (),
+                            registry_mechanisms: Sequence[str] = (),
+                            persona_instruments: Optional[Callable[[], Sequence[str]]] = None) -> dict:
+    """The one place the Search evidence question is built (all composing call sites).
+
+    Underlyings: the subject, then registry entries already read by the facts group, then - only when both are
+    empty - the persona record (``persona_instruments`` is called at most once).  Returns ``{"query": "", ...,
+    "missing": [...]}`` when neither an underlying nor a mechanism is known: the caller then sends nothing.
+    """
+    codes: list = []
+    source = ""
+    for label, values in (("subject", subject.underlyings), ("registry", registry_underlyings)):
+        for v in values:
+            c = normalize_underlying(v)
+            if c and c not in codes:
+                codes.append(c)
+                source = source or label
+    if not codes and persona_instruments is not None:
+        for v in persona_instruments() or ():
+            c = normalize_underlying(v)
+            if c and c not in codes:
+                codes.append(c)
+                source = "persona_record"
+    codes = codes[:_MAX_QUESTION_UNDERLYINGS]
+    kinds = list(dict.fromkeys(str(k).strip() for k in registry_mechanisms if str(k).strip()))[:2]
+    mechanism_words = list(dict.fromkeys(w for k in kinds for w in _mechanism_terms(k)))
+    phrases = [" ".join(str(k).lower().replace("-", "_").split("_")) for k in kinds]
+    typed = _scrub_internal_ids(" ".join(str(subject.question or "").split()))[:200] if subject.question else ""
+    if len(typed.replace(" ", "")) < 4:
+        typed = ""
+    out: dict = {"version": QUESTION_VERSION, "query": "", "keyword_terms": [], "underlyings": codes,
+                 "mechanism_terms": mechanism_words, "underlying_source": source}
+    if not codes and not mechanism_words:
+        out["missing"] = ["underlying", "mechanism"]
+        return out
+    names = _security_names_by_code()
+    labels = [f"{names[c]} ({c})" if c in names else c for c in codes]
+    keyword_terms: list = []
+    for c in codes:
+        for term in ((names[c],) if c in names else ()) + (c,):
+            if term not in keyword_terms:
+                keyword_terms.append(term)
+    mechanism = " and ".join(phrases)
+    if labels:
+        sentence = "Recent news, filings and research about " + ", ".join(labels)
+        if mechanism:
+            sentence += f" and {mechanism} strategies"
+    else:
+        sentence = f"Research and evidence on {mechanism} strategies"
+    if typed:
+        sentence += f": {typed}"
+    out["query"] = sentence[:MAX_QUESTION_CHARS]
+    out["keyword_terms"] = keyword_terms[:_MAX_KEYWORD_TERMS]
+    return out
+
+
+def _entry_underlyings(entry: Mapping[str, Any]) -> list:
+    meta = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+    art = meta.get("strategy_artifact") if isinstance(meta.get("strategy_artifact"), Mapping) else {}
+    params = art.get("parameters") if isinstance(art.get("parameters"), Mapping) else (
+        entry.get("parameters") if isinstance(entry.get("parameters"), Mapping) else {})
+    raw = list(meta.get("underlyings") or []) + list(params.get("symbols") or [])
+    return [c for c in (normalize_underlying(v) for v in raw) if c]
+
+
+def _entry_mechanism(entry: Mapping[str, Any]) -> str:
+    meta = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+    art = meta.get("strategy_artifact") if isinstance(meta.get("strategy_artifact"), Mapping) else (
+        entry.get("strategy_artifact") if isinstance(entry.get("strategy_artifact"), Mapping) else {})
+    logic = art.get("strategy_logic") if isinstance(art.get("strategy_logic"), Mapping) else (
+        entry.get("strategy_logic") if isinstance(entry.get("strategy_logic"), Mapping) else {})
+    return str(logic.get("kind") or "").strip()
 
 
 def subject_anchors(subject: Subject) -> list:
@@ -780,6 +912,11 @@ def _facts(subject: Subject, owners: Owners, budgets: Budgets, g: _Group) -> Sub
             g.missing("telemetry", exc.reason)
     else:
         g.missing("telemetry", "persona_capital_binding_id_not_supplied")
+    for e in resolved_entries:
+        g.known_underlyings.extend(c for c in _entry_underlyings(e) if c not in g.known_underlyings)
+        kind = _entry_mechanism(e)
+        if kind and kind not in g.known_mechanisms:
+            g.known_mechanisms.append(kind)
     return subject
 
 
@@ -1176,11 +1313,36 @@ def source_event_ref(value: Any) -> Optional[str]:
     return ref
 
 
-def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group) -> None:
-    query = evidence_query(subject)
+def _persona_instruments_reader(owners: Owners, subject: Subject) -> Callable[[], list]:
+    """One narrow owner read of the persona's watched instruments; a failure means "none known"."""
+    def read() -> list:
+        try:
+            body = http_json(owners.pool, f"/api/personas/{urllib.parse.quote(subject.persona_id, safe='')}/instruments",
+                             tenant_id=subject.tenant_id)
+        except OwnerUnavailable:
+            return []
+        items = body.get("instruments") if isinstance(body, Mapping) else None
+        return list(items) if isinstance(items, list) else []
+    return read
+
+
+def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group,
+              facts: Optional[_Group] = None) -> None:
+    question = build_evidence_question(
+        subject,
+        registry_underlyings=facts.known_underlyings if facts else (),
+        registry_mechanisms=facts.known_mechanisms if facts else (),
+        persona_instruments=_persona_instruments_reader(owners, subject))
+    query = question["query"]
+    g.question = {k: v for k, v in question.items() if k != "query"} | {"search_query": query}
+    if not query:
+        g.reason = NO_QUESTION_REASON
+        g.question = {k: v for k, v in g.question.items() if k != "search_query"}
+        return
     actor_ref, role_refs = _search_caller_identity(owners.search, caller)
     access_scopes, license_scopes, entitlements = _search_caller_grants(owners.search)
-    body = {"query": query, "retrieval_mode": "hybrid", "actor_ref": actor_ref,
+    body = {"query": query, "keyword_terms": list(question["keyword_terms"]),
+            "retrieval_mode": "hybrid", "actor_ref": actor_ref,
             "role_refs": role_refs, "purpose": CASE_FILE_SEARCH_PURPOSE,
             "persona_id": subject.persona_id, "workspace_id": subject.tenant_id,
             "request_id": f"case-file-{caller.session_id}", "trace_id": f"case-file-{caller.session_id}",
@@ -1201,10 +1363,8 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
             # Existing nullable Search query-log attribution fields.
             "caller_decision_type": subject.decision_type,
             "source_event_id": source_event_ref(caller.source_event_id)}
-    if subject.question:
-        # Keep the request that was actually sent even when Search returns nothing or is unavailable.
-        # Questionless callers keep their existing group shape and digest.
-        g.search = {"search_query": query, "search_request_id": body["request_id"]}
+    # Keep the request that was actually sent even when Search returns nothing or is unavailable.
+    g.search = {"search_query": query, "search_request_id": body["request_id"]}
     try:
         resp = http_json(owners.search, "/api/search/v2/query", tenant_id=subject.tenant_id,
                          method="POST", body=body, timeout=search_timeout_seconds()) or {}
@@ -1221,8 +1381,8 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
                                  score=res.get("relevance_score"), mode=mode, budgets=budgets,
                                  citations=list(res.get("citations") or []),
                                  evidence_bundle_id=res.get("evidence_bundle_id"),
-                                 # The query actually sent; only when a question drove it, so questionless digests are unchanged.
-                                 subject_fields={"search_query": query} if subject.question else None))
+                                 subject_fields={"search_query": query},
+                                 page_ref=_page_ref(m, res)))
     if resp.get("results_incomplete") is True:
         raw_reason = str(resp.get("incomplete_reason") or "").strip()
         reason_code = (
@@ -1232,6 +1392,15 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
         )
         g.truncated = True
         g.missing("search_gateway", f"search_incomplete:{reason_code}")
+
+
+def _page_ref(matched: Mapping[str, Any], result: Mapping[str, Any]) -> str:
+    """Best identity of the page an excerpt came from, so repeated copies of one page can be told apart."""
+    for key in ("source_dedupe_key", "canonical_url", "source_url", "url", "content_ref", "source_id"):
+        v = str(matched.get(key) or result.get(key) or "").strip()
+        if v:
+            return v[:256]
+    return ""
 
 
 # ---- composer ----------------------------------------------------------------
@@ -1254,7 +1423,7 @@ def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
     subject = _facts(subject, owners, budgets, groups["facts"]) or subject
     _history(subject, caller, owners, budgets, groups["similar_history"])
     _lessons(subject, caller, owners, budgets, groups["lessons"])
-    _evidence(subject, caller, owners, budgets, groups["evidence"])
+    _evidence(subject, caller, owners, budgets, groups["evidence"], groups["facts"])
     rendered = {n: g.render(budgets, record_search_request) for n, g in groups.items()}
     # total character budget: trim tail items from the largest group until it fits
     def size() -> int:
