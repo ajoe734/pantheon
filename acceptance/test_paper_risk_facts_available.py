@@ -47,3 +47,32 @@ def test_main_without_read_configuration_is_unverifiable(monkeypatch, capsys):
     monkeypatch.delenv("PANTHEON_RUNTIME_MANAGER_URL", raising=False)
     assert probe.main() == 77
     assert "token" not in capsys.readouterr().out
+
+
+HYDRATED = {  # RuntimeBinding.to_dict(): the persona id lives under metadata
+    "binding_id": "rb-9", "status": "active", "deployment_mode": "paper",
+    "metadata": {"persona_id": "p-hydrated", "symbols": ["2330"]},
+}
+
+
+def test_a_hydrated_binding_names_its_persona_from_metadata():
+    seen = []
+    budget = {"turnover_limit": 0.3, "turnover_used": None, "turnover_unavailable": True}
+    failures, checked = probe.judge([HYDRATED], lambda b: seen.append(b["decision_symbols"]) or {"risk_budget": budget})
+    assert failures == [{"persona": "p-hydrated", "limit": "turnover_limit"}]
+    assert (checked, seen) == (1, [["2330"]])
+
+
+def test_main_skips_trader_servant_paper_books(monkeypatch, capsys):
+    import services.execution.lean_runtime.paper_signal_producer as producer
+    import services.execution.lean_runtime.expression_inputs as inputs
+
+    servant = {**HYDRATED, "binding_id": "rb-servant", "metadata": {"persona_id": "p-s", "book_kind": producer.TRADER_SERVANT_PAPER_BOOK_KIND, "symbols": ["2330"]}}
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_URL", "http://runtime-manager")
+    monkeypatch.setattr(producer, "fetch_eligible_paper_bindings", lambda url, raise_on_error=False: [servant, HYDRATED])
+    judged = []
+    monkeypatch.setattr(probe, "judge", lambda bindings, provider: judged.extend(b["binding_id"] for b in bindings) or ([], len(bindings)))
+    monkeypatch.setattr(inputs, "build_production_expression_inputs", lambda: None)
+    assert probe.main() == 0
+    assert judged == ["rb-9"]
+

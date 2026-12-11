@@ -921,6 +921,40 @@ class SingleSourceDecisionTests(unittest.TestCase):
                 out = ep.decide_validated(flat, [_cash_candidate("2317")], held, budget, EP_PARAMS_FACTS)
                 self.assertEqual(out["reason_code"], "close_leg")
 
+    def test_a_refused_ledger_book_is_unavailable_even_when_stale_account_facts_remain(self) -> None:
+        import tempfile
+        from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache
+
+        clear_market_fact_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _facts_root(tmp, {"2317": "25"}, {"2317": 9_000_000.0})
+            refused = {**_book({"2026-11-25": 1_000.0}), "refusal": {"code": "ledger_unreadable", "at": "2026-11-25T01:00:00Z"}}
+            budget = self._inputs("2317", root, refused, symbols=["2317"])["risk_budget"]
+            self.assertTrue(budget["turnover_unavailable"])
+            self.assertIsNone(budget["turnover_used"])
+
+    def test_zero_in_window_plus_open_reservations_is_used_and_allowed_up_to_the_limit(self) -> None:
+        import tempfile
+        from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache
+
+        clear_market_fact_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _facts_root(tmp, {"2317": "25"}, {"2317": 9_000_000.0})
+            reserved = {"order_reservations": [
+                {"underlying": "2317", "instrument_id": "eq:2317", "direction": "LONG", "notional": 10_000.0}]}
+            policy = RiskPolicy.from_mapping({
+                **POLICY, "risk_policy_id": "rp-2317", "version": "3.0", "gross_limit": 3.0, "net_limit": 3.0,
+                "max_leverage": 3.0, "max_single_name_weight": 0.2, "turnover_limit": 0.3, **HOSTED_3_0["2317"]})
+            summary = _summary(ledger_fill_count=2, executed_trade_count=2, ledger_cash=100_000.0, positions=[],
+                               ledger_book=_book({"2026-11-20": 9_000.0}), **reserved)
+            budget = build_expression_inputs(
+                pool=_pool(budget=100_000.0), policy=policy, summary=summary, normalized_root=str(root),
+                as_of_trading_day="2026-11-24", fill_session="2026-11-25", symbols=["2317"])["risk_budget"]
+            self.assertFalse(budget["turnover_unavailable"])
+            self.assertEqual(budget["turnover_used_notional"], 10_000.0)  # zero in window + the open reservation
+            self.assertEqual(budget["turnover_used"], 0.1)
+            self.assertLessEqual(budget["turnover_used"], budget["turnover_limit"])
+
     def test_the_recorded_budget_carries_sectors_only_for_held_and_decided_symbols(self) -> None:
         import tempfile
         from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache

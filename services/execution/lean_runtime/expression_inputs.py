@@ -608,7 +608,8 @@ def build_expression_inputs(
     turnover_limit_val = float(policy.turnover_limit) if policy.turnover_limit is not None else None
     turnover_limit_notional = round(turnover_limit_val * equity, 2) if turnover_limit_val is not None else None
     ledger_book = summary.get("ledger_book")
-    facts = ledger_book.get("account_facts") if isinstance(ledger_book, Mapping) else None
+    refused = isinstance(ledger_book, Mapping) and bool(ledger_book.get("refusal"))
+    facts = ledger_book.get("account_facts") if isinstance(ledger_book, Mapping) and not refused else None
     base_turnover_notional = used_turnover_notional(
         facts.get("turnover_by_session") if isinstance(facts, Mapping) else None,
         fill_session,

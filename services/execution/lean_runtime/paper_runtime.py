@@ -3352,6 +3352,8 @@ class PaperExecutionAlgorithm:
         session: str | None,
     ) -> tuple[float | None, bool]:
         """Used turnover of the window ending with the order's fill session, from this ledger only."""
+        if self._state_load_error or self._state_binding_error or self._state_error:
+            return None, True
         used = used_turnover_notional(self._turnover_by_session, session, turnover_window_sessions(policy))
         return used, used is None
 

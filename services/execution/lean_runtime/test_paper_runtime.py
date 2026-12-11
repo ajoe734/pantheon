@@ -12259,6 +12259,7 @@ class TestRiskFactsSingleSourceGate(unittest.TestCase):
         # written 2026-11-30T23:38Z = 2026-12-01 in Taiwan; its price is the 2026-11-30 open.
         with patch("services.execution.lean_runtime.paper_runtime._iso_now", return_value="2026-11-30T23:38:21Z"):
             algo = self._algo(events, state)
+            self.assertTrue(algo.BindPerformanceBinding("pcb-facts-1"))  # a production ledger is bound to its binding
             self._order(algo, root, "buy", 6.0, "sig-2330-open")
         self.assertEqual(events[-1].event_type, "paper_fill_simulated")
         self.assertEqual(algo._turnover_by_session, {"2026-11-30": 6000.0})
@@ -12266,7 +12267,9 @@ class TestRiskFactsSingleSourceGate(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"PANTHEON_TAIFEX_SSF_NORMALIZED_ROOT": str(root)}))
         policy = RiskPolicy.from_mapping(self.POLICY)
         pool = {"pool_id": "pool-facts", "budget": 100_000.0, "metadata": {}}
-        for runtime in (algo, self._algo([], state)):  # the second one is restarted from its ledger file
+        restarted = self._algo([], state)  # restarted from its ledger file
+        self.assertTrue(restarted.BindPerformanceBinding("pcb-facts-1"))
+        for runtime in (algo, restarted):
             book = runtime.published_ledger_book()
             gate_used, _ = runtime._resolve_prior_turnover_notional(policy, session="2026-11-30")
             gate_sector, _ = runtime._resolve_sector_classifications(["2330"], as_of_trading_day="2026-11-27")
@@ -12296,3 +12299,17 @@ class TestRiskFactsSingleSourceGate(unittest.TestCase):
         self.assertEqual(events[-1].metadata["reason"], "turnover_unavailable")
         self._order(algo, root, "sell", 6.0, "sig-close")
         self.assertEqual(events[-1].event_type, "paper_fill_simulated")
+
+    def test_a_refused_runtime_ledger_load_is_turnover_unavailable_for_the_gate(self) -> None:
+        from services.capital.risk_policy import RiskPolicy
+
+        root = self._root()
+        state = Path(tempfile.mkdtemp()) / "ledger.json"
+        state.write_text("{not json")
+        algo = self._algo([], str(state))
+        self.assertTrue(algo._state_load_error)
+        policy = RiskPolicy.from_mapping(self.POLICY)
+        self.assertEqual(algo._resolve_prior_turnover_notional(policy, session="2026-11-30"), (None, True))
+        algo._turnover_by_session = {}  # live memory must not be trusted over a refused ledger
+        self.assertEqual(algo._resolve_prior_turnover_notional(policy, session="2026-11-30"), (None, True))
+

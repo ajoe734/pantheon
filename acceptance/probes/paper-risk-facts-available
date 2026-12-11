@@ -54,7 +54,8 @@ def judge(bindings, provider):
 
     failures, checked = [], 0
     for binding in bindings:
-        persona = str(binding.get("persona_id") or binding.get("binding_id") or "unknown")
+        meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
+        persona = str(meta.get("persona_id") or binding.get("persona_id") or binding.get("binding_id") or "unknown")
         symbols = decided_symbols(binding)
         if not symbols:
             failures.append({"persona": persona, "limit": "decided_symbol_unknown"})
@@ -71,14 +72,18 @@ def judge(bindings, provider):
 
 def main():
     from services.execution.lean_runtime.expression_inputs import build_production_expression_inputs
-    from services.execution.lean_runtime.paper_signal_producer import fetch_eligible_paper_bindings
+    from services.execution.lean_runtime.paper_signal_producer import (
+        _is_trader_servant_paper_book_binding,
+        fetch_eligible_paper_bindings,
+    )
 
     url = os.getenv("PANTHEON_RUNTIME_MANAGER_URL", "").strip()
     if not url:
         print(json.dumps({"status": "unverifiable", "code": "read_configuration_missing"}))
         return 77
     try:
-        bindings = [b for b in fetch_eligible_paper_bindings(url, raise_on_error=True) if b.get("status") == "active"]
+        bindings = [b for b in fetch_eligible_paper_bindings(url, raise_on_error=True) if b.get("status") == "active"
+                    and not _is_trader_servant_paper_book_binding(b)]
         if not bindings:
             print(json.dumps({"status": "unverifiable", "code": "no_active_paper_binding"}))
             return 77
