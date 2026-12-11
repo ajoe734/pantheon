@@ -56,7 +56,9 @@ STEP_PROFILES: dict[str, tuple[str, list[tuple[str, str]]]] = {
     "chip_refresh": ("Execute bounded Taiwan chip refresh", [
         (c, f"{c}-refresh-outcome.json") for c in (
             "tw-official-twse-margin-balances", "tw-official-tpex-margin-balances",
-            "tw-official-tpex-institutional-flow", "tw-taifex-institutional-positions",
+            "tw-official-tpex-institutional-flow",
+            "tw-official-twse-industry-classification", "tw-official-tpex-industry-classification",
+            "tw-taifex-institutional-positions",
             "tw-taifex-put-call", "tw-taifex-tx-daily")]),
     "finmind_fundamentals_refresh": ("Execute bounded FinMind fundamentals refresh", [
         (c, f"{c}-refresh-outcome.json") for c in (
@@ -78,6 +80,8 @@ PROFILE_HOSTS: dict[str, str] = {
     "tw-official-twse-margin-balances": OFFICIAL_HOSTS,
     "tw-official-tpex-margin-balances": OFFICIAL_HOSTS,
     "tw-official-tpex-institutional-flow": OFFICIAL_HOSTS,
+    "tw-official-twse-industry-classification": OFFICIAL_HOSTS,
+    "tw-official-tpex-industry-classification": OFFICIAL_HOSTS,
     "tw-taifex-institutional-positions": TAIFEX_HOSTS,
     "tw-taifex-put-call": TAIFEX_HOSTS,
     "tw-taifex-tx-daily": TAIFEX_HOSTS,

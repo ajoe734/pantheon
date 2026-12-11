@@ -3549,6 +3549,8 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
     body = script_text.split('verify_bounded_source_refresh_readback() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(script_text)
     for cid, profile in TW_CHIP_REFRESH_PROFILES.items():
+        if profile.get('company_profile'):
+            continue  # not a trading session: test_company_profile_* below
         dataset = profile['dataset']
         is_fund = profile['base'] == 'tw-finmind-fundamentals'
         prefix = 'finmind' if is_fund else ('tw-taifex' if profile['base'] == 'tw-taifex-futures-options-chip' else 'tw-official')
@@ -3605,6 +3607,75 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
                                   cwd=ROOT, env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
                                   text=True, capture_output=True, timeout=20)
             assert (proc.returncode == 0) is accepted, (cid, meta_patch, proc.stderr)
+
+
+def _company_profile_readback(cid, last_success_at, venue):
+    return {"connectors": [{
+        "connector_id": cid,
+        "freshness": {"last_success_at": last_success_at,
+                      "latest_receipt": {"ingest_run_id": "ingest-old", "finished_at": last_success_at}},
+        "latest_source_record": {
+            "source_id": "tw-official:tw_industry_classification:%s:2330:abc" % venue, "status": "normalized",
+            "metadata": {"dataset": "tw_industry_classification", "schema_hash": "tw_industry_classification.v1",
+                         "venue": venue, "date": "2026-12-01"},
+            "provenance": {"dataset": "tw_industry_classification", "schema_hash": "tw_industry_classification.v1",
+                           "source_ingest_run_id": "ingest-old"}}}]}
+
+
+@pytest.mark.parametrize("cid,venue", [("tw-official-twse-industry-classification", "TWSE"),
+                                       ("tw-official-tpex-industry-classification", "TPEx")])
+def test_company_profile_preflight_is_one_fetch_per_venue_and_taipei_day(cid, venue):
+    """TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210 criterion 3: noop is decided from the observation time
+    of the last successful fetch, before any container change; the stored record may be many days old."""
+    profile = (cid, "tw_industry_classification")
+    # Thu 2026-12-10 10:00 Taipei = 02:00Z; collected 2026-12-10 07:30 Taipei -> noop although the stored record is of 12-01.
+    fresh = _run_preflight_script(False, datetime.fromisoformat("2026-12-10T08:00:00+00:00"), None, profile=profile,
+                                  readback=_company_profile_readback(cid, "2026-12-09T23:30:00Z", venue))
+    assert (fresh["status"], fresh["reason"]) == ("noop", "already_fresh"), fresh
+    # The Taipei day, not the UTC day: 15:59Z on 12-10 is 23:59 Taipei 12-10, collected 12-10 08:00 Taipei is the same day.
+    late = _run_preflight_script(False, datetime.fromisoformat("2026-12-10T15:59:00+00:00"), None, profile=profile,
+                                 readback=_company_profile_readback(cid, "2026-12-10T00:00:00Z", venue))
+    assert late["status"] == "noop", late
+    # Collected on the previous Taipei day -> proceed.
+    yesterday = _run_preflight_script(False, datetime.fromisoformat("2026-12-10T08:00:00+00:00"), None, profile=profile,
+                                      readback=_company_profile_readback(cid, "2026-12-09T15:59:00Z", venue))
+    assert (yesterday["status"], yesterday["reason"]) == ("proceed", "company_profile_not_collected_today"), yesterday
+    # Never collected -> proceed.
+    missing = _run_preflight_script(False, datetime.fromisoformat("2026-12-10T08:00:00+00:00"), None, profile=profile,
+                                    readback={"connectors": []})
+    assert (missing["status"], missing["reason"]) == ("proceed", "dataset_missing"), missing
+
+
+def test_company_profile_terminal_verifier_accepts_unchanged_venue_and_binds_the_run(tmp_path):
+    script_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    body = script_text.split('verify_bounded_source_refresh_readback() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script_text)
+    cid, ds = "tw-official-tpex-industry-classification", "tw_industry_classification"
+    (tmp_path / 'receipts.json').write_text(json.dumps({'receipts': [{
+        'connector_id': cid, 'status': 'completed', 'typed_failure': None, 'source_timestamp': '2026-12-10T02:00:00Z',
+        'source_timestamp_status': 'valid', 'finished_at': '2026-12-10T02:01:00Z', 'ingest_run_id': 'run-new',
+        'normalized_count': 900}]}))
+    (tmp_path / 'projection.json').write_text('{}')
+
+    def verify(record_run, receipt_run, **meta):
+        record = {'source_id': 'tw-official:%s:TPEx:6488:abc' % ds,
+                  'metadata': {'dataset': ds, 'schema_hash': 'tw_industry_classification.v1', 'date': '2026-12-01',
+                               'venue': 'TPEx', **meta},
+                  'provenance': {'dataset': ds, 'schema_hash': meta.get('schema_hash', 'tw_industry_classification.v1'),
+                                 'source_ingest_run_id': record_run}}
+        (tmp_path / 'readback.json').write_text(json.dumps({'connectors': [{'connector_id': cid, 'freshness': {
+            'latest_receipt': {'ingest_run_id': receipt_run}, 'source_timestamp_status': 'valid', 'status': 'fresh'},
+            'latest_source_record': record}]}))
+        return subprocess.run([sys.executable, '-c', body, cid, '2026-12-10T02:00:00Z', str(tmp_path / 'receipts.json'),
+                               str(tmp_path / 'readback.json'), str(tmp_path / 'projection.json'), '', ds],
+                              cwd=ROOT, env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+                              text=True, capture_output=True, timeout=20).returncode
+
+    assert verify('run-new', 'run-new') == 0                 # a changed venue: the record of this run
+    assert verify('run-old', 'run-new') == 0                 # unchanged venue: stored record of an earlier run, session date is not judged
+    assert verify('run-old', 'run-other') != 0               # the receipt must still bind the new run
+    assert verify('run-new', 'run-new', venue='TWSE') != 0   # venue outside the profile
+    assert verify('run-new', 'run-new', schema_hash='wrong') != 0
 
 
 def test_finmind_fundamentals_preflight_uses_1800_taipei_rule_and_same_kind_dates():
@@ -4311,6 +4382,8 @@ def test_workflow_dispatch_at_taipei_0730_and_0830_admits_normal_lease_and_suppr
         "tw-official-twse-margin-balances",
         "tw-official-tpex-margin-balances",
         "tw-official-tpex-institutional-flow",
+        "tw-official-twse-industry-classification",
+        "tw-official-tpex-industry-classification",
         "tw-taifex-institutional-positions",
         "tw-taifex-put-call",
         "tw-taifex-tx-daily",
@@ -4443,7 +4516,7 @@ def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch
     plan = summary.plan_run("", True)
     assert plan["broker_window_open"] is broker_open
     assert ("tw-finmind-broker-daily-report" in plan["profiles"]) is broker_open
-    assert len(plan["profiles"]) == (12 if broker_open else 11)
+    assert len(plan["profiles"]) == (14 if broker_open else 13)
     assert "tw-twse-tpex-official-market" in plan["profiles"]
     assert "tw-taifex-futures-options-chip" in plan["profiles"]
 

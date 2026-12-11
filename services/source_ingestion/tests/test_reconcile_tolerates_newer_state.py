@@ -605,7 +605,7 @@ def test_rollback_proof_previous_releases_read_state_written_by_this_change(tmp_
     data_dir = tmp_path / "volume"
     data_dir.mkdir()
     written = _through_harness(CURRENT_REVISION, driver, data_dir, "write-with-state")
-    assert written["status"] == 200 and written["bindings"] == 33 and written["skipped_count"] == 0
+    assert written["status"] == 200 and written["bindings"] == 35 and written["skipped_count"] == 0
     raw_state = json.loads((data_dir / "controller_state.json").read_text(encoding="utf-8"))["state"]
     assert raw_state["reconcile"]["skipped_count"] == 3 and len(raw_state["reconcile"]["skipped_ids"]) == 3
 
@@ -615,7 +615,7 @@ def test_rollback_proof_previous_releases_read_state_written_by_this_change(tmp_
         # Reads controller_state.json, the connector store, the schedule store and the requirement log.
         read = _through_harness(revision, driver, snapshot, "readback")
         assert read["status"] == 200, revision
-        assert read["connector_count"] == 33 and read["state_present"] is True and read["snapshot_bindings"] == 33
+        assert read["connector_count"] == 35 and read["state_present"] is True and read["snapshot_bindings"] == 35
         # Difference, named: these releases do not know reconcile.skipped_count / skipped_ids; their
         # ControllerState.from_dict ignores unknown keys (checksum is over the payload as written), so
         # the read is safe; the next save by them rewrites the file without the two fields.

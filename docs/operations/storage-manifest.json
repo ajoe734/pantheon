@@ -8110,6 +8110,31 @@
    "size": "one record per ordinary persona agent (about 3 on Dev hosted, tens at most), each under 4 KB with grants and a 64 hex digest; the file stays under 256 KB",
    "task": "PERSONA-TOOL-R1-P1B-OPENCLAW-SCHEMA-AND-V3-20261209",
    "writer": "integrations/openclaw/persona_agent_sync.py _reconcile_agent_model_policy via _write_governance_metadata, only under agent_registry_lock, tmp file + fsync + os.replace in the OpenClaw state dir; no scheduler or recurring writer"
+  },
+  {
+   "name": "normalized/tw_industry_classification/date=*/<run>.jsonl + raw/<connector>/tw_industry_classification/date=*/<run>.jsonl.gz (official TWSE/TPEx industry classification)",
+   "kind": "jsonl",
+   "owner": "market-data domain cb4f6795 / source_ingestion",
+   "task": "TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210",
+   "register_class": "RC2",
+   "writer": "MarketDataStorageWriter.write_run (_drop_unchanged_company_profiles + prune_industry_history) in services/source_ingestion/market_data_storage.py, called by the existing bounded Taiwan chip refresh for tw-official-twse-industry-classification and tw-official-tpex-industry-classification; no new scheduler, timer or workflow",
+   "bound_status": "bounded",
+   "cadence": "at most one provider fetch per venue and Taipei day (company_profile_collected_today in the deploy preflight, decided from the last successful fetch before any container change); a data file is written only when a venue's {symbol: industry code} map differs from its newest stored list",
+   "count_at_hosted_scale": "TWSE 1098 + TPEx 900 companies. Per changed venue-day: 1 normalized jsonl + 1 raw jsonl.gz (2 files); both venues changing the same day: 4 files. Unchanged day: 0 files. Hard ceiling 2 venues x 60 lists x 2 files = 240 files",
+   "size": "measured on a hosted-shaped fixture (TWSE 1098 rows / 1.54 MB response, TPEx 900 rows / 1.21 MB): TWSE normalized 1,859,676 B + raw gz 57,296 B; TPEx normalized 1,542,228 B + raw gz 47,238 B; both venues 3,506,438 B in 4 files",
+   "growth_per_day": "0 bytes and 0 files on a day without a change (measured: 4 files / 3,506,438 B before and after an unchanged day); 3.5 MB / 4 files on a day when both venues change (one company changing still stores that venue's complete list: 1.9 MB TWSE or 1.6 MB TPEx). Per year: 1.9 MB x TWSE change-days + 1.6 MB x TPEx change-days, never more than the cap below",
+   "cap": "INDUSTRY_RETAINED_LISTS_PER_VENUE = 60 complete lists per venue: <= 60 x 1.92 MB + 60 x 1.59 MB = 211 MB (0.21 GB) in total; one run holds at most max_records 3000 rows per venue and a larger provider response fails the run instead of being cut",
+   "cleanup": "prune_industry_history, invoked by write_run right after a venue is written, deletes the normalized run files of a venue older than its newest 60 lists together with their raw run file and removes empty date partitions; a day without a change prunes nothing because nothing was written",
+   "readers": [
+    "services/execution/lean_runtime/instrument_candidates.py read_industry_classifications",
+    "services/registry/sector_features.py classification_at (through services/source_ingestion/feature_catalogue.py observations_from_row)",
+    "services/source_ingestion/market_data_storage.py latest_stored_industry_codes"
+   ],
+   "bound_proof": {
+    "file": "services/source_ingestion/market_data_storage.py",
+    "contains": "INDUSTRY_RETAINED_LISTS_PER_VENUE = 60"
+   },
+   "growth_driver": "official company profile of each venue; the report date changes daily while the codes rarely do, so only code changes (new listing, delisting, reclassification) create a new complete list"
   }
  ]
 }
