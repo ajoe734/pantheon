@@ -2616,8 +2616,14 @@ class PaperRuntimeServiceTest(unittest.TestCase):
         first_meta = telemetry.events[-1]["metadata"]
         self.assertEqual(
             first_meta["account_facts"],
-            {"initial_cash": 100_000.0, "cash": 100_000.0, "fill_count": 0},
+            {
+                "initial_cash": 100_000.0, "cash": 100_000.0, "fill_count": 0,
+                "ledger_revision": first_meta["account_facts"]["ledger_revision"],
+                "realized_pnl": 0.0, "total_costs": 0.0, "positions": [],
+                "binding_lineage": None, "turnover_by_session": {}, "unavailable_reason": None,
+            },
         )
+        self.assertIsInstance(first_meta["account_facts"]["ledger_revision"], int)
         self.assertEqual(first_meta["risk_policy_facts"]["risk_policy_id"], "rp-low-v2")
         self.assertEqual(first_meta["risk_policy_facts"]["risk_policy_version"], "2.0")
         self.assertEqual(first_meta["risk_policy_facts"]["gross_limit"], 0.10)
@@ -7927,7 +7933,10 @@ class PaperLedgerCapitalCostsLimitsTest(unittest.TestCase):
                              (100000.0, 100015.0, 3))
             algo._persist_state()
             written = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(set(written) - set(hosted), set())
+            # ledger_revision is the one key a persisted ledger gains; a file without
+            # turnover_by_session stays without it until the next account bind.
+            self.assertEqual(set(written) - set(hosted), {"ledger_revision"})
+            self.assertIsInstance(written["ledger_revision"], int)
             self.assertEqual(written["initial_cash"], 100000.0)
 
     def test_valuation_method_name_is_unchanged_for_ranking_observations(self):
