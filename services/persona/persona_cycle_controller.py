@@ -724,7 +724,7 @@ def _render_case_file_prompt(persona: Mapping[str, Any], observe_for_prompt: Map
 
 
 def _pack_prompt_snapshots(observe, cycle_case, proposal_cases=None):
-    """Lossless prompt encoding across *all* groups, separate from stored snapshots.
+    """Share snapshot values across *all* groups, separate from stored originals.
 
     References address earlier encoded values using JSON Pointer. A JSON excerpt
     is decoded only when it is an object/array, and retains its original byte
@@ -732,6 +732,14 @@ def _pack_prompt_snapshots(observe, cycle_case, proposal_cases=None):
     source id. Nothing here creates a source or a tool-readable endpoint.
     """
     seen = {}
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("ambiguous_json_excerpt")
+            result[key] = value
+        return result
 
     def pack(value, path):
         if not isinstance(value, (dict, list)):
@@ -759,7 +767,7 @@ def _pack_prompt_snapshots(observe, cycle_case, proposal_cases=None):
             child_path = path + "/" + key.replace("~", "~0").replace("/", "~1")
             if key == "excerpt" and isinstance(child, str) and len(child.encode("utf-8")) > 256:
                 try:
-                    decoded = json.loads(child)
+                    decoded = json.loads(child, object_pairs_hook=unique_object)
                 except (ValueError, TypeError):
                     decoded = None
                 if isinstance(decoded, (dict, list)):

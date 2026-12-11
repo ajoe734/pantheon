@@ -4733,6 +4733,12 @@ def test_snapshot_encoding_resolves_all_groups_and_preserves_originals_and_diffe
     assert "prompt_ref" in json.dumps(encoded)
     assert "columns_rows" in json.dumps(encoded)
     assert "/Observe/a~0~1b" in json.dumps(encoded)
+    import hashlib
+    encoded_excerpt = next(i for i in cf["groups"]["facts"]["items"]
+                           if i["item_id"] == "facts:owner_book:original")["excerpt"]
+    original_excerpt = next(i for i in case["groups"]["facts"]["items"]
+                            if i["item_id"] == "facts:owner_book:original")["excerpt"]
+    assert encoded_excerpt["original_utf8_sha256"] == hashlib.sha256(original_excerpt.encode("utf-8")).hexdigest()
     decoded = _decode_prompt_snapshots(encoded)
     # Only the explicitly encoded JSON excerpt changes type; its content is identical.
     expected = {"Observe": copy.deepcopy(observe), "CaseFile": copy.deepcopy(case),
@@ -4744,6 +4750,11 @@ def test_snapshot_encoding_resolves_all_groups_and_preserves_originals_and_diffe
                     item["excerpt"] = json.loads(item["excerpt"])
     assert decoded == expected
     assert (observe, case, proposal) == originals
+
+    # Ambiguous source JSON cannot silently discard an earlier revision/reason.
+    ambiguous = '{"revision":1,"revision":2,"reason":"' + "原始理由" * 200 + '"}'
+    _, preserved, _ = regime_consumer._pack_prompt_snapshots({}, {"excerpt": ambiguous})
+    assert preserved["excerpt"] == ambiguous
 
 
 @pytest.mark.parametrize("fill_count", [8, 23, 60, 90])
