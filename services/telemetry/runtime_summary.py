@@ -998,10 +998,82 @@ def _recompute_book_with_corporate_actions(current: dict[str, Any]) -> None:
     current.pop("_corporate_action_order_error", None)
 
 
+def _book_view(current: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The stored runtime ledger book as summary position inputs, or None without a book.
+
+    Ownership is settled when the book is stored: step 1 drops a book that is
+    not proven to be the same account on a binding replacement. Supersession
+    by another summary is decided by the caller.
+    """
+    stored = current.get("ledger_book")
+    if not isinstance(stored, dict) or not isinstance(stored.get("account_facts"), dict):
+        return None
+    facts = stored["account_facts"]
+    refusal = stored.get("refusal")
+    if isinstance(refusal, dict) and refusal.get("code") and _later_than(refusal.get("at"), stored.get("event_time")):
+        return {"unavailable": str(refusal["code"])}
+    rows = facts.get("positions")
+    if not isinstance(rows, list):
+        return {"unavailable": str(facts.get("unavailable_reason") or "paper_ledger_positions_unavailable")}
+    instrument_by_key = current.get("_instrument_by_key")
+    instrument_by_key = instrument_by_key if isinstance(instrument_by_key, dict) else {}
+    positions: dict[str, Any] = {}
+    cost_by_key: dict[str, Any] = {}
+    descriptors: dict[str, Any] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("quantity"):
+            continue
+        kind = row.get("kind")
+        instrument_id = row.get("instrument_id")
+        key = instrument_id if kind == "stock_future" and instrument_id else row.get("symbol")
+        if not key:
+            continue
+        desc: dict[str, Any] = {"symbol": row.get("symbol") or key, "instrument_id": instrument_id,
+                                "kind": kind, "multiplier": row.get("multiplier")}
+        if row.get("contract_month"):
+            desc["contract_month"] = row["contract_month"]
+        recomputed = instrument_by_key.get(key)
+        if kind == "stock_future" and isinstance(recomputed, dict):
+            desc["margin_reserved"] = recomputed.get("margin_reserved")
+        positions[key] = row["quantity"]
+        descriptors[key] = desc
+        cost_by_key[key] = {
+            "average_price": row.get("average_entry_price"),
+            "realized_pnl": row.get("realized_pnl") or 0.0,
+            "costs": row.get("costs") or 0.0,
+            "costs_known": True,
+        }
+    return {"unavailable": None, "positions": positions, "costs": cost_by_key,
+            "descriptors": descriptors, "lineage": facts.get("binding_lineage")}
+
+
+def _book_signature(current: Optional[dict[str, Any]]) -> Any:
+    stored = (current or {}).get("ledger_book")
+    if not isinstance(stored, dict):
+        return None
+    refusal = stored.get("refusal")
+    return (stored.get("revision"), stored.get("binding_id"),
+            refusal.get("code") if isinstance(refusal, dict) else None,
+            refusal.get("at") if isinstance(refusal, dict) else None)
+
+
+def _book_supersedes(newer: dict[str, Any], older: dict[str, Any]) -> bool:
+    """``newer`` (another summary's stored book) replaces ``older`` for the same account."""
+    if not isinstance(newer, dict) or not isinstance(older, dict):
+        return False
+    lineage = (newer.get("account_facts") or {}).get("binding_lineage") or []
+    if older.get("binding_id") not in lineage or newer.get("binding_id") == older.get("binding_id"):
+        return False
+    higher = (isinstance(newer.get("revision"), int) and isinstance(older.get("revision"), int)
+              and newer["revision"] > older["revision"])
+    return higher or _later_than(newer.get("event_time"), older.get("event_time"))
+
+
 def _rebuild_positions(
     current: dict[str, Any],
     *,
     reference_at: Optional[datetime] = None,
+    book_superseded: bool = False,
 ) -> None:
     """Project fill-derived quantities, joined with accepted valuation marks.
 
@@ -1010,7 +1082,24 @@ def _rebuild_positions(
     """
     ledger_fill_count = current.get("ledger_fill_count")
     executed_fills = int(current.get("executed_trade_count") or 0)
-    if current.get("_paper_account_recovery_error"):
+    book = None if book_superseded else _book_view(current)
+    if book_superseded and isinstance(current.get("ledger_book"), dict):
+        # Back to the recompute's own lineage (the book's was written below).
+        book_lineage = (current["ledger_book"].get("account_facts") or {}).get("binding_lineage")
+        if "_paper_account" in current:
+            current["paper_account_lineage_binding_ids"] = list(current.get("_paper_account_lineage") or [])
+        elif book_lineage and current.get("paper_account_lineage_binding_ids") == book_lineage:
+            current.pop("paper_account_lineage_binding_ids", None)
+    if book is not None:
+        if isinstance(book.get("lineage"), list):
+            current["paper_account_lineage_binding_ids"] = list(book["lineage"])
+        if book["unavailable"]:
+            current.update(positions=[], position_count=None, positions_status="unavailable",
+                           positions_unavailable_reason=book["unavailable"])
+            current.pop("positions_unavailable_error_class", None)
+            current.pop("positions_by_underlying", None)
+            return
+    if book is None and current.get("_paper_account_recovery_error"):
         current.update(positions=[], position_count=None, positions_status="unavailable",
                        positions_unavailable_reason=current["_paper_account_recovery_error"])
         error_class = current.get("_paper_account_recovery_error_class")
@@ -1020,14 +1109,15 @@ def _rebuild_positions(
             current.pop("positions_unavailable_error_class", None)
         current.pop("positions_by_underlying", None)
         return
-    if current.get("_corporate_action_order_error"):
+    if book is None and current.get("_corporate_action_order_error"):
         current.update(positions=[], position_count=None, positions_status="unavailable",
                        positions_unavailable_reason=current["_corporate_action_order_error"])
         current.pop("positions_unavailable_error_class", None)
         current.pop("positions_by_underlying", None)
         return
     if (
-        isinstance(ledger_fill_count, int)
+        book is None
+        and isinstance(ledger_fill_count, int)
         and not isinstance(ledger_fill_count, bool)
         and ledger_fill_count > executed_fills
     ):
@@ -1080,6 +1170,8 @@ def _rebuild_positions(
         if isinstance(current.get("_decision_by_key"), dict)
         else {}
     )
+    if book is not None:
+        positions, cost_by_symbol, instrument_by_key = book["positions"], book["costs"], book["descriptors"]
     binding_id = str(current.get("binding_id") or "")
     failure = current.get("_valuation_failure")
     latest_event_at = reference_at or _parse_rfc3339(
@@ -3070,11 +3162,16 @@ class RuntimeSummaryProjectionStore:
                             current["_valuation_attempt_at"] = event_boundary_at.isoformat().replace("+00:00", "Z")
                     rebuild_positions_needed = True
 
-            if recovered_book is not None or current.get("_paper_account_recovery_error") or rebuild_positions_needed or (
+            book_changed = (
+                _book_signature(current) != _book_signature(prior_summary)
+                or (isinstance(current.get("ledger_book"), dict)
+                    and existing_binding != binding_id)
+            )
+            if book_changed or recovered_book is not None or current.get("_paper_account_recovery_error") or rebuild_positions_needed or (
                 isinstance(current.get("_positions_by_symbol"), dict)
                 and current.get("_positions_by_symbol")
             ):
-                _rebuild_positions(current)
+                _rebuild_positions(current, book_superseded=self._book_superseded(current))
                 if isinstance(prior_summary, dict):
                     if current.get("positions") == prior_summary.get("positions"):
                         current["positions"] = prior_summary["positions"]
@@ -3086,6 +3183,9 @@ class RuntimeSummaryProjectionStore:
                         current["positions_by_underlying"] = prior_summary[
                             "positions_by_underlying"
                         ]
+
+            if book_changed and isinstance(current.get("ledger_book"), dict):
+                self._rebuild_superseded_books(summary_key, current)
 
             if bridge_repo is not None:
                 current["engine_bridge_repo"] = bridge_repo
@@ -3745,6 +3845,34 @@ class RuntimeSummaryProjectionStore:
             "broker": broker_status if broker_status in {"ok", "degraded", "unavailable"} else "not_applicable",
         }
 
+    def _book_superseded(self, current: dict[str, Any]) -> bool:
+        """Another summary of this tenant stores a newer book of the same account."""
+        book = current.get("ledger_book")
+        if not isinstance(book, dict):
+            return False
+        for other in self._summaries.values():
+            if (
+                other.get("runtime_id") != current.get("runtime_id")
+                and other.get("tenant_id") == current.get("tenant_id")
+                and _book_supersedes(other.get("ledger_book"), book)
+            ):
+                return True
+        return False
+
+    def _rebuild_superseded_books(self, summary_key: str, current: dict[str, Any]) -> None:
+        """A newly stored book supersedes the older summaries of its account: rebuild them."""
+        newer = current["ledger_book"]
+        for key, other in list(self._summaries.items()):
+            if (
+                key != summary_key
+                and other.get("tenant_id") == current.get("tenant_id")
+                and _book_supersedes(newer, other.get("ledger_book"))
+            ):
+                rebuilt = dict(other)
+                _rebuild_positions(rebuilt, book_superseded=True)
+                self._summaries[key] = rebuilt
+                self._persist_summary_change(key, other, rebuilt)
+
     def _apply_staleness(
         self,
         summary: dict[str, Any],
@@ -3754,10 +3882,16 @@ class RuntimeSummaryProjectionStore:
         projected = _clone_json_value(_pool_risk_snapshot.served_view(summary))
         if (
             now is not None
-            and isinstance(projected.get("_positions_by_symbol"), dict)
-            and projected.get("_positions_by_symbol")
+            and (
+                (isinstance(projected.get("_positions_by_symbol"), dict)
+                 and projected.get("_positions_by_symbol"))
+                or isinstance(projected.get("ledger_book"), dict)
+            )
         ):
-            _rebuild_positions(projected, reference_at=now.astimezone(timezone.utc))
+            _rebuild_positions(
+                projected, reference_at=now.astimezone(timezone.utc),
+                book_superseded=self._book_superseded(projected),
+            )
         heartbeat_at = _parse_rfc3339(projected.get("last_heartbeat_at"))
         if heartbeat_at is None or projected.get("retired") is True:
             return projected
