@@ -2504,10 +2504,25 @@ def test_long_research_note_preserves_2161_bytes_and_marks_truncation_with_conti
     assert hint["next_offset_bytes"] == first_slice["excerpt_kept_bytes"]
     assert hint["remaining_bytes"] == len(body_long.encode("utf-8")) - hint["next_offset_bytes"]
 
+    # The prompt projection's source anchor resolves to the same shipped owner
+    # read, including the original revision/checksum, never a synthetic endpoint.
+    from services.persona.persona_cycle_controller import _pack_prompt_snapshots
+    from services.persona.test_persona_cycle_controller import _decode_prompt_snapshots
+    action_row = {"ticket_id": t_long["ticket_id"], "revision": 2, "evidence_refs": [first_slice]}
+    original_observe = {"meeting_actions": {"runnable": [action_row]}}
+    original_case = {"groups": {"facts": {"items": [
+        {"item_id": "facts:meeting_action_ticket:" + t_long["ticket_id"],
+         "subject_fields": copy.deepcopy(action_row)}]}}}
+    packed_obs, packed_case, _ = _pack_prompt_snapshots(original_observe, original_case)
+    assert "prompt_ref" in json.dumps(packed_case)
+    decoded = _decode_prompt_snapshots({"Observe": packed_obs, "CaseFile": packed_case})
+    source_row = decoded["CaseFile"]["groups"]["facts"]["items"][0]["subject_fields"]
+    assert source_row == action_row
+
     # Named continuation segment readback retrieves the exact remainder and verifies revision + checksum.
     tail_slice = controller.owners.read_action_evidence_segment(
-        persona, t_long["ticket_id"], t_long["evidence_refs"][0],
-        expected_revision=2, offset_bytes=hint["next_offset_bytes"],
+        persona, source_row["ticket_id"], source_row["evidence_refs"][0],
+        expected_revision=source_row["revision"], offset_bytes=hint["next_offset_bytes"],
     )
     assert end_marker in tail_slice["excerpt"]
     assert first_slice["excerpt"] + tail_slice["excerpt"] == body_long

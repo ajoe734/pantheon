@@ -875,3 +875,15 @@ def test_r1_brokered_prompt_mentions_read_action_evidence_segment_within_budget(
     assert "continuation_hint" in prompt
     assert len(prompt.encode("utf-8")) <= 6000
 
+
+
+def test_explicit_prompt_projection_is_not_elided_or_rebounded():
+    """Encoded fill rows retain all source identities beyond the generic packet list cap."""
+    import copy
+    fills = {"prompt_encoding": "columns_rows", "columns": ["fill_id", "source_ref", "quantity"],
+             "rows": [[f"f-{i}", f"source-{i}", i] for i in range(rt.PACKET_LIST_BOUND + 30)]}
+    observe = {"books": {"member": {"fills": fills}}}
+    original = copy.deepcopy(observe)
+    prompt = rt.build_brokered_cycle_prompt({"persona_id": "p"}, observe, projected=True)
+    assert json.loads(prompt.split("Observe:\n", 1)[1]) == original
+    assert observe == original

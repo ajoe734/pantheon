@@ -792,7 +792,7 @@ def _render_packed_case_prompt(persona, observe, cycle_case, output=None, propos
         "to the named columns in order, without omitting history. json_excerpt.value is the parsed JSON "
         "excerpt; original_utf8_sha256 checksums its original text. These are data encodings, not new sources "
         "or callable reads. All citation item_ids still refer to the stored originals. "
-        "Only read_action_evidence_segment can continue supplied Research note/artifact previews, with the "
+        "If offered, read_action_evidence_segment can continue supplied Research note/artifact previews, with the "
         "original ticket_id, expected_revision, kind, artifact_id and checksum; do not use it for telemetry "
         "or meeting_case_item. Never invent a missing source or assume a read capability.\n"
     )
@@ -958,7 +958,9 @@ def build_proposal_case_prompt(persona: Mapping[str, Any], observe: Mapping[str,
     if len(fitted.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET:
         return fitted
     return _fit_prompt_within_budget(
-        lambda obs: _render_packed_case_prompt(persona, obs, projected_cycle_case, output, compact_cases),
+        # Pack the snapshots together. Pre-expanding per-item case_file_ref
+        # anchors hides identical groups from the shared snapshot projection.
+        lambda obs: _render_packed_case_prompt(persona, obs, projected_cycle_case, output, projected_cases),
         projected_observe,
     )
 
