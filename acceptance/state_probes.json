@@ -17,6 +17,7 @@
     {"id": "agora-viz-v22-hosted-acceptance", "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207", "reason": "waits for hosted runs to produce per-area evidence for the exact pair, accumulated after the deploy"},
     {"id": "daily-bars-volume", "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125", "reason": "judges stored days collected after the fix date; depends on the daily bars ledger"},
     {"id": "paper-parked-decision-superseded", "owner": "PROBE-PARKED-SUPERSEDED-CHAINED-RETIREMENT-20261209", "reason": "waits for a natural publication retirement and a replacement settlement recorded in a daily ledger"},
-    {"id": "paper-ledger-published-positions", "owner": "PAPER-LEDGER-PUBLISH-POSITIONS-20261210", "reason": "compares the runtime ledger file with the telemetry ledger_book and needs at least one open paper position; exits 77 while every account is flat"}
+    {"id": "paper-ledger-published-positions", "owner": "PAPER-LEDGER-PUBLISH-POSITIONS-20261210", "reason": "compares the runtime ledger file with the telemetry ledger_book and needs at least one open paper position; exits 77 while every account is flat"},
+    {"id": "paper-risk-facts-available", "owner": "PAPER-RISK-FACTS-SINGLE-SOURCE-20261210", "reason": "reads the hosted ledger book, official sector list and daily bars through the producer's input builder; unavailable until the release that carries the task and the industry dataset is served"}
   ]
 }

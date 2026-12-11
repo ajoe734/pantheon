@@ -197,6 +197,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:paper-parked-operator-pause",
         "probe:paper-pool-drawdown-ladder",
         "probe:paper-producer-functional",
+        "probe:paper-risk-facts-available",
         "probe:paper-risk-journey",
         "probe:paper-risk-policy-binding",
         "probe:persona-member-book-admission",
@@ -222,6 +223,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "paper-signal-producer",
         "paper-signal-producer",
         "paper-signal-producer",
+        "paper-signal-producer",
         "research-orchestrator-svc",
         "persona",
         "persona",
@@ -234,7 +236,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
                      "probe:paper-ledger-published-positions",
                      "probe:paper-parked-decision-superseded", "probe:paper-parked-operator-pause",
                      "probe:paper-pool-drawdown-ladder", "probe:paper-producer-functional",
-                     "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
+                     "probe:paper-risk-facts-available", "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
                      "probe:persona-member-book-official-open",
                      "probe:persona-risk-profile-change",
                      "probe:persona-tool-capability-request-readback",
@@ -1104,6 +1106,7 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
         "probe:paper-parked-decision-superseded": "paper-signal-producer",
         "probe:paper-parked-operator-pause": "paper-signal-producer",
         "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
+        "probe:paper-risk-facts-available": "paper-signal-producer",
         "probe:daily-bars-volume": "source-ingest-scheduler",
         # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: hosted-internal persona tool probes.
         "probe:persona-tool-capability-request-readback": "persona",
@@ -1113,7 +1116,7 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
         "probe:persona-research-authority-readback": "research-orchestrator-svc",
     }
     assert {pid: p["compose_service"] for pid, p in repo_probes.items() if p["compose_service"]} == expected_container
-    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 12
+    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 13
 
 
 def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets(tmp_path):
