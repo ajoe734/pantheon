@@ -5177,13 +5177,17 @@ def test_runtime_state_snapshot_account_and_policy_facts_are_bounded_and_replay_
     snap2["metadata"]["account_facts"] = {"initial_cash": 100000.0, "cash": 100000.0, "fill_count": 0}
     snap2["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
     second = store.project_event(snap2)
+    # PAPER-POOL-RISK-SNAPSHOT-KEEP-RESOLVED-POLICY-20261210: the unavailable read no longer washes out the
+    # last resolved facts; it is recorded beside them.
     assert second["_pool_risk_policy_facts"] == {
-        "unavailable_reason": "RiskPolicyError",
-        "_basis": "runtime_state_snapshot",
+        **first["_pool_risk_policy_facts"],
+        "_unavailable": {"reason": "RiskPolicyError", "observed_at": "2026-11-25T06:00:00Z"},
     }
     served = store.get("rt-paper-001")
-    assert served["pool_risk_snapshots"][0]["equity"] == 100000.0
-    assert served["pool_risk_snapshots"][0]["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}
+    row = served["pool_risk_snapshots"][0]
+    assert row["equity"] == 100000.0
+    assert row["policy_ref"]["risk_policy_id"] == "rp-low" and row["drawdown_limit"] == 0.10
+    assert row["policy_unavailable"]["reason"] == "RiskPolicyError"
 
 
 class TestValuationFailureReasonWithoutQuote(unittest.TestCase):

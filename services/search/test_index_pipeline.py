@@ -1059,3 +1059,105 @@ def test_streaming_audit_refreshes_bundle_provenance_drift_within_bounds(tmp_pat
     assert repaired.incremental_count == 1
     assert INDEX_TEST_ORIGIN_METADATA_KEY not in backend.rows[("tenant-s", "ko-st-1")].metadata
     assert pipeline.run(triggered_by="audit_converged").incremental_count == 0
+
+
+def test_streaming_pipeline_detects_page_key_drift_and_runs_bounded_retire(tmp_path, monkeypatch):
+    """Database-free contract: Phase C detects source_dedupe_key drift via indexed_document_page_keys
+    and Phase D calls retire_superseded_duplicates with the configured batch cap."""
+    from services.knowledge.evidence import EvidenceBundle, EvidenceItem, InMemoryEvidenceRepository, KnowledgeObject
+    from services.source_ingestion.connectors import SourceRecord
+
+    class _StreamingRepo(InMemoryEvidenceRepository):
+        def fetch_knowledge_object_page(self, after_append_id, limit=None, *, max_append_id=None, touched_since=None):
+            objs = sorted(self.list_knowledge_objects(), key=lambda o: o.knowledge_object_id)
+            if touched_since is not None:
+                return []
+            return [
+                (idx, obj)
+                for idx, obj in enumerate(objs, start=1)
+                if idx > after_append_id and (max_append_id is None or idx <= max_append_id)
+            ][: (limit or 256)]
+
+        def count_knowledge_objects(self, after_append_id=0, *, max_append_id=None, indexable_only=False):
+            return sum(
+                1
+                for idx in range(1, len(self.list_knowledge_objects()) + 1)
+                if idx > after_append_id and (max_append_id is None or idx <= max_append_id)
+            )
+
+    class _RetireAndKeyBackend:
+        def __init__(self) -> None:
+            self.rows: dict[tuple[str, str], Any] = {}
+            self.retire_calls: list[tuple[str, int]] = []
+            self.remaining = 25
+
+        def index_documents(self, records):
+            for r in records:
+                self.rows[(r.tenant_id, r.id)] = r
+            return len(records)
+
+        def indexed_document_eligibility_states(self, tenant_id, document_ids):
+            return {
+                doc_id: (True, False, (), str(self.rows[(tenant_id, doc_id)].license_scope or "internal"))
+                for doc_id in document_ids
+                if (tenant_id, doc_id) in self.rows
+            }
+
+        def indexed_document_page_keys(self, tenant_id, document_ids):
+            return {
+                doc_id: str((self.rows[(tenant_id, doc_id)].metadata or {}).get("source_dedupe_key") or "").strip() or None
+                for doc_id in document_ids
+                if (tenant_id, doc_id) in self.rows
+            }
+
+        def retire_superseded_duplicates(self, tenant_id: str, limit: int) -> dict[str, int]:
+            self.retire_calls.append((tenant_id, limit))
+            retired = min(self.remaining, limit)
+            self.remaining -= retired
+            return {"retired": retired, "remaining": self.remaining}
+
+    repo = _StreamingRepo()
+    src = SourceRecord(
+        source_id="src-rk-1", connector_id="conn-cmoney", source_type="social",
+        title="cmoney", content_ref="https://www.cmoney.tw/forum/stock/2330", metadata={"tenant_id": "default"},
+    )
+    item = EvidenceItem(
+        evidence_item_id="evi-rk-1", source_id=src.source_id, item_type="text_chunk",
+        content_ref=src.content_ref, citation_label="cite-rk-1", body="2330", metadata={"tenant_id": "default"},
+    )
+    bundle = EvidenceBundle(
+        evidence_bundle_id="evb-rk-1", source_ids=[src.source_id], evidence_item_ids=[item.evidence_item_id],
+        summary="b", citation_refs=[item.citation_label], confidence=1.0, license_scope="internal",
+        access_scope=["research"], created_by="source-ingest", metadata={"tenant_id": "default"},
+    )
+    ko = KnowledgeObject(
+        knowledge_object_id="ko-rk-1", source_id=src.source_id, evidence_item_id=item.evidence_item_id,
+        evidence_bundle_id=bundle.evidence_bundle_id, title="cmoney", text="2330", source_type="social",
+        license_scope="internal", access_scope=["research"], environment_scope=["paper"],
+        metadata={"tenant_id": "default", "source_dedupe_key": "url:https://www.cmoney.tw/forum/stock/2330"},
+        created_at="2026-12-09T00:00:00Z",
+    )
+    repo.add_source_record(src)
+    repo.add_evidence_item(item)
+    repo.add_bundle(bundle)
+    repo.add_knowledge_object(ko)
+
+    monkeypatch.setenv("SEARCH_INDEX_RETIRE_BATCH_SIZE", "15")
+    backend = _RetireAndKeyBackend()
+    pipeline = IncrementalIndexPipeline(repo, _make_pipeline_store(tmp_path), retrieval_backend=backend, max_batch_size=4)
+    pipeline.run(triggered_by="init")
+    assert backend.retire_calls == [("default", 15)]
+    assert pipeline.last_retire_stats == {"retired": 15, "remaining": 10}
+
+    # Re-key in place without changing updated_at -> Phase C detects key drift and Phase D finishes draining backlog.
+    repo.add_knowledge_object(KnowledgeObject(**{
+        **ko.to_dict(),
+        "metadata": {"tenant_id": "default", "source_dedupe_key": "url:https://www.cmoney.tw/forum/stock/2330#article-1"},
+    }))
+    rekey_run = pipeline.run(triggered_by="rekey")
+    if rekey_run.incremental_count == 0:
+        rekey_run = pipeline.run(triggered_by="rekey-2")
+    assert rekey_run.incremental_count == 1
+    assert backend.rows[("default", "ko-rk-1")].metadata["source_dedupe_key"].endswith("#article-1")
+    assert pipeline.last_retire_stats["remaining"] == 0
+
