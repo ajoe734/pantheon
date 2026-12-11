@@ -2615,7 +2615,7 @@ def test_recorded_chip_profiles_dispatch_existing_adapters_and_store_raw_values(
     monkeypatch.delenv('SOURCE_INGEST_TW_HISTORY_SYMBOLS', raising=False)
     writer = MarketDataStorageWriter(tmp_path / 'market')
     # FinMind fundamentals are symbol-keyed and covered by test_finmind_fundamentals.py.
-    chip_profiles = {k: v for k, v in TW_CHIP_REFRESH_PROFILES.items() if v['base'] != 'tw-finmind-fundamentals'}
+    chip_profiles = {k: v for k, v in TW_CHIP_REFRESH_PROFILES.items() if v['base'] != 'tw-finmind-fundamentals' and not v.get('company_profile')}
     for index, (cid, profile) in enumerate(chip_profiles.items()):
         adapter = chip_profile_provider(cid)
         fetch = dict(adapter.fetch_config())
@@ -2886,3 +2886,215 @@ def test_governed_calendar_2027_is_twse_only_and_tpex_is_not_relabelled() -> Non
     assert boundary["coverage_end"] >= "2027-01-04" and "2027-01-01" in boundary["holidays"]
     assert "2027-01-04" in boundary["trading_days"]
     assert "2027-06-09" in governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2027-06-09")["holidays"]
+
+
+import json
+from datetime import timezone
+from pathlib import Path
+
+
+# --- TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210 ------------------------------------------------------------
+_IND_TWSE = "tw-official-twse-industry-classification"
+_IND_TPEX = "tw-official-tpex-industry-classification"
+
+
+def _industry_payload(venue, count, *, report="1151209", code_for=lambda i: f"{(i % 31) + 1:02d}", extra=()):
+    """Hosted-shaped provider response: TWSE 33 fields / TPEx 32 fields per company, ~1.2 KB each."""
+    rows = []
+    for i in range(count):
+        if venue == "TWSE":
+            row = {"出表日期": report, "公司代號": f"{1101 + i}" if i else "2330", "公司名稱": f"公司{i}",
+                   "公司簡稱": f"S{i}", "產業別": code_for(i)}
+            row.update({f"欄位{n}": "x" * 30 for n in range(28)})
+        else:
+            row = {"Date": report, "SecuritiesCompanyCode": f"{3000 + i}" if i else "6488", "CompanyName": f"櫃買{i}",
+                   "CompanyAbbreviation": f"T{i}", "SecuritiesIndustryCode": code_for(i)}
+            row.update({f"Field{n}": "x" * 30 for n in range(27)})
+        rows.append(row)
+    for n, bad in enumerate(extra):
+        key = ("公司代號", "產業別") if venue == "TWSE" else ("SecuritiesCompanyCode", "SecuritiesIndustryCode")
+        rows.append({"出表日期" if venue == "TWSE" else "Date": report, key[0]: f"9{n:03d}", key[1]: bad})
+    return rows
+
+
+class _Clock:
+    """Fixed observation clock for normalize_industry_classification_rows (it reads tw.datetime.now)."""
+
+    def __init__(self, tw, monkeypatch):
+        from datetime import datetime
+        self.value = datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc)
+        clock = self
+
+        class Fixed(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.value.astimezone(tz) if tz else clock.value
+
+        monkeypatch.setattr(tw, "datetime", Fixed)
+        monkeypatch.setattr(tw, "_utc_now", lambda: clock.value.isoformat().replace("+00:00", "Z"))
+
+
+def _industry_run(cid, payload, writer, run_id, *, max_records=None):
+    from types import SimpleNamespace
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
+
+    adapter = chip_profile_provider(cid)
+    fetch = dict(adapter.fetch_config())
+    fetch["request"] = {**fetch["request"], "dataset": "tw_industry_classification",
+                        "venues": TW_CHIP_REFRESH_PROFILES[cid]["venues"], "payload": payload}
+    records = execute_provider_owned_adapter(connector=adapter.connector(), fetch=fetch, trace_id=run_id)
+    manifest = writer.write_run(result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=run_id)),
+                                connector=adapter.connector())
+    return records, manifest
+
+
+def _tree(root):
+    return sorted(p for p in Path(root).rglob("*") if p.is_file())
+
+
+def test_industry_profiles_are_whole_market_company_profiles_in_the_existing_chip_path():
+    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES, get_connector_definition
+    from services.source_ingestion.chip_publication_schedule import (
+        CHIP_PUBLICATION_SCHEDULES, COMPANY_PROFILE_CONNECTORS, FULL_MARKET_CHIP_CONNECTORS)
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+
+    assert COMPANY_PROFILE_CONNECTORS == {_IND_TWSE, _IND_TPEX}
+    assert not COMPANY_PROFILE_CONNECTORS & set(CHIP_PUBLICATION_SCHEDULES)       # no publication schedule
+    assert not COMPANY_PROFILE_CONNECTORS & FULL_MARKET_CHIP_CONNECTORS           # not a trading session
+    for cid, venue in ((_IND_TWSE, "TWSE"), (_IND_TPEX, "TPEx")):
+        profile = TW_CHIP_REFRESH_PROFILES[cid]
+        assert (profile["base"], profile["dataset"], profile["venues"]) == (
+            "tw-twse-tpex-official-market", "tw_industry_classification", [venue])
+        assert profile["max_records"] == 3000
+        assert get_connector_definition(cid).default_limits["max_records"] == 3000
+        assert chip_profile_provider(cid).fetch_config()["max_records"] == 3000
+
+
+@pytest.mark.parametrize("cid,venue,count", [(_IND_TWSE, "TWSE", 1098), (_IND_TPEX, "TPEx", 900)])
+def test_whole_market_is_stored_in_one_run_and_invalid_codes_are_counted_not_stored(tmp_path, monkeypatch, cid, venue, count):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    _Clock(tw, monkeypatch)
+    payload = _industry_payload(venue, count, extra=("", "00", "A1", "123"))
+    records, manifest = _industry_run(cid, payload, MarketDataStorageWriter(tmp_path), "run-1")
+    assert len(records) == count                                    # every valid company, none cut at 500
+    assert {r.metadata["provider_row_count"] for r in records} == {count + 4}
+    assert {r.metadata["rejected_invalid_industry_code_count"] for r in records} == {4}
+    assert {r.metadata["provider_listed_count"] for r in records} == {count}
+    assert manifest.to_dict()["summary"]["normalized_row_count"] == count
+    stored = [json.loads(l) for ref in manifest.normalized_refs for l in Path(ref["uri"]).read_text().splitlines()]
+    assert len(stored) == count and not any(s["metadata"]["symbol"].startswith("9") for s in stored)
+    # only what the readers need plus provenance is kept (33 provider fields are not stored)
+    row = stored[0]["metadata"]["normalized_row"]
+    assert "raw_row" not in row and not any(k.startswith(("欄位", "Field")) for k in json.dumps(stored[0], ensure_ascii=False).split('"'))
+    assert row["source_dataset"] and row["api_endpoint"] and row["observed_at"]
+
+
+def test_response_larger_than_the_profile_budget_fails_instead_of_being_cut(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    _Clock(tw, monkeypatch)
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        _industry_run(_IND_TWSE, _industry_payload("TWSE", 3001), MarketDataStorageWriter(tmp_path), "run-big")
+    assert not _tree(tmp_path)                                       # nothing stored from a failed run
+    records, _ = _industry_run(_IND_TWSE, _industry_payload("TWSE", 3000), MarketDataStorageWriter(tmp_path), "run-3000")
+    assert len(records) == 3000
+
+
+def test_unchanged_classification_writes_no_new_file_and_a_change_stores_the_complete_list(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    _, first = _industry_run(_IND_TWSE, _industry_payload("TWSE", 1098), writer, "d1")
+    files_after_first = _tree(tmp_path)
+    assert len(files_after_first) == 2 and first.normalized_refs[0]["date"] == "2026-12-10"   # raw + normalized
+    # next days: the report date and the observation time change, the codes do not -> no new data file
+    for day in range(11, 25):
+        clock.value = clock.value.replace(day=day)
+        _, manifest = _industry_run(_IND_TWSE, _industry_payload("TWSE", 1098, report=f"11512{day:02d}"), writer, f"d{day}")
+        assert manifest.normalized_refs == () and manifest.raw_refs == ()
+        assert manifest.to_dict()["summary"]["unchanged_company_profile_venues"] == ["TWSE"]
+    assert _tree(tmp_path) == files_after_first
+    # one company changes -> the whole TWSE list is stored under the new observation time
+    clock.value = clock.value.replace(day=25)
+    changed = _industry_payload("TWSE", 1098, report="1151225", code_for=lambda i: "17" if i == 5 else f"{(i % 31) + 1:02d}")
+    _, manifest = _industry_run(_IND_TWSE, changed, writer, "d25")
+    assert manifest.normalized_refs[0]["date"] == "2026-12-25" and manifest.normalized_refs[0]["row_count"] == 1098
+    # a different venue is judged independently: TPEx has nothing stored yet -> stored
+    _, tpex = _industry_run(_IND_TPEX, _industry_payload("TPEx", 900), writer, "t1")
+    assert tpex.normalized_refs[0]["row_count"] == 900
+
+
+def test_point_in_time_and_readers_on_a_hosted_shaped_store_after_30_days(tmp_path, monkeypatch):
+    """Criteria 5 and 6: nothing before the first observation, the old code before a change, 2330=24 and a TPEx
+    company from the stored form through both readers, unchanged after 30 days without any change."""
+    from services.execution.lean_runtime.instrument_candidates import read_industry_classifications
+    from services.registry.sector_features import classification_at
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.feature_catalogue import observations_from_row
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter, normalized_dataset_base
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    for cid, venue, count in ((_IND_TWSE, "TWSE", 1098), (_IND_TPEX, "TPEx", 900)):
+        _industry_run(cid, _industry_payload(venue, count, code_for=lambda i: "24" if i == 0 else f"{(i % 20) + 1:02d}"),
+                      writer, f"first-{venue}")
+    first_observed = "2026-12-10T02:00:00Z"
+    for day in range(11, 41):                                         # 30 days, no change
+        clock.value = clock.value.replace(month=12 if day <= 31 else 1, day=day if day <= 31 else day - 31,
+                                          year=2026 if day <= 31 else 2027)
+        for cid, venue, count in ((_IND_TWSE, "TWSE", 1098), (_IND_TPEX, "TPEx", 900)):
+            _industry_run(cid, _industry_payload(venue, count, code_for=lambda i: "24" if i == 0 else f"{(i % 20) + 1:02d}"),
+                          writer, f"d{day}-{venue}")
+    assert len(_tree(tmp_path)) == 4                                  # 2 venues x (raw + normalized), once
+    got = read_industry_classifications(tmp_path)
+    assert got["2330"] == "24" and got["6488"] == "24" and len(got) == 1098 + 900
+    assert read_industry_classifications(tmp_path, underlying="2330") == {"2330": "24"}
+    assert read_industry_classifications(tmp_path, as_of_trading_day="2026-12-09") == {}   # nothing before the first observation
+    assert normalized_dataset_base(tmp_path, "tw_industry_classification").is_dir()
+    observations = []
+    for path in normalized_dataset_base(tmp_path, "tw_industry_classification").rglob("*.jsonl"):
+        for line in path.read_text().splitlines():
+            observations.extend(observations_from_row("tw_industry_classification", json.loads(line)["metadata"]["normalized_row"]))
+    classified = classification_at(observations, decision_time="2027-01-10")
+    assert classified["2330.TWSE"]["value"] == 24 and classified["6488.TPEX"]["value"] == 24
+    assert not classification_at(observations, decision_time="2026-12-09")
+    assert not classification_at(observations, decision_time="2026-12-10T01:59:59Z")
+    assert first_observed  # observation time is the fetch time, not a backfill
+
+
+def test_point_in_time_read_before_a_change_still_returns_the_old_code(tmp_path, monkeypatch):
+    from services.execution.lean_runtime.instrument_candidates import read_industry_classifications
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    _industry_run(_IND_TWSE, _industry_payload("TWSE", 50, code_for=lambda i: "24" if i == 0 else "01"), writer, "a")
+    clock.value = clock.value.replace(day=20)
+    _industry_run(_IND_TWSE, _industry_payload("TWSE", 50, code_for=lambda i: "25" if i == 0 else "01"), writer, "b")
+    assert read_industry_classifications(tmp_path, underlying="2330") == {"2330": "25"}
+    assert read_industry_classifications(tmp_path, underlying="2330", as_of_trading_day="2026-12-19") == {"2330": "24"}
+    assert read_industry_classifications(tmp_path, underlying="2330", as_of_trading_day="2026-12-20") == {"2330": "25"}
+
+
+def test_stored_history_is_capped_per_venue_and_cleaned_with_its_raw_file(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import INDUSTRY_RETAINED_LISTS_PER_VENUE, MarketDataStorageWriter
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    changes = INDUSTRY_RETAINED_LISTS_PER_VENUE + 3
+    for n in range(changes):                                          # one change per day, every day
+        clock.value = clock.value.replace(year=2026 + (n // 300), month=1 + (n % 300) // 28, day=1 + (n % 28))
+        _industry_run(_IND_TWSE, _industry_payload("TWSE", 20, code_for=lambda i, n=n: f"{(n % 90) + 1:02d}" if i == 3 else "01"),
+                      writer, f"r{n}")
+    normalized = [p for p in _tree(tmp_path) if "normalized" in p.parts]
+    raw = [p for p in _tree(tmp_path) if "raw" in p.parts]
+    assert len(normalized) == len(raw) == INDUSTRY_RETAINED_LISTS_PER_VENUE
+    assert all(f"r{n}.jsonl" not in {p.name for p in normalized} for n in range(3))   # the oldest three are gone

@@ -423,7 +423,7 @@ sys.exit(code)
     assert 'tw-official-twse-margin-balances exit 1' in (tmp_path / 'chip-refresh-failed-profiles.txt').read_text()
     calls = [json.loads(l) for l in (tmp_path / 'calls').read_text().splitlines()]
     chip_profiles = {k: v for k, v in TW_CHIP_REFRESH_PROFILES.items() if v['base'] != 'tw-finmind-fundamentals'}
-    assert len(calls) == len(chip_profiles) == 6
+    assert len(calls) == len(chip_profiles) == 8  # + TWSE and TPEx industry classification
     for call in calls:
         cid = call[call.index('--connector-id') + 1]
         assert call[call.index('--dataset') + 1] == chip_profiles[cid]['dataset']
@@ -603,10 +603,10 @@ def test_steady_check_step_runs_after_refresh_steps_and_before_upload_and_releas
     assert "cancelled" not in _step("Upload refresh outcome")["if"]
 
 
-def test_chip_step_budget_covers_six_profiles_at_measured_time() -> None:
+def test_chip_step_budget_covers_every_profile_at_measured_time() -> None:
     chip = _step("Taiwan chip refresh")
     profiles = [ln for ln in chip["run"].splitlines() if ln.startswith("tw-") or ln.strip().startswith("tw-")]
-    assert len(profiles) == 6
+    assert len(profiles) == 8  # six chip profiles + TWSE/TPEx industry classification (a noop on an already collected day)
     per_profile_minutes = 9.5  # measured in run 44273374890
     assert chip["timeout-minutes"] >= len(profiles) * per_profile_minutes
     assert "timeout --kill-after=60 900 ./scripts/deploy_nonprod_vm.sh" in chip["run"]
@@ -677,6 +677,7 @@ _spec.loader.exec_module(summary_mod)
 _FUNDAMENTALS = ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation")
 _CHIPS = (
     "tw-official-twse-margin-balances", "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow",
+    "tw-official-twse-industry-classification", "tw-official-tpex-industry-classification",
     "tw-taifex-institutional-positions", "tw-taifex-put-call", "tw-taifex-tx-daily",
 )
 
@@ -1174,7 +1175,7 @@ def test_chip_and_fundamentals_profile_hosts_match_the_plan_table() -> None:
     spec.loader.exec_module(module)
     text = WORKFLOW_PATH.read_text(encoding="utf-8")
     rows = re.findall(r"(?:^|[\s'=])(tw-[a-z0-9-]+) ([a-z_]+) ((?:[a-z0-9.-]+,?)+)(?=\s*(?:'|$))", text, flags=re.M)
-    assert len(rows) == 9, rows  # six chip profiles and three fundamentals profiles
+    assert len(rows) == 11, rows  # eight chip profiles (incl. two industry classification) and three fundamentals profiles
     for connector, _dataset, hosts in rows:
         assert module.PROFILE_HOSTS[connector] == hosts, connector
     for connector in module.PROFILE_HOSTS:
