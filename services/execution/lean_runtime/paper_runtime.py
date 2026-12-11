@@ -275,6 +275,48 @@ def taiwan_corporate_action_symbol(symbol: Any) -> str | None:
 
 
 _APPLIED_CORPORATE_ACTION_UNITS_CAP = 64
+LEDGER_BOOK_ROW_LIMIT = 200
+LEDGER_BOOK_LINEAGE_LIMIT = 1000
+LEDGER_TURNOVER_SESSION_KEEP = 30
+_LEDGER_BOOK_OPEN_STATUSES = ("open", "settlement_pending")
+_LEDGER_BOOK_ROW_KEYS = (
+    "instrument_id", "symbol", "normalised_underlying", "kind", "contract", "contract_month",
+    "multiplier", "quantity", "average_entry_price", "costs", "realized_pnl", "status",
+    "opened_session", "last_fill_session",
+)
+_PAPER_ACCOUNT_CODE_RE = re.compile(r"(?:^|: )(paper_account_[a-z0-9_]+)$")
+
+
+def ledger_book_from_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    """The published book, derived only from saved-ledger fields (no marks, no margin).
+
+    One function for the runtime and for readers of the ledger file, so both
+    sides see the same rows. ``ledger_revision`` is added by the caller.
+    """
+    rows = []
+    for pos in state.get("instrument_positions") or []:
+        if not isinstance(pos, Mapping) or pos.get("status") not in _LEDGER_BOOK_OPEN_STATUSES:
+            continue
+        rows.append({key: pos.get(key) for key in _LEDGER_BOOK_ROW_KEYS})
+    rows.sort(key=lambda r: (str(r["normalised_underlying"]), str(r["instrument_id"])))
+    unavailable_reason = None
+    if len(rows) > LEDGER_BOOK_ROW_LIMIT:
+        rows, unavailable_reason = None, "paper_account_position_row_limit"
+    lineage = state.get("binding_lineage")
+    if not isinstance(lineage, list) or not lineage or len(lineage) > LEDGER_BOOK_LINEAGE_LIMIT:
+        lineage = None
+    turnover = state.get("turnover_by_session")
+    return {
+        "initial_cash": state.get("initial_cash"),
+        "cash": state.get("cash"),
+        "fill_count": state.get("fill_count"),
+        "realized_pnl": state.get("realized_pnl"),
+        "total_costs": state.get("total_costs"),
+        "positions": rows,
+        "binding_lineage": list(lineage) if lineage is not None else None,
+        "turnover_by_session": dict(turnover) if isinstance(turnover, Mapping) else None,
+        "unavailable_reason": unavailable_reason,
+    }
 
 
 def symbol_matches_corporate_action(symbol: Any, action: Mapping[str, Any]) -> bool:
@@ -1129,6 +1171,11 @@ class PaperExecutionAlgorithm:
         self._uncertain_broker_submissions: dict[str, dict[str, Any]] = {}
         self._last_submission_outcome: dict[str, Any] | None = None
         self._ledger_fill_history: list[dict[str, Any]] = []
+        # Published book: replaced only after the ledger file write succeeded.
+        self._ledger_revision: int | None = None
+        self._published_book: dict[str, Any] | None = None
+        # Taiwan session date -> traded notional; None = unknown (old ledger file) until a bind fills it.
+        self._turnover_by_session: dict[str, float] | None = {}
         self._member_virtual_books: Any = None
         if risk_policy is not None:
             self.SetRiskPolicy(risk_policy)
@@ -5553,6 +5600,13 @@ class PaperExecutionAlgorithm:
             source=price_source,
             authoritative=False,
         )
+        self._note_turnover(
+            self._fill_trade_session(
+                is_market=True, price_as_of=price_as_of,
+                fallback=self._session_clock() if callable(getattr(self, "_session_clock", None)) else None,
+            ),
+            abs(u) * m * p_fill,
+        )
         self._ledger_fill_history.append(
             {
                 "symbol": symbol,
@@ -7475,6 +7529,7 @@ class PaperExecutionAlgorithm:
                 replay._binding_lineage = ids
                 replay._performance_binding_id = ids[-1]
                 replay._drawdown_ladder = self._drawdown_ladder  # a recovered book keeps its ladder state
+                replay._ledger_revision = self._ledger_revision  # revisions keep rising across a rebuild
                 replay._fill_replay = {
                     "event_count": len(events),
                     "first_event_id": replay._replay_event_ids[0] if events else None,
@@ -7496,6 +7551,7 @@ class PaperExecutionAlgorithm:
                     "_performance_window_state",
                     "_applied_corporate_action_ids", "_corporate_action_refusals",
                     "_applied_corporate_action_units",
+                    "_turnover_by_session", "_ledger_revision", "_published_book",
                 ):
                     setattr(self, field, getattr(replay, field))
             else:
@@ -7504,7 +7560,10 @@ class PaperExecutionAlgorithm:
                 if ids[-1] != self._performance_binding_id and (self._pending_performance_pair or self._pending_fill_publications):
                     raise ValueError("paper_account_adoption_has_pending_performance_pair")
                 checkpoint = (self._paper_account, self._binding_lineage,
-                              self._performance_binding_id, self._instrument_positions)
+                              self._performance_binding_id, self._instrument_positions,
+                              self._turnover_by_session)
+                if self._turnover_by_session is None:
+                    self._turnover_by_session = dict(replay._turnover_by_session or {})
                 replay_sessions_by_inst = {
                     (u_code, inst_id): (pos.get("opened_session"), pos.get("last_fill_session"))
                     for (_rb, u_code, inst_id), pos in replay._instrument_positions.items()
@@ -7535,7 +7594,8 @@ class PaperExecutionAlgorithm:
                 self._instrument_positions = rekeyed
                 if not self._persist_state():
                     (self._paper_account, self._binding_lineage,
-                     self._performance_binding_id, self._instrument_positions) = checkpoint
+                     self._performance_binding_id, self._instrument_positions,
+                     self._turnover_by_session) = checkpoint
                     raise ValueError("paper_account_adoption_persistence_failed")
             self._state_binding_error = None
             return True
@@ -7806,6 +7866,21 @@ class PaperExecutionAlgorithm:
             replay._last_fill_at = seg_events[-1][2]["created_at"]
             replay._replay_event_ids.extend(eid for _at, eid, _ev in seg_events)
             replay._verified_closed_segments.append(closed_bid)
+            for _at, _eid, seg_event in seg_events:
+                seg_meta, seg_metrics = seg_event["metadata"], seg_event.get("metrics") or {}
+                try:
+                    notional = abs(
+                        float(seg_metrics.get("fill_quantity")) * float(seg_meta.get("multiplier") or 1.0)
+                        * float(seg_metrics.get("fill_price"))
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(notional):
+                    replay._note_turnover(cls._fill_trade_session(
+                        is_market=str(seg_meta.get("order_type") or "market").lower() == "market",
+                        price_as_of=seg_meta.get("market_price_as_of"),
+                        filled_at=seg_event.get("created_at"),
+                    ), notional)
             local_counts[closed_bid] = len(seg_events)
             start_index = len(seg_events)
 
@@ -8175,6 +8250,21 @@ class PaperExecutionAlgorithm:
             return False
         return True
 
+    def _note_turnover(self, session: str | None, notional: float) -> None:
+        book = self._turnover_by_session
+        if book is None or not session:
+            return
+        book[session] = round(float(book.get(session, 0.0)) + float(notional), 6)
+        for old in sorted(book)[:-LEDGER_TURNOVER_SESSION_KEEP]:
+            del book[old]
+
+    def published_ledger_book(self) -> dict[str, Any] | None:
+        """The book of the last successfully persisted ledger state (never live fields)."""
+        if self._state_path is None and self._starting_cash_resolved:
+            self._publish_book(self._persist_payload())  # nothing is saved to disk: the live book is the book
+        book = self._published_book
+        return json.loads(json.dumps(book)) if book is not None else None
+
     def _record_fill(self, *, filled_at: str | None = None) -> None:
         effective_filled_at = str(filled_at).strip() if filled_at else self._current_clock_iso()
         if self._fill_count == 0 or self._first_fill_at is None:
@@ -8241,6 +8331,7 @@ class PaperExecutionAlgorithm:
             "injected_equity_capital": self._injected_equity_capital,
             "applied_ids": list(self._applied_corporate_action_ids),
             "applied_units": list(self._applied_corporate_action_units),
+            "turnover": None if self._turnover_by_session is None else dict(self._turnover_by_session),
         }
         try:
             prev_qty = float(holding.Quantity) + sum(float(v) for v in alias_quantities.values())
@@ -8531,6 +8622,7 @@ class PaperExecutionAlgorithm:
                     if str(u.get("action_id")) not in gone
                 ]
             prev_hist_len = len(self._ledger_fill_history)
+            self._note_turnover(fill_session, abs(u_eq) * eff_price)
             self._ledger_fill_history.append(
                 {
                     "symbol": holding_symbol,
@@ -8588,6 +8680,7 @@ class PaperExecutionAlgorithm:
             self._injected_equity_capital = checkpoint["injected_equity_capital"]
             self._applied_corporate_action_ids = checkpoint["applied_ids"]
             self._applied_corporate_action_units = checkpoint["applied_units"]
+            self._turnover_by_session = checkpoint["turnover"]
             raise
 
     def _load_state(self) -> None:
@@ -8872,6 +8965,25 @@ class PaperExecutionAlgorithm:
                         restored_episodes[normalized_symbol] = ep_id.strip()
 
             restored_ladder = self._validated_drawdown_ladder(payload.get("drawdown_ladder"))
+            raw_revision = payload.get("ledger_revision")
+            if raw_revision is not None and (
+                isinstance(raw_revision, bool) or not isinstance(raw_revision, int) or raw_revision < 0
+            ):
+                raise ValueError("paper performance ledger ledger_revision must be a non-negative integer")
+            raw_turnover = payload.get("turnover_by_session")
+            restored_turnover: dict[str, float] | None = None
+            if raw_turnover is not None:
+                if not isinstance(raw_turnover, dict) or len(raw_turnover) > LEDGER_TURNOVER_SESSION_KEEP:
+                    raise ValueError("paper performance ledger turnover_by_session must be an object")
+                restored_turnover = {}
+                for session, value in raw_turnover.items():
+                    if (
+                        self._taiwan_session_date(session) != session or len(session) != 10
+                        or isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(value) or value < 0
+                    ):
+                        raise ValueError("paper performance ledger turnover_by_session is invalid")
+                    restored_turnover[session] = float(value)
             self._drawdown_ladder = restored_ladder
             self._initial_cash = initial_cash
             self._starting_cash_resolved = True
@@ -8926,6 +9038,12 @@ class PaperExecutionAlgorithm:
                 self._paper_account = dict(account)
                 self._binding_lineage = list(lineage)
                 self._fill_replay = payload.get("fill_replay")
+            self._turnover_by_session = restored_turnover
+            self._ledger_revision = raw_revision
+            self._published_book = (
+                {**ledger_book_from_state(self._persist_payload()), "ledger_revision": raw_revision}
+                if raw_revision is not None else None
+            )
             if self._performance_binding_id is None:
                 self._loaded_state_missing_binding_id = True
                 self._state_binding_error = (
@@ -8937,15 +9055,51 @@ class PaperExecutionAlgorithm:
             self._state_load_error = self._state_error
 
     def _persist_state(self) -> bool:
-        if self._state_path is None:
-            return True
         if not self._starting_cash_resolved:
             return True  # nothing to record before the starting cash is known
+        if self._state_path is None:
+            self._publish_book(self._persist_payload())
+            return True
         if self._state_load_error:
             # Never replace a ledger that failed validation during load.  The
             # operator needs the original bytes for diagnosis/recovery.
             self._state_error = self._state_load_error
             return False
+        payload = self._persist_payload()
+        book = ledger_book_from_state(payload)
+        revision = self._next_ledger_revision(book)
+        if revision is not None:
+            payload["ledger_revision"] = revision
+        elif self._ledger_revision is not None:
+            payload["ledger_revision"] = self._ledger_revision
+        try:
+            serialized = json.dumps(payload, sort_keys=True, allow_nan=False)
+            if self._paper_account is not None and len(serialized.encode('utf-8')) > 8 * 1024 * 1024:
+                raise ValueError('paper_account_ledger_byte_limit')
+            atomic_write_text(self._state_path, serialized)
+            self._state_error = None
+        except (OSError, TypeError, ValueError) as exc:
+            self._state_error = f"{type(exc).__name__}: {exc}"
+            return False
+        self._ledger_revision = payload.get("ledger_revision")
+        self._published_book = {**book, "ledger_revision": self._ledger_revision}
+        return True
+
+    def _next_ledger_revision(self, book: Mapping[str, Any]) -> int | None:
+        """New revision when the book differs from the saved one, else None (keep)."""
+        saved = self._published_book
+        if saved is not None and {k: v for k, v in saved.items() if k != "ledger_revision"} == dict(book):
+            return None
+        return max((self._ledger_revision or 0) + 1, int(time.time() * 1000))
+
+    def _publish_book(self, payload: Mapping[str, Any]) -> None:
+        book = ledger_book_from_state(payload)
+        revision = self._next_ledger_revision(book)
+        if revision is not None:
+            self._ledger_revision = revision
+        self._published_book = {**book, "ledger_revision": self._ledger_revision}
+
+    def _persist_payload(self) -> dict[str, Any]:
         payload = {
             "schema_version": "paper_performance_ledger.v1",
             "binding_id": self._performance_binding_id,
@@ -8997,6 +9151,8 @@ class PaperExecutionAlgorithm:
             "futures_mark_diagnostic": self._last_futures_mark_diagnostic,
             "settled_futures_contracts": sorted(self._settled_futures_contracts),
         }
+        if self._turnover_by_session is not None:
+            payload["turnover_by_session"] = dict(self._turnover_by_session)
         if self._drawdown_ladder is not None:
             payload["drawdown_ladder"] = dict(self._drawdown_ladder)
         if self._applied_corporate_action_ids:
@@ -9006,18 +9162,9 @@ class PaperExecutionAlgorithm:
         if self._corporate_action_refusals:
             payload["corporate_action_refusals"] = list(self._corporate_action_refusals)
         if self._paper_account is not None:
-            payload.update(paper_account=self._paper_account, binding_lineage=self._binding_lineage,
+            payload.update(paper_account=self._paper_account, binding_lineage=list(self._binding_lineage),
                            fill_replay=self._fill_replay)
-        try:
-            serialized = json.dumps(payload, sort_keys=True, allow_nan=False)
-            if self._paper_account is not None and len(serialized.encode('utf-8')) > 8 * 1024 * 1024:
-                raise ValueError('paper_account_ledger_byte_limit')
-            atomic_write_text(self._state_path, serialized)
-            self._state_error = None
-            return True
-        except (OSError, TypeError, ValueError) as exc:
-            self._state_error = f"{type(exc).__name__}: {exc}"
-            return False
+        return payload
 
     def open_bracket_orders(self) -> list[dict[str, Any]]:
         return [dict(order) for order in self._open_bracket_orders]
@@ -11865,28 +12012,54 @@ class PaperRuntimeService:
     def _resolve_active_risk_policy(self) -> RiskPolicy:
         return self._algo._resolve_active_risk_policy()
 
+    @staticmethod
+    def _refusal_code(text: Any, default: str) -> str:
+        match = _PAPER_ACCOUNT_CODE_RE.search(text) if isinstance(text, str) else None
+        return match.group(1) if match else default
+
     def _account_facts(self) -> dict[str, Any]:
-        """Account facts (initial_cash, cash, fill_count) from the runtime performance ledger."""
+        """Account facts from the last persisted ledger book; every book value is null when refused.
+
+        ``unavailable_reason`` is a fixed code, never exception text, a path or a class name.
+        """
         ledger = self._algo.performance_ledger()
-        if (
-            ledger.get("state_load_error")
-            or ledger.get("state_binding_error")
-            or ledger.get("state_error")
-            or self._performance_state_restore_error
+        reason: str | None = None
+        for text, default in (
+            (ledger.get("state_load_error"), "paper_ledger_load_error"),
+            (ledger.get("state_binding_error"), "paper_ledger_binding_error"),
+            (ledger.get("state_error"), "paper_ledger_persist_error"),
+            (self._performance_state_restore_error, "paper_ledger_restore_error"),
         ):
-            return {"initial_cash": None, "cash": None, "fill_count": None}
-        initial_cash = _finite_number(ledger.get("initial_cash"))
-        cash = _finite_number(ledger.get("cash"))
+            if text:
+                reason = self._refusal_code(text, default)
+                break
+        book = None if reason else self._algo.published_ledger_book()
+        if reason is None and book is None:
+            reason = "paper_ledger_book_unsaved"
+        if book is None:
+            book = {}
+        initial_cash = _finite_number(book.get("initial_cash"))
+        cash = _finite_number(book.get("cash"))
         if initial_cash is None or initial_cash <= 0:
             initial_cash = None
             cash = None
-        fill_count = ledger.get("fill_count")
+        fill_count = book.get("fill_count")
         if isinstance(fill_count, bool) or not isinstance(fill_count, int) or fill_count < 0:
             fill_count = None
+        revision = book.get("ledger_revision")
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            revision = None
         return {
             "initial_cash": initial_cash,
             "cash": cash,
             "fill_count": fill_count,
+            "ledger_revision": revision,
+            "realized_pnl": _finite_number(book.get("realized_pnl")),
+            "total_costs": _finite_number(book.get("total_costs")),
+            "positions": book.get("positions"),
+            "binding_lineage": book.get("binding_lineage"),
+            "turnover_by_session": book.get("turnover_by_session"),
+            "unavailable_reason": reason or book.get("unavailable_reason"),
         }
 
     def _performance_risk_policy_facts(self) -> dict[str, Any]:

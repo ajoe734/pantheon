@@ -86,6 +86,61 @@ _PAPER_ACCOUNT_TRANSIENT_REASONS = frozenset({
     "paper_account_history_deadline", "paper_account_history_page_timeout",
     "paper_account_history_owner_unavailable",
 })
+
+_LEDGER_BOOK_KEYS = (
+    "initial_cash", "cash", "fill_count", "ledger_revision", "realized_pnl", "total_costs",
+    "positions", "binding_lineage", "turnover_by_session", "unavailable_reason",
+)
+
+
+def _later_than(a: Any, b: Any) -> bool:
+    pa, pb = _parse_rfc3339(a), _parse_rfc3339(b)
+    return pa > pb if pa is not None and pb is not None else str(a) > str(b)
+
+
+def _store_ledger_book(current: dict[str, Any], facts: dict[str, Any], *, event_time: str,
+                       binding_id: str, paper_account: Any = None) -> None:
+    """Keep the newest published runtime ledger book; nothing reads it yet.
+
+    A book replaces the stored one unless it is a lower revision of the same
+    paper account; a refusal (no revision) is only recorded next to the book.
+    """
+    if "ledger_revision" not in facts:
+        return  # an older runtime that publishes no book
+    revision = facts.get("ledger_revision")
+    stored = current.get("ledger_book")
+    if not isinstance(stored, dict):
+        stored = None
+    if isinstance(revision, bool) or not isinstance(revision, int):
+        code = facts.get("unavailable_reason")
+        if stored is None or not isinstance(code, str) or not code:
+            return
+        refused = stored.get("refusal")
+        if _later_than(event_time, stored.get("event_time")) and (
+            not isinstance(refused, dict) or _later_than(event_time, refused.get("at"))
+        ):
+            current["ledger_book"] = {**stored, "refusal": {"code": code, "at": event_time}}
+        return
+    if stored is not None:
+        old = stored.get("account_facts") or {}
+        lineage = facts.get("binding_lineage") or []
+        same_account = (
+            stored.get("binding_id") == binding_id
+            or stored.get("binding_id") in lineage
+            or binding_id in (old.get("binding_lineage") or [])
+        )
+        if same_account and isinstance(stored.get("revision"), int) and revision < stored["revision"]:
+            return
+    current["ledger_book"] = {
+        "revision": revision,
+        "event_time": event_time,
+        "binding_id": binding_id,
+        "paper_account": paper_account,
+        "account_facts": {key: facts.get(key) for key in _LEDGER_BOOK_KEYS},
+        "refusal": None,
+    }
+
+
 _PAPER_ACCOUNT_RETRY_FIRST_SECONDS = 60.0
 _PAPER_ACCOUNT_RETRY_MAX_SECONDS = 900.0
 # Account facts only. Quotes, health, lifecycle identity and binding-scoped
@@ -1968,6 +2023,23 @@ class RuntimeSummaryProjectionStore:
                     current.pop(key, None)
                 for key in _PAPER_ACCOUNT_BOOK_KEYS:
                     current.pop(key, None)
+                kept_book = current.get("ledger_book")
+                if isinstance(kept_book, dict):
+                    new_account = (recovered_book or {}).get("_paper_account")
+                    kept_account = kept_book.get("paper_account")
+                    incoming = metadata.get("account_facts")
+                    incoming_lineage = incoming.get("binding_lineage") if isinstance(incoming, dict) else None
+                    lineage_proof = isinstance(incoming_lineage, (list, tuple)) and (
+                        existing_binding in incoming_lineage or kept_book.get("binding_id") in incoming_lineage
+                    )
+                    conflict = bool(kept_account and new_account and kept_account != new_account)
+                    proven_same = not conflict and (
+                        verified_forward
+                        or bool(kept_account and new_account and kept_account == new_account)
+                        or lineage_proof
+                    )
+                    if not proven_same:
+                        current.pop("ledger_book", None)  # never carried to another account
 
                 self._set_binding_boundary(
                     current,
@@ -2734,6 +2806,10 @@ class RuntimeSummaryProjectionStore:
                     current["member_virtual_books"] = safe_books["books"]
             account_facts = metadata.get("account_facts")
             if event_type in _STATE_CARRIER_EVENT_TYPES and isinstance(account_facts, dict):
+                _store_ledger_book(
+                    current, account_facts, event_time=event_time, binding_id=binding_id,
+                    paper_account=current.get("_paper_account"),
+                )
                 af_fill_count = account_facts.get("fill_count")
                 if (
                     isinstance(af_fill_count, int)

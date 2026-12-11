@@ -192,6 +192,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:mgmt-strategy-meeting-research-readable",
         "probe:paper-corporate-action-quantity",
         "probe:paper-ledger-carry-across-bindings",
+        "probe:paper-ledger-published-positions",
         "probe:paper-parked-decision-superseded",
         "probe:paper-parked-operator-pause",
         "probe:paper-pool-drawdown-ladder",
@@ -217,6 +218,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "source-ingest-scheduler",
         "paper-fleet-reconciler",
         "paper-fleet-reconciler",
+        "paper-fleet-reconciler",
         "paper-signal-producer",
         "paper-signal-producer",
         "paper-signal-producer",
@@ -229,6 +231,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
                      "probe:paper-corporate-action-quantity",
                      "probe:paper-ledger-carry-across-bindings",
+                     "probe:paper-ledger-published-positions",
                      "probe:paper-parked-decision-superseded", "probe:paper-parked-operator-pause",
                      "probe:paper-pool-drawdown-ladder", "probe:paper-producer-functional",
                      "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
@@ -1097,6 +1100,7 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
     expected_container = {
         "probe:paper-corporate-action-quantity": "paper-fleet-reconciler",
         "probe:paper-ledger-carry-across-bindings": "paper-fleet-reconciler",
+        "probe:paper-ledger-published-positions": "paper-fleet-reconciler",
         "probe:paper-parked-decision-superseded": "paper-signal-producer",
         "probe:paper-parked-operator-pause": "paper-signal-producer",
         "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
@@ -1109,7 +1113,7 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
         "probe:persona-research-authority-readback": "research-orchestrator-svc",
     }
     assert {pid: p["compose_service"] for pid, p in repo_probes.items() if p["compose_service"]} == expected_container
-    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 11
+    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 12
 
 
 def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets(tmp_path):
