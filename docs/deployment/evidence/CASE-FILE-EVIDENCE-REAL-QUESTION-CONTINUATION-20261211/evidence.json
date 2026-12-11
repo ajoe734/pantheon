@@ -1,0 +1,20 @@
+{
+  "task_id": "CASE-FILE-EVIDENCE-REAL-QUESTION-CONTINUATION-20261211",
+  "kind": "source verification only; hosted natural-consult readback is a separate acceptance step and is not claimed here",
+  "frozen_trace": {
+    "path": "persona-consult-question-search-20261211.json",
+    "sha256": "2229ad32f32103f56936589710e7ef2bab6e6d3b4561435b5b2e87bd07a5f159",
+    "finding": "two different explicit 2317 questions both searched 'Recent news, filings and research about 鴻海 (2317)'"
+  },
+  "design": {
+    "wire": "existing open_persona_meeting metadata field: metadata.evidence_question, set by MeetingTriggers only from an explicit string consult_request.parameters.question (whitespace-normalised, 500 chars); generated titles and params.topic are never carried",
+    "composer": "meetings._explicit_evidence_question reads it for persona convened meetings in the open and in the legacy recompose; case_file.build_evidence_question applies its existing scrub/200-char/terms rules",
+    "unchanged": "operator entry (topic is the question), idempotency fingerprint (topic already equals the question), legacy meetings without metadata (no_question), no new builder/service/LLM/storage"
+  },
+  "tests": {
+    "services/consultation/tests/test_persona_meetings.py::test_persona_explicit_question_reaches_search_distinctly_and_title_stays_out": "two questions send distinct queries, title/week id absent",
+    "services/persona/test_meeting_triggers.py::test_evidence_question_body_carries_only_explicit_question": "only explicit question carried, bounded",
+    "existing no_question and generated-topic tests": "still pass",
+    "run": "291 passed (test_meeting_triggers.py + test_persona_meetings.py)"
+  }
+}
