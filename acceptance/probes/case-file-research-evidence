@@ -1,54 +1,49 @@
 #!/usr/bin/env python3
-# acceptance-owner: CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207
-"""Read-only release probe: a natural case file cites a non-test Search research excerpt.
+# acceptance-owner: CASE-FILE-EVIDENCE-REAL-QUESTION-20261210
+"""Read-only probe: natural case files ask Search a real question and cite relevant, distinct pages.
 
-After the dev release that serves CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207 the persona case-file Search
-reader may read collector_public_web research rows. This probe finds the case files that natural meetings
-and weekday daily cycles composed AFTER that release and passes when at least one cites a non-test
-``search_excerpt`` item. The release instant is the fixed constant FIXED_RELEASE_INSTANT (the first hosted
-release serving the change, #8552); an explicit valid ACCEPTANCE_CASE_FILE_AFTER (ISO-8601) overrides it and an
-invalid one fails (exit 1). The report states the instant used and its source ("constant" or "variable").
+Selects the case files that the question-aware composer wrote, by their ``groups.evidence.question`` object
+(version ``evidence_question.v1``), a field only that composer writes; older case files are ignored, so no release
+instant is needed. Each selected case file must be relevant or record ``no_question``:
+  * relevant: at least 3 non-test ``search_excerpt`` items from at least 3 different pages, of which at least 2
+    contain a term the query used (the company name or bare code in ``keyword_terms``, or a strategy mechanism
+    term). Pages are told apart by the recorded page reference, falling back to the citation, the source id and
+    identical excerpt text, so eight copies of one forum page count once. Matching is by fixed rules, no model.
+  * no_question: evidence status ``empty`` with reason ``no_question`` and no Search request.
+It fails on a Search timeout recorded in the evidence group, on an internal id (persona/strategy/artifact/meeting
+id, ISO week, meeting code, snake_case name) in the recorded query or terms, on any other case file that is not
+relevant, and on zero relevant case files (a failure, not a skip). It skips (77) only while no case file written by
+the new composer exists.
 
 Existing read-only product reads only, GET apart from the viewer login exchange:
-  * GET /bff/meetings (every page) then GET /bff/meetings/{id}: case_file_items / case_file groups;
+  * GET /bff/meetings (every page) then GET /bff/meetings/{id}: case_file groups;
   * GET /bff/ooda/packets then GET /bff/ooda/packets/{id}: case_file_view.case_files[].groups.
-It never sends a Search query, never convenes a meeting and never starts a cycle. A search_excerpt whose id,
-source or text carries an e2e/test marker is not counted. Output lists counts and item ids only, never
-excerpt text, tokens or environment values.
+It never sends a Search query, never convenes a meeting and never starts a cycle. Output names each case file, its
+query terms and, for each counted excerpt, its item id and the matched term; it never prints excerpt text, tokens
+or environment values.
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory.
-Exit 0 passed, 1 failed (case files exist after the release and none cites one, or a read failed, or an
-invalid ACCEPTANCE_CASE_FILE_AFTER), 77 skipped (BFF URL or viewer credential missing, or no natural case file
-exists after the release yet).
+Exit 0 passed, 1 failed, 77 skipped (BFF URL or viewer credential missing, or no case file from the new composer
+exists yet).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
 
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
-# Fixed release instant: end of the Root 47880246529 switch job, the first hosted release serving f457940fa
-# (#8552). Root 81 backend b60aa10b1 does not contain it; hosted deployment.json deployedAt 20261207T191358Z;
-# BFF build 17:42:16Z.
-FIXED_RELEASE_INSTANT = "2026-12-07T19:21:26Z"
-NO_CASE_FILE = "no_natural_case_file_after_release"
+QUESTION_VERSION = "evidence_question.v1"
+NO_CASE_FILE = "no_case_file_from_question_aware_composer"
+MIN_EXCERPTS = 3
+MIN_PAGES = 3
+MIN_TERM_MATCHES = 2
 TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
 MAX_PAGES = 50
-TIME_KEYS = ("created_at", "started_at", "scheduled_at", "updated_at", "completed_at")
-
-
-def _instant(value):
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
 
 
 def _rows(body):
@@ -105,86 +100,117 @@ def _pages(fetch, path, token_param):
     raise RuntimeError("pagination_exceeded:" + path)
 
 
-def _row_time(row):
-    for key in TIME_KEYS:
-        found = _instant(row.get(key))
-        if found:
-            return found
-    return None
-
-
 def _is_test(item):
     blob = " ".join(str(item.get(k) or "") for k in ("item_id", "id", "source_id", "text", "summary", "excerpt")).lower()
     return any(marker in blob for marker in TEST_MARKERS)
 
 
-def _excerpts(items):
-    """Item ids of non-test search_excerpt items among ``items``."""
-    out = []
-    for item in items or []:
-        if isinstance(item, dict) and (item.get("kind") == "search_excerpt"
-                                       or item.get("source_kind") == "search_excerpt") and not _is_test(item):
-            out.append(str(item.get("item_id") or item.get("id") or item.get("source_id") or "?"))
-    return out
+INTERNAL_ID_PATTERNS = (
+    re.compile(r"(?i)\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8,}[a-z0-9-]*\b"),
+    re.compile(r"(?i)\b(?:persona|strategy|artifact|meeting|casefile|backtest|demand|packet|decision|run|pcb)[-_:][\w:-]{3,}"),
+    re.compile(r"(?i)\b\d{4}-?W\d{2}\b"),
+    re.compile(r"\bMT-\d\b"),
+    re.compile(r"\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b"),
+    re.compile(r"(?i)\b[0-9a-f]{12,}\b"),
+)
 
 
-def _group_items(case_file):
-    items = list(case_file.get("items") or []) if isinstance(case_file, dict) else []
-    groups = case_file.get("groups") if isinstance(case_file, dict) else None
-    for group in (groups or {}).values() if isinstance(groups, dict) else []:
-        if isinstance(group, dict):
-            items.extend(group.get("items") or [])
-    return items
+def _has_internal_id(*texts):
+    return any(p.search(str(t or "")) for t in texts for p in INTERNAL_ID_PATTERNS)
 
 
-def _meeting_case_files(detail):
+def _case_files(detail):
+    """Whole case-file dicts (with groups) found in a meeting or packet detail."""
     data = detail.get("data") if isinstance(detail.get("data"), dict) else detail
-    items = list(data.get("case_file_items") or [])
+    found = []
     if isinstance(data.get("case_file"), dict):
-        items.extend(_group_items(data["case_file"]))
+        found.append(data["case_file"])
     view = data.get("case_file_view") if isinstance(data.get("case_file_view"), dict) else {}
-    found = [items]
     if isinstance(view.get("case_file"), dict):
-        found.append(_group_items(view["case_file"]))
-    found.extend(_group_items(c) for c in view.get("case_files") or [] if isinstance(c, dict))
+        found.append(view["case_file"])
+    found.extend(c for c in view.get("case_files") or [] if isinstance(c, dict))
     return found
 
 
-def _packet_case_files(detail):
-    data = detail.get("data") if isinstance(detail.get("data"), dict) else detail
-    view = data.get("case_file_view") if isinstance(data.get("case_file_view"), dict) else {}
-    found = [_group_items(c) for c in view.get("case_files") or [] if isinstance(c, dict)]
-    if isinstance(view.get("case_file"), dict):
-        found.append(_group_items(view["case_file"]))
-    return found
+def _question(case_file):
+    groups = case_file.get("groups") if isinstance(case_file.get("groups"), dict) else {}
+    evidence = groups.get("evidence") if isinstance(groups.get("evidence"), dict) else None
+    question = evidence.get("question") if evidence else None
+    if isinstance(question, dict) and question.get("version") == QUESTION_VERSION:
+        return evidence, question
+    return None, None
 
 
-def run(fetch, after, source="constant"):
-    composed, cited, per_kind = 0, [], {"meeting": 0, "daily_cycle": 0}
-    sources = (("meeting", "/bff/meetings?page_size=50", "/bff/meetings/", "page_token", _meeting_case_files),
-               ("daily_cycle", "/bff/ooda/packets?page_size=100", "/bff/ooda/packets/", "page_token",
-                _packet_case_files))
-    for kind, listing, detail_path, token_param, extract in sources:
+def _page_key(item):
+    for value in (item.get("page_ref"),
+                  (item.get("citations") or [None])[0] if isinstance(item.get("citations"), list) else None,
+                  item.get("source_id")):
+        if value:
+            return "ref:" + str(value)
+    return "item:" + str(item.get("item_id") or "")
+
+
+def _text_key(item):
+    return hashlib.sha256(" ".join(str(item.get("excerpt") or item.get("text") or "").lower().split())
+                          .encode()).hexdigest()
+
+
+def _judge(case_file):
+    """One case file -> a verdict dict. Never carries excerpt text."""
+    evidence, question = _question(case_file)
+    terms = [str(t) for t in [*(question.get("keyword_terms") or []), *(question.get("mechanism_terms") or [])] if t]
+    verdict = {"case_file_id": str(case_file.get("case_file_id") or "?"), "terms": terms}
+    if _has_internal_id(question.get("search_query"), *terms):
+        return {**verdict, "verdict": "failed", "why": "internal_id_in_query"}
+    unavailable = [u for u in evidence.get("unavailable") or [] if isinstance(u, dict)]
+    if any("timeout" in str(u.get("reason") or "").lower() or "timed out" in str(u.get("reason") or "").lower()
+           for u in unavailable):
+        return {**verdict, "verdict": "failed", "why": "search_timeout"}
+    if evidence.get("status") == "empty" and evidence.get("reason") == "no_question":
+        return {**verdict, "verdict": "no_question", "missing": list(question.get("missing") or [])}
+    items = [i for i in evidence.get("items") or []
+             if isinstance(i, dict) and i.get("kind") == "search_excerpt" and not _is_test(i)]
+    counted, pages, texts = [], set(), set()
+    for item in items:
+        page, text = _page_key(item), _text_key(item)
+        if page in pages or text in texts:
+            continue
+        pages.add(page)
+        texts.add(text)
+        body = str(item.get("excerpt") or item.get("text") or "").lower()
+        matched = next((t for t in terms if t.lower() in body), None)
+        counted.append({"item_id": str(item.get("item_id") or "?"), "matched_term": matched})
+    matches = sum(1 for c in counted if c["matched_term"])
+    relevant = len(items) >= MIN_EXCERPTS and len(counted) >= MIN_PAGES and matches >= MIN_TERM_MATCHES
+    return {**verdict, "verdict": "relevant" if relevant else "not_relevant", "excerpts": len(items),
+            "distinct_pages": len(counted), "term_matches": matches, "counted": counted[:8]}
+
+
+def run(fetch):
+    judged, seen = [], set()
+    sources = (("meeting", "/bff/meetings?page_size=50", "/bff/meetings/", "page_token"),
+               ("daily_cycle", "/bff/ooda/packets?page_size=100", "/bff/ooda/packets/", "page_token"))
+    for kind, listing, detail_path, token_param in sources:
         for row in _pages(fetch, listing, token_param):
-            when = _row_time(row)
             row_id = str(row.get("meeting_id") or row.get("packet_id") or row.get("id") or "").strip()
-            if not row_id or when is None or when <= after:
+            if not row_id:
                 continue
-            for items in extract(fetch(detail_path + urllib.parse.quote(row_id, safe=""))):
-                if not items:
+            for case_file in _case_files(fetch(detail_path + urllib.parse.quote(row_id, safe=""))):
+                if _question(case_file)[0] is None:
                     continue
-                composed += 1
-                per_kind[kind] += 1
-                ids = _excerpts(items)
-                if ids:
-                    cited.append({"kind": kind, "ref": row_id, "excerpt_item_ids": sorted(ids)[:5],
-                                  "excerpt_count": len(ids)})
-    report = {"after": after.isoformat(), "after_source": source, "case_files_composed_after_release": composed,
-              "by_kind": per_kind, "case_files_citing_non_test_excerpt": len(cited), "cited": cited[:20]}
-    report["skipped"] = composed == 0
+                key = (kind, row_id, case_file.get("case_file_id"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                judged.append({"kind": kind, "ref": row_id, **_judge(case_file)})
+    counts = {v: sum(1 for j in judged if j["verdict"] == v)
+              for v in ("relevant", "no_question", "not_relevant", "failed")}
+    report = {"question_version": QUESTION_VERSION, "case_files_from_new_composer": len(judged), **counts,
+              "case_files": judged[:40]}
+    report["skipped"] = not judged
     if report["skipped"]:
         report["reason"] = NO_CASE_FILE
-    report["passed"] = bool(cited)
+    report["passed"] = bool(judged) and counts["relevant"] >= 1 and counts["not_relevant"] == 0 and counts["failed"] == 0
     return report
 
 
@@ -203,12 +229,6 @@ def main() -> int:
     if missing:
         print("skipped: missing " + ", ".join(missing))
         return 77
-    override = os.environ.get("ACCEPTANCE_CASE_FILE_AFTER", "").strip()
-    source = "variable" if override else "constant"
-    after = _instant(override or FIXED_RELEASE_INSTANT)
-    if after is None:
-        print("failed: ACCEPTANCE_CASE_FILE_AFTER is not an ISO-8601 instant")
-        return 1
     base = os.environ["ACCEPTANCE_BFF_URL"].rstrip("/")
     try:
         body = json.dumps({"grant_type": "client_credentials",
@@ -220,7 +240,7 @@ def main() -> int:
         if not token:
             raise RuntimeError("no_access_token")
         report = run(lambda path: _request(urllib.request.Request(
-            base + path, method="GET", headers={"Authorization": "Bearer " + token})), after, source)
+            base + path, method="GET", headers={"Authorization": "Bearer " + token})))
     except RuntimeError as exc:
         print(f"failed: {exc}")
         return 1

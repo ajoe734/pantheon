@@ -1988,59 +1988,116 @@ def _case_file_probe():
 
 
 def _cf_fetch(meetings, packets):
-    """Fake read-only BFF: lists plus per-id details; records every path asked."""
+    """Fake read-only BFF: lists plus per-id details (whole case files); records every path asked."""
     seen = []
 
     def fetch(path):
         seen.append(path)
         if path.startswith("/bff/meetings?"):
-            return {"items": [{"meeting_id": m["id"], "created_at": m["at"]} for m in meetings]}
+            return {"items": [{"meeting_id": m["id"]} for m in meetings]}
         if path.startswith("/bff/ooda/packets?"):
-            return {"items": [{"packet_id": p["id"], "created_at": p["at"]} for p in packets]}
+            return {"items": [{"packet_id": p["id"]} for p in packets]}
         if path.startswith("/bff/meetings/"):
             m = next(x for x in meetings if x["id"] == path.rsplit("/", 1)[1])
-            return {"data": {"case_file_items": m["items"]}}
+            return {"data": {"case_file": m["case_file"]}}
         p = next(x for x in packets if x["id"] == path.rsplit("/", 1)[1])
-        return {"data": {"case_file_view": {"case_files": [{"groups": {"evidence": {"items": p["items"]}}}]}}}
+        return {"data": {"case_file_view": {"case_files": [p["case_file"]]}}}
     fetch.seen = seen
     return fetch
 
 
-def _cf_item(item_id, kind="search_excerpt", text="Taiwan news excerpt"):
-    return {"item_id": item_id, "kind": kind, "text": text}
+def _cf_excerpt(n, text, page=None, kind="search_excerpt"):
+    return {"item_id": f"evidence:search_excerpt:ko-{n}", "kind": kind, "source_id": f"ko-{n}", "excerpt": text,
+            "page_ref": page or f"https://news.example/{n}", "citations": [f"doc:ko-{n}"]}
 
 
-def test_case_file_research_probe_passes_on_post_release_non_test_excerpt():
+def _cf_file(items=(), *, terms=("鴻海", "2317"), mechanism=("momentum",), status=None, reason=None,
+             unavailable=(), query="Recent news, filings and research about 鴻海 (2317)", version="evidence_question.v1",
+             cid="casefile-1"):
+    question = {"version": version, "keyword_terms": list(terms), "mechanism_terms": list(mechanism),
+                "underlyings": ["2317"], "underlying_source": "registry", "search_query": query}
+    if reason == "no_question":
+        question = {"version": version, "keyword_terms": [], "mechanism_terms": [], "underlyings": [],
+                    "underlying_source": "", "missing": ["underlying", "mechanism"]}
+    return {"case_file_id": cid, "groups": {"evidence": {
+        "status": status or ("ok" if items else "empty"), "items": list(items), "truncated": False,
+        "unavailable": list(unavailable), **({"reason": reason} if reason else {}), "question": question}}}
+
+
+GOOD = [_cf_excerpt(1, "鴻海 reports record AI server shipments"), _cf_excerpt(2, "Hon Hai 2317 shares rise"),
+        _cf_excerpt(3, "Taiwan index closes flat")]
+
+
+def _cf_run(*case_files):
     probe_module = _case_file_probe()
-    after = probe_module._instant("2026-12-08T00:00:00Z")
-    fetch = _cf_fetch(
-        [{"id": "mt-old", "at": "2026-12-03T10:00:00Z", "items": [_cf_item("ko-old")]}],
-        [{"id": "pk-new", "at": "2026-12-08T10:00:30Z", "items": [_cf_item("ko-news-1"), _cf_item("m-1", "memory")]}])
-    report = probe_module.run(fetch, after)
+    packets = [{"id": f"pk-{i}", "case_file": cf} for i, cf in enumerate(case_files)]
+    fetch = _cf_fetch([], packets)
+    return probe_module.run(fetch), fetch
+
+
+def test_case_file_research_probe_passes_on_relevant_distinct_pages_and_names_matched_terms():
+    report, fetch = _cf_run(_cf_file(GOOD), _cf_file((), reason="no_question", cid="casefile-2"))
     assert report["passed"] and not report["skipped"]
-    assert report["cited"][0]["ref"] == "pk-new" and report["cited"][0]["excerpt_item_ids"] == ["ko-news-1"]
+    assert (report["relevant"], report["no_question"], report["not_relevant"], report["failed"]) == (1, 1, 0, 0)
+    rel = next(j for j in report["case_files"] if j["verdict"] == "relevant")
+    assert rel["case_file_id"] == "casefile-1" and rel["terms"] == ["鴻海", "2317", "momentum"]
+    assert [c["matched_term"] for c in rel["counted"]] == ["鴻海", "2317", None]
+    assert "record AI server shipments" not in json.dumps(report, ensure_ascii=False)  # never prints excerpt text
     assert all(not p.startswith("/api/search") for p in fetch.seen)  # no Search query is ever sent
 
 
-def test_case_file_research_probe_skips_without_natural_case_file_and_fails_without_excerpt():
+def test_case_file_research_probe_fails_on_eight_copies_of_one_forum_page():
+    copies = [_cf_excerpt(n, "鴻海 2317 forum thread", page="https://forum.example/stock/2317") for n in range(8)]
+    report, _ = _cf_run(_cf_file(copies))
+    assert not report["passed"] and report["not_relevant"] == 1 and report["case_files"][0]["distinct_pages"] == 1
+    same_text = [_cf_excerpt(n, "鴻海 2317 forum thread") for n in range(8)]  # distinct refs, one text
+    assert not _cf_run(_cf_file(same_text))[0]["passed"]
+
+
+def test_case_file_research_probe_fails_on_eight_unrelated_papers():
+    papers = [_cf_excerpt(n, f"A study of protein folding method {n}") for n in range(8)]
+    report, _ = _cf_run(_cf_file(papers))
+    assert not report["passed"] and report["not_relevant"] == 1 and report["case_files"][0]["term_matches"] == 0
+
+
+def test_case_file_research_probe_fails_when_every_case_file_records_no_question():
+    report, _ = _cf_run(_cf_file((), reason="no_question"), _cf_file((), reason="no_question", cid="c2"))
+    assert not report["passed"] and not report["skipped"] and report["relevant"] == 0 and report["no_question"] == 2
+
+
+def test_case_file_research_probe_fails_on_timeout_internal_id_and_a_mixed_irrelevant_case_file():
+    timeout = _cf_file((), status="unavailable",
+                       unavailable=[{"owner": "search_gateway", "reason": "timeout"}])
+    assert _cf_run(_cf_file(GOOD), timeout)[0]["failed"] == 1
+    leaky = _cf_file(GOOD, query="Pool evolution review for persona-2448c7053e33ea48da47 (2026-W50)")
+    report, _ = _cf_run(leaky)
+    assert not report["passed"] and report["case_files"][0]["why"] == "internal_id_in_query"
+    assert _cf_run(_cf_file(GOOD, terms=("weight_change", "2317")))[0]["failed"] == 1
+    mixed = _cf_run(_cf_file(GOOD), _cf_file([_cf_excerpt(9, "unrelated")], cid="c2"))[0]
+    assert not mixed["passed"] and mixed["relevant"] == 1 and mixed["not_relevant"] == 1
+
+
+def test_case_file_research_probe_ignores_old_case_files_and_skips_until_the_new_composer_wrote_one():
+    old = {"case_file_id": "casefile-old", "groups": {"evidence": {"status": "ok", "items": GOOD}}}
+    wrong_version = _cf_file(GOOD, version="evidence_question.v0")
+    report, _ = _cf_run(old, wrong_version)
+    assert report["skipped"] and report["reason"] == "no_case_file_from_question_aware_composer"
+    assert not report["passed"]
+
+
+def test_case_file_research_probe_skips_test_excerpts_and_reads_meetings_too():
     probe_module = _case_file_probe()
-    after = probe_module._instant("2026-12-08T00:00:00Z")
-    none_yet = probe_module.run(_cf_fetch([{"id": "mt-old", "at": "2026-12-03T10:00:00Z", "items": [_cf_item("ko-old")]}], []), after)
-    assert none_yet["skipped"] and none_yet["reason"] == "no_natural_case_file_after_release" and not none_yet["passed"]
-    e2e_only = probe_module.run(_cf_fetch([], [{"id": "pk", "at": "2026-12-08T10:00:00Z",
-                                                 "items": [_cf_item("ko-1", text="urn:pantheon:l12-e2e:h12-1"),
-                                                           _cf_item("m-1", "memory")]}]), after)
-    assert not e2e_only["skipped"] and not e2e_only["passed"] and e2e_only["case_files_composed_after_release"] == 1
+    tests_only = [_cf_excerpt(n, "鴻海 2317 urn:pantheon:l12-e2e:h12-1") for n in range(3)]
+    fetch = _cf_fetch([{"id": "mt-1", "case_file": _cf_file(tests_only)}], [])
+    report = probe_module.run(fetch)
+    assert report["not_relevant"] == 1 and report["case_files"][0]["kind"] == "meeting"
 
 
 def test_case_file_research_probe_paginates_page_info_and_fails_closed_on_unavailable():
     probe_module = _case_file_probe()
-    after = probe_module._instant("2026-12-08T00:00:00Z")
     pages = {
-        None: {"items": [{"meeting_id": "mt-old", "created_at": "2026-12-03T10:00:00Z"}],
-               "page_info": {"next_page_token": "tok2", "has_more": True}},
-        "tok2": {"items": [{"meeting_id": "mt-new", "created_at": "2026-12-08T10:00:00Z"}],
-                 "page_info": {"next_page_token": None, "has_more": False}},
+        None: {"items": [{"meeting_id": "mt-old"}], "page_info": {"next_page_token": "tok2", "has_more": True}},
+        "tok2": {"items": [{"meeting_id": "mt-new"}], "page_info": {"next_page_token": None, "has_more": False}},
     }
 
     def fetch(path):
@@ -2048,15 +2105,15 @@ def test_case_file_research_probe_paginates_page_info_and_fails_closed_on_unavai
             token = path.split("page_token=")[1] if "page_token=" in path else None
             return pages[token]
         if path.startswith("/bff/meetings/"):
-            return {"data": {"case_file_view": {"case_file": {"groups": {"evidence": {"items": [_cf_item("ko-news-9")]}}}}}}
+            return {"data": {"case_file_view": {"case_file": _cf_file(GOOD, cid=path.rsplit("/", 1)[1])}}}
         return {"items": []}
-    report = probe_module.run(fetch, after)
-    assert report["passed"] and report["cited"][0]["ref"] == "mt-new"
+    report = probe_module.run(fetch)
+    assert report["passed"] and report["case_files_from_new_composer"] == 2
 
     for body in ({"items": [], "status": "unavailable"},
                  {"items": [], "meta": {"surfaces": {"meetings": {"status": "unavailable"}}}}):
         try:
-            probe_module.run(lambda path, b=body: b, after)
+            probe_module.run(lambda path, b=body: b)
         except RuntimeError as exc:
             assert str(exc).startswith("bff_surface_unavailable:")
         else:
@@ -2066,48 +2123,22 @@ def test_case_file_research_probe_paginates_page_info_and_fails_closed_on_unavai
 def test_case_file_research_probe_is_executable_owned_and_skips_without_variables(tmp_path):
     found = {p["id"]: p for p in stage.discover_probes(_CF_PATH.parent)}
     entry = found["probe:case-file-research-evidence"]
-    assert entry["owner"] == "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207" and entry["executable"]
+    assert entry["owner"] == "CASE-FILE-EVIDENCE-REAL-QUESTION-20261210" and entry["executable"]
     run = subprocess.run([str(_CF_PATH)], capture_output=True, text=True, timeout=30, check=False,
                          env={"PATH": os.environ["PATH"]})
     assert run.returncode == 77 and "ACCEPTANCE_BFF_URL" in run.stdout
-    assert "ACCEPTANCE_CASE_FILE_AFTER" not in run.stdout
 
 
-def _cf_main_run(monkeypatch, capsys, after_env):
+def test_case_file_probe_main_exits_77_while_no_new_case_file_exists(monkeypatch, capsys):
     module = _case_file_probe()
     for k, v in (("ACCEPTANCE_BFF_URL", "http://bff.invalid"), ("ACCEPTANCE_VIEWER_CLIENT_ID", "id"),
                  ("ACCEPTANCE_VIEWER_CLIENT_SECRET", "secret")):
         monkeypatch.setenv(k, v)
-    if after_env is None:
-        monkeypatch.delenv("ACCEPTANCE_CASE_FILE_AFTER", raising=False)
-    else:
-        monkeypatch.setenv("ACCEPTANCE_CASE_FILE_AFTER", after_env)
-
-    def fake_request(request):
-        if request.full_url.endswith("/bff/auth/dev-login"):
-            return {"access_token": "t"}
-        return {"items": []}
-    monkeypatch.setattr(module, "_request", fake_request)
+    monkeypatch.setattr(module, "_request", lambda request: (
+        {"access_token": "t"} if request.full_url.endswith("/bff/auth/dev-login") else {"items": []}))
     code = module.main()
-    return code, capsys.readouterr().out, module
-
-
-def test_case_file_probe_uses_fixed_instant_without_variable(monkeypatch, capsys):
-    code, out, module = _cf_main_run(monkeypatch, capsys, None)
-    report = json.loads(out)
+    report = json.loads(capsys.readouterr().out)
     assert code == 77 and report["reason"] == module.NO_CASE_FILE
-    assert report["after_source"] == "constant" and report["after"].startswith("2026-12-07T19:21:26")
-
-
-def test_case_file_probe_variable_overrides_constant(monkeypatch, capsys):
-    code, out, _ = _cf_main_run(monkeypatch, capsys, "2026-12-08T00:00:00Z")
-    report = json.loads(out)
-    assert code == 77 and report["after_source"] == "variable" and report["after"].startswith("2026-12-08T00:00:00")
-
-
-def test_case_file_probe_invalid_variable_fails(monkeypatch, capsys):
-    code, out, _ = _cf_main_run(monkeypatch, capsys, "not-a-time")
-    assert code == 1 and "ACCEPTANCE_CASE_FILE_AFTER" in out
 
 
 # --- unobserved pool changes are pending (PROBE-MEMBER-BOOK-UNOBSERVED-MEMBER-PENDING-20261207) -----

@@ -1,0 +1,36 @@
+{
+  "task_id": "CASE-FILE-EVIDENCE-REAL-QUESTION-20261210",
+  "kind": "functional (no hosted access; hosted proof is the operator acceptance task, acceptance 12)",
+  "decision_option_a": "GET /api/personas/{persona_id}/instruments in services/control-plane/persona/main.py, gated by _pool_scope(..., write=False, pool_get=True) so the persona_pool_reader credential the composers use can read it; GET /api/personas/{persona_id} stays closed to that role (asserted in test_persona_strategy_pool.py). No credential, compose or issuer edits.",
+  "design": {
+    "one_place": "services/knowledge/case_file.py build_evidence_question(); evidence_query() removed (no other caller); lesson_query() untouched",
+    "underlying_order": "subject, then registry entries _facts already read (all decision types), then persona record instruments (one read, only when both empty)",
+    "terms": "keyword_terms = security name from services/source_ingestion/l2_relevance_vocabulary.json plus bare code (code alone when no name); sentence = names, codes, mechanism words from strategy_logic.kind; no model call, no new name list; vocabulary is in every image (all compose images COPY the repo)",
+    "typed_topic": "meetings.py passes the topic only when convened_by.kind is not persona (meeting triggers convene as persona); internal ids scrubbed by INTERNAL_ID_PATTERNS",
+    "no_question": "no Search request; evidence status empty, reason no_question, question.missing; evolution executor does not refuse (test added) and still refuses search_gateway failures",
+    "field_only_new_composer_writes": "groups.evidence.question.version = evidence_question.v1 (schema updated)"
+  },
+  "runtime_budget": {
+    "new_job_table_writer": "none",
+    "extra_owner_reads_per_case_file": "at most 1 (persona instruments, only when subject and registry yield no underlying)",
+    "added_bytes_per_stored_case_file": "about 280 bytes for the evidence question object (measured on the 2330 example) plus about 35 bytes per search_excerpt item for page_ref (up to 8 items); a no_question file adds about 150 bytes"
+  },
+  "tests": {
+    "services/knowledge": "69 passed, 1 skipped (test_case_file_question.py: five hosted shapes + nothing known, id scan of query and terms, lesson_query/facts/history/lessons unchanged)",
+    "services/control-plane/persona/test_persona_strategy_pool.py": "53 passed",
+    "services/research test_research_demand_case_file_search.py + services/consultation/tests/test_persona_meetings.py": "216 passed",
+    "services/persona/test_persona_cycle_controller.py": "134 passed, 4 skipped; the 2 test_deployed_persona_lifespan tests need asyncpg, absent from the local venv (unrelated to this change)",
+    "evolution executor case file": "21 passed",
+    "scripts/test_dev_acceptance_stage.py": "123 passed"
+  },
+  "changed_assertions": [
+    {"test": "test_case_file.py::test_same_strategy_two_questions_issue_distinct_search_queries", "why": "query no longer starts with the typed question or carries the strategy family; asserts the question is inside the sentence and the family is absent"},
+    {"test": "test_case_file.py::test_composer_requests_exact_narrative_evidence_source_types", "why": "evidence query is now the question sentence; lesson_query is asserted unchanged; pinned digest re-pinned because the evidence group gains the question object"},
+    {"test": "test_case_file.py citation-resolution test", "why": "jsonl in-memory Search has no any-term keyword leg (Postgres only); the bridge drops keyword_terms; access alignment asserted as before"},
+    {"test": "test_persona_meetings.py::test_meeting_case_file_and_operator_readback_keep_the_actual_search_query", "why": "meeting subject has no underlying; the fake owner now serves the hosted persona instruments shape; query assertion is containment"},
+    {"test": "test_research_demand_case_file_search.py fixture", "why": "a demand has no artifact; the fake owner serves the persona instruments shape"},
+    {"test": "test_dev_acceptance_stage.py case-file-research-evidence tests", "why": "the probe contract changed (acceptance 8-10): fixed instant and variable removed; replaced by relevance tests, no old assertion kept for removed behaviour"}
+  ],
+  "not_changed": ["Search code, grants, tokens, timeouts", "problem register", "collapsing repeated forum pages (waits for operator decision)"],
+  "open_notes": "Page identity for the probe uses item.page_ref (matched item source_dedupe_key/url/content_ref/source_id), falling back to citation, source id and identical excerpt text; confirm on hosted which Search field carries the page identity."
+}
