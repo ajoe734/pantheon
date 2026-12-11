@@ -1229,7 +1229,8 @@ def test_industry_classification_and_20d_adv_readers_with_bounded_cache_and_sect
                                 "symbol": sym,
                                 "industry_code": code_int,
                                 "industry_code_raw": code_raw,
-                                "market": "TWSE",
+                                "venue": "TWSE",
+                                "observed_at": "2026-11-06T02:00:00Z",
                             }
                         },
                     }

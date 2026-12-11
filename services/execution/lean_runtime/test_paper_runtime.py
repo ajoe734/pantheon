@@ -9554,7 +9554,8 @@ class TestPaperSizingBoundRiskPolicySubmissionRecheck(unittest.TestCase):
                                     "symbol": sym,
                                     "industry_code": code_int,
                                     "industry_code_raw": code_raw,
-                                    "market": "TWSE",
+                                    "venue": "TWSE",
+                                    "observed_at": "2026-11-24T02:00:00Z",
                                 }
                             },
                         }
