@@ -16,6 +16,7 @@ import pytest
 
 from services.registry import factor_rule as fr
 
+from . import factor_executor
 from .adapters import StrategyPerformanceWidgetAdapter
 from .factor_executor import (
     BoundedFactorExecutor,
@@ -1054,11 +1055,32 @@ def test_aggregate_tenant_fairness_queue_expiry_and_multi_replica_coordination()
         max_weighted_cost=20_000_000,
         aggregate_tenant_cost_per_minute=200_000_000,
         aggregate_user_cost_per_minute=200_000_000,
-        queue_deadline_seconds=0.15,
-        execution_deadline_seconds=5.0,
-        total_deadline_seconds=8.0,
+        queue_deadline_seconds=0.5,
+        # Generous: fa1 is held in flight (below) while fa2 expires and Tenant B runs.
+        execution_deadline_seconds=30.0,
+        total_deadline_seconds=40.0,
     )
     ex = BoundedFactorExecutor(profile=prof)
+    # Hold fa1's result read so it stays in flight until fa2 has expired, however fast the
+    # runner computes the heavy case.
+    release_fa1 = threading.Event()
+    fa1_thread = threading.local()
+    real_read = factor_executor._read_exact_fd
+
+    def _gated_read(*args: Any, **kwargs: Any):
+        if getattr(fa1_thread, "held", False):
+            release_fa1.wait(timeout=20.0)
+        return real_read(*args, **kwargs)
+
+    def _execute_fa1(**kwargs: Any):
+        fa1_thread.held = True
+        try:
+            return ex.execute(**kwargs)
+        finally:
+            fa1_thread.held = False
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(factor_executor, "_read_exact_fd", _gated_read)
     try:
         # Warm both worker slots so tenant B doesn't pay cold startup during fairness assertion
         for tid in ("tA", "tB"):
@@ -1079,89 +1101,96 @@ def test_aggregate_tenant_fairness_queue_expiry_and_multi_replica_coordination()
             assert w.ok
 
         with ThreadPoolExecutor(max_workers=4) as pool:
-            # Tenant A starts 1 heavy job (fills its 1 in-flight slot)
-            fa1 = pool.submit(
-                ex.execute,
-                tenant_id="tA",
-                user_id="u1",
-                expression=case["expression"],
-                inputs={"close": closes},
-                parameters=case["parameters"],
-                timestamps=stamps,
-                available_at=stamps,
-                input_lags={"close": {"lag_value": 0, "lag_unit": "days"}},
-                cutoff=cut_z,
-                pit_policy_version="pit.v1",
-                calendar_id="TWSE",
-                calendar_version="2026.1",
-            )
-            t_wait = time.monotonic() + 2.0
-            while ex.stats()["in_flight_count"] < 1 and time.monotonic() < t_wait:
-                time.sleep(0.005)
+            try:
+                # Tenant A starts 1 heavy job (fills its 1 in-flight slot)
+                fa1 = pool.submit(
+                    _execute_fa1,
+                    tenant_id="tA",
+                    user_id="u1",
+                    expression=case["expression"],
+                    inputs={"close": closes},
+                    parameters=case["parameters"],
+                    timestamps=stamps,
+                    available_at=stamps,
+                    input_lags={"close": {"lag_value": 0, "lag_unit": "days"}},
+                    cutoff=cut_z,
+                    pit_policy_version="pit.v1",
+                    calendar_id="TWSE",
+                    calendar_version="2026.1",
+                )
+                t_wait = time.monotonic() + 2.0
+                while ex.stats()["in_flight_count"] < 1 and time.monotonic() < t_wait:
+                    time.sleep(0.005)
 
-            # Tenant A queues a 2nd job (fills its 1 queued slot; will expire after 150ms queue deadline)
-            fa2 = pool.submit(
-                ex.execute,
-                tenant_id="tA",
-                user_id="u1",
-                expression=case["expression"],
-                inputs={"close": closes},
-                parameters=case["parameters"],
-                timestamps=stamps,
-                available_at=stamps,
-                input_lags={"close": {"lag_value": 0, "lag_unit": "days"}},
-                cutoff=cut_z,
-                pit_policy_version="pit.v1",
-                calendar_id="TWSE",
-                calendar_version="2026.1",
-            )
-            t_wait = time.monotonic() + 2.0
-            while ex.stats()["queued_count"] < 1 and time.monotonic() < t_wait:
-                time.sleep(0.005)
+                # Tenant A queues a 2nd job (fills its 1 queued slot; will expire after 500ms queue deadline)
+                fa2 = pool.submit(
+                    ex.execute,
+                    tenant_id="tA",
+                    user_id="u1",
+                    expression=case["expression"],
+                    inputs={"close": closes},
+                    parameters=case["parameters"],
+                    timestamps=stamps,
+                    available_at=stamps,
+                    input_lags={"close": {"lag_value": 0, "lag_unit": "days"}},
+                    cutoff=cut_z,
+                    pit_policy_version="pit.v1",
+                    calendar_id="TWSE",
+                    calendar_version="2026.1",
+                )
+                t_wait = time.monotonic() + 2.0
+                while ex.stats()["queued_count"] < 1 and time.monotonic() < t_wait:
+                    time.sleep(0.005)
 
-            # Tenant A's 3rd job is rejected IMMEDIATELY with COMPUTE_BUSY (tenant queue cap)
-            ra3 = ex.execute(
-                tenant_id="tA",
-                user_id="u1",
-                expression=light_case["expression"],
-                inputs={"close": _CLOSES},
-                parameters=light_case["parameters"],
-                timestamps=_STAMPS,
-                available_at=_STAMPS,
-                input_lags={"close": {"lag_value": 0, "lag_unit": "days"}},
-                cutoff=CUT_Z,
-                pit_policy_version="pit.v1",
-                calendar_id="TWSE",
-                calendar_version="2026.1",
-            )
-            assert not ra3.ok and ra3.error_code == "COMPUTE_BUSY"
+                # Tenant A's 3rd job is rejected IMMEDIATELY with COMPUTE_BUSY (tenant queue cap)
+                ra3 = ex.execute(
+                    tenant_id="tA",
+                    user_id="u1",
+                    expression=light_case["expression"],
+                    inputs={"close": _CLOSES},
+                    parameters=light_case["parameters"],
+                    timestamps=_STAMPS,
+                    available_at=_STAMPS,
+                    input_lags={"close": {"lag_value": 0, "lag_unit": "days"}},
+                    cutoff=CUT_Z,
+                    pit_policy_version="pit.v1",
+                    calendar_id="TWSE",
+                    calendar_version="2026.1",
+                )
+                assert not ra3.ok and ra3.error_code == "COMPUTE_BUSY"
 
-            # Meanwhile Tenant B executes IMMEDIATELY on the 2nd worker without waiting for Tenant A!
-            tb_start = time.monotonic()
-            rb = ex.execute(
-                tenant_id="tB",
-                user_id="u2",
-                expression=light_case["expression"],
-                inputs={"close": _CLOSES},
-                parameters=light_case["parameters"],
-                timestamps=_STAMPS,
-                available_at=_STAMPS,
-                input_lags={"close": {"lag_value": 0, "lag_unit": "days"}},
-                cutoff=CUT_Z,
-                pit_policy_version="pit.v1",
-                calendar_id="TWSE",
-                calendar_version="2026.1",
-            )
-            assert rb.ok and rb.queue_wait_ms < 200.0, f"Tenant B starved: {rb}"
+                # Meanwhile Tenant B executes IMMEDIATELY on the 2nd worker without waiting for Tenant A!
+                tb_start = time.monotonic()
+                rb = ex.execute(
+                    tenant_id="tB",
+                    user_id="u2",
+                    expression=light_case["expression"],
+                    inputs={"close": _CLOSES},
+                    parameters=light_case["parameters"],
+                    timestamps=_STAMPS,
+                    available_at=_STAMPS,
+                    input_lags={"close": {"lag_value": 0, "lag_unit": "days"}},
+                    cutoff=CUT_Z,
+                    pit_policy_version="pit.v1",
+                    calendar_id="TWSE",
+                    calendar_version="2026.1",
+                )
+                assert rb.ok and rb.queue_wait_ms < 200.0, f"Tenant B starved: {rb}"
 
-            ra1 = fa1.result(timeout=8.0)
-            ra2 = fa2.result(timeout=8.0)
-            assert ra1.ok
-            assert not ra2.ok and ra2.error_code == "COMPUTE_DEADLINE_EXCEEDED"
+                ra2 = fa2.result(timeout=8.0)
+                assert not fa1.done()  # fa2 expired while fa1 still held the tenant slot
+                release_fa1.set()
+                ra1 = fa1.result(timeout=40.0)
+                assert ra1.ok
+                assert not ra2.ok and ra2.error_code == "COMPUTE_DEADLINE_EXCEEDED"
+            finally:
+                release_fa1.set()
 
         st = ex.stats()
         assert st["queued_count"] == 0 and st["queued_bytes"] == 0 and st["in_flight_count"] == 0
     finally:
+        release_fa1.set()
+        mp.undo()
         ex.shutdown()
 
     # Part B: Multi-replica coordinated fairness across 2 distinct executors
@@ -1177,7 +1206,7 @@ def test_aggregate_tenant_fairness_queue_expiry_and_multi_replica_coordination()
         max_weighted_cost=20_000_000,
         aggregate_tenant_cost_per_minute=200_000_000,
         aggregate_user_cost_per_minute=200_000_000,
-        queue_deadline_seconds=0.1,
+        queue_deadline_seconds=0.5,
     )
     ex1 = BoundedFactorExecutor(profile=coord_prof, fairness=shared)
     ex2 = BoundedFactorExecutor(profile=coord_prof, fairness=shared)
