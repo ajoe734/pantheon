@@ -7,7 +7,6 @@ error, becomes the ``acceptance`` verdict (pending / passed / failed) and the
 process exits 0.  ``deploymentState`` of the hosted manifest is not touched.
 
 Inputs
-  * declared checks   ``acceptance/checks.json``  (id, owner, mutates, argv)
   * feature probes    executable files directly inside ``acceptance/probes/``
     (contract: ``acceptance/README.md``)
   * one built-in read-only check, ``deployed-pair-identity``
@@ -16,7 +15,7 @@ Inputs
     frontend commit) as ``check:management-crawl``, read-only, as the viewer
 
 Growth bound: the verdict is ONE small JSON document that the caller replaces
-(latest result per release).  Per-check output is truncated and the number of
+(one verdict per release run, kept as a workflow artifact).  Per-check output is truncated and the number of
 checks is capped, so nothing here can grow without bound.
 """
 
@@ -338,29 +337,6 @@ def state_probes_field(state: dict[str, dict]) -> list[dict]:
     return [dict(state[key]) for key in sorted(state)]
 
 
-def load_checks(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    document = json.loads(path.read_text(encoding="utf-8"))
-    checks = []
-    for item in document.get("checks", []):
-        if not (isinstance(item.get("id"), str) and isinstance(item.get("argv"), list) and item["argv"]
-                and all(isinstance(part, str) for part in item["argv"])
-                and isinstance(item.get("owner"), str) and OWNER_RE.match(item["owner"])):
-            raise ValueError(f"invalid acceptance check declaration: {item!r}")
-        checks.append({"id": f"check:{item['id']}", "kind": "check", "owner": item["owner"],
-                       "mutates": bool(item.get("mutates", False)), "argv": item["argv"],
-                       "timeout": int(item.get("timeout", DEFAULT_TIMEOUT))})
-    return checks
-
-
-def plan(checks: list[dict], probes: list[dict]) -> dict:
-    return {"checks": len(checks), "probes": len(probes),
-            "container_probes": sum(1 for probe in probes if probe.get("compose_service")),
-            "redacts_output": True,
-            "mutating": any(check["mutates"] for check in checks)}
-
-
 def _fetch_json(url: str) -> dict:
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=30) as response:
@@ -594,8 +570,8 @@ def _result(item: dict, status: str, *, exit_code: int | None = None, detail: st
             "status": status, "exit_code": exit_code, "detail": _clip(detail), "seconds": round(seconds, 2)}
 
 
-def run_stage(*, checks: list[dict], probes: list[dict], identity: dict, base_env: dict,
-              lease_held: bool, runner=_run, container_transport=_ssh_exec,
+def run_stage(*, probes: list[dict], identity: dict, base_env: dict,
+              runner=_run, container_transport=_ssh_exec,
               identity_fn=identity_check, clock=time.monotonic) -> dict:
     """Returns the ``checks`` list. Never raises."""
     results = []
@@ -611,18 +587,6 @@ def run_stage(*, checks: list[dict], probes: list[dict], identity: dict, base_en
         outcome = {"status": "failed", "detail": f"identity read failed: {exc}"}
     results.append(_result({"id": "check:deployed-pair-identity", "kind": "check", "owner": SELF_OWNER},
                            outcome["status"], detail=outcome["detail"], seconds=clock() - started))
-    for check in checks:
-        if len(results) >= MAX_CHECKS:
-            break
-        if check["mutates"] and not lease_held:
-            results.append(_result(check, "skipped", detail="mutating check needs the qualification lease, which is not held"))
-            results[-1]["lease_required"] = True
-            continue
-        started = clock()
-        code, output = runner(check["argv"], probe_env, check["timeout"])
-        output = _clip(redact(output, probe_env))
-        results.append(_result(check, "passed" if code == 0 else "failed", exit_code=code, detail=output,
-                               seconds=clock() - started))
     for probe in probes:
         if len(results) >= MAX_CHECKS:
             break
@@ -935,8 +899,6 @@ def crawl_check(*, frontend_dir: Path | None, prepared: str, identity: dict, ide
 def verdict_status(results: list[dict]) -> str:
     if any(item["status"] == "failed" for item in results):
         return "failed"
-    if any(item.get("lease_required") for item in results):
-        return "pending"  # a required mutating check did not run: not a pass
     if any(item.get("required") and item["status"] == "skipped" for item in results):
         return "pending"  # a required check (the management crawl) could not run: not a pass
     return "passed"
@@ -985,7 +947,7 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
                 "detail": "bff/version backend and deployment.json bffCommit differ", "results": []}
     identity = {"backend_sha": before["backend_sha"], "frontend_sha": before["frontend_sha"],
                 "fe_url": fe_url, "bff_url": bff_url}
-    results = run_stage(checks=[], probes=state_probes, identity=identity, base_env=base_env, lease_held=False,
+    results = run_stage(probes=state_probes, identity=identity, base_env=base_env,
                         runner=runner, container_transport=container_transport,
                         identity_fn=lambda **_: {"status": "passed", "detail": "served pair read before probes"},
                         clock=clock)
@@ -1089,8 +1051,7 @@ def _run_crawl(args, identity: dict, results: list[dict]) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("plan", "pending", "run", "state"))
-    parser.add_argument("--checks", type=Path, default=Path("acceptance/checks.json"))
+    parser.add_argument("command", choices=("run", "state"))
     parser.add_argument("--probes-dir", type=Path, action="append", default=None,
                         help="probe directory (repeatable); default: acceptance/probes and scripts/acceptance")
     parser.add_argument("--backend-sha", default="")
@@ -1099,7 +1060,6 @@ def main(argv=None) -> int:
     parser.add_argument("--bff-url", default="")
     parser.add_argument("--state-probes", type=Path, default=STATE_PROBES_PATH)
     parser.add_argument("--verdict-out", type=Path, default=Path("acceptance-verdict.json"))
-    parser.add_argument("--lease-held", action="store_true")
     parser.add_argument("--deployed", default="success")
     parser.add_argument("--crawl-frontend-dir", type=Path, default=None,
                         help="deployed execute-plans checkout; when given, the management crawl runs after the probes")
@@ -1108,23 +1068,13 @@ def main(argv=None) -> int:
     parser.add_argument("--crawl-out", type=Path, default=Path("acceptance-crawl.json"))
     args = parser.parse_args(argv)
     try:
-        checks, probes = load_checks(args.checks), discover_probes_in(args.probes_dir or DEFAULT_PROBE_DIRS)
+        probes = discover_probes_in(args.probes_dir or DEFAULT_PROBE_DIRS)
         state = load_state_probes(args.state_probes)
-        if args.command == "state":
-            probes = split_probes(probes, state)[1]
-            checks = []
-        else:
-            probes = split_probes(probes, state)[0]
+        probes = split_probes(probes, state)[1 if args.command == "state" else 0]
     except Exception as exc:
-        checks, probes, state, load_error = [], [], {}, str(exc)
+        probes, state, load_error = [], {}, str(exc)
     else:
         load_error = ""
-    if args.command == "plan":
-        info = plan(checks, probes)
-        print(json.dumps(info))
-        _output("mutating", "true" if info["mutating"] else "false")
-        _output("redacts_output", "true" if info["redacts_output"] else "false")
-        return 0
     if args.command == "state":
         if not (args.fe_url and args.bff_url):
             raise SystemExit("state mode needs --fe-url and --bff-url")
@@ -1144,14 +1094,10 @@ def main(argv=None) -> int:
                           "probes": {row["id"]: row["status"] for row in document["probes"]}}, indent=2))
         return 0  # advisory: the verdict artifact carries the result
     identity = _identity_from(args)
-    if args.command == "pending":
-        _write(args.verdict_out, build_verdict(status="pending", results=[], identity=identity, run=_run_info()))
-        return 0
     try:
         if load_error:
             raise ValueError(load_error)
-        results = run_stage(checks=checks, probes=probes, identity=identity,
-                            base_env=dict(os.environ), lease_held=args.lease_held)
+        results = run_stage(probes=probes, identity=identity, base_env=dict(os.environ))
     except Exception as exc:
         results = [_result({"id": "check:stage-internal", "kind": "check", "owner": SELF_OWNER}, "failed",
                            detail=f"acceptance stage error: {exc}")]

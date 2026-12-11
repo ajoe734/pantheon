@@ -40,7 +40,7 @@ Every listed id must match a probe file in `acceptance/probes` or `scripts/accep
 ### Accepted baseline of record
 
 A release becomes the accepted baseline of record only when its acceptance verdict is `passed`
-(`acceptance/latest.json`, see Verdict). A `failed` or `pending` verdict does not advance it, so
+(the artifact `dev-acceptance-verdict-<run>-<attempt>`, see Verdict). A `failed` or `pending` verdict does not advance it, so
 the baseline stays on the last release whose stage passed until the next release passes.
 The deploy itself, its compensation and the restore of a captured baseline are unchanged:
 acceptance never gates or rolls back a deploy.
@@ -59,7 +59,7 @@ One executable, **read-only** probe per feature chain, placed directly in
 | Exit `77` | skipped (not applicable to this pair; not a failure) |
 | Any other exit, timeout (300 s), non-executable | failed |
 | Output | stdout/stderr, last 2000 characters, are kept as the result `detail` |
-| Mutation | A probe must not mutate hosted state. State-mutating work is a declared check (below). |
+| Mutation | A probe must not mutate hosted state. The stage runs no state-mutating checks. |
 
 Example (a probe file such as `acceptance/probes/<chain>-bff-version`):
 
@@ -83,13 +83,6 @@ environment value whose name ends in `_SECRET`, `_TOKEN` or `_PASSWORD` in all c
 check and probe output before it is clipped or written to the verdict. A probe that
 needs the identity and does not receive it still exits 77 (skip).
 
-## Declared checks
-
-`acceptance/checks.json` (optional; absent means none): `{"checks": [{"id", "owner", "argv": [...], "mutates": false, "timeout": 300}]}`.
-A check with `"mutates": true` runs only while the job holds the qualification
-lease; otherwise it is `skipped` with `lease_required` and the verdict stays
-`pending` (a required check that did not run is not a pass).
-
 ## Verdict
 
 `acceptance-verdict.json` (schema `pantheon.dev-acceptance-verdict.v1`):
@@ -97,11 +90,9 @@ lease; otherwise it is `skipped` with `lease_required` and the verdict stays
 `checks[]` (every result) and `failed[]` (each failing check or probe with its
 `owner`, so a coordinator can open or reopen that task or chain).
 
-- Hosted: the file replaces `acceptance/latest.json` beside the release store on the dev VM
-  (one document, replaced per release; nothing is appended). It is a sibling of the FE
-  `deployment.json`, not a field inside it, because the FE manifest and its release
-  directory are digest-pinned by the exact-artifact capture and verify path.
-- Run evidence: artifact `dev-acceptance-verdict-<run>-<attempt>`, 30-day retention.
+- The artifact `dev-acceptance-verdict-<run>-<attempt>` (30-day retention) is the single record
+  of a release verdict. The job writes nothing on the dev VM and holds no lease; the verdict is
+  not stored in or beside the hosted `deployment.json`.
 
 ## Persona-day probe (`acceptance/persona_day.py`) — daily workflow only
 

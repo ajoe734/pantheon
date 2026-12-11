@@ -6,8 +6,8 @@
  "plugin_status_context": "auto",
  "agora_schema": "agora",
  "writer_budget_sql": {
-  "mutations_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where outcome='succeeded' and created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id) t(v)",
-  "payload_writes_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where outcome='succeeded' and payload_bytes_delta > 0 and created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id) t(v)",
+  "mutations_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where outcome='succeeded' and created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id, ((created_at at time zone 'UTC')::date)) t(v)",
+  "payload_writes_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where outcome='succeeded' and payload_bytes_delta > 0 and created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id, ((created_at at time zone 'UTC')::date)) t(v)",
   "metadata_bytes_per_operation": "select coalesce(max(abs(metadata_bytes_delta)),0) from agora.library_audit_events",
   "collection_entries_per_user": "select coalesce(max(v),0) from (select count(*) from agora.library_collections group by tenant_id, user_id) t(v)",
   "installation_refs_per_user": "select coalesce(max(v),0) from (select count(*) from agora.library_installations where status='active' group by tenant_id, recipient_user_id) t(v)",
@@ -21,11 +21,11 @@
   "search_row_bytes": "select coalesce(max(octet_length(projection_json::text)),0) from agora.library_search_index",
   "search_row_changes_per_mutation": "select coalesce(max(v),0) from (select count(*) from agora.library_search_index group by tenant_id, asset_id) t(v)",
   "idempotency_receipt_bytes": "select coalesce(max(receipt_bytes),0) from agora.trading_room_idempotency",
-  "idempotency_records_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency where created_at >= now() - interval '24 hours' group by tenant_id, user_id) t(v)",
+  "idempotency_records_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency where created_at >= now() - interval '24 hours' group by tenant_id, user_id, ((created_at at time zone 'UTC')::date)) t(v)",
   "idempotency_records_retained_per_user": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency group by tenant_id, user_id) t(v)",
   "replay_payloads_retained_per_user": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency_payloads group by tenant_id, user_id) t(v)",
   "audit_record_bytes": "select coalesce(max(octet_length(summary_json::text)),0) from agora.library_audit_events",
-  "audit_records_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id) t(v)",
+  "audit_records_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id, ((created_at at time zone 'UTC')::date)) t(v)",
   "tenant_aggregate_bytes": "select coalesce(max(v),0) from (select sum(retained_total_bytes) from agora.library_quota_usage group by tenant_id) t(v)"
  },
  "probes": [

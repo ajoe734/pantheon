@@ -39,8 +39,8 @@ def test_real_probe_exit_codes_and_verdict(tmp_path):
     for name, code in (("ok", 0), ("skip", 77), ("bad", 3)):
         probe(tmp_path, name, f"#!/bin/sh\n# acceptance-owner: OWN-{name}\necho out-{name}\nexit {code}\n")
     probe(tmp_path, "noowner", "#!/bin/sh\nexit 0\n")
-    results = stage.run_stage(checks=[], probes=stage.discover_probes(tmp_path), identity=IDENT,
-                              base_env=dict(os.environ), lease_held=False, identity_fn=OK)
+    results = stage.run_stage(probes=stage.discover_probes(tmp_path), identity=IDENT,
+                              base_env=dict(os.environ), identity_fn=OK)
     by_id = {r["id"]: r for r in results}
     assert by_id["probe:ok"]["status"] == "passed"
     assert by_id["probe:skip"]["status"] == "skipped"
@@ -53,22 +53,9 @@ def test_real_probe_exit_codes_and_verdict(tmp_path):
 
 def test_probe_receives_pair_environment(tmp_path):
     probe(tmp_path, "env", "#!/bin/sh\n# acceptance-owner: OWN\n[ \"$ACCEPTANCE_BACKEND_SHA\" = " + SHA_A + " ] && [ \"$ACCEPTANCE_BFF_URL\" = https://bff ]\n")
-    results = stage.run_stage(checks=[], probes=stage.discover_probes(tmp_path), identity=IDENT,
-                              base_env=dict(os.environ), lease_held=False, identity_fn=OK)
+    results = stage.run_stage(probes=stage.discover_probes(tmp_path), identity=IDENT,
+                              base_env=dict(os.environ), identity_fn=OK)
     assert results[-1]["status"] == "passed"
-
-
-def test_mutating_check_needs_lease_and_leaves_verdict_pending():
-    calls = []
-    check = {"id": "check:m", "kind": "check", "owner": "OWN", "mutates": True, "argv": ["x"], "timeout": 5}
-    run = lambda argv, env, timeout: calls.append(argv) or (0, "")  # noqa: E731
-    res = stage.run_stage(checks=[check], probes=[], identity=IDENT, base_env={}, lease_held=False,
-                          runner=run, identity_fn=OK)
-    assert calls == [] and res[-1]["status"] == "skipped"
-    assert stage.verdict_status(res) == "pending"
-    res = stage.run_stage(checks=[check], probes=[], identity=IDENT, base_env={}, lease_held=True,
-                          runner=run, identity_fn=OK)
-    assert calls == [["x"]] and stage.verdict_status(res) == "passed"
 
 
 def test_identity_check_detects_drift_and_unreachable():
@@ -83,34 +70,19 @@ def test_identity_check_detects_drift_and_unreachable():
 
     def boom(**_):
         raise OSError("down")
-    res = stage.run_stage(checks=[], probes=[], identity=IDENT, base_env={}, lease_held=False, identity_fn=boom)
+    res = stage.run_stage(probes=[], identity=IDENT, base_env={}, identity_fn=boom)
     assert res[0]["status"] == "failed" and "down" in res[0]["detail"]
-
-
-def test_load_checks_validates(tmp_path):
-    path = tmp_path / "c.json"
-    path.write_text(json.dumps({"checks": [{"id": "x", "owner": "OWN-1", "argv": ["true"], "mutates": True}]}))
-    assert stage.load_checks(path)[0]["mutates"] is True
-    assert stage.plan(stage.load_checks(path), [])["mutating"] is True
-    path.write_text(json.dumps({"checks": [{"id": "x", "argv": ["true"]}]}))
-    with pytest.raises(ValueError):
-        stage.load_checks(path)
 
 
 def test_cli_never_fails_and_bounds_growth(tmp_path, monkeypatch):
     out = tmp_path / "v.json"
-    bad = tmp_path / "checks.json"
-    bad.write_text("{not json")
     monkeypatch.setattr(stage, "identity_check", OK)
-    argv = ["run", "--checks", str(bad), "--probes-dir", str(tmp_path / "none"), "--backend-sha", SHA_A,
+    argv = ["run", "--probes-dir", str(tmp_path / "none"), "--backend-sha", SHA_A,
             "--frontend-sha", SHA_B, "--fe-url", "https://fe", "--bff-url", "https://bff", "--verdict-out", str(out)]
-    assert stage.main(argv) == 0  # a broken declaration is a failed verdict, never a crash
-    first = json.loads(out.read_text())
-    assert first["acceptance"] == "failed" and first["failed"][0]["owner"] == stage.SELF_OWNER
+    assert stage.main(argv) == 0
+    assert json.loads(out.read_text())["schemaVersion"] == stage.SCHEMA
     assert stage.main(argv) == 0
     assert out.read_text().count("schemaVersion") == 1  # replaced, not appended
-    assert stage.main(["pending", *argv[1:]]) == 0
-    assert json.loads(out.read_text())["acceptance"] == "pending"
 
 
 def test_detail_is_truncated_and_checks_capped(tmp_path):
@@ -118,15 +90,14 @@ def test_detail_is_truncated_and_checks_capped(tmp_path):
     assert len(big["detail"]) == stage.DETAIL_LIMIT
     probes = [{"id": f"probe:{i}", "kind": "probe", "path": tmp_path / "p", "owner": "O", "executable": True}
               for i in range(300)]
-    res = stage.run_stage(checks=[], probes=probes, identity=IDENT, base_env={}, lease_held=False,
+    res = stage.run_stage(probes=probes, identity=IDENT, base_env={},
                           runner=lambda *a: (0, ""), identity_fn=OK)
     assert len(res) == stage.MAX_CHECKS
 
 
-def test_missing_declarations_mean_no_extra_checks():
+def test_probe_directory_holds_only_owned_executable_probes():
     root = Path(__file__).resolve().parent.parent / "acceptance"
     assert stage.discover_probes(root / "probes") == [] or all(p["owner"] and p["executable"] for p in stage.discover_probes(root / "probes"))
-    assert stage.load_checks(root / "no-such-checks.json") == []
 
 
 def test_readme_example_probe_satisfies_contract(tmp_path):
@@ -173,9 +144,9 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         )
         return done.returncode, done.stdout, done.stderr
 
-    results = stage.run_stage(checks=[], probes=stage.discover_probes(
+    results = stage.run_stage(probes=stage.discover_probes(
         repo_root / "acceptance" / "probes"), identity=IDENT,
-        base_env=stripped_env, lease_held=False,
+        base_env=stripped_env,
         container_transport=local_container_transport, identity_fn=OK)
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
     assert [r["id"] for r in results] == [
@@ -280,19 +251,19 @@ def test_probe_output_is_redacted_before_verdict(tmp_path):
     probe(tmp_path, "leak", "#!/bin/sh\n# acceptance-owner: OWN\necho \"$ACCEPTANCE_VIEWER_CLIENT_SECRET $SOME_TOKEN\"\nexit 3\n")
     env = {**os.environ, "ACCEPTANCE_VIEWER_CLIENT_SECRET": secret, "SOME_TOKEN": other,
            "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer-id"}
-    results = stage.run_stage(checks=[], probes=stage.discover_probes(tmp_path), identity=IDENT,
-                              base_env=env, lease_held=False, identity_fn=OK)
+    results = stage.run_stage(probes=stage.discover_probes(tmp_path), identity=IDENT,
+                              base_env=env, identity_fn=OK)
     verdict = stage.build_verdict(status=stage.verdict_status(results), results=results, identity=IDENT, run={})
     text = json.dumps(verdict)
     assert secret not in text and other not in text
     assert "[redacted]" in results[-1]["detail"]
 
 
-def test_redaction_applies_to_custom_runner_output():
+def test_redaction_applies_to_custom_runner_output(tmp_path):
     env = {"ACCEPTANCE_VIEWER_CLIENT_SECRET": "abc-secret-9", "X_PASSWORD": "pw-77", "EMPTY_TOKEN": ""}
     runner = lambda argv, e, t: (1, "got abc-secret-9 and pw-77")  # noqa: E731
-    check = {"id": "check:x", "kind": "check", "owner": "OWN-x", "mutates": False, "argv": ["x"], "timeout": 1}
-    results = stage.run_stage(checks=[check], probes=[], identity=IDENT, base_env=env, lease_held=False,
+    probe(tmp_path, "leak", "#!/bin/sh\n# acceptance-owner: OWN-x\nexit 1\n")
+    results = stage.run_stage(probes=stage.discover_probes(tmp_path), identity=IDENT, base_env=env,
                               runner=runner, identity_fn=OK)
     assert "abc-secret-9" not in results[-1]["detail"] and "pw-77" not in results[-1]["detail"]
 
@@ -300,13 +271,9 @@ def test_redaction_applies_to_custom_runner_output():
 def test_probe_environment_carries_viewer_identity(tmp_path):
     probe(tmp_path, "viewer", "#!/bin/sh\n# acceptance-owner: OWN\n[ \"$ACCEPTANCE_VIEWER_CLIENT_ID\" = vid ] && [ \"$ACCEPTANCE_VIEWER_CLIENT_SECRET\" = vsec ]\n")
     env = {**os.environ, "ACCEPTANCE_VIEWER_CLIENT_ID": "vid", "ACCEPTANCE_VIEWER_CLIENT_SECRET": "vsec"}
-    results = stage.run_stage(checks=[], probes=stage.discover_probes(tmp_path), identity=IDENT,
-                              base_env=env, lease_held=False, identity_fn=OK)
+    results = stage.run_stage(probes=stage.discover_probes(tmp_path), identity=IDENT,
+                              base_env=env, identity_fn=OK)
     assert results[-1]["status"] == "passed"
-
-
-def test_plan_declares_redaction():
-    assert stage.plan([], [])["redacts_output"] is True
 
 
 # --- post-switch management crawl (ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126) ---------------------
@@ -471,7 +438,7 @@ def _identity_ok(monkeypatch):
 
 
 def _cli_argv(tmp_path, out, extra):
-    return ["run", "--checks", str(tmp_path / "none.json"), "--probes-dir", str(tmp_path / "none"),
+    return ["run", "--probes-dir", str(tmp_path / "none"),
             "--backend-sha", SHA_A, "--frontend-sha", SHA_B, "--fe-url", "https://app.dev.mvl-cap.tw",
             "--bff-url", "https://api.dev.mvl-cap.tw", "--verdict-out", str(out), *extra]
 
@@ -1089,8 +1056,8 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
     # Invalid/conflicting compose headers fail closed and never silently fall back to the runner.
     runner_calls = []
     results = stage.run_stage(
-        checks=[], probes=[found["probe:p_bad"], found["probe:p_conflict"]],
-        identity=IDENT, base_env=_SSH_ENV, lease_held=False,
+        probes=[found["probe:p_bad"], found["probe:p_conflict"]],
+        identity=IDENT, base_env=_SSH_ENV,
         runner=lambda argv, env, timeout: runner_calls.append(argv) or (0, ""),
         identity_fn=OK,
     )
@@ -1116,7 +1083,7 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
         "probe:persona-research-authority-readback": "research-orchestrator-svc",
     }
     assert {pid: p["compose_service"] for pid, p in repo_probes.items() if p["compose_service"]} == expected_container
-    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 13
+    assert sum(1 for p in repo_probes.values() if p.get("compose_service")) == 13
 
 
 def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets(tmp_path):
@@ -1174,8 +1141,8 @@ def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_w
         return done.returncode, done.stdout, done.stderr
 
     results = stage.run_stage(
-        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
-        base_env=_SSH_ENV, lease_held=False,
+        probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env=_SSH_ENV,
         runner=fake_runner, container_transport=fake_transport, identity_fn=OK,
     )
     by_id = {r["id"]: r for r in results}
@@ -1224,8 +1191,8 @@ def test_container_probe_exit_mapping_timeout_and_verdict(tmp_path):
         return outcomes[name]
 
     results = stage.run_stage(
-        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
-        base_env=_SSH_ENV, lease_held=False, container_transport=fake_transport, identity_fn=OK,
+        probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env=_SSH_ENV, container_transport=fake_transport, identity_fn=OK,
     )
     by_id = {r["id"]: r for r in results}
     assert by_id["probe:p_ok"]["status"] == "passed" and by_id["probe:p_ok"]["exit_code"] == 0
@@ -1265,8 +1232,8 @@ def test_container_unavailable_and_transport_failures_are_failed_never_skipped(t
     probe(probes_dir, "p", "#!/usr/bin/env python3\n# acceptance-owner: OWN-P\n# acceptance-compose-service: paper-signal-producer\n")
 
     results = stage.run_stage(
-        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
-        base_env=_SSH_ENV, lease_held=False,
+        probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env=_SSH_ENV,
         container_transport=lambda *a, **k: transport_result, identity_fn=OK,
     )
     entry = results[-1]
@@ -1282,8 +1249,8 @@ def test_container_probe_without_configured_ssh_transport_fails_closed_never_ski
     probe(probes_dir, "p", "#!/usr/bin/env python3\n# acceptance-owner: OWN-P\n# acceptance-compose-service: paper-fleet-reconciler\n")
 
     results = stage.run_stage(
-        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
-        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, lease_held=False, identity_fn=OK,
+        probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, identity_fn=OK,
     )
     entry = results[-1]
     assert entry["status"] == "failed"
@@ -1299,8 +1266,8 @@ def test_container_probe_output_is_redacted_and_clipped(tmp_path):
 
     huge = ("a" * 2500) + " leak runner-viewer-secret-xyz and runner-extra-token-999"
     results = stage.run_stage(
-        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
-        base_env=_SSH_ENV, lease_held=False,
+        probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env=_SSH_ENV,
         container_transport=lambda *a, **k: (1, huge, ""), identity_fn=OK,
     )
     verdict = stage.build_verdict(status=stage.verdict_status(results), results=results, identity=IDENT, run={})
@@ -2614,7 +2581,7 @@ def test_release_mode_does_not_execute_state_probes_and_names_them(tmp_path):
     state_file.write_text(json.dumps({"schemaVersion": stage.STATE_PROBES_SCHEMA,
                                       "probes": [{"id": "st", "owner": "OWN-ST", "reason": "waits for the daily cycle"}]}))
     verdict_file = tmp_path / "v.json"
-    cmd = [sys.executable, str(Path(stage.__file__)), "run", "--checks", str(tmp_path / "none.json"),
+    cmd = [sys.executable, str(Path(stage.__file__)), "run",
            "--probes-dir", str(probes_dir), "--state-probes", str(state_file),
            "--backend-sha", SHA_A, "--frontend-sha", SHA_B, "--fe-url", "http://127.0.0.1:9", "--bff-url", "http://127.0.0.1:9",
            "--verdict-out", str(verdict_file)]

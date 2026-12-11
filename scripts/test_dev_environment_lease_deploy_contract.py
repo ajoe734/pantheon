@@ -3405,9 +3405,19 @@ def test_prior_images_are_held_before_any_prune_and_compose_containers_survive_i
     assert flow.index("prune_dev_docker_storage_for_build") < flow.index("compose", flow.index("prune_dev_docker_storage_for_build"))
 
 
-def test_acceptance_stage_is_advisory_and_lease_scoped():
+DELETED_ACCEPTANCE_STEPS = (
+    "Plan acceptance checks",
+    "Record acceptance pending",
+    "Publish pending verdict beside the hosted deployment manifest",
+    "Acquire qualification lease and start identity-bound heartbeat",
+    "Stop heartbeat and release the acceptance lease",
+    "Publish verdict beside the hosted deployment manifest",
+)
+
+
+def test_acceptance_stage_is_advisory_and_holds_no_lease_and_writes_nothing_to_the_dev_vm():
     """The acceptance job follows coordinate-dev-release, never fails the run, never uses the
-    lease guard wrapper (a guarded step cannot be advisory) and takes the lease only for mutating checks."""
+    lease guard wrapper, takes no lease, calls no plan or pending command and writes no file on the dev VM."""
     import yaml
 
     workflow = _workflow()
@@ -3416,15 +3426,19 @@ def test_acceptance_stage_is_advisory_and_lease_scoped():
     assert job["continue-on-error"] is True
     assert "needs.coordinate-dev-release.result == 'success'" in job["if"]
     steps = {step.get("name"): step for step in job["steps"]}
-    acquire = steps["Acquire qualification lease and start identity-bound heartbeat"]
-    assert acquire["if"] == "${{ steps.plan.outputs.mutating == 'true' }}"
-    assert "--mode qualification" in acquire["run"]
-    body = workflow.split("  dev-acceptance-stage:\n", 1)[1]
-    assert ".lease-controller/scripts/run_with_dev_environment_lease.sh\"" not in body
-    assert "exec \"${controller}/scripts/run_with_dev_environment_lease.sh\"" not in body
+    for name in DELETED_ACCEPTANCE_STEPS:
+        assert name not in steps, name
+    job_text = yaml.safe_dump(job)
+    for forbidden in ("dev_environment_lease.py", "run_with_dev_environment_lease.sh", "--mode qualification",
+                      "heartbeat", "--lease-held", "LEASE_HELD", "steps.lease", "steps.plan",
+                      "dev_acceptance_stage.py plan", "dev_acceptance_stage.py pending",
+                      "latest.json", "acceptance/checks.json", "--checks"):
+        assert forbidden not in job_text, forbidden
+    assert "dev_vm_ssh.sh exec" not in job_text  # the SSH transport is only for the probes, never a VM write
     run = steps["Run acceptance checks and probes"]
     assert run["continue-on-error"] is True and "|| true" in run["run"] and run["run"].rstrip().endswith("exit 0")
-    assert "latest.json" in steps["Publish verdict beside the hosted deployment manifest"]["run"]
+    assert "ACCEPTANCE_VIEWER_CLIENT_ID" in run["env"] and "ACCEPTANCE_VIEWER_CLIENT_SECRET" in run["env"]
+    assert "steps.plan" not in json.dumps(run["env"])
     assert steps["Upload acceptance verdict"]["with"]["retention-days"] == 30
     # no other job depends on the acceptance verdict: it cannot gate or roll back a deploy
     for name, other in yaml.safe_load(workflow)["jobs"].items():

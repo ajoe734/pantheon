@@ -112,28 +112,22 @@ when a known quota limit already explains the failure.
 `dev-acceptance-stage` runs after `coordinate-dev-release` succeeded, on every
 dev release (automatic or manual). It runs
 `scripts/dev_acceptance_stage.py`: the read-only `deployed-pair-identity` check,
-the checks declared in `acceptance/checks.json` and every probe in
+the management crawl and every probe in
 `acceptance/probes/` (contract: `acceptance/README.md`). It is `continue-on-error`,
 the script exits 0 on every outcome, nothing depends on the job, and it never rolls
 back: the run conclusion measures deploys, the verdict measures acceptance.
 
-- Verdict `acceptance`: `pending` (no result yet, or a required mutating check
-  could not run without the lease), `passed`, or `failed` with `failed[]` listing each
+- Verdict `acceptance`: `pending` (a required check such as the management crawl could
+  not run), `passed`, or `failed` with `failed[]` listing each
   failing check or probe with its owning task or chain id, plus the evidence run.
-- `deploymentState` and its five readers are unchanged. The verdict is stored as a
-  sibling of the hosted `deployment.json` (`<worktree parent>/acceptance/latest.json`
-  on the dev VM), not inside it, because the exact-artifact capture pins the manifest
-  digest. It is replaced per release, never appended; the run artifact
-  `dev-acceptance-verdict-<run>-<attempt>` follows the 30-day workflow retention.
-- A check declared `mutates: true` runs only while the job holds the qualification
-  lease (same pinned controller as the hosted chain job); without it the check is
-  skipped and the verdict stays `pending`.
+- `deploymentState` and its five readers are unchanged. The run artifact
+  `dev-acceptance-verdict-<run>-<attempt>` (30-day workflow retention) is the single
+  record of a release verdict. The job holds no lease and writes nothing on the dev VM.
 - Viewer identity: release probes receive the read-only viewer identity
   (`ACCEPTANCE_VIEWER_CLIENT_ID` from `vars.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID`, default
   `pantheon-dev-viewer-v1`, and `ACCEPTANCE_VIEWER_CLIENT_SECRET` from the existing
   `DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET`) as env of the `Run acceptance checks and probes`
-  step only, and only when the checked-out stage's `plan` declares `redacts_output`
-  (an older backend keeps skipping credentialed probes with exit 77). Probes must never
+  step only. Probes must never
   print it; captured output is redacted (`[redacted]`) for that secret and every
   `*_SECRET`/`*_TOKEN`/`*_PASSWORD` env value before clipping and writing the verdict.
   The job stays advisory.
@@ -141,7 +135,7 @@ back: the run conclusion measures deploys, the verdict measures acceptance.
   probes (the persona-day probe, `acceptance/persona_day.py`) run from their own daily
   workflow and never decide a release verdict (`acceptance/README.md`, "Release probes only").
 - Accepted baseline: the accepted baseline of record is the latest release whose verdict in
-  `acceptance/latest.json` is `passed`; a `failed` or `pending` verdict leaves it where it was,
+  its `dev-acceptance-verdict-<run>-<attempt>` artifact is `passed`; a `failed` or `pending` verdict leaves it where it was,
   and the next release whose stage passes advances it. No gate is added to the deploy path and
   nothing rolls back because of the acceptance stage.
 - Reporting: a release is `deployed` after the deploy; it is `accepted` only when
