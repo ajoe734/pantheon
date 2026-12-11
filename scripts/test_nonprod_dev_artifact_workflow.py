@@ -582,7 +582,7 @@ def test_acceptance_viewer_credentials_only_in_probe_step_env():
         "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET"}
     assert "secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET" in env["ACCEPTANCE_VIEWER_CLIENT_SECRET"]
     assert "vars.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID || 'pantheon-dev-viewer-v1'" in env["ACCEPTANCE_VIEWER_CLIENT_ID"]
-    assert "steps.plan.outputs.redacts_output == 'true'" in env["ACCEPTANCE_VIEWER_CLIENT_SECRET"]
+    assert "steps.plan" not in env["ACCEPTANCE_VIEWER_CLIENT_SECRET"] + env["ACCEPTANCE_VIEWER_CLIENT_ID"]
     assert text.count("ACCEPTANCE_VIEWER_CLIENT_SECRET") == 1
     assert "ACCEPTANCE_VIEWER" not in "".join(WORKFLOW[True]["workflow_dispatch"]["inputs"])
 
