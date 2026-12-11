@@ -25,6 +25,10 @@
   },
   "changed_assertions": [
     {
+      "test": "services/search/tests/test_retrieval_query_log.py::test_case_file_composer_attribution_reaches_existing_query_logger",
+      "why": "CI Service suites (heavy installs) failure: the fixture subject knew no underlying or mechanism so the composer now (acceptance 5) sends no Search request; the fixture now carries underlyings 2330.TWSE; every attribution assertion is unchanged. File is outside the artifact list but is the only test that failed"
+    },
+    {
       "test": "test_case_file.py::test_same_strategy_two_questions_issue_distinct_search_queries",
       "why": "query no longer starts with the typed question or carries the strategy family; asserts the question is inside the sentence and the family is absent"
     },
