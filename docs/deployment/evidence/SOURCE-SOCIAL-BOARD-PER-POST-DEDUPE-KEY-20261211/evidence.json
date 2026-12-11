@@ -9,7 +9,8 @@
   "change": {
     "pipeline": "services/source_ingestion/pipeline.py: social_board_post_key / social_board_post_dedupe_key; persist_source_evidence_refs gives a verified-collector (CollectorDelivery) cmoney article or Instagram reel the source_dedupe_key collector-post:<collector source id>:<native post id>. The owner is resolved by that key, so each post has its own source record, title and times, and the evidence key derives from it.",
     "unchanged": "normalize_url, _source_dedupe_key and normalize_source_record are not edited; PTT, Threads, YouTube, news, paper and any undelivered record keep url:/doi:/repo:/content: keys.",
-    "rekey_tool": "scripts/rekey_social_board_sources.py: dry run by default; --apply [--limit N] [--max-seconds S]; run inside the source-ingest container via stdin (docker exec -i <source-ingest> python - --apply < scripts/rekey_social_board_sources.py). Per post it writes source record, bundle source_ids (append only), knowledge objects (own source id/title/key/available_time, fresh metadata.updated_at so the search sweep re-reads them), then the evidence item last (the pending marker). evidence_dedupe_key and all ids are never changed (changing the key would make a later same-capture ingest fail add_bundle)."
+    "rekey_tool": "scripts/rekey_social_board_sources.py: dry run by default; --apply [--limit N] [--max-seconds S]; run inside the source-ingest container via stdin (docker exec -i <source-ingest> python - --apply < scripts/rekey_social_board_sources.py). Per post it writes source record, bundle source_ids (append only), knowledge objects (own source id/title/key/available_time, fresh metadata.updated_at so the search sweep re-reads them), then the evidence item last (the pending marker). evidence_dedupe_key and all ids are never changed (changing the key would make a later same-capture ingest fail add_bundle).",
+    "replay_identity": "adopt_stored_capture_identity: before deriving a per-post evidence key, ingest looks up the same capture under the old page-keyed evidence dedupe key (same post_id) and reuses that key and id, whether or not the re-key apply has run."
   },
   "acceptance": {
     "1_per_post_source_identity": {
@@ -22,7 +23,7 @@
     },
     "3_idempotent_reingest": {
       "status": "met",
-      "how": "test_same_post_twice_is_idempotent_and_a_recapture_keeps_one_source_and_one_key: the same post twice leaves source/evidence/knowledge counts unchanged; a recapture with changed bytes adds no source record and keeps the key, so the index keeps one row. Also test_reingest_after_apply_resolves_to_the_rekeyed_owner_and_adds_no_second_search_row on PostgreSQL."
+      "how": "test_same_post_twice_is_idempotent_and_a_recapture_keeps_one_source_and_one_key: the same post twice leaves source/evidence/knowledge counts unchanged; a recapture with changed bytes adds no source record and keeps the key, so the index keeps one row. Also test_reingest_after_apply_resolves_to_the_rekeyed_owner_and_adds_no_second_search_row on PostgreSQL. Replay of an unchanged capture first stored under the board key: test_replay_of_an_unchanged_old_capture_adds_no_evidence_or_knowledge (before/after apply x fresh/same ingest run: counts stay 2/2/2, same ids, every knowledge object is in its own bundle) and test_replay_after_apply_on_postgres_keeps_cardinality_and_one_search_row_per_post (fresh/same run). All 6 fail with the adoption disabled (2/4/4 and 19/27/27)."
     },
     "4_rekey_tool": {
       "status": "met",
@@ -37,8 +38,8 @@
       "how": "The re-keyed knowledge object takes available_time and pit from its own evidence item (never the board owner); the search row times come from the evidence item. Test asserts every row has its own event_time and available_time >= event_time and the recaptured post keeps its own 2026-12-03 capture time."
     },
     "7_runtime_budget": {
-      "status": "met",
-      "how": "No new recurring job or writer: the per-post key is a different value in the existing ingest write; the tool is one-off. New source records per day equal the new posts collected per day (a recapture adds none). Count: NOT measured on hosted (no hosted access). Upper bound from the configured volume: max_records 50 per pull x cmoney 4 pulls/day + Instagram 1 pull/day = at most 250 posts/day. Estimate from the brief's row counts over the observed window (2026-11-11 .. 2026-12-05, about 25 days): about 39 cmoney and 24 Instagram rows/day; the market-data coordinator should confirm with a read-only count. Side effect to note: each new per-post source record is admitted to the distillation outbox once (as PTT posts already are); before, only the first post of a board was. Tool at hosted scale (1,580 rows = 971 cmoney + 609 Instagram, disposable local PostgreSQL, lazy repository as in source-ingest): scan+dry run 1.3 s, estimated bytes to write 11.4 MB; apply 30.7 s, 11.2 MB written, rows written source_records 1580, knowledge_objects 1580, evidence_items 1580, evidence_bundles 99 (one write per bundle per batch of 50 posts). One filtered read per record type (sequential scan of source_evidence on hosted).",
+      "status": "not_met_pending_hosted_daily_count",
+      "how": "No new recurring job or writer. New source records per day equal the new posts collected per day (a recapture or replay adds none). The measured hosted count is still MISSING: the worker has no hosted access and the market-data coordinator has not supplied it. Configured ceiling: max_records 50 per pull x (cmoney 4 + Instagram 1) pulls/day = 250 posts/day. Recurring incremental bytes (local fixture, 250 posts): 5,490 B per source record and 8,060 B of distillation queue per post, about 1.4 MB + 2.0 MB a day at the ceiling. Cap: none. Cleanup: none, for either store. Registered in docs/operations/storage-manifest.json runtime_budgets as unbounded. One-off tool at hosted scale (1,580 rows, disposable local PostgreSQL): about 1.3 s dry run, 31 s apply, 11.2 MB rewritten (see measured).",
       "measured": {
         "rows": 1580,
         "dry_run_seconds": 1.258,
@@ -51,7 +52,8 @@
           "knowledge_objects": 1580,
           "source_records": 1580
         }
-      }
+      },
+      "coordinator_query_read_only": "WITH first AS (SELECT payload->'metadata'->'collector'->>'source_id' AS src, payload->'metadata'->>'post_id' AS post, min(payload->>'available_time') AS first_seen FROM source_ingest.source_evidence WHERE record_type='evidence_item' AND payload->'metadata'->'collector'->>'source_id' IN ('collector-tw-cmoney-forum','collector-tw-instagram-popular') GROUP BY 1,2) SELECT src, left(first_seen,10) AS day, count(*) AS new_posts FROM first GROUP BY 1,2 ORDER BY 1,2;"
     },
     "8_hosted_apply_is_operator_gated": {
       "status": "not_claimed_here",
@@ -63,16 +65,16 @@
     }
   },
   "verification": [
-    "services/source_ingestion/tests/test_social_board_per_post_identity.py: 7 passed",
-    "scripts/test_rekey_social_board_sources.py: 5 passed (live pgvector/pgvector:pg16 container)",
-    "services/knowledge/evidence/tests, test_collector_outcome_truth, test_source_evidence_lookup_plans, test_collector_market_provenance_bound, test_collector_bundle_connector, test_social_board_per_post_identity, search test_index_one_active_row_per_page: 329 passed, 9 skipped"
+    "services/source_ingestion/tests/test_social_board_per_post_identity.py + scripts/test_rekey_social_board_sources.py: 18 passed (live pgvector/pgvector:pg16 container), after merging origin/dev",
+    "services/knowledge/evidence/tests, test_collector_outcome_truth, test_source_evidence_lookup_plans, test_collector_market_provenance_bound, test_collector_bundle_connector, test_industry_classification_storage_guard, search test_index_one_active_row_per_page, scripts/test_check_storage_manifest.py: 338 passed, 12 skipped (skips are not passes)",
+    "scripts/check_storage_manifest.py: passed"
   ],
   "operator_notes": [
     "Run order: serving Root with this pipeline.py first (new posts then get per-post keys), then the dry run, then operator approval, then apply, then let the search index sweep run (the re-keyed knowledge objects carry a fresh metadata.updated_at; phase C also detects the key change).",
     "While the apply drains, each re-keyed row promotes the previous board runner-up and embeds it; this is bounded by the sweep's batch and finishes when the board key is empty."
   ],
   "residual_findings": [
-    "Historical posts re-keyed by the tool get source records but no distillation outbox job (new ingests do); decide separately whether history needs distillation.",
+    "From reading distillation_controller.py (not tested): its catch-up admits any normalized source record not yet queued, so the source records the apply creates (up to about 1,580, about 13 MB of queue at 8 KB each) are expected to enter distillation after the apply. Include this in the operator approval.",
     "Source records re-keyed in place or created keep content_ref as the board page without fragment (the same form new ingests store); the per-post URL fragment is not recoverable from evidence items.",
     "Strategy seeds or case files that cite the old board owner by source_id are not rewritten; the old owner remains (re-keyed to its own post) so references still resolve.",
     "Hosted per-day post count is unmeasured here (see acceptance 7)."
