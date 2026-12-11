@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from fastapi import HTTPException
 
@@ -54,15 +54,38 @@ _BFF_STUB_CAPABILITY_ROLES = frozenset({"admin", "operator"})
 _READ_ROLES = frozenset({"viewer", "view_only", "operator", "approver", "admin", "reviewer"})
 _WRITE_ROLES = frozenset({"operator", "approver", "admin", "reviewer"})
 
+# Finite data-source grant for dev-login operator identities. Never a wildcard; sources not
+# listed here (e.g. options.greeks, industry.supply_chain) stay denied.
+_DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES: Tuple[str, ...] = (
+    "agora.candidate.members",
+    "agora.candidate.score_components",
+    "agora.factor.series",
+    "agora.interventions.history",
+    "agora.positions.summary",
+    "agora.research.evidence_refs",
+    "agora.research.run_summary",
+    "agora.shadow.outcomes",
+    "agora.strategy.completeness",
+    "agora.strategy.summary",
+    "agora.trading.events",
+    "market.ohlcv",
+    "winner_branch.branch_flow_daily",
+    "winner_branch.branch_profitability",
+    "winner_branch.event_lead",
+    "winner_branch.identity_probability",
+    "winner_branch.related_branch_flow",
+    "winner_branch.score_breakdown",
+)
+
 _DEV_LOGIN_IDENTITY_DEFS = {
-    "viewer": {"roles": ("viewer",), "subject_suffix": "viewer"},
-    "operator": {"roles": ("operator",), "subject_suffix": "operator"},
+    "viewer": {"roles": ("viewer",), "subject_suffix": "viewer", "data_sources": ()},
+    "operator": {"roles": ("operator",), "subject_suffix": "operator", "data_sources": _DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES},
     # Keep the UI role and the Governance owner's ordinary review role aligned
     # for this configured dev account; other dev identities stay distinct.
-    "approver": {"roles": ("approver", "governance_reviewer"), "subject_suffix": "approver"},
-    "risk_owner": {"roles": ("risk_owner",), "subject_suffix": "risk-owner"},
-    "operator_a": {"roles": ("operator",), "subject_suffix": "operator-a"},
-    "operator_b": {"roles": ("operator",), "subject_suffix": "operator-b"},
+    "approver": {"roles": ("approver", "governance_reviewer"), "subject_suffix": "approver", "data_sources": ()},
+    "risk_owner": {"roles": ("risk_owner",), "subject_suffix": "risk-owner", "data_sources": ()},
+    "operator_a": {"roles": ("operator",), "subject_suffix": "operator-a", "data_sources": _DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES},
+    "operator_b": {"roles": ("operator",), "subject_suffix": "operator-b", "data_sources": _DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES},
     "test_admin": {
         "roles": (
             "admin",
@@ -74,6 +97,7 @@ _DEV_LOGIN_IDENTITY_DEFS = {
             "risk_owner",
         ),
         "subject_suffix": "admin-test",
+        "data_sources": _DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES,
     },
 }
 
@@ -396,6 +420,14 @@ def dev_login_identity_registry() -> Dict[str, Dict[str, Any]]:
         if tenant_id not in allowed_tenants:
             allowed_tenants = [tenant_id] + list(allowed_tenants)
 
+        data_sources_env = f"{env_prefix}_DATA_SOURCES"
+        # An explicitly empty override clears the grant; only an unset variable uses the default.
+        data_sources = (
+            env_csv(data_sources_env)
+            if os.getenv(data_sources_env) is not None
+            else base.get("data_sources", ())
+        )
+
         profile_entry: Dict[str, Any] = {
             "identity": name,
             "client_id": client_id,
@@ -404,6 +436,7 @@ def dev_login_identity_registry() -> Dict[str, Dict[str, Any]]:
             "subject": f"pantheon-dev-{base['subject_suffix']}",
             "tenant_id": tenant_id,
             "allowed_tenants": allowed_tenants,
+            "data_sources": sorted(set(dedupe_nonblank_strings(list(data_sources))) - {"*"}),
         }
         if name == "test_admin":
             profile_entry["preferred_username"] = client_id
