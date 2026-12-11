@@ -3,7 +3,7 @@
   "owner": "Claude2",
   "reviewer": "Antigravity2",
   "register_row": "RC1 WP1.6 step 2a",
-  "delivery_state": "source change only; not merged, not deployed, not accepted",
+  "delivery_state": "merged, deployed and accepted for acceptance 7; the Root's own final verdict is not claimed here",
   "change": {
     "workflow": ".github/workflows/nonprod-deploy.yml",
     "step": "Check exact FE/BFF pair contract before any dev switch",
@@ -62,9 +62,9 @@
     "test_dev_environment_lease_guard.py has an apparent timing race (see ci_returns); the file is outside this task's artifacts and needs its own task: wait for the extended expiresAt in state.json instead of the mock server's put_count"
   ],
   "delivery": {
-    "merged": "pending PR",
-    "deployed": "pending: the first nonprod-deploy run dispatched after the merge that executes the new step; run and job ids go here",
-    "accepted": "pending: that Root's log shows the check passed before Acquire shared dev environment lease and the Root reached the frontend switch"
+    "merged": "PR #8785, approved head 7bdcde26ddd2e06e637f0b251cf5f372eb568578, merged into dev as d29123f66eb6c6466139874fc6d4ea8bb0b32559 at 2026-12-11T03:30:19Z",
+    "deployed": "nonprod-deploy run 48722168444 (workflow_dispatch 2026-12-11T05:38:21Z, first run created after the merge; workflow file from dev 3293b75e4f2257489f55a0ac4b910fcf78b4e000, which contains the merge) executed the new step in job 149770972162",
+    "accepted": "run 48722168444: the check passed before Acquire shared dev environment lease and the Root reached the frontend switch (see hosted)"
   },
   "ci_returns": [
     {
@@ -78,5 +78,63 @@
       "local_rerun": "the same test, unmodified, on merge commit 66efe4c0a: 1 passed",
       "action": "merged origin/dev 1520b2bdc and pushed a new head for a new full CI run; no code or test change"
     }
-  ]
+  ],
+  "hosted": {
+    "read_at": "2026-12-11, read-only through the GitHub Actions API (run, jobs and job 149770972162 log)",
+    "run_id": 48722168444,
+    "backend": "d7b9220fda662647fd3c130bd876e290f973cc44",
+    "frontend": "453e04844f673ecfb2b306f6d9fe89e288409c8e",
+    "workflow_sha": "3293b75e4f2257489f55a0ac4b910fcf78b4e000",
+    "deploy_job": {
+      "id": 149770972162,
+      "name": "Deploy dev under shared environment lease",
+      "conclusion": "success",
+      "steps": [
+        {
+          "number": 8,
+          "name": "Check exact FE/BFF pair contract before any dev switch",
+          "conclusion": "success",
+          "started_at": "2026-12-11T05:41:18Z",
+          "completed_at": "2026-12-11T05:41:19Z",
+          "log": "2026-12-11T05:41:19.789Z [contract-drift] Agora bundle aligned: 61 schemas, 99 routes, 94 sha256 entries, 4 widget registry releases (a05e896e8fbe)."
+        },
+        {
+          "number": 15,
+          "name": "Acquire shared dev environment lease",
+          "conclusion": "success",
+          "started_at": "2026-12-11T05:41:25Z"
+        },
+        {
+          "number": 19,
+          "name": "Deploy dev VM stack under lease",
+          "conclusion": "success",
+          "completed_at": "2026-12-11T06:27:13Z"
+        },
+        {
+          "number": 29,
+          "name": "Compensate dev deployment failure to exact hosted baseline",
+          "conclusion": "skipped"
+        }
+      ]
+    },
+    "switch_job": {
+      "id": 149792639384,
+      "name": "Admit and switch exact FE/BFF release",
+      "status_at_read": "in_progress",
+      "steps": [
+        {
+          "number": 5,
+          "name": "Dispatch exact frontend gate and switch",
+          "conclusion": "success",
+          "completed_at": "2026-12-11T07:26:13Z"
+        },
+        {
+          "number": 10,
+          "name": "Compensate rejected release to exact hosted baseline",
+          "conclusion": "skipped"
+        }
+      ]
+    },
+    "not_claimed": "the Root acceptance verdict; run 48722168444 was still in progress when read"
+  }
 }
