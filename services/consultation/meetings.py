@@ -1262,7 +1262,7 @@ def compose_meeting_case_file(
             member_artifact_refs=tuple(bounded_registry_refs),
             # Only a question typed by a person joins the Search evidence sentence. A topic written by the meeting
             # triggers (convened by a persona) is a title, not a question, and is never sent.
-            question=str(topic or "") if str((convened_by or {}).get("kind") or "").strip() in {"operator", "agora_user"} else "",
+            question="" if str((convened_by or {}).get("kind") or "").strip() == "persona" else str(topic or ""),
         ),
         caller,
         eff_owners,

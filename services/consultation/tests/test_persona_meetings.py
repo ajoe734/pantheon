@@ -5290,6 +5290,8 @@ def test_meeting_case_file_and_operator_readback_keep_the_actual_search_query(mo
                  "matched_items": [{"object_id": "r1", "excerpt": "Illustrative reading."}]}]}
         if path.endswith("/strategy-pool"):
             return {"pool_version": 4, "members": []}
+        if path.endswith("/instruments"):  # empty pool: the persona record names the watched instrument
+            return {"persona_id": "persona-q", "instruments": ["2330.TWSE"]}
         return {}
 
     monkeypatch.setattr(cf, "http_json", _read)
@@ -5298,7 +5300,9 @@ def test_meeting_case_file_and_operator_readback_keep_the_actual_search_query(mo
         meeting_id="mtg-query-1", meeting_code="MT-2", topic=question, subject_ref="persona:persona-q",
         evidence_refs=[], attribution_record_id=None, attribution_record=None, supplied_case_file=None,
         tenant_id=TENANT, owners=cf.Owners(search=cf.OwnerEndpoint("http://search")))
-    assert len(sent) == 1 and sent[0]["query"].startswith(question)
+    # The typed question is part of a sentence about the company now (it no longer leads the query).
+    assert len(sent) == 1 and question in sent[0]["query"] and "台積電 (2330)" in sent[0]["query"]
+    assert sent[0]["keyword_terms"] == ["台積電", "2330"]
     group = case_file["groups"]["evidence"]
     assert group["status"] == {"matched": "ok"}.get(mode, mode)
     assert group["search_query"] == sent[0]["query"] and group["search_request_id"] == sent[0]["request_id"]
@@ -5308,6 +5312,29 @@ def test_meeting_case_file_and_operator_readback_keep_the_actual_search_query(mo
            "case_file_items": items}
     detail = meetings_mod.get_meeting_detail_view(_FakeMeetingStore([row]), tenant_id=TENANT, meeting_id="mtg-query-1")
     assert detail["case_file"]["groups"]["evidence"]["search_query"] == sent[0]["query"]
+
+
+def test_trigger_generated_topic_is_not_part_of_the_search_sentence(monkeypatch) -> None:
+    from services.knowledge import case_file as cf
+
+    sent: list[dict] = []
+
+    def _read(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        if path == "/api/search/v2/query":
+            sent.append(kwargs["body"])
+            return {"retrieval_mode": "hybrid", "results": []}
+        if path.endswith("/instruments"):
+            return {"persona_id": "persona-q", "instruments": ["2317.TWSE"]}
+        return {"pool_version": 4, "members": []} if path.endswith("/strategy-pool") else {}
+
+    monkeypatch.setattr(cf, "http_json", _read)
+    meetings_mod.compose_meeting_case_file(
+        meeting_id="mtg-gen-1", meeting_code="MT-1", topic="Pool evolution review for persona-q (2026-W50)",
+        subject_ref="persona:persona-q", convened_by={"kind": "persona", "id": "persona-q"},
+        evidence_refs=[], attribution_record_id=None, attribution_record=None, supplied_case_file=None,
+        tenant_id=TENANT, owners=cf.Owners(search=cf.OwnerEndpoint("http://search")))
+    assert len(sent) == 1 and "Pool evolution" not in sent[0]["query"] and "2026-W50" not in sent[0]["query"]
+    assert "鴻海 (2317)" in sent[0]["query"]
 
 
 def test_named_original_continuation_is_persisted_and_distinguished_on_retry(tmp_path):
