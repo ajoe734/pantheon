@@ -47,6 +47,8 @@ TASK_ID = "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209"
 DEFAULT_OUTPUT = REPO_ROOT / "docs" / "deployment" / "evidence" / TASK_ID / "evidence.json"
 LIB = "/bff/agora/library"
 PROOF_PREFIX = "v23-proof"
+# createdAt of a desk workspace the BFF synthesized on read but never persisted (DESK_WORKSPACE_DEFAULT_CREATED_AT).
+DEFAULT_DESK_CREATED_AT = "2026-01-01T00:00:00Z"
 SHA40 = verifier.SHA40
 SECRET_KEYS = re.compile(r"(secret|token|authorization|password|cookie|private_key)", re.I)
 SSH_SCRIPT = REPO_ROOT / "scripts" / "dev_vm_ssh.sh"
@@ -351,6 +353,10 @@ def lookup_desk_workspace(ctx: Context, actor: Actor) -> tuple[str, str]:
     The BFF exposes no workspace list/create route; ``GET /trading-room/workspaces/lookup`` without a
     strategy returns the caller's desk workspace (built on first read, scoped to that caller), which is
     exactly the recipient-owned workspace an install binds to.  Nothing is fabricated: no id => ProofError.
+
+    A never-saved default desk workspace has no stored record, so install apply and widget-runtime status
+    would 404 on it.  It is persisted first through the user layout route with a move to the widget's
+    current position, and the post-write ETag is returned.  An already persisted workspace is not written.
     """
     reply = ctx.client.call(actor, "GET", "/bff/agora/trading-room/workspaces/lookup")
     body = expect(reply, (200,), f"{actor.name} workspace lookup")
@@ -358,6 +364,21 @@ def lookup_desk_workspace(ctx: Context, actor: Actor) -> tuple[str, str]:
     etag = str(reply[1].get("etag") or "")
     if not workspace_id or not etag:
         raise ProofError(f"{actor.name} workspace lookup returned no id/etag")
+    ws = dig(body, "data") or {}
+    if ws.get("createdAt") != DEFAULT_DESK_CREATED_AT:
+        return workspace_id, etag
+    widget = next((w for view in ws.get("views") or [] if isinstance(view, Mapping)
+                   for w in view.get("widgets") or [] if isinstance(w, Mapping)), None)
+    if widget is None or not widget.get("id"):
+        raise ProofError(f"{actor.name} default desk workspace has no widget to persist it with")
+    placement = widget.get("placement") or {}
+    patched = ctx.client.write(actor, "PATCH", f"/bff/agora/trading-room/workspaces/{workspace_id}/layout", {
+        "operations": [{"kind": "move_widget", "widgetId": widget["id"],
+                        "payload": {"x": placement.get("x", 0), "y": placement.get("y", 0)}}]}, etag=etag)
+    expect(patched, (200,), f"{actor.name} workspace persist")
+    etag = str(patched[1].get("etag") or "")
+    if not etag:
+        raise ProofError(f"{actor.name} workspace persist returned no etag")
     return workspace_id, etag
 
 
