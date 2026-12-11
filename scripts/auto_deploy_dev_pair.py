@@ -187,9 +187,10 @@ def closeout_reports_only(backend, base_sha, head_sha):
 # (DEV-DEPLOY-QUIET-WINDOW-HOLD-COVERS-ROOT-SPAN-20261127). On 11/27 containers were recreated
 # 42-62 min after dispatch (runner queue up to 21 min) and Admit/acceptance ran until about
 # 2h45m, so the old 17-minute switch lead only covered the start. Those steps sit in all three
-# Root jobs (deploy-dev, coordinate-dev-release, dev-acceptance-stage: its qualification lease
-# is the last possible mutation), so a completed Root's created_at -> updated_at (queue time
-# included) bounds the span from above; see the task evidence for the step list.
+# Root jobs (deploy-dev, coordinate-dev-release, dev-acceptance-stage: it holds no lease and
+# writes nothing on the dev VM, so it adds no mutation of its own), so a completed Root's
+# created_at -> updated_at (queue time included) bounds the span from above; see the task
+# evidence for the step list.
 BACKEND_SWITCH_LEAD_MINUTES = 17  # legacy default lead for direct quiet_window_hold() callers
 ROOT_SPAN_RECORDS = 10  # N: slowest of the last N completed dev Roots
 # No record: 2h45m observed on 11/27 rounded up to 3h; the job timeouts (6h + 6h + 2h) would

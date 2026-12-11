@@ -62,9 +62,8 @@ def test_acceptance_stage_runs_existing_crawl_after_probes_without_failing_the_d
     checkout = _named(job, "Checkout deployed frontend for the management crawl")
     prepare = _named(job, "Prepare management crawl dependencies (no credentials)")
     stage = _named(job, "Run acceptance checks and probes")
-    # checkout and install precede the lease; the crawl itself runs inside the stage step, after the probes
-    assert names.index(checkout["name"]) < names.index(prepare["name"]) < \
-        names.index("Acquire qualification lease and start identity-bound heartbeat") < names.index(stage["name"])
+    # checkout and install precede the stage step; the crawl itself runs inside it, after the probes
+    assert names.index(checkout["name"]) < names.index(prepare["name"]) < names.index(stage["name"])
     assert checkout["with"]["repository"] == "ajoe734/execute-plans"
     assert checkout["with"]["ref"] == "${{ needs.coordinate-dev-release.outputs.frontend_sha }}"
     assert checkout["with"]["persist-credentials"] is False
@@ -85,7 +84,7 @@ def test_pre_switch_gate_and_release_probes_are_unchanged():
     assert "accept-management-hosted-production" not in coordinate and "crawl" not in coordinate.lower()
     stage = _deploy_workflow()["jobs"]["dev-acceptance-stage"]
     run = _named(stage, "Run acceptance checks and probes")["run"]
-    assert "python3 scripts/dev_acceptance_stage.py run" in run and '"${lease_args[@]}"' in run
+    assert "python3 scripts/dev_acceptance_stage.py run" in run and "lease" not in run
     assert text.count("ACCEPTANCE_VIEWER_CLIENT_SECRET") == 1  # viewer identity stays in the one stage step
 
 
