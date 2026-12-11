@@ -95,6 +95,9 @@ from evolution_decision import (  # type: ignore
     EvolutionTargetType,
     ExecutionResult,
     ExecutionStatus,
+    PAPER_OPERATOR_DECISION_MARKER,
+    PaperOperatorConflictError,
+    PaperOperatorScopeError,
     ThresholdSnapshot,
     normalize_tenant_id,
     utc_now,
@@ -2497,6 +2500,67 @@ def reject_proposal(decision_id: str, body: RejectRequest):
     except EvolutionDecisionError as exc:
         raise _domain_error(exc) from exc
     log.info("evolution.rejected decision_id=%s actor=%s", decision_id, body.actor_id)
+    return _decision_to_response(decision)
+
+
+# --- Paper operator decision (one-step, operator decision 2026-12-11) --------
+
+class PaperOperatorDecisionRequest(BaseModel):
+    approval_action: str
+    actor_role: str
+    actor_id: str
+    memo: str
+    tenant_id: Optional[str] = None
+
+
+@app.post(
+    "/api/evolution/proposals/{decision_id}/paper-operator-decision",
+    response_model=DecisionResponse,
+)
+def decide_paper_operator_proposal(decision_id: str, body: PaperOperatorDecisionRequest):
+    """Record a one-step approve or reject for an in-scope paper-only operator decision.
+
+    Scope (operator decision 2026-12-11):
+    - action_type == flag_for_review
+    - created_by_id == persona-svc, created_by_role == evolution_controller
+    - metadata.operator_required is True, metadata.paper_only is True
+    - metadata.decision_kind in {pool_envelope_publication, trial_admission}
+    - target_stage unset or paper
+    - state in {proposed, reviewed} (409 if already decided; 403 if out of scope)
+    - actor_role in {operator, approver} and non-empty memo; no approval_decision_id invented
+    """
+    decision = store.get(decision_id)
+    if decision is None:
+        raise _not_found(decision_id)
+    tenant = _guard_actor_tenant(decision, body.tenant_id)
+    try:
+        decision.decide_paper_operator(
+            body.approval_action,
+            actor_role=body.actor_role,
+            actor_id=body.actor_id,
+            memo=body.memo,
+            actor_tenant_id=tenant,
+        )
+    except PaperOperatorScopeError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PaperOperatorConflictError as exc:
+        raise _delivery_conflict(str(exc)) from exc
+    except EvolutionDecisionError as exc:
+        raise _domain_error(exc) from exc
+    try:
+        store.put(decision)
+    except EvolutionDecisionError as exc:
+        if "concurrent modification" in str(exc).lower():
+            raise _delivery_conflict(str(exc)) from exc
+        raise _domain_error(exc) from exc
+    log.info(
+        "evolution.paper_operator_decision decision_id=%s tenant=%s action=%s actor=%s role=%s",
+        decision_id,
+        decision.tenant_id,
+        body.approval_action,
+        body.actor_id,
+        body.actor_role,
+    )
     return _decision_to_response(decision)
 
 
