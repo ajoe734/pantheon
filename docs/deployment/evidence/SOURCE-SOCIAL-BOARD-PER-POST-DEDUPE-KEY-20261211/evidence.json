@@ -1,0 +1,80 @@
+{
+  "schema_version": "task_functional_evidence.v1",
+  "task_id": "SOURCE-SOCIAL-BOARD-PER-POST-DEDUPE-KEY-20261211",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "root_cause_class": "problem register RC4 row on one search row per page (PR #8782): cmoney and Instagram posts share one board key",
+  "evidence_level": "functional (source tests; live PostgreSQL + pgvector in a disposable container). Delivery states merged/deployed/accepted: only source is claimed here.",
+  "hosted_access": "none. Nothing was run on hosted and no provider was called. The task brief's 2026-12-11 read-only facts (971 cmoney and 609 Instagram active rows, one key each) were taken as given.",
+  "change": {
+    "pipeline": "services/source_ingestion/pipeline.py: social_board_post_key / social_board_post_dedupe_key; persist_source_evidence_refs gives a verified-collector (CollectorDelivery) cmoney article or Instagram reel the source_dedupe_key collector-post:<collector source id>:<native post id>. The owner is resolved by that key, so each post has its own source record, title and times, and the evidence key derives from it.",
+    "unchanged": "normalize_url, _source_dedupe_key and normalize_source_record are not edited; PTT, Threads, YouTube, news, paper and any undelivered record keep url:/doi:/repo:/content: keys.",
+    "rekey_tool": "scripts/rekey_social_board_sources.py: dry run by default; --apply [--limit N] [--max-seconds S]; run inside the source-ingest container via stdin (docker exec -i <source-ingest> python - --apply < scripts/rekey_social_board_sources.py). Per post it writes source record, bundle source_ids (append only), knowledge objects (own source id/title/key/available_time, fresh metadata.updated_at so the search sweep re-reads them), then the evidence item last (the pending marker). evidence_dedupe_key and all ids are never changed (changing the key would make a later same-capture ingest fail add_bundle)."
+  },
+  "acceptance": {
+    "1_per_post_source_identity": {
+      "status": "met",
+      "how": "test_each_cmoney_post_gets_its_own_source_record_title_and_times, test_two_posts_of_one_board_never_resolve_to_one_owner_even_in_one_batch, test_each_instagram_reel_gets_its_own_source_record (real CollectorBundleAdapter records, real persist_source_evidence_refs)."
+    },
+    "2_other_sources_and_normalization_unchanged": {
+      "status": "met",
+      "how": "test_ptt_threads_and_undelivered_cmoney_keep_their_url_keys and test_normalize_url_and_page_key_output_is_pinned_for_every_other_caller pin the fragment-dropping normalize_url, all four _source_dedupe_key branches, PTT/Threads keys, and the undelivered cmoney key. With SOCIAL_BOARD_POST_SOURCES emptied (the base behaviour) 5 of the 7 tests fail, so they discriminate."
+    },
+    "3_idempotent_reingest": {
+      "status": "met",
+      "how": "test_same_post_twice_is_idempotent_and_a_recapture_keeps_one_source_and_one_key: the same post twice leaves source/evidence/knowledge counts unchanged; a recapture with changed bytes adds no source record and keeps the key, so the index keeps one row. Also test_reingest_after_apply_resolves_to_the_rekeyed_owner_and_adds_no_second_search_row on PostgreSQL."
+    },
+    "4_rekey_tool": {
+      "status": "met",
+      "how": "scripts/test_rekey_social_board_sources.py: dry run writes nothing (full table snapshot equal) and reports per connector rows found, new keys, unmappable rows with reasons; apply resumes (--limit 5 then the rest), a third run writes nothing; the PTT connector's rows are byte-identical afterwards; an item without a native post id is reported no_native_post_id and left untouched."
+    },
+    "5_search_one_row_per_post": {
+      "status": "met",
+      "how": "Hosted-shaped fixture (12 cmoney posts over 3 collector runs incl. one recapture, 5 reels, 2 PTT) built by the base behaviour: the real IncrementalIndexPipeline + PostgresRetrievalBackend keep 4 active social rows (one per board/PTT post). After apply the same pipeline keeps 19 active rows (one per post), every one embedded, each with its own title; the board keys have no active row; the superseded recapture is inactive without embedding."
+    },
+    "6_point_in_time": {
+      "status": "met",
+      "how": "The re-keyed knowledge object takes available_time and pit from its own evidence item (never the board owner); the search row times come from the evidence item. Test asserts every row has its own event_time and available_time >= event_time and the recaptured post keeps its own 2026-12-03 capture time."
+    },
+    "7_runtime_budget": {
+      "status": "met",
+      "how": "No new recurring job or writer: the per-post key is a different value in the existing ingest write; the tool is one-off. New source records per day equal the new posts collected per day (a recapture adds none). Count: NOT measured on hosted (no hosted access). Upper bound from the configured volume: max_records 50 per pull x cmoney 4 pulls/day + Instagram 1 pull/day = at most 250 posts/day. Estimate from the brief's row counts over the observed window (2026-11-11 .. 2026-12-05, about 25 days): about 39 cmoney and 24 Instagram rows/day; the market-data coordinator should confirm with a read-only count. Side effect to note: each new per-post source record is admitted to the distillation outbox once (as PTT posts already are); before, only the first post of a board was. Tool at hosted scale (1,580 rows = 971 cmoney + 609 Instagram, disposable local PostgreSQL, lazy repository as in source-ingest): scan+dry run 1.3 s, estimated bytes to write 11.4 MB; apply 30.7 s, 11.2 MB written, rows written source_records 1580, knowledge_objects 1580, evidence_items 1580, evidence_bundles 99 (one write per bundle per batch of 50 posts). One filtered read per record type (sequential scan of source_evidence on hosted).",
+      "measured": {
+        "rows": 1580,
+        "dry_run_seconds": 1.258,
+        "dry_run_estimated_bytes": 11380300,
+        "apply_seconds": 30.709,
+        "apply_bytes_written": 11224596,
+        "rows_written": {
+          "evidence_bundles": 99,
+          "evidence_items": 1580,
+          "knowledge_objects": 1580,
+          "source_records": 1580
+        }
+      }
+    },
+    "8_hosted_apply_is_operator_gated": {
+      "status": "not_claimed_here",
+      "how": "The dry-run numbers go to the operator through the market-data coordinator; apply runs only after the operator approves it. Nothing was applied anywhere."
+    },
+    "9_hosted_acceptance": {
+      "status": "not_claimed_here",
+      "how": "Read-only check by the market-data coordinator after the serving Root and the approved apply: cmoney and Instagram rows in search_retrieval_index carry collector-post: keys and every post is findable."
+    }
+  },
+  "verification": [
+    "services/source_ingestion/tests/test_social_board_per_post_identity.py: 7 passed",
+    "scripts/test_rekey_social_board_sources.py: 5 passed (live pgvector/pgvector:pg16 container)",
+    "services/knowledge/evidence/tests, test_collector_outcome_truth, test_source_evidence_lookup_plans, test_collector_market_provenance_bound, test_collector_bundle_connector, test_social_board_per_post_identity, search test_index_one_active_row_per_page: 329 passed, 9 skipped"
+  ],
+  "operator_notes": [
+    "Run order: serving Root with this pipeline.py first (new posts then get per-post keys), then the dry run, then operator approval, then apply, then let the search index sweep run (the re-keyed knowledge objects carry a fresh metadata.updated_at; phase C also detects the key change).",
+    "While the apply drains, each re-keyed row promotes the previous board runner-up and embeds it; this is bounded by the sweep's batch and finishes when the board key is empty."
+  ],
+  "residual_findings": [
+    "Historical posts re-keyed by the tool get source records but no distillation outbox job (new ingests do); decide separately whether history needs distillation.",
+    "Source records re-keyed in place or created keep content_ref as the board page without fragment (the same form new ingests store); the per-post URL fragment is not recoverable from evidence items.",
+    "Strategy seeds or case files that cite the old board owner by source_id are not rewritten; the old owner remains (re-keyed to its own post) so references still resolve.",
+    "Hosted per-day post count is unmeasured here (see acceptance 7)."
+  ]
+}

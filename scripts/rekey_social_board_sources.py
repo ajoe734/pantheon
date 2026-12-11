@@ -248,6 +248,9 @@ def _rekey_item(item: Any, plan: PostPlan) -> Any:
     return type(item).from_dict(data)
 
 
+BATCH_POSTS = 50
+
+
 def apply_plan(
     repo: Any,
     plan: Mapping[str, Any],
@@ -257,43 +260,85 @@ def apply_plan(
     deadline: float | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
+    """Apply in batches of up to ``BATCH_POSTS`` posts; limit and deadline are checked between batches.
+
+    Within a batch the writes are ordered source records, bundles, knowledge objects, evidence items,
+    so the evidence item (the pending marker) is only rewritten after everything it depends on.
+    """
     stamp = now or _iso_now()
     pending = sorted((p for p in plan["posts"].values() if p.pending), key=lambda p: (p.collector_source, p.key))
-    written = Counter()
+    written: Counter[str] = Counter()
     bytes_written = 0
     posts_done = 0
-    for post in pending:
+    while posts_done < len(pending):
         if (limit is not None and posts_done >= limit) or (deadline is not None and time.monotonic() >= deadline):
             break
-        if post.owner_action != "exists":
-            owner = _owner_record(post, repo, stamp)
-            stored = repo.add_source_record(owner)
-            if stored.source_id != owner.source_id:
-                raise RuntimeError(f"source key {post.key} is owned by {stored.source_id}, not {owner.source_id}")
-            written["source_records"] += 1
-            bytes_written += _size(owner)
-        for item in post.pending:
-            for ko in objects_by_item.get(item.evidence_item_id, ()):
-                bundle = repo.get_bundle(ko.evidence_bundle_id, tenant_id=ko.tenant_id)
-                if bundle is not None and post.owner_id not in bundle.source_ids:
-                    data = bundle.to_dict()
-                    data["source_ids"] = [*bundle.source_ids, post.owner_id]
-                    updated = type(bundle).from_dict(data)
-                    repo.add_bundle(updated)
-                    written["evidence_bundles"] += 1
-                    bytes_written += _size(updated)
-                rekeyed = _rekey_object(ko, item, post, stamp)
-                repo.add_knowledge_object(rekeyed)
-                written["knowledge_objects"] += 1
-                bytes_written += _size(rekeyed)
-        for item in post.pending:
-            rekeyed_item = _rekey_item(item, post)
-            repo.add_evidence_item(rekeyed_item)
-            written["evidence_items"] += 1
-            bytes_written += _size(rekeyed_item)
-        posts_done += 1
+        size = BATCH_POSTS if limit is None else min(BATCH_POSTS, limit - posts_done)
+        batch = pending[posts_done:posts_done + size]
+        owners: dict[str, Any] = {}
+        for post in batch:
+            if post.owner_action != "exists":
+                owner = _owner_record(post, repo, stamp)
+                stored = repo.add_source_record(owner)
+                if stored.source_id != owner.source_id:
+                    raise RuntimeError(f"source key {post.key} is owned by {stored.source_id}, not {owner.source_id}")
+                written["source_records"] += 1
+                bytes_written += _size(owner)
+        # Every bundle gains the owner ids of all its posts in one write.
+        bundle_owners: dict[tuple[str | None, str], list[str]] = {}
+        for post in batch:
+            for item in post.pending:
+                for ko in objects_by_item.get(item.evidence_item_id, ()):
+                    ids = bundle_owners.setdefault((ko.tenant_id, ko.evidence_bundle_id), [])
+                    if post.owner_id not in ids:
+                        ids.append(post.owner_id)
+        for (tenant, bundle_id), owner_ids in bundle_owners.items():
+            bundle = repo.get_bundle(bundle_id, tenant_id=tenant)
+            missing = [o for o in owner_ids if bundle is not None and o not in bundle.source_ids]
+            if missing:
+                data = bundle.to_dict()
+                data["source_ids"] = [*bundle.source_ids, *missing]
+                updated = type(bundle).from_dict(data)
+                repo.add_bundle(updated)
+                written["evidence_bundles"] += 1
+                bytes_written += _size(updated)
+        for post in batch:
+            for item in post.pending:
+                for ko in objects_by_item.get(item.evidence_item_id, ()):
+                    rekeyed = _rekey_object(ko, item, post, stamp)
+                    repo.add_knowledge_object(rekeyed)
+                    written["knowledge_objects"] += 1
+                    bytes_written += _size(rekeyed)
+        for post in batch:
+            for item in post.pending:
+                rekeyed_item = _rekey_item(item, post)
+                repo.add_evidence_item(rekeyed_item)
+                written["evidence_items"] += 1
+                bytes_written += _size(rekeyed_item)
+        posts_done += len(batch)
     return {"posts_rekeyed": posts_done, "posts_remaining": len(pending) - posts_done,
             "rows_written": dict(written), "bytes_written": bytes_written}
+
+
+def _estimate_bytes(repo: Any, plan: Mapping[str, Any], objects_by_item: Mapping[str, list[Any]]) -> int:
+    """Bytes the apply would write: items, knowledge objects, one source record per post, each bundle once."""
+    total = 0
+    bundles: set[tuple[str | None, str]] = set()
+    for post in plan["posts"].values():
+        if not post.pending:
+            continue
+        if post.owner_action != "exists":
+            total += _size(post.pending[0])  # a source record is built from its first item and is as large
+        for item in post.pending:
+            total += _size(item)
+            for ko in objects_by_item.get(item.evidence_item_id, ()):
+                total += _size(ko)
+                bundles.add((ko.tenant_id, ko.evidence_bundle_id))
+    for tenant, bundle_id in bundles:
+        bundle = repo.get_bundle(bundle_id, tenant_id=tenant)
+        if bundle is not None:
+            total += _size(bundle)
+    return total
 
 
 # -- entry point -------------------------------------------------------------------------------
@@ -316,10 +361,7 @@ def run(repo: Any, *, apply: bool = False, limit: int | None = None, max_seconds
         deadline = started + max_seconds if max_seconds else None
         out["applied"] = apply_plan(repo, plan, objects_by_item, limit=limit, deadline=deadline, now=now)
     else:
-        out["estimated_bytes_to_write"] = sum(
-            _size(item) + sum(_size(ko) for ko in objects_by_item.get(item.evidence_item_id, ()))
-            for post in plan["posts"].values() for item in post.pending
-        )
+        out["estimated_bytes_to_write"] = _estimate_bytes(repo, plan, objects_by_item)
     out["runtime_seconds"] = round(time.monotonic() - started, 3)
     return out
 
