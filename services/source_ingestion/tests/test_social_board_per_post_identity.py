@@ -62,10 +62,12 @@ def _records(tmp_path, source_id, platform, posts, run="run-a"):
     return adapter, [r for r in adapter.pull().records if r.source_type.value == "social"]
 
 
-def _persist(adapter, records, repo, *, delivered=True, queue=None):
+def _persist(adapter, records, repo, *, delivered=True, queue=None, ingest_run_id=None):
     manager = IngestManager()
     manager.register_connector(adapter.connector())
     run = manager.start_ingest_run(connector_id=adapter.connector_id, trace_id="t", trigger_type="manual")
+    if ingest_run_id:
+        run = replace(run, ingest_run_id=ingest_run_id)
     records = tuple(replace(r, status="normalized") for r in records)
     result = ScheduledIngestResult(
         run=run, records=records, audit_actions=(), watermark=None,

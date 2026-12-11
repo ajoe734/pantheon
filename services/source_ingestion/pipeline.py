@@ -135,6 +135,21 @@ def social_board_post_dedupe_key(record: SourceRecord) -> str | None:
     return social_board_post_key(collector_source, record.metadata.get("post_id"))
 
 
+def adopt_stored_capture_identity(repository: Any, record: SourceRecord, page_keyed: SourceRecord, item: EvidenceItem) -> EvidenceItem:
+    """Reuse the evidence identity of this capture when it was first stored under the board-page key.
+
+    The re-key tool keeps evidence ids and evidence dedupe keys, so a replay of an old capture must
+    resolve to them; deriving a key from the per-post key would store the same capture twice.
+    """
+    legacy_key = (f"{page_keyed.metadata['source_dedupe_key']}#item:{item.item_type}:"
+                  f"{page_keyed.metadata['content_hash']}")
+    stored = repository.get_evidence_item_by_dedupe_key(legacy_key, tenant_id=page_keyed.tenant_id)
+    if stored is None or stored.metadata.get("post_id") != record.metadata.get("post_id"):
+        return item
+    return replace(item, metadata={**item.metadata, "evidence_dedupe_key": legacy_key,
+                                   "evidence_owner_id": stored.evidence_item_id})
+
+
 def list_metadata(value: Any, default: list[str]) -> list[str]:
     if isinstance(value, list):
         normalized = [str(item).strip() for item in value if str(item).strip()]
@@ -575,6 +590,7 @@ def persist_source_evidence_refs(
         # A verified cmoney article or Instagram reel keeps its own source identity; the
         # normalized page URL (fragment dropped) is only the board and would merge every post.
         social_post_key = social_board_post_dedupe_key(record) if delivered else None
+        page_keyed_source = candidate_source
         if verified_market:
             # One exchange URL describes thousands of distinct verified market
             # items. URL-only dedupe retained the first prefix's run forever,
@@ -603,8 +619,11 @@ def persist_source_evidence_refs(
         if verified_market or social_post_key:
             # The evidence key is derived from the overridden source key, never the page URL.
             normalized_source = candidate_source if source_owner.source_id == candidate_source.source_id else source_owner
+            raw_item = evidence_item_for_record(record, result.run)
+            if social_post_key:
+                raw_item = adopt_stored_capture_identity(evidence_repository, record, page_keyed_source, raw_item)
             normalized_item = normalize_evidence_item(
-                candidate_source, evidence_item_for_record(record, result.run),
+                candidate_source, raw_item,
                 source_owner_id=source_owner.source_id,
             )
         else:

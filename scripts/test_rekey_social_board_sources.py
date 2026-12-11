@@ -257,6 +257,62 @@ def test_reingest_after_apply_resolves_to_the_rekeyed_owner_and_adds_no_second_s
     assert len({r[6] for r in rows}) == len(rows) == CMONEY_POSTS + IG_POSTS + 2
 
 
+def _cardinality(repo):
+    return (len(repo.list_source_records()), len(repo.list_evidence_items()), len(repo.list_knowledge_objects()))
+
+
+def _assert_bundle_membership(repo):
+    for ko in repo.list_knowledge_objects():
+        bundle = repo.get_bundle(ko.evidence_bundle_id)
+        item = repo.get_evidence_item(ko.evidence_item_id)
+        assert ko.evidence_item_id in bundle.evidence_item_ids
+        assert item.source_id == ko.source_id and ko.source_id in bundle.source_ids
+
+
+@pytest.mark.parametrize("same_run", [False, True], ids=["fresh_run", "same_run"])
+@pytest.mark.parametrize("applied_first", [True, False], ids=["after_apply", "before_apply"])
+def test_replay_of_an_unchanged_old_capture_adds_no_evidence_or_knowledge(tmp_path, monkeypatch, same_run, applied_first):
+    repo = InMemoryEvidenceRepository()
+    adapter, records = _records(tmp_path, CMONEY, "cmoney", _cmoney_posts(2))
+    with pytest.MonkeyPatch.context() as base:
+        base.setattr(pipeline_module, "SOCIAL_BOARD_POST_SOURCES", {})
+        _persist(adapter, records, repo, ingest_run_id="run-original")
+    item_ids = {i.evidence_item_id for i in repo.list_evidence_items()}
+    ko_ids = {k.knowledge_object_id for k in repo.list_knowledge_objects()}
+    if applied_first:
+        rk.run(repo, apply=True)
+
+    _persist(adapter, records, repo, ingest_run_id="run-original" if same_run else "run-replay")
+    if not applied_first:
+        rk.run(repo, apply=True)
+
+    assert _cardinality(repo) == (2, 2, 2)
+    assert {i.evidence_item_id for i in repo.list_evidence_items()} == item_ids
+    assert {k.knowledge_object_id for k in repo.list_knowledge_objects()} == ko_ids
+    assert len({k.source_id for k in repo.list_knowledge_objects()}) == 2
+    assert sorted(k.title for k in repo.list_knowledge_objects()) == ["文章 0", "文章 1"]
+    _assert_bundle_membership(repo)
+
+
+@pytest.mark.parametrize("same_run", [False, True], ids=["fresh_run", "same_run"])
+def test_replay_after_apply_on_postgres_keeps_cardinality_and_one_search_row_per_post(dsn, stack, tmp_path, same_run):
+    repo, _, pipeline, _ = stack
+    rk.run(repo, apply=True)
+    _drain(pipeline)
+    before = _cardinality(repo)
+    posts = _cmoney_posts(CMONEY_POSTS)[:7]  # exactly what the fixture's collector run-1 delivered
+    adapter, records = _records(tmp_path, CMONEY, "cmoney", posts, run="run-1")
+    original = next(k for k in repo.list_knowledge_objects() if k.title == posts[0]["title"])
+    run_id = repo.get_bundle(original.evidence_bundle_id).metadata["ingest_run_id"] if same_run else "run-replay"
+    _persist(adapter, records, repo, ingest_run_id=run_id)
+
+    assert _cardinality(repo) == before
+    _assert_bundle_membership(repo)
+    _drain(pipeline)
+    rows = _active_social(dsn)
+    assert len({r[6] for r in rows}) == len(rows) == CMONEY_POSTS + IG_POSTS + 2
+
+
 def test_rekey_in_memory_repository_is_idempotent(tmp_path, monkeypatch):
     repo = InMemoryEvidenceRepository()
     _ingest_base_shape(repo, tmp_path, monkeypatch)

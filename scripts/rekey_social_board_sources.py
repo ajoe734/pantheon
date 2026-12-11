@@ -20,7 +20,9 @@ Per post (one new key) it writes, in this order, so an interrupted run resumes c
 4. the evidence items last: ``source_id``/``source_dedupe_key``/``source_owner_id``. An evidence
    item still on a ``url:`` key is the "pending" marker, so a rerun only does the rest.
 
-``evidence_dedupe_key`` and ids never change. Only the two connectors in
+``evidence_dedupe_key`` and ids never change; ingest looks up the old page-keyed evidence key first
+(``adopt_stored_capture_identity``), so replaying an old capture adds no evidence or knowledge.
+Only the two connectors in
 ``SOCIAL_BOARD_POST_SOURCES`` are read or written. Dry-run is the default and writes nothing.
 
 Run inside the source-ingest container through stdin (the repository code is the container's)::
