@@ -349,6 +349,10 @@ class IndustryClassificationListRefused(ValueError):
             f"stored latest list has {stored}; nothing stored"
         )
 
+    @property
+    def typed_detail(self) -> dict[str, Any]:
+        return {"venue": self.venue, "received": self.received, "stored": self.stored, "reason": self.reason}
+
 
 def _mtime_ns(path: Path) -> int:
     try:
@@ -803,7 +807,8 @@ class MarketDataStorageWriter:
             records = kept
         if provider_run:
             self.listing_provider.record_run(result.run.ingest_run_id, run_filter)
-        self._refuse_incomplete_company_profiles(records, connector)
+        if str(getattr(getattr(result.run, "status", None), "value", "")) not in ("failed", "rejected"):  # a failed fetch keeps its own typed failure
+            self._refuse_incomplete_company_profiles(records, connector)
         records, unchanged_venues = self._drop_unchanged_company_profiles(records, connector)
         if not records:
             return MarketDataStorageManifest(

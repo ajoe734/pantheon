@@ -1010,6 +1010,7 @@ def post_processing_typed_failure(exc: Exception, *, stage: str) -> dict[str, An
         "error_type": type(exc).__name__,
         "retryable": isinstance(exc, OSError),
         "stage": stage,
+        **(getattr(exc, "typed_detail", None) or {}),
     }
 
 

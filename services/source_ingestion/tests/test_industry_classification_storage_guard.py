@@ -119,3 +119,83 @@ def test_threshold_boundary_and_legitimate_small_change_and_first_collection(tmp
     refs, _, jobs = h.run(cid, _industry_payload(venue, 98, code_for=lambda i: "05"))   # 2 delisted, codes changed: stored whole
     assert refs["normalized_refs"][0]["row_count"] == 98 and jobs == 98
     assert len(latest_stored_industry_codes(h.root, venue)) == 98
+
+
+def _run_job(rt, h, cid, venue, payload, *, fetch_error=None):
+    """Drive the real IngestPipelineService.run_job with the provider adapter's rows (or a fetch failure)."""
+    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.scheduler import IngestBatch
+
+    adapter = chip_profile_provider(cid)
+    connector = adapter.connector()
+    if rt.manager.get_connector(cid) is None:
+        rt.manager.register_connector(connector)
+    fetch = dict(adapter.fetch_config())
+    fetch["request"] = {**fetch["request"], "dataset": "tw_industry_classification",
+                        "venues": TW_CHIP_REFRESH_PROFILES[cid]["venues"], "payload": payload}
+
+    def fetch_batch(_watermark):
+        if fetch_error is not None:
+            raise fetch_error
+        return IngestBatch(records=tuple(execute_provider_owned_adapter(connector=connector, fetch=fetch, trace_id="t")))
+
+    h.n += 1
+    try:
+        rt.pipeline.run_job(connector=connector, trace_id=f"rj{h.n}", trigger_type="scheduled", fetch_batch=fetch_batch)
+    except Exception:  # noqa: BLE001 - the persisted receipt is what is asserted
+        pass
+    return [r for r in rt.store.list_receipts() if r.connector_id == cid][-1]
+
+
+@pytest.mark.parametrize("cid,venue,count", VENUES)
+def test_run_receipt_names_refused_venue_and_fetch_failure_is_not_misclassified(tmp_path, monkeypatch, cid, venue, count):
+    from services.source_ingestion.runtime import create_runtime
+
+    h = _Harness(tmp_path, monkeypatch)
+    rt = create_runtime(data_dir=tmp_path / "rt")
+    first = _run_job(rt, h, cid, venue, _industry_payload(venue, count))
+    assert first.status == "completed"
+    root = rt.market_data_storage_writer.root
+    files, stored = _tree(root), latest_stored_industry_codes(root, venue)
+    h.clock.value = h.clock.value.replace(day=11)
+    # short list: receipt carries the typed code, venue, received and stored counts
+    short = _industry_payload(venue, count // 2)
+    receipt = _run_job(rt, h, cid, venue, short)
+    failure = receipt.typed_failure
+    assert receipt.status == "failed" and failure["code"] == INDUSTRY_LIST_REFUSED_CODE
+    assert (failure["venue"], failure["received"], failure["stored"], failure["reason"]) == (
+        venue.upper(), len(short), count, "short")
+    # genuinely empty response: same typed code, not source_evidence_rejected
+    receipt = _run_job(rt, h, cid, venue, [])
+    assert receipt.status == "failed" and receipt.typed_failure["code"] == INDUSTRY_LIST_REFUSED_CODE
+    assert receipt.typed_failure["reason"] == "empty" and venue.upper() in receipt.typed_failure["venue"]
+    # transport failure keeps its own retryable code
+    receipt = _run_job(rt, h, cid, venue, [], fetch_error=TimeoutError("fixture timeout"))
+    assert receipt.typed_failure["code"] == "network_transport_failure" and receipt.typed_failure["retryable"] is True
+    assert _tree(root) == files and latest_stored_industry_codes(root, venue) == stored
+
+
+def test_refused_industry_step_is_a_failure_in_refresh_outcome_summary_and_other_steps_are_unaffected():
+    from scripts import tw_refresh_outcome_summary as summary
+    import json, tempfile
+    from pathlib import Path
+
+    steps = {step: "success" for step in summary.STEP_PROFILES}
+    industry = next(s for s, (_, files) in summary.STEP_PROFILES.items()
+                    if any("industry" in c for c, _ in files))
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        for step, (_, files) in summary.STEP_PROFILES.items():
+            for connector, filename in files:
+                refused = "industry" in connector
+                (out / filename).write_text(json.dumps(
+                    {"status": "failed", "reason": INDUSTRY_LIST_REFUSED_CODE} if refused else {"status": "completed"}))
+        steps[industry] = "failure"
+        rows, failures = summary.evaluate(steps, out)
+    refused = [r for r in rows if "industry" in r["name"]]
+    assert refused and all(r["ok"] == "no" and INDUSTRY_LIST_REFUSED_CODE in r["reason"] for r in refused)
+    assert any("industry" in f and INDUSTRY_LIST_REFUSED_CODE in f for f in failures)
+    others = [r for r in rows if r["kind"] == "connector" and "industry" not in r["name"]]
+    assert others and all(r["ok"] == "yes" for r in others)   # price/chip/broker connectors unaffected
