@@ -1,0 +1,26 @@
+{
+  "task_id": "AGORA-VIZ-R2-PROOF-UTC-DAY-BUDGET-SQL-20261211",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_at": "2026-12-11",
+  "root_cause": "Hosted proof run 48739228880 failed check_writer_budget because the *_per_user_per_day queries summed a rolling 24h window, while BFF admit_mutation (library_repository.py) counts per UTC calendar day. Per the task brief, payload writes from three runs spanning two UTC days (9 + 9 + 10 = 28) exceeded the ceiling of 20.",
+  "changes": [
+    "fixtures.json: mutations_per_user_per_day, payload_writes_per_user_per_day, idempotency_records_per_user_per_day and audit_records_per_user_per_day additionally group by ((created_at at time zone 'UTC')::date); coalesce(max(v),0) takes the largest (tenant, user, UTC day) bucket.",
+    "agora-viz-v23-hosted-proof.yml: optional boolean workflow_dispatch input swap_operator_peer (default false) exchanges only the operator and peer client id/secret inside the proof step.",
+    "test_run_agora_viz_v23_hosted_proof.py: tests for the SQL grouping and for the swap, which executes the workflow's shell block."
+  ],
+  "unchanged": "scripts/verify_agora_viz_v22_hosted_acceptance.py (WRITER_CEILINGS keys and values).",
+  "window_semantics": "The 24h window is kept. The current UTC day is always counted in full; the previous UTC day is counted only for the part still inside the window.",
+  "verification": [
+    {
+      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+      "result": "167 passed, 1 skipped, exit 0"
+    },
+    {
+      "command": "one-off script against a disposable postgres:16-alpine container, session timezone Asia/Taipei, 9 rows 1s before the latest UTC midnight and 10 rows at that midnight",
+      "result": "all four queries: previous form returned 19, new form returned 10; on empty tables the new form returned 0"
+    }
+  ],
+  "operator_swap_note": "In the runner, peer performs installation operations, which library_service.py admits with payload_write=false (preview sets it only for saveUnavailableDraft, which the peer flow does not send).",
+  "not_verified": "The hosted proof workflow was not dispatched by this task; hosted acceptance is not claimed."
+}
