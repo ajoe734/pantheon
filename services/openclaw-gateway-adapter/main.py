@@ -2814,14 +2814,27 @@ def read_persona_tool_run(run_ref: str) -> JSONResponse:
 class PersonaChildAnnounceRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
-    parent_run_ref: str = Field(min_length=1, max_length=160)
+    event_type: Literal["announce", "subagent_spawned", "subagent_ended"] = "announce"
+    parent_run_ref: str = Field(default="", max_length=160)
     child_run_id: str = Field(min_length=1, max_length=160)
-    result_id: str = Field(min_length=1, max_length=160)
-    case_ref: str = Field(min_length=1, max_length=240)
+    result_id: str = Field(default="", max_length=160)
+    case_ref: str = Field(default="", max_length=240)
     artifact_id: str = Field(default="", max_length=200)
     checksum: str = Field(default="", max_length=128)
     status: str = Field(default="completed", max_length=40)
     late: bool = False
+    # Native OpenClaw 2026.7.1 subagent_spawned / subagent_ended correlation fields
+    child_session_key: str = Field(default="", max_length=400)
+    requester_session_key: str = Field(default="", max_length=400)
+    child_agent_id: str = Field(default="", max_length=160)
+    spawn_tool_call_id: str = Field(default="", max_length=160)
+    ticket_id: str = Field(default="", max_length=160)
+    mode: str = Field(default="", max_length=40)
+    label: str = Field(default="", max_length=200)
+    outcome: str = Field(default="", max_length=40)
+    reason: str = Field(default="", max_length=200)
+    error: str = Field(default="", max_length=400)
+    ended_at: Optional[float] = None
 
 
 @app.post(f"{_PERSONA_TOOLS_INTERNAL_PREFIX}/child-announce")
@@ -2829,10 +2842,47 @@ async def persona_tool_child_announce(
     req: PersonaChildAnnounceRequest,
     authorization: Optional[str] = Header(default=None),
 ) -> JSONResponse:
-    """Native child announce callback correlated idempotently across 1h run TTL."""
+    """Native child spawn/end correlation and announce callback across 1h run TTL."""
     if not _PERSONA_TOOL_BROKER._authenticated(authorization):
         return JSONResponse(status_code=401, content={"error": "unauthorized", "reason": "invalid_broker_token"})
     try:
+        if req.event_type == "subagent_spawned":
+            delegation = await run_in_threadpool(
+                _PERSONA_TOOL_BROKER.correlate_native_child_spawn,
+                child_run_id=req.child_run_id,
+                child_session_key=req.child_session_key,
+                requester_session_key=req.requester_session_key,
+                child_agent_id=req.child_agent_id,
+                spawn_tool_call_id=req.spawn_tool_call_id,
+                parent_run_ref=req.parent_run_ref,
+                mode=req.mode,
+                label=req.label,
+            )
+            return JSONResponse(status_code=200, content={"status": "ok", "delegation": delegation})
+        if req.event_type == "subagent_ended":
+            receipt = await run_in_threadpool(
+                _PERSONA_TOOL_BROKER.correlate_native_child_end,
+                child_run_id=req.child_run_id,
+                child_session_key=req.child_session_key,
+                requester_session_key=req.requester_session_key,
+                outcome=req.outcome or "ok",
+                reason=req.reason,
+                error=req.error,
+                ended_at=req.ended_at,
+                result_id=req.result_id,
+                artifact_id=req.artifact_id,
+                checksum=req.checksum,
+                parent_run_ref=req.parent_run_ref,
+                case_ref=req.case_ref,
+                ticket_id=req.ticket_id,
+                late=req.late,
+            )
+            return JSONResponse(status_code=200, content={"status": "ok", "announce": receipt})
+        if not req.parent_run_ref.strip():
+            return JSONResponse(
+                status_code=422,
+                content={"error": "refused", "reason": "invalid_parameters", "message": "parent_run_ref is required"},
+            )
         receipt = await run_in_threadpool(
             _PERSONA_TOOL_BROKER.record_child_announce,
             req.parent_run_ref,
@@ -2856,6 +2906,11 @@ def recover_persona_child_delegations(
     case_ref: str,
 ) -> JSONResponse:
     """Durable same-case delegation recovery surviving across 1h run TTL and restarts."""
+    if not (tenant_id.strip() and persona_id.strip() and case_ref.strip()):
+        return JSONResponse(
+            status_code=422,
+            content={"status": "refused", "reason": "invalid_parameters", "message": "tenant_id, persona_id, and case_ref are required"},
+        )
     result = _PERSONA_TOOL_BROKER.recover_case_delegations(
         tenant_id=tenant_id,
         persona_id=persona_id,

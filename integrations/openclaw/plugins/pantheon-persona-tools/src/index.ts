@@ -125,9 +125,14 @@ export const GOVERNED_MCP_TOOLS = new Set<string>([
   TOOL_QUANT_DIAGNOSTICS,
 ]);
 
+const RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID = "pantheon-research-worker-gateway-mcp";
+
 const GOVERNED_MCP_SERVER_PREFIXES = [
   `${MARKET_DATA_MCP_SERVER_ID}__`,
   `${RESEARCH_AUTHORITY_MCP_SERVER_ID}__`,
+  `${RESEARCH_AUTHORITY_MCP_SERVER_ID.slice(0, 30)}__`,
+  `${RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID}__`,
+  `${RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID.slice(0, 30)}__`,
 ] as const;
 
 const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
@@ -214,12 +219,21 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "persona_mismatch",
   "tool_call_target_required",
   "forbidden_tool_target",
+  "ambiguous_tool_call_target",
+  "unauthorized_tool_namespace",
+  "conflicting_tool_call_arguments",
   "spawn_target_not_approved_research_child",
   "cross_tenant_spawn_forbidden",
   "child_depth_limit_exceeded",
   "child_concurrency_limit_exceeded",
   "child_tool_outside_intersection",
   "child_scope_intersection_empty",
+  "child_delegation_not_found",
+  "child_delegation_conflict",
+  "child_delegation_revoked",
+  "child_identity_mismatch",
+  "child_case_mismatch",
+  "child_announce_conflict",
   "data_entitlement_denied",
   "forged_identity_parameter",
   "source_gap_missing_fields",
@@ -584,6 +598,39 @@ interface HookContext {
   runId?: string;
 }
 
+interface SubagentSpawnedEvent {
+  runId?: string;
+  childSessionKey?: string;
+  agentId?: string;
+  label?: string;
+  mode?: string;
+  requester?: {
+    channel?: string;
+    accountId?: string;
+    to?: string;
+    threadId?: string | number;
+  };
+  threadRequested?: boolean;
+}
+
+interface SubagentEndedEvent {
+  targetSessionKey?: string;
+  targetKind?: string;
+  reason?: string;
+  sendFarewell?: boolean;
+  accountId?: string;
+  runId?: string;
+  endedAt?: number;
+  outcome?: string;
+  error?: string;
+}
+
+interface SubagentHookContext {
+  runId?: string;
+  childSessionKey?: string;
+  requesterSessionKey?: string;
+}
+
 interface ObservedToolRuntime {
   name: PantheonTool;
   description?: string;
@@ -624,6 +671,16 @@ export interface PluginApi {
   on(
     name: "llm_input",
     handler: (event: LlmInputEvent, ctx: LlmInputContext) => Promise<void> | void,
+    options?: { priority?: number },
+  ): void;
+  on(
+    name: "subagent_spawned",
+    handler: (event: SubagentSpawnedEvent, ctx: SubagentHookContext) => Promise<void> | void,
+    options?: { priority?: number },
+  ): void;
+  on(
+    name: "subagent_ended",
+    handler: (event: SubagentEndedEvent, ctx: SubagentHookContext) => Promise<void> | void,
     options?: { priority?: number },
   ): void;
 }
@@ -669,6 +726,10 @@ export function createPlugin(deps: PluginDeps = {}) {
   const observedPersonaSessions = new Set<string>();
   const observedPersonaAgents = new Set<string>();
   const observedPersonaSessionKeys = new Set<string>();
+  const pendingPersonaSpawns = new Map<
+    string,
+    Array<{ toolCallId: string; parentRunRef: string; at: number }>
+  >();
   const personaSessions = new Map<
     string,
     {
@@ -868,7 +929,7 @@ export function createPlugin(deps: PluginDeps = {}) {
         }
       }
 
-      async function post(path: "authorize" | "call", body: Json, timeoutMs: number): Promise<Json> {
+      async function post(path: "authorize" | "call" | "child-announce", body: Json, timeoutMs: number): Promise<Json> {
         if (!config) throw new BrokerRefused(503, "plugin_config_invalid");
         const response = await doFetch(`${config.brokerUrl}/${path}`, {
           method: "POST",
@@ -888,8 +949,62 @@ export function createPlugin(deps: PluginDeps = {}) {
         return payload;
       }
 
-      // Register llm_input before before_tool_call so legacy single-hook test doubles that capture
-      // the last api.on() callback still receive before_tool_call.
+      function pendingSpawnScopeKey(requesterSessionKey: string, childAgentId: string): string | null {
+        const cleanReq = requesterSessionKey.trim().toLowerCase();
+        const cleanChild = childAgentId.trim();
+        if (!cleanReq || !cleanChild) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanReq}|${cleanChild}`;
+      }
+
+      function rememberPendingSpawn(
+        requesterSessionKey: string,
+        childAgentId: string,
+        toolCallId: string,
+        parentRunRef: string,
+      ): void {
+        const key = pendingSpawnScopeKey(requesterSessionKey, childAgentId);
+        if (!key) return;
+        const queue = pendingPersonaSpawns.get(key) ?? [];
+        queue.push({ toolCallId, parentRunRef, at: now() });
+        while (queue.length > 8) queue.shift();
+        pendingPersonaSpawns.delete(key);
+        pendingPersonaSpawns.set(key, queue);
+        while (pendingPersonaSpawns.size > PERSONA_SESSION_CACHE_MAX) {
+          const oldest = pendingPersonaSpawns.keys().next().value;
+          if (oldest === undefined) break;
+          pendingPersonaSpawns.delete(oldest);
+        }
+      }
+
+      function consumePendingSpawn(
+        requesterSessionKey: string,
+        childAgentId: string,
+      ): { toolCallId: string; parentRunRef: string } | undefined {
+        const key = pendingSpawnScopeKey(requesterSessionKey, childAgentId);
+        if (!key) return undefined;
+        const queue = pendingPersonaSpawns.get(key);
+        if (!queue || queue.length === 0) return undefined;
+        const currentNow = now();
+        while (queue.length > 0) {
+          const item = queue.shift()!;
+          if (currentNow - item.at <= PLUGIN_RUNTIME_TTL_MS) {
+            if (queue.length === 0) pendingPersonaSpawns.delete(key);
+            return { toolCallId: item.toolCallId, parentRunRef: item.parentRunRef };
+          }
+        }
+        pendingPersonaSpawns.delete(key);
+        return undefined;
+      }
+
+      function agentIdFromSessionKey(sessionKey: string): string {
+        const clean = sessionKey.trim();
+        if (!clean.toLowerCase().startsWith("agent:")) return "";
+        const parts = clean.split(":");
+        return parts.length >= 3 ? (parts[1] ?? "").trim() : "";
+      }
+
+      // Register llm_input, subagent_spawned, and subagent_ended BEFORE before_tool_call so legacy
+      // single-hook test doubles that capture the last api.on() callback still receive before_tool_call.
       api.on(
         "llm_input",
         (event, ctx) => {
@@ -945,6 +1060,99 @@ export function createPlugin(deps: PluginDeps = {}) {
             ...(model ? { model } : {}),
             tools: observedTools,
           });
+        },
+        { priority: 100 },
+      );
+
+      api.on(
+        "subagent_spawned",
+        async (event, ctx) => {
+          if (!config) {
+            api.logger?.error?.(`${PLUGIN_ID}: subagent_spawned ignored, plugin config invalid`);
+            return;
+          }
+          const runId = typeof event?.runId === "string" && event.runId.trim()
+            ? event.runId.trim()
+            : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
+          const childSessionKey = typeof event?.childSessionKey === "string" && event.childSessionKey.trim()
+            ? event.childSessionKey.trim()
+            : (typeof ctx?.childSessionKey === "string" ? ctx.childSessionKey.trim() : "");
+          const requesterSessionKey = typeof ctx?.requesterSessionKey === "string"
+            ? ctx.requesterSessionKey.trim()
+            : "";
+          const childAgentId = typeof event?.agentId === "string" && event.agentId.trim()
+            ? event.agentId.trim()
+            : agentIdFromSessionKey(childSessionKey);
+          if (!runId || !childSessionKey || !requesterSessionKey || !childAgentId) {
+            api.logger?.warn?.(`${PLUGIN_ID}: subagent_spawned missing required host identity; ignoring`);
+            return;
+          }
+          const hint = consumePendingSpawn(requesterSessionKey, childAgentId);
+          const mode = typeof event?.mode === "string" && event.mode.trim() ? event.mode.trim().slice(0, 40) : "";
+          const label = typeof event?.label === "string" && event.label.trim() ? event.label.trim().slice(0, 200) : "";
+          const body: Json = {
+            event_type: "subagent_spawned",
+            child_run_id: runId,
+            child_session_key: childSessionKey,
+            requester_session_key: requesterSessionKey,
+            child_agent_id: childAgentId,
+            ...(hint?.toolCallId ? { spawn_tool_call_id: hint.toolCallId } : {}),
+            ...(hint?.parentRunRef ? { parent_run_ref: hint.parentRunRef } : {}),
+            ...(mode ? { mode } : {}),
+            ...(label ? { label } : {}),
+          };
+          try {
+            await post("child-announce", body, config.authorizeTimeoutMs);
+            rememberObservedPersona(childAgentId, childSessionKey);
+          } catch (error) {
+            const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+            api.logger?.warn?.(`${PLUGIN_ID}: subagent_spawned correlation refused (${reason}) for child_run_id=${runId}`);
+          }
+        },
+        { priority: 100 },
+      );
+
+      api.on(
+        "subagent_ended",
+        async (event, ctx) => {
+          if (!config) {
+            api.logger?.error?.(`${PLUGIN_ID}: subagent_ended ignored, plugin config invalid`);
+            return;
+          }
+          const runId = typeof event?.runId === "string" && event.runId.trim()
+            ? event.runId.trim()
+            : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
+          const childSessionKey = typeof event?.targetSessionKey === "string" && event.targetSessionKey.trim()
+            ? event.targetSessionKey.trim()
+            : (typeof ctx?.childSessionKey === "string" ? ctx.childSessionKey.trim() : "");
+          const requesterSessionKey = typeof ctx?.requesterSessionKey === "string"
+            ? ctx.requesterSessionKey.trim()
+            : "";
+          if (!runId || !childSessionKey || !requesterSessionKey) {
+            api.logger?.warn?.(`${PLUGIN_ID}: subagent_ended missing required host identity; ignoring`);
+            return;
+          }
+          const outcome = typeof event?.outcome === "string" && event.outcome.trim() ? event.outcome.trim().slice(0, 40) : "ok";
+          const reason = typeof event?.reason === "string" && event.reason.trim() ? event.reason.trim().slice(0, 200) : "";
+          const errorText = typeof event?.error === "string" && event.error.trim() ? event.error.trim().slice(0, 400) : "";
+          const endedAt =
+            typeof event?.endedAt === "number" && Number.isFinite(event.endedAt) ? event.endedAt : undefined;
+          const body: Json = {
+            event_type: "subagent_ended",
+            child_run_id: runId,
+            child_session_key: childSessionKey,
+            requester_session_key: requesterSessionKey,
+            outcome,
+            ...(reason ? { reason } : {}),
+            ...(errorText ? { error: errorText } : {}),
+            ...(endedAt !== undefined ? { ended_at: endedAt } : {}),
+          };
+          try {
+            await post("child-announce", body, config.authorizeTimeoutMs);
+          } catch (error) {
+            const failReason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+            api.logger?.warn?.(`${PLUGIN_ID}: subagent_ended announce refused (${failReason}) for child_run_id=${runId}`);
+          }
         },
         { priority: 100 },
       );
@@ -1067,6 +1275,21 @@ export function createPlugin(deps: PluginDeps = {}) {
                 }
                 if (!isNativeGoverned && (revokedSet.has(canonicalTool) || !allowedTools.includes(canonicalTool))) {
                   return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
+                }
+                if (tool === "sessions_spawn") {
+                  const spawnedChildAgent =
+                    typeof result["child_agent_id"] === "string" && result["child_agent_id"].trim()
+                      ? result["child_agent_id"].trim()
+                      : typeof sanitizedParams["agentId"] === "string" && sanitizedParams["agentId"].trim()
+                        ? sanitizedParams["agentId"].trim()
+                        : typeof sanitizedParams["agent_id"] === "string" && sanitizedParams["agent_id"].trim()
+                          ? sanitizedParams["agent_id"].trim()
+                          : "";
+                  const spawnedParentRef =
+                    typeof result["parent_run_ref"] === "string" ? result["parent_run_ref"].trim() : "";
+                  if (spawnedChildAgent) {
+                    rememberPendingSpawn(sessionKey, spawnedChildAgent, toolCallId, spawnedParentRef);
+                  }
                 }
                 if (isGovernedMcpTool) {
                   if (!config?.brokerToken) {
