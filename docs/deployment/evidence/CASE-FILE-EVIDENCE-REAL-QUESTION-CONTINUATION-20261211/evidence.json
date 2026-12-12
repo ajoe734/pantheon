@@ -16,5 +16,13 @@
     "services/persona/test_meeting_triggers.py::test_evidence_question_body_carries_only_explicit_question": "only explicit question carried, bounded",
     "existing no_question and generated-topic tests": "still pass",
     "run": "291 passed (test_meeting_triggers.py + test_persona_meetings.py)"
+  },
+  "runtime_budget": {
+    "writer": "existing persona_meeting upsert in consult_lifecycle_events.jsonl (convene_persona_meeting -> store.put_meeting); no new writer, job, emitter or cadence",
+    "cadence_and_count": "event-driven by existing MeetingTriggers only: max_meetings_per_persona_per_week=3 and max_meetings_per_cycle=3; hosted scale 3 enrolled trading personas => <= 9 meetings/week (~1.3/day), per docs/operations/storage-manifest.json (persona_meeting writer). Field is written only when a consult_request carries an explicit string question; at most one value per meeting, copied into each full-snapshot upsert of that meeting (~4-6 per meeting)",
+    "size": "metadata.evidence_question <= 500 characters after whitespace normalisation. Worst case measured with json.dumps(ensure_ascii=False) of 500 three-byte CJK characters: 1539 bytes including key and wrapper (~1.5 KB); ASCII ~0.55 KB",
+    "growth_per_day": "worst case 100% of meetings carry a maximal CJK question: 1.3 meetings/day x ~6 upserts x ~1.5 KB = ~12 KB/day (~9 meetings/week x 6 x 1.5 KB = ~81 KB/week); typical ASCII/short question is a few KB/day. Against the manifest's ~90-320 KB/day base meeting lifecycle this is <= ~4-13% incremental",
+    "cap": "per-value 500 chars and the existing meeting-count caps above. Honest gap: no whole-writer byte/row cap exists in code for consult_lifecycle_events.jsonl (manifest bound_status=unreviewed, RC3 WP3.1); this task does not add one",
+    "cleanup": "none added; existing append-only journal retention/compaction remains open under RC3 WP3.1 and covers this field unchanged. Unchanged retries write 0 new events. Storage manifest entry for the writer is unchanged (no new writer registered; field growth recorded here)"
   }
 }
