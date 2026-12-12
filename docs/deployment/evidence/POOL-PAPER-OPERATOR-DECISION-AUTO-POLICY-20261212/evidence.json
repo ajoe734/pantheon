@@ -1,0 +1,91 @@
+{
+  "task_id": "POOL-PAPER-OPERATOR-DECISION-AUTO-POLICY-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register": "RC2 persona-loop / Pool envelope publication has no operator path",
+  "policy": {
+    "date": "2026-12-12",
+    "mode": "paper_auto_policy",
+    "actor": "paper-pool-operator-policy-2026-12-12",
+    "transition": "On the ordinary proposal POST from the authenticated pool cycle, Evolution creates an approved flag or settles an identical proposed flag using its stored snapshot. GET remains read-only. A 409 requires a fresh read of the bound record.",
+    "scope": "is_paper_operator_decision_scope requires flag_for_review, persona-svc, evolution_controller, operator_required and paper_only both boolean true, trial_admission or pool_envelope_publication, and unset or paper stage. The service also verifies the target persona, tenant and pool publisher principal. No governance approval ID or execution permission is issued.",
+    "single_active": "Policy-approved flags have no execution phase and release the active target slot. A second escalation for the same persona can proceed. Ordinary decisions keep their existing active rule.",
+    "safety": "Scope refusal, cross-tenant or wrong principal, stale snapshot, mismatched consultation or candidate, invalid memo binding, prior human decision, supersession and replay are covered. The existing one-step route remains available. The pool owner independently reads the trial decision by ID and retains admission checks. No changes to paper orders, drawdown removal, live gates or delivery workflows.",
+    "cycle": "The approved branch carries the original reason, request and optional memo into the receipt and Learn feedback. The trial owner request carries only the decision ID as authorization. Only a policy publication requests synchronous confirmation. A dispatched receipt without a confirmed binding remains unconfirmed."
+  },
+  "wiring": {
+    "new_route": false,
+    "new_principal_or_permission": false,
+    "compose": "docker-compose.yml service persona uses EVOLUTION_API_URL, EVOLUTION_AUTH_TOKEN or EVOLUTION_AUTH_TOKEN_FILE and PERSONA_POOL_PUBLISH_BFF_TOKEN_FILE.",
+    "issuance": "scripts/issue_dev_paper_principals.py issues PERSONA_POOL_PUBLISH_BFF_TOKEN for persona-pool-cycle with persona_pool_publisher. Evolution reuses X-Pool-Publication-Authorization and the strict BFF publish-history GET already used for supersession. The shared Evolution tenant bearer alone cannot request the policy.",
+    "verification": "Local HTTP boundary tests cover token rotation, strict subject, role, persona, tenant, actual persona proposal serialization and Evolution response. Hosted checks are reserved for the coordinator."
+  },
+  "runtime_budget": {
+    "schedule": "Existing weekday cycle, three hosted trading personas. At most one admission and one publication escalation per persona per cycle, normally 0 to 6 per trading day, fewer than 10. No scheduler, queue, table, file or writer added.",
+    "growth": "At most one review step per deterministic decision. Local json.dumps samples using request and memo IDs derived from the consultation measured 404 bytes for trial and 414 for publication, about 2.5 KB per day for six steps. Replays add zero steps. Existing pool_outcome Learn requests measured 799 and 915 bytes respectively, about 5.2 KB per six feedback payloads before storage overhead. These are sample sizes, not byte limits.",
+    "reads": "Per escalation one existing decision GET, at most one proposal POST and one BFF history GET to authenticate it, plus one decision GET on conflict. The pool owner rereads a trial approval independently. Policy publication requests the existing synchronous owner path, with up to three binding snapshots for the new version including confirmation, plus at most one if an older dispatch is confirmed first. Ordinary deferred publication is unchanged.",
+    "retention": "The existing evolution.decisions record holds the step. Cycle receipts and Learn use existing packet and memory owners. No independent retained objects or cleanup job. Per-decision growth stops after one step. Global caps and cleanup for the existing owner stores remain unverified under RC3 in docs/operations/storage-manifest.json."
+  },
+  "hosted_acceptance": {
+    "owner": "coordinator",
+    "verified": false,
+    "probe": "acceptance/probes/persona-pool-refill",
+    "when": "First weekday pool cycle served by a release containing the reviewed head.",
+    "expected": "Check the packet publication is published for the correct version, and the Evolution journal and decision detail have one approved policy step with reason, request and memo when present. A successful generic refill verdict alone is insufficient. Inspect both IDs explicitly.",
+    "pending_publications": {
+      "青禾": "pool-publication-op-c171b74b29ddc91bb1f85602",
+      "澄川": "pool-publication-op-ec24ae8e6c1a6ceca49f06d4"
+    }
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q -p no:cacheprovider services/evolution/tests/test_paper_operator_decision_auto_policy.py services/persona/test_pool_autonomy_cycle.py services/persona/test_pool_publish_port.py acceptance/test_persona_pool_refill_day.py --disable-warnings --tb=short",
+      "result": "137 passed after rebase",
+      "exit": 0
+    },
+    {
+      "command": "COMPOSE_PROFILES=core .venv-persona-ci/bin/python3 -m pytest -q -p no:cacheprovider services/persona --disable-warnings --tb=short -rs",
+      "environment": "Python 3.12, isolated misc service dependencies from requirements.txt, services/evolution/requirements.txt and services/policy-learning/requirements.txt with separate temporary data directories, following branch-ci. No deselection. This dependency set omits optional vectorbt, numpy and pyarrow.",
+      "result": "902 passed, 23 skipped including the optional vectorbt test documented below",
+      "exit": 0
+    },
+    {
+      "command": ".venv-research/bin/python3 -m pytest -q -p no:cacheprovider -n 4 --dist=loadfile services/research --disable-warnings --tb=short",
+      "environment": "Python 3.12. Checkout-scoped provision with the Research CI requirements for root, QuantLib and MLflow, followed by vectorbt, statsmodels 0.15.0, ruptures 1.1.10 and pytest-xdist 3.6.1. uv pip check passed. No deselection.",
+      "result": "1556 passed, 117 skipped, 10 subtests passed",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q -p no:cacheprovider services/evolution --disable-warnings --tb=short",
+      "result": "730 passed, 3 skipped, 18 subtests passed",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q -p no:cacheprovider acceptance/test_persona_pool_refill_day.py services/control-plane/governance/test_evolution_decision.py services/control-plane/persona/test_persona_strategy_pool.py services/control-plane/bff/test_persona_pool_publisher.py services/control-plane/bff/tests/test_persona_pool_publish_route.py services/control-plane/bff/tests/test_paper_operator_decision_one_step.py --disable-warnings --tb=short",
+      "result": "223 passed",
+      "exit": 0
+    },
+    {
+      "command": "COMPOSE_PROFILES=core .venv-pantheon/bin/python -m pytest -q -p no:cacheprovider -n 2 --dist=loadfile services/persona --disable-warnings --tb=short",
+      "result": "922 passed, 2 skipped, 1 failure in test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe with optional vectorbt installed. Also reproduced in a single process.",
+      "exit": 1
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/research --disable-warnings --tb=short",
+      "result": "Incomplete preliminary run in the worker environment without MLflow. Timeout after 1100 seconds. Excluded from passing evidence.",
+      "exit": 124
+    }
+  ],
+  "residual_findings": [
+    {
+      "owner": "Persona tool chain R2 / PERSONA-TOOL-R2-OWNER-VERIFIED-AUTHORITY-20261208 and P3-A",
+      "finding": "The optional vectorbt E2E in services/persona/test_tool_usage_measurements.py grants backtest.run read_only but asserts 200 for formal_experiment at line 929. services/openclaw-gateway-adapter/persona_tool_broker.py requires draft_write for durable experiments and returns 403 read_only_violation. Both files match origin/dev. The owning chain should align the fixture with owner-verified experiment authority. This change preserves the refusal."
+    },
+    {
+      "owner": "Development tooling / Python provisioning",
+      "finding": "scripts/dev/provision_python_distribution.py --venv-dir .venv-research failed its foreign-cwd check with FileNotFoundError for the relative interpreter path. An absolute --venv-dir worked."
+    }
+  ],
+  "base_refresh": "Rebased onto dev 50854badddf0c9660f7665ca4cffd1c5bf48a52f. Only the problem register advanced. git patch-id --stable before and after returned ece3aa18034d6bee12b4870db08bed053ca3cebf for the source and tests.",
+  "validation_notes": "The initial Evolution run exposed a test module identity difference and a later run exposed conflict precedence in the delivery inbox. Fixed both and reran the full suite. The separate worker-environment Persona failure and incomplete Research batch are not counted as passing."
+}
