@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-OWNER-RECOVERY-REVIEWER-READINESS-20261213",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC4 WP4.3 lost-lease recovery and cross-family review (problem-register.md, #7681, #7697, #7965)",
+  "source_base": "577e522d3c28f55b2ab4881905ac3d3b0c65c619",
+  "scope": {
+    "production": ".orchestrator/supervisor.py::worker_recovery_assignment_pair",
+    "tests": ".orchestrator/test_shared_quota_config.py",
+    "isolation": "No changes to #8859 files, configuration, alpha source, deployed runtimes or live queue. Temporary TaskStore and local Git remote only."
+  },
+  "delivery": "Source for independent review. Approval, integration, controlled runtime promotion and observation of live recovery remain separate.",
+  "live_instance": {
+    "task": "RC3-ALPHA-REPLICATION-TICK-MEMORY-20261212",
+    "runtime": "8904f35590801425004d3c9295972b13a7b49798",
+    "redacted_replay_sha256": "d2d2ca1f58f0962f5113cd1fdc83fb2903049eb8ccbb50ab62f8406706a575f8",
+    "observation": "Pending Claude2 owner receipt. Both Claude and both Antigravity lanes at terminal quota. Codex2 unavailable. Two active workers. Codex admission succeeded with a deferred Claude2 reviewer while normal recovery found no pair.",
+    "reconstruction": "Source topology with synthetic task and incumbent Codex reviewer, two of four Codex slots occupied, separate accounts, relative reset times and missing backup health. The normal graph orders Claude before Claude2. The restricted graph also proves Codex with Claude2."
+  },
+  "implementation": [
+    "After ordinary ready pairs and incumbent retry, a terminal owner of in_progress source work may be replaced without live reviewer health. Explicit recovery holds, execution resources and hosted tracks exclude this fallback.",
+    "The existing planner intersects configured reviewer choices with deliverable endpoints, nonzero account limits and known different families. Owner health and capacity admission remain mandatory. No new exception or review authority.",
+    "The same fenced receipt, reassignment audit and dispatch queue carry the replacement to review. No additional dispatcher or persistence."
+  ],
+  "verification": {
+    "red": {
+      "base": "577e522d3",
+      "test_anchor": "b2a36a25d",
+      "command": "timeout 60 .venv-pantheon/bin/python -m pytest -q .orchestrator/test_shared_quota_config.py -k lost_owner --tb=short",
+      "exit": 1,
+      "result": "Expected reassigned, observed pending. A subsequent zero-account-limit negative also failed on the first implementation and passed with the account guard."
+    },
+    "green": {
+      "source_blobs": {
+        ".orchestrator/supervisor.py": "2deca5dc073cc79c56e3989f8b8083182f59446c",
+        ".orchestrator/test_shared_quota_config.py": "6be3ec8672bd12f8f036e56319c917cb2dd27d47"
+      },
+      "batches": [
+        {
+          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_supervisor.py .orchestrator/test_shared_quota_config.py -k 'DurableWorkerRecoveryTests or AccountHealthAndRecoveryContractTests or ManualReviewerRecoveryExceptionTests or ReviewIndependenceExceptionEvidenceTests or ShippedReviewerFallbackPolicyTests or SharedQuotaConfigTests or DurableQueueContractTests or SharedPlannerContractTests or ReviewOnlyAgentTests or ClaudeQuotaResetEnvelopeTests or ReviewDecisionIntentLeaseRecoveryTests or CanonicalReassignmentGovernanceTests or LostLeaseWorktreeRecoveryEligibilityTests or ExecutionResourceAdmissionTests'",
+          "exit": 0,
+          "passed": 207,
+          "subtests_passed": 112
+        },
+        {
+          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short scripts/test_ai_status.py -k 'handoff and trailer or prior_owner or reviewer_reassignment or reassignment_before_commit'",
+          "exit": 0,
+          "passed": 29,
+          "subtests_passed": 5
+        },
+        {
+          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_supervisor.py -k 'ReassignmentLaunchAdmissionRaceTests or test_two_process_ordering or test_boot_reconciliation_routes_explicit_hold or test_exact_head_and_worker_lease_recovery_regression or test_zero_fleet_assignment_refresh_targets_covers_pending_recovery_fallback or test_crash_retry_window_outbox or test_real_runner_queue_receipt_restart_and_dispatch_flow'",
+          "exit": 0,
+          "passed": 15,
+          "subtests_passed": 0
+        }
+      ]
+    },
+    "observations": [
+      "Generation 1 fenced at 2, one assignment and queue event at 3, replacement materialized on reconciliation. No review exception.",
+      "Local Git pushes exercise old and changed heads. Former owner handoff, obsolete reviewer trailer and missing prior-owner audit were rejected. The new owner and reviewer trailers with the real reassignment event passed. External PR preflight and activity I/O were simulated.",
+      "Review remained unapproved. Quota and elapsed reset without a probe yielded no dispatch. A fresh synthetic live probe allowed one review request for the changed head through process_queue with worker launch mocked.",
+      "Negative coverage includes unavailable or saturated owners, stale health, explicit holds, Human/Ops review, missing, disabled and same-family choices. Later ready pairs win. Existing reviewer-only, audited exception, exact approval, queue and race tests passed."
+    ]
+  },
+  "runtime_budget": {
+    "added_jobs": 0,
+    "added_writers": 0,
+    "added_bytes_per_day": 0,
+    "cleanup": "Existing receipt and queue retention unchanged."
+  },
+  "residual_findings": [],
+  "follow_up": "RC4 WP4.3 requires controlled promotion after merge and a separate live dispatch receipt. No direct handoff defect remained in the isolated changed-head case."
+}
