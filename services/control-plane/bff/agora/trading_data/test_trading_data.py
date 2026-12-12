@@ -411,3 +411,60 @@ def test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffec
     finally:
         adapter.close()
         ex.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["task_cancel", "client_disconnect"])
+@pytest.mark.parametrize("window", ["inspect_ast_and_cost", "try_acquire_queue"])
+def test_v2_http_cancel_before_executor_registration_does_not_wedge(window, mode, monkeypatch):
+    """A token cancelled before ``execute`` registers its callback must not self-deadlock."""
+    from . import factor_executor
+    from .test_factor_series import Data, Rules
+    case = _case()
+    app, svc = _asgi_app(Rules(case), Data())
+    adapter = svc.registry.get("factor_series")
+    ex = adapter.executor
+    target = factor_executor if window == "inspect_ast_and_cost" else ex._fairness
+    inner = getattr(target, window)
+    entered, release = threading.Event(), threading.Event()
+
+    def held(*a, **kw):
+        out = inner(*a, **kw)
+        entered.set()
+        release.wait(10)
+        return out
+
+    monkeypatch.setattr(target, window, held)
+    body = _factor_body(case)
+
+    async def run():
+        disc = asyncio.Event()
+        task = asyncio.ensure_future(_asgi_post(app, body, disconnect=disc))
+        await _wait_for(entered.is_set)
+        if mode == "task_cancel":
+            task.cancel()
+        else:
+            disc.set()
+        await asyncio.sleep(0.05)
+        release.set()
+        done, _ = await asyncio.wait([task], timeout=5)
+        if not done:
+            ex._lock.release()  # unwedge the self-deadlocked worker so the test can fail
+            await asyncio.wait([task], timeout=5)
+            pytest.fail("request wedged holding the executor admission lock")
+        assert task.cancelled() == (mode == "task_cancel")
+        assert _no_leaked_tasks() == []
+        stats = ex.stats()
+        assert (stats["queued_count"], stats["queued_bytes"], stats["in_flight_count"]) == (0, 0, 0)
+        fair = ex._fairness
+        assert not (fair._tenant_queued or fair._user_queued or fair._tenant_queued_cost
+                    or fair._user_queued_cost or fair._tenant_in_flight or fair._user_in_flight)
+        assert len(adapter._cache) == 0
+        monkeypatch.undo()
+        st, d = await _asgi_post(app, body)
+        assert st == 200 and d["data"]["status"] == "ok", d
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        adapter.close()

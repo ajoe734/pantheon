@@ -1,42 +1,44 @@
 {
   "task_id": "AGORA-VIZ-R2-DATA-V2-HTTP-CANCEL-20261212",
-  "base": "48d262526 (origin/dev, merged); first delivery based on 9d37dcf7d",
+  "base": "a96fe48e94d1df5e173f9e08cf5bdddfe5e02939 (origin/dev at refresh, merged into head); earlier deliveries: 9d37dcf7d, 48d262526, 009901f35 (reviewed)",
   "delivery_state": "local change only; not merged, not deployed, not accepted",
-  "change": "POST /bff/agora/trading-data/query is async. The whole former sync handler (identity, role, scope, validation, dispatch) runs in the request threadpool via run_in_threadpool in one copied context, so JWKS/OIDC urlopen no longer blocks the event loop and contextvars/roles/scope are preserved. One CancellationToken is passed TradingDataService -> WidgetAdapterRegistry -> FactorSeriesWidgetAdapter (supports_cancel only). A watcher awaits request.receive() after the body is read and cancels the token on http.disconnect immediately (no polling); ASGI task cancellation cancels the same token and awaits the work. The watcher is always cancelled and awaited in finally. No new executor, writer, job, table, queue or dependency.",
+  "change": "POST /bff/agora/trading-data/query is async. The whole former sync handler (identity, role, scope, validation, dispatch) runs in the request threadpool via run_in_threadpool in one copied context, so JWKS/OIDC urlopen no longer blocks the event loop and contextvars/roles/scope are preserved. One CancellationToken is passed TradingDataService -> WidgetAdapterRegistry -> FactorSeriesWidgetAdapter (supports_cancel only). A watcher awaits request.receive() after the body is read and cancels the token on http.disconnect immediately (no polling); ASGI task cancellation cancels the same token and awaits the work. The watcher is always cancelled and awaited in finally. No new executor, writer, job, table, queue or dependency. Round 4 fix: the request token is a CancellationToken subclass whose on_cancel never calls back on the registering thread. BoundedFactorExecutor.execute registers its notify callback inside `with self._cond` (non-reentrant Lock); the base class runs the callback immediately on an already-cancelled token, retaking that lock and wedging the shared executor permanently. Executor waiters check `cancelled` before blocking, so a skipped callback loses nothing. factor_executor.py is not in task artifacts and is unchanged; the latent defect remains for direct callers there (see residual_findings).",
   "tests": [
     {
-      "cmd": "python -m pytest -q services/control-plane/bff/agora/trading_data",
-      "result": "81 passed, 0 failed, 0 skipped (3 consecutive runs)"
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 /tmp/agy2venv/bin/python -m pytest -q -p no:cacheprovider services/control-plane/bff/agora/trading_data",
+      "result": "85 passed, 0 failed, 0 skipped (62s)"
     },
     {
-      "cmd": "python -m pytest -q services/control-plane/bff/agora",
-      "result": "head: 602 passed, 7 failed, 50 skipped; origin/dev 48d262526 (git archive): 597 passed, 7 failed, 50 skipped; same 7 failures, new tests add 5 passed"
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 /tmp/agy2venv/bin/python -m pytest -q -p no:cacheprovider services/control-plane/bff/agora (head, 580s timeout, finished in 305s)",
+      "result": "606 passed, 7 failed, 50 skipped"
     },
     {
-      "cmd": "the 3 files with the 7 failures, base and head, also with PANTHEON_* env unset",
-      "result": "7 failed, 47 passed, 1 skipped each; reviewer environment did not reproduce them (reviewer: 604 / 607 passed, 50 skipped), so this is an environment difference, left untouched per task scope"
+      "cmd": "same command on git archive a96fe48e9 (base)",
+      "result": "597 passed, 7 failed, 50 skipped, 236s; identical 7 failures; head adds 9 passed (new tests)"
     },
     {
-      "cmd": "new test_trading_data.py copied onto git archive of 9d37dcf7d (negative control)",
-      "result": "3 failed (both held-provider modes, active child), 8 passed"
+      "cmd": "7 failures: interaction/test_worker.py::test_idle_tick_truth_is_admitted_by_loop_inventory, strategy_workshop/test_reconstruction.py (5), test_reconstruction_worker.py (1)",
+      "result": "fail identically on base and head in this worker environment; reviewer environment did not reproduce them; out of scope, untouched"
     },
     {
-      "cmd": "new test_trading_data.py copied onto git archive of 35155f8eb",
-      "result": "2 failed: client_disconnect (5ms release), identity off event loop"
+      "cmd": "negative control: git archive <rev>, copy head test_trading_data.py over, pytest -q -p no:cacheprovider services/control-plane/bff/agora/trading_data/test_trading_data.py",
+      "result": "009901f35: 4 failed (all before_executor_registration cases), 11 passed. a96fe48e9: 6 failed, 9 passed. 9d37dcf7d: 6 failed, 9 passed. 35155f8eb: the 4 wedge tests hang (timeout exit 124, not counted); with -k 'not before_executor': 2 failed (client_disconnect 5ms release, identity off event loop), 9 passed"
     }
   ],
   "new_regressions": [
     "test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[none|task_cancel|client_disconnect]",
     "test_v2_http_identity_verification_runs_off_the_event_loop_in_request_context",
-    "test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffected"
+    "test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffected",
+    "test_v2_http_cancel_before_executor_registration_does_not_wedge[inspect_ast_and_cost|try_acquire_queue x task_cancel|client_disconnect] (4 cases)"
   ],
-  "coverage": "Real ASGI app. Warm-up under another cutoff, then default-cutoff request held in get_inputs, cancel/disconnect, release after 5ms, and BEFORE any retry assert executor.execute and _cache_put spies saw 0 calls and the cache is unchanged, no leaked tasks; the 'none' control proves the spies see execute+_cache_put. Retry then returns 200 ok and computes once. Active child: a busy worker PID is confirmed alive before cancel; after cancel in_flight 1->0, cancelled_count==1, PID in reaped list, returncode set, os.waitpid raises ChildProcessError, cache empty, next request admitted, external executor shut down. Identity: blocking extract_identity completes only after the event loop runs a timer, and its contextvar reaches the provider thread. Legacy validation (INVALID_REQUEST, data_source_id without v2 -> 422) unchanged. Provider deadline (2s) is the existing executor bound, unchanged.",
-  "negative_control": "see tests: base 9d37dcf7d fails 3, 35155f8eb fails 2 of the new tests",
+  "coverage": "Real ASGI app. Warm-up under another cutoff, then default-cutoff request held in get_inputs, cancel/disconnect, release after 5ms, and BEFORE any retry assert executor.execute and _cache_put spies saw 0 calls and the cache is unchanged, no leaked tasks; the 'none' control proves the spies see execute+_cache_put. Retry then returns 200 ok and computes once. Active child: a busy worker PID is confirmed alive before cancel; after cancel in_flight 1->0, cancelled_count==1, PID in reaped list, returncode set, os.waitpid raises ChildProcessError, cache empty, next request admitted, external executor shut down. Identity: blocking extract_identity completes only after the event loop runs a timer, and its contextvar reaches the provider thread. Legacy validation (INVALID_REQUEST, data_source_id without v2 -> 422) unchanged. Provider deadline (2s) is the existing executor bound, unchanged. Wedge window: real ASGI POST; inspect_ast_and_cost (before execute reaches admission) or fairness.try_acquire_queue (success returned, queue slot held) is held in the request thread, then task.cancel() or http.disconnect, 50ms wait, release. Asserts the request exits within 5s (on timeout the test frees the lock and fails), queued_count/queued_bytes/in_flight 0, fairness tenant/user queued, queued cost and in-flight maps empty, cache empty, no leaked asyncio tasks (watcher reaped), then the next request returns 200 ok.",
+  "negative_control": "009901f35 fails the 4 new wedge cases, a96fe48e9 and 9d37dcf7d fail 6, 35155f8eb fails 2 of the other new tests; see tests",
   "runtime_budget": "no new persistent writer; factor result cache and executor limits unchanged; one asyncio watcher per request, event driven, cancelled and awaited at request end; request threadpool use matches the former sync route",
   "legacy_cleanup": "none replaced; unversioned reader retained and now receives the same token",
   "residual_findings": [
-    "7 failures in interaction/test_worker.py::test_idle_tick_truth_is_admitted_by_loop_inventory, strategy_workshop/test_reconstruction.py (5), strategy_workshop/test_reconstruction_worker.py (1) reproduce on base in this worker environment only; out of scope.",
-    "Executor permit release after cancellation is asynchronous (polled in tests)."
+    "7 failures (interaction idle tick 1, reconstruction 6) reproduce on base and head in this worker environment only; out of scope.",
+    "Executor permit release after cancellation is asynchronous (polled in tests).",
+    "Latent defect outside task artifacts: factor_executor.py execute() calls cancel_token.on_cancel(self._notify_cond) while holding self._cond (a non-reentrant Lock); a base CancellationToken already cancelled at that point (e.g. execute_async cancelled early, or direct adapter callers) self-deadlocks the executor. Suggested owner fix: register the callback before `with self._cond`, or make on_cancel never run the callback inline. Not changed here; the HTTP path is protected by the token subclass."
   ],
   "hosted": "not claimed; hosted readback belongs to AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
   "environment": "Python 3.12.3, FastAPI 0.168.0, Starlette 1.10.0, pytest 9.2.0 (venv /tmp/agy2venv); PYTHONDONTWRITEBYTECODE=1, -p no:cacheprovider"

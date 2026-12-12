@@ -16,6 +16,21 @@ from .models import WidgetDataQueryRequest, WidgetDataQueryRequestV2, WidgetData
 from .service import DataV2RequestError, TradingDataService
 
 
+class _RequestCancellationToken(CancellationToken):
+    """``on_cancel`` never calls back on the registering thread.
+
+    ``BoundedFactorExecutor.execute`` registers its wake-up callback while holding its
+    non-reentrant admission lock, so the base class's run-now on an already cancelled
+    token retakes that lock and wedges the shared executor. Both executor waiters check
+    ``cancelled`` before blocking, so a skipped callback loses nothing.
+    """
+
+    def on_cancel(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            if not self.cancelled:
+                self._callbacks.append(callback)
+
+
 async def _run_cancellable(request: Request, fn: Callable[[CancellationToken], Any]) -> Any:
     """Run the sync handler in the request threadpool under one CancellationToken.
 
@@ -23,7 +38,7 @@ async def _run_cancellable(request: Request, fn: Callable[[CancellationToken], A
     bounded Factor executor honours. The body is already consumed, so the watcher waits on
     ``receive`` for ``http.disconnect``; it is always reaped on exit.
     """
-    token = CancellationToken()
+    token = _RequestCancellationToken()
 
     async def _watch() -> None:
         while (await request.receive())["type"] != "http.disconnect":
