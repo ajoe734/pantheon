@@ -8,7 +8,9 @@ tooling gates *and* product smoke instead of skipping one.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -295,6 +297,40 @@ class BranchCiGateSelectionTests(unittest.TestCase):
 
     def test_all_three_named_steps_present(self) -> None:
         self.assertEqual(set(self.conditions), set(STEP_NAMES))
+
+    def test_boundary_step_reads_large_classifications_without_exec_limits(self) -> None:
+        step = next(s for s in self.smoke_steps if s.get("id") == "boundary")
+        tooling = [f"scripts/git/test_promotion_{i}.py" for i in range(1200)]
+        product = [f"services/consultation/tests/test_panel_{i}.py" for i in range(1200)]
+        mixed = tooling + product + [".github/workflows/branch-ci.yml"]
+        fields = ("tooling_only", "development_tooling_touched", "product_touched", "delivery_touched")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Replay real classifier output without depending on the checkout's Git history.
+            classifier = Path(tmp, "scripts", "component_boundary.py")
+            classifier.parent.mkdir()
+            classifier.write_text("import sys\nsys.stdout.write(sys.stdin.read())\n", encoding="utf-8")
+            output = Path(tmp, "outputs")
+            for paths in (tooling, product, mixed):
+                with self.subTest(first_path=paths[0], path_count=len(paths)):
+                    classification = component_boundary.classify_paths(self.manifest, paths)
+                    payload = json.dumps(classification, sort_keys=True)
+                    self.assertGreater(len(payload.encode()), 128 * 1024)
+                    output.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", step["run"]],
+                        cwd=tmp,
+                        env=dict(os.environ, BASE_SHA="", HEAD_SHA="HEAD",
+                                 RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output)),
+                        input=payload + "\n",
+                        text=True,
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        output.read_text(encoding="utf-8").splitlines(),
+                        [f"{field}={str(classification[field]).lower()}" for field in fields],
+                    )
 
     def test_mixed_tooling_and_product_diff_selects_both_tooling_gates_and_product_smoke(
         self,
