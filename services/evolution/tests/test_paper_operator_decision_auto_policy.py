@@ -4,11 +4,11 @@ import json
 import urllib.request
 
 import pytest
+from services.persona import pool_autonomy_cycle as cycle
 
 from services.evolution.tests.test_paper_operator_decision_one_step import (
     TENANT, _proposal_payload, client, evo_main,
 )
-from evolution_decision import PaperOperatorScopeError
 
 PATH = "/api/evolution/proposals"
 HEADERS = {"X-Pool-Publication-Authorization": "Bearer pool-test"}
@@ -90,7 +90,7 @@ def test_scope_refusal_keeps_governance(client, pool_actor, overrides):
     assert response.status_code == 201, response.text
     assert response.json()["decision_state"] == "proposed"
     decision = evo_main.store.get(body["decision_id"])
-    with pytest.raises(PaperOperatorScopeError):
+    with pytest.raises(evo_main.PaperOperatorScopeError):
         decision.apply_paper_operator_policy(actor_tenant_id=TENANT)
     assert not decision.review_chain
     decision.decision_state = "approved"
@@ -155,3 +155,47 @@ def test_policy_marker_alone_cannot_bypass_validation(client, pool_actor, key, v
     assert decision.validate() == []
     setattr(decision.review_chain[0], key, value)
     assert any("invalid paper auto policy approval" in error for error in decision.validate())
+
+
+def test_persona_port_replays_old_publication_then_submits_trial_for_same_persona(client, pool_actor, monkeypatch):
+    from urllib.error import HTTPError
+    from urllib.parse import urlsplit
+    from services.persona.pool_publish_port import envelope_publication_requirement
+    from services.persona.consult_triggers import trial_admission_requirement
+
+    persona = {"tenant_id": TENANT, "persona_id": pool_actor["persona_id"]}
+    pool = {**persona, "pool_version": 7, "members": []}
+    ports = cycle.HttpPoolCyclePorts(env={"EVOLUTION_AUTH_TOKEN": "tenant-test",
+                                          "PERSONA_POOL_PUBLISH_BFF_TOKEN": "pool-test"})
+    legacy = True
+
+    def evolution(request, timeout):
+        path = urlsplit(request.full_url).path
+        headers = {"Content-Type": request.get_header("Content-type")}
+        if request.get_method() == "POST" and not legacy:
+            headers["X-Pool-Publication-Authorization"] = request.get_header("X-pool-publication-authorization")
+        result = client.request(request.get_method(), path, content=request.data, headers=headers)
+        if result.status_code >= 400:
+            raise HTTPError(path, result.status_code, result.text, {}, None)
+        return io.StringIO(result.text)
+
+    monkeypatch.setattr(cycle, "urlopen", evolution)
+    requirement = envelope_publication_requirement(TENANT, persona["persona_id"], pool, 7)
+    consult = {"decision_id": requirement.decision_id, "request_id": "rq-7", "pool_version": 7,
+               "reason": "consultation_dead_lettered_retries_exhausted"}
+    original = ports.queue_publication_operator_decision(persona, pool, consult)
+    assert original["decision_state"] == "proposed"
+    legacy = False
+    assert ports.publication_operator_decision(persona, consult) == original
+    approved = ports.queue_publication_operator_decision(persona, {**pool, "pool_version": 8}, consult)
+    assert approved["decision_id"] == original["decision_id"] and approved["decision_state"] == "approved"
+    assert approved["target_version"] == "7" and "rq-7" in approved["note"]
+    # A second submit gets a 409 and must re-read the bound winner.
+    assert ports.queue_publication_operator_decision(persona, pool, consult) == approved
+    candidate = {"artifact_ref": "trial", "checksum": "ck"}
+    trial = trial_admission_requirement(TENANT, persona["persona_id"], "trial", "ck", 7)
+    admission = {"decision_id": trial.decision_id, "request_id": "rq-8", "memo_id": "memo-8",
+                 "reason": "risk_persona_requires_operator", "pool_version": 7}
+    result = ports.queue_operator_decision(persona, pool, candidate, admission)
+    assert result["decision_state"] == "approved" and "memo-8" in result["note"]
+    assert ports.trial_admission_operator_decision(persona, candidate, admission) == result

@@ -1756,20 +1756,17 @@ def _propose_internal(
     # lock with delivery admission, so omitting delivery_event is not a bypass
     # around replay ownership or an opportunity to reset review state.
     if delivery is None:
-        policy = False
-        candidate = None
-        if pool_request is not None:
-            candidate = _build_proposed_decision(
-                body, require_local_postmortem=True, persona_id_override=persona_id_override,
-            )
-            if candidate.is_paper_operator_decision():
-                if (candidate.target_type != EvolutionTargetType.PERSONA
-                        or not candidate.persona_id or candidate.persona_id != candidate.target_id):
-                    raise HTTPException(status_code=403, detail="paper_policy_persona_mismatch")
-                # The shared Evolution bearer alone cannot identify the pool cycle.
-                # Authenticate before locking the inbox or reading the stored proposal.
-                _pool_publication_history(pool_request, candidate.tenant_id, candidate.persona_id)
-                policy = True
+        candidate = _build_proposed_decision(
+            body, require_local_postmortem=True, persona_id_override=persona_id_override,
+        )
+        policy = pool_request is not None and candidate.is_paper_operator_decision()
+        if policy:
+            if (candidate.target_type != EvolutionTargetType.PERSONA
+                    or not candidate.persona_id or candidate.persona_id != candidate.target_id):
+                raise HTTPException(status_code=403, detail="paper_policy_persona_mismatch")
+            # The shared Evolution bearer alone cannot identify the pool cycle.
+            # Authenticate before locking the inbox or reading the stored proposal.
+            _pool_publication_history(pool_request, candidate.tenant_id, candidate.persona_id)
         with proposal_inbox.locked():
             if proposal_inbox.for_decision_unlocked(body.decision_id):
                 raise _delivery_conflict(
@@ -1784,10 +1781,6 @@ def _propose_internal(
                 # creation time and snapshot so a racing operator always fences us.
                 candidate = existing
                 response.status_code = 200
-            if candidate is None:
-                candidate = _build_proposed_decision(
-                    body, require_local_postmortem=True, persona_id_override=persona_id_override,
-                )
             if policy:
                 try:
                     candidate.apply_paper_operator_policy(actor_tenant_id=candidate.tenant_id)
@@ -2616,6 +2609,7 @@ def _pool_publication_history(request: Request, tenant_id: str, persona_id: str)
     from urllib.error import HTTPError, URLError
     from urllib.parse import quote
     from urllib.request import Request as OwnerRequest, urlopen
+
     credential = request.headers.get("x-pool-publication-authorization", "")
     if not credential.startswith("Bearer ") or not credential[7:].strip():
         raise HTTPException(status_code=403, detail="pool_publication_service_authority_required")

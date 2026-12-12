@@ -341,7 +341,12 @@ class PoolAutonomyCycle:
                 return {**base, "status": "published", "pool_version": latest["pool_version"],
                         "next_pool_version": pool["pool_version"], "publication_pending": True,
                         "envelope_artifact_id": latest.get("envelope_artifact_id")}
-            receipt = ports.publish_pool(persona, pool["pool_version"])
+            # Only policy approvals request synchronous owner readback. A dispatch
+            # alone is still unconfirmed and follows the normal reconciliation path.
+            if base.get("decision_mode") == "paper_auto_policy":
+                receipt = ports.publish_pool(persona, pool["pool_version"], defer_confirmation=False)
+            else:
+                receipt = ports.publish_pool(persona, pool["pool_version"])
         except Exception as exc:  # noqa: BLE001 - the previous envelope keeps running; the next cycle retries
             return {**base, "status": "failed", "step": "publish", "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
         status = receipt.get("status")
@@ -695,8 +700,10 @@ class HttpPoolCyclePorts(PoolPublishPort):
             raise RuntimeError(f"owner_credential_unconfigured:{service}")
         headers = {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant,
                    "Content-Type": "application/json"}
-        pool_proposal = (path == "/api/evolution/proposals"
-                         and ((body or {}).get("metadata") or {}).get("operator_required") is True)
+        metadata = (body or {}).get("metadata") or {}
+        pool_proposal = (path == "/api/evolution/proposals" and metadata.get("operator_required") is True
+                         and metadata.get("paper_only") is True
+                         and metadata.get("decision_kind") in ("trial_admission", "pool_envelope_publication"))
         if service == "evolution" and method == "POST" and (path.endswith("/supersede") or pool_proposal):
             publication_token = configured_service_token("PERSONA_POOL_PUBLISH_BFF_TOKEN", self.env)
             if not publication_token:

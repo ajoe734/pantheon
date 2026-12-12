@@ -833,7 +833,8 @@ def test_publication_policy_publishes_and_learns_in_same_cycle(monkeypatch, pend
     world.cycle._act = lambda *args: ([], [])
     first = world.cycle.run(PERSONA, observe(world.pool), "pk-1")["act"]["publication"]
     assert first["status"] == "published" and first["consultation_reason"] == "risk_persona_requires_operator"
-    assert first["decision_mode"] == "paper_auto_policy" and len(world.published) == 1
+    assert first["decision_mode"] == "paper_auto_policy"
+    assert world.published == [{"pool_version": 5, "stage": "paper", "defer_confirmation": False}]
     body = world.governance.posts[0]
     assert len(world.governance.posts) == 1 + int(pending)
     assert len(world.governance.proposals) == 1

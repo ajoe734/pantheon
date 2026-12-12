@@ -95,9 +95,9 @@ class PoolPublishPort:
         out = self._call("GET", "bff", f"/bff/personas/{quote(persona['persona_id'], safe='')}/strategy-pool/publish-history", persona)
         return (out or {}).get("data", out)
 
-    def publish_pool(self, persona, pool_version):
+    def publish_pool(self, persona, pool_version, *, defer_confirmation=True):
         out = self._call("POST", "bff", f"/bff/personas/{quote(persona['persona_id'], safe='')}/strategy-pool/publish", persona,
-                         {"pool_version": pool_version, "stage": "paper", "defer_confirmation": True})
+                         {"pool_version": pool_version, "stage": "paper", "defer_confirmation": defer_confirmation})
         return (out or {}).get("data", out)
 
     def envelope_publication_consultation(self, persona, pool, packet_id):
