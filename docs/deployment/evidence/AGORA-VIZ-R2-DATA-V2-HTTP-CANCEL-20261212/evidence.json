@@ -9,9 +9,9 @@
     {"cmd": "same 3 failing files on pristine HEAD 9d37dcf7d (git archive copy)", "result": "7 failed, 47 passed, 1 skipped - identical failures without this change"}
   ],
   "new_regressions": [
-    "test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[task_cancel]",
-    "test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[client_disconnect]",
-    "test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffected"
+    "test_trading_data.py::test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[task_cancel]",
+    "test_trading_data.py::test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[client_disconnect]",
+    "test_trading_data.py::test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffected"
   ],
   "coverage": "real ASGI app; provider held then cancel/disconnect then release: no cache publication, executor in_flight/queued 0, no leaked asyncio tasks (watcher reaped), next request 200 ok; active child cancelled: cancelled_count>=1, reaped, in_flight returns to 0 (released asynchronously, polled), cache empty, next request admitted; legacy validation (INVALID_REQUEST, data_source_id without v2 -> 422) unchanged.",
   "negative_control": "before this change the router never created a token, so no cancel signal reached the executor",
