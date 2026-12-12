@@ -2739,10 +2739,13 @@ def _safe_run_id(run_id: str) -> str:
 
 def create_worker_temp_dir(run_id: str, pid: int, root: Path | None = None) -> Path:
     """Create ``<root>/<pid>-<run_id>`` (mode 0700). The name encodes the owner."""
-    base = Path(root) if root is not None else worker_temp_root()
+    base = (Path(root) if root is not None else worker_temp_root()).absolute()
+    if first_symlink_component(base) is not None:
+        raise RuntimeError(f"worker temp root contains a symlink: {base}")
     base.mkdir(parents=True, exist_ok=True)
     path = base / f"{int(pid)}-{_safe_run_id(run_id)}"
-    path.mkdir(mode=0o700, exist_ok=True)
+    # Never adopt a pre-existing directory or a symlink to somebody else's run.
+    path.mkdir(mode=0o700)
     return path
 
 
@@ -2751,7 +2754,7 @@ def remove_worker_temp_dir(path: Path, root: Path | None = None) -> bool:
     base = Path(root) if root is not None else worker_temp_root()
     target = Path(path)
     try:
-        if target.parent.resolve() != base.resolve():
+        if first_symlink_component(base) is not None or target.parent.absolute() != base.absolute():
             return False
         if target.is_symlink():
             target.unlink()
@@ -2760,7 +2763,7 @@ def remove_worker_temp_dir(path: Path, root: Path | None = None) -> bool:
             return False
         shutil.rmtree(target, ignore_errors=True)
         return not target.exists()
-    except OSError:
+    except (OSError, RuntimeError):
         return False
 
 
@@ -2787,8 +2790,13 @@ def prune_orphan_worker_temp(
     alive = is_alive or _worker_runner_alive
     removed: list[str] = []
     try:
+        # A worker's private /proc cannot establish host liveness. Even its
+        # writable child would lose files to rmtree through the read-only
+        # parent. Check the mount itself so aliases and env -i cannot bypass it.
+        if first_symlink_component(base) is not None or os.statvfs(base).f_flag & os.ST_RDONLY:
+            return removed
         entries = list(os.scandir(base))
-    except OSError:
+    except (OSError, RuntimeError):
         return removed
     for entry in entries:
         match = _WORKER_TEMP_NAME_RE.match(entry.name)

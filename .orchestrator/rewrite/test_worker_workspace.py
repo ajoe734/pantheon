@@ -2038,6 +2038,9 @@ class WorkerTempDirTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "root"
         self.root.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {
+            worker_workspace.WORKER_TEMP_ROOT_ENV: str(self.root),
+        }))
         self.outside = Path(self._tmp.name) / "outside"
         self.outside.mkdir()
         (self.outside / "keep.txt").write_text("x")
@@ -2061,6 +2064,39 @@ class WorkerTempDirTests(unittest.TestCase):
         self.assertEqual(removed, [dead.name])
         self.assertTrue(live.exists())
         self.assertTrue((self.root / "not-a-worker").exists())
+
+    def test_creation_never_adopts_a_sibling_or_symlink(self) -> None:
+        live = worker_workspace.create_worker_temp_dir("live", 222)
+        (self.root / "111-own").symlink_to(live)
+        with self.assertRaises(FileExistsError):
+            worker_workspace.create_worker_temp_dir("own", 111)
+        with self.assertRaises(FileExistsError):
+            worker_workspace.create_worker_temp_dir("live", 222)
+        alias = self.outside / "alias"
+        alias.symlink_to(self.root)
+        with self.assertRaises(RuntimeError):
+            worker_workspace.create_worker_temp_dir("own", 333, alias)
+        self.assertFalse(worker_workspace.remove_worker_temp_dir(alias / live.name, alias))
+        self.assertEqual(worker_workspace.prune_orphan_worker_temp(alias, is_alive=lambda *_: False), [])
+        self.assertTrue(live.is_dir())
+
+    def test_host_reclaims_a_reaped_process_without_a_liveness_stub(self) -> None:
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            dead = worker_workspace.create_worker_temp_dir("exited", child.pid)
+            self.assertEqual(child.wait(timeout=10), 0)
+        self.assertEqual(worker_workspace.prune_orphan_worker_temp(), [dead.name])
+        self.assertFalse(dead.exists())
+
+    def test_readonly_or_unknown_mount_never_consults_private_pids(self) -> None:
+        live = worker_workspace.create_worker_temp_dir("live", 222)
+        alive = mock.Mock(return_value=False)
+        with mock.patch.object(os, "statvfs") as mount:
+            mount.return_value.f_flag = os.ST_RDONLY
+            self.assertEqual(worker_workspace.prune_orphan_worker_temp(is_alive=alive), [])
+            mount.side_effect = OSError("unavailable")
+            self.assertEqual(worker_workspace.prune_orphan_worker_temp(is_alive=alive), [])
+        alive.assert_not_called()
+        self.assertTrue(live.is_dir())
 
     def test_prune_never_follows_symlink_out_of_root(self) -> None:
         link = self.root / "333-evil"
