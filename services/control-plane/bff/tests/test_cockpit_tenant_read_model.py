@@ -503,3 +503,177 @@ def test_refresh_interval_is_bounded(monkeypatch):
         assert crm.refresh_seconds() == expected
     monkeypatch.delenv(crm.COLD_WAIT_ENV, raising=False)
     assert crm.cold_wait_seconds() == 20.0
+
+
+# --- max serve age (BFF-COCKPIT-READ-MODEL-MAX-AGE-20261212) ------------------
+
+HOSTED_IDLE_SECONDS = 29737.0     # hosted 2026-12-10T16:42Z: age_seconds of the first read after idle
+
+
+def read_model(payload):
+    return payload["meta"]["read_model"]
+
+
+def gate_builds(monkeypatch, *, fail=False):
+    """Hold every overview build until the returned gate is set; optionally make it raise."""
+    gate = threading.Event()
+    original = msvc.ManagementService._build_cockpit_overview_sections
+
+    def held(self, snap):
+        assert gate.wait(30)
+        if fail:
+            raise RuntimeError("owners failing")
+        return original(self, snap)
+
+    monkeypatch.setattr(msvc.ManagementService, "_build_cockpit_overview_sections", held)
+    return gate
+
+
+def test_first_read_after_hosted_idle_period_returns_a_copy_built_during_that_read(
+    calibrated_control_room_client, clock
+):
+    client, _ = calibrated_control_room_client
+    first = get(client)
+    clock["offset"] = HOSTED_IDLE_SECONDS
+    read_started = crm.utc_iso()
+    second = get(client)
+    assert read_model(second)["built_at"] > read_started > read_model(first)["built_at"]
+    assert read_model(second)["status"] == "current"
+    assert read_model(second)["waited_seconds"] >= 0
+    assert "rebuild_wait_exhausted" not in read_model(second)
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 2
+    third = get(client)
+    assert read_model(third)["built_at"] == read_model(second)["built_at"]
+    assert "waited_seconds" not in read_model(third)
+
+
+def test_copy_younger_than_max_serve_age_is_returned_without_waiting(
+    calibrated_control_room_client, clock, monkeypatch
+):
+    client, _ = calibrated_control_room_client
+    first = get(client)
+    assert read_model(first)["waited_seconds"] >= 0          # the cold read waited
+    gate = gate_builds(monkeypatch)
+    try:
+        clock["offset"] = 31.0
+        second = get(client)
+        assert not gate.is_set()
+        assert read_model(second)["built_at"] == read_model(first)["built_at"]
+        assert read_model(second)["status"] == "refreshing"
+        assert not {"waited_seconds", "rebuild_wait_exhausted"} & set(read_model(second))
+        assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 2
+    finally:
+        gate.set()
+        wait_idle()
+
+
+def test_exhausted_stale_wait_returns_the_stored_copy_with_every_section(
+    calibrated_control_room_client, clock, monkeypatch
+):
+    client, _ = calibrated_control_room_client
+    first = get(client)
+    monkeypatch.setenv(crm.STALE_WAIT_ENV, "0.3")
+    gate = gate_builds(monkeypatch)
+    try:
+        clock["offset"] = HOSTED_IDLE_SECONDS
+        second = get(client)
+        assert read_model(second)["status"] == "refreshing"
+        assert read_model(second)["rebuild_wait_exhausted"] is True
+        assert read_model(second)["waited_seconds"] >= 0.29
+        assert read_model(second)["built_at"] == read_model(first)["built_at"]
+        assert second["data"] == first["data"]
+        assert surfaces(second) == surfaces(first)
+    finally:
+        gate.set()
+        wait_idle()
+
+
+def test_failing_rebuild_makes_only_one_read_wait_per_max_serve_age(
+    calibrated_control_room_client, clock, monkeypatch
+):
+    client, _ = calibrated_control_room_client
+    first = get(client)
+    gate_builds(monkeypatch, fail=True).set()                # every build raises at once
+    clock["offset"] = HOSTED_IDLE_SECONDS
+    assert "waited_seconds" in read_model(get(client))
+    for _ in range(3):
+        again = get(client)
+        assert "waited_seconds" not in read_model(again)
+        assert set(read_model(again)["section_errors"]) == set(SECTIONS)
+        assert again["data"]["trading_pulse"]["rankings"] == first["data"]["trading_pulse"]["rankings"]
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 2
+    clock["offset"] += 301.0
+    assert "waited_seconds" in read_model(get(client))
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 3
+
+
+def test_seven_concurrent_over_age_reads_start_one_rebuild_and_all_get_it(
+    calibrated_control_room_client, clock, monkeypatch
+):
+    client, _ = calibrated_control_room_client
+    first = get(client)
+    gate = gate_builds(monkeypatch)
+    clock["offset"] = HOSTED_IDLE_SECONDS
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        pending = [pool.submit(get, client) for _ in range(7)]
+        try:
+            time.sleep(1.0)
+            assert not any(p.done() for p in pending)        # all seven are waiting
+            assert COCKPIT_READ_MODEL.cond.acquire(timeout=1)  # and none holds the model lock
+            COCKPIT_READ_MODEL.cond.release()
+        finally:
+            gate.set()
+        answers = [p.result(30) for p in pending]
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 2
+    built = {read_model(a)["built_at"] for a in answers}
+    assert len(built) == 1 and built.pop() > read_model(first)["built_at"]
+
+
+@pytest.mark.parametrize("slot_frees", [True, False])
+def test_over_age_read_waits_for_a_rebuild_slot_within_the_stale_wait(monkeypatch, slot_frees):
+    offset = {"s": 0.0}
+    model = CockpitReadModel(clock=lambda: time.monotonic() + offset["s"])
+    gate, held = threading.Event(), threading.Event()
+
+    def build(snap):
+        if held.is_set():
+            assert gate.wait(30)
+        return {name: _ok(name, snap) for name in crm.SECTION_SURFACES}
+
+    ex, key = _Inline(), ("t", ("operator",), "overview")
+    first = model.read(key, executor=ex, build=build, compose=_compose)
+    held.set()
+    for other in ("a", "b"):                                  # both MAX_REBUILDS slots busy
+        model.read((other, ("operator",), "overview"), executor=ex, build=build, compose=_compose, cold_wait=0)
+    assert model.stats()["rebuilding"] == crm.MAX_REBUILDS
+    offset["s"] = HOSTED_IDLE_SECONDS
+    monkeypatch.setenv(crm.STALE_WAIT_ENV, "5" if slot_frees else "0.3")
+    release = threading.Timer(0.3, gate.set)
+    if slot_frees:
+        release.start()
+    try:
+        answer = model.read(key, executor=ex, build=build, compose=_compose)
+    finally:
+        gate.set()
+    assert read_model(answer)["waited_seconds"] >= 0.25
+    if slot_frees:
+        assert read_model(answer)["built_at"] > read_model(first)["built_at"]
+        assert "rebuild_wait_exhausted" not in read_model(answer)
+        assert model.stats()["rebuilds_started"] == 4
+    else:
+        assert read_model(answer)["built_at"] == read_model(first)["built_at"]
+        assert read_model(answer)["status"] == "refreshing"
+        assert read_model(answer)["rebuild_wait_exhausted"] is True
+        assert model.stats()["rebuilds_started"] == 3
+
+
+def test_max_serve_age_and_stale_wait_are_bounded(monkeypatch):
+    monkeypatch.delenv(crm.REFRESH_ENV, raising=False)
+    for raw, expected in (("", 300.0), ("5", 30.0), ("99999", 3600.0), ("600", 600.0), ("junk", 300.0)):
+        monkeypatch.setenv(crm.MAX_SERVE_AGE_ENV, raw)
+        assert crm.max_serve_age_seconds() == expected
+    for raw, expected in (("", 8.0), ("-1", 0.0), ("99", 20.0), ("3", 3.0), ("junk", 8.0)):
+        monkeypatch.setenv(crm.STALE_WAIT_ENV, raw)
+        assert crm.stale_wait_seconds(20.0) == expected
+    monkeypatch.delenv(crm.STALE_WAIT_ENV)
+    assert crm.stale_wait_seconds(2.0) == 2.0

@@ -5,6 +5,9 @@ in this process's memory. A read returns the stored copy; it never composes
 sections on the request path. A copy older than the refresh interval is
 returned at once while one background rebuild runs with a copy of the reading
 caller's context (credential and tenant); nobody reading means no rebuild.
+A copy at least the max serve age old is not returned at once: the read waits
+up to the stale wait for that rebuild and falls back to the stored copy, marked
+``rebuild_wait_exhausted`` (BFF-COCKPIT-READ-MODEL-MAX-AGE-20261212).
 
 Bounds: in-process memory only, at most ``MAX_KEYS`` keys with
 least-recently-read eviction, at most one rebuild per key and ``MAX_REBUILDS``
@@ -19,7 +22,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import Future, TimeoutError as FutureTimeout
+from concurrent.futures import Future
 from contextvars import copy_context
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -33,6 +36,11 @@ REFRESH_MIN_SECONDS = 10.0
 REFRESH_MAX_SECONDS = 300.0
 COLD_WAIT_DEFAULT_SECONDS = 20.0
 COLD_WAIT_MAX_SECONDS = 60.0
+MAX_SERVE_AGE_ENV = "PANTHEON_BFF_COCKPIT_READ_MODEL_MAX_SERVE_AGE_SECONDS"
+STALE_WAIT_ENV = "PANTHEON_BFF_COCKPIT_READ_MODEL_STALE_WAIT_SECONDS"
+MAX_SERVE_AGE_DEFAULT_SECONDS = 300.0
+MAX_SERVE_AGE_MAX_SECONDS = 3600.0
+STALE_WAIT_DEFAULT_SECONDS = 8.0
 BUILD_DEADLINE_SECONDS = 30.0
 MAX_KEYS = 32
 MAX_REBUILDS = 2
@@ -67,6 +75,15 @@ def refresh_seconds() -> float:
 
 def cold_wait_seconds() -> float:
     return _env_seconds(COLD_WAIT_ENV, COLD_WAIT_DEFAULT_SECONDS, 0.0, COLD_WAIT_MAX_SECONDS)
+
+
+def max_serve_age_seconds() -> float:
+    return _env_seconds(MAX_SERVE_AGE_ENV, MAX_SERVE_AGE_DEFAULT_SECONDS, refresh_seconds(), MAX_SERVE_AGE_MAX_SECONDS)
+
+
+def stale_wait_seconds(cold_wait: float) -> float:
+    """The wait for an over-age copy; never longer than the cold wait."""
+    return _env_seconds(STALE_WAIT_ENV, STALE_WAIT_DEFAULT_SECONDS, 0.0, cold_wait)
 
 
 def utc_iso(moment: Optional[datetime] = None) -> str:
@@ -194,42 +211,63 @@ class CockpitReadModel:
         compose: Callable[[Dict[str, Any], str], Dict[str, Any]],
         cold_wait: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Return the stored overview for ``key``; never composes sections on this thread."""
+        """Return the stored overview for ``key``; never composes sections on this thread.
+
+        Without a copy the read waits up to the cold wait; with a copy at least
+        the max serve age old it waits up to the stale wait; otherwise it
+        returns at once.
+        """
         context = copy_context()
         interval = refresh_seconds()
-        wait_budget = cold_wait_seconds() if cold_wait is None else cold_wait
-        deadline = self.clock() + wait_budget
+        max_age = max_serve_age_seconds()
+        cold_budget = cold_wait_seconds() if cold_wait is None else cold_wait
+        stale_budget = stale_wait_seconds(cold_budget)
+        begun = self.clock()
+        blocked = False
+        stale: Optional[_Entry] = None  # the over-age copy this read is waiting to replace
         waited: Optional[Future] = None
+
+        def answer() -> Dict[str, Any]:
+            """Caller holds the lock. The newest copy, else the one held before waiting, else building."""
+            entry = self.entries.get(key)
+            if entry is None:
+                entry = stale
+            else:
+                self.entries.move_to_end(key)
+            waited_seconds = max(0.0, self.clock() - begun) if blocked else None
+            if entry is None:
+                return self._building(compose, waited_seconds)
+            exhausted = entry is stale and self.clock() - max(entry.built_mono, entry.attempt_mono) >= max_age
+            return self._render(key, entry, interval, waited_seconds, exhausted)
+
         with self.cond:
             while True:
                 entry = self.entries.get(key)
                 if entry is not None:
-                    self.entries.move_to_end(key)
-                    due = self.clock() - max(entry.built_mono, entry.attempt_mono) >= interval
-                    if due and key not in self.inflight and len(self.inflight) < MAX_REBUILDS:
-                        self._start(key, context, executor, build, compose)
-                    return self._render(key, entry, interval)
+                    since = self.clock() - max(entry.built_mono, entry.attempt_mono)
+                    if since < max_age:
+                        if since >= interval and key not in self.inflight and len(self.inflight) < MAX_REBUILDS:
+                            self._start(key, context, executor, build, compose)
+                        return answer()
+                    stale = entry
                 waited = self.inflight.get(key)
                 if waited is None and len(self.inflight) < MAX_REBUILDS:
                     waited = self._start(key, context, executor, build, compose)
+                deadline = begun + (cold_budget if stale is None else stale_budget)
                 if waited is not None:
                     break
                 remaining = deadline - self.clock()
                 if remaining <= 0:
-                    return self._building(compose)
+                    return answer()
+                blocked = True
                 self.cond.wait(remaining)
+        blocked = True
         try:
             waited.result(timeout=max(0.0, deadline - self.clock()))
-        except FutureTimeout:
-            return self._building(compose)
-        except Exception:  # the build records its own failures; never fail a read on it
+        except Exception:  # timed out, or failed (the build records its own failures)
             pass
         with self.cond:
-            entry = self.entries.get(key)
-            if entry is None:
-                return self._building(compose)
-            self.entries.move_to_end(key)
-            return self._render(key, entry, interval)
+            return answer()
 
     def _start(self, key, context, executor, build, compose) -> Future:
         """Caller holds the lock. One rebuild per key; the context copy keeps the caller's credential."""
@@ -315,12 +353,15 @@ class CockpitReadModel:
                 self.entries.popitem(last=False)
 
     # -- rendering ---------------------------------------------------------
-    def _render(self, key: CockpitKey, entry: _Entry, interval: float) -> Dict[str, Any]:
+    def _render(
+        self, key: CockpitKey, entry: _Entry, interval: float,
+        waited_seconds: Optional[float] = None, exhausted: bool = False,
+    ) -> Dict[str, Any]:
         """Caller holds the lock. Shares the stored body read-only; only meta.read_model is per read."""
         built = _parse_utc(entry.built_at)
         age = max(0.0, (datetime.now(timezone.utc) - built).total_seconds()) if built else None
         since = self.clock() - max(entry.built_mono, entry.attempt_mono)
-        status = "refreshing" if key in self.inflight else "current"
+        status = "refreshing" if exhausted or key in self.inflight else "current"
         read_model = {
             "built_at": entry.built_at,
             "age_seconds": round(age, 3) if age is not None else None,
@@ -328,12 +369,16 @@ class CockpitReadModel:
             "refresh_after_seconds": round(max(0.0, interval - since), 3),
             "key": {"tenant_id": key[0], "roles": list(key[1]), "view": key[2]},
         }
+        if waited_seconds is not None:
+            read_model["waited_seconds"] = round(waited_seconds, 3)
+        if exhausted:
+            read_model["rebuild_wait_exhausted"] = True
         if entry.errors:
             read_model["section_errors"] = {name: dict(err) for name, err in entry.errors.items()}
         payload = entry.payload
         return {**payload, "meta": {**payload["meta"], "read_model": read_model}}
 
-    def _building(self, compose: Callable) -> Dict[str, Any]:
+    def _building(self, compose: Callable, waited_seconds: Optional[float] = None) -> Dict[str, Any]:
         now = utc_iso()
         sections = {
             name: unavailable_section(name, "read_model_building", snapshot_at=now) for name in SECTION_SURFACES
@@ -343,6 +388,8 @@ class CockpitReadModel:
             "built_at": None, "age_seconds": None, "status": "building",
             "refresh_after_seconds": 0.0,
         }
+        if waited_seconds is not None:
+            read_model["waited_seconds"] = round(waited_seconds, 3)
         return {**payload, "meta": {**payload["meta"], "read_model": read_model}}
 
 

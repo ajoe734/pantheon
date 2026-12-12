@@ -3088,7 +3088,7 @@
       "layer": "router",
       "imports_main": false,
       "disposition": "DECOUPLED",
-      "rationale": "BFF-COCKPIT-TENANT-READ-MODEL-20261209: hosted-shape overview served from one tenant read model: zero owner reads when warm, one background rebuild for seven concurrent stale reads, cold build wait and building answer, section failure keeps the previous value, keys never mix, referenced-persona reads only, last_fill_at, removed last-good machinery, 2-rebuild and 32-key bounds; no main imports."
+      "rationale": "BFF-COCKPIT-TENANT-READ-MODEL-20261209: hosted-shape overview served from one tenant read model: zero owner reads when warm, one background rebuild for seven concurrent stale reads, cold build wait and building answer, section failure keeps the previous value, keys never mix, referenced-persona reads only, last_fill_at, removed last-good machinery, 2-rebuild and 32-key bounds, over-age copy waits for its rebuild within the stale wait (BFF-COCKPIT-READ-MODEL-MAX-AGE-20261212); no main imports."
     },
     {
       "file": "tests/test_control_room_slim_views.py",
