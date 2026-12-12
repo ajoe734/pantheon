@@ -1738,14 +1738,74 @@ def _bff(**fields):
 BFF_CLAIMS = {"commit": BE, "source_commit_known": True, "registry_release": "reg-1", "registry_release_sha256": "f" * 64}
 BFF_FAILURES = {
     "commit": {"commit": "9" * 40}, "unknown_source": {"source_commit_known": False},
+    "commit_null": {"commit": None}, "registry_digest_invalid": {"registry_release_sha256": "bad"},
     "registry_unreadable": {"registry_release": None, "registry_release_sha256": None},
     "registry_digest_missing": {"registry_release_sha256": None},
 }
 
 
-def _bff_docs(**fields):
+BOUND_BFF = {"baseUrl": BFF_URL, "sourceCommitSha": BE}
+RELEASE_FAILURES = {
+    "endpoint": {"bff": {**BOUND_BFF, "baseUrl": "https://other.example"}},
+    "missing_endpoint": {"bff": {"sourceCommitSha": BE}},
+    "unverified": {"bffCommitEvidence": False},
+    "null_commit": {"bff": {**BOUND_BFF, "sourceCommitSha": None}},
+    "missing_commit": {"bff": {"baseUrl": BFF_URL}},
+}
+
+
+def _bff_docs(*, deployment=None, **fields):
     url = f"{BFF_URL}/bff/version"
-    return {**DOCS, url: {**DOCS[url], **BFF_CLAIMS, **fields}}
+    fe = f"{FE_URL}/deployment.json"
+    return {url: {**DOCS[url], **BFF_CLAIMS, **fields},
+            fe: {**DOCS[fe], "deploymentState": "accepted", "bffCommitEvidence": True,
+                 "bff": BOUND_BFF, **(deployment or {})}}
+
+
+@pytest.mark.parametrize("read", [None, 1, 2, 3])
+@pytest.mark.parametrize("kind", sorted(RELEASE_FAILURES))
+def test_runner_rejects_invalid_release_binding(tmp_path, monkeypatch, read, kind):
+    change = RELEASE_FAILURES[kind]
+    docs = _bff_docs(deployment=change if read is None else None)
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=docs, read=read, change=_fe(**change))
+    assert rc == 1
+    assert evidence["observed_identity"]["identity_conflicts"]
+    assert evidence["areas"]["delivery_truth"]["checks"]["complete"] is False
+
+
+@pytest.mark.parametrize("read", [1, 2, 3])
+@pytest.mark.parametrize("digest", ["a" * 64, None])
+def test_runner_records_registry_checksum_drift_under_same_name(tmp_path, monkeypatch, read, digest):
+    def change(url, doc):
+        if url.endswith("/bff/version"):
+            if digest is None:
+                del doc["registry_release_sha256"]
+            else:
+                doc["registry_release_sha256"] = digest
+
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_bff_docs(), read=read, change=change)
+    assert rc == 1
+    record = evidence["observed_identity"]
+    assert record["registry_release_sha256"] == (digest if read == 1 else "f" * 64)
+    assert record["drift"][0]["registry_release_sha256"] == ("f" * 64 if read == 1 else digest)
+    assert any("registry_release_sha256 changed" in msg for msg in record["identity_conflicts"])
+
+
+@pytest.mark.parametrize("kind", [*RELEASE_FAILURES, "checksum_changed", "checksum_omitted", "checksum_unrecorded"])
+def test_verifier_rejects_release_or_checksum_drift_on_replay(tmp_path, monkeypatch, capsys, kind):
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_bff_docs())
+    assert rc == 0
+    docs = _bff_docs(deployment=RELEASE_FAILURES.get(kind))
+    version = docs[f"{BFF_URL}/bff/version"]
+    if kind == "checksum_changed":
+        version["registry_release_sha256"] = "a" * 64
+    elif kind == "checksum_omitted":
+        del version["registry_release_sha256"]
+    elif kind == "checksum_unrecorded":
+        del evidence["observed_identity"]["registry_release_sha256"]
+    capsys.readouterr()
+    assert _verifier_cli(tmp_path, evidence, docs) == 1
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "no"
 
 
 @pytest.mark.parametrize("read", [None, 1, 2, 3])  # None: the contradiction persists across every read
@@ -1767,11 +1827,16 @@ def test_verifier_cli_rejects_a_failed_bff_claim(tmp_path, monkeypatch, capsys, 
     assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "no"
 
 
-def test_both_cli_paths_accept_agreeing_bff_claims(tmp_path, monkeypatch, capsys):
-    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_bff_docs())
+@pytest.mark.parametrize("checksum", ["f" * 64, "sha256:" + "f" * 64])
+def test_both_cli_paths_accept_agreeing_bff_claims(tmp_path, monkeypatch, capsys, checksum):
+    docs = _bff_docs(registry_release_sha256=checksum)
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=docs)
     assert rc == 0, evidence["observed_identity"]
+    assert evidence["observed_identity"]["registry_release_sha256"] == checksum
+    assert "registry_release_sha256" not in evidence["exact_pair"]
+    docs[f"{FE_URL}/deployment.json"]["bff"] = {**BOUND_BFF, "baseUrl": BFF_URL + "/"}
     capsys.readouterr()
-    assert _verifier_cli(tmp_path, evidence, _bff_docs()) == 0
+    assert _verifier_cli(tmp_path, evidence, docs) == 0
     assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
 
 

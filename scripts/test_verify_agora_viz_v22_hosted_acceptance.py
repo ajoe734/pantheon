@@ -492,6 +492,19 @@ def test_cli_agreeing_release_and_plugin_aliases_are_the_positive_control(tmp_pa
     assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
 
 
+@pytest.mark.parametrize("claim", [
+    {"commit": None}, {"frontend": {}}, {"frontend": {"commitSha": ""}}, {"bffSourceCommitSha": None},
+    {"bff": None}, {"bff": {"sourceCommitSha": None}}, {"bff": {"sourceCommitSha": BE, "baseUrl": None}},
+    {"bffCommitEvidence": 1, "bff": {"sourceCommitSha": BE, "baseUrl": "https://bff"}},
+    {"pluginArtifacts": [{**ROW, "artifactDigest": None}]},
+])
+def test_cli_rejects_invalid_supplied_claims_even_with_good_primary_fields(tmp_path, capsys, claim):
+    assert _cli(tmp_path, good(), _fetch_with(fe=claim)) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no"
+    assert out["observed"]["identity_conflicts"]
+
+
 @pytest.mark.parametrize("drift", [[{**OBSERVED, "registry_release": "changed"}], [{**OBSERVED}], ["x"], "bad"])
 def test_cli_recorded_drift_is_rejected_independently_of_summary_flags(tmp_path, capsys, drift):
     evidence = good()
