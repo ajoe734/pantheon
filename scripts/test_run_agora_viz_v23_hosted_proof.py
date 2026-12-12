@@ -16,6 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_agora_viz_v23_hosted_proof as runner  # noqa: E402
 import verify_agora_viz_v22_hosted_acceptance as verifier  # noqa: E402
 
+sys.path.append(str(verifier.REPO_ROOT / "services" / "control-plane" / "bff"))
+from agora.widget_runtime_records import compute_artifact_digest  # noqa: E402
+
 BE, FE = "a" * 40, "b" * 40
 BFF_URL, FE_URL = "https://bff.dev.example", "https://fe.dev.example"
 CSP = ("default-src 'self'; script-src 'self' https://apis.google.com https://www.gstatic.com/recaptcha/ "
@@ -28,12 +31,12 @@ SECRETS = {"AGORA_HOSTED_OPERATOR_CLIENT_SECRET": "op-secret-value", "AGORA_HOST
 DOCS = {
     f"{FE_URL}/deployment.json": {"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed",
                                   "registryRelease": "reg-1",
-                                  "pluginArtifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]},
+                                  "pluginArtifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]},
     f"{BFF_URL}/bff/version": {"source_commit_sha": BE},
 }
 
 
-EXPECTED_IDENTITY = {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]}
+EXPECTED_IDENTITY = {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]}
 
 
 EXP_PAIR = {"frontend_sha": FE, "backend_sha": BE, **EXPECTED_IDENTITY}
@@ -376,7 +379,7 @@ def test_every_key_proven_yields_evidence_accepted_by_verifier(tmp_path):
     for key in runner.all_keys():
         ledger.record([key], True, f"observed {key}")
     observed = {"frontend_sha": FE, "backend_sha": BE, "bff_version_sha": BE, "deployment_state": "deployed",
-                "registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p", "digest_sha256": "c" * 64}]}
+                "registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]}
     static = {"strategy_lenses": ["trend", "mean_reversion"],
               "merged": {"pull_requests": [{"merged": True, "merge_commit": "e" * 40}]},
               "retirement_ledger": {
@@ -398,7 +401,7 @@ def test_one_unproven_key_fails_its_area_and_the_verifier():
         if key != "vega_lite.checks.adapter":
             ledger.record([key], True, "ok")
     observed = {"frontend_sha": FE, "backend_sha": BE, "bff_version_sha": BE, "deployment_state": "deployed",
-                "registry_release": "r", "plugin_artifacts": [{"plugin_id": "p", "digest_sha256": "c" * 64}]}
+                "registry_release": "r", "plugin_artifacts": [{"plugin_id": "p", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]}
     evidence = runner.build_evidence(ledger, observed, static={}, writer_budget={},
                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, expected={**EXP_PAIR, "registry_release": "r", "plugin_artifacts": observed["plugin_artifacts"]})
     assert evidence["areas"]["vega_lite"]["result"] == "failed"
@@ -1361,9 +1364,12 @@ def _build_manifest():
             "host_api_version": "1.0.0", "artifacts": [artifact("1.0.0", "d" * 64), artifact("1.1.0", "e" * 64)]}
 
 
-BUILD_EXPECTED = {"registry_release": "reg-1", "plugin_artifacts": [
-    {"plugin_id": "candidate-funnel-bars", "digest_sha256": "d" * 64},
-    {"plugin_id": "candidate-funnel-bars", "digest_sha256": "e" * 64}]}
+def _rows(manifest):
+    return [{"plugin_id": a["plugin_id"], "plugin_version": a["plugin_version"],
+             "artifact_digest": compute_artifact_digest(a)} for a in manifest["artifacts"]]
+
+
+BUILD_EXPECTED = {"registry_release": "reg-1", "plugin_artifacts": _rows(_build_manifest())}
 
 
 def _docs_without_inline_plugins(plugin_manifest=None):
@@ -1384,16 +1390,12 @@ def _fetch_from(docs):
     return get
 
 
-def test_identity_reads_entry_digests_from_plugin_build_manifest():
-    manifest = _build_manifest()
-    first = manifest["artifacts"][0]
-    first["files"].insert(0, {"path": "assets/chunk.css", "kind": "css", "bytes": 1, "sha256": "f" * 64})
-    manifest["artifacts"][1]["files"][0]["sha256"] = "sha256:" + "e" * 64
-    observed, problems = runner.check_identity(make_ctx(FakeBff(), expected=BUILD_EXPECTED), _fetch_from(_docs_without_inline_plugins(manifest)))
+def test_identity_reads_canonical_digests_from_plugin_build_manifest():
+    observed, problems = runner.check_identity(make_ctx(FakeBff(), expected=BUILD_EXPECTED),
+                                               _fetch_from(_docs_without_inline_plugins(_build_manifest())))
     assert problems == []
-    assert observed["plugin_artifacts"] == [
-        {"plugin_id": "candidate-funnel-bars", "digest_sha256": "d" * 64},
-        {"plugin_id": "candidate-funnel-bars", "digest_sha256": "e" * 64}]
+    assert observed["plugin_artifacts"] == BUILD_EXPECTED["plugin_artifacts"]
+    assert all(row["artifact_digest"].startswith("sha256:") for row in observed["plugin_artifacts"])
 
 
 @pytest.mark.parametrize("empty", [None, []])
@@ -1407,7 +1409,7 @@ def test_identity_falls_back_when_inline_plugin_list_is_empty(empty):
 def test_identity_prefers_inline_plugin_artifacts_without_fetching_build_manifest():
     observed, problems = runner.check_identity(make_ctx(FakeBff()), _fetch_from(DOCS))  # no manifest URL served
     assert problems == []
-    assert observed["plugin_artifacts"] == [{"plugin_id": "p1", "digest_sha256": "c" * 64}]
+    assert observed["plugin_artifacts"] == [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]
 
 
 def _mutated(mutate):
@@ -1437,6 +1439,10 @@ def _mutated(mutate):
     _mutated(lambda m: m["artifacts"][1]["files"][0].update(sha256="e" * 63)),
     _mutated(lambda m: m["artifacts"][1]["files"][0].update(sha256="E" * 64)),
     _mutated(lambda m: m["artifacts"][1]["files"][0].update(sha256="sha384-" + "e" * 64)),
+    _mutated(lambda m: m["artifacts"][1]["files"][0].update(sha256="sha256:" + "e" * 64)),
+    _mutated(lambda m: m["artifacts"][1].pop("plugin_version")),
+    _mutated(lambda m: m["artifacts"][1].pop("host_api_version")),
+    _mutated(lambda m: m["artifacts"][1]["files"].append({"path": "a.css", "kind": "css", "bytes": 1, "sha256": "f" * 64})),
 ])
 def test_missing_or_malformed_plugin_manifest_fails_closed_before_login(served):
     docs = _docs_without_inline_plugins(served)
@@ -1581,8 +1587,8 @@ def test_workflow_swap_operator_peer_exchanges_only_operator_and_peer_credential
 
 @pytest.mark.parametrize("expected", [
     {"registry_release": "reg-other", "plugin_artifacts": EXPECTED_IDENTITY["plugin_artifacts"]},
-    {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "d" * 64}]},
-    {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p2", "digest_sha256": "c" * 64}]},
+    {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "d" * 64}]},
+    {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p2", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]},
     {"registry_release": None, "plugin_artifacts": []},
 ])
 def test_served_registry_or_plugin_identity_must_match_declared_expectation_before_login(expected):
@@ -1673,7 +1679,7 @@ def _both_bff(url, doc):
 
 DRIFTS = {
     "fe_sha": _fe(frontendSha="7" * 40), "registry": _fe(registryRelease="other"),
-    "plugin": _fe(pluginArtifacts=[{"plugin_id": "p1", "digest_sha256": "d" * 64}]),
+    "plugin": _fe(pluginArtifacts=[{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "d" * 64}]),
     "bff_sha": _both_bff, "pair_id": _fe(pairId="other"), "profile": _fe(profile="other"),
     "bff_pair_id": lambda url, doc: None if url.endswith("deployment.json") else doc.update(pair_id="other"),
     "bff_profile": lambda url, doc: None if url.endswith("deployment.json") else doc.update(profile="other"),
@@ -1702,7 +1708,8 @@ ALIAS_DRIFTS = {
     "commit": _fe(commit="9" * 40), "frontend.commitSha": _fe(frontend={"commitSha": "9" * 40}),
     "bffSourceCommitSha": _fe(bffSourceCommitSha="9" * 40), "bff.sourceCommitSha": _fe(bff={"sourceCommitSha": "9" * 40}),
     "pluginId": _fe(pluginArtifacts=[{**_ROW, "pluginId": "other"}]),
-    "digestSha256": _fe(pluginArtifacts=[{**_ROW, "digestSha256": "d" * 64}]),
+    "artifactDigest": _fe(pluginArtifacts=[{**_ROW, "artifactDigest": "sha256:" + "d" * 64}]),
+    "pluginVersion": _fe(pluginArtifacts=[{**_ROW, "pluginVersion": "2.0.0"}]),
 }
 
 
@@ -1717,7 +1724,8 @@ def test_main_conflicting_release_or_plugin_alias_fails_on_any_read(tmp_path, mo
 
 def test_main_agreeing_release_and_plugin_aliases_pass(tmp_path, monkeypatch):
     agreeing = _fe(commit=FE, frontend={"commitSha": FE}, bffSourceCommitSha=BE, bff={"sourceCommitSha": BE},
-                   pluginArtifacts=[{**_ROW, "pluginId": _ROW["plugin_id"], "digestSha256": _ROW["digest_sha256"]}])
+                   pluginArtifacts=[{**_ROW, "pluginId": _ROW["plugin_id"], "pluginVersion": _ROW["plugin_version"],
+                                     "artifactDigest": _ROW["artifact_digest"]}])
     for read in (1, 2, 3):
         rc, evidence = _run_main(tmp_path, monkeypatch, read=read, change=agreeing)
         assert rc == 0, evidence["observed_identity"]
@@ -1730,8 +1738,11 @@ def _manifest_docs(*artifacts):
 
 
 def _artifact(*digests, **extra):
-    return {"plugin_id": "p1", "plugin_version": "1.0.0", "entry": "assets/plugin.js",
-            "files": [{"path": "assets/plugin.js", "sha256": char * 64} for char in digests], **extra}
+    return {"manifest_version": "1.0", "plugin_id": "p1", "plugin_version": "1.0.0", "host_api_version": "1.0.0",
+            "source_digest": "sha256:" + "9" * 64, "build_recipe_digest": "sha256:" + "8" * 64,
+            "entry": "assets/plugin.js",
+            "files": [{"path": "assets/plugin.js", "kind": "js", "bytes": 1, "sha256": char * 64} for char in digests],
+            **extra}
 
 
 @pytest.mark.parametrize("artifact", [_artifact("c", "d"), _artifact("c", pluginId="other")])
@@ -1742,7 +1753,9 @@ def test_main_ambiguous_build_manifest_fails(tmp_path, monkeypatch, artifact):
 
 
 def test_main_unambiguous_build_manifest_passes(tmp_path, monkeypatch):
-    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_manifest_docs(_artifact("c")))
+    artifact = _artifact("c")
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_manifest_docs(artifact),
+                             expected={"registry_release": "reg-1", "plugin_artifacts": _rows({"artifacts": [artifact]})})
     assert rc == 0, evidence["observed_identity"]
 
 
@@ -1752,4 +1765,74 @@ def test_main_blank_plugin_id_fails_even_when_it_matches_the_expectation(tmp_pat
             for url, doc in DOCS.items()}
     rc, evidence = _run_main(tmp_path, monkeypatch, docs=docs,
                              expected={**EXPECTED_IDENTITY, "plugin_artifacts": rows})
+    assert rc == 1 and evidence["areas"]["delivery_truth"]["checks"]["complete"] is False
+
+
+# --------------------------------------------------------------------------- immutable graph pins (both CLI paths)
+
+def _graph_manifest():
+    manifest = _build_manifest()
+    manifest["artifacts"][0]["files"].append({"path": "assets/theme.css", "kind": "css", "bytes": 123, "sha256": "2" * 64})
+    return manifest
+
+
+def _swap_entry_hashes(manifest):
+    first, second = (a["files"][0] for a in manifest["artifacts"])
+    first["sha256"], second["sha256"] = second["sha256"], first["sha256"]
+
+
+GRAPH_DRIFTS = {
+    "css_hash": lambda m: m["artifacts"][0]["files"][1].update(sha256="3" * 64),
+    "version": lambda m: m["artifacts"][0].update(plugin_version="1.0.1"),
+    "swapped_entries": _swap_entry_hashes,
+}
+
+
+def _graph_run(tmp_path, monkeypatch, *, read=None, change=None):
+    docs = _docs_without_inline_plugins(_graph_manifest())
+    expected = {"registry_release": "reg-1", "plugin_artifacts": _rows(_graph_manifest())}
+    on_manifest = None if change is None else lambda url, doc: change(doc) if url == PLUGIN_MANIFEST_URL else None
+    rc, evidence = _run_main(tmp_path, monkeypatch, read=read, change=on_manifest, docs=docs, expected=expected)
+    return rc, evidence, docs
+
+
+def _verifier_cli(tmp_path, evidence, docs):
+    path = tmp_path / "replayed.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    return verifier.main(["--fe-url", FE_URL, "--bff-url", BFF_URL, "--evidence", str(path)],
+                         fetch=_fetch_from(docs), raw=raw, ancestry=anc)
+
+
+def test_both_cli_paths_accept_the_same_artifact_graph(tmp_path, monkeypatch, capsys):
+    rc, evidence, docs = _graph_run(tmp_path, monkeypatch)
+    assert rc == 0, evidence["observed_identity"]
+    capsys.readouterr()
+    assert _verifier_cli(tmp_path, evidence, docs) == 0
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
+
+
+@pytest.mark.parametrize("read", [1, 2, 3])
+@pytest.mark.parametrize("kind", sorted(GRAPH_DRIFTS))
+def test_runner_cli_rejects_a_changed_artifact_graph_or_version(tmp_path, monkeypatch, read, kind):
+    rc, evidence, _ = _graph_run(tmp_path, monkeypatch, read=read, change=GRAPH_DRIFTS[kind])
+    assert rc == 1
+    assert evidence["areas"]["delivery_truth"]["checks"]["complete"] is False
+
+
+@pytest.mark.parametrize("kind", sorted(GRAPH_DRIFTS))
+def test_verifier_cli_rejects_a_changed_artifact_graph_or_version(tmp_path, monkeypatch, capsys, kind):
+    rc, evidence, docs = _graph_run(tmp_path, monkeypatch)
+    assert rc == 0
+    capsys.readouterr()
+    GRAPH_DRIFTS[kind](docs[PLUGIN_MANIFEST_URL])
+    assert _verifier_cli(tmp_path, evidence, docs) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no"
+    assert any("artifact identities/digests differ" in m for m in out["problems"])
+
+
+@pytest.mark.parametrize("pin", ["plugin_version", "artifact_digest"])
+def test_runner_cli_rejects_an_expectation_missing_an_immutable_pin(tmp_path, monkeypatch, pin):
+    rows = [{k: val for k, val in _ROW.items() if k != pin}]
+    rc, evidence = _run_main(tmp_path, monkeypatch, expected={**EXPECTED_IDENTITY, "plugin_artifacts": rows})
     assert rc == 1 and evidence["areas"]["delivery_truth"]["checks"]["complete"] is False

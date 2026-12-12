@@ -38,7 +38,7 @@ PROGRAM_EVIDENCE_TASK_ID = "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208"
 DEFAULT_EVIDENCE = REPO_ROOT / "docs" / "deployment" / "evidence" / PROGRAM_EVIDENCE_TASK_ID / "evidence.json"
 STORAGE_MANIFEST = REPO_ROOT / "docs" / "operations" / "storage-manifest.json"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
-SHA256 = re.compile(r"^[0-9a-f]{64}$")
+ARTIFACT_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 SKIP_EXIT = 77
 FUTURE_SKEW_SECONDS = 300  # evidence is revision-anchored proof, not a ticking clock: only future stamps are rejected
 
@@ -199,64 +199,65 @@ def one_claim(conflicts: list[str], label: str, *values: Any) -> Any:
 
 
 def plugin_identities(raw: Any, conflicts: list[str] | None = None) -> list[dict[str, Any]]:
-    """Normalise a published plugin list to ``{plugin_id, digest_sha256}`` rows (malformed rows keep ``None``).
+    """Normalise a plugin list to ``{plugin_id, plugin_version, artifact_digest}`` rows (missing fields stay ``None``).
 
-    Disagreeing spellings of one field and blank or non-string IDs are appended to ``conflicts``."""
+    Disagreeing spellings, missing or malformed pins and one plugin version pinned to two digests are appended
+    to ``conflicts``."""
     conflicts = [] if conflicts is None else conflicts
     rows: list[dict[str, Any]] = []
+    pins: dict[tuple[str, str], str] = {}
     if raw is not None and not isinstance(raw, list):
         conflicts.append("published plugin artifact list is not a list")
     for p in raw if isinstance(raw, list) else []:
         m = p if isinstance(p, Mapping) else {}
-        rows.append({"plugin_id": one_claim(conflicts, "plugin_id/pluginId", m.get("plugin_id"), m.get("pluginId")),
-                     "digest_sha256": one_claim(conflicts, "digest_sha256/digestSha256",
-                                                m.get("digest_sha256"), m.get("digestSha256"))})
-        plugin_id = rows[-1]["plugin_id"]
-        if not isinstance(plugin_id, str) or not plugin_id.strip():
-            conflicts.append(f"plugin artifact plugin_id {plugin_id!r} is not a nonblank string")
+        row = {key: one_claim(conflicts, f"{key}/{alias}", m.get(key), m.get(alias)) for key, alias in (
+            ("plugin_id", "pluginId"), ("plugin_version", "pluginVersion"), ("artifact_digest", "artifactDigest"))}
+        rows.append(row)
+        plugin_id, version, digest = row.values()
+        named = True
+        for key, value in (("plugin_id", plugin_id), ("plugin_version", version)):
+            if not isinstance(value, str) or not value.strip():
+                conflicts.append(f"plugin artifact {key} {value!r} is not a nonblank string")
+                named = False
+        if not ARTIFACT_DIGEST.fullmatch(str(digest)):
+            conflicts.append(f"plugin artifact artifact_digest {digest!r} is not sha256:<64-hex>")
+        elif named and pins.setdefault((plugin_id, version), digest) != digest:
+            conflicts.append(f"plugin {plugin_id} {version} is pinned to different digests")
     return rows
 
 
 PLUGIN_MANIFEST_VERSION = "plugin_build_manifest.v2"
 
 
-def parse_plugin_manifest(document: Any) -> list[dict[str, str]]:
-    """``{plugin_id, digest_sha256}`` per artifact of the FE build manifest; malformed or ambiguous ones raise.
+def parse_plugin_manifest(document: Any) -> list[dict[str, Any]]:
+    """One identity row per artifact of the FE build manifest; malformed or ambiguous ones raise.
 
-    The digest is that of the emitted entry file, or of the files as a whole when no path equals ``entry``;
-    either way the candidates must agree on one digest, as must repeats of one plugin version."""
+    Each artifact is a ``PluginArtifactManifestV1``; its digest is the BFF's canonical one over the whole
+    approved graph (SD_FREEZE_PLUGIN_RUNTIME §2.1)."""
     if not isinstance(document, Mapping) or document.get("manifest_version") != PLUGIN_MANIFEST_VERSION:
         raise ValueError(f"not a {PLUGIN_MANIFEST_VERSION} document")
     artifacts = document.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("artifacts must be a non-empty list")
-    identities: list[dict[str, str]] = []
-    versions: dict[tuple[str, str], str] = {}
+    # Imported on use: release probes extract scripts/ without services/, and only this path needs it.
+    bff_root = str(REPO_ROOT / "services" / "control-plane" / "bff")
+    if bff_root not in sys.path:
+        sys.path.append(bff_root)
+    from agora.widget_runtime_records import compute_artifact_digest
+
+    rows: list[dict[str, Any]] = []
     for index, artifact in enumerate(artifacts):
-        if not isinstance(artifact, Mapping):
-            raise ValueError(f"artifacts[{index}] is not an object")
-        plugin_id = artifact.get("plugin_id")
-        if not isinstance(plugin_id, str) or not plugin_id.strip():
-            raise ValueError(f"artifacts[{index}] has no plugin_id")
-        aliases: list[str] = []
-        one_claim(aliases, "plugin_id/pluginId", plugin_id, artifact.get("pluginId"))
-        if aliases:
-            raise ValueError(f"artifacts[{index}] {aliases[0]}")
-        files = artifact.get("files")
-        if not isinstance(files, list) or not files or not all(isinstance(f, Mapping) for f in files):
-            raise ValueError(f"artifacts[{index}] files must be a non-empty list of objects")
-        entries = [f for f in files if f.get("path") == artifact.get("entry")] or files
-        digests = {str(f.get("sha256") or "").removeprefix("sha256:") for f in entries}
-        if len(digests) > 1:
-            raise ValueError(f"artifacts[{index}] has ambiguous entry file digests")
-        digest = digests.pop()
-        if not SHA256.fullmatch(digest):
-            raise ValueError(f"artifacts[{index}] entry file sha256 is not 64-hex")
-        version = artifact.get("plugin_version")
-        if version is not None and versions.setdefault((plugin_id, str(version)), digest) != digest:
-            raise ValueError(f"artifacts[{index}] repeats {plugin_id} {version} with a different digest")
-        identities.append({"plugin_id": plugin_id, "digest_sha256": digest})
-    return identities
+        try:
+            digest = compute_artifact_digest(artifact)
+        except ValueError as exc:
+            raise ValueError(f"artifacts[{index}] {exc}") from exc
+        rows.append({"plugin_id": artifact["plugin_id"], "plugin_version": artifact["plugin_version"],
+                     "artifact_digest": digest})
+    conflicts: list[str] = []
+    plugin_identities(rows, conflicts)
+    if conflicts:
+        raise ValueError(conflicts[0])
+    return rows
 
 
 def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Mapping[str, Any] | None = None,
@@ -287,7 +288,7 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
     if not plugins:  # no inline identities: the served FE build manifest is the remaining existing source
         try:
             plugins = parse_plugin_manifest(fetch(f"{fe_url.rstrip('/')}/plugin-manifest.json"))
-        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError, KeyError) as exc:
+        except (ImportError, OSError, ValueError, urllib.error.URLError, json.JSONDecodeError, KeyError) as exc:
             conflicts.append(f"/plugin-manifest.json rejected: {exc}")
     return {
         "frontend_sha": manifest.get("frontendSha"),
@@ -362,10 +363,8 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
     if not str(pair.get("registry_release") or "").strip():
         rep.fail("delivery_truth", "exact_pair.registry_release missing")
     plugins = pair.get("plugin_artifacts")
-    if not isinstance(plugins, list) or not plugins or not all(
-            isinstance(p, Mapping) and SHA256.fullmatch(str(p.get("digest_sha256") or "")) and p.get("plugin_id")
-            for p in plugins):
-        rep.fail("delivery_truth", "exact_pair.plugin_artifacts needs >=1 {plugin_id, digest_sha256}")
+    if not isinstance(plugins, list) or not plugins:  # row contents are judged by identity_problems
+        rep.fail("delivery_truth", "exact_pair.plugin_artifacts needs >=1 {plugin_id, plugin_version, artifact_digest}")
     for problem in identity_problems(pair, observed, ancestry):
         rep.fail("delivery_truth", problem)
     record = evidence.get("observed_identity")
@@ -431,7 +430,7 @@ def _area_entry(rep: Report, evidence: Mapping[str, Any], area: str) -> Mapping[
     conflicts: list[str] = []
     if not isinstance(pair, Mapping) or any(pair.get(k) != top.get(k) for k in (
             "backend_sha", "frontend_sha", "registry_release")) or (
-            "plugin_artifacts" in pair and sorted(map(repr, map(sorted_items, plugin_identities(pair.get("plugin_artifacts"), conflicts))))
+            sorted(map(repr, map(sorted_items, plugin_identities(pair.get("plugin_artifacts"), conflicts))))
             != sorted(map(repr, map(sorted_items, plugin_identities(top.get("plugin_artifacts")))))):
         rep.fail(area, "area evidence is not bound to the exact FE/BFF/Registry identity")
     for problem in conflicts:

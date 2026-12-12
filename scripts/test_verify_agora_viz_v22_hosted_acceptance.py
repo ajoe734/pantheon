@@ -10,19 +10,22 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_agora_viz_v22_hosted_acceptance as v  # noqa: E402
 
+sys.path.append(str(v.REPO_ROOT / "services" / "control-plane" / "bff"))
+from agora.widget_runtime_records import compute_artifact_digest  # noqa: E402
+
 BE, FE = "a" * 40, "b" * 40
 NOW = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 PAIR = {"backend_sha": BE, "frontend_sha": FE, "registry_release": "reg-2.2.0",
-        "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]}
+        "plugin_artifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]}
 OBSERVED = {"frontend_sha": FE, "backend_sha": BE, "bff_version_sha": BE, "deployment_state": "deployed",
-            "registry_release": "reg-2.2.0", "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}],
+            "registry_release": "reg-2.2.0", "plugin_artifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}],
             "identity_conflicts": []}
 PASS = lambda *keys: {k: {"passed": True} for k in keys}  # noqa: E731
 
 
 def area(**extra):
     base = {"result": "passed", "observed_at": NOW, "evidence_refs": ["run:1"],
-            "exact_pair": {k: PAIR[k] for k in ("backend_sha", "frontend_sha", "registry_release")},
+            "exact_pair": dict(PAIR),
             "checks": PASS("complete")}
     base.update(extra)
     return base
@@ -193,7 +196,7 @@ CSP = ("default-src 'self'; script-src 'self' https://apis.google.com https://ww
 
 def _healthy_fetch(url):
     return ({"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed", "registryRelease": "reg-2.2.0",
-             "pluginArtifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]}
+             "pluginArtifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]}
             if url.endswith("deployment.json") else {"source_commit_sha": BE})
 
 
@@ -248,9 +251,9 @@ def test_registry_absent_or_drifted_is_never_accepted(registry):
 
 
 @pytest.mark.parametrize("plugins", [
-    None, [], [{"plugin_id": "p1", "digest_sha256": "d" * 64}], [{"plugin_id": "p2", "digest_sha256": "c" * 64}],
-    [{"plugin_id": "p1"}], [{"plugin_id": "p1", "digest_sha256": "c" * 64}, {"plugin_id": "p9", "digest_sha256": "c" * 64}],
-    [{"plugin_id": "p1", "digest_sha256": "c" * 64}, {"plugin_id": "p1", "digest_sha256": "d" * 64}]])
+    None, [], [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "d" * 64}], [{"plugin_id": "p2", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}],
+    [{"plugin_id": "p1"}], [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}, {"plugin_id": "p9", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}],
+    [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}, {"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "d" * 64}]])
 def test_changed_missing_or_extra_plugin_identity_is_never_accepted(plugins):
     r = run(good(), {**OBSERVED, "plugin_artifacts": plugins})
     assert r["overall_status"] == "failed" and r["delivery_states"]["accepted"] == "no"
@@ -258,16 +261,16 @@ def test_changed_missing_or_extra_plugin_identity_is_never_accepted(plugins):
 
 def test_plugin_digest_shape_alone_is_not_identity():
     e = good()
-    e["exact_pair"] = {**PAIR, "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "e" * 64}]}
+    e["exact_pair"] = {**PAIR, "plugin_artifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "e" * 64}]}
     assert run(e)["overall_status"] == "failed"
 
 
 def test_contradictory_served_manifests_are_recorded_and_fail():
     fetch = lambda url: ({"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed", "registryRelease": "reg-2.2.0",  # noqa: E731
-                          "pluginArtifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]}
+                          "pluginArtifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "c" * 64}]}
                          if url.endswith("deployment.json") else
                          {"source_commit_sha": BE, "registry_release": "reg-other",
-                          "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "d" * 64}]})
+                          "plugin_artifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "d" * 64}]})
     obs = v.observe_deployment("https://fe", "https://bff", fetch)
     assert len(obs["identity_conflicts"]) == 2
     assert run(good(), obs)["overall_status"] == "failed"
@@ -377,7 +380,7 @@ def test_real_two_repo_ancestry(tmp_path):
 
 def test_area_plugin_identity_conflicting_with_top_level_is_never_accepted():
     ev = good()
-    ev["areas"]["plugin_runtime"]["exact_pair"]["plugin_artifacts"] = [{"plugin_id": "p1", "digest_sha256": "9" * 64}]
+    ev["areas"]["plugin_runtime"]["exact_pair"]["plugin_artifacts"] = [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "9" * 64}]
     report = run(ev)
     assert report["delivery_states"]["accepted"] == "no" and report["overall_status"] == "failed"
 
@@ -392,15 +395,17 @@ def test_skipped_or_blocked_required_journey_is_never_accepted_even_with_pass_fl
 
 
 def test_cli_observe_reads_plugin_manifest_and_keeps_provenance():
-    manifest = {"manifest_version": "plugin_build_manifest.v2", "artifacts": [
-        {"plugin_id": "p1", "entry": "a.js", "files": [{"path": "a.js", "sha256": "c" * 64}]}]}
+    artifact = _artifact(ENTRY)
+    manifest = {"manifest_version": "plugin_build_manifest.v2", "artifacts": [artifact]}
+    pair = {**PAIR, "plugin_artifacts": [{"plugin_id": "p1", "plugin_version": "1.0.0",
+                                          "artifact_digest": compute_artifact_digest(artifact)}]}
     docs = {"https://fe/deployment.json": {"frontendSha": FE, "bffCommit": BE, "registryRelease": "reg-2.2.0", "pairId": "pr1",
                                            "profile": "dev", "deploymentState": "deployed"},
             "https://bff/bff/version": {"source_commit_sha": BE},
             "https://fe/plugin-manifest.json": manifest}
     observed = v.observe_deployment("https://fe", "https://bff", docs.__getitem__)
-    assert observed["plugin_artifacts"] == PAIR["plugin_artifacts"] and observed["pair_id"] == "pr1" and observed["profile"] == "dev"
-    assert v.identity_problems(PAIR, observed, ANC) == []
+    assert observed["plugin_artifacts"] == pair["plugin_artifacts"] and observed["pair_id"] == "pr1" and observed["profile"] == "dev"
+    assert v.identity_problems(pair, observed, ANC) == []
     del docs["https://fe/plugin-manifest.json"]
     observed = v.observe_deployment("https://fe", "https://bff", docs.__getitem__)
     assert observed["plugin_artifacts"] == [] and any("plugin-manifest.json" in c for c in observed["identity_conflicts"])
@@ -465,11 +470,13 @@ CONFLICTING_CLAIMS = {
     "commit": {"commit": "9" * 40}, "frontend.commitSha": {"frontend": {"commitSha": "9" * 40}},
     "bffSourceCommitSha": {"bffSourceCommitSha": "9" * 40}, "bff.sourceCommitSha": {"bff": {"sourceCommitSha": "9" * 40}},
     "pluginId": {"pluginArtifacts": [{**ROW, "pluginId": "other"}]},
-    "digestSha256": {"pluginArtifacts": [{**ROW, "digestSha256": "d" * 64}]},
+    "artifactDigest": {"pluginArtifacts": [{**ROW, "artifactDigest": "sha256:" + "d" * 64}]},
+    "pluginVersion": {"pluginArtifacts": [{**ROW, "pluginVersion": "2.0.0"}]},
 }
 AGREEING_CLAIMS = {
     "commit": FE, "frontend": {"commitSha": FE}, "bffSourceCommitSha": BE, "bff": {"sourceCommitSha": BE},
-    "pluginArtifacts": [{**ROW, "pluginId": ROW["plugin_id"], "digestSha256": ROW["digest_sha256"]}],
+    "pluginArtifacts": [{**ROW, "pluginId": ROW["plugin_id"], "pluginVersion": ROW["plugin_version"],
+                         "artifactDigest": ROW["artifact_digest"]}],
 }
 
 
@@ -522,8 +529,11 @@ def _fetch_manifest(*artifacts):
 
 
 def _artifact(*files, **extra):
-    return {"plugin_id": "p1", "plugin_version": "1.0.0", "entry": "assets/plugin.js",
-            "files": [{"path": path, "sha256": char * 64} for path, char in files], **extra}
+    return {"manifest_version": "1.0", "plugin_id": "p1", "plugin_version": "1.0.0", "host_api_version": "1.0.0",
+            "source_digest": "sha256:" + "9" * 64, "build_recipe_digest": "sha256:" + "8" * 64,
+            "entry": "assets/plugin.js",
+            "files": [{"path": path, "kind": "css" if path.endswith(".css") else "js", "bytes": 1, "sha256": char * 64}
+                      for path, char in files], **extra}
 
 
 ENTRY = ("assets/plugin.js", "c")
@@ -544,9 +554,31 @@ def test_cli_ambiguous_build_manifest_is_never_accepted(tmp_path, capsys, kind):
 
 
 def test_cli_unambiguous_build_manifest_is_the_positive_control(tmp_path, capsys):
-    artifact = _artifact(("assets/plugin.css", "f"), ENTRY, ENTRY, pluginId="p1")
-    assert _cli(tmp_path, good(), _fetch_manifest(artifact)) == 0
+    artifact = _artifact(("assets/plugin.css", "f"), ENTRY)
+    evidence = good()
+    rows = [{"plugin_id": "p1", "plugin_version": "1.0.0", "artifact_digest": compute_artifact_digest(artifact)}]
+    evidence["exact_pair"] = {**PAIR, "plugin_artifacts": rows}
+    evidence["observed_identity"]["plugin_artifacts"] = rows
+    for entry in evidence["areas"].values():
+        entry["exact_pair"] = dict(evidence["exact_pair"])
+    assert _cli(tmp_path, evidence, _fetch_manifest(artifact)) == 0
     assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
+
+
+@pytest.mark.parametrize("pin", ["plugin_version", "artifact_digest"])
+@pytest.mark.parametrize("where", ["expected", "area", "recorded"])
+def test_cli_missing_immutable_pin_is_never_accepted(tmp_path, capsys, where, pin):
+    evidence = good()
+    rows = [{k: val for k, val in ROW.items() if k != pin}]
+    if where == "expected":
+        evidence["exact_pair"] = {**PAIR, "plugin_artifacts": rows}
+    elif where == "area":
+        evidence["areas"]["plugin_runtime"]["exact_pair"] = {**PAIR, "plugin_artifacts": rows}
+    else:
+        evidence["observed_identity"]["plugin_artifacts"] = rows
+    assert _cli(tmp_path, evidence) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no" and any(pin in m for m in out["problems"])
 
 
 @pytest.mark.parametrize("plugin_id", ["  ", 7])
@@ -560,7 +592,8 @@ def test_cli_blank_or_non_string_plugin_id_is_never_accepted_even_when_expected(
     assert out["delivery_states"]["accepted"] == "no" and any("nonblank string" in m for m in out["problems"])
 
 
-@pytest.mark.parametrize("alias", [{"digestSha256": "d" * 64}, {"pluginId": "other"}])
+@pytest.mark.parametrize("alias", [{"artifactDigest": "sha256:" + "d" * 64}, {"pluginId": "other"},
+                                   {"pluginVersion": "2.0.0"}])
 def test_cli_area_plugin_alias_conflict_fails_that_area(tmp_path, capsys, alias):
     evidence = good()
     evidence["areas"]["plugin_runtime"]["exact_pair"]["plugin_artifacts"] = [{**ROW, **alias}]
