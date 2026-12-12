@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-REVIEWER-AUTHORED-HEAD-HOLD-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause_class": "WP4.3, reviewer authored commits in the frozen review range (problem register #8868)",
+  "source_base": "0f854c87ab69aa4f1ce59ff29dbb6ac5880ade8d",
+  "tested_source": "9a30093f42ce3331b9135d5a77a75a50cbb35d64",
+  "scope": [
+    ".orchestrator/supervisor.py",
+    ".orchestrator/test_supervisor.py",
+    "scripts/ai_status.py",
+    "scripts/test_ai_status.py",
+    "docs/deployment/evidence/SUP-REVIEWER-AUTHORED-HEAD-HOLD-20261212/evidence.json"
+  ],
+  "functional_evidence": [
+    "Both handoff and reviewer selection call _task_commit_agents. It reads non-merge commit bodies and committer timestamps in one Git log over the frozen base..head, filters the exact Task-ID using the existing parser and retains handoff's head-only fallback. Prior-owner audit and independent family checks remain in place.",
+    "The isolated #8850 fixture reconstructs 19 task commits for Codex / Claude2 at generation 54. A Claude2 commit at the base and a later Antigravity commit outside the frozen range do not count. Only the 14 Claude2 commits appear in the conflict list. TaskStore retains review and the binding, records Human/Ops and reviewer_authored_head, and rejects stale observations. No dispatch is planned.",
+    "An existing queued review with a single reviewer commit is completed without launching a worker. The held review's lost lease at generation 52 produces one held receipt at generation 53. Restart with pending or reassigned recovery at generation 54 settles the fence without reserving another worker.",
+    "Human/Ops assignment to Antigravity2 is refused with both commit IDs. Antigravity is eligible despite sharing that author's family and receives the subsequent generation 55 review reservation. The #8849 fixture exercises the local operator registry across split roots, case normalization, unrelated Task-ID filtering, audit of notes and preservation of unrelated waits.",
+    "Tests use generated Git objects and isolated task journals. They do not read or modify the two incident tasks or PRs. Missing Git objects and non-overlap retain normal review dispatch."
+  ],
+  "existing_assertions_changed": false,
+  "test_fixture_change": "The existing worker and queue factory accepts the scenario task ID. TASK-1 remains the default. No prior test or assertion was removed.",
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "storage": "Uses the existing waiting_for, next, activity outbox and recovery receipt. One hold per conflict, with one SHA per matching task commit. A successful replacement clears the wait and replaces next. Existing audit and receipt retention apply.",
+    "cadence": "Local Git lookup only on review selection, launch validation, recovery or operator assignment. A recorded hold prevents repeated lookups on dispatch."
+  },
+  "activation": "Functional evidence only. Governed runtime promotion and live operator verification are separate. Verify no review launch for an author, a held receipt on lease loss, and successful assignment and dispatch to an independent replacement.",
+  "validation": [
+    {
+      "command": "TMPDIR=/var/tmp timeout 80 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py scripts/test_ai_status.py -k reviewer_authored_head --tb=short",
+      "result": "7 passed, 2 subtests passed",
+      "exit_code": 0
+    },
+    {
+      "command": "TMPDIR=/var/tmp timeout 360 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py scripts/test_ai_status.py --tb=short",
+      "result": "1029 passed, 613 subtests passed in 157.89s",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id SUP-REVIEWER-AUTHORED-HEAD-HOLD-20261212",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    "Worker test isolation depends on the temporary directory. The first full run on 262e123df exited 1 (1025 passed, 4 failed). The nested worker could not write fake_worker_evidence.json under its parent worker's read-only temp path. Three archive cases detected /tmp/.git even though Git could not resolve a repository there. All four passed unchanged with TMPDIR=/var/tmp, as did the full final regression suite. Coordinator to route test-environment isolation separately."
+  ]
+}
