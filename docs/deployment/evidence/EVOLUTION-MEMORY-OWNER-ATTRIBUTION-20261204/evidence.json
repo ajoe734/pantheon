@@ -1,0 +1,129 @@
+{
+  "task_id": "EVOLUTION-MEMORY-OWNER-ATTRIBUTION-20261204",
+  "title": "Preserve verified Persona attribution on the existing Evolution decision contract",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "register_class": "RC2 WP2.3 (Memory AC2 owner dependency)",
+  "parent_task_id": "MEMORY-WRITEBACK-WIRING-20261112",
+  "delivery_state": "source_ready_for_independent_review",
+  "generated_at": "2026-12-04T18:44:00Z",
+  "repository": "ajoe734/pantheon",
+  "branch": "task/EVOLUTION-MEMORY-OWNER-ATTRIBUTION-20261204",
+  "base_ref": "origin/dev",
+  "base_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "code_head_before_evidence_commit": "6f48954d7dceee0bf3218f79f79d0d0215e85925",
+  "dev_sync_for_shared_ci_fix": {
+    "previous_reviewed_head_sha": "30b7ece50898e8097fca599ea673b95a8b60bd15",
+    "previous_reviewer": "Codex2",
+    "shared_ci_fix_pr": 8459,
+    "shared_ci_fix_reviewed_head_sha": "ba564a728abcbe104725a6265063828b330b612e",
+    "shared_ci_fix_ci_run_id": 47391172960,
+    "shared_ci_fix_dev_merge_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+    "branch_merge_commit_sha": "6f48954d7dceee0bf3218f79f79d0d0215e85925",
+    "code_changes_since_previous_reviewed_head": "none (clean merge of origin/dev 316d5135913de32c0bdb2f4cc2b990ef34741f49 plus this evidence refresh)"
+  },
+  "rework_for_review_reject": {
+    "rejected_head_sha": "0a5a73062c7b22ebc590a0888505a9be6320791f",
+    "reviewer": "Codex2",
+    "fix_commit_sha": "5d26e783b",
+    "summary": "Distinguished unset persona_id_override (_UNSET_PERSONA_OVERRIDE) from explicit verified-null (None) in _build_proposed_decision, stopped postmortem_bridge.build_published_postmortem_proposal_request from initializing resolved_persona_id from unverified claims when binding_owner is None, stripped unverified metadata.persona_id on verified-null incident/postmortem proposals, narrowed _is_incident_postmortem_proposal so ordinary non-incident proposals preserve their explicit persona_id, and added absent-reader negative coverage for direct, opaque-binding-only, delivery_event, and bridge-builder claims plus ordinary non-incident proposals."
+  },
+  "scoped_artifacts": [
+    "services/evolution/auto_consumer_runtime.py",
+    "services/evolution/postmortem_bridge.py",
+    "services/evolution/main.py",
+    "services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+    "docs/deployment/evidence/EVOLUTION-MEMORY-OWNER-ATTRIBUTION-20261204/evidence.json"
+  ],
+  "changes_summary": {
+    "services/evolution/auto_consumer_runtime.py": "Reused existing PoolOwner Capital reader authority (AUTO_CONSUMER_CAPITAL_URL + AUTO_CONSUMER_CAPITAL_TOKEN / rotating AUTO_CONSUMER_CAPITAL_TOKEN_FILE via configured_service_token) and added fail-closed PoolOwner.resolve_binding_persona() calling existing GET /api/bindings/{id} with exact binding key, same-tenant, exact capital pool, active/non-revoked status, non-empty persona_id, and conflict checks. Never infers persona_id from opaque binding strings.",
+    "services/evolution/postmortem_bridge.py": "Updated build_published_postmortem_proposal_request() to reject conflicting persona_capital_binding_id, capital_pool_id, or persona_id values between postmortem and incident, initialize resolved_persona_id to None so unverified Persona claims are never emitted when binding_owner is None, optionally verify Persona attribution via the existing same-tenant binding owner, and preserve verified persona_id on the ProposeRequest payload while keeping original deterministic decision_id and source metadata intact.",
+    "services/evolution/main.py": "Updated MGMT-EVO-002 (POST /api/evolution/proposals/from-incident), POST /api/evolution/proposals/from-postmortem-published, and POST /api/evolution/proposals (including postmortem.published delivery_event) to validate attribution consistency, distinguish unset persona_id_override from explicit verified-null so unverified claimed persona_id is never persisted on incident/postmortem proposals when no Capital reader is configured while ordinary non-incident proposals retain their explicit persona_id, reuse PoolOwner when the existing AUTO_CONSUMER_CAPITAL_* reader boundary is configured, preserve verified persona_id on DecisionResponse/EvolutionDecision without inferring from opaque binding strings, and fail closed (422/409/503) on missing, revoked, non-active, wrong-tenant, wrong-pool, conflicting, or unavailable binding attribution.",
+    "services/evolution/tests/test_postmortem_evolution_decision_e2e.py": "Added 22 offline positive and negative tests covering active opaque bindings across MGMT-EVO-002 /from-incident, /from-postmortem-published, and postmortem.published outbox delivery; unchanged learning_feedback_bridge terminal vs nonterminal consumer behavior; rotating AUTO_CONSUMER_CAPITAL_TOKEN_FILE and unsafe/missing file fail-closed checks; never inferring Persona from parseable PCB strings; absent-reader negative coverage for direct top-level, opaque-binding-only, delivery_event top-level, and bridge-builder claims plus ordinary non-incident proposal preservation; revoked/pending/suspended/expired/blank bindings; wrong tenant, wrong pool, wrong binding key, and missing persona; 409 conflict rejection; and nonterminal postmortems."
+  },
+  "acceptance_verification": [
+    {
+      "ac": "AC1",
+      "requirement": "Preserve Persona already verified by the existing authorized same-tenant binding owner in the present decision persona_id contract; retain exact tenant, pool and binding comparisons; reject missing, conflicting and revoked attribution; preserve original source and decision IDs; never infer Persona from an opaque binding string.",
+      "verdict": "passed_offline",
+      "evidence": [
+        "test_from_incident_preserves_verified_persona_from_active_binding",
+        "test_from_postmortem_published_preserves_verified_persona_and_replay_idempotency",
+        "test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only",
+        "test_never_infers_persona_from_parseable_binding_when_owner_unconfigured_or_missing",
+        "test_absent_reader_omits_unverified_persona_claims_and_preserves_ordinary_proposals",
+        "test_revoked_and_non_active_bindings_fail_closed_across_paths",
+        "test_wrong_tenant_pool_binding_or_missing_persona_fails_closed",
+        "test_conflicting_attribution_fails_closed_with_409",
+        "test_postmortem_outbox_delivery_fails_closed_on_revoked_and_conflicting_binding",
+        "test_pool_owner_resolve_binding_persona_direct_checks"
+      ]
+    },
+    {
+      "ac": "AC2",
+      "requirement": "Reuse existing owner authority and existing event flow; preserve worker credential boundary; record exact remaining owner/protocol dependency if neither existing producer nor authorized owner flow can safely communicate the verified field within this scope; no new credential, endpoint, broker/capital operation, writer, or historic replay.",
+      "verdict": "passed_offline_with_explicit_remaining_compose_dependency",
+      "remaining_owner_protocol_dependency": {
+        "summary": "The Evolution producer code now reuses PoolOwner and the existing AUTO_CONSUMER_CAPITAL_URL + AUTO_CONSUMER_CAPITAL_TOKEN(_FILE) (capital-reader) authority whenever configured in the Evolution service environment, without adding credentials, endpoints, writers, or Compose edits in this scope. In current docker-compose.yml and scripts/issue_dev_paper_principals.py, however, AUTO_CONSUMER_CAPITAL_TOKEN_FILE (capital-reader) is issued to evolution-daily-sweep-scheduler (dev-paper-evolution-scheduler-tokens) and persona-evaluator-agent, NOT to evolution (dev-paper-evolution-tokens) or postmortems. Because evolution-daily-sweep-scheduler is outside the synchronous /from-incident, /from-postmortem-published, and postmortem.published -> /api/evolution/proposals event flow and persona_id is an immutable proposal field with no mutation route, hosted evolution preserves its credential boundary (omitting unverified Persona claims and leaving persona_id=null rather than accepting unverified claims or parsing opaque binding strings) until an authorized Compose/principal-wiring change grants the existing read-only AUTO_CONSUMER_CAPITAL_URL + AUTO_CONSUMER_CAPITAL_TOKEN_FILE (capital-reader) boundary to the evolution service.",
+        "evolution_compose_location": "docker-compose.yml:2764-2835 (dev-paper-evolution-tokens)",
+        "scheduler_compose_location": "docker-compose.yml:2878-2937 (dev-paper-evolution-scheduler-tokens with AUTO_CONSUMER_CAPITAL_TOKEN_FILE)",
+        "principal_issuer_location": "scripts/issue_dev_paper_principals.py:284-298",
+        "postmortems_compose_location": "docker-compose.yml:1552-1591 (no Capital URL or principal mount)",
+        "existing_role_required": "capital-reader (existing AUTO_CONSUMER_CAPITAL_TOKEN principal, read-only GET /api/bindings/{id}, tenant-scoped)"
+      }
+    },
+    {
+      "ac": "AC3",
+      "requirement": "Offline tests with current authorized binding and negative opaque/revoked, conflicts, wrong tenant/pool and nonterminal inputs; keep original Memory parent and its six hosted criteria open until proven on hosted.",
+      "verdict": "passed_offline",
+      "parent_memory_task_state": "MEMORY-WRITEBACK-WIRING-20261112 remains untouched and open with all six hosted acceptance criteria and hosted external_wait; zero hosted writes or authentication claims."
+    }
+  ],
+  "constraints_preserved": {
+    "new_credentials_added": false,
+    "new_endpoints_added": false,
+    "new_writers_or_recurring_jobs_added": false,
+    "broker_or_capital_operations_added": false,
+    "learning_feedback_bridge_edited": false,
+    "memory_service_edited": false,
+    "docker_compose_edited": false,
+    "historical_replay_performed": false,
+    "revoked_root62_bindings_skipped": true,
+    "hosted_writes": 0
+  },
+  "residual_findings": [
+    {
+      "register_class": "RC2 WP2.3",
+      "area": "services/evolution/sweep.py (build_decision_from_incident / POST /api/evolution/daily-sweep)",
+      "detail": "Outside this task's scoped artifacts; daily sweep incident proposals also populate metadata.persona_capital_binding_id with persona_id=None and should be wired to the same verified binding owner once evolution receives read-only Capital reader authority."
+    },
+    {
+      "register_class": "RC2 WP2.3",
+      "area": "docker-compose.yml and scripts/issue_dev_paper_principals.py (evolution service credential boundary)",
+      "detail": "Existing read-only AUTO_CONSUMER_CAPITAL_URL + AUTO_CONSUMER_CAPITAL_TOKEN_FILE (capital-reader) authority is currently mounted on evolution-daily-sweep-scheduler, not on evolution. Separate authorized compose/principal wiring is required before hosted evolution can resolve Capital bindings at proposal admission."
+    },
+    {
+      "register_class": "RC2 WP2.3",
+      "area": "services/persona/learning_feedback_bridge.py",
+      "detail": "Unchanged per task scope; legacy top-level parse_persona_id_from_pcb fallback remains tracked under existing RC2 WP2.3 / MEMORY-WRITEBACK-WIRING-20261112."
+    }
+  ],
+  "verification_commands": [
+    ".venv-pantheon/bin/python3 -m py_compile services/evolution/auto_consumer_runtime.py services/evolution/postmortem_bridge.py services/evolution/main.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+    "timeout 180 .venv-pantheon/bin/python3 -m pytest -v services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+    "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/evolution/test_postmortem_bridge.py services/evolution/test_auto_consumer_runtime.py services/evolution/test_auto_consumer.py services/evolution/test_auto_consumer_dispatch.py services/evolution/test_evolution_service.py services/postmortems/test_evochain_003_delivery.py services/research/tests/test_memory_writeback_wiring.py",
+    "git diff --check origin/dev...HEAD",
+    "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+    "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
+    "git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status"
+  ],
+  "verification_results": {
+    "py_compile": "exit 0 (4 files compiled cleanly)",
+    "postmortem_evolution_decision_e2e": "exit 0 (29 passed, 3 warnings in 9.07s)",
+    "focused_regression_suite_post_merge": "exit 0 (338 passed, 15 warnings in 76.06s on base 316d5135913de32c0bdb2f4cc2b990ef34741f49)",
+    "git_diff_check": "exit 0",
+    "diff_budget": "exit 0 (production +512/-32 net +480; test +1177/-0 net +1177; docs/evidence updated)",
+    "commit_trailers": "exit 0",
+    "runtime_mirror_guard": "exit 0"
+  }
+}

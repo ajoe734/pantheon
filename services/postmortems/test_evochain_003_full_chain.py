@@ -40,6 +40,19 @@ def clean_chain(monkeypatch):
     monkeypatch.setenv("INCIDENTS_OUTBOX_BACKOFF_BASE_SECONDS", "0")
     monkeypatch.setenv("POSTMORTEMS_OUTBOX_BACKOFF_BASE_SECONDS", "0")
 
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_URL", "http://capital.test")
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_TOKEN", "synthetic-capital-reader")
+    monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", raising=False)
+
+    def _capital_get(method, url, headers, body):
+        assert method == "GET" and body is None
+        assert url == "http://capital.test/api/bindings/pcb-evochain-full"
+        return 200, {"binding_id": "pcb-evochain-full", "tenant_id": headers["X-Tenant-Id"],
+                     "capital_pool_id": "pool-evochain-full", "persona_id": "persona-evochain-full",
+                     "status": "active"}
+
+    monkeypatch.setattr(evolution_main, "_binding_owner_transport", _capital_get)
+
     _remove_store_file(incidents_main.store)
     incidents_main.store._incidents.clear()
     incidents_main.store._postmortems.clear()

@@ -601,7 +601,11 @@ def test_soul_stages_memory_candidates_and_never_tells_agent_to_edit_memory_md()
 def test_tool_profile_is_read_only_plus_proposal_and_validator_fails_closed():
     policy = sync.persona_agent_runtime_policy()["tools"]
     assert policy["allow"] == [
-        "read", sync.PERSONA_PROPOSAL_TOOL, sync.PERSONA_MEMORY_RECALL_TOOL, sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        "read",
+        sync.PERSONA_PROPOSAL_TOOL,
+        sync.PERSONA_MEMORY_RECALL_TOOL,
+        sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL,
     ]
     assert "reflect" not in " ".join(policy["allow"])
     for forbidden in ("broker_place_order", "capital_allocate", "lifecycle_promote", "exec"):
@@ -634,6 +638,34 @@ def test_tool_profile_requires_each_brokered_tool_and_every_current_deny():
         sync.assert_persona_agent_tool_profile({**policy, "allow": [*policy["allow"], "persona_reflect"]})
     with pytest.raises(ValueError, match="duplicate"):
         sync.assert_persona_agent_tool_profile({**policy, "allow": [*policy["allow"], "read"]})
+
+
+def test_tool_profile_legacy_compatibility_and_deterministic_revision():
+    import pytest
+
+    current = sync.persona_agent_runtime_policy()["tools"]
+    legacy = {
+        **current,
+        "allow": [t for t in current["allow"] if t != sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+    }
+    with pytest.raises(ValueError, match="missing_tool:persona_capability_snapshot"):
+        sync.assert_persona_agent_tool_profile(legacy)
+    sync.assert_persona_agent_tool_profile(legacy, allow_legacy=True)
+    # Legacy mode still rejects forbidden tools, missing denies, and unlocked exec.
+    with pytest.raises(ValueError, match="forbidden_tool:broker_place_order"):
+        sync.assert_persona_agent_tool_profile(
+            {**legacy, "allow": [*legacy["allow"], "broker_place_order"]}, allow_legacy=True
+        )
+    with pytest.raises(ValueError, match="missing_deny:exec"):
+        sync.assert_persona_agent_tool_profile(
+            {**legacy, "deny": [d for d in legacy["deny"] if d != "exec"]}, allow_legacy=True
+        )
+    rev_current = sync.persona_tool_profile_revision(current)
+    rev_legacy = sync.persona_tool_profile_revision(legacy)
+    assert rev_current.startswith(sync.PERSONA_TOOL_PROFILE_REVISION + ":")
+    assert rev_legacy.startswith(sync.LEGACY_PERSONA_TOOL_PROFILE_REVISION + ":")
+    assert rev_current != rev_legacy
+    assert sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL in sync.build_persona_soul(PERSONA_CRYPTO)
 
 
 def test_invalid_harness_digest_is_reported_not_rendered():
@@ -795,3 +827,505 @@ def test_sync_follows_gateway_default_chain_and_registry_at_sync_time():
     persona = next(a for a in written if a["id"] == "persona-crypto")
     # CLI-runtime ref never lands in a persona fallback list.
     assert persona["model"] == {"primary": "gw-a/one", "fallbacks": ["gw-b/two"]}
+
+
+def test_research_readonly_tool_profile_validator_revision_and_soul():
+    """Bounded research_readonly profile allows only capability_snapshot and denies native read plus all writes/proposals/memory."""
+    import pytest
+
+    policy = sync.persona_research_readonly_runtime_policy()
+    tools = policy["tools"]
+    assert tools["allow"] == [sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+    assert {
+        "read",
+        sync.PERSONA_PROPOSAL_TOOL,
+        sync.PERSONA_MEMORY_RECALL_TOOL,
+        sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        "exec",
+        "process",
+        "write",
+        "edit",
+        "apply_patch",
+        "browser",
+        "web_fetch",
+        "web_search",
+    } <= set(tools["deny"])
+    assert tools["exec"]["security"] == "deny"
+
+    rev = sync.persona_tool_profile_revision(tools)
+    assert rev.startswith(f"{sync.PERSONA_RESEARCH_READONLY_PROFILE_REVISION}:")
+    assert sync.persona_tool_profile_revision(sync.PERSONA_AGENT_TOOL_PROFILE).startswith(
+        f"{sync.PERSONA_TOOL_PROFILE_REVISION}:"
+    )
+
+    # Ordinary validator still rejects research_readonly profile (separation preserved).
+    with pytest.raises(ValueError, match="persona_agent_tool_profile_missing_tool"):
+        sync.assert_persona_agent_tool_profile(tools)
+    # Research-readonly validator rejects ordinary profile, native read, missing denies, forbidden tools, or missing exec deny.
+    with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_forbidden_tool"):
+        sync.assert_persona_research_readonly_tool_profile(sync.PERSONA_AGENT_TOOL_PROFILE)
+    with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_forbidden_tool:read"):
+        sync.assert_persona_research_readonly_tool_profile(
+            {**tools, "allow": ["read", sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL]}
+        )
+    with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_missing_deny:read"):
+        sync.assert_persona_research_readonly_tool_profile(
+            {**tools, "deny": [d for d in tools["deny"] if d != "read"]}
+        )
+    for bad in (
+        {**tools, "allow": []},
+        {**tools, "allow": [sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL, sync.PERSONA_MEMORY_RECALL_TOOL]},
+        {**tools, "deny": [d for d in tools["deny"] if d != sync.PERSONA_PROPOSAL_TOOL]},
+        {**tools, "deny": [d for d in tools["deny"] if d != sync.PERSONA_MEMORY_RECALL_TOOL]},
+        {**tools, "exec": {"security": "allow"}},
+    ):
+        with pytest.raises(ValueError):
+            sync.assert_persona_research_readonly_tool_profile(bad)
+
+    spec = sync.desired_agent_spec(
+        {
+            "persona_id": "persona-pilot-ro",
+            "name": "Pilot RO",
+            "mandate": "Bounded read-only capability acceptance",
+            "lifecycle_state": "research_only",
+            "tenant_id": "pantheon-dev",
+            "metadata": {"research_readonly_enabled": True, "execution_authority": "none"},
+        },
+        profile_scope="research_readonly",
+    )
+    assert "research_readonly" in spec.soul
+    assert sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL in spec.soul
+    assert "MEMORY.md" not in spec.soul
+    assert "NO native filesystem `read`" in spec.soul
+    assert "NO proposal submission" in spec.soul
+
+
+def test_p0c_native_tool_search_and_research_child_profiles_and_soul():
+    import pytest
+    # 1. Versioned v3 ordinary native profile includes P0-A verified embedded search & subagent tools.
+    native_policy = sync.persona_agent_runtime_policy(enable_native_search_and_subagent=True)
+    native_tools = native_policy["tools"]
+    assert set(sync.NATIVE_TOOL_SEARCH_TOOLS) <= set(native_tools["allow"])
+    assert set(sync.NATIVE_SUBAGENT_TOOLS) <= set(native_tools["allow"])
+    assert native_tools["toolSearch"] == {"mode": "tools"}
+    assert native_tools["exec"]["security"] == "deny"
+    assert sync.persona_tool_profile_revision(native_tools).startswith(
+        f"{sync.PERSONA_NATIVE_TOOL_PROFILE_REVISION}:"
+    )
+    sync.assert_persona_agent_tool_profile(native_tools, allow_native=True)
+    with pytest.raises(ValueError, match="persona_agent_tool_profile_forbidden_tool"):
+        sync.assert_persona_agent_tool_profile(native_tools, allow_native=False)
+    with pytest.raises(ValueError, match="persona_agent_tool_profile_invalid_tool_search_mode"):
+        sync.assert_persona_agent_tool_profile({**native_tools, "toolSearch": {"mode": "code"}})
+
+    # 2. Approved read-only research child profile: snapshot + read-only search only, depth-1 lock.
+    child_policy = sync.persona_research_child_runtime_policy()
+    child_tools = child_policy["tools"]
+    assert set(child_tools["allow"]) == {
+        sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        *sync.NATIVE_TOOL_SEARCH_TOOLS,
+    }
+    assert {
+        "read",
+        "exec",
+        "write",
+        sync.PERSONA_PROPOSAL_TOOL,
+        sync.PERSONA_MEMORY_RECALL_TOOL,
+        sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        *sync.NATIVE_SUBAGENT_TOOLS,
+    } <= set(child_tools["deny"])
+    assert sync.persona_tool_profile_revision(child_tools).startswith(
+        f"{sync.PERSONA_RESEARCH_CHILD_PROFILE_REVISION}:"
+    )
+    sync.assert_persona_research_child_tool_profile(child_tools)
+    for bad_child in (
+        {**child_tools, "allow": [*child_tools["allow"], "sessions_spawn"]},
+        {**child_tools, "allow": [*child_tools["allow"], "read"]},
+        {**child_tools, "allow": [*child_tools["allow"], sync.PERSONA_PROPOSAL_TOOL]},
+        {**child_tools, "deny": [d for d in child_tools["deny"] if d != "sessions_spawn"]},
+        {**child_tools, "exec": {"security": "allow"}},
+    ):
+        with pytest.raises(ValueError):
+            sync.assert_persona_research_child_tool_profile(bad_child)
+
+    # 3. Dedicated read-only child workspace & SOUL vs ordinary SOUL guidance.
+    child_spec = sync.desired_agent_spec(
+        {
+            "persona_id": "persona-research-child-alpha",
+            "name": "Alpha Research Child",
+            "mandate": "Bounded diagnostic read-only research",
+            "tenant_id": "tenant-alpha",
+        },
+        profile_scope="research_child",
+    )
+    assert child_spec.workspace == f"{sync.PERSONA_WORKSPACE_ROOT}/research-child/persona-research-child-alpha"
+    assert "profile_scope=research_child" in child_spec.soul
+    assert "NO nested `sessions_spawn`/`sessions_yield`" in child_spec.soul
+    assert "NO proposal submission" in child_spec.soul
+
+    ordinary_soul = sync.build_persona_soul({"persona_id": "persona-alpha", "name": "Alpha", "mandate": "M"})
+    assert "tool_search" in ordinary_soul and "sessions_spawn" in ordinary_soul and "announce" in ordinary_soul
+
+
+def _merged_agents(state: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    out = {}
+    for agent in state["agents"]:
+        merged, drift = sync.merge_agent_governance_metadata(agent)
+        assert drift is None, drift
+        out[agent["id"]] = merged
+    return out
+
+
+def test_p1b_governed_tool_profile_sync_and_verified_readback(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+
+    # Forbidden tools are always rejected before sync.
+    for bad in ("exec", "shell_cmd", "place_order", "runtime_binding_write", "admin_secret"):
+        with pytest.raises(ValueError, match="persona_agent_tool_profile_forbidden_tool"):
+            sync.build_governed_persona_tool_profile(extra_granted_tools=[bad])
+
+    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search", "tool_describe"])
+    assert "tool_search" in profile["allow"]
+    assert "tool_describe" in profile["allow"]
+    assert profile["toolSearch"] == {"mode": "tools"}
+    assert profile["exec"]["security"] == "deny"
+
+    state: Dict[str, Any] = {
+        "agents": [{"id": "main"}, {"id": "persona-crypto", "model": "gw-a/one"}],
+        "tamper_readback": False,
+        "fail_set": False,
+    }
+    gateway_model = {"primary": "gw-a/one", "fallbacks": ["gw-b/two"]}
+    gateway_models = {
+        "gw-a/one": {"agentRuntime": {"id": "openclaw"}},
+        "gw-b/two": {"agentRuntime": {"id": "openclaw"}},
+    }
+
+    def runner(args: List[str]):
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return _cp(json.dumps(gateway_model))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.models"]:
+            return _cp(json.dumps(gateway_models))
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            agents = json.loads(json.dumps(state["agents"]))
+            if state["tamper_readback"]:
+                for entry in agents:
+                    if entry.get("id") == "persona-crypto":
+                        entry["tools"]["deny"] = list(entry["tools"]["deny"]) + ["oob_drift"]
+            return _cp(json.dumps(agents))
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            if state["fail_set"]:
+                return subprocess.CompletedProcess(args, 1, "", "gateway timeout")
+            state["agents"] = json.loads(args[4])
+            return _cp("{}")
+        return _cp("{}")
+
+    rev_id = "ptp-persona-crypto-r2:abcdef123456"
+    grants = {"tool_search": {"governance_decision_id": "toolcap-1", "tool_version": "2026.7.1"}}
+    receipt = sync.sync_and_verify_persona_tool_profile(
+        PERSONA_CRYPTO,
+        tool_profile=profile,
+        expected_revision=rev_id,
+        tenant_id="tenant-alpha",
+        tool_grants=grants,
+        runner=runner,
+        soul_writer=lambda *_: None,
+    )
+    assert receipt["verified"] is True
+    assert receipt["profile_revision"] == rev_id
+    assert receipt["tenant_id"] == "tenant-alpha"
+    assert receipt["config_digest"] == sync.persona_tool_profile_config_digest(profile)
+    assert "tool_search" in receipt["allowed_tools"]
+    assert receipt["pantheon_tool_grants"] == grants
+
+    # Readback mismatch fails closed.
+    state["tamper_readback"] = True
+    with pytest.raises(RuntimeError, match="governance_metadata_digest_mismatch"):
+        sync.sync_and_verify_persona_tool_profile(
+            PERSONA_CRYPTO,
+            tool_profile=profile,
+            expected_revision=rev_id,
+            tenant_id="tenant-alpha",
+            tool_grants=grants,
+            runner=runner,
+            soul_writer=lambda *_: None,
+        )
+
+    # Gateway write failure fails closed.
+    state["tamper_readback"] = False
+    state["fail_set"] = True
+    profile_v3 = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search", "tool_describe", "tool_call"])
+    with pytest.raises(RuntimeError, match="gateway_sync_failed"):
+        sync.sync_and_verify_persona_tool_profile(
+            PERSONA_CRYPTO,
+            tool_profile=profile_v3,
+            expected_revision="ptp-persona-crypto-r3:fedcba654321",
+            tenant_id="tenant-alpha",
+            tool_grants=grants,
+            runner=runner,
+            soul_writer=lambda *_: None,
+        )
+
+
+def test_r1_p0c_default_v3_activation_for_dev_cohort_rollback_and_p1b_grant_preservation(tmp_path, monkeypatch):
+    """AC1+AC2: Dev cohort activates v3 by default, rolls back via single flag, and daily ensure preserves P1-B grants."""
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", raising=False)
+
+    state: Dict[str, Any] = {"agents": [{"id": "main"}]}
+    gateway_model = {"primary": "gw-a/one", "fallbacks": ["gw-b/two"]}
+    gateway_models = {
+        "gw-a/one": {"agentRuntime": {"id": "openclaw"}},
+        "gw-b/two": {"agentRuntime": {"id": "openclaw"}},
+    }
+
+    def runner(args: List[str]):
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:3] == ["openclaw", "agents", "add"]:
+            aid = args[3]
+            if not any(a.get("id") == aid for a in state["agents"]):
+                state["agents"].append({"id": aid, "model": "gw-a/one"})
+            return _cp("{}")
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return _cp(json.dumps(gateway_model))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.models"]:
+            return _cp(json.dumps(gateway_models))
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            state["agents"] = json.loads(args[4])
+            return _cp("{}")
+        return _cp("{}")
+
+    cohort_personas = [
+        {"persona_id": pid, "name": f"Cohort {i}", "mandate": "TW equity"}
+        for i, pid in enumerate(sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS, 1)
+    ]
+    non_cohort = {"persona_id": "persona-other-v2", "name": "Other", "mandate": "TW equity"}
+
+    # 1. Default activation (no env flags): all 3 dev cohort personas get v3 + read_action_evidence_segment; non-cohort stays v2.
+    report = sync.sync_persona_agents(
+        [*cohort_personas, non_cohort],
+        runner=runner,
+        soul_writer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    assert not report.failed, report.failed
+    by_id = _merged_agents(state)
+    for pid in sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS:
+        entry = by_id[pid]
+        assert "profile_revision" not in next(a for a in state["agents"] if a["id"] == pid)
+        assert "toolSearch" not in next(a for a in state["agents"] if a["id"] == pid)["tools"]
+        assert entry["profile_revision"].startswith(f"{sync.PERSONA_NATIVE_TOOL_PROFILE_REVISION}:")
+        assert set(sync.NATIVE_TOOL_SEARCH_TOOLS) <= set(entry["tools"]["allow"])
+        assert set(sync.NATIVE_SUBAGENT_TOOLS) <= set(entry["tools"]["allow"])
+        assert sync.PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL in entry["tools"]["allow"]
+        assert entry["tools"]["toolSearch"] == {"mode": "tools"}
+    assert by_id["persona-other-v2"]["profile_revision"].startswith(f"{sync.PERSONA_TOOL_PROFILE_REVISION}:")
+    assert "tool_search" not in by_id["persona-other-v2"]["tools"]["allow"]
+
+    # 2. Single rollback switch reverts cohort back to v2 at next ensure.
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    rb_report = sync.sync_persona_agents(
+        cohort_personas,
+        runner=runner,
+        soul_writer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    assert not rb_report.failed, rb_report.failed
+    by_id_rb = _merged_agents(state)
+    for pid in sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS:
+        entry = by_id_rb[pid]
+        assert entry["profile_revision"].startswith(f"{sync.PERSONA_TOOL_PROFILE_REVISION}:")
+        assert "tool_search" not in entry["tools"]["allow"]
+        assert sync.PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in entry["tools"]["allow"]
+        assert "toolSearch" not in entry["tools"]
+
+    # 3. AC2: P1-B grant synced to Gateway MUST survive subsequent ordinary daily ensure!
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    granted_profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["market_data_get_snapshot"])
+    rev_id = "ptp-persona-other-v2-r2:112233445566"
+    grants = {"market_data_get_snapshot": {"governance_decision_id": "toolcap-md-1", "tool_version": "1.0.0"}}
+    receipt = sync.sync_and_verify_persona_tool_profile(
+        non_cohort,
+        tool_profile=granted_profile,
+        expected_revision=rev_id,
+        tenant_id="tenant-alpha",
+        tool_grants=grants,
+        runner=runner,
+        soul_writer=lambda *_: None,
+    )
+    assert receipt["verified"] is True
+    # Run ordinary daily ensure (exact call made by adapter /agents/persona/ensure before every turn).
+    ensure_report = sync.sync_persona_agents(
+        [non_cohort],
+        runner=runner,
+        soul_writer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    assert not ensure_report.failed, ensure_report.failed
+    after_ensure = _merged_agents(state)["persona-other-v2"]
+    assert "market_data_get_snapshot" in after_ensure["tools"]["allow"]
+    assert "sessions_spawn" not in after_ensure["tools"]["allow"]
+    assert "tool_search" not in after_ensure["tools"]["allow"]
+    assert after_ensure["profile_revision"] == rev_id
+    assert after_ensure["pantheon_tool_grants"] == grants
+
+    # 3b. Single native grant (tool_search only) on a v2 persona MUST preserve tool_search WITHOUT widening to sessions_spawn!
+    single_native_profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search"])
+    rev_single = "ptp-persona-other-v2-r2b:223344556677"
+    grants_single = {"tool_search": {"governance_decision_id": "toolcap-ts-1", "tool_version": "2026.7.1"}}
+    sync.sync_and_verify_persona_tool_profile(
+        non_cohort,
+        tool_profile=single_native_profile,
+        expected_revision=rev_single,
+        tenant_id="tenant-alpha",
+        tool_grants=grants_single,
+        runner=runner,
+        soul_writer=lambda *_: None,
+    )
+    non_cohort_with_state = {
+        **non_cohort,
+        "metadata": {
+            "tool_profile_state": {
+                "active_revision": rev_single,
+                "revisions": [
+                    {"revision_id": "persona-tool-profile-v2:base", "revision_number": 1, "state": "superseded", "allowed_tools": list(sync.PERSONA_AGENT_TOOL_PROFILE["allow"]), "active_grants": {}},
+                    {"revision_id": rev_single, "revision_number": 2, "state": "effective", "allowed_tools": [*sync.PERSONA_AGENT_TOOL_PROFILE["allow"], "tool_search"], "active_grants": grants_single},
+                ],
+                "revoked_decisions": {},
+            }
+        },
+    }
+    sync.sync_persona_agents(
+        [non_cohort_with_state],
+        runner=runner,
+        soul_writer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    after_single = _merged_agents(state)["persona-other-v2"]
+    assert "tool_search" in after_single["tools"]["allow"]
+    assert "sessions_spawn" not in after_single["tools"]["allow"]
+    assert "tool_call" not in after_single["tools"]["allow"]
+    assert sync.PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in after_single["tools"]["allow"]
+    assert after_single["profile_revision"] == rev_single
+
+    # 4. Authoritative P1-B revocation sync (explicit empty grants + new revision) removes the grant cleanly.
+    revoked_profile = sync.build_governed_persona_tool_profile(extra_granted_tools=[])
+    rev_revoked = "ptp-persona-other-v2-r3:aabbccddeeff"
+    rev_receipt = sync.sync_and_verify_persona_tool_profile(
+        non_cohort,
+        tool_profile=revoked_profile,
+        expected_revision=rev_revoked,
+        tenant_id="tenant-alpha",
+        tool_grants={},
+        runner=runner,
+        soul_writer=lambda *_: None,
+    )
+    assert rev_receipt["verified"] is True
+    after_revoke = _merged_agents(state)["persona-other-v2"]
+    assert "market_data_get_snapshot" not in after_revoke["tools"]["allow"]
+    assert after_revoke["profile_revision"] == rev_revoked
+    assert after_revoke["pantheon_tool_grants"] == {}
+
+
+
+def test_r1_p1b_strict_schema_sidecar_top_level_tool_search_and_drift_fail_closed(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    state: Dict[str, Any] = {"agents": [{"id": "main"}, {"id": "persona-crypto", "model": "gw-a/one"}], "top": None, "top_sets": 0}
+    models = {"gw-a/one": {"agentRuntime": {"id": "openclaw"}}}
+
+    def runner(args: List[str]):
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return _cp(json.dumps({"primary": "gw-a/one", "fallbacks": []}))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.models"]:
+            return _cp(json.dumps(models))
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "get", "tools.toolSearch"]:
+            return _cp(json.dumps(state["top"])) if state["top"] is not None else _cp("", 1)
+        if args[:4] == ["openclaw", "config", "set", "tools.toolSearch"]:
+            state["top"] = json.loads(args[4])
+            state["top_sets"] += 1
+            return _cp("{}")
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            state["agents"] = json.loads(args[4])
+            return _cp("{}")
+        return _cp("{}")
+
+    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search", "tool_describe"])
+    grants = {"tool_search": {"governance_decision_id": "toolcap-1", "tool_version": "2026.7.1"}}
+
+    def do_sync():
+        return sync.sync_and_verify_persona_tool_profile(
+            PERSONA_CRYPTO, tool_profile=profile, expected_revision="ptp-persona-crypto-r2:abcdef123456",
+            tenant_id="tenant-alpha", tool_grants=grants, runner=runner, soul_writer=lambda *_: None,
+        )
+
+    assert do_sync()["verified"] is True
+    entry = next(a for a in state["agents"] if a["id"] == "persona-crypto")
+    assert not ({"profile_revision", "tenant_id", "pantheon_tool_grants"} & set(entry))
+    assert "toolSearch" not in entry["tools"]
+    assert state["top"] == {"enabled": True, "mode": "tools"}
+    sidecar = json.loads((tmp_path / sync.GOVERNANCE_METADATA_FILENAME).read_text())
+    rec = sidecar["agents"]["persona-crypto"]
+    assert rec["openclaw_tools_digest"] == sync.openclaw_tools_digest(entry["tools"])
+    assert rec["pantheon_tool_grants"] == grants
+
+    # Idempotent: no further top-level writes, no sidecar churn.
+    sets = state["top_sets"]
+    assert do_sync()["verified"] is True
+    assert state["top_sets"] == sets
+
+    # Out-of-band edit of live tools: grants/toolSearch are NOT restored, readback fails closed.
+    entry["tools"]["allow"] = list(entry["tools"]["allow"]) + ["web_fetch"]
+    merged, drift = sync.merge_agent_governance_metadata(entry)
+    assert drift == "governance_metadata_digest_mismatch"
+    assert "pantheon_tool_grants" not in merged and "toolSearch" not in merged["tools"]
+    with pytest.raises(RuntimeError, match="governance_metadata_digest_mismatch"):
+        sync.readback_agent_tool_profile(runner, "persona-crypto")
+
+
+def _identity_skip_runner(calls: List[List[str]], agent_row: Dict[str, Any]):
+    def runner(args: List[str]):
+        calls.append(args)
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return _cp(json.dumps({"agents": [{"id": "main"}, agent_row]}))
+        if args[:5] == ["openclaw", "config", "get", "agents.list", "--json"]:
+            return _cp(json.dumps([{"id": "main"}, {"id": "persona-crypto", "model": "fx-a/model-1"}]))
+        return _cp("{}")
+
+    return runner
+
+
+def test_sync_skips_set_identity_when_identity_name_unchanged():
+    for row in (
+        {"id": "persona-crypto", "identityName": "Crypto Persona"},
+        {"id": "persona-crypto", "identity": {"name": "Crypto Persona"}},
+    ):
+        calls: List[List[str]] = []
+        report = sync.sync_persona_agents(
+            [PERSONA_CRYPTO], runner=_identity_skip_runner(calls, row), soul_writer=lambda ws, s: None
+        )
+        assert report.updated == ["persona-crypto"]
+        assert not any(c[:3] == ["openclaw", "agents", "set-identity"] for c in calls)
+
+
+def test_sync_still_sets_identity_when_name_differs():
+    calls: List[List[str]] = []
+    row = {"id": "persona-crypto", "identityName": "Old Name"}
+    report = sync.sync_persona_agents(
+        [PERSONA_CRYPTO], runner=_identity_skip_runner(calls, row), soul_writer=lambda ws, s: None
+    )
+    assert report.updated == ["persona-crypto"]
+    assert any(c[:3] == ["openclaw", "agents", "set-identity"] for c in calls)

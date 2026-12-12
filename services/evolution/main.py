@@ -95,6 +95,9 @@ from evolution_decision import (  # type: ignore
     EvolutionTargetType,
     ExecutionResult,
     ExecutionStatus,
+    PAPER_OPERATOR_DECISION_MARKER,
+    PaperOperatorConflictError,
+    PaperOperatorScopeError,
     ThresholdSnapshot,
     normalize_tenant_id,
     utc_now,
@@ -141,6 +144,10 @@ from postmortem_bridge import (  # type: ignore
     PostmortemBridgeError,
     build_evolution_learn_feedback_writeback,
     build_published_postmortem_proposal_request,
+)
+from services.evolution.auto_consumer_runtime import (
+    PersonaBindingAttributionError,
+    PoolOwner,
 )
 from services.evolution.dispatch_outbox import (
     immutable_decision_fingerprint, require_execution_approval,
@@ -1099,6 +1106,28 @@ def _validated_delivery_event(body: ProposeRequest) -> Dict[str, Any] | None:
             "delivery_event incident snapshot does not match linked_incident_id"
         )
 
+    metadata = body.metadata if isinstance(body.metadata, Mapping) else {}
+    binding_id = _merge_attribution_values(
+        "persona_capital_binding_id",
+        metadata.get("persona_capital_binding_id"),
+        postmortem_snapshot.get("persona_capital_binding_id"),
+        incident_snapshot.get("persona_capital_binding_id"),
+    )
+    capital_pool_id = _merge_attribution_values(
+        "capital_pool_id",
+        body.capital_pool_id,
+        metadata.get("capital_pool_id"),
+        postmortem_snapshot.get("capital_pool_id"),
+        incident_snapshot.get("capital_pool_id"),
+    )
+    claimed_persona_id = _merge_attribution_values(
+        "persona_id",
+        body.persona_id,
+        metadata.get("persona_id"),
+        postmortem_snapshot.get("persona_id"),
+        incident_snapshot.get("persona_id"),
+    )
+
     semantic_event = {
         "schema_version": event.schema_version,
         "event_type": event.event_type,
@@ -1115,7 +1144,110 @@ def _validated_delivery_event(body: ProposeRequest) -> Dict[str, Any] | None:
         "event_fingerprint": sha256_checksum(event.to_dict()),
         "semantic_event_fingerprint": sha256_checksum(semantic_event),
         "proposal_fingerprint": sha256_checksum(expected_proposal),
+        "binding_id": binding_id,
+        "capital_pool_id": capital_pool_id,
+        "claimed_persona_id": claimed_persona_id,
     }
+
+
+_binding_owner_transport: Any = None
+_UNSET_PERSONA_OVERRIDE = object()
+_INCIDENT_POSTMORTEM_PROPOSAL_SOURCES = frozenset(
+    {"incident_postmortem", "postmortem_published_bridge", "postmortem.published"}
+)
+
+
+def _configured_binding_owner(tenant_id: str) -> PoolOwner | None:
+    """Reuse the existing PoolOwner Capital reader boundary when configured."""
+    if not PoolOwner.has_capital_binding_reader(os.environ):
+        return None
+    env = dict(os.environ)
+    env["EVOLUTION_SCHEDULER_TENANT_ID"] = tenant_id
+    return PoolOwner(env, transport=_binding_owner_transport)
+
+
+def _clean_attribution_str(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name} must be a string, got {type(value).__name__!r}",
+        )
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _merge_attribution_values(field_name: str, *values: Any) -> str | None:
+    distinct: List[str] = []
+    for raw in values:
+        cleaned = _clean_attribution_str(raw, field_name)
+        if cleaned is not None and cleaned not in distinct:
+            distinct.append(cleaned)
+    if len(distinct) > 1:
+        raise _delivery_conflict(
+            f"conflicting {field_name} attribution values: {distinct!r}"
+        )
+    return distinct[0] if distinct else None
+
+
+def _is_incident_postmortem_proposal(
+    body: ProposeRequest,
+    *,
+    has_delivery_event: bool,
+) -> bool:
+    metadata = body.metadata if isinstance(body.metadata, Mapping) else {}
+    return bool(
+        has_delivery_event
+        or body.linked_postmortem_id
+        or _clean_attribution_str(
+            metadata.get("persona_capital_binding_id"),
+            "persona_capital_binding_id",
+        )
+        or str(metadata.get("source") or "").strip() in _INCIDENT_POSTMORTEM_PROPOSAL_SOURCES
+        or (
+            bool(body.linked_incident_id)
+            and incident_store.get_incident(body.linked_incident_id) is not None
+        )
+    )
+
+
+def _resolve_verified_binding_persona(
+    *,
+    tenant_id: str,
+    binding_id: str | None,
+    capital_pool_id: str | None,
+    claimed_persona_id: str | None,
+) -> str | None:
+    """Verify Persona attribution through the existing same-tenant Capital binding owner.
+
+    Unbound proposals remain valid without a reader. Bound proposals must
+    wait for the existing reader before a decision or receipt is sealed.
+    Never infer a Persona from an opaque binding identifier string.
+    """
+    if not binding_id:
+        if claimed_persona_id:
+            # A source-claimed Persona with no Capital binding is unverifiable
+            # (permanent 422, as before the reader became required); only a
+            # truly unbound proposal with no claim stays valid.
+            raise HTTPException(
+                status_code=422,
+                detail="persona_id claim requires persona_capital_binding_id for verification",
+            )
+        return None
+    owner = _configured_binding_owner(tenant_id)
+    if owner is None:
+        raise HTTPException(status_code=503, detail="Capital binding owner reader unavailable; retry proposal admission")
+    try:
+        verified = owner.resolve_binding_persona(
+            binding_id or "",
+            tenant_id=tenant_id,
+            capital_pool_id=capital_pool_id,
+            expected_persona_id=claimed_persona_id,
+        )
+    except PersonaBindingAttributionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return verified["persona_id"]
 
 
 def _immutable_decision_fingerprint(decision: EvolutionDecision) -> str:
@@ -1126,6 +1258,7 @@ def _build_proposed_decision(
     body: ProposeRequest,
     *,
     require_local_postmortem: bool,
+    persona_id_override: Any = _UNSET_PERSONA_OVERRIDE,
 ) -> EvolutionDecision:
     try:
         evidence_refs = [
@@ -1160,6 +1293,13 @@ def _build_proposed_decision(
                 status_code=422,
                 detail=f"linked_postmortem_id references unknown Postmortem: {body.linked_postmortem_id}",
             )
+    metadata = dict(body.metadata) if isinstance(body.metadata, Mapping) else body.metadata
+    if persona_id_override is _UNSET_PERSONA_OVERRIDE:
+        effective_persona_id = _clean_attribution_str(body.persona_id, "persona_id")
+    else:
+        effective_persona_id = _clean_attribution_str(persona_id_override, "persona_id")
+        if effective_persona_id is None and isinstance(metadata, dict):
+            metadata.pop("persona_id", None)
     try:
         decision = EvolutionDecision.create_proposed(
             decision_id=body.decision_id,
@@ -1176,9 +1316,9 @@ def _build_proposed_decision(
             linked_postmortem_id=body.linked_postmortem_id,
             linked_incident_id=body.linked_incident_id,
             capital_pool_id=body.capital_pool_id,
-            persona_id=body.persona_id,
+            persona_id=effective_persona_id,
             target_stage=body.target_stage,
-            metadata=body.metadata,
+            metadata=metadata,
             tenant_id=_authorized_request_tenant(body.tenant_id),
         )
     except EvolutionDecisionError as exc:
@@ -1423,7 +1563,30 @@ def _proposal_request_from_incident(body: ProposeFromIncidentRequest) -> Propose
     postmortem = _postmortem_for_incident_request(incident, body.postmortem_id)
     action_type = body.action_type or _default_action_from_incident(incident)
     target_stage = body.target_stage if body.target_stage is not None else incident.deployment_stage
-    metadata = dict(body.metadata or {})
+    raw_metadata = dict(body.metadata or {})
+    binding_id = _merge_attribution_values(
+        "persona_capital_binding_id",
+        incident.persona_capital_binding_id,
+        postmortem.persona_capital_binding_id if postmortem else None,
+        raw_metadata.get("persona_capital_binding_id"),
+    )
+    capital_pool_id = _merge_attribution_values(
+        "capital_pool_id",
+        incident.capital_pool_id,
+        postmortem.capital_pool_id if postmortem else None,
+        raw_metadata.get("capital_pool_id"),
+    )
+    claimed_persona_id = _clean_attribution_str(raw_metadata.get("persona_id"), "persona_id")
+    tenant_id = _authorized_request_tenant(None)
+    verified_persona_id = _resolve_verified_binding_persona(
+        tenant_id=tenant_id,
+        binding_id=binding_id,
+        capital_pool_id=capital_pool_id,
+        claimed_persona_id=claimed_persona_id,
+    )
+    metadata = dict(raw_metadata)
+    if verified_persona_id is None:
+        metadata.pop("persona_id", None)
     metadata.update(
         {
             "task_id": "MGMT-EVO-002",
@@ -1433,7 +1596,7 @@ def _proposal_request_from_incident(body: ProposeFromIncidentRequest) -> Propose
             "source_trace_id": incident.trace_id,
             "binding_id": incident.binding_id,
             "deployment_plan_id": incident.deployment_plan_id,
-            "persona_capital_binding_id": incident.persona_capital_binding_id,
+            "persona_capital_binding_id": binding_id,
             "runtime_id": incident.runtime_id,
             "deployment_stage_snapshot": incident.deployment_stage,
             "has_active_runtime": body.has_active_runtime,
@@ -1446,6 +1609,7 @@ def _proposal_request_from_incident(body: ProposeFromIncidentRequest) -> Propose
     )
     return ProposeRequest(
         decision_id=body.decision_id,
+        tenant_id=tenant_id,
         target_type=body.target_type,
         target_id=body.target_id or incident.artifact_id,
         target_version=body.target_version or incident.artifact_version,
@@ -1454,7 +1618,8 @@ def _proposal_request_from_incident(body: ProposeFromIncidentRequest) -> Propose
         created_by_id=body.created_by_id,
         created_by_role=body.created_by_role,
         target_stage=target_stage,
-        capital_pool_id=incident.capital_pool_id,
+        persona_id=verified_persona_id,
+        capital_pool_id=capital_pool_id,
         linked_incident_id=incident.incident_id,
         linked_postmortem_id=postmortem.postmortem_id if postmortem else None,
         evidence_refs=_incident_evidence_refs(incident, postmortem),
@@ -1536,22 +1701,52 @@ def health():
 
 # --- Propose -----------------------------------------------------------------
 
-@app.post("/api/evolution/proposals", status_code=201, response_model=DecisionResponse)
-def propose(body: ProposeRequest, response: Response):
-    """
-    Create a new EvolutionDecision in the ``proposed`` state.
-
-    Enforcement
-    -----------
-    - ``created_by_role`` must be a valid proposer role
-      (evolution_controller or operator).
-    - At least one evidence link (evidence_refs, threshold_snapshots,
-      linked_incident_id, or linked_postmortem_id) is required.
-    - risk_level is inferred from action_type + target_stage if omitted;
-      caller-supplied value must match the inferred value.
-    - Single-active-rule: the target must not already have an active decision.
-    """
+def _propose_internal(
+    body: ProposeRequest,
+    response: Response,
+    *,
+    skip_binding_verification: bool = False,
+):
     delivery = _validated_delivery_event(body)
+    metadata = body.metadata if isinstance(body.metadata, Mapping) else {}
+    pool_member = metadata.get("pool_member") if isinstance(metadata.get("pool_member"), Mapping) else {}
+    claimed_persona_id = _merge_attribution_values(
+        "persona_id",
+        body.persona_id,
+        metadata.get("persona_id"),
+        pool_member.get("persona_id"),
+        delivery.get("claimed_persona_id") if delivery else None,
+    )
+
+    persona_id_override: Any = _UNSET_PERSONA_OVERRIDE
+    if not skip_binding_verification and _is_incident_postmortem_proposal(
+        body,
+        has_delivery_event=(delivery is not None),
+    ):
+        tenant_id = _authorized_request_tenant(body.tenant_id)
+        incident = incident_store.get_incident(body.linked_incident_id) if body.linked_incident_id else None
+        postmortem = incident_store.get_postmortem(body.linked_postmortem_id) if body.linked_postmortem_id else None
+        binding_id = _merge_attribution_values(
+            "persona_capital_binding_id",
+            metadata.get("persona_capital_binding_id"),
+            delivery.get("binding_id") if delivery else None,
+            incident.persona_capital_binding_id if incident else None,
+            postmortem.persona_capital_binding_id if postmortem else None,
+        )
+        capital_pool_id = _merge_attribution_values(
+            "capital_pool_id",
+            body.capital_pool_id,
+            metadata.get("capital_pool_id"),
+            delivery.get("capital_pool_id") if delivery else None,
+            incident.capital_pool_id if incident else None,
+            postmortem.capital_pool_id if postmortem else None,
+        )
+        persona_id_override = _resolve_verified_binding_persona(
+            tenant_id=tenant_id,
+            binding_id=binding_id,
+            capital_pool_id=capital_pool_id,
+            claimed_persona_id=claimed_persona_id,
+        )
 
     # Ordinary operator/controller proposals cannot claim an identity already
     # owned by a decision or durable inbox record.  This check shares the inbox
@@ -1570,6 +1765,7 @@ def propose(body: ProposeRequest, response: Response):
             candidate = _build_proposed_decision(
                 body,
                 require_local_postmortem=True,
+                persona_id_override=persona_id_override,
             )
             _store_proposed_decision(candidate)
         return _decision_to_response(candidate)
@@ -1577,6 +1773,7 @@ def propose(body: ProposeRequest, response: Response):
     candidate = _build_proposed_decision(
         body,
         require_local_postmortem=False,
+        persona_id_override=persona_id_override,
     )
 
     event = delivery["event"]
@@ -1676,6 +1873,24 @@ def propose(body: ProposeRequest, response: Response):
         return _decision_to_response(admitted)
 
 
+@app.post("/api/evolution/proposals", status_code=201, response_model=DecisionResponse)
+def propose(body: ProposeRequest, response: Response):
+    """
+    Create a new EvolutionDecision in the ``proposed`` state.
+
+    Enforcement
+    -----------
+    - ``created_by_role`` must be a valid proposer role
+      (evolution_controller or operator).
+    - At least one evidence link (evidence_refs, threshold_snapshots,
+      linked_incident_id, or linked_postmortem_id) is required.
+    - risk_level is inferred from action_type + target_stage if omitted;
+      caller-supplied value must match the inferred value.
+    - Single-active-rule: the target must not already have an active decision.
+    """
+    return _propose_internal(body, response, skip_binding_verification=False)
+
+
 @app.post(
     "/api/evolution/proposals/from-incident",
     status_code=201,
@@ -1691,7 +1906,11 @@ def propose_from_incident(body: ProposeFromIncidentRequest, response: Response):
     approval, runtime mitigation, broker orders, and capital-binding writes
     remain separate gated steps.
     """
-    return propose(_proposal_request_from_incident(body), response)
+    return _propose_internal(
+        _proposal_request_from_incident(body),
+        response,
+        skip_binding_verification=True,
+    )
 
 
 @app.post(
@@ -1726,6 +1945,15 @@ def propose_from_postmortem_published(
                 f"IncidentCase {postmortem.incident_id!r}"
             ),
         )
+    tenant_id = _authorized_request_tenant(None)
+    binding_owner = _configured_binding_owner(tenant_id)
+    binding_id = _merge_attribution_values(
+        "persona_capital_binding_id",
+        postmortem.persona_capital_binding_id,
+        incident.persona_capital_binding_id,
+    )
+    if binding_id and binding_owner is None:
+        raise HTTPException(status_code=503, detail="Capital binding owner reader unavailable; retry proposal admission")
     try:
         proposal_payload = build_published_postmortem_proposal_request(
             postmortem,
@@ -1734,9 +1962,14 @@ def propose_from_postmortem_published(
             publish_event_id=body.publish_event_id,
             created_by_id=body.created_by_id,
             created_by_role=body.created_by_role,
+            binding_owner=binding_owner if binding_id else None,
+            tenant_id=tenant_id,
         )
     except PostmortemBridgeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=int(getattr(exc, "status_code", 422)),
+            detail=str(exc),
+        ) from exc
 
     metadata = proposal_payload.get("metadata") or {}
     bridge_key = str(metadata.get("postmortem_bridge_key") or "")
@@ -1750,6 +1983,18 @@ def propose_from_postmortem_published(
         incident=incident,
     )
     if existing is not None:
+        verified_persona_id = _clean_attribution_str(
+            proposal_payload.get("persona_id"),
+            "persona_id",
+        )
+        if (
+            verified_persona_id
+            and existing.persona_id
+            and existing.persona_id != verified_persona_id
+        ):
+            raise _delivery_conflict(
+                f"existing decision {existing.decision_id} carries conflicting persona_id attribution"
+            )
         _link_postmortem_to_decision(postmortem.postmortem_id, existing.decision_id)
         response.status_code = 200
         return _decision_to_response(existing)
@@ -1759,7 +2004,11 @@ def propose_from_postmortem_published(
             detail=f"Decision ID {decision_id} is already occupied by an unrelated decision",
         )
 
-    return propose(ProposeRequest(**proposal_payload), response)
+    return _propose_internal(
+        ProposeRequest(**proposal_payload),
+        response,
+        skip_binding_verification=(binding_owner is not None),
+    )
 
 
 # --- Daily sweep -------------------------------------------------------------
@@ -1790,6 +2039,7 @@ def daily_sweep(body: DailySweepRequest):
             sweep_id=body.sweep_id,
             evaluator=evaluator,
             tenant_id=tenant_id,
+            binding_owner=_configured_binding_owner(tenant_id),
         )
     except ValueError as exc:
         _sweep_state["last_failure_at"] = now_str
@@ -2250,6 +2500,67 @@ def reject_proposal(decision_id: str, body: RejectRequest):
     except EvolutionDecisionError as exc:
         raise _domain_error(exc) from exc
     log.info("evolution.rejected decision_id=%s actor=%s", decision_id, body.actor_id)
+    return _decision_to_response(decision)
+
+
+# --- Paper operator decision (one-step, operator decision 2026-12-11) --------
+
+class PaperOperatorDecisionRequest(BaseModel):
+    approval_action: str
+    actor_role: str
+    actor_id: str
+    memo: str
+    tenant_id: Optional[str] = None
+
+
+@app.post(
+    "/api/evolution/proposals/{decision_id}/paper-operator-decision",
+    response_model=DecisionResponse,
+)
+def decide_paper_operator_proposal(decision_id: str, body: PaperOperatorDecisionRequest):
+    """Record a one-step approve or reject for an in-scope paper-only operator decision.
+
+    Scope (operator decision 2026-12-11):
+    - action_type == flag_for_review
+    - created_by_id == persona-svc, created_by_role == evolution_controller
+    - metadata.operator_required is True, metadata.paper_only is True
+    - metadata.decision_kind in {pool_envelope_publication, trial_admission}
+    - target_stage unset or paper
+    - state in {proposed, reviewed} (409 if already decided; 403 if out of scope)
+    - actor_role in {operator, approver} and non-empty memo; no approval_decision_id invented
+    """
+    decision = store.get(decision_id)
+    if decision is None:
+        raise _not_found(decision_id)
+    tenant = _guard_actor_tenant(decision, body.tenant_id)
+    try:
+        decision.decide_paper_operator(
+            body.approval_action,
+            actor_role=body.actor_role,
+            actor_id=body.actor_id,
+            memo=body.memo,
+            actor_tenant_id=tenant,
+        )
+    except PaperOperatorScopeError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PaperOperatorConflictError as exc:
+        raise _delivery_conflict(str(exc)) from exc
+    except EvolutionDecisionError as exc:
+        raise _domain_error(exc) from exc
+    try:
+        store.put(decision)
+    except EvolutionDecisionError as exc:
+        if "concurrent modification" in str(exc).lower():
+            raise _delivery_conflict(str(exc)) from exc
+        raise _domain_error(exc) from exc
+    log.info(
+        "evolution.paper_operator_decision decision_id=%s tenant=%s action=%s actor=%s role=%s",
+        decision_id,
+        decision.tenant_id,
+        body.approval_action,
+        body.actor_id,
+        body.actor_role,
+    )
     return _decision_to_response(decision)
 
 

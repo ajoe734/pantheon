@@ -1,0 +1,851 @@
+{
+ "note": "hosted member books read 2026-12-10 plus session open/close; identifiers removed",
+ "books": {
+  "2330.TWSE": [
+   {
+    "event_time": "2026-11-09T09:00:00+08:00",
+    "price": 2235.0,
+    "open": 2210.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-10T09:00:00+08:00",
+    "price": 2285.0,
+    "open": 2265.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-11T09:00:00+08:00",
+    "price": 2395.0,
+    "open": 2330.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-12T09:00:00+08:00",
+    "price": 2340.0,
+    "open": 2385.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-13T09:00:00+08:00",
+    "price": 2350.0,
+    "open": 2375.0,
+    "exposure": 0.42735042735042733,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-16T09:00:00+08:00",
+    "price": 2215.0,
+    "open": 2340.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-17T09:00:00+08:00",
+    "price": 2170.0,
+    "open": 2195.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-18T09:00:00+08:00",
+    "price": 2175.0,
+    "open": 2200.0,
+    "exposure": 0.2304147465437788,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-19T09:00:00+08:00",
+    "price": 2165.0,
+    "open": 2165.0,
+    "exposure": 0.2304147465437788,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-20T09:00:00+08:00",
+    "price": 2035.0,
+    "open": 2035.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-23T09:00:00+08:00",
+    "price": 1990.0,
+    "open": 1990.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-24T09:00:00+08:00",
+    "price": 2230.0,
+    "open": 2230.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-27T09:00:00+08:00",
+    "price": 2145.0,
+    "open": 2145.0,
+    "exposure": -0.23255813953488372,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-30T09:00:00+08:00",
+    "price": 2225.0,
+    "open": 2225.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-02T09:00:00+08:00",
+    "price": 2340.0,
+    "open": 2340.0,
+    "exposure": -0.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-03T09:00:00+08:00",
+    "price": 2300.0,
+    "open": 2300.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-04T09:00:00+08:00",
+    "price": 2330.0,
+    "open": 2330.0,
+    "exposure": 0.21645021645021645,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-07T09:00:00+08:00",
+    "price": 2215.0,
+    "open": 2215.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-08T09:00:00+08:00",
+    "price": 2125.0,
+    "open": 2125.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-09T09:00:00+08:00",
+    "price": 2110.0,
+    "open": 2110.0,
+    "exposure": -0.4672897196261682,
+    "direction": -1,
+    "origin": "live"
+   }
+  ],
+  "2317.TWSE": [
+   {
+    "event_time": "2026-11-09T09:00:00+08:00",
+    "price": 239.0,
+    "open": 226.5,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-10T09:00:00+08:00",
+    "price": 241.5,
+    "open": 244.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-11T09:00:00+08:00",
+    "price": 242.0,
+    "open": 241.5,
+    "exposure": 0.2070393374741201,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-12T09:00:00+08:00",
+    "price": 240.0,
+    "open": 239.5,
+    "exposure": -0.8264462809917356,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-13T09:00:00+08:00",
+    "price": 241.0,
+    "open": 244.0,
+    "exposure": 0.4166666666666667,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-16T09:00:00+08:00",
+    "price": 218.5,
+    "open": 238.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-17T09:00:00+08:00",
+    "price": 219.0,
+    "open": 217.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-18T09:00:00+08:00",
+    "price": 221.0,
+    "open": 222.0,
+    "exposure": 0.91324200913242,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-19T09:00:00+08:00",
+    "price": 221.0,
+    "open": 221.0,
+    "exposure": 0.91324200913242,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-20T09:00:00+08:00",
+    "price": 215.0,
+    "open": 215.0,
+    "exposure": -0.22624434389140272,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-23T09:00:00+08:00",
+    "price": 205.0,
+    "open": 205.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-24T09:00:00+08:00",
+    "price": 226.5,
+    "open": 226.5,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-27T09:00:00+08:00",
+    "price": 217.5,
+    "open": 217.5,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-30T09:00:00+08:00",
+    "price": 225.0,
+    "open": 225.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-02T09:00:00+08:00",
+    "price": 230.0,
+    "open": 230.0,
+    "exposure": -0.43956043956043955,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-03T09:00:00+08:00",
+    "price": 223.0,
+    "open": 223.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-04T09:00:00+08:00",
+    "price": 229.0,
+    "open": 229.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-07T09:00:00+08:00",
+    "price": 220.0,
+    "open": 220.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-08T09:00:00+08:00",
+    "price": 212.0,
+    "open": 212.0,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-09T09:00:00+08:00",
+    "price": 214.5,
+    "open": 214.5,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   }
+  ],
+  "0050.TWSE": [
+   {
+    "event_time": "2026-11-09T09:00:00+08:00",
+    "price": 97.45,
+    "open": 95.65,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-10T09:00:00+08:00",
+    "price": 99.7,
+    "open": 99.55,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-11T09:00:00+08:00",
+    "price": 103.2,
+    "open": 101.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-12T09:00:00+08:00",
+    "price": 100.95,
+    "open": 103.5,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-13T09:00:00+08:00",
+    "price": 102.5,
+    "open": 102.85,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-16T09:00:00+08:00",
+    "price": 96.45,
+    "open": 101.2,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-17T09:00:00+08:00",
+    "price": 94.0,
+    "open": 94.55,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-18T09:00:00+08:00",
+    "price": 94.1,
+    "open": 95.7,
+    "exposure": 0.10638297872340426,
+    "direction": 1,
+    "origin": "replay"
+   },
+   {
+    "event_time": "2026-11-19T09:00:00+08:00",
+    "price": 94.05,
+    "open": 94.05,
+    "exposure": 0.10638297872340426,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-20T09:00:00+08:00",
+    "price": 87.25,
+    "open": 87.25,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-23T09:00:00+08:00",
+    "price": 84.4,
+    "open": 84.4,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-24T09:00:00+08:00",
+    "price": 95.7,
+    "open": 95.7,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-27T09:00:00+08:00",
+    "price": 92.8,
+    "open": 92.8,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-11-30T09:00:00+08:00",
+    "price": 95.35,
+    "open": 95.35,
+    "exposure": -0.48465266558966075,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-02T09:00:00+08:00",
+    "price": 100.0,
+    "open": 100.0,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-03T09:00:00+08:00",
+    "price": 97.1,
+    "open": 97.1,
+    "exposure": -0.6128702757916241,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-04T09:00:00+08:00",
+    "price": 99.75,
+    "open": 99.75,
+    "exposure": 1.0,
+    "direction": 1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-07T09:00:00+08:00",
+    "price": 94.1,
+    "open": 94.1,
+    "exposure": -1.0,
+    "direction": -1,
+    "origin": "live"
+   },
+   {
+    "event_time": "2026-12-09T09:00:00+08:00",
+    "price": 90.15,
+    "open": 90.15,
+    "exposure": -0.3818876159301691,
+    "direction": -1,
+    "origin": "live"
+   }
+  ]
+ },
+ "prices": {
+  "2330.TWSE": {
+   "2026-11-09": {
+    "close": 2235.0,
+    "open": 2210.0
+   },
+   "2026-11-10": {
+    "close": 2285.0,
+    "open": 2265.0
+   },
+   "2026-11-11": {
+    "close": 2395.0,
+    "open": 2330.0
+   },
+   "2026-11-12": {
+    "close": 2340.0,
+    "open": 2385.0
+   },
+   "2026-11-13": {
+    "close": 2350.0,
+    "open": 2375.0
+   },
+   "2026-11-16": {
+    "close": 2215.0,
+    "open": 2340.0
+   },
+   "2026-11-17": {
+    "close": 2170.0,
+    "open": 2195.0
+   },
+   "2026-11-18": {
+    "close": 2175.0,
+    "open": 2200.0
+   },
+   "2026-11-19": {
+    "close": 2100.0,
+    "open": 2165.0
+   },
+   "2026-11-20": {
+    "close": 2000.0,
+    "open": 2035.0
+   },
+   "2026-11-23": {
+    "close": 2030.0,
+    "open": 1990.0
+   },
+   "2026-11-24": {
+    "close": 2230.0,
+    "open": 2230.0
+   },
+   "2026-11-25": {
+    "close": 2150.0,
+    "open": 2150.0
+   },
+   "2026-11-26": {
+    "close": 2145.0,
+    "open": 2150.0
+   },
+   "2026-11-27": {
+    "close": 2180.0,
+    "open": 2145.0
+   },
+   "2026-11-30": {
+    "close": 2280.0,
+    "open": 2225.0
+   },
+   "2026-12-01": {
+    "close": 2280.0,
+    "open": 2270.0
+   },
+   "2026-12-02": {
+    "close": 2310.0,
+    "open": 2340.0
+   },
+   "2026-12-03": {
+    "close": 2315.0,
+    "open": 2300.0
+   },
+   "2026-12-04": {
+    "close": 2260.0,
+    "open": 2330.0
+   },
+   "2026-12-07": {
+    "close": 2140.0,
+    "open": 2215.0
+   },
+   "2026-12-08": {
+    "close": 2130.0,
+    "open": 2125.0
+   },
+   "2026-12-09": {
+    "close": 2120.0,
+    "open": 2110.0
+   }
+  },
+  "2317.TWSE": {
+   "2026-11-09": {
+    "close": 239.0,
+    "open": 226.5
+   },
+   "2026-11-10": {
+    "close": 241.5,
+    "open": 244.0
+   },
+   "2026-11-11": {
+    "close": 242.0,
+    "open": 241.5
+   },
+   "2026-11-12": {
+    "close": 240.0,
+    "open": 239.5
+   },
+   "2026-11-13": {
+    "close": 241.0,
+    "open": 244.0
+   },
+   "2026-11-16": {
+    "close": 218.5,
+    "open": 238.0
+   },
+   "2026-11-17": {
+    "close": 219.0,
+    "open": 217.0
+   },
+   "2026-11-18": {
+    "close": 221.0,
+    "open": 222.0
+   },
+   "2026-11-19": {
+    "close": 220.5,
+    "open": 221.0
+   },
+   "2026-11-20": {
+    "close": 210.0,
+    "open": 215.0
+   },
+   "2026-11-23": {
+    "close": 206.0,
+    "open": 205.0
+   },
+   "2026-11-24": {
+    "close": 226.5,
+    "open": 226.5
+   },
+   "2026-11-25": {
+    "close": 206.5,
+    "open": 211.0
+   },
+   "2026-11-26": {
+    "close": 216.5,
+    "open": 208.5
+   },
+   "2026-11-27": {
+    "close": 219.0,
+    "open": 217.5
+   },
+   "2026-11-30": {
+    "close": 227.5,
+    "open": 225.0
+   },
+   "2026-12-01": {
+    "close": 226.5,
+    "open": 226.0
+   },
+   "2026-12-02": {
+    "close": 224.0,
+    "open": 230.0
+   },
+   "2026-12-03": {
+    "close": 228.0,
+    "open": 223.0
+   },
+   "2026-12-04": {
+    "close": 223.0,
+    "open": 229.0
+   },
+   "2026-12-07": {
+    "close": 214.0,
+    "open": 220.0
+   },
+   "2026-12-08": {
+    "close": 217.0,
+    "open": 212.0
+   },
+   "2026-12-09": {
+    "close": 215.5,
+    "open": 214.5
+   }
+  },
+  "0050.TWSE": {
+   "2026-11-09": {
+    "close": 97.45,
+    "open": 95.65
+   },
+   "2026-11-10": {
+    "close": 99.7,
+    "open": 99.55
+   },
+   "2026-11-11": {
+    "close": 103.2,
+    "open": 101.0
+   },
+   "2026-11-12": {
+    "close": 100.95,
+    "open": 103.5
+   },
+   "2026-11-13": {
+    "close": 102.5,
+    "open": 102.85
+   },
+   "2026-11-16": {
+    "close": 96.45,
+    "open": 101.2
+   },
+   "2026-11-17": {
+    "close": 94.0,
+    "open": 94.55
+   },
+   "2026-11-18": {
+    "close": 94.1,
+    "open": 95.7
+   },
+   "2026-11-19": {
+    "close": 90.2,
+    "open": 94.05
+   },
+   "2026-11-20": {
+    "close": 84.45,
+    "open": 87.25
+   },
+   "2026-11-23": {
+    "close": 87.0,
+    "open": 84.4
+   },
+   "2026-11-24": {
+    "close": 95.7,
+    "open": 95.7
+   },
+   "2026-11-25": {
+    "close": 90.3,
+    "open": 91.7
+   },
+   "2026-11-26": {
+    "close": 92.85,
+    "open": 91.6
+   },
+   "2026-11-27": {
+    "close": 92.4,
+    "open": 92.8
+   },
+   "2026-11-30": {
+    "close": 96.9,
+    "open": 95.35
+   },
+   "2026-12-01": {
+    "close": 97.9,
+    "open": 97.0
+   },
+   "2026-12-02": {
+    "close": 97.3,
+    "open": 100.0
+   },
+   "2026-12-03": {
+    "close": 99.2,
+    "open": 97.1
+   },
+   "2026-12-04": {
+    "close": 96.4,
+    "open": 99.75
+   },
+   "2026-12-07": {
+    "close": 91.65,
+    "open": 94.1
+   },
+   "2026-12-08": {
+    "close": 91.3,
+    "open": 90.4
+   },
+   "2026-12-09": {
+    "close": 90.45,
+    "open": 90.15
+   }
+  }
+ },
+ "paper_fills": [
+  {
+   "runtime": "rt-3b65a843",
+   "symbol": "0050.TWSE",
+   "recorded_at": "2026-11-19T23:46:17Z",
+   "quantity": 1.0,
+   "price": 94.05
+  },
+  {
+   "runtime": "rt-3b65a843",
+   "symbol": "0050.TWSE",
+   "recorded_at": "2026-11-23T23:34:52Z",
+   "quantity": -1.0,
+   "price": 84.4
+  },
+  {
+   "runtime": "rt-3b65a843",
+   "symbol": "0050.TWSE",
+   "recorded_at": "2026-11-28T06:18:23Z",
+   "quantity": 215.0,
+   "price": 92.8
+  },
+  {
+   "runtime": "rt-3b65a843",
+   "symbol": "0050.TWSE",
+   "recorded_at": "2026-12-03T23:36:20Z",
+   "quantity": -215.0,
+   "price": 97.1
+  },
+  {
+   "runtime": "rt-3252fa75",
+   "symbol": "2317.TWSE",
+   "recorded_at": "2026-11-28T06:18:23Z",
+   "quantity": 45.0,
+   "price": 217.5
+  },
+  {
+   "runtime": "rt-3252fa75",
+   "symbol": "2317.TWSE",
+   "recorded_at": "2026-12-07T23:35:59Z",
+   "quantity": -45.0,
+   "price": 220.0
+  },
+  {
+   "runtime": "rt-ad81501b",
+   "symbol": "2330.TWSE",
+   "recorded_at": "2026-11-19T23:46:17Z",
+   "quantity": 1.0,
+   "price": 2165.0
+  },
+  {
+   "runtime": "rt-ad81501b",
+   "symbol": "2330.TWSE",
+   "recorded_at": "2026-11-23T23:34:52Z",
+   "quantity": -1.0,
+   "price": 1990.0
+  },
+  {
+   "runtime": "rt-ad81501b",
+   "symbol": "2330.TWSE",
+   "recorded_at": "2026-11-30T23:38:21Z",
+   "quantity": 6.0,
+   "price": 2225.0
+  },
+  {
+   "runtime": "rt-ad81501b",
+   "symbol": "2330.TWSE",
+   "recorded_at": "2026-12-07T23:35:59Z",
+   "quantity": -6.0,
+   "price": 2215.0
+  }
+ ],
+ "expected_net_current_drawdown_all_sessions": {
+  "2026-12-04": {
+   "2330.TWSE": 0.1456,
+   "2317.TWSE": 0.1568,
+   "0050.TWSE": 0.2609
+  },
+  "2026-12-09": {
+   "2330.TWSE": 0.1152,
+   "2317.TWSE": 0.1536,
+   "0050.TWSE": 0.2525
+  }
+ }
+}

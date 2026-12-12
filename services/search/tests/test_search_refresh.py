@@ -189,7 +189,6 @@ def test_search_production_posture_fails_closed_without_durable_backend() -> Non
 # --- bounded batch + single-flight (SEARCH-REFRESH-BOUNDED-SINGLE-FLIGHT-20261116) ---
 
 import threading
-import time
 
 from services.knowledge.evidence import JsonlEvidenceRepository as _Repo
 from services.search.index_pipeline import IncrementalIndexPipeline, JsonlIndexPipelineStore
@@ -197,10 +196,11 @@ from services.search.scheduler_worker import assess_progress
 
 
 class _SlowBackend:
-    """Fake retrieval backend: each document costs `cost` seconds; records every embed."""
+    """Fake retrieval backend: records every embed; optionally blocks on `gate` (event proof, no sleeps)."""
 
-    def __init__(self, cost: float = 0.0) -> None:
-        self.cost = cost
+    def __init__(self, gate: threading.Event | None = None) -> None:
+        self.gate = gate
+        self.entered = threading.Event()
         self.embedded: list[str] = []
         self.active = 0
         self.max_active = 0
@@ -212,7 +212,9 @@ class _SlowBackend:
             self.max_active = max(self.max_active, self.active)
         try:
             for record in records:
-                time.sleep(self.cost)
+                if self.gate is not None:
+                    self.entered.set()
+                    assert self.gate.wait(10), "backend gate was never released"
                 self.embedded.append(record.id)
         finally:
             with self._lock:
@@ -242,9 +244,10 @@ def test_backlog_ten_times_batch_drains_with_no_double_embed(tmp_path: Path) -> 
     last_remaining = None
     while True:
         calls += 1
-        started = time.monotonic()
+        embedded_before = len(backend.embedded)
         snap = pipe.run(triggered_by="t")
-        assert time.monotonic() - started < 30  # well inside the scheduler timeout
+        # Bounded cost per run is structural: at most one batch of documents is embedded.
+        assert len(backend.embedded) - embedded_before <= batch
         assert snap.incremental_count <= batch
         if last_remaining is not None:
             assert snap.backlog_remaining < last_remaining  # monotonic progress
@@ -264,7 +267,8 @@ def test_refresh_endpoint_single_flight_returns_in_progress(tmp_path: Path) -> N
     evidence_path = tmp_path / "ev.jsonl"
     for i in range(6):
         _write_source_evidence(evidence_path, f"src-{i}")
-    backend = _SlowBackend(cost=0.3)
+    gate = threading.Event()
+    backend = _SlowBackend(gate=gate)
     client = TestClient(
         create_app(
             tmp_path / "idx.jsonl",
@@ -282,12 +286,15 @@ def test_refresh_endpoint_single_flight_returns_in_progress(tmp_path: Path) -> N
 
     t = threading.Thread(target=_slow)
     t.start()
-    time.sleep(0.4)
-    started = time.monotonic()
-    second = client.post("/api/search/index/refresh", json={"triggered_by": "b"})
-    assert time.monotonic() - started < 0.25
-    assert second.status_code == 200
-    assert second.json()["status"] == "in_progress"
+    try:
+        assert backend.entered.wait(10), "first refresh never reached the backend"
+        # Event proof: the second refresh answers while the first is still blocked in the backend.
+        second = client.post("/api/search/index/refresh", json={"triggered_by": "b"})
+        assert not gate.is_set()
+        assert second.status_code == 200
+        assert second.json()["status"] == "in_progress"
+    finally:
+        gate.set()
     t.join()
     assert first["r"].json()["status"] == "completed"
     assert backend.max_active == 1

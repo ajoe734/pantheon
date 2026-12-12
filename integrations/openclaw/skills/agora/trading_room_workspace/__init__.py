@@ -1,6 +1,26 @@
 """Trading Room workspace generator skill."""
 
+from .lenses import (
+    DEFAULT_STRATEGY_LENS,
+    STRATEGY_LENS_CONFIGS,
+    InstalledWorkspaceTemplateInput,
+    StrategyLensConfig,
+    ViewTemplateConfig,
+    WidgetTemplateConfig,
+    build_chart_spec_v1,
+    build_placement,
+    build_views_from_installed_template,
+    build_views_from_lens,
+    build_widget_from_config,
+    get_strategy_lens,
+    is_pinned_version,
+    list_strategy_lenses,
+    make_view_factory,
+    normalize_generated_view,
+)
 from .skill import (
+    DEFAULT_REGISTRY_VERSION,
+    SUPPORTED_RENDERERS,
     WINNER_BRANCH_VIEW_IDS,
     WorkspaceGenerationInput,
     WorkspaceGenerationResult,
@@ -8,8 +28,26 @@ from .skill import (
 )
 
 __all__ = [
+    "DEFAULT_REGISTRY_VERSION",
+    "DEFAULT_STRATEGY_LENS",
+    "STRATEGY_LENS_CONFIGS",
+    "SUPPORTED_RENDERERS",
     "WINNER_BRANCH_VIEW_IDS",
+    "InstalledWorkspaceTemplateInput",
+    "StrategyLensConfig",
+    "ViewTemplateConfig",
+    "WidgetTemplateConfig",
     "WorkspaceGenerationInput",
     "WorkspaceGenerationResult",
+    "build_chart_spec_v1",
+    "build_placement",
+    "build_views_from_installed_template",
+    "build_views_from_lens",
+    "build_widget_from_config",
     "generate_trading_room_workspace_proposal",
+    "get_strategy_lens",
+    "is_pinned_version",
+    "list_strategy_lenses",
+    "make_view_factory",
+    "normalize_generated_view",
 ]

@@ -16,6 +16,11 @@ from typing import Any
 
 from services.knowledge.evidence.repository import InMemoryEvidenceRepository
 
+from .filters import (
+    INDEX_TEST_ORIGIN_METADATA_KEY,
+    extract_record_entitlement_tags,
+    is_test_origin_record,
+)
 from .index_adapter import KeywordIndexAdapter, _parse_time
 
 
@@ -200,9 +205,22 @@ class JsonlIndexPipelineStore:
 
 def _knowledge_object_to_retrieval_record(ko: Any, repository: InMemoryEvidenceRepository) -> Any:
     from services.search.pg_retrieval import RetrievalIndexRecord
-    evidence_item = repository.get_evidence_item(ko.evidence_item_id)
-    bundle = repository.get_bundle(ko.evidence_bundle_id)
+    ko_tenant = getattr(ko, "tenant_id", None)
+    evidence_item = repository.get_evidence_item(ko.evidence_item_id, tenant_id=ko_tenant)
+    bundle = repository.get_bundle(ko.evidence_bundle_id, tenant_id=ko_tenant)
     metadata = dict(ko.metadata) if ko.metadata else {}
+    # Project canonical multi-layer provenance (KO + EvidenceItem + EvidenceBundle)
+    # into the index metadata copy so upstream-only E2E markers and bundle
+    # entitlement_tags are enforced in PostgreSQL before ranking/LIMIT.
+    if is_test_origin_record(ko, evidence_item, bundle):
+        metadata[INDEX_TEST_ORIGIN_METADATA_KEY] = True
+    else:
+        metadata.pop(INDEX_TEST_ORIGIN_METADATA_KEY, None)
+    entitlement_tags = sorted(extract_record_entitlement_tags(ko, evidence_item, bundle))
+    if entitlement_tags:
+        metadata["entitlement_tags"] = entitlement_tags
+    elif "entitlement_tags" in metadata:
+        metadata.pop("entitlement_tags", None)
 
     search_parts = [
         ko.title,
@@ -265,9 +283,50 @@ def _desired_active(obj: Any) -> bool:
     return bool(dict(obj.metadata).get("is_active", True)) if obj.metadata else True
 
 
+_ONE_ROW_PER_PAGE_SOURCE_TYPES = frozenset({"news", "social", "paper"})
+
+
+def _desired_page_key(obj: Any) -> str | None:
+    """Canonical page dedupe key for news/social/paper rows, matching pg_retrieval.page_dedupe_key."""
+    if str(getattr(obj, "source_type", "") or "") not in _ONE_ROW_PER_PAGE_SOURCE_TYPES:
+        return None
+    meta = dict(obj.metadata) if getattr(obj, "metadata", None) else {}
+    key = str(meta.get("source_dedupe_key") or "").strip()
+    return key or None
+
+
+def _desired_eligibility_state(
+    obj: Any, repository: InMemoryEvidenceRepository
+) -> tuple[bool, bool, tuple[str, ...], str]:
+    """Canonical projected eligibility tuple matching PostgresRetrievalBackend.indexed_document_eligibility_states."""
+    ko_tenant = getattr(obj, "tenant_id", None)
+    evidence_item = repository.get_evidence_item(obj.evidence_item_id, tenant_id=ko_tenant)
+    bundle = repository.get_bundle(obj.evidence_bundle_id, tenant_id=ko_tenant)
+    return (
+        _desired_active(obj),
+        is_test_origin_record(obj, evidence_item, bundle),
+        tuple(sorted(extract_record_entitlement_tags(obj, evidence_item, bundle))),
+        str(obj.license_scope or "internal"),
+    )
+
+
+def _record_effective_time(record: Any) -> datetime | None:
+    if record is None:
+        return None
+    meta = dict(getattr(record, "metadata", None) or {})
+    for key in ("updated_at", "indexed_at", "created_at"):
+        t = _parse_time(meta.get(key))
+        if t is not None:
+            return t
+    return _parse_time(getattr(record, "created_at", None))
+
+
 DEFAULT_REFRESH_BATCH_SIZE = 16
 DEFAULT_REFRESH_CHUNK_SIZE = 4
 DEFAULT_REFRESH_TIME_BUDGET_SECONDS = 15.0
+# Older captures retired per run and tenant while the backlog of duplicate pages drains.
+# Retiring is one set-based UPDATE (no embedding work), so it has its own row cap.
+DEFAULT_RETIRE_BATCH_SIZE = 500
 
 
 def _env_number(name: str, default: float) -> float:
@@ -304,6 +363,36 @@ class IncrementalIndexPipeline:
         self.pipeline_store = pipeline_store
         self.freshness_sla_seconds = freshness_sla_seconds
         self.retrieval_backend = retrieval_backend
+        self.retire_batch_size = max(0, int(_env_number("SEARCH_INDEX_RETIRE_BATCH_SIZE", DEFAULT_RETIRE_BATCH_SIZE)))
+        # Outcome of the latest duplicate-retirement pass: {"retired": n, "remaining": m}.
+        self.last_retire_stats: dict[str, int] = {"retired": 0, "remaining": 0}
+
+    def _retire_duplicate_pages(self, tenants: set[str], *, deadline: float | None = None) -> None:
+        """Drain the backlog of several active captures per page, bounded per run.
+
+        The retrieval backend deactivates older captures of a news/social/paper page and drops
+        their embeddings. Once the backlog is gone, indexing keeps one row per page by itself,
+        so this pass then retires nothing. Backends without the capability are skipped.
+        """
+        retire = getattr(self.retrieval_backend, "retire_superseded_duplicates", None)
+        stats = {"retired": 0, "remaining": 0}
+        self.last_retire_stats = stats
+        if retire is None or self.retire_batch_size <= 0:
+            return
+        budget = self.retire_batch_size
+        for tenant in sorted(tenants | {"default"}):
+            if budget <= 0 or (deadline is not None and time.monotonic() >= deadline):
+                break
+            try:
+                result = retire(tenant, budget)
+            except Exception:  # noqa: BLE001 - retirement must never fail an index run
+                continue
+            if not isinstance(result, dict):
+                continue
+            retired = int(result.get("retired") or 0)
+            stats["retired"] += retired
+            stats["remaining"] += max(0, int(result.get("remaining") or 0))
+            budget -= retired
 
     def _source_watermarks(self) -> dict[str, str | None]:
         pushed_down = getattr(self.repository, "source_watermarks", None)
@@ -318,22 +407,32 @@ class IncrementalIndexPipeline:
         return watermarks
 
     def _object_effective_time(self, knowledge_object: Any) -> datetime | None:
-        meta = dict(knowledge_object.metadata) if knowledge_object.metadata else {}
-        for key in ("updated_at", "indexed_at", "created_at"):
-            t = _parse_time(meta.get(key))
-            if t is not None:
-                return t
-        return _parse_time(knowledge_object.created_at)
+        ko_time = _record_effective_time(knowledge_object)
+        if ko_time is None:
+            return None
+        latest = ko_time
+        ko_tenant = getattr(knowledge_object, "tenant_id", None)
+        for upstream in (
+            self.repository.get_evidence_item(knowledge_object.evidence_item_id, tenant_id=ko_tenant),
+            self.repository.get_bundle(knowledge_object.evidence_bundle_id, tenant_id=ko_tenant),
+        ):
+            t = _record_effective_time(upstream)
+            if t is not None and t > latest:
+                latest = t
+        return latest
 
     def _objects_missing_from_backend(self, all_objects: list[Any], selected: list[Any]) -> list[Any]:
-        """Objects the retained checkpoint claims are indexed but the retrieval backend lacks.
+        """Objects the retained checkpoint claims are indexed but the retrieval backend lacks
+        or holds with stale active/provenance/entitlement/license projections.
 
         The checkpoint is JSONL while the hybrid index is a separate store; an empty or
-        underfilled backend (new backend, wiped volume) otherwise never receives pre-existing
-        objects because incremental runs only select changed ones.
+        underfilled backend (new backend, wiped volume) or an in-place EvidenceItem/Bundle
+        provenance or entitlement correction otherwise stays invisible to KO-only checkpoints.
         """
-        probe = getattr(self.retrieval_backend, "indexed_document_states", None)
-        if probe is None:
+        elig_probe = getattr(self.retrieval_backend, "indexed_document_eligibility_states", None)
+        state_probe = getattr(self.retrieval_backend, "indexed_document_states", None)
+        key_probe = getattr(self.retrieval_backend, "indexed_document_page_keys", None)
+        if elig_probe is None and state_probe is None:
             return []
         selected_ids = {obj.knowledge_object_id for obj in selected}
         by_tenant: dict[str, list[Any]] = {}
@@ -344,15 +443,39 @@ class IncrementalIndexPipeline:
             by_tenant.setdefault(tenant, []).append(obj)
         missing: list[Any] = []
         for tenant, objects in by_tenant.items():
-            states = probe(tenant, [o.knowledge_object_id for o in objects])
-            if not isinstance(states, dict):
-                return []  # backend cannot report presence; keep checkpoint-only behaviour
-            # In sync = row exists with the canonical desired active flag (inactive stays inactive).
-            missing.extend(
-                o
-                for o in objects
-                if states.get(o.knowledge_object_id) is not _desired_active(o)
-            )
+            doc_ids = [o.knowledge_object_id for o in objects]
+            key_states = key_probe(tenant, doc_ids) if key_probe is not None else None
+            if not isinstance(key_states, dict):
+                key_states = None
+            if elig_probe is not None:
+                states = elig_probe(tenant, doc_ids)
+                if not isinstance(states, dict):
+                    return []
+                missing.extend(
+                    o
+                    for o in objects
+                    if states.get(o.knowledge_object_id) != _desired_eligibility_state(o, self.repository)
+                    or (
+                        key_states is not None
+                        and o.knowledge_object_id in key_states
+                        and key_states.get(o.knowledge_object_id) != _desired_page_key(o)
+                    )
+                )
+            else:
+                states = state_probe(tenant, doc_ids)
+                if not isinstance(states, dict):
+                    return []  # backend cannot report presence; keep checkpoint-only behaviour
+                # In sync = row exists with the canonical desired active flag (inactive stays inactive).
+                missing.extend(
+                    o
+                    for o in objects
+                    if states.get(o.knowledge_object_id) is not _desired_active(o)
+                    or (
+                        key_states is not None
+                        and o.knowledge_object_id in key_states
+                        and key_states.get(o.knowledge_object_id) != _desired_page_key(o)
+                    )
+                )
         return missing
 
     def run(
@@ -434,6 +557,11 @@ class IncrementalIndexPipeline:
 
         processed_ids = {obj.knowledge_object_id for obj in processed}
         backlog_remaining = len(candidates) - len(processed)
+        if self.retrieval_backend is not None:
+            self._retire_duplicate_pages(
+                {str((dict(o.metadata) if o.metadata else {}).get("tenant_id") or "default") for o in all_objects},
+                deadline=deadline,
+            )
 
         adapter = KeywordIndexAdapter(
             self.repository,
@@ -510,6 +638,11 @@ class IncrementalIndexPipeline:
 
         deadline = time.monotonic() + self.time_budget_seconds
         processed_count = 0
+        seen_tenants: set[str] = set()
+
+        def record_tenants(objs: list[Any]) -> None:
+            for obj in objs:
+                seen_tenants.add(str((dict(obj.metadata) if obj.metadata else {}).get("tenant_id") or "default"))
 
         def budget_left() -> int:
             if processed_count and time.monotonic() >= deadline:
@@ -527,8 +660,10 @@ class IncrementalIndexPipeline:
                 chunk = scan(min(self.chunk_size, budget_left()))
                 if not chunk:
                     return True
+                objs = [obj for _, obj in chunk]
+                record_tenants(objs)
                 try:
-                    self._index_chunk([obj for _, obj in chunk])
+                    self._index_chunk(objs)
                 except Exception:  # noqa: BLE001
                     if not processed_count:
                         raise
@@ -566,8 +701,10 @@ class IncrementalIndexPipeline:
             while budget_left() > 0:
                 chunk = scan_new(min(self.chunk_size, budget_left()))
                 if chunk:
+                    objs = [obj for _, obj in chunk]
+                    record_tenants(objs)
                     try:
-                        self._index_chunk([obj for _, obj in chunk])
+                        self._index_chunk(objs)
                     except Exception:  # noqa: BLE001
                         if not processed_count:
                             raise
@@ -618,9 +755,11 @@ class IncrementalIndexPipeline:
             updates_since = sweep_started_at
             updates_cursor = 0
 
-        # (C) rolling presence audit (only when the backend can report presence)
-        probe = getattr(self.retrieval_backend, "indexed_document_states", None)
-        if probe is not None and budget_left() > 0 and new_cursor > 0:
+        # (C) rolling presence & eligibility-projection audit (bounded per page)
+        elig_probe = getattr(self.retrieval_backend, "indexed_document_eligibility_states", None)
+        state_probe = getattr(self.retrieval_backend, "indexed_document_states", None)
+        key_probe = getattr(self.retrieval_backend, "indexed_document_page_keys", None)
+        if (elig_probe is not None or state_probe is not None) and budget_left() > 0 and new_cursor > 0:
             page = repo.fetch_knowledge_object_page(audit_cursor, max_append_id=new_cursor)
             if not page:
                 audit_cursor = 0
@@ -630,14 +769,44 @@ class IncrementalIndexPipeline:
                     if self._indexable(obj):
                         tenant = str((dict(obj.metadata) if obj.metadata else {}).get("tenant_id") or "default")
                         by_tenant.setdefault(tenant, []).append((append_id, obj))
+                seen_tenants.update(by_tenant)
                 missing: list[tuple[int, Any]] = []
                 supported = True
                 for tenant, rows in by_tenant.items():
-                    states = probe(tenant, [o.knowledge_object_id for _, o in rows])
-                    if not isinstance(states, dict):
-                        supported = False
-                        break
-                    missing.extend((a, o) for a, o in rows if states.get(o.knowledge_object_id) is not _desired_active(o))
+                    doc_ids = [o.knowledge_object_id for _, o in rows]
+                    key_states = key_probe(tenant, doc_ids) if key_probe is not None else None
+                    if not isinstance(key_states, dict):
+                        key_states = None
+                    if elig_probe is not None:
+                        states = elig_probe(tenant, doc_ids)
+                        if not isinstance(states, dict):
+                            supported = False
+                            break
+                        missing.extend(
+                            (a, o)
+                            for a, o in rows
+                            if states.get(o.knowledge_object_id) != _desired_eligibility_state(o, repo)
+                            or (
+                                key_states is not None
+                                and o.knowledge_object_id in key_states
+                                and key_states.get(o.knowledge_object_id) != _desired_page_key(o)
+                            )
+                        )
+                    else:
+                        states = state_probe(tenant, doc_ids)
+                        if not isinstance(states, dict):
+                            supported = False
+                            break
+                        missing.extend(
+                            (a, o)
+                            for a, o in rows
+                            if states.get(o.knowledge_object_id) is not _desired_active(o)
+                            or (
+                                key_states is not None
+                                and o.knowledge_object_id in key_states
+                                and key_states.get(o.knowledge_object_id) != _desired_page_key(o)
+                            )
+                        )
                 if supported:
                     missing.sort(key=lambda pair: pair[0])
                     audit_cursor = page[-1][0]
@@ -656,6 +825,10 @@ class IncrementalIndexPipeline:
                     else:
                         if fixed < len(missing):
                             audit_cursor = missing[fixed][0] - 1
+
+        # (D) retire older captures of a page that still has several active rows (bounded)
+        if self.retrieval_backend is not None:
+            self._retire_duplicate_pages(seen_tenants, deadline=deadline)
 
         backlog_remaining = repo.count_knowledge_objects(new_cursor, indexable_only=True)
         indexed_total = repo.count_knowledge_objects(0, max_append_id=new_cursor, indexable_only=True)

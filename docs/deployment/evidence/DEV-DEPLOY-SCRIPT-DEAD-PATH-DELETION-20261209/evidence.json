@@ -1,0 +1,228 @@
+{
+ "task": "DEV-DEPLOY-SCRIPT-DEAD-PATH-DELETION-20261209",
+ "generated_by": "Claude2",
+ "generated_at": "2026-12-09",
+ "base": "origin/dev dc0961f03 merged at head (includes step 1a f9536ea70 and #8703 92ef590ef)",
+ "criterion_1_strict_mode_removed": {
+  "deploy_script": "--strict-functional-checks option and usage text, STRICT_FUNCTIONAL_CHECKS default, remote command_prefix PANTHEON_DEV_STRICT_FUNCTIONAL_CHECKS, and the strict branch of run_dev_advisory_check (rollback_dev_bff_on_failure on failure) deleted. run_dev_advisory_check still prints ADVISORY_CHECK_RESULT with the same fields and mode \"advisory\".",
+  "workflow": "FUNCTIONAL_CHECKS_STRICT env constant and every branch on it deleted: the --strict-functional-checks argument, the strict arm of guarded_advisory, the mode field of write_advisory_result (always advisory), the strict branch of the agora step exit, the strict-failed marker file in the advisory summary, and expected_gate in lease_cleanup (the completion string now compares the functional gate outcome with the literal skipped, which is what expected_gate was with the constant false).",
+  "advisory_result_files": "fields check status reason mode scope unchanged; mode is advisory"
+ },
+ "criterion_2_bootstrap_predecessor_removed": {
+  "deploy_script": "PANTHEON_DEV_BOOTSTRAP_PREDECESSOR branch removed from the lease check; a lease expected-backend override other than the sealed artifact restore/verify exception now fails with: dev lease expected backend override is only permitted for sealed artifact restore or verify",
+  "controller": "scripts/cross_repo_release_controller.py: the PANTHEON_DEV_BOOTSTRAP_PREDECESSOR env read that added deploy input bootstrap_predecessor, and the functions validate_bootstrap_identity check_ancestor_commits check_empty_host_prerequisite verify_bootstrap_served_identity admit_bootstrap_predecessor (callers: only each other and their tests; git grep over scripts services .github before deleting).",
+  "workflow_input": "bootstrap_predecessor is not an input of nonprod-deploy.yml since step 1a"
+ },
+ "criterion_3_staging_live_removed": {
+  "deploy_script": "staging-live case in validate_target_selection and in argument normalisation, the control and exec remote components, deploy_staging_exec and deploy_staging_control and the staging-live:* dispatch arms, all STAGING_* variables (retired-identity list, usage, dry-run info lines, remote command prefix), the staging worktree root layout in prepare_deploy_worktree, and real_env_or_example (its only callers were exec and control). --environment now accepts only dev.",
+  "docker_compose_residual": "docker-compose.control.yml and docker-compose.exec.yml (and scripts/validate_split_topology.sh) still name staging-live; not edited (brief). Residual finding."
+ },
+ "criterion_4_management_ai_bucket": {
+  "decision": "removed",
+  "reason": "The repository and dev environment variable DEV_MANAGEMENT_AI_ATTACH_BUCKET is not set (gh variable list and gh variable list --env dev: no such variable). Of the 60 nonprod-deploy runs created since 2026-12-01, every run whose deploy job reached the deploy script step logged the line: dev Management AI attachment bucket not configured; using local attachment store. No run logged the preflight or ensure line for a configured bucket. The 4 runs without that line failed in a step before the deploy script ran (Resolve and validate dev payload x2, Generate immutable exact-pair admission, Capture actual prior artifacts) so they could not log it either way.",
+  "log_query": "gh api repos/ajoe734/pantheon/actions/jobs/<deploy job id>/logs, grep -c 'attachment bucket not configured' and grep -c 'ensuring Management AI attachment bucket|preflight Management AI attachment bucket'",
+  "runs_checked": 60,
+  "runs_with_not_configured_line": 56,
+  "runs_configured": 0,
+  "runs_without_the_line": [
+   {
+    "run_id": 48095284903,
+    "created_at": "2026-12-08T15:34:47Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147579616977,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47971359181,
+    "created_at": "2026-12-08T02:30:25Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147157986005,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47494172638,
+    "created_at": "2026-12-05T07:27:51Z",
+    "conclusion": "failure",
+    "deploy_job_id": 145593424248,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47086145871,
+    "created_at": "2026-12-03T10:26:58Z",
+    "conclusion": "failure",
+    "deploy_job_id": 144182622796,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   }
+  ],
+  "removed": "ensure_management_ai_bucket (runner preflight and its call), use_local_management_ai_attachment_store, ensure_dev_management_ai_bucket (VM-side create/probe) and its call in the root case. PANTHEON_MGMT_AI_ATTACH_BUCKET/LOCATION forwarding to compose is kept (an empty value selects the local store, unchanged).",
+  "note_for_reviewer": "Strictly reading acceptance 4 ('every run logged not configured'), 4 runs have no line because they died earlier. If the reviewer reads it that way the removal in scripts/deploy_nonprod_vm.sh (two function groups and one call) can be reverted without affecting the rest.",
+  "per_run_digest": {
+   "algorithm": "sha256 over json.dumps(per_run, sort_keys=True, separators=(\",\",\":\")) of the 60-entry list of {run_id, created_at, conclusion, deploy_job_id, bucket_not_configured_lines, bucket_configured_lines}",
+   "sha256": "527b20f056c868e87d08c951138354925f9bb5b29c977a69348d68b51d4eb571",
+   "entries": 60,
+   "first_run": 46559577049,
+   "last_run": 48203338889,
+   "note": "per-run table omitted from this file to stay under the 400-line evidence cap; regenerate with the log_query above and compare the digest"
+  }
+ },
+ "criterion_5_declare_F": {
+  "removed_guards": [
+   "retire_unselected_one_shot_service_containers (2)",
+   "remove_dev_untagged_unreferenced_images_for_build",
+   "cap_dev_docker_builder_cache_after_build (2)"
+  ],
+  "all_defined_in_same_script": true,
+  "tests_adjusted": "harnesses that extract only part of the script now define the functions they need: test_dev_environment_lease_deploy_contract.py, test_deploy_nonprod_env_parity.py (3 harness preludes), test_compensation_restores_steady_services.py, test_dev_release_artifact_retention.py (3 harnesses)"
+ },
+ "criterion_6_callers": [
+  {
+   "caller": ".github/workflows/nonprod-deploy.yml deploy step",
+   "args": "--environment dev --component ${TARGET_COMPONENT} (auto|root|bff) --sha --project-id --deadline-seconds --rollback-sha [--allow-dirty]",
+   "removed_option_passed": false
+  },
+  {
+   "caller": ".github/workflows/nonprod-deploy.yml compensation step",
+   "args": "--environment dev --component bff --sha --rollback-sha --artifact-<op> --artifact-readback-out --project-id --deadline-seconds",
+   "removed_option_passed": false
+  },
+  {
+   "caller": "scripts/compensate_cross_repo_release.sh",
+   "args": "--environment dev --component bff --sha --project-id --artifact-<op> --artifact-readback-out --deadline-seconds [--artifact-target]",
+   "removed_option_passed": false
+  },
+  {
+   "caller": ".github/workflows/dev-tw-market-refresh.yml",
+   "args": "--refresh-only [--force] [--non-blocking] [--output] [--connector-...] and --refresh-only --steady-check",
+   "removed_option_passed": false
+  },
+  {
+   "caller": ".github/workflows/dev-finmind-broker-backfill.yml",
+   "args": "--bounded-runtime-run ... --broker-backfill / --broker-backfill-verify and --refresh-only --steady-check",
+   "removed_option_passed": false
+  },
+  {
+   "caller": ".github/workflows/persona-owner-contract.yml",
+   "args": "path filter only (scripts/deploy_nonprod_vm.sh); it does not execute the script",
+   "removed_option_passed": false
+  }
+ ],
+ "criterion_6_search": "git grep -n -e strict-functional -e STRICT_FUNCTIONAL -e BOOTSTRAP_PREDECESSOR -e 'staging-live' -e '--environment staging' over .github and scripts excluding scripts/test_* returns only scripts/validate_split_topology.sh and scripts/verify_bff_live_evidence_artifact.py (neither calls the deploy script).",
+ "criterion_7_residual_findings_not_touched": [
+  "--component bff is live in compensation (nonprod-deploy.yml compensation step, compensate_cross_repo_release.sh) and kept",
+  "the || rollback_dev_bff_on_failure edges that cannot run (step 5 picks the one rollback path); the rollback_stage argument of run_dev_advisory_check is now unused",
+  "PPL-ALLOC-009 flag (operator decision)",
+  "refresh-only subsystem (step 8)",
+  "disk cleanup mechanisms (step 6)",
+  "repeated health checks",
+  "--allow-example-env is still parsed and forwarded but nothing reads it now that exec and control are gone",
+  "docker-compose.control.yml / docker-compose.exec.yml / scripts/validate_split_topology.sh still name staging-live",
+  "the retired-identity regex in validate_target_selection still mentions staging identities (kept: it guards DEV variables too)"
+ ],
+ "criterion_8_tests": {
+  "deleted": [
+   "test_cross_repo_release_controller.py: 4 bootstrap identity/ancestor tests + 7 empty-host tests + 4 served-identity tests + admit test (removed with their functions)",
+   "test_deploy_nonprod_bootstrap_contract.py: 6 staging-live tests (target identity, remote user, missing variable x8, retired identity x11, neutral fixtures, stubbed gcloud) and VALID_NEUTRAL_STAGING_ENV; the dev equivalents (test_deploy_script_dev_rejects_retired_target_identity etc.) are untouched",
+   "test_deploy_nonprod_vm.py: test_strict_script_check_failure_still_rolls_back, test_strict_flag_is_parsed_and_forwarded_to_the_remote_payload",
+   "test_dev_environment_lease_deploy_contract.py: test_staging_dry_run_does_not_require_dev_lease"
+  ],
+  "updated": [
+   "bootstrap lease override test now asserts the bootstrap flag is absent and the new error text",
+   "test_deploy_nonprod_vm.py: _run_advisory drops the strict argument; new test_removed_dead_paths_stay_removed_from_the_deploy_script; build-cache cap count assertion matches plain calls",
+   "test_nonprod_dev_artifact_workflow.py and test_dev_environment_lease_deploy_contract.py: strict parametrisation and FUNCTIONAL_CHECKS_STRICT removed; completion string asserts skipped",
+   "deadline tests in test_dev_environment_lease_deploy_contract.py now dry-run --environment dev --component root",
+   "component-block slicing (bff to refresh-only) in artifact_restore, bff_strict_auth, env_parity, lease contract tests",
+   "test_deploy_nonprod_env_parity.py: dropped the control-case assertion",
+   "test_dev_environment_lease_deploy_contract.py: the post-up functional-check test now asserts the strict rollback call rollback_dev_bff_on_failure \"${rollback_stage}\" is gone"
+  ],
+  "weakened_assertions_on_kept_paths": "none",
+  "ci_test_inventory": "docs/operations/ci-test-inventory.json names no deleted test; unchanged. Its listed known-failing ids are all pre-existing failures and still fail identically."
+ },
+ "other_files_edited_outside_task_scope_list": {
+  "reason": "contract tests that sliced or sourced the deploy script around the deleted parts; same precedent as step 1a. Each change is in the git diff.",
+  "files": [
+   "scripts/test_compensation_restores_steady_services.py (inert stub list: two functions that are now called unguarded)",
+   "scripts/test_deploy_nonprod_bff_source_sha_contract.py (control-component assertion inverted)",
+   "scripts/test_wait_for_bff_lifecycle_readiness.py (component slicing, exec/control block test now checks refresh-only)",
+   "scripts/test_dev_release_artifact_retention.py (stub for remove_dev_untagged_unreferenced_images_for_build in 3 harnesses)",
+   "scripts/test_dev_deploy_worktree_isolation_contract.py (staging layout assertion inverted)"
+  ]
+ },
+ "docs": [
+  "docs/deployment/nonprod-ci-cd.md: script accepts only dev; staging example, staging worktree layout and rehearsal flag text removed; step 1b removals recorded",
+  "docs/deployment/dev-exact-artifact-rollback.md: no statement referenced a removed path; unchanged"
+ ],
+ "verification": {
+  "method": "each affected test file run on this branch; a failure counts as pre-existing only when the same test id fails with scripts/deploy_nonprod_vm.sh, nonprod-deploy.yml and the controller restored from origin/dev.",
+  "pre_existing_failures_same_on_base": [
+   "test_deploy_nonprod_bootstrap_contract.py::test_bounded_source_rpc_budget_is_exported_and_capped[1800-120] and [3600-120]",
+   "test_deploy_nonprod_artifact_restore.py: 6 tests (seal metadata ssh, 2 full_cli_restore_final, 3 original_chain)",
+   "test_deploy_nonprod_env_parity.py: test_deploy_script_syntax_and_shared_function_contract, two openclaw anthropic tests",
+   "test_ppl_alloc_009_deploy_proof_gate.py: 2 tests",
+   "test_source_ingest_deploy_diagnostics_contract.py: 2 taifex preflight tests",
+   "test_evolution_daily_sweep_deploy_contract.py::test_dev_root_deploy_proves_evolution_scheduler_tick",
+   "test_auto_deploy_dev_pair.py: 2 tests",
+   "test_dev_environment_lease_deploy_contract.py::test_dev_root_phase_failure_prevents_release_admission_and_switch"
+  ],
+  "passing_after": "test_cross_repo_release_controller 102, test_deploy_nonprod_vm 302 (all), test_dev_environment_lease_deploy_contract 267 of 268 (the one failure is pre-existing), test_nonprod_dev_artifact_workflow all, test_deploy_nonprod_bff_strict_auth_default_contract 33, test_bootstrap_dev_paper_baseline 31, test_check_bff_live_evidence_secret_inventory 4, test_dev_tw_market_refresh 223, test_dev_tw_market_refresh_workflow 92, plus every other test file that references the deploy script, workflow or controller",
+  "workflow_yaml": "parses; bash -n scripts/deploy_nonprod_vm.sh ok",
+  "post_merge_run": "Re-run on the merged head: lease contract + artifact workflow tests 439 passed, 1 failed (test_dev_root_phase_failure_prevents_release_admission_and_switch, same failure on origin/dev). Every other test file that references the deploy script, workflow or controller (43 files): the set of failing test ids is identical to the same files run on origin/dev (44 ids, none new on this branch, none fixed). Failures need services or data this runner lacks and are listed in the base run."
+ },
+ "criterion_9_delivery": {
+  "status": "accepted",
+  "checked_at": "2026-12-10",
+  "merged": "PR #8694 head b225dd475 merged into dev as e366fc53003c03cc4a616ab72899446e9cd37f74 at 2026-12-10T07:00:19Z",
+  "deployed": {
+   "root_run_id": 48633732654,
+   "payload": "c0c5ccba4a41b2622f8e9be4e61357c78dba28be (contains e366fc530: git merge-base --is-ancestor); frontend 271c822311eb5958b531b08f571f3c0fbb01ebe6",
+   "deploy_script_checkout": ".agora-gate-controller, PANTHEON_DEV_ARTIFACT_CONTROLLER_SHA c0c5ccba4",
+   "jobs": {
+    "deploy": 149464310081,
+    "admit_and_switch": 149498616819,
+    "post_deploy_acceptance": 149537331117
+   },
+   "result": "run success; deploy 2026-12-10T19:55:37Z-20:44:11Z, switch 20:44:15Z-21:41:27Z, acceptance job 21:41:30Z-21:52:35Z",
+   "hosted_readback_by_human_ops": "2026-12-10T21:55Z: /bff/version reads c0c5ccba4 and FE deployment.json bffCommit is c0c5ccba4 (reported in the task row; not re-read by Claude2)"
+  },
+  "earlier_root": "48619569876 (deploy job 149413829183, same payload) was the first nonprod-deploy run created after the merge. It failed in step 'Deploy dev VM stack under lease' with consultation-svc health unhealthy, owned by CONSULT-PANEL-LEASE-RENEWAL-AND-LIVENESS-20261210. Its log has no removed option string. The comparison uses 48633732654, the first run after the merge that completed.",
+  "step_1a_baseline": {
+   "root_run_id": 48358542477,
+   "jobs": {
+    "deploy": 148498383233,
+    "admit_and_switch": 148535851224,
+    "post_deploy_acceptance": 148582548861
+   },
+   "result": "run success"
+  },
+  "log_comparison": {
+   "executed_steps": "non-skipped step names are identical and in the same order: deploy job 34 and 34, admit-and-switch job 15 and 15, post-deploy acceptance job 17 and 17",
+   "method": "gh api repos/ajoe734/pantheon/actions/jobs/<deploy job id>/logs; take text from [remote-deploy] on, skipping echoed script source; replace hex runs of 7-64 characters and then digits with placeholders; keep first occurrence",
+   "normalized_remote_deploy_messages": {
+    "step_1a": 55,
+    "this_root": 55,
+    "common_lines_same_order": true
+   },
+   "only_in_step_1a": [
+    "[remote-deploy] dev Management AI attachment bucket not configured; using local attachment store (path removed by this task)"
+   ],
+   "only_in_this_root": [
+    "[remote-deploy] warning: dangling images timed out after Ns (status N); continuing deployment (disk cleanup, not changed by this task)"
+   ],
+   "stages_present_in_both": "root stack build, steady-service check (paper fleet reconciler ready, all desired workers active), BFF source SHA and strict auth readiness, public ingress verification, exact component verification, component root deployed"
+  },
+  "removed_options": "deploy script command line in job 149464310081: --environment dev --component root --sha --project-id --deadline-seconds --rollback-sha (ALLOW_DIRTY false). grep for strict-functional-checks, STRICT_FUNCTIONAL, BOOTSTRAP_PREDECESSOR, staging-live returns no line in jobs 149464310081 and 149498616819. ADVISORY_CHECK_RESULT lines still record mode advisory.",
+  "release_verdict_outside_this_task": "Human/Ops reports the release-level acceptance verdict of 48633732654 as failed on product probes meeting-review-disposition and paper-pool-drawdown-ladder, owned elsewhere (the acceptance job itself concluded success)."
+ },
+ "ci_return_20261210": {
+  "head": "5ecca727885ee05c9b68e53d45ec7ca75671857a",
+  "run": "Branch CI 48671237026, job 149597871509 (Service suites (postgres)): 1 failed, 630 passed",
+  "failure": "services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing; last refresh stamp 1001610.0, allowed at most 1000410.0",
+  "assessment": "Outside this task: its diff against dev at that head was this evidence file only. From reading the code, the likely cause is a timing race in the test: its thread advances the fake clock 5 s per millisecond, so a stall between the budget check in _await_with_lease and the progress stamp records a late time. Not reproduced locally (no pytest on this runner).",
+  "follow_up": "The test came with CONSULT-PANEL-LEASE-RENEWAL-AND-LIVENESS-20261210 (#8764, archived done); it is not edited here and needs its own fix."
+ },
+ "merge_of_8703": "#8703 changed nonprod-deploy.yml, deploy_nonprod_vm.sh and test_dev_environment_lease_deploy_contract.py after the earlier head. Merged with no conflicts; its served-backend baseline (capture/compensation steps, 15 lines in the deploy script, new contract tests) is intact: git diff origin/dev HEAD shows no line of #8703 removed.",
+ "artifact_list_check": "every file in git diff --name-only origin/dev...HEAD is in the task artifact list (24 entries); no other file changed"
+}

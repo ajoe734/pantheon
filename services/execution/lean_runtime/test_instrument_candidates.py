@@ -19,6 +19,37 @@ DECISION_DAY = "2026-11-09"
 BUDGET = {"available_cash": 1_000_000.0, "gross_limit": 2_000_000.0, "gross_used": 0.0}
 
 
+def write_daily_bars_store(
+    root: Path, trade_dates: list[str], volumes: dict[str, Any], *, fillers: int = 0, run: str = "run"
+) -> None:
+    """Write bars through the real store writer (``DailyBarsStore.write_records``), one day at a time.
+
+    ``volumes`` maps a code to a float (same volume every day) or a callable ``(day_index) -> float | None``
+    (``None``: no bar that day). Stored the way hosted stores them: ``<code>.TWSE``. ``fillers`` adds that
+    many other codes per day so a day holds a market-sized set of symbols, not a toy file.
+    """
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.connectors import SourceRecord
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    store = DailyBarsStore(root)
+    for idx, day in enumerate(trade_dates):
+        per_day = {c: (v(idx) if callable(v) else v) for c, v in volumes.items()}
+        per_day.update({f"{3000 + i}": 1000.0 + i for i in range(fillers)})
+        records = [
+            SourceRecord(
+                source_id="tw-official:tw_price_daily:TWSE:" + code, connector_id="c", source_type="market",
+                title="t", content_ref=f"ref-{code}-{day}",
+                metadata={"symbol": f"{code}.TWSE", "market": "TW", "dataset": "tw_price_daily", "trade_date": day,
+                          "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": vol},
+            )
+            for code, vol in per_day.items()
+            if vol is not None
+        ]
+        result = store.write_records(records, ingest_run_id=f"{run}-{day}", default_market="TW")
+        assert result["rejected"] == {} and result["days_written"] == [day]
+
+
 def _load(name: str) -> list[dict[str, Any]]:
     return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
 
@@ -1198,7 +1229,8 @@ def test_industry_classification_and_20d_adv_readers_with_bounded_cache_and_sect
                                 "symbol": sym,
                                 "industry_code": code_int,
                                 "industry_code_raw": code_raw,
-                                "market": "TWSE",
+                                "venue": "TWSE",
+                                "observed_at": "2026-11-06T02:00:00Z",
                             }
                         },
                     }
@@ -1206,29 +1238,11 @@ def test_industry_classification_and_20d_adv_readers_with_bounded_cache_and_sect
                 + "\n"
             )
 
-    price_dir = tmp_path / "normalized" / "tw_price_daily" / "date=2026-11-06"
-    price_dir.mkdir(parents=True)
-    with (price_dir / "ingest-price.jsonl").open("w", encoding="utf-8") as handle:
-        for day_idx in range(1, 21):
-            d_str = f"2026-10-{day_idx:02d}"
-            handle.write(
-                json.dumps(
-                    {
-                        "source_id": "tw_price_daily",
-                        "symbol": "2330",
-                        "event_time": f"{d_str}T06:00:00Z",
-                        "metadata": {
-                            "normalized_row": {
-                                "symbol": "2330",
-                                "trade_date": d_str,
-                                "close": 1000.0,
-                                "volume": 100_000.0 + day_idx * 1000.0,
-                            }
-                        },
-                    }
-                )
-                + "\n"
-            )
+    write_daily_bars_store(
+        tmp_path,
+        [f"2026-10-{day_idx:02d}" for day_idx in range(1, 21)],
+        {"2330": lambda i: 100_000.0 + (i + 1) * 1000.0},
+    )
 
     sectors = ic.read_industry_classifications(tmp_path, as_of_trading_day="2026-11-09")
     assert sectors == {"2330": "24", "2303": "24", "2317": "25"}
@@ -1284,3 +1298,163 @@ def test_industry_classification_and_20d_adv_readers_with_bounded_cache_and_sect
 
 
 
+
+
+# ---------------------------------------------------------------------------------------------------
+# PAPER-RISK-ADV-OFFICIAL-DAILY-BARS-20261210: the 20 day average reads the official daily bars store.
+# ---------------------------------------------------------------------------------------------------
+
+def _trade_dates(count: int, end: str = "2026-12-08") -> list[str]:
+    from datetime import timedelta
+
+    out, day = [], date.fromisoformat(end)
+    while len(out) < count:
+        if day.weekday() < 5:
+            out.append(day.isoformat())
+        day -= timedelta(days=1)
+    return sorted(out)
+
+
+def _vol_2330(i: int) -> float:
+    return 30_000_000.0 + i * 700_000.0  # 25 days: the last day is far from the 20 day mean
+
+
+def _vol_0050(i: int) -> float:
+    return 100_000_000.0 + i * 12_000_000.0
+
+
+@pytest.fixture()
+def hosted_shaped_store(tmp_path: Path) -> tuple[Path, list[str]]:
+    """25 trade dates and 320 symbols per date, written by the real writer."""
+    days = _trade_dates(25)
+    write_daily_bars_store(
+        tmp_path,
+        days,
+        {
+            "2330": _vol_2330,
+            "0050": _vol_0050,
+            "2317": lambda i: 28_000_000.0 + i * 500_000.0,
+            "6999": lambda i: 5_000.0 if i >= 18 else None,  # listed later: 7 stored bars
+        },
+        fillers=316,
+    )
+    ic.clear_market_fact_cache()
+    return tmp_path, days
+
+
+def test_adv_is_the_mean_of_the_last_20_stored_trade_dates_for_every_symbol_form(hosted_shaped_store) -> None:
+    root, days = hosted_shaped_store
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
+    expected = sum(_vol_2330(i) for i in range(5, 25)) / 20.0
+    assert expected != _vol_2330(24)  # the one-day value the old reader returned is not the answer
+    for form in ("2330", "2330.TW", "2330.TWSE", "EQ:2330"):
+        assert ic.read_avg_daily_volume(root, form, as_of_trading_day=days[-1]) == pytest.approx(expected)
+    # the same number as the official reader gives for the same window
+    bars = DailyBarsReader(root).read_close_window("2330", days[-1], 20, any_form=True)
+    assert sum(b["volume"] for b in bars) / len(bars) == pytest.approx(expected)
+    # as_of in the middle of the store: the 20 days ending there, as a date object or text
+    mid = sum(_vol_0050(i) for i in range(0, 20)) / 20.0
+    assert ic.read_avg_daily_volume(root, "0050", as_of_trading_day=date.fromisoformat(days[19])) == pytest.approx(mid)
+    assert ic.read_avg_daily_volume(root, "0050.TW", as_of_trading_day=days[19]) == pytest.approx(mid)
+    # no as_of: the newest 20
+    assert ic.read_avg_daily_volume(root, "2317") == pytest.approx(
+        sum(28_000_000.0 + i * 500_000.0 for i in range(5, 25)) / 20.0
+    )
+
+
+def test_adv_with_fewer_stored_bars_is_their_mean_and_without_any_is_none(hosted_shaped_store) -> None:
+    root, days = hosted_shaped_store
+    assert ic.read_avg_daily_volume(root, "6999", as_of_trading_day=days[-1]) == pytest.approx(5_000.0)
+    assert ic.read_avg_daily_volume(root, "9999", as_of_trading_day=days[-1]) is None
+    assert ic.read_avg_daily_volume(root, "2330", as_of_trading_day="2000-01-03") is None  # before the first day
+
+
+def test_adv_has_no_fallback_to_normalized_run_files(hosted_shaped_store, tmp_path_factory) -> None:
+    root, days = hosted_shaped_store
+    import inspect
+
+    source = inspect.getsource(ic.read_avg_daily_volume)
+    assert "tw_price_daily" not in source and "data_plane" not in source
+    assert not hasattr(ic, "DAILY_PRICE_DATASET")
+    # run files alone (the old fallback source) give nothing now
+    only_files = tmp_path_factory.mktemp("run-files")
+    price_dir = only_files / "normalized" / "tw_price_daily" / "date=2026-12-08"
+    price_dir.mkdir(parents=True)
+    (price_dir / "ingest-x.jsonl").write_text(
+        json.dumps({"metadata": {"normalized_row": {"symbol": "2330", "trade_date": "2026-12-08", "volume": 5.0}}}) + "\n"
+    )
+    assert ic.read_avg_daily_volume(only_files, "2330", as_of_trading_day="2026-12-08") is None
+
+
+def test_adv_cache_key_changes_when_a_day_is_added_or_a_stored_day_is_rewritten(hosted_shaped_store) -> None:
+    root, days = hosted_shaped_store
+    before = ic.read_avg_daily_volume(root, "2330", as_of_trading_day=None)
+    assert before == pytest.approx(sum(_vol_2330(i) for i in range(5, 25)) / 20.0)
+    assert ic.read_avg_daily_volume(root, "2330", as_of_trading_day=None) == before  # a repeat is a cache hit
+    assert ic.market_fact_cache_stats()["entries"] == 1
+
+    # a new trade date is stored: the new mean without clearing the cache or restarting the process
+    next_day = "2026-12-09"
+    write_daily_bars_store(root, [next_day], {"2330": 90_000_000.0}, run="late")
+    after = ic.read_avg_daily_volume(root, "2330", as_of_trading_day=None)
+    assert after == pytest.approx((sum(_vol_2330(i) for i in range(6, 25)) + 90_000_000.0) / 20.0)
+    assert after != before
+
+    # a stored day is rewritten (same symbol and date, different volume): the new mean as well
+    write_daily_bars_store(root, [next_day], {"2330": 10_000_000.0}, run="rewrite")
+    rewritten = ic.read_avg_daily_volume(root, "2330", as_of_trading_day=None)
+    assert rewritten == pytest.approx((sum(_vol_2330(i) for i in range(6, 25)) + 10_000_000.0) / 20.0)
+    assert rewritten != after
+
+
+def test_adv_unreadable_store_returns_none_logs_one_warning_and_is_not_cached(tmp_path, caplog) -> None:
+    ic.clear_market_fact_cache()
+    with caplog.at_level("WARNING", logger=ic.logger.name):
+        assert ic.read_avg_daily_volume(tmp_path / "no-store", "2330", as_of_trading_day="2026-12-08") is None
+        assert ic.read_avg_daily_volume(tmp_path, "2330", as_of_trading_day="2026-12-08") is None  # no daily_bars
+    messages = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(messages) == 2 and all("2330" in m and "FileNotFoundError" in m for m in messages)
+    assert ic.market_fact_cache_stats()["entries"] == 0
+    # the store appears: the next call reads it (an error was not cached)
+    write_daily_bars_store(tmp_path, ["2026-12-08"], {"2330": 123.0})
+    assert ic.read_avg_daily_volume(tmp_path, "2330", as_of_trading_day="2026-12-08") == pytest.approx(123.0)
+
+
+def test_adv_missing_pyarrow_corrupt_store_and_reader_limit_log_the_error_class(
+    hosted_shaped_store, caplog, monkeypatch
+) -> None:
+    root, days = hosted_shaped_store
+
+    def logged(call) -> list[str]:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=ic.logger.name):
+            assert call() is None
+        return [r.getMessage() for r in caplog.records]
+
+    # a reader limit: more days than the reader allows
+    [msg] = logged(lambda: ic.read_avg_daily_volume(root, "2330", as_of_trading_day=days[-1], window_days=505))
+    assert "DailyBarsReadLimit" in msg and "2330" in msg
+
+    # a corrupt store: a part file with a different size than its manifest
+    manifest = json.loads((root / "daily_bars" / "_manifest" / f"date={days[-1]}.json").read_text())
+    part = root / "daily_bars" / manifest["files"][0]["path"]
+    original = part.read_bytes()
+    part.write_bytes(original[:-8])
+    [msg] = logged(lambda: ic.read_avg_daily_volume(root, "2330", as_of_trading_day=days[-1]))
+    assert "DailyBarsCorrupt" in msg and "2330" in msg
+    part.write_bytes(original)
+
+    # pyarrow is not installed in the image
+    from services.source_ingestion import daily_bars_reader as reader_module
+    from services.source_ingestion.daily_bars_store import DailyBarsError
+
+    def no_pyarrow():
+        raise DailyBarsError("pyarrow is required for the daily bars store")
+
+    ic.clear_market_fact_cache()
+    ic._DAILY_BARS_READERS.clear()
+    monkeypatch.setattr(reader_module, "_require_pyarrow", no_pyarrow)
+    [msg] = logged(lambda: ic.read_avg_daily_volume(root, "2330", as_of_trading_day=days[-1]))
+    assert "DailyBarsError" in msg and "2330" in msg
+    assert ic.market_fact_cache_stats()["entries"] == 0

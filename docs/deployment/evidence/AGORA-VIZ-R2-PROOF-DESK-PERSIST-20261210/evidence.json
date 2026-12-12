@@ -1,0 +1,20 @@
+{
+  "task_id": "AGORA-VIZ-R2-PROOF-DESK-PERSIST-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_on": "2026-12-11",
+  "base_sha": "ad2b8761be428283af7950120e2d613ab0ff2f74",
+  "scope": "runner-only: lookup_desk_workspace persists a never-saved default desk workspace through PATCH layout",
+  "root_cause": "Hosted proof run 48672946834 root cause #2 (per task brief): the lookup route synthesizes an unpersisted desk workspace, so install apply and widget-runtime status return HTTP 404 for it",
+  "verification": [
+    {
+      "command": "pytest -q scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+      "result": "158 passed, 1 skipped, 0 failed; exit 0"
+    },
+    {
+      "command": "one-off in-process test (not committed): runner.lookup_desk_workspace against the real trading-room routes with an in-memory TradingRoomStore",
+      "result": "1 passed; first call GET + PATCH 200 and one workspace stored; second call GET only with identical id and etag"
+    }
+  ],
+  "not_verified": "No hosted proof run was executed; the live dev BFF and Postgres were not contacted"
+}

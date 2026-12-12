@@ -1,0 +1,235 @@
+{
+  "task_id": "MEMBER-BOOK-DECISION-SESSION-MARKS-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "status": "source delivery for exact-head review; not merged, not deployed, not accepted on hosted",
+  "convention": {
+    "one_convention": "daily_decision_close_d_fills_open_d_plus_1 (unchanged): the decision from the close of session D is a row dated D and fills at the open of the next row",
+    "one_price_source": "the governed daily bars reader the book already uses (governed_official_open_source); it now also returns the close of the same stored row",
+    "serves_closes_gate": "marking and the stored-row correction run only with a source that declares serves_closes (the governed source does); an opens-only source keeps completing opens exactly as before, which is why no existing read-count test changed"
+  },
+  "defect_reproduced": {
+    "test": "services/execution/lean_runtime/test_member_book_decision_session.py::test_settled_decision_is_marked_on_its_decision_session_and_every_session_has_a_row",
+    "first_failure_on_dev_fbe686ea1": "after park (11-13) and release (11-16) the book holds ONE row, dated by the settlement and priced at the D+1 open; no row for the settlement session",
+    "path": "real CurrentArtifactStrategy -> PaperSignalProducer.produce (park) -> settle_pending_intraday (release) -> PaperRuntimeService.drain_once -> MemberVirtualBooks.observe",
+    "cause": "paper_signal_producer replaces the decision bar in market_data with the settlement price and D+1 bar start on release; _handle_order_event passed that to observe"
+  },
+  "changes": {
+    "paper_signal_producer.py": "on release, the decision bar is kept in metadata.decision_market_data (portfolio decisions only); the settlement price, time and market_data used by the order path are unchanged",
+    "paper_runtime.py": "only the observe call in _handle_order_event: the mark is decision_market_data when present, popped so telemetry metadata is unchanged; a signal that was never parked has none and behaves as before",
+    "member_virtual_book.py": [
+      "observe dates a decision on its decision session; a carried row of that session takes the decision once (attached), keeping its governed open and close; a repeat of the same exposure is a no-op; a different exposure is 'conflicting virtual mark'",
+      "_mark_sessions: every governed trading session after the first row gets one row from its governed bar (carried, direction 0 => no order in gate_basis_metrics, exposure = the one decided before it); runs in observe, in complete_official_opens (runtime start-up) and from snapshot() at most once per SESSION_PASS_INTERVAL_SECONDS (900 s) so a runtime with nothing settling still marks",
+      "_correct_settlement_rows: one-time correction under the store lock (see stored_rows)",
+      "snapshot: intervals keyed by session instead of event_time string; dates stay unique ISO sessions; carried rows are excluded from source_ref; session_correction and session_marks are not served",
+      "since_inception: a book with unmoved settlement rows reports false with reason settlement_rows_not_corrected:<reasons>"
+    ],
+    "not_changed": [
+      "pool_policy.py and its limits, reweight and removal path",
+      "parked records and ledgers",
+      "the order path and its price/time",
+      "problem register"
+    ]
+  },
+  "numbers": {
+    "fixture": "services/execution/lean_runtime/fixtures/member_book_sessions_20261210.json (copy of fixture.json)",
+    "test": "test_corrected_hosted_books_give_the_independently_recomputed_net_drawdown (marks through 12-04 and 12-09), tolerance 0.0001",
+    "current_net_drawdown_corrected": {
+      "2026-12-04": {
+        "2330": 0.1456,
+        "2317": 0.1568,
+        "0050": 0.2609
+      },
+      "2026-12-07": {
+        "2330": 0.1249,
+        "2317": 0.1526,
+        "0050": 0.2629
+      },
+      "2026-12-09": {
+        "2330": 0.1152,
+        "2317": 0.1536,
+        "0050": 0.2525
+      }
+    },
+    "expected_by_recompute_variant_C": {
+      "2026-12-04": {
+        "2330": 0.1456,
+        "2317": 0.1568,
+        "0050": 0.2609
+      },
+      "2026-12-09": {
+        "2330": 0.1152,
+        "2317": 0.1536,
+        "0050": 0.2525
+      }
+    },
+    "stored_rows_uncorrected_same_formula": {
+      "2026-12-07": {
+        "2330": 0.1849,
+        "2317": 0.1522,
+        "0050": 0.0547
+      },
+      "2026-12-09": {
+        "2330": 0.1908,
+        "2317": 0.2001,
+        "0050": 0.099
+      },
+      "note": "computed from the fixture's stored rows with next_open_net_returns; the task summary quotes other stored-side figures (10.4/13.8/1.6 percent) from hosted data at 12-07 which this fixture does not reproduce. The acceptance numbers (corrected side) match to 4 decimals. The corrected 0050 drawdown is 0.2629 on 12-07, far above the stored 0.0547."
+    },
+    "independent_script_run": "recompute.py needs the hosted point archive (argv[3]) which is not in the fixture; the fixture's expected_net_current_drawdown_all_sessions, produced by that script variant C, is the independent value"
+  },
+  "stored_rows": {
+    "proof_of_a_settlement_row": "not a governed-replay row, not carried/moved, event_time exactly the session open 09:00 Asia/Taipei, its price equals the governed open of that same session (and a recorded open equals the price)",
+    "move": "to the trading session before its date (market calendar), with that session's governed open and close; event_time becomes <session>T13:30:00+08:00; the decision's exposure, direction and source_ref are kept; moved_from names the original time",
+    "holder_rules": "session already holds a carried row -> the decision is attached to it; holds a decision with equal exposure -> the row is dropped (dropped_repeat); holds another exposure or another unmoved row -> not moved",
+    "record": "book.session_correction = {reason, original_rows:[{row (verbatim), action, decision_session, corrected_at}], unmoved:{event_time: reason}}",
+    "idempotence_tests": [
+      "test_second_run_restart_and_binding_replacement_change_nothing_more (bytes and mtime equal; binding replacement carries record and rows)",
+      "test_carried_legacy_file_is_corrected_once_and_left_untouched (legacy file byte equal; second observe equal)",
+      "test_observation_released_before_the_change_is_moved_and_its_replay_adds_nothing"
+    ],
+    "unproven_rows": "left as recorded, listed in unmoved with a named reason (price_is_not_the_session_open, settlement_session_bar_missing, decision_session_bar_missing, decision_session_holds_a_different_exposure, decision_session_holds_an_unmoved_row, governed_bars_unavailable, trading_calendar_unavailable); the book reports since_inception false so pool policy refuses; retried every pass and corrected when the bar lands (test_unmoved_row_is_corrected_once_its_bar_is_stored)",
+    "decisions_not_shaped_like_settlements": "a decision-time mark (never parked) is not at 09:00 and is left alone; replayed admission rows copy 09:00 but carry the governed-replay source_ref and are excluded",
+    "no_hand_edit": "the correction runs in the runtime start-up pass (complete_official_opens) and in observe under the store file lock; nothing edits hosted files by hand"
+  },
+  "sessions": {
+    "gap_session": "a session with no settled decision keeps the previous exposure with direction 0 (e2e test 11-17)",
+    "expired_superseded_paused": "never released, so never observed: the session stays carried and adds no exposure change",
+    "not_traded_without_close": "no row; session_marks.unmarked[session] = {reason: not_traded, source_ref} (test_not_traded_and_not_yet_stored_sessions_get_no_invented_row)",
+    "not_stored_yet": "no row, nothing invented, retried on later passes",
+    "settlement_session": "marked from its official bar in the same observe pass, so as_of is the settlement session (snapshot as_of test)"
+  },
+  "readers_of_member_virtual_books": [
+    {
+      "reader": "services/control-plane/persona/pool_policy.py (dated_series, drawdown, since_inception gate)",
+      "change": "none to code. Reads dates (unique ISO sessions, still ascending), returns, net_of_costs, source_ref (decision refs; carried refs excluded), since_inception. Corrected rows change the series it sees: the drawdowns above, so halve/removal now act on the true drawdown (0050 at 0.2525 instead of 0.099); a book with unmoved rows is since_inception false and the policy refuses."
+    },
+    {
+      "reader": "services/evaluation/attribution/outliers.py (evaluation outliers)",
+      "change": "pairs book fills with net_of_costs returns by count: fills and returns are now one per session interval incl. carried sessions; carried sessions have no exposure change so they are filled=True entries with unchanged exposure and a return"
+    },
+    {
+      "reader": "services/evolution/auto_consumer_runtime.py and services/persona/persona_cycle_controller.py (evolution and persona cycle bundle)",
+      "change": "read the served book {**book, **net_of_costs}: dates and since_inception; observed[-1] is the newest marked session, not older than the newest official bar. services/persona/pool_autonomy_cycle.py and services/evolution/pool_evolution_scheduler.py import only the FILL_CONVENTION/NET_BASIS constants (unchanged)"
+    },
+    {
+      "reader": "services/knowledge/case_file.py (case file)",
+      "change": "_summarize_virtual_book treats return_series/returns/fills/fill_gaps/dates as bulky and excerpts the book: it now excerpts one row per session; no field is removed"
+    },
+    {
+      "reader": "services/persona-evaluator-agent/persona_evaluator_agent.py",
+      "change": "needs dates ascending with a date after joined_at, newest not in the future, sharpe and source_ref present: all hold; ranking uses the corrected Sharpe"
+    },
+    {
+      "reader": "services/control-plane/bff/management_read_models/trading_performance.py",
+      "change": "reads only the currency fields of the books: none"
+    },
+    {
+      "reader": "services/control-plane/bff/ports/persona_pool.py (BFF pool page)",
+      "change": "serves the book unchanged; availability needs net_of_costs keys, all present"
+    },
+    {
+      "reader": "services/telemetry runtime_summary / heartbeat_retention",
+      "change": "carry the served array; size below"
+    },
+    {
+      "reader": "acceptance/probes/persona-member-book-official-open",
+      "change": "new decision-identity check (below)"
+    }
+  ],
+  "probe": {
+    "path": "acceptance/probes/persona-member-book-official-open",
+    "added": "for a persona with exactly one trading (not virtual_only) member the fill_management.side of the journey that settled session T must agree with the book fill on T: buy needs decided_exposure > 0 or above the exposure held before; sell needs <= 0 or below it; a settled session inside the book's range with no fill is settled_decision_not_in_book; no side or two sides is settlement_unverified; several trading members are not judged (decision_not_judged_multi_member)",
+    "journey_read": "the journey detail already carries stage_events.fill_management.side and trade_decision.execution_target_bar_start; no field is missing",
+    "tests": "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_the_stored_books_and_passes_the_corrected_ones for 0050/2317/2330 with the 10 recorded paper fills: stored books fail (0050 12-03 sell vs long; 2317 11-27 buy vs short and 12-07 sell vs long; 2330 11-30 buy vs short), corrected books pass",
+    "helpers": "_oo_fill and _oo_legacy_journeys gained the decided_exposure/exposure_after and side fields that the real snapshot and journey carry; no assertion was changed"
+  },
+  "tests_corrected": [
+    {
+      "test": "test_paper_runtime.py::test_r2_mixed_release_real_runtime_ordering_member_books_and_admission",
+      "was": "rows dated 2026-12-01 and 2026-12-02 (the settlement sessions)",
+      "now": "2026-11-30 and 2026-12-01 (the decision sessions)",
+      "reason": "pinned the late date this task removes"
+    },
+    {
+      "test": "test_paper_signal_producer.py retirement_r2_case helper",
+      "change": "the recorded decision bar event_time is retimed with the plan (it was the same for both parked decisions)",
+      "reason": "without it both decisions are on one decision session and the second is rightly a repeat; the plan days were already retimed"
+    }
+  ],
+  "tests_run": {
+    "lean_runtime": "python -m pytest services/execution/lean_runtime: 1160 passed, 1 skipped",
+    "probe_and_stage": "scripts/test_dev_acceptance_stage.py: 120 passed",
+    "persona_pool_and_readers": "pool_policy, persona_strategy_pool, pool_evolution_scheduler, research next-open/envelope parity, case_file, persona-evaluator-agent, bff persona_pool_views, outliers, pool_risk_snapshot, persona_member_book_admission: passed; the only failures are 7 tests and 1 error that fail identically on dev fbe686ea1 here (vectorbt backend not installed; npm ci unavailable)",
+    "no_test_weakened_or_deleted": true
+  },
+  "runtime_budget": {
+    "measured_on": "the 3 recorded books of 2026-12-10 (23 sessions 11-09..12-09), same code path as the runtime",
+    "rows_per_symbol_per_year": "before: one per decision (sessions without a decision missing); after: one per governed trading session, about 245 per Taiwan year, about 150 bytes each",
+    "book_bytes": {
+      "before": {
+        "2330": 3698,
+        "2317": 3668,
+        "0050": 3469
+      },
+      "after": {
+        "2330": 9560,
+        "2317": 9471,
+        "0050": 9090
+      },
+      "includes_correction_record": true
+    },
+    "snapshot_bytes_telemetry": {
+      "before_total": 25070,
+      "after_total": 29154,
+      "per_book_before": {
+        "2330": 8458,
+        "2317": 8528,
+        "0050": 8078
+      },
+      "per_book_after": {
+        "2330": 9742,
+        "2317": 9751,
+        "0050": 9655
+      },
+      "note": "session_correction and session_marks are not in the snapshot; growth is fills/returns entries for the 3 added sessions"
+    },
+    "one_time_correction_record_bytes": {
+      "2330": 3488,
+      "2317": 3447,
+      "0050": 3178
+    },
+    "governed_bar_reads_per_pass_three_books": {
+      "first_pass_correction_plus_marking": {
+        "source_calls": 9,
+        "bar_days_requested": 75
+      },
+      "restart_pass_after_correction": {
+        "source_calls": 6,
+        "bar_days_requested": 43,
+        "note": "each recorded open is compared once per process, as before this task"
+      },
+      "steady_pass_no_new_session": {
+        "source_calls": 3,
+        "bar_days_requested": 6,
+        "note": "per call one trade_dates listing and one bounded watermark read; days not stored are not read"
+      },
+      "steady_pass_one_new_session": {
+        "source_calls": 3,
+        "bar_days_requested": 3
+      }
+    },
+    "no_new_job_table_or_setting": true,
+    "pass_cadence": "start-up, every observe, and snapshot() at most every 900 s (constant, not a setting)"
+  },
+  "boundaries": {
+    "merge_dev": "origin/dev merged at a5d2a41a6 before handoff; PAPER-FILL-TRADE-SESSION-EX-DATE-20261210 had not landed in dev, only the observe call in _handle_order_event is touched here",
+    "hosted_acceptance": "not done: the coordinator verifies after a release that the three hosted books equal an independent recompute from governed bars and the probe passes; until then this is source only",
+    "no_vm_or_ssh": true,
+    "problem_register_untouched": true,
+    "known_limits": [
+      "an order already queued before the deploy (no decision_market_data) is observed with its settlement time; with a bars source it is recorded then moved by the correction, without one it is recorded as before",
+      "a first live row of a book without replay rows moves one session earlier and can fall before admission: the existing first_mark_before_admission reason then applies, which is the same rule as for any decision-dated first mark"
+    ]
+  }
+}

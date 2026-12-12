@@ -1,0 +1,27 @@
+{
+  "task_id": "DEV-CI-CASE-FILE-RESEARCH-TEST-FIXTURES-20261211",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "date": "2026-12-11",
+  "base_commit": "78c7b506b9fad62b7c80cf44c860a996332029ef",
+  "cause": "PR #8780 (18e12006e) made the case-file evidence question depend on the persona instruments read and skip Search with reason no_question; two research test modules were not updated.",
+  "scope": "test fixtures and assertions only; no production code changed",
+  "changed_files": [
+    "services/research/tests/test_retrieval_influence_case_file.py",
+    "services/research/tests/test_research_demand.py"
+  ],
+  "changes": [
+    "demand_route fixture and the test_research_demand.py http_json stub serve the persona instruments read",
+    "missing persona credential and wrong tenant cases expect no Search call and evidence reason no_question",
+    "beyond the brief's listed edits: test_next_demand_cites_prior_failure_through_real_route asserted the dataset key tw-margin in the Search query. build_evidence_question does not read missing_datasets, so the test now asserts the underlying 2330 is in the query and tw-margin is not"
+  ],
+  "verification": {
+    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore::DeprecationWarning services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand.py services/research/test_research_demand_case_file_search.py",
+    "before": {"failed": 7, "passed": 24},
+    "after": {"failed": 0, "passed": 31, "exit_status": 0}
+  },
+  "full_research_suite_local": {
+    "status": "incomplete, not counted as passed",
+    "detail": "Two bounded runs without pytest-xdist both hit the time limit (exit 124). The only failures seen were two tests in services/research/mlflow/test_security_boundary.py, which fail with ModuleNotFoundError: mlflow in the local interpreter. The full suite is left to the PR CI Research suite job."
+  }
+}

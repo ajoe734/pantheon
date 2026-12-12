@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "area": "source-data",
+  "rule": "docs/operations/test-wall-clock-baseline/README.md",
+  "entries": [
+    {
+      "path": "services/search/tests/test_embedding_cpu_bound.py",
+      "function": "_benchmark_driver.probe",
+      "count": 1,
+      "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209",
+      "allowed": true,
+      "reason": "asserts the probe collected samples and saw no errors; it does not compare the sampled latencies to a bound"
+    }
+  ]
+}

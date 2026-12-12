@@ -1271,19 +1271,16 @@ class TestBoundedHealthPruneAtHostedScale:
         # (TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC-20261119): every prune call removes at most one
         # batch, and the concurrent record_outcome writer completes at least one more write
         # between consecutive prune calls (a prune that held the lock for the whole backlog
-        # would starve it).  The 500 ms writer-wait / prune-hold bounds are measured and printed,
-        # and judged only with PANTHEON_HEALTH_PRUNE_WALL_CLOCK_BOUNDS=1.
+        # would starve it).
         from downstream_health_monitor import _DELIVERY_PRUNE_BATCH_SIZE
 
-        judged = os.environ.get("PANTHEON_HEALTH_PRUNE_WALL_CLOCK_BOUNDS", "").strip().lower() in {
-            "1", "true", "yes", "on",
-        }
-        writer_waits_ms: List[float] = []
+        writer_count = 0
         writes_done = threading.Condition()
         stop_writer = threading.Event()
         writer_errors: List[BaseException] = []
 
         def _concurrent_writer() -> None:
+            nonlocal writer_count
             try:
                 while not stop_writer.is_set():
                     probe = DownstreamProbeResult(
@@ -1293,7 +1290,6 @@ class TestBoundedHealthPruneAtHostedScale:
                         latency_ms=4.0,
                         checked_at="2026-11-07T15:13:21Z",
                     )
-                    t_w0 = time.perf_counter()
                     store.record_outcome(
                         target_name="telemetry",
                         window_started_at="2026-11-07T15:13:00Z",
@@ -1305,7 +1301,7 @@ class TestBoundedHealthPruneAtHostedScale:
                         probe=probe,
                     )
                     with writes_done:
-                        writer_waits_ms.append((time.perf_counter() - t_w0) * 1000.0)
+                        writer_count += 1
                         writes_done.notify_all()
                     stop_writer.wait(0.005)
             except BaseException as exc:  # surfaced by the main thread
@@ -1315,17 +1311,16 @@ class TestBoundedHealthPruneAtHostedScale:
 
         def _writes() -> int:
             with writes_done:
-                return len(writer_waits_ms)
+                return writer_count
 
         def _wait_for_write_after(count: int) -> None:
             # Event-gated: the timeout only fails a writer that never gets the lock again.
             with writes_done:
                 assert writes_done.wait_for(
-                    lambda: len(writer_waits_ms) > count or bool(writer_errors), timeout=60.0
+                    lambda: writer_count > count or bool(writer_errors), timeout=60.0
                 ), "concurrent writer completed no write between prune calls"
             assert not writer_errors, writer_errors
 
-        prune_holds_ms: List[float] = []
         total_pruned = 0
         per_call_pruned: List[int] = []
         writer_thread = threading.Thread(target=_concurrent_writer, daemon=True)
@@ -1334,9 +1329,7 @@ class TestBoundedHealthPruneAtHostedScale:
             _wait_for_write_after(0)  # writer is running before the first prune
             for _ in range(10):
                 before = _writes()
-                t0 = time.perf_counter()
                 pruned = store.prune_retained_history()
-                prune_holds_ms.append((time.perf_counter() - t0) * 1000.0)
                 per_call_pruned.append(pruned["delivery_outbox"])
                 total_pruned += pruned["delivery_outbox"]
                 _wait_for_write_after(before)
@@ -1345,28 +1338,21 @@ class TestBoundedHealthPruneAtHostedScale:
             writer_thread.join(timeout=30.0)
 
         assert not writer_errors, writer_errors
-        assert writer_waits_ms, "concurrent writer must execute during prune"
+        assert writer_count > 10, "concurrent writer must execute between every prune call"
         assert all(0 < n <= _DELIVERY_PRUNE_BATCH_SIZE for n in per_call_pruned), per_call_pruned
 
         # Continue draining the remaining backlog to completion
+        prune_batches = len(per_call_pruned)
         while True:
-            t0 = time.perf_counter()
             pruned = store.prune_retained_history()
-            hold_ms = (time.perf_counter() - t0) * 1000.0
-            prune_holds_ms.append(hold_ms)
             assert pruned["delivery_outbox"] <= _DELIVERY_PRUNE_BATCH_SIZE
             total_pruned += pruned["delivery_outbox"]
             if pruned["delivery_outbox"] == 0:
                 break
+            prune_batches += 1
 
         assert total_pruned == 872489 + 10477
-        print(
-            f"hosted-scale prune measured: max writer wait {max(writer_waits_ms):.1f}ms, "
-            f"max prune hold {max(prune_holds_ms):.1f}ms (bound 500ms, judged={judged})"
-        )
-        if judged:
-            assert max(writer_waits_ms) < 500.0, f"concurrent writer waited {max(writer_waits_ms):.1f}ms >= 500ms"
-            assert max(prune_holds_ms) < 500.0, f"max prune hold {max(prune_holds_ms):.1f}ms >= 500ms"
+        assert prune_batches >= (total_pruned + _DELIVERY_PRUNE_BATCH_SIZE - 1) // _DELIVERY_PRUNE_BATCH_SIZE
         final_counts = store.delivery_counts()
         assert final_counts["dead_letter"] == 0
         assert final_counts["quarantined"] == 0

@@ -37,7 +37,8 @@ def test_persona_day_uses_existing_viewer_identity_only():
     assert "DEV_ACCEPTANCE_READ_TOKEN" not in text
     assert "secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET" in text
     secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", text))
-    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET"}
+    # the state job reuses the release stage's existing SSH transport secret; nothing new is added
+    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET", "DEV_DEPLOY_SSH_PRIVATE_KEY"}
     assert "cron:" in text and '"30 11 * * 1-5"' in text
 
 
@@ -61,9 +62,8 @@ def test_acceptance_stage_runs_existing_crawl_after_probes_without_failing_the_d
     checkout = _named(job, "Checkout deployed frontend for the management crawl")
     prepare = _named(job, "Prepare management crawl dependencies (no credentials)")
     stage = _named(job, "Run acceptance checks and probes")
-    # checkout and install precede the lease; the crawl itself runs inside the stage step, after the probes
-    assert names.index(checkout["name"]) < names.index(prepare["name"]) < \
-        names.index("Acquire qualification lease and start identity-bound heartbeat") < names.index(stage["name"])
+    # checkout and install precede the stage step; the crawl itself runs inside it, after the probes
+    assert names.index(checkout["name"]) < names.index(prepare["name"]) < names.index(stage["name"])
     assert checkout["with"]["repository"] == "ajoe734/execute-plans"
     assert checkout["with"]["ref"] == "${{ needs.coordinate-dev-release.outputs.frontend_sha }}"
     assert checkout["with"]["persist-credentials"] is False
@@ -84,10 +84,23 @@ def test_pre_switch_gate_and_release_probes_are_unchanged():
     assert "accept-management-hosted-production" not in coordinate and "crawl" not in coordinate.lower()
     stage = _deploy_workflow()["jobs"]["dev-acceptance-stage"]
     run = _named(stage, "Run acceptance checks and probes")["run"]
-    assert "python3 scripts/dev_acceptance_stage.py run" in run and '"${lease_args[@]}"' in run
+    assert "python3 scripts/dev_acceptance_stage.py run" in run and "lease" not in run
     assert text.count("ACCEPTANCE_VIEWER_CLIENT_SECRET") == 1  # viewer identity stays in the one stage step
 
 
 def json_dump(value):
     import json
     return json.dumps(value, sort_keys=True)
+
+
+def test_persona_day_state_probe_job_is_read_only_same_stage_state_mode():
+    import yaml
+    text = (WORKFLOWS / "persona-day-acceptance.yml").read_text()
+    job = yaml.safe_load(text)["jobs"]["state-probes"]
+    run = next(s for s in job["steps"] if s.get("id") == "state")
+    assert "python3 scripts/dev_acceptance_stage.py state" in run["run"] and run["run"].rstrip().endswith("exit 0")
+    assert run["env"]["ACCEPTANCE_VIEWER_CLIENT_SECRET"] == "${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}"
+    assert job["environment"] == "dev" and job["timeout-minutes"] <= 60
+    upload = next(s for s in job["steps"] if "upload-artifact" in str(s.get("uses")))
+    assert upload["with"]["retention-days"] == 30
+    assert "--lease-held" not in text and "persist-credentials" not in text

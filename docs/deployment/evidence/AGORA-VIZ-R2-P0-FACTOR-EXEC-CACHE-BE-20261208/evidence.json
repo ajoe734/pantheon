@@ -1,0 +1,137 @@
+{
+  "task_id": "AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "base_commit": "a706cea824786afd651d045d8e12c90a3a2610d4",
+  "spec_authority": [
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+    "services/control-plane/specs/agora/v3_1/data_v2.schema.json"
+  ],
+  "dependencies_verified": {
+    "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208": "done (merged e3b71efb4)",
+    "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208": "done (merged 9e2fdd15d)"
+  },
+  "acceptance": {
+    "1_entitlement_recheck_before_cache_and_immutable_key": {
+      "status": "implemented_and_verified",
+      "summary": "Fixed P0 F2 cache auth bypass in factor_series.py and factor_providers.py. Every query re-validates current principal entitlement via check_entitlement() BEFORE any cache lookup; entitlement revocation or backend error immediately purges cached entries for (tenant_id, user_id, dataset_ref) and returns DATASET_NOT_ENTITLED (providers lacking standalone check_entitlement fail closed by skipping pre-fetch cache lookup). Result cache is keyed strictly by the immutable 5-tuple (dataset_digest, evaluator_semantics_version, pit_policy_id, entitlement_scope_hash, canonical_query), and omitted cutoff never reuses an earlier cached entry."
+    },
+    "2_factor_rule_eval_v2_pit_validity_reason_and_exact_warmup": {
+      "status": "implemented_and_verified",
+      "summary": "Wired canonical factor_rule.evaluate_factor_series_detailed(..., evaluator_semantics_version='factor_rule_eval.v2', require_pit_metadata=True) into FactorSeriesWidgetAdapter, retiring the legacy next-bar availability tolerance check (factor_series.py:220-250) and the leading-null warmup heuristic (258-294). Enforces per-bar PIT visibility (F8/F9/F15), fails closed with PIT_METADATA_REQUIRED / INVALID_TIME_AXIS / PIT_VIOLATION / EVALUATOR_VERSION_UNSUPPORTED, emits per-point validity_reason and exact fr.compute_warmup_count(shown_points), and produces FactorSeriesResultV2 payloads validated against services/control-plane/specs/agora/v3_1/data_v2.schema.json."
+    },
+    "3_bounded_subprocess_executor_fairness_deadlines_cancel_and_concurrency": {
+      "status": "implemented_and_verified",
+      "summary": "Implemented BoundedFactorExecutor in factor_executor.py executing canonical factor_rule.evaluate_factor_series_detailed inside isolated spawned child Python processes off the BFF event loop (no separate microservice or persistent job store). Enforces versioned FactorExecutionProfile ('factor_exec_profile.v1') covering weighted AST/node/depth/feature/input-byte/output-byte admission, OS RLIMIT_AS memory cap (512 MiB/worker), bounded queue count+bytes, aggregate tenant/user fairness (conservative replica partitioning and shared multi-replica FairnessCoordinator), provider/queue/execution/total deadlines, in-flight cancellation + SIGTERM/SIGKILL termination + OS wait() reaping BEFORE releasing admission tokens, restart frequency cap, async off-event-loop execution with cancellation propagation, and worst-cold 5,000-bar + 503-warmup concurrency isolation."
+    }
+  },
+  "calibrated_execution_profile": {
+    "profile_version": "factor_exec_profile.v1",
+    "hardware": {
+      "machine": "x86_64",
+      "cpus": 12,
+      "python": "3.12.3"
+    },
+    "limits": {
+      "max_workers_per_replica": 2,
+      "worker_memory_limit_bytes": 536870912,
+      "worker_max_tasks_before_recycle": 256,
+      "max_ast_bytes": 32768,
+      "max_ast_nodes": 128,
+      "max_ast_depth": 12,
+      "max_features": 16,
+      "max_total_bars": 5504,
+      "max_input_bytes": 2097152,
+      "max_output_bytes": 4194304,
+      "max_weighted_cost": 3000000,
+      "max_queue_size": 16,
+      "max_queue_bytes": 8388608,
+      "aggregate_tenant_max_in_flight": 1,
+      "aggregate_tenant_max_queued": 4,
+      "aggregate_user_max_in_flight": 1,
+      "aggregate_user_max_queued": 2,
+      "aggregate_tenant_cost_per_minute": 15000000,
+      "aggregate_user_cost_per_minute": 8000000,
+      "provider_deadline_seconds": 2.0,
+      "queue_deadline_seconds": 2.0,
+      "execution_deadline_seconds": 5.0,
+      "total_deadline_seconds": 8.0,
+      "terminate_grace_seconds": 0.05,
+      "max_restarts_per_minute": 12
+    },
+    "measured_cold_workload": {
+      "workload": "6 concurrent cold ts_mean(504) requests across 2 tenants, 5503 total bars (5000 output + 503 warmup), weighted_cost=2779016, cache disabled",
+      "statuses": ["ok", "ok", "ok", "ok", "ok", "ok"],
+      "latency_ms": {
+        "min": 523.3,
+        "p50": 1630.9,
+        "max": 2410.2
+      },
+      "live_worker_rss_kib": [52156, 52132],
+      "adversarial_over_budget_rejection": {
+        "expression": "add(ts_corr(close, close, 504), ts_rank(close, 504)) over 5503 bars",
+        "unavailable_reason": "COMPUTE_BUDGET_EXCEEDED",
+        "latency_ms": 11.54
+      },
+      "live_workers_after_shutdown": 0
+    }
+  },
+  "runtime_budget": {
+    "persistent_writers_added": 0,
+    "persistent_growth_bytes_per_day": 0,
+    "storage_manifest_registration_required": false,
+    "in_memory_and_ephemeral_surfaces": [
+      {
+        "surface": "FactorSeriesWidgetAdapter._cache",
+        "cadence": "per ok factor_series query with explicit cutoff",
+        "cap": "256 entries AND 16 MiB total bytes (2 MiB max single entry), 15 s TTL",
+        "growth_per_day": "0 B/day persistent; strictly bounded in-memory",
+        "cleanup": "TTL pruning on read/write, LRU eviction at count/byte cap, immediate principal+dataset purge on entitlement revocation"
+      },
+      {
+        "surface": "FactorSeriesWidgetAdapter._hits",
+        "cadence": "per cache-miss factor_series query",
+        "cap": "4096 (tenant, user) keys, 60 s sliding window",
+        "growth_per_day": "0 B/day persistent; strictly bounded in-memory",
+        "cleanup": "Expired window pruning on saturation; fail-closed RATE_LIMITED when saturated"
+      },
+      {
+        "surface": "BoundedFactorExecutor worker subprocess pool & queue",
+        "cadence": "on-demand cold compute; lazy spawn",
+        "cap": "max_workers=2 live child processes/replica (RLIMIT_AS=512 MiB, recycle every 256 tasks, max 12 restarts/min); queue capped at 16 entries and 8 MiB bytes; fairness maps capped at 4096 keys",
+        "growth_per_day": "0 B/day persistent; zero temp files or disk queues",
+        "cleanup": "Immediate byte/slot release on cancel/expiry; SIGTERM->50ms->SIGKILL + mandatory proc.wait() reap before freeing admission tokens; shutdown() / weakref.finalize / atexit reaps all children"
+      }
+    ]
+  },
+  "artifacts_modified": [
+    "services/control-plane/bff/agora/trading_data/factor_executor.py",
+    "services/control-plane/bff/agora/trading_data/factor_providers.py",
+    "services/control-plane/bff/agora/trading_data/factor_series.py",
+    "services/control-plane/bff/agora/trading_data/test_factor_series.py",
+    "docs/deployment/evidence/AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208/evidence.json"
+  ],
+  "verification": {
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_data/test_factor_series.py services/control-plane/bff/agora/trading_data/test_p0_wiring.py services/control-plane/bff/agora/trading_data/test_trading_data.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py",
+        "exit_code": 0,
+        "result": "72 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/tests/test_factor_series_contract_fixture.py services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py tests/contracts/test_agora_registry_v3_bundle.py",
+        "exit_code": 0,
+        "result": "156 passed"
+      }
+    ],
+    "total_passed": 228,
+    "total_failed": 0
+  },
+  "downstream_consumers": [
+    "AGORA-VIZ-R2-P0-FACTOR-PROVIDER-WIRE-BE-20261208"
+  ],
+  "residual_findings": [
+    "services/control-plane/bff/core/app_factory.py still passes no live factor_rule_lookup/factor_dataset_reader/factor_entitlement_check callbacks into create_agora_router(...), and services/control-plane/bff/agora/trading_data/service.py has not yet been extended with Data V2 agora.factor.series dispatch; both are explicitly owned by downstream task AGORA-VIZ-R2-P0-FACTOR-PROVIDER-WIRE-BE-20261208 and sibling task AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208.",
+    "services/control-plane/bff/agora/trading_data/models.py WidgetUnavailableReason enum does not yet declare the new DataV2ErrorCode enum constants (EVALUATOR_VERSION_UNSUPPORTED, PIT_METADATA_REQUIRED, INVALID_TIME_AXIS, COMPUTE_BUDGET_EXCEEDED, COMPUTE_BUSY, COMPUTE_DEADLINE_EXCEEDED); FactorSeriesWidgetAdapter already emits those exact DataV2ErrorCode strings in WidgetDataQueryResponse.unavailable_reason, and extending WidgetUnavailableReason in models.py is owned by sibling task AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208."
+  ]
+}
