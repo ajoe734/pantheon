@@ -212,6 +212,22 @@ class PromoteBudgetTest(unittest.TestCase):
         self.assertEqual(mismatch.returncode, 1)
         self.assertIn("v2026.12.11.13", mismatch.stderr)
 
+    def test_remote_publish_ref_and_empty_range(self) -> None:
+        self.merge_to_dev(8242, 300)
+        self.publish()
+        self.git("update-ref", "refs/remotes/origin/publish/v2026.12.11.12", "dev")
+        self.git("branch", "-d", "publish/v2026.12.11.12")
+        result = self.budget()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.git("checkout", "-q", "master")
+        self.git("merge", "--no-ff", "-qm", "snapshot already promoted", "dev")
+        self.git("checkout", "-qB", "test-merge", "master")
+        self.git("merge", "--no-ff", "-qm", "Merge stale promote head", self.promote)
+        for result in (self.budget(), self.budget(f"{self.promote}~1", self.promote, "workflow_dispatch")):
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("empty promote range", result.stderr)
+
     def test_direct_dev_change_after_empty_commit_is_checked(self) -> None:
         self.git("commit", "--allow-empty", "-qm", "empty checkpoint")
         (self.root / self.evidence).write_text("x\n" * 401)

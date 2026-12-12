@@ -3,10 +3,11 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "scope": "RC1 functional evidence only. No hosted verification or promotion actions.",
-  "implementation": "Use the existing Actions refs. The test merge's second parent is the promote head, whose second parent is the immutable publish snapshot. The validated workflow dispatch starts at the promote head. Git walks only first parents of the snapshot and excludes all commits reachable from the base. The net-size table always uses the full base and head.",
+  "implementation": "Resolve the version from promote/<VER> via the release tag (peeled to a commit) or the remote/local publish branch. Check it against the original promote merge on the first-parent path from the PR head or dispatch head. Walk the snapshot's first parents excluding commits reachable from the PR master base or fetched master on dispatch. The table still uses the supplied base and head, including head~1 on dispatch.",
   "tests": {
     "command": ".venv-pantheon/bin/python -m pytest -q scripts/git/test_diff_budget.py scripts/test_branch_ci_gate_selection.py",
-    "result": "39 passed, 5 subtests passed",
+    "result": "42 passed, 7 subtests passed",
+    "review_regression": "Before the fix, a master update after a 401-line dev merge returned 0 on both entry points and a missing version returned 0. Both entry points now exit 1 and identify the original dev merge by SHA and subject. The dispatch input uses the prior promote tip as head~1, which already contains the snapshot. Missing, mismatched and empty ranges fail closed. Tests cover an annotated release tag without a publish branch and remote-only and local publish branches.",
     "existing_assertions_changed": [],
     "coverage": "Temporary Git histories with two 300-line merges, a 401-line merge, deletion after overflow, a direct dev commit, a previous master promotion, the 400-line boundary, dispatch, dev PR, dev push and non-promote master PR."
   },
@@ -16,6 +17,7 @@
     "test_merge": "78a86dfaad40ae10bd322faeb77b8a2d26b1496e",
     "promote_head": "a9910affc58a1071e2579b2706fa61748d431fd9",
     "publish_snapshot": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "replay_refs": "refs/tags/release/v2026.12.11.12 peeled to publish_snapshot and refs/remotes/origin/master matched base at replay time.",
     "baseline_exit": 1,
     "replay_commands": [
       "GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=master GITHUB_HEAD_REF=promote/v2026.12.11.12 GITHUB_SHA=$(git rev-parse 78a86dfaa) python3 scripts/git/diff_budget.py --base $(git rev-parse 2beea4eb3) --head $(git rev-parse 78a86dfaa)",
@@ -60,6 +62,6 @@
   "residual_findings": [
     "A simulated master push for 2beea4eb3..78a86dfaa still exits 1 on the same four cumulative files. Push behavior is unchanged. This is a post-merge Branch CI risk separate from the promote PR."
   ],
-  "runtime_budget": "Existing Diff budget step only. One additional read-only git log per promotion check. No new job, emitter, persistent runtime file or writer, zero persistent growth. Tests use self-cleaning temporary repositories.",
+  "runtime_budget": "Per existing promotion check, up to five read-only git rev-parse calls and two git log calls. No new job, emitter, persistent runtime file or writer. Zero persistent bytes per day. Tests clean their temporary repositories automatically.",
   "delivery_boundary": "No workflow, protection or required check name changes. Existing promote PRs were only read. Operator acceptance remains pending for the first containing snapshot, Runtime mirror guard success, master merge and prod/<VER> tag."
 }
