@@ -1084,6 +1084,9 @@ def _rebuild_positions(
     ledger_fill_count = current.get("ledger_fill_count")
     executed_fills = int(current.get("executed_trade_count") or 0)
     book = None if book_superseded else _book_view(current)
+    # Readers follow this instead of repeating the book-or-recompute rule.
+    current["positions_source"] = ("recompute" if book is None else
+                                   "ledger_book_unavailable" if book["unavailable"] else "ledger_book")
     if book_superseded and isinstance(current.get("ledger_book"), dict):
         # Back to the recompute's own lineage (the book's was written below).
         book_lineage = (current["ledger_book"].get("account_facts") or {}).get("binding_lineage")
@@ -2095,7 +2098,7 @@ class RuntimeSummaryProjectionStore:
                     "last_fill",
                     "_positions_by_symbol", "_marks_by_symbol", "_valuation_failure", "_valuation_attempt_at", "positions", "position_count",
                     "ledger_fill_count", "positions_status", "positions_unavailable_reason",
-                    "positions_unavailable_error_class",
+                    "positions_unavailable_error_class", "positions_source",
                     "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of",
                     _pool_risk_snapshot.ACCOUNT_KEY, _pool_risk_snapshot.POLICY_KEY,
                     "_cost_by_symbol", "_cost_applied_fill_count", "_cost_pending_fills", "_cost_withheld",
@@ -3168,7 +3171,8 @@ class RuntimeSummaryProjectionStore:
                 or (isinstance(current.get("ledger_book"), dict)
                     and existing_binding != binding_id)
             )
-            if book_changed or recovered_book is not None or current.get("_paper_account_recovery_error") or rebuild_positions_needed or (
+            unmarked = isinstance(current.get("ledger_book"), dict) and "positions_source" not in current
+            if book_changed or unmarked or recovered_book is not None or current.get("_paper_account_recovery_error") or rebuild_positions_needed or (
                 isinstance(current.get("_positions_by_symbol"), dict)
                 and current.get("_positions_by_symbol")
             ):
@@ -3754,7 +3758,7 @@ class RuntimeSummaryProjectionStore:
                         found_fill_counts,
                     )
 
-                _rebuild_positions(current)
+                _rebuild_positions(current, book_superseded=self._book_superseded(current))
                 self._summaries[summary_key] = current
                 updated_count += 1
 

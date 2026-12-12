@@ -9,7 +9,10 @@ RC4 WP4.4 steps 1 and 2. For each current paper account (the one active or pause
   - summary ``positions`` agree with the ledger rows on quantity, average price and costs within 1e-6, and on
     gross_realized_pnl (row realized_pnl) and realized_pnl (row realized_pnl minus costs);
   - summary positions_status is not "unavailable" while the book is not refused, and
-    paper_account_lineage_binding_ids equals the book binding_lineage.
+    paper_account_lineage_binding_ids equals the book binding_lineage;
+  - summary positions_source is "ledger_book";
+  - the realized PnL the BFF read model (this image's copy of the BFF code) returns for that summary equals
+    the ledger file realized_pnl minus total_costs.
 A difference is re-read for up to 60 seconds (the next heartbeat tick publishes a changed book) before it
 is reported. Exit 0: every account equal and at least one open row. 77: inputs unavailable, or every
 account flat (nothing to compare). 1: any difference or missing book. Runs with the container's own
@@ -18,12 +21,15 @@ service credentials and writes nothing. Prints codes and runtime ids only: never
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
 import sys
 import time
 import urllib.request
+from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -64,7 +70,17 @@ def match_summary_row(row, rows):
     return None
 
 
-def compare_account(saved, summary):
+@lru_cache(maxsize=None)
+def bff_read_model():
+    """The BFF module alone: its package __init__ needs the web stack, which this service does not install."""
+    path = Path(__file__).resolve().parents[2] / "services/control-plane/bff/management_read_models/trading_performance.py"
+    spec = importlib.util.spec_from_file_location("bff_trading_performance", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def compare_account(saved, summary, binding):
     """Difference codes between one saved ledger file and one summary; [] when equal."""
     from services.execution.lean_runtime.paper_runtime import ledger_book_from_state
     expected = ledger_book_from_state(saved)
@@ -72,6 +88,8 @@ def compare_account(saved, summary):
     stored = (summary or {}).get("ledger_book")
     if not isinstance(stored, dict) or not isinstance(stored.get("account_facts"), dict):
         return ["ledger_book_missing"]
+    if summary.get("positions_source") != "ledger_book":
+        diffs.append("summary_positions_source")
     book = stored["account_facts"]
     if stored.get("refusal"):
         diffs.append("ledger_book_refused")
@@ -100,6 +118,12 @@ def compare_account(saved, summary):
             for key in ("quantity", "average_entry_price", "costs", "realized_pnl", "multiplier"):
                 if not close(want.get(key), got.get(key)):
                     diffs.append("rows")
+    net = [expected.get("realized_pnl"), expected.get("total_costs")]
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in net):
+        served = bff_read_model().extract_binding_ledger_performance(
+            binding, summary, snapshot_at=datetime.now(timezone.utc).isoformat())["realized_pnl"]
+        if not close(served, net[0] - net[1]):
+            diffs.append("bff_realized_pnl")
     positions = summary.get("positions")
     if not stored.get("refusal") and summary.get("positions_status") == "unavailable":
         diffs.append("summary_positions_status")
@@ -181,7 +205,7 @@ def judge(args, sleep=time.sleep, clock=time.monotonic):
                 summary = summary_of(runtime_id)
             except Exception:  # noqa: BLE001 - no exception text is printed
                 summary = None
-            diffs = compare_account(saved, summary) if summary is not None else ["summary_unavailable"]
+            diffs = compare_account(saved, summary, binding) if summary is not None else ["summary_unavailable"]
             rows = open_rows(saved)
             if rows:
                 holders.append(runtime_id)
@@ -212,7 +236,7 @@ def main(argv=None):
         return 77
     try:
         code, out = judge(args)
-    except (ValueError, KeyError, TypeError, OSError):
+    except (ValueError, KeyError, TypeError, OSError, ImportError):
         print(json.dumps({"status": "failed", "code": "paper_ledger_published_positions_unreadable"}))
         return 1
     print(json.dumps(out))
