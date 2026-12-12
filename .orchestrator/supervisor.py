@@ -11977,54 +11977,76 @@ def _source_owner_pair(
 
 
 def _task_source_authors(
-    config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any],
+    config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any] | None,
 ) -> set[str] | None:
-    """Prove every task author at the bound head, including merge commits."""
+    """Identify task authors at a bound head or on an unfinished owner branch."""
     task_id = task["id"]
     branch = worker_task_branch(config, task_id)
-    head = str(binding.get("head_sha") or "")
-    if binding.get("head_branch") != branch or not re.fullmatch(r"[0-9a-f]{40}", head):
-        return None
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "--no-replace-objects", *args], cwd=source,
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+
     try:
         repository = validate_task_repository_scope(config, task)
         source = worker_worktree_source_root(config, repository_id=repository)
-        base = worker_repository_base_ref(config, repository)
-        if base != f"origin/{binding.get('base')}":
+        base_ref = worker_repository_base_ref(config, repository)
+        if git("rev-parse", "--is-shallow-repository").strip() != "false":
             return None
-        if binding.get("kind") == "pull_request":
-            base = str(binding.get("base_sha") or "")
-            if not re.fullmatch(r"[0-9a-f]{40}", base):
-                return None
+        if binding is None:
+            # A lost lease can precede the first commit. Check both refs so
+            # neither an unpushed anchor nor a pushed partial head is missed.
+            heads = git("for-each-ref", "--format=%(objectname)",
+                        f"refs/heads/{branch}", f"refs/remotes/origin/{branch}").splitlines()
+            if not heads:
+                return set()
         else:
-            # A reopen clears delivery_binding. Never infer authorship from
-            # a newer local branch, or from the head trailer alone.
-            if binding.get("repository") != repository_slug(config, repository):
+            head = str(binding.get("head_sha") or "")
+            if (binding.get("head_branch") != branch or not re.fullmatch(r"[0-9a-f]{40}", head)
+                    or base_ref != f"origin/{binding.get('base')}"):
                 return None
-            local, _ = _git_resolve_commit(source, f"refs/heads/{branch}")
-            if local != head:
+            heads = [head]
+            if binding.get("kind") == "pull_request":
+                base_ref = str(binding.get("base_sha") or "")
+                if not re.fullmatch(r"[0-9a-f]{40}", base_ref):
+                    return None
+            elif (binding.get("repository") != repository_slug(config, repository)
+                  or git("rev-parse", "--verify", f"refs/heads/{branch}").strip() != head):
+                # Never infer authors from a newer branch after a rejection.
                 return None
-        if subprocess.run(
-            ["git", "rev-parse", "--is-shallow-repository"],
-            cwd=source, capture_output=True, text=True, timeout=5, check=True,
-        ).stdout.strip() != "false":
-            return None
-        history = subprocess.run(
-            ["git", "--no-replace-objects", "log", "-z", "--format=%B", f"{base}..{head}", "--"],
-            cwd=source, capture_output=True, text=True, timeout=10, check=True,
-        ).stdout
+        base = git("rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
+        history = git("log", "-z", "--format=%H %P%n%B", *heads, f"^{base}", "--")
+        authors = set()
+        for record in history.split("\x00"):
+            if not record:
+                continue
+            header, _, body = record.partition("\n")
+            commit, *parents = header.split()
+            trailers = _BRANCH_TRAILER_RE.findall(body)
+            if len(parents) > 1:
+                # Only a two-parent base refresh can omit trailers. Compare
+                # against Git's automatic merge, not a combined diff (which
+                # hides resolutions matching either parent's version).
+                if len(parents) != 2:
+                    return None
+                git("merge-base", "--is-ancestor", parents[1], base)
+                if git("show", "--remerge-diff", "--format=", "--no-ext-diff",
+                       "--no-textconv", "--ignore-submodules=none", commit, "--"):
+                    return None
+                if not trailers:
+                    continue
+            agents = [value for key, value in trailers if key == "LLM-Agent"]
+            if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
+                return None
+            author = canonical_agent_name(config, agents[0])
+            if not agent_is_known(config, author):
+                return None
+            authors.add(author)
+        return authors if binding is None or task["owner"] in authors else None
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
-    authors = set()
-    for body in history.removesuffix("\x00").split("\x00"):
-        trailers = _BRANCH_TRAILER_RE.findall(body)
-        agents = [value for key, value in trailers if key == "LLM-Agent"]
-        if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
-            return None
-        author = canonical_agent_name(config, agents[0])
-        if not agent_is_known(config, author):
-            return None
-        authors.add(author)
-    return authors if task["owner"] in authors else None
 
 
 def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
@@ -14482,8 +14504,11 @@ def worker_recovery_assignment_pair(
         and not task_has_explicit_recovery_hold(status, task)
         and assignment_terminal_unavailability(config, state, owner)
     ):
+        authors = _task_source_authors(config, task, None)
+        if authors is None:
+            return None
         for candidate_owner in owner_candidates:
-            pair = _source_owner_pair(config, state, task, candidate_owner)
+            pair = _source_owner_pair(config, state, task, candidate_owner, excluded_reviewers=authors)
             if pair and _worker_recovery_candidate_has_capacity(
                 config, state, status, task,
                 owner=pair[0], reviewer=pair[1], target_agent=pair[0],
