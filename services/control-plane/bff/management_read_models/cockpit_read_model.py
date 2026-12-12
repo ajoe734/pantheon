@@ -262,11 +262,13 @@ class CockpitReadModel:
                     return answer()
                 blocked = True
                 self.cond.wait(remaining)
-        blocked = True
-        try:
-            waited.result(timeout=max(0.0, deadline - self.clock()))
-        except Exception:  # timed out, or failed (the build records its own failures)
-            pass
+        remaining = deadline - self.clock()
+        if remaining > 0:  # no time left is not a wait; an earlier slot wait stays marked
+            blocked = True
+            try:
+                waited.result(timeout=remaining)
+            except Exception:  # timed out, or failed (the build records its own failures)
+                pass
         with self.cond:
             return answer()
 

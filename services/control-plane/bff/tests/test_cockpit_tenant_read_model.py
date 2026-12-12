@@ -714,3 +714,59 @@ def test_over_age_read_refreshes_its_lru_position_before_waiting(
         assert answer["data"]["trading_pulse"]["rankings"] == rankings
         assert read_model(answer)["built_at"] == read_model(first)["built_at"]
         assert set(read_model(answer)["section_errors"]) == set(SECTIONS)
+
+
+@pytest.mark.parametrize("slots_busy", [False, True])
+def test_zero_cold_wait_never_reports_a_wait(calibrated_control_room_client, monkeypatch, slots_busy):
+    """A zero budget is a poll: starting, joining or lacking a slot, the read never waited."""
+    client, _ = calibrated_control_room_client
+    monkeypatch.setenv(crm.COLD_WAIT_ENV, "0")
+    gate = gate_builds(monkeypatch)
+    with ThreadPoolExecutor(max_workers=crm.MAX_REBUILDS) as others:
+        try:
+            if slots_busy:
+                for name in ("a", "b"):
+                    COCKPIT_READ_MODEL.read(
+                        (name, ("operator",), "overview"), executor=others, compose=_compose,
+                        build=lambda snap: gate.wait(30) and {}, cold_wait=0,
+                    )
+            answers = [get(client), get(client)]             # start, then join the same rebuild
+            assert not gate.is_set()
+        finally:
+            gate.set()
+            wait_idle()
+    for answer in answers:
+        assert read_model(answer)["status"] == "building"
+        assert "waited_seconds" not in read_model(answer)
+
+
+@pytest.mark.parametrize("slots_busy", [False, True])
+def test_zero_stale_wait_returns_the_stored_copy_without_reporting_a_wait(
+    calibrated_control_room_client, clock, monkeypatch, slots_busy
+):
+    client, _ = calibrated_control_room_client
+    first = get(client)
+    monkeypatch.setenv(crm.STALE_WAIT_ENV, "0")
+    clock["offset"] = HOSTED_IDLE_SECONDS
+    gate = gate_builds(monkeypatch)
+    with ThreadPoolExecutor(max_workers=crm.MAX_REBUILDS) as others:
+        try:
+            if slots_busy:
+                for name in ("a", "b"):
+                    COCKPIT_READ_MODEL.read(
+                        (name, ("operator",), "overview"), executor=others, compose=_compose,
+                        build=lambda snap: gate.wait(30) and {}, cold_wait=0,
+                    )
+            answers = [get(client), get(client)]             # start, then join the same rebuild
+            assert not gate.is_set()
+            assert COCKPIT_READ_MODEL.stats()["rebuilding"] == (crm.MAX_REBUILDS if slots_busy else 1)
+        finally:
+            gate.set()
+            wait_idle()
+    for answer in answers:
+        assert "waited_seconds" not in read_model(answer)
+        assert read_model(answer)["status"] == "refreshing"
+        assert read_model(answer)["rebuild_wait_exhausted"] is True
+        assert read_model(answer)["built_at"] == read_model(first)["built_at"]
+        assert answer["data"] == first["data"]
+        assert surfaces(answer) == surfaces(first)
