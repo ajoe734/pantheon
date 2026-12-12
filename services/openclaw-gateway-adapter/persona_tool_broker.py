@@ -931,12 +931,15 @@ _PANEL_ACTOR_ROLES = ("consultation_session",)
 AUTHORIZATION_TTL_SECONDS = 600.0
 MAX_AUTHORIZATIONS = 2000
 
-# Registered runs and per-run tool call records: ~3-10 runs/day at hosted scale, <=44 calls/run.
+# Registered runs and per-run tool call records: ~3-10 runs/day at hosted scale.
+# Native audit rows add at most 32/run independently of the executed-tool budgets.
 # Expired runs (and their calls) are deleted on registration, session lookup, and run-record readback;
 # hard row caps atomically evict whole oldest runs (never deleting individual calls from a still-live
 # run) and refuse fail-closed when active runs fill MAX_CALLS.
 MAX_RUNS = 500
 MAX_CALLS = 10000
+# Additional audit rows only. Overflow counts stay in the same expiring run.
+MAX_NATIVE_ROWS_PER_RUN = 32
 MAX_MEASUREMENT_BYTES = 8192
 
 
@@ -1367,6 +1370,39 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _child_use(calls: Sequence[sqlite3.Row]) -> Dict[str, int]:
+    """Join private markers and later owner reads in parent call order, without exporting payloads."""
+    spawned, announced, completed = set(), set(), set()
+    artifacts = set()
+    readbacks = 0
+    for row in calls:
+        if row["tool"] == _CHILD_DELEGATION_MARKER and row["outcome"] == "delegated":
+            event = json.loads(row["proposal"])
+            # Direct delegations carry the actual child id. Native reservations
+            # start with spawn_correlated=False and are rebound on subagent_spawned.
+            if event.get("spawn_correlated", True) is True:
+                spawned.add(event["child_run_id"])
+        elif row["tool"] == _CHILD_ANNOUNCE_MARKER and row["outcome"] == "announced":
+            event = json.loads(row["proposal"])
+            child_id = event["child_run_id"]
+            if event.get("late") or child_id not in spawned:
+                continue
+            announced.add(child_id)
+            if event.get("outcome_status") == "completed":
+                completed.add(child_id)
+                if event.get("artifact_id") and event.get("checksum"):
+                    artifacts.add((event.get("ticket_id"), event["artifact_id"], event["checksum"]))
+        elif (row["tool"] == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL and row["outcome"] == "ok"
+              and row["readback_checksum"]):
+            ticket, artifact = json.loads(row["canonical_ids"])
+            ticket = ticket.removeprefix("research_ticket:")
+            artifact = artifact.split(":", 1)[1]
+            if any((key, artifact, row["readback_checksum"]) in artifacts for key in (ticket, "")):
+                readbacks += 1
+    return {"child_spawn": len(spawned), "child_announce": len(announced),
+            "child_completion": len(completed), "child_artifact_readback_ok": readbacks}
+
+
 class _Store:
     """Run registrations and per-run call records; sqlite-backed when a path is configured."""
 
@@ -1421,6 +1457,9 @@ class _Store:
                 self._db.execute("ALTER TABLE calls ADD COLUMN bank TEXT NOT NULL DEFAULT ''")
             if "measurement" not in call_cols:
                 self._db.execute("ALTER TABLE calls ADD COLUMN measurement TEXT NOT NULL DEFAULT ''")
+            for col in ("native_target_id", "readback_checksum"):
+                if col not in call_cols:
+                    self._db.execute(f"ALTER TABLE calls ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
             run_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(runs)").fetchall()}
             for col in (
                 "tenant_id",
@@ -1430,6 +1469,8 @@ class _Store:
                 "parent_run_ref",
                 "parent_snapshot_id",
                 "child_run_id",
+                "tool_offer",
+                "native_overflow",
             ):
                 if col not in run_cols:
                     self._db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
@@ -1538,6 +1579,7 @@ class _Store:
         tenant_id: str = "",
         snapshot_id: str = "",
         profile_revision: str = "",
+        tool_offer: Optional[Dict[str, List[str]]] = None,
         parent_persona_id: str = "",
         parent_run_ref: str = "",
         parent_snapshot_id: str = "",
@@ -1552,11 +1594,11 @@ class _Store:
                 raise BrokerRefusal(409, "session_user_already_registered")
             self._db.execute(
                 "INSERT INTO runs(run_ref, persona_id, purpose, session_user, registered_at, expires_at, "
-                "tenant_id, snapshot_id, profile_revision, parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "tenant_id, snapshot_id, profile_revision, parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id, tool_offer) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_ref, persona_id, purpose, session_user, _utc_now(), expires_at,
                  tenant_id, snapshot_id, profile_revision,
-                 parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id),
+                 parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id, json.dumps(tool_offer or {})),
             )
             self._prune_locked(now)
 
@@ -1690,9 +1732,30 @@ class _Store:
                     return "call_store_cap_reached"
             return None
 
+    def record_native(self, run_ref: str, run_id: str, tool: str, digest: str, target: str) -> None:
+        """The INSERT takes SQLite's write lock before checking either cap, including across workers."""
+        with self._lock, self._db:
+            inserted = self._db.execute(
+                "INSERT INTO calls(run_ref, run_id, tool, persona_id, param_digest, canonical_ids, "
+                "outcome, reason, at, native_target_id) "
+                "SELECT run_ref, ?, ?, persona_id, ?, '[]', 'ok', 'native_authorized', ?, ? FROM runs "
+                "WHERE run_ref=? AND (SELECT COUNT(*) FROM calls) < ? "
+                "AND (SELECT COUNT(*) FROM calls WHERE run_ref=? AND reason='native_authorized') < ?",
+                (run_id, tool, digest, _utc_now(), target, run_ref, self._max_calls, run_ref, MAX_NATIVE_ROWS_PER_RUN),
+            )
+            if inserted.rowcount:
+                return
+            row = self._db.execute("SELECT native_overflow FROM runs WHERE run_ref=?", (run_ref,)).fetchone()
+            if row is None:
+                raise BrokerRefusal(403, "run_not_registered")
+            counts = json.loads(row[0] or "{}")
+            key = f"tool_call:{target}" if target else tool
+            counts[key] = counts.get(key, 0) + 1
+            self._db.execute("UPDATE runs SET native_overflow=? WHERE run_ref=?", (json.dumps(counts), run_ref))
+
     def record(self, run_ref: str, run_id: str, tool: str, persona_id: str, digest: str,
                canonical_ids: List[str], outcome: str, reason: str, proposal: Optional[Dict[str, Any]],
-               bank: str = "", measurement: Optional[Dict[str, Any]] = None) -> bool:
+               bank: str = "", measurement: Optional[Dict[str, Any]] = None, readback_checksum: str = "") -> bool:
         with self._lock, self._db:
             if self._db.execute("SELECT 1 FROM runs WHERE run_ref=?", (run_ref,)).fetchone() is None:
                 return False
@@ -1715,11 +1778,11 @@ class _Store:
                 if len(encoded.encode("utf-8")) <= MAX_MEASUREMENT_BYTES:
                     measurement_json = encoded
             self._db.execute(
-                "INSERT INTO calls(run_ref, run_id, tool, persona_id, param_digest, canonical_ids, outcome, reason, proposal, at, bank, measurement) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO calls(run_ref, run_id, tool, persona_id, param_digest, canonical_ids, outcome, reason, proposal, at, bank, measurement, readback_checksum) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_ref, run_id, tool, persona_id, digest, json.dumps(canonical_ids), outcome, reason,
                  json.dumps(proposal, ensure_ascii=False, sort_keys=True) if proposal is not None else None,
-                 _utc_now(), bank, measurement_json),
+                 _utc_now(), bank, measurement_json, readback_checksum),
             )
             return True
 
@@ -1751,6 +1814,8 @@ class _Store:
                         item["measurement"] = parsed_meas
                 except ValueError:
                     pass
+            if c["native_target_id"]:
+                item["native_target_id"] = c["native_target_id"]
             projected_calls.append(item)
         record: Dict[str, Any] = {
             "run_ref": run["run_ref"],
@@ -1759,6 +1824,9 @@ class _Store:
             "registered_at": run["registered_at"],
             "run_id": run["bound_run_id"],
             "calls": projected_calls,
+            "native_overflow": json.loads(run["native_overflow"] or "{}"),
+            **json.loads(run["tool_offer"] or "{}"),
+            **_child_use(calls),
             # Proposals are taken only from this record, never from model text.
             "proposals": [json.loads(c["proposal"]) for c in visible_calls if c["proposal"] and c["outcome"] == "recorded"],
         }
@@ -1777,7 +1845,8 @@ class _Store:
     def count_calls_for_run(self, run_ref: str) -> int:
         with self._lock:
             row = self._db.execute(
-                "SELECT COUNT(*) FROM calls WHERE run_ref=? AND tool NOT IN (?,?,?,?,?,?)",
+                "SELECT COUNT(*) FROM calls WHERE run_ref=? AND reason!='native_authorized' "
+                "AND tool NOT IN (?,?,?,?,?,?)",
                 (
                     run_ref,
                     _CHILD_DELEGATION_MARKER,
@@ -3605,6 +3674,7 @@ class PersonaToolBroker:
         bound_tenant = str(tenant_id or "").strip()
         bound_snapshot = str(snapshot_id or "").strip()
         bound_revision = str(profile_revision or "").strip() or str(agent.get("profile_revision") or "")
+        owner_tools = None
         if purpose == PURPOSE_RESEARCH_CHILD:
             if not bound_tenant:
                 raise BrokerRefusal(422, "tenant_required", "research_child run requires verified tenant_id")
@@ -3634,7 +3704,7 @@ class PersonaToolBroker:
                 run_purpose=purpose,
                 snapshot_id=bound_snapshot or None,
             )
-            resolved_snapshot, owner_rev, _ = self._verify_daily_cycle_owner_payload(
+            resolved_snapshot, owner_rev, owner_tools = self._verify_daily_cycle_owner_payload(
                 persona_id,
                 initial,
                 expected_snapshot_id=bound_snapshot,
@@ -3643,6 +3713,13 @@ class PersonaToolBroker:
                 bound_snapshot = resolved_snapshot
             if owner_rev and not str(profile_revision or "").strip():
                 bound_revision = owner_rev
+        offer = {}
+        if purpose == PURPOSE_DAILY_CYCLE:
+            allowed = {t for t in agent["profile"]["allow"] if self._profile_allows(agent["profile"], t)}
+            if owner_tools is not None:
+                allowed &= owner_tools
+            grants = allowed.intersection(agent["pantheon_tool_grants"], GRANTABLE_PERSONA_BROKERED_TOOLS)
+            offer = {"allowed_tools": sorted(allowed), "granted_tools": sorted(grants)}
         run_ref = "ptr-" + uuid.uuid4().hex
         now = self._clock()
         self._store.register(
@@ -3655,6 +3732,7 @@ class PersonaToolBroker:
             tenant_id=bound_tenant,
             snapshot_id=bound_snapshot,
             profile_revision=bound_revision,
+            tool_offer=offer,
             parent_persona_id=str(parent_persona_id or "").strip(),
             parent_run_ref=str(parent_run_ref or "").strip(),
             parent_snapshot_id=str(parent_snapshot_id or "").strip(),
@@ -4841,6 +4919,12 @@ class PersonaToolBroker:
                 and not is_research_backtest_granted
                 and not is_pricing_analytics_granted
             ) or not self._profile_allows(agent["profile"], tool):
+                # Restricted profiles reject these at the profile gate before purpose checks.
+                # Keep unknown tool names out of the store and never bind a run on a denial.
+                if authorize_only and tool in (*NATIVE_TOOL_SEARCH_TOOLS, "sessions_spawn", PERSONA_PROPOSAL_TOOL):
+                    denied_run = self._store.find_for_session(persona_id, session_key, self._clock())
+                    if denied_run and denied_run["purpose"] in {PURPOSE_PANEL_INTERPRETATION, PURPOSE_RESEARCH_READONLY}:
+                        run = denied_run
                 raise BrokerRefusal(403, "tool_outside_profile")
             if tool in agent_tool_grants and not is_allowed_grant_tool(tool):
                 raise BrokerRefusal(403, "tool_outside_profile")
@@ -5317,6 +5401,8 @@ class PersonaToolBroker:
                     auth_resp["spawn_correlation_token"] = spawned_correlation_token
                 if spawned_label is not None:
                     auth_resp["spawn_label"] = spawned_label
+                if tool in NATIVE_READONLY_SEARCH_TOOLS:
+                    self._store.record_native(run["run_ref"], run_id, tool, digest, resolved_tool_call_target or "")
                 return BrokerResponse(200, auth_resp)
             if self._store.count(run["run_ref"], tool) >= self.config.limit_for(tool):
                 raise BrokerRefusal(429, "run_call_limit_exceeded")
@@ -5560,9 +5646,17 @@ class PersonaToolBroker:
             result=result if isinstance(result, Mapping) else None,
             dispatched_upstream=True,
         )
+        checksum = ""
+        if tool == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL and isinstance(result, Mapping):
+            # Only an owner response for this exact segment can attest a readback.
+            if (result.get("ticket_id") == params["ticket_id"].strip()
+                    and result.get("artifact_id") == params["artifact_id"].strip()
+                    and result.get("kind") == params.get("kind", "research_note")
+                    and isinstance(result.get("checksum"), str) and len(result["checksum"]) <= 128):
+                checksum = result["checksum"].strip()
         recorded = self._finish(
             run, run_id, tool, persona_id, digest, canonical_ids,
-            final_outcome, reason, proposal, bank=bank, measurement=meas,
+            final_outcome, reason, proposal, bank=bank, measurement=meas, readback_checksum=checksum,
         )
         if not recorded:
             return BrokerResponse(429, {"error": "refused", "reason": "call_store_cap_reached",
@@ -5914,6 +6008,8 @@ class PersonaToolBroker:
         rec_profile_rev = str(record.get("profile_revision") or "unknown")
         receipts: List[Dict[str, Any]] = []
         for call in record.get("calls") or []:
+            if call.get("reason") == "native_authorized":
+                continue  # hook audit only, no executed-tool receipt
             stored = call.get("measurement")
             if isinstance(stored, Mapping):
                 receipts.append(dict(stored))
@@ -6091,7 +6187,7 @@ class PersonaToolBroker:
 
     def _finish(self, run: Optional[Dict[str, Any]], run_id: str, tool: str, persona_id: str, digest: str,
                 canonical_ids: List[str], outcome: str, reason: str, proposal: Optional[Dict[str, Any]],
-                bank: str = "", measurement: Optional[Dict[str, Any]] = None) -> bool:
+                bank: str = "", measurement: Optional[Dict[str, Any]] = None, readback_checksum: str = "") -> bool:
         self._telemetry(persona_id=persona_id, run_id=run_id, tool=tool, param_digest=digest,
                         canonical_ids=canonical_ids, outcome=outcome, reason=reason,
                         run_ref=(run or {}).get("run_ref"),
@@ -6099,7 +6195,7 @@ class PersonaToolBroker:
                         duration_ms=((measurement or {}).get("timing") or {}).get("monotonic_duration_ms"))
         if run is not None:  # a call outside any registered run has no per-run record, only telemetry
             return self._store.record(run["run_ref"], run_id, tool, persona_id, digest, canonical_ids, outcome, reason, proposal,
-                                      bank=bank, measurement=measurement)
+                                      bank=bank, measurement=measurement, readback_checksum=readback_checksum)
         return False
 
     # -- tools --

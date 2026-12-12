@@ -1,0 +1,45 @@
+{
+  "task_id": "PERSONA-TOOL-R1-TOOL-USE-COUNTERS-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "problem_register_class": "RC2 WP2.3 Persona Tool R1, operator decision 2026-12-09 item 2",
+  "base_dev_sha": "dfbbdfd4ffd37eb92f5e01ead13e82ffa5122361",
+  "source_head_before_evidence": "d89fa1f616666ea8cdd9b33473ea45736217310f",
+  "scope": "Local source verification for review. No Gateway change, hosted trigger, deployment or hosted acceptance.",
+  "evidence": {
+    "native": "An allowed native control adds one ok/native_authorized row. The native_target_id is the canonical resolved name from #8820. Empty canonical_ids prevent authorizations from becoming citations. These rows spend no execution budget and create no metering receipts. Restricted panel and research_readonly denials are audited even at the profile gate.",
+    "cycle": "The registration-time allow list intersects Gateway policy with available live owner authority. Effective grant names come from the pinned agent grants. Counts accumulate across the initial and revision runs. Only successful returned canonical ids matching final recorded proposal case_file_item_ids or evidence_refs supply cited tool names. Native attribution requires the same target in the same run. No free text, arguments, excerpts or child payloads are copied into the counters.",
+    "child": "A pending reservation is not a spawn. Child use requires a non-late announcement for a delegated child. Completion requires completed status. A later parent segment read must match the announced artifact id, nonempty owner checksum and ticket when supplied.",
+    "verdict": "The existing dayStatus health checks and probe exit contract remain separate. capability_status is cycle_not_run on missing or failed terminal packets. Controlled records cannot pass. Unused capabilities are not_exercised. Exercised capabilities require an offer and effectiveness to pass. capabilities_passed also requires all per-tool verdicts, including each P2 tool. DEV-B covers the research-authority backtest and pricing tools. DEV-A uses the recorded engineering-eligible proposal plus its matched owner decision and citation, without claiming subsequent task admission.",
+    "replay": "Reduced 2026-12-11 cycle-packets-20261211.json and broker calls 172-177 from 89ea7b2e's persona-tool-hosted-20261211 read. Two turn_input_budget_exceeded packets and six tool_call_target_required refusals ending in tool_record_unavailable:no_proposal_submitted yield cycle_not_run for all three personas and no capability verdicts."
+  },
+  "runtime_budget": {
+    "cadence": "Event driven on native authorization and existing cycle packet writes. Existing read-only persona-day probe once per Root and once per daily cycle. No new job, file, table, probe or writer.",
+    "growth": "The 2026-12-11 run of persona-ee7112a829d38b9135ac had 10 authorization attempts including 6 existing refusals. At most 4 additional detail rows for that trace. A planning envelope of 10 allowed controls per run across three personas is 30 rows/day, or 60 with one revision each. At 3-10 registered runs/day including children, the new hard per-run limit allows at most 96-320 detail rows/day at that scale.",
+    "size": "Local in-memory SQLite sample with a hosted-length persona id and resp_UUID run id, 40 alternating search, describe and call authorizations. 32 detail rows, 228-254 text bytes each, 7578 total excluding SQLite overhead. At 256 B/row budget about 7.5 KiB/day for 30 rows or 80 KiB/day for 320. Sample offer and overflow fields 356 B/run and new counter projection 536 B/packet before citations, about 1.6 KiB per three daily terminal packets. Sizes are estimates, not byte limits.",
+    "cap": "MAX_NATIVE_ROWS_PER_RUN=32. At either this cap or MAX_CALLS=10000, the new row is omitted and the existing run's native_overflow increments by control or validated target. Sample totals after overflow were 14 searches, 13 describes, 13 calls. No additional per-attempt key, parameter payload or measurement.",
+    "cleanup": "Existing run TTL 3600 seconds by default and whole-run cleanup under MAX_RUNS=500 and MAX_CALLS=10000 on registration, session lookup and record read. Unchanged one-shot authorizations TTL 600 seconds. Packet compaction uses existing defaults 30 days and 1000 records. Existing SQLite and packet writers are registered in docs/operations/storage-manifest.json."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/persona/test_persona_cycle_controller.py --tb=short -rs --disable-warnings",
+      "result": "229 passed, 4 skipped before narrowing the profile-refusal audit and adding the controller replay. Controller implementation unchanged since this run."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py acceptance/test_persona_day.py services/control-plane/bff/tests/test_persona_cycle_views.py --tb=short --disable-warnings -rs",
+      "result": "174 passed, 4 opt-in Hindsight/PostgreSQL container tests skipped. Required local Hindsight and eval-pg images absent."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k 'six_refused_native or cycle_tool_use_counts or revision_replaces_initial' --tb=short",
+      "result": "3 passed including the new controller replay"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "394 entries, zero failures"
+    }
+  ],
+  "residual_findings": [
+    "RC3 storage manifest growth estimates still quote 44 calls/run for the registered broker, below the existing sum of DEFAULT_RUN_LIMITS (80) even before this additional 32-row audit budget. Coordinator to reconcile the shared inventory with its owner."
+  ],
+  "hosted_followup": "89ea7b2e to read the next real daily cycle after deployment for all three trading personas. Local replay does not satisfy hosted acceptance."
+}
