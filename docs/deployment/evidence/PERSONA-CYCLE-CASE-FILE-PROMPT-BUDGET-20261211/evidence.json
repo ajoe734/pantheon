@@ -1,14 +1,31 @@
 {
   "task_id": "PERSONA-CYCLE-CASE-FILE-PROMPT-BUDGET-20261211",
-  "owner": "Codex",
+  "owner": "Antigravity2",
   "reviewer": "Claude2",
   "register_class": "RC3: Unbounded data reaches the model; December 11 root 48744141443 instance",
   "merge_target": "dev",
-  "base_sha": "8795433fdc84697dd6b24d63337e264bc23dc250",
-  "source_status": "Local source checks passed after correcting and rerunning the full meeting suite; ready for Claude2 independent exact-head review on existing PR #8815. Not merged, deployed or hosted-accepted.",
+  "base_sha": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+  "baseline_merge": {
+    "merge_commit": "b0834e016a15518363e776db524cc867f27ca115",
+    "merged_dev_sha": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+    "merged_dev_pr": 8818,
+    "inherited_replay_test_path": "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+    "inherited_replay_test_blob": "0d199faff8c767c402a068df1c34c6e13f58b6f3",
+    "original_product_and_test_files_preserved_byte_exact": true
+  },
+  "source_status": "Post-merge focused regressions and inherited PR #8818 replay/consultation suites all passed (exit 0) after merging fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 once into PR #8815 with all five product/test files unchanged. Ready for fresh Claude2 independent exact-head review and full required CI. Not merged, deployed, or hosted-accepted.",
   "independent_review": {
     "status": "pending",
-    "authority": "Assigned Claude2 exact-head canonical review; owner does not approve or merge."
+    "authority": "Assigned Claude2 fresh exact-head canonical review on the new PR #8815 head; prior-head checks and approval do not approve the new head. Owner does not approve or merge."
+  },
+  "prior_head_review": {
+    "head": "1fe55fa7de13d8108e8940d1e25fd15ca772c220",
+    "base_sha": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "author": "Codex",
+    "reviewer": "Claude2",
+    "approved_at": "2026-12-12T00:17:47Z",
+    "summary": "Claude2 approved 1fe55fa7d vs 8795433fd (334 passed, 5 skipped; diff_budget exit 0). Smoke acceptance failed solely on unrelated pre-PR-#8818 wall-clock retention rollover in test_ingest_schedule_incremental_replay.py.",
+    "approves_new_head": false
   },
   "root_cause": [
     "Growing cumulative fills in JSON-wrapped owner book snapshots survive Observe bounds and repeat in all CaseFile groups. A zero-preview floor still exceeds the 65536-byte turn budget.",
@@ -159,41 +176,49 @@
     "ordinary_path": "Existing controller/registrar/HTTP broker fixtures exercise both ordinary initial and revised entry points with 23, 90, 125 and 252 fills, validate citations and persist original CaseFiles. Isolated source regressions, not hosted model/trading records."
   },
   "validation": {
-    "status": "passed_after_corrected_suite_rerun",
-    "coverage_accounting": "338 unique tests passed, 1 skipped: all 203 controller/OpenClaw tests passed in the combined batch; the corrected complete meeting suite passed 135 with 1 skipped. Product source was unchanged between these batches. The combined batch itself exited 1 and is not counted as a passed batch.",
+    "status": "passed_post_merge_on_dev_76d5e430c",
+    "coverage_accounting": "All post-merge batches exited 0 on merge commit b0834e016a15518363e776db524cc867f27ca115 (product/test files byte-identical to 1fe55fa7d): 338 passed, 1 skipped across the three task suites (153 controller + 135 meeting-action + 50 OpenClaw), plus 11 passed on inherited replay test blob 0d199faff8c767c402a068df1c34c6e13f58b6f3 and 122 passed, 18 skipped on inherited PR #8818 consultation suites.",
     "batches": [
       {
-        "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py integrations/openclaw/test_persona_ooda_runtime.py -q --disable-warnings --maxfail=3",
-        "exit_code": 1,
-        "result": "1 failed, 337 passed, 1 skipped, 5 warnings in 294.59s",
-        "terminal_log": "/tmp/persona-prompt-budget-final-pytest.log",
-        "failure": "The newly adapted meeting fixture omitted deliverable (and budgets). Its corrected entire suite is the next batch. No controller or OpenClaw test failed."
+        "command": "npm_config_cache=/tmp/pantheon-npm-cache-persona-budget timeout 360 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/persona/test_persona_cycle_controller.py",
+        "exit_code": 0,
+        "result": "153 passed, 5 warnings in 137.75s"
       },
       {
-        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/persona/test_meeting_action_execution.py -q --disable-warnings --maxfail=2",
+        "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/persona/test_meeting_action_execution.py",
         "exit_code": 0,
-        "result": "135 passed, 1 skipped, 1 warning in 129.81s",
-        "terminal_log": "/tmp/persona-prompt-budget-meeting-final.log"
+        "result": "135 passed, 1 skipped, 1 warning in 144.96s"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings integrations/openclaw/test_persona_ooda_runtime.py",
+        "exit_code": 0,
+        "result": "50 passed in 8.50s"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+        "exit_code": 0,
+        "result": "11 passed, 1 warning in 9.07s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_persona_meeting_action_loop.py",
+        "exit_code": 0,
+        "result": "122 passed, 18 skipped, 65 warnings in 40.18s"
       }
     ],
-    "focused_regressions": {
-      "result": "19 passed, 134 deselected in 10.82s",
-      "exit_code": 0,
-      "scope": "Existing return-page and both measured telemetry shapes, typed history/source integrity, 8/23/60/90/125/252-fill prompt entry points, exact UTF-8 boundary, four ordinary controller initial/revision runs and persisted originals."
-    },
-    "whitespace_check": {
-      "command": "git diff --check",
-      "exit_code": 0
+    "governance_checks": {
+      "diff_budget_exit_code": 0,
+      "commit_trailers_exit_code": 0,
+      "git_diff_check_exit_code": 0
     }
   },
   "validation_notes": [
-    "15 focused controller regressions passed before the final full batch. Intermediate fixture assertions were updated for existing case anchors and the module-scoped memory fixture now uses distinct seed IDs for each fill-count replay.",
-    "Disposable validation container: python3 scripts/disposable_container.py persona-prompt-budget-validation 2 --rm python:3.12-slim python -V; exit 0, Python 3.12.16. Container removed by --rm.",
-    "An intermediate full batch failed three parser assertions (126 tests passed) because projection guidance followed CaseFile JSON. Moved the guidance before the JSON to retain the existing final-line format; all 19 related regressions then passed.",
-    "The meeting continuation fixture now supplies the existing action-case builder required deliverable/budgets and checks the retained ticket revision and source reference, followed by exact continuation read and revision mismatch refusal. Corrected full meeting suite exited 0; no product source changes were made during that correction."
+    "Merged fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 (PR #8818) once into task/PERSONA-CYCLE-CASE-FILE-PROMPT-BUDGET-20261211 at b0834e016a15518363e776db524cc867f27ca115; verified inherited services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py blob 0d199faff8c767c402a068df1c34c6e13f58b6f3 (retention_days=0) and byte-exact preservation of all five product/test artifacts.",
+    "An initial concurrent controller run errored in setup of test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker because npm could not mkdir $HOME/.npm under the worker HOME; rerunning the full 153-test suite with writable npm_config_cache exited 0 (153 passed, 5 warnings in 137.75s).",
+    "Historical prior-head validation (head 1fe55fa7d, base 8795433fd): 338 unique tests passed across controller/OpenClaw/meeting suites, 19 focused regressions passed, disposable validation container python3 scripts/disposable_container.py persona-prompt-budget-validation 2 --rm python:3.12-slim python -V exited 0, and Claude2 approved 1fe55fa7d at 2026-12-12T00:17:47Z."
   ],
   "hosted_acceptance": {
     "status": "pending",
+    "external_wait": true,
     "owner_task": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
     "owner": "Human/Ops",
     "source_and_hosted_are_separate": true,
