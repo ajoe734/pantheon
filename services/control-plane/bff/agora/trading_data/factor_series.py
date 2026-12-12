@@ -142,6 +142,8 @@ def _canonical_query_json(
     *,
     rule_ref: str,
     rule_digest: str,
+    rule_version: str,
+    rule_inputs: Any,
     evaluator_semantics_version: str,
     dataset_ref: str,
     instrument: str,
@@ -154,6 +156,8 @@ def _canonical_query_json(
         {
             "rule_ref": rule_ref,
             "rule_digest": rule_digest,
+            "rule_version": rule_version,
+            "rule_inputs": rule_inputs,
             "evaluator_semantics_version": evaluator_semantics_version,
             "dataset_ref": dataset_ref,
             "instrument": instrument,
@@ -197,6 +201,7 @@ class FactorDatasetProvider(Protocol):
         cutoff: str,
         warmup_bars: int,
         limit: int,
+        rule_inputs: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Return governed dataset payload with ``dataset_version``, ``unit``, ``adjustment``,
         ``calendar_id``, ``calendar_version``, ``pit_policy_version``, ``timestamps``,
@@ -623,9 +628,13 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         except fr.FactorRuleValidationError:
             return self._unavailable(now, cutoff, R.INVALID_RULE)
 
+        if "inputs" in rule and len(rule["inputs"]) > self._executor.profile.max_features:
+            return self._unavailable(now, cutoff, "COMPUTE_BUDGET_EXCEEDED")
         canonical_query = _canonical_query_json(
             rule_ref=p.rule_ref,
             rule_digest=digest,
+            rule_version=rule_version,
+            rule_inputs=rule.get("inputs"),
             evaluator_semantics_version=semantics_version,
             dataset_ref=p.dataset_ref,
             instrument=p.instrument,
@@ -695,6 +704,7 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cut_z,
                 warmup_bars=warmup_bars,
                 limit=self._max_points + warmup_bars + 1,
+                **({"rule_inputs": rule["inputs"]} if "inputs" in rule else {}),
             ),
             deadline_seconds=_remaining_provider(),
             cancel_token=cancel_token,

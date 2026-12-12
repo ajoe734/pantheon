@@ -311,7 +311,7 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
 
     @router.get("/api/source-ingest/history/daily-bars")
     def get_daily_bars(
-        dataset_ref: Literal["tw_price_daily"], frequency: Literal["1d"],
+        dataset_ref: Literal["tw_price_daily", "tw_price_volume"], frequency: Literal["1d"],
         symbol: str = Query(..., min_length=1, max_length=64),
         start: str = Query(..., max_length=40), end: str = Query(..., max_length=40),
         cutoff: str = Query(..., max_length=40),

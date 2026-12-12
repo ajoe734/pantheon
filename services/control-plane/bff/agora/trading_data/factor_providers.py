@@ -58,6 +58,7 @@ class GovernedFactorRuleProvider:
         return {
             "rule_version": rule.get("rule_version"),
             "expression": rule["expression"],
+            **({"inputs": rule["inputs"]} if "inputs" in rule else {}),
             "parameters": dict(rule.get("parameters") or {}),
         }
 
@@ -160,11 +161,14 @@ class GovernedFactorDatasetProvider:
         dataset_ref: str,
         **kw: Any,
     ) -> Optional[Dict[str, Any]]:
-        self.check_entitlement(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
+        principal = dict(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
+        revision = self.check_entitlement(**principal)
         try:
-            return self._reader(
-                tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref, **kw
-            )
+            result = self._reader(**principal, **kw)
+            # The grant can be withdrawn while waiting on the Source owner.
+            if self.check_entitlement(**principal) != revision:
+                raise PermissionError(dataset_ref)
+            return result
         except PermissionError:
             raise
         except Exception:  # fail closed: reader errors mean unavailable

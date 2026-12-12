@@ -2056,7 +2056,8 @@ def make_default_factor_rule_lookup(
         if not isinstance(entry, dict) or not entry:
             return None
         tpl = (entry.get("metadata") or {}).get("alpha_template")
-        if not isinstance(tpl, dict) or "expression" not in tpl:
+        if (not isinstance(tpl, dict) or "expression" not in tpl
+                or not isinstance(tpl.get("inputs"), list) or not tpl["inputs"]):
             return None
         version = entry.get("version")
         if not isinstance(version, str) or not version.strip():
@@ -2064,10 +2065,16 @@ def make_default_factor_rule_lookup(
         return {
             "rule_version": version,
             "expression": tpl["expression"],
+            "inputs": tpl["inputs"],
             "parameters": dict(tpl.get("parameters") or {}),
         }
 
     return lookup
+
+
+# The built-in Registry AlphaTemplates name the daily OHLCV projection
+# tw_price_volume. A saved rule must match the requested catalogue id exactly.
+_DAILY_FACTOR_DATASETS = ("tw_price_daily", "tw_price_volume")
 
 
 def make_default_factor_entitlement() -> tuple[_Callable[..., _Any], _Callable[..., _Any]]:
@@ -2077,14 +2084,14 @@ def make_default_factor_entitlement() -> tuple[_Callable[..., _Any], _Callable[.
 
     def check(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
         identity = factor_identity.get()
-        if (dataset_ref != "tw_price_daily" or not tenant_id or not user_id
+        if (dataset_ref not in _DAILY_FACTOR_DATASETS or not tenant_id or not user_id
                 or getattr(identity, "token_kind", None) not in ("jwt", "cookie")):
             return False
         claims = identity.claims
         # A signed token alone cannot tell us whether the issuer has withdrawn
         # the grant. Only dev-login currently exposes its live source grants.
         if (claims.get("token_use") != "pantheon-bff-dev-login" or dev_login_forbidden_environment()
-                or claims.get("sub") != user_id or claims.get("tenant_id") != tenant_id):
+                or not claims.get("jti") or claims.get("sub") != user_id or claims.get("tenant_id") != tenant_id):
             return False
         profile = dev_login_identity_registry().get(claims.get("identity"))
         if (not profile or profile["subject"] != user_id or profile["tenant_id"] != tenant_id
@@ -2098,7 +2105,7 @@ def make_default_factor_entitlement() -> tuple[_Callable[..., _Any], _Callable[.
         # The existing scope hash versions the actual grant contents, including
         # changes under an already-issued token. Never hash profile credentials.
         return {"entitled": True, "issued": sorted(issued), "current": current,
-                "issuer": claims.get("iss"), "client": profile["client_id"]}
+                "issuer": claims.get("iss"), "client": profile["client_id"], "issuance": claims["jti"]}
 
     def scope(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
         from services.registry import factor_rule as fr
@@ -2116,9 +2123,9 @@ def make_default_factor_dataset_reader(
 
     def reader(*, tenant_id: str, user_id: str, dataset_ref: str, instrument: str,
                frequency: str, start: str, end: str, cutoff: str, warmup_bars: int,
-               limit: int) -> _Optional[_Dict[str, _Any]]:
+               limit: int, rule_inputs: _Any = None) -> _Optional[_Dict[str, _Any]]:
         if (not tenant_id or not user_id or not instrument.strip() or len(instrument) > 64
-                or dataset_ref != "tw_price_daily" or frequency != "1d"):
+                or dataset_ref not in _DAILY_FACTOR_DATASETS or frequency != "1d"):
             return None
         # The existing Source window bound includes history. Reject overflow
         # instead of returning a truncated window as a complete result.
@@ -2127,6 +2134,18 @@ def make_default_factor_dataset_reader(
                  "limit": min(limit, 504)}
         if not 0 <= warmup_bars < query["limit"]:
             return {"unavailable_reason": "WINDOW_TOO_LARGE"}
+        if not rule_inputs:
+            return {"unavailable_reason": "PIT_METADATA_REQUIRED"}
+        policies = {}
+        for item in rule_inputs:
+            name, field, lag = item["name"], item["field"], item["availability_lag_days"]
+            definition = fr.get_feature_definition(dataset_ref, field)
+            if (item["dataset"] != dataset_ref or field not in ("open", "high", "low", "close", "volume")
+                    or definition is None or name in policies):
+                return None
+            if type(lag) is not int or lag < definition.min_availability_lag_days:
+                return {"unavailable_reason": "PIT_VIOLATION"}
+            policies[name] = {"dataset": dataset_ref, "field": field, "availability_lag_days": lag}
         path = "/api/source-ingest/history/daily-bars?" + _urlencode(query)
         try:
             if fetch_json is not None:
@@ -2160,20 +2179,11 @@ def make_default_factor_dataset_reader(
         keys = ("dataset_version", "calendar_id", "calendar_version", "pit_policy_version", "unit", "adjustment")
         if any(not isinstance(body.get(k), str) or not body[k].strip() for k in keys):
             return None
-        fields = ("open", "high", "low", "close", "volume")
-        policies = {}
-        for field in fields:
-            definition = fr.get_feature_definition(dataset_ref, field)
-            if definition is None:
-                return {"unavailable_reason": "PIT_METADATA_REQUIRED"}
-            policies[field] = {"dataset": dataset_ref, "field": field,
-                               "lag_value": definition.min_availability_lag,
-                               "lag_unit": definition.availability_lag_unit}
         return {
             **{k: body[k] for k in keys},
             "timestamps": [bar["event_time"] for bar in bars],
             "available_at": [bar["available_time"] for bar in bars],
-            "inputs": {field: [bar[field] for bar in bars] for field in fields},
+            "inputs": {name: [bar[policy["field"]] for bar in bars] for name, policy in policies.items()},
             "input_lags": policies,
             "as_of": cutoff,
         }

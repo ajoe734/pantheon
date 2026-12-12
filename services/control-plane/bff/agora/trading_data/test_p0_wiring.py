@@ -406,7 +406,9 @@ def test_app_factory_defaults_are_real_governed_fail_closed_callbacks():
     import pytest
     with pytest.raises(Exception):
         kw["factor_rule_lookup"](tenant_id="t", user_id="u", rule_ref="r")
-    assert kw["factor_dataset_reader"](tenant_id="t", user_id="u", dataset_ref="tw_price_1d",
+    assert kw["factor_dataset_reader"](tenant_id="t", user_id="u", dataset_ref="tw_price_daily",
+                                       rule_inputs=[{"name": "close", "dataset": "tw_price_daily", "field": "close",
+                                                     "availability_lag_days": 0}],
                                        instrument="2330", frequency="1d", start=NOW, end=NOW,
                                        cutoff=NOW, warmup_bars=0, limit=1) is None
     assert kw["factor_entitlement_check"](tenant_id="t", user_id="u", dataset_ref="not-governed") is False
@@ -415,18 +417,21 @@ def test_app_factory_defaults_are_real_governed_fail_closed_callbacks():
 
 def test_default_rule_lookup_maps_registry_alpha_template_entry():
     from ...core.app_factory import make_default_factor_rule_lookup as mk
+    inputs = [{"name": "close", "field": "close", "dataset": "tw_price_daily", "availability_lag_days": 0}]
     entry = {"registry_id": "r1", "version": "1.0.0",
-             "metadata": {"alpha_template": {"expression": {"op": "x"}, "parameters": {"n": 3}}}}
+             "metadata": {"alpha_template": {"inputs": inputs, "expression": {"op": "x"}, "parameters": {"n": 3}}}}
     look = mk(lambda rid, tid: entry if rid == "r1" else {})
     assert look(tenant_id="t", user_id="u", rule_ref="r1") == {
-        "rule_version": "1.0.0", "expression": {"op": "x"}, "parameters": {"n": 3}}
+        "rule_version": "1.0.0", "inputs": inputs, "expression": {"op": "x"}, "parameters": {"n": 3}}
     assert look(tenant_id="t", user_id="u", rule_ref="nope") is None
 
 
 def test_default_dataset_reader_never_synthesises_from_bare_closes():
     from ...core.app_factory import make_default_factor_dataset_reader as mk
     query = dict(tenant_id="t", user_id="u", dataset_ref="tw_price_daily", instrument="2330",
-                 frequency="1d", start="2026-11-02T00:00:00Z", end=NOW, cutoff=NOW, warmup_bars=0, limit=1)
+                 frequency="1d", start="2026-11-02T00:00:00Z", end=NOW, cutoff=NOW, warmup_bars=0, limit=1,
+                 rule_inputs=[{"name": "close", "field": "close", "dataset": "tw_price_daily",
+                               "availability_lag_days": 0}])
     assert mk(lambda path: {"symbol": "2330", "closes": [1.0, 2.0]})(**query) is None
     assert mk(lambda path: {"factor_dataset": {"timestamps": [NOW]}})(**query) is None
     assert mk(lambda path: {"schema_version": "daily_bars.window.v1", "query": {}, "bars": []})(**query) is None
@@ -544,14 +549,18 @@ def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
     snapshot = LatestMarketSnapshot(symbol=symbol, observed_at="2026-11-06T07:00:00Z",
                                     points=tuple(_point(d, 10.5 + i) for i, d in enumerate(dates)))
     source, runtime = client(tmp_path, {symbol: snapshot})
+    from services.registry.alpha_template import load_library_templates, validate_alpha_template
+    template = next(t for t in load_library_templates() if t["template_id"] == "qlib_alpha158:MA5")
     case = _case()
+    template = validate_alpha_template(dict(template, template_id="local:MEAN3", name="Local mean",
+                                            expression=case["expression"], parameters=case["parameters"]))
     reads = []
 
     def local_http(url, *, auth_token, tenant_id, timeout=None):
         target = urlsplit(url)
         if target.hostname == "registry.test" and target.path == "/api/registry/entries/r1":
             return {"entry": {"registry_id": "r1", "version": "1.0.0", "metadata": {
-                "alpha_template": {"expression": case["expression"], "parameters": case["parameters"]}}}}
+                "alpha_template": template}}}
         assert target.hostname == "source.test"
         response = source.get(target.path + "?" + target.query, headers={
             "Authorization": "Bearer " + auth_token, "X-Tenant-Id": tenant_id})
@@ -579,7 +588,7 @@ def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
     bff = TestClient(app)
     window = {"start": "2026-11-04T05:30:00Z", "end": "2026-11-06T00:00:00Z"}
     body = _factor_body(case, cutoff="2026-11-06T01:00:00Z", window=window,
-                        dataset_ref="tw_price_daily", instrument=symbol)
+                        dataset_ref="tw_price_volume", instrument=symbol)
 
     def query(headers=operator, request=body):
         response = bff.post(URL, headers=headers, json=request)
@@ -595,7 +604,7 @@ def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
 
     path, params, payload = reads[0]
     assert path == "/api/source-ingest/history/daily-bars"
-    assert params == {"dataset_ref": "tw_price_daily", "symbol": symbol, "frequency": "1d",
+    assert params == {"dataset_ref": "tw_price_volume", "symbol": symbol, "frequency": "1d",
                       **window, "cutoff": body["cutoff"], "warmup_bars": "2", "limit": "504"}
     assert [b["event_time"][:10] for b in payload["bars"]] == dates[:4]
     assert first["data"]["dataset_version"] == payload["dataset_version"]
@@ -605,7 +614,11 @@ def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
     adapter = adapters[0]
     assert query() == first
     assert adapter.cache_stats()["hits"] == 1
-    assert query(headers("viewer"))["status"] == "denied"
+    viewer = headers("viewer")
+    assert query(viewer)["status"] == "denied"
+    assert source.get(path, params=params, headers=viewer).status_code == 403
+    assert source.get(path, params={**params, "limit": 505}, headers=operator).status_code == 422
+    assert source.get(path, params={**params, "frequency": "1m"}, headers=operator).status_code == 422
     assert bff.post(URL, headers={**operator, "X-Tenant-Id": "tenant-b"}, json=body).status_code == 403
     assert len(reads) == 2
 
@@ -629,8 +642,31 @@ def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
     assert query(without_factor)["status"] == "denied"
     assert query()["status"] == "ok"
 
+    # The rule digest covers AST and parameters only. A stricter saved input
+    # lag must invalidate the warm result even under that same digest.
+    template["inputs"][0]["availability_lag_days"] = 1
+    delayed = query()
+    assert [p["validity_reason"] for p in delayed["data"]["points"]] == ["not_yet_available"] * 2
+    assert delayed["lineage"] != first["lineage"]
+    template["inputs"][0]["availability_lag_days"] = 0
+    mismatched = query(request={**body, "query": {**body["query"], "dataset_ref": "tw_price_daily"}})
+    assert mismatched["unavailable_reason"] == "DATASET_UNAVAILABLE"
     missing = query(request={**body, "query": {**body["query"], "instrument": "9999"}})
     assert missing["unavailable_reason"] == "DATA_MISSING" and not missing["data"]
+
+    original_read = runtime._min_closes_reader.read_daily_window
+
+    def revoke_during_read(*args, **kwargs):
+        result = original_read(*args, **kwargs)
+        monkeypatch.setenv(override, "")
+        return result
+
+    monkeypatch.setattr(runtime._min_closes_reader, "read_daily_window", revoke_during_read)
+    assert query()["status"] == "denied"
+    assert adapter.cache_stats()["entries"] == 0
+    monkeypatch.delenv(override)
+    monkeypatch.setattr(runtime._min_closes_reader, "read_daily_window", original_read)
+    assert query()["status"] == "ok"
 
     def outage(*args, **kwargs):
         raise OSError("store offline")
