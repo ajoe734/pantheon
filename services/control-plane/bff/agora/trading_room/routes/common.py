@@ -1038,6 +1038,10 @@ def _validate_widget_runtime_fields(
             errors.append(f"{path}: vega_lite widget requires exact vega pins")
 
     chart = widget.get("chartSpec")
+    if isinstance(chart, dict):
+        for _key in ("spec_version", "version"):
+            if _key in chart and chart[_key] is not None and str(chart[_key]) not in ("1.0", "2.0", "2.1"):
+                errors.append(f"{path}.chartSpec.{_key} is unsupported")
     if isinstance(chart, dict) and chart.get("spec_version") in ("2.0", "2.1"):
         errors.extend(
             f"{path}.chartSpec: {e['message']}"

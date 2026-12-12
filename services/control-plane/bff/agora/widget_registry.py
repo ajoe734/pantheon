@@ -709,6 +709,18 @@ def validate_widget_spec_v21(widget: Any, *, spec_version: str = "2.1") -> dict:
         errors.append(_err("ADAPTER_NOT_ALLOWED", "renderer_adapter", f"adapter '{adapter}' not allowed; allowed: {adapters}"))
     if adapter == "vega_lite" and "vega" not in pins:
         errors.append(_err("PIN_MISMATCH", "dependency_pins.vega", "vega_lite adapter requires dependency_pins.vega"))
+    if spec_version == "2.2":
+        vega = pins.get("vega")
+        if adapter == "vega_lite" or vega is not None:
+            keys = ("vega_lite", "vega", "vega_interpreter")
+            if adapter != "vega_lite":
+                errors.append(_err("PIN_MISMATCH", "dependency_pins.vega", "vega pins require renderer_adapter 'vega_lite'"))
+            if vega is not None and (
+                not isinstance(vega, dict)
+                or set(vega) != set(keys)
+                or not all(isinstance(vega[k], str) and re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", vega[k]) for k in keys)
+            ):
+                errors.append(_err("PIN_MISMATCH", "dependency_pins.vega", "vega pins must be exact versions for vega_lite, vega and vega_interpreter"))
 
     desc = entry.get("plugin")
     if mode == "plugin":

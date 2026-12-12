@@ -454,3 +454,22 @@ def test_widget22_negatives_refused():
     assert "RENDERER_MISMATCH" in bad(lambda w: w.update(render_mode="builtin"))
     assert "SCHEMA_INVALID" in bad(lambda w: w.update(renderer_adapter="recharts"))
     assert bad(lambda w: w.update(query={"filters": {}, "limit": 10}))  # 2.0 query shape is not a Data V2 query
+
+
+def test_widget22_vega_pins_must_be_exact_and_match_adapter():
+    good = {"vega_lite": "5.21.0", "vega": "5.30.0", "vega_interpreter": "1.1.1"}
+
+    def run(adapter, vega):
+        w = _widget22("widget_registry.v4")
+        w["renderer_adapter"] = adapter
+        if vega is not None:
+            w["dependency_pins"]["vega"] = vega
+        return wr.validate_widget_spec_any(w)
+
+    assert run("vega_lite", good)["valid"], run("vega_lite", good)["errors"]
+    for bad in ({**good, "vega_lite": "latest"}, {**good, "vega_lite": "*"}, {**good, "vega_lite": "5.*"},
+                {"vega_lite": "5.21.0", "vega": "5.30.0"}, "5.21.0"):
+        res = run("vega_lite", bad)
+        assert not res["valid"], bad  # refused by schema or by the exact-pin dispatch check
+    res = run("echarts", good)  # Vega pins under a non-Vega adapter
+    assert not res["valid"] and "PIN_MISMATCH" in codes(res)

@@ -558,3 +558,12 @@ def test_widget22_negative_controls_are_refused_and_legacy_lock_unchanged():
     assert legacy.status_code == 201, legacy.text
     definition = legacy.json()["data"]["release"]["dependencyLock"]["widget_definitions"][0]
     assert definition["widget_spec_version"] == "2.0" and definition["chart_spec_version"] == "2.1"
+
+
+def test_unsupported_explicit_chart_spec_version_refused_before_lock():
+    client = _client()
+    for bad in ("latest", "*", "9.9"):
+        for payload in (_vega_widget(), _widget22()):
+            payload["chartSpec"]["spec_version"] = bad
+            r = _create(client, payload)
+            assert r.status_code == 422, (bad, r.text)
