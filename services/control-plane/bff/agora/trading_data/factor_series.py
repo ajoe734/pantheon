@@ -353,6 +353,7 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         tenant_id: str,
         user_id: str,
         dataset_ref: str,
+        cancel_token: Optional[CancellationToken] = None,
     ) -> None:
         if self._ttl <= 0 or response.status != WidgetDataStatus.OK.value:
             return
@@ -362,6 +363,9 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         now = self._clock()
         tag = (tenant_id, user_id, dataset_ref)
         with self._lock:
+            # Sizing and the lock wait can outlast the request; publish only if still live.
+            if cancel_token is not None and cancel_token.cancelled:
+                return
             # Prune expired entries first
             for k in [k for k, e in self._cache.items() if now - e.stored_at >= self._ttl]:
                 old = self._cache.pop(k)
@@ -869,13 +873,14 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
             },
         )
 
-        if explicit_cutoff and (cancel_token is None or not cancel_token.cancelled):
+        if explicit_cutoff:
             self._cache_put(
                 ckey,
                 resp,
                 tenant_id=request.tenant_id,
                 user_id=request.user_id,
                 dataset_ref=p.dataset_ref,
+                cancel_token=cancel_token,
             )
         return resp
 

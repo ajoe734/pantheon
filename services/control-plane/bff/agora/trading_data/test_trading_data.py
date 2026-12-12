@@ -468,3 +468,75 @@ def test_v2_http_cancel_before_executor_registration_does_not_wedge(window, mode
     finally:
         release.set()
         adapter.close()
+
+
+@pytest.mark.parametrize("mode", ["none", "task_cancel", "client_disconnect"])
+def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatch):
+    """Cancel after ``_cache_put`` sized the response, while it is entering the cache lock."""
+    from . import router
+    from .models import WidgetDataQueryResponse
+    from .test_factor_series import Data, Rules
+    case = _case()
+    app, svc = _asgi_app(Rules(case), Data())
+    adapter = svc.registry.get("factor_series")
+    body = _factor_body(case, cutoff="2026-11-13T00:00:00+00:00")
+    tokens = []
+    sized, waiting, resume = threading.Event(), threading.Event(), threading.Event()
+    lock = adapter._lock
+
+    class Gate:
+        def __enter__(self):
+            if sized.is_set():  # only the publication acquire follows sizing
+                waiting.set()
+                resume.wait(10)
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    class Token(router._RequestCancellationToken):
+        def __init__(self):
+            super().__init__()
+            tokens.append(self)
+
+    dump = WidgetDataQueryResponse.model_dump_json
+
+    def signalling_dump(self, *a, **kw):
+        sized.set()
+        return dump(self, *a, **kw)
+
+    monkeypatch.setattr(adapter, "_lock", Gate())
+    monkeypatch.setattr(router, "_RequestCancellationToken", Token)
+    monkeypatch.setattr(WidgetDataQueryResponse, "model_dump_json", signalling_dump)
+
+    async def run():
+        disc = asyncio.Event()
+        try:
+            task = asyncio.ensure_future(_asgi_post(app, body, disconnect=disc))
+            await _wait_for(waiting.is_set)
+            if mode == "task_cancel":
+                task.cancel()
+            elif mode == "client_disconnect":
+                disc.set()
+            if mode != "none":
+                await _wait_for(lambda: tokens[0].cancelled)
+            assert len(adapter._cache) == 0
+        finally:
+            resume.set()
+        if mode == "task_cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        assert _no_leaked_tasks() == []
+        expected = 1 if mode == "none" else 0
+        assert len(adapter._cache) == expected and (adapter._cache_bytes > 0) == bool(expected)
+        hits = adapter._cache_hits
+        st, d = await _asgi_post(app, body)
+        assert st == 200 and d["data"]["status"] == "ok", d
+        assert adapter._cache_hits == hits + expected and len(adapter._cache) == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        adapter.close()
