@@ -262,23 +262,27 @@ to its Compose default and the 12-11 paper risk renewals stopped. The restore no
 * **Readback** compares the env hash of every service with its baseline hash. A mismatch fails as "stack is
   mixed" naming the service and, from the captured file, only the differing key NAMES (`env_keys` in the failure
   record); never a value.
-* **Cleanup.** The override file (0600, in a private `.restore-*` stage) is removed in a `finally` after success,
-  failure and timeout; a killed runner's stage is swept by the next capture. The env file is kept until the switch
-  ends because compensation may run in the `deploy-dev` job or in `coordinate-dev-release`: the workflow step
-  `restore_env_cleanup` runs `remove_restore_env` over SSH at the end of `deploy-dev` (only when no switch job
-  follows) and at the end of `coordinate-dev-release` (`always()`, also when verification and compensation were
-  skipped). It deletes the file only if its recorded run id, attempt and candidate id are this run's; another
-  run's file is left alone ("foreign"). A failed removal is a loud error but does not change the release
-  outcome; the file then stays 0600 until the next capture overwrites it.
+* **Cleanup.** Compose reads the 0600 override at `release-artifacts/images/.restore-*/images.json`.
+  The driver unlinks it in a `finally` after success, failure or timeout. If the process dies, the matching
+  switch cleanup or the next capture sweeps the stage and any `release-artifacts/.restoreenv-tmp-*` partials.
+  The workflow keeps the capture for compensation until the switch ends. The `restore_env_cleanup` step
+  runs at the end of `deploy-dev` if no switch job follows, otherwise in `coordinate-dev-release` even if
+  verification and compensation were skipped. The writer and both sweeps take an exclusive lock on the
+  private artifact directory. Switch cleanup holds it from the identity check through unlink, so a new
+  capture cannot replace the file in between. A different run, attempt or candidate returns `foreign` and
+  leaves both the capture and its stages intact. A cleanup error is reported and leaves the release outcome
+  unchanged. The next capture replaces any surviving file.
 * **Removed.** `STACK_ENV_KEYS`, the `CONTROL_POSTURE` env name lists (scheduler, source-ingest API, paper
   producer, dev paper principal issuer) and the interim `prepare_dev_restore_runtime_env` /
   `issue_dev_paper_principals.py --output-runtime-env` broker env reload. The restart policy of those four
   services is not env, so it stays recorded as `restart`.
-* **Token lifetime.** The issuer's JWTs are valid 24 h (`TTL_SECONDS`) and re-issued hourly into files; an env
-  copy is never applied after 20 h, which `test_env_copy_never_outlives_the_issuer_token_lifetime` ties to those
-  constants. `EVOLUTION_AUTH_TOKEN`, `CONSULTATION_SERVICE_TOKEN` and `CONSULTATION_API_TOKEN` are static values
-  passed through from the deploy environment (no expiry claim). See the task evidence for the list of services
-  that read a token only from env.
+* **Token lifetime.** The 20 h limit measures elapsed time since capture. A JWT in the environment
+  can already be expired when captured. The dev issuer signs JWTs for 24 h and refreshes mounted copies
+  hourly. For enrollment, `operator-bff` reads the configured proposer token file first and fails closed
+  if it is unavailable. With no file configured it uses the inline value, which restore preserves exactly.
+  The issuer passes through `EVOLUTION_AUTH_TOKEN`, `CONSULTATION_SERVICE_TOKEN` and `CONSULTATION_API_TOKEN`.
+  Their shared-secret checks have no JWT lifetime. Rotation can invalidate them. The evidence lists the
+  environment readers and file-aware paths. Hash equality establishes configuration fidelity only.
 * **Budget.** One file, about 104 KB raw / about 125 KB as the file on hosted dev, cap 512 KiB, no growth per
   day (`storage-manifest.json` `runtime_budgets`, `release-artifacts/restore-env.json`).
 * **Acceptance** is hosted and separate: at the next natural restore every restored service env hash equals its

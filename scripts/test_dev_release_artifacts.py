@@ -2582,10 +2582,10 @@ def test_env_file_exactly_at_the_age_limit_is_still_accepted(tmp_path):
     assert artifacts.load_restore_env(root, now=1_000_000 + artifacts.RESTORE_ENV_MAX_AGE_SECONDS) == {"svc": {"K": "v"}}
 
 
-def test_env_copy_never_outlives_the_issuer_token_lifetime():
-    """AC6: JWT principals the issuer mints are valid 24 h and refreshed hourly into files; a restore
-    never relies on an env copy older than that lifetime minus the refresh margin."""
+def test_capture_age_budget_covers_compensation_within_one_issuer_period():
+    """Compare budgets only. A captured token can predate the capture by any interval."""
     from scripts import issue_dev_paper_principals as issuer
+    assert artifacts.RESTORE_ENV_MAX_AGE_SECONDS == 20 * 3600
     assert artifacts.RESTORE_ENV_MAX_AGE_SECONDS + 2 * issuer.REFRESH_SECONDS <= issuer.TTL_SECONDS
     assert artifacts.RESTORE_ENV_MAX_AGE_SECONDS > 6 * 3600 + 3900   # the deploy job budget plus a compensation lease wait
 

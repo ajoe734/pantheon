@@ -90,6 +90,50 @@ def test_real_verifier_rejects_wrong_or_expired_token(overrides):
         verify(token, **overrides)
 
 
+def test_fresh_capture_keeps_expired_proposer_jwt_but_configured_file_takes_precedence(tmp_path):
+    from scripts import dev_release_artifacts as artifacts
+    from services.service_token_file import configured_service_token
+
+    variable = "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN"
+    capture = NOW + 25 * 3600
+    old = issue_environment(configured(), now=NOW)
+    fresh = issue_environment(configured(), now=capture)
+    assert verify(old[variable])["exp"] == NOW + 24 * 3600
+    with pytest.raises(AuthError):
+        verify(old[variable], now=capture + 5)
+    token_file = tmp_path / variable
+    token_file.write_text(fresh[variable])
+    token_file.chmod(0o600)
+    env = {"operator-bff": {
+        "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID": old["PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID"],
+        variable: old[variable], variable + "_FILE": str(token_file),
+        "GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED": "true",
+    }}
+    artifacts.write_restore_env(tmp_path, env, now=capture,
+                                identity={"run_id": "26001", "attempt": "1", "candidate_id": "c" * 64})
+    loaded = artifacts.load_restore_env(tmp_path, now=capture + 5)
+    assert loaded == env
+    selected = configured_service_token(variable, loaded["operator-bff"])
+    assert selected == fresh[variable]
+    assert verify(selected, now=capture + 5)["iat"] == capture
+    token_file.unlink()
+    with pytest.raises(RuntimeError):
+        configured_service_token(variable, loaded["operator-bff"])
+    assert configured_service_token(variable, {variable: old[variable]}) == old[variable]
+
+
+def test_evolution_and_consultation_tokens_are_passed_through_across_jwt_renewal():
+    tokens = {"EVOLUTION_AUTH_TOKEN": "fixture-evolution", "CONSULTATION_SERVICE_TOKEN": "fixture-service",
+              "CONSULTATION_API_TOKEN": "fixture-api"}
+    for issued in (NOW, NOW + TTL_SECONDS + issuer.REFRESH_SECONDS):
+        values = issue_environment({**configured(), **tokens}, now=issued)
+        assert {key: values[key] for key in tokens} == tokens
+        assert not any(key in names for names in CONSUMER_FILES.values() for key in tokens)
+        fallback = issue_environment({**configured(), "CONSULTATION_SERVICE_TOKEN": tokens["CONSULTATION_SERVICE_TOKEN"]},
+                                     now=issued)
+        assert fallback["CONSULTATION_API_TOKEN"] == tokens["CONSULTATION_SERVICE_TOKEN"]
+
+
 @pytest.mark.parametrize("variable", READERS)
 def test_readers_do_not_have_product_write_roles(variable):
     token = issue_environment(configured())[variable]

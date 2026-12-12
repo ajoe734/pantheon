@@ -747,9 +747,8 @@ RELEASE_ARTIFACT_ROOT = Path("/home/chloe_ong_dev_cctech_support_com/pantheon-ci
 # Hosted measurement 2026-12-10: 58 containers, 103626 bytes of raw Config.Env (~104 KB;
 # about 125 KB as the JSON file). The cap leaves room for growth and stays bounded.
 RESTORE_ENV_MAX_BYTES = 512 * 1024
-# The dev paper principal issuer mints JWTs valid for 24 h (scripts/issue_dev_paper_principals.py
-# TTL_SECONDS) and re-issues the file copies hourly. An env copy older than this is never
-# applied, so no restore relies on an env token past its lifetime.
+# Limit the age of the capture. A credential may already have expired at capture
+# time. Its consumer remains responsible for file refresh and authentication.
 RESTORE_ENV_MAX_AGE_SECONDS = 20 * 3600
 RESTORE_IDENTITY_KEYS = ("run_id", "attempt", "candidate_id")
 ENV_KEYS_PER_SERVICE = 64
@@ -1421,8 +1420,7 @@ def _read_restore_env(path: Path, *, private: bool) -> dict:
 
 
 def load_restore_env(root: Path, *, now: float | None = None) -> dict[str, dict[str, str]]:
-    """Whole env of every captured service. Refused when unsafe, malformed or older than the
-    token lifetime guard (RESTORE_ENV_MAX_AGE_SECONDS). The baseline hashes then bind it exactly."""
+    """Check file safety, schema and capture age. Preserve even stale values for hash readback."""
     root = _directory(root, private=True)
     document = _read_restore_env(root / RESTORE_ENV_NAME, private=True)
     age = (time.time() if now is None else now) - document["captured_at_epoch"]

@@ -89,7 +89,9 @@ not list `scripts/`, so this entry is registered by hand). Count: exactly 1 (cap
 104 KB of raw `Config.Env` on hosted dev (58 containers, 103626 bytes measured 2026-12-10), about 125 KB as the
 file, hard cap 512 KiB. Growth per day: 0 (each capture replaces the file whole). Mode 0600 in the owner-private
 artifact root; never uploaded, printed or logged. Cleanup: removed by the workflow when the switch ends, only if
-the recorded run, attempt and candidate are this run's; a dead runner leaves it for the next capture to overwrite.
+the recorded run, attempt and candidate match. Cleanup and publication lock the same directory without a lock file.
+Matching cleanup and the next capture sweep interrupted `images/.restore-*` stages and `.restoreenv-tmp-*` files.
+Each capture replaces any surviving environment file.
 Details: `docs/deployment/dev-exact-artifact-rollback.md` "Whole container env".
 
 ## Bounded in-memory runtime caches (0 persistent writers)

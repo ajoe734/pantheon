@@ -8235,11 +8235,11 @@
    "register_class": "RC1",
    "writer": "scripts/dev_release_artifact_driver.py capture calls scripts/dev_release_artifacts.py write_restore_env: a private mkstemp file (0600) in the owner-private release-artifacts root, fsynced and renamed over the one fixed path; no new scheduler, timer or recurring writer. Also read by load_restore_env during a baseline whole-stack restore and deleted by remove_restore_env (nonprod-deploy.yml step restore_env_cleanup)",
    "cadence": "one write per Dev Root capture (a handful per day at most); read only by whole-stack compensation of the same run; 0 writes on verify, restore, restore-final or bff-only runs without a capture",
-   "count_at_hosted_scale": "exactly 1 file at the fixed path release-artifacts/restore-env.json; at most one transient .restoreenv-tmp-* sibling during the rename and one .restore-* override stage during a restore, both swept by the next capture",
+   "count_at_hosted_scale": "exactly 1 file at the fixed path release-artifacts/restore-env.json; at most one transient .restoreenv-tmp-* sibling during the rename and one images/.restore-* override stage during a restore, both swept by matching switch cleanup or the next capture",
    "size": "about 104 KB of raw Config.Env (58 containers, 103626 bytes measured on hosted dev 2026-12-10) = about 125 KB as the JSON file; hard cap 512 KiB, enforced when writing and when reading",
    "growth_per_day": "0 net bytes and 0 net files: every capture replaces the previous file whole, nothing is appended or kept per run",
    "cap": "one file; RESTORE_ENV_MAX_BYTES = 512 * 1024; at most 128 services (STACK_MAX_SERVICES)",
-   "cleanup": "deploy-dev job (when no switch job follows) and coordinate-dev-release job (always, at the end of the switch) run remove_restore_env, which deletes the file only when its recorded run id, attempt and candidate id are this run's, and sweeps the override stage; the override file inside .restore-* is removed in a finally on success, failure and timeout; a dead runner leaves the file for the next capture to overwrite and sweep",
+   "cleanup": "deploy-dev job (when no switch job follows) and coordinate-dev-release job (always, at the end of the switch) run remove_restore_env, which deletes the file only when its recorded run id, attempt and candidate id are this run's, and sweeps the override stage under the same exclusive directory lock as publication. The override file inside images/.restore-* is removed in a finally on success, failure and timeout; a dead runner leaves the file for the next capture to overwrite and sweep",
    "readers": [
     "scripts/dev_release_artifact_driver.py restore (whole-stack scope only)",
     "scripts/dev_release_artifacts.py load_restore_env / remove_restore_env"
