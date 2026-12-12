@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="8" skipped="0" tests="19" time="0.755" timestamp="2026-12-08T21:29:09.866101+08:00" hostname="966837936ca0"><testcase classname="audit4_evidence.data.test_factor_latest" name="test_legitimate_zero_remains_zero" time="0.037" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_nullable_inputs_are_null_without_http_500" time="0.009" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_zero_and_near_zero_denominators_now_return_null[0]" time="0.009" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_zero_and_near_zero_denominators_now_return_null[1e-15]" time="0.008" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_missing_interior_bar_joins_by_timestamp" time="0.009" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_ambiguous_input_axis_is_rejected" time="0.008" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_missing_pit_metadata_is_rejected" time="0.008" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_later_available_value_cannot_appear_on_earlier_bar" time="0.008"><failure message="AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}&#10;assert ('ok' == 'unavailable'&#10;  &#10;  - unavailable&#10;  + ok or False)&#10; +  where False = all(&lt;generator object test_later_available_value_cannot_appear_on_earlier_bar.&lt;locals&gt;.&lt;genexpr&gt; at 0x7efdbfab6b50&gt;)">../audit4_evidence/data/test_factor_latest.py:151: in test_later_available_value_cannot_appear_on_earlier_bar
+    assert result['status'] == 'unavailable' or all(v is None for v in values(result)[:3]), result
+E   AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert ('ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok or False)
+E    +  where False = all(&lt;generator object test_later_available_value_cannot_appear_on_earlier_bar.&lt;locals&gt;.&lt;genexpr&gt; at 0x7efdbfab6b50&gt;)</failure></testcase><testcase classname="audit4_evidence.data.test_factor_latest" name="test_governed_lag_metadata_is_not_silently_ignored" time="0.009"><failure message="AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}&#10;assert ('ok' == 'unavailable'&#10;  &#10;  - unavailable&#10;  + ok or 1.0 is None)">../audit4_evidence/data/test_factor_latest.py:157: in test_governed_lag_metadata_is_not_silently_ignored
+    assert result['status'] == 'unavailable' or values(result)[0] is None, result
+E   AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert ('ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok or 1.0 is None)</failure></testcase><testcase classname="audit4_evidence.data.test_factor_latest" name="test_initial_entitlement_denial_fails_closed" time="0.010" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_entitlement_revoke_is_checked_before_cache_hit" time="0.014"><failure message="AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}&#10;assert 'ok' == 'unavailable'&#10;  &#10;  - unavailable&#10;  + ok">../audit4_evidence/data/test_factor_latest.py:178: in test_entitlement_revoke_is_checked_before_cache_hit
+    assert revoked['status'] == 'unavailable', revoked
+E   AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert 'ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok</failure></testcase><testcase classname="audit4_evidence.data.test_factor_latest" name="test_arithmetic_null_has_reason_and_is_not_warmup" time="0.009"><failure message="AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}&#10;assert 4 == 0">../audit4_evidence/data/test_factor_latest.py:184: in test_arithmetic_null_has_reason_and_is_not_warmup
+    assert result['data']['warmup_count'] == 0, result
+E   AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert 4 == 0</failure></testcase><testcase classname="audit4_evidence.data.test_factor_latest" name="test_series_response_pins_evaluator_semantics" time="0.009"><failure message="AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}&#10;assert None == 'factor_rule_eval.v2'&#10; +  where None = &lt;built-in method get of dict object at 0x7efdbe9b75c0&gt;('evaluator_semantics_version')&#10;[+1 more line; full report in element text]">../audit4_evidence/data/test_factor_latest.py:191: in test_series_response_pins_evaluator_semantics
+    assert result['data'].get('evaluator_semantics_version') == 'factor_rule_eval.v2', result
+E   AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert None == 'factor_rule_eval.v2'
+E    +  where None = &lt;built-in method get of dict object at 0x7efdbe9b75c0&gt;('evaluator_semantics_version')
+E    +    where &lt;built-in method get of dict object at 0x7efdbe9b75c0&gt; = {'rule_ref': 'recorded-rule', 'rule_version': 'recorded-rule-v1', 'rule_digest': '2ef4b700100ea5b0864d2fc3af3c051002e8bbd4324c00453c522e0c828c8551', 'dataset_ref': 'recorded-dataset', ...}.get</failure></testcase><testcase classname="audit4_evidence.data.test_factor_latest" name="test_undefined_statistics_are_null_not_fake_zero[ts_corr]" time="0.008"><failure message="AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}&#10;assert [None, 0.0, 0.0, 0.0] == [None, None, None, None]&#10;  &#10;  At index 1 diff: 0.0 != None&#10;  Use -v to get more diff">../audit4_evidence/data/test_factor_latest.py:200: in test_undefined_statistics_are_null_not_fake_zero
+    assert values(result) == [None] * 4, result
+E   AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert [None, 0.0, 0.0, 0.0] == [None, None, None, None]
+E     
+E     At index 1 diff: 0.0 != None
+E     Use -v to get more diff</failure></testcase><testcase classname="audit4_evidence.data.test_factor_latest" name="test_undefined_statistics_are_null_not_fake_zero[ts_rsquare]" time="0.008"><failure message="AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}&#10;assert [None, 0.0, 0.0, 0.0] == [None, None, None, None]&#10;  &#10;  At index 1 diff: 0.0 != None&#10;  Use -v to get more diff">../audit4_evidence/data/test_factor_latest.py:200: in test_undefined_statistics_are_null_not_fake_zero
+    assert values(result) == [None] * 4, result
+E   AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert [None, 0.0, 0.0, 0.0] == [None, None, None, None]
+E     
+E     At index 1 diff: 0.0 != None
+E     Use -v to get more diff</failure></testcase><testcase classname="audit4_evidence.data.test_factor_latest" name="test_pct_change_warmup_excludes_denominator_null" time="0.008"><failure message="AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}&#10;assert 2 == 1">../audit4_evidence/data/test_factor_latest.py:206: in test_pct_change_warmup_excludes_denominator_null
+    assert result['data']['warmup_count'] == 1, result
+E   AssertionError: {'widget_type': 'factor_series', 'status': 'ok', 'source': 'agora.factor.series', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert 2 == 1</failure></testcase><testcase classname="audit4_evidence.data.test_factor_latest" name="test_cost_cap_rejects_expensive_admitted_ast" time="0.008" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_rate_limit_bounds_cold_requests" time="0.013" /><testcase classname="audit4_evidence.data.test_factor_latest" name="test_unversioned_rule_digest_does_not_separate_changed_chart_semantics" time="0.000" /></testsuite></testsuites>

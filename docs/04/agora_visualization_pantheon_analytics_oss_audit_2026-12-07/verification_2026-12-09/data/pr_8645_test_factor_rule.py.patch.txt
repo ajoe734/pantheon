@@ -1,0 +1,108 @@
+@@ -849,3 +849,107 @@ def test_trailing_bars_required_bounds_every_operator_exactly():
+     assert checked >= 30
+     assert fr.trailing_bars_required({"op": "mystery", "args": []}, parameters) is None
+     assert fr.trailing_bars_required({"ref": "signal"}, parameters) is None
++
++
++def test_evaluator_semantics_version_pinning_and_constant_corr_rsquare() -> None:
++    from services.registry import factor_rule as fr
++
++    const_env = {"a": [5.0, 5.0, 5.0], "b": [1.0, 2.0, 3.0]}
++    corr_node = {"op": "ts_corr", "args": [{"ref": "a"}, {"ref": "b"}, {"const_param": "w"}]}
++    rsq_node = {"op": "ts_rsquare", "args": [{"ref": "a"}, {"const_param": "w"}]}
++
++    # Explicitly pinned v1 preserves legacy scalar 0.0 compatibility.
++    assert evaluate_factor_expression(
++        corr_node, const_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V1
++    ) == 0.0
++    assert evaluate_factor_expression(
++        rsq_node, const_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V1
++    ) == 0.0
++    # Default scalar path remains pinned to v1.
++    assert evaluate_factor_expression(corr_node, const_env, {"w": 3}) == 0.0
++    assert evaluate_factor_expression(rsq_node, const_env, {"w": 3}) == 0.0
++
++    # Under v2, undefined constant-series ts_corr and ts_rsquare are null (zero_variance), not 0.0.
++    with pytest.raises(FactorRuleValidationError, match="zero_variance"):
++        evaluate_factor_expression(
++            corr_node, const_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
++        )
++    with pytest.raises(FactorRuleValidationError, match="zero_variance"):
++        evaluate_factor_expression(
++            rsq_node, const_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
++        )
++
++    # Legitimate zeros remain 0.0 under v2 as well as v1.
++    zero_corr_env = {"a": [1.0, 2.0, 3.0], "b": [1.0, 3.0, 1.0]}
++    assert evaluate_factor_expression(
++        corr_node, zero_corr_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
++    ) == pytest.approx(0.0, abs=1e-12)
++    assert evaluate_factor_expression(
++        rsq_node, {"a": [1.0, 3.0, 1.0]}, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
++    ) == pytest.approx(0.0, abs=1e-12)
++
++    # Nullable input raises controlled FactorRuleValidationError (never TypeError).
++    with pytest.raises(FactorRuleValidationError, match="missing_input"):
++        evaluate_factor_expression(
++            {"ref": "a"}, {"a": [1.0, None]}, {}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
++        )
++
++    # Unknown version fails closed everywhere.
++    with pytest.raises(FactorRuleValidationError) as exc_info:
++        evaluate_factor_expression(
++            {"ref": "a"}, const_env, {}, evaluator_semantics_version="factor_rule_eval.v0"
++        )
++    assert exc_info.value.code == "EVALUATOR_VERSION_UNSUPPORTED"
++
++
++def test_evaluate_factor_rule_view_explicit_v1_vs_v2_semantics() -> None:
++    from services.registry import factor_rule as fr
++
++    artifact = _sample_factor_rule_artifact()
++    # Constant revenue series triggers zero-variance ts_zscore on signal.
++    const_obs = [
++        {"event_time": "2026-01-31", "available_time": "2026-02-10T09:00:00Z", "value": 10.0},
++        {"event_time": "2026-02-28", "available_time": "2026-03-10T09:00:00Z", "value": 10.0},
++        {"event_time": "2026-03-31", "available_time": "2026-04-10T09:00:00Z", "value": 10.0},
++        {"event_time": "2026-04-30", "available_time": "2026-05-10T09:00:00Z", "value": 10.0},
++    ]
++    # v1 (default) retains legacy 0.0 z-score -> HOLD.
++    view_v1 = evaluate_factor_rule_view(
++        artifact,
++        [100.0] * 4,
++        features={"rev_yoy": const_obs},
++        decision_time="2026-05-15T13:30:00Z",
++        evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V1,
++    )
++    assert view_v1["signal"] == 0.0 and view_v1["action"] == "HOLD"
++
++    # v2 rejects undefined zero-variance signal rather than emitting fake 0.0.
++    with pytest.raises(FactorRuleValidationError, match="sufficient point-in-time history"):
++        evaluate_factor_rule_view(
++            artifact,
++            [100.0] * 4,
++            features={"rev_yoy": const_obs},
++            decision_time="2026-05-15T13:30:00Z",
++            evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2,
++        )
++
++
++def test_validity_reason_enum_and_warmup_count_helper() -> None:
++    from services.registry import factor_rule as fr
++
++    assert set(fr.VALIDITY_REASON_CATEGORY.keys()) == set(fr.VALIDITY_REASONS)
++    assert set(fr.VALIDITY_REASON_CATEGORY.values()) == {
++        "ok",
++        "warmup",
++        "missing_input",
++        "pit_unavailable",
++        "arithmetic_undefined",
++    }
++    pts = (
++        fr.FactorSeriesPoint("2026-11-02T05:30:00Z", None, fr.VALIDITY_REASON_INSUFFICIENT_HISTORY),
++        fr.FactorSeriesPoint("2026-11-03T05:30:00Z", None, fr.VALIDITY_REASON_ZERO_DENOMINATOR),
++        fr.FactorSeriesPoint("2026-11-04T05:30:00Z", 1.0, None),
++        fr.FactorSeriesPoint("2026-11-05T05:30:00Z", 1.0, None),
++    )
++    assert fr.compute_warmup_count(pts) == 1
++    assert fr.compute_warmup_count(pts[1:]) == 0

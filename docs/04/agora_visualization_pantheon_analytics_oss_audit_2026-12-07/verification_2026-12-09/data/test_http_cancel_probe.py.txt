@@ -1,0 +1,137 @@
+"""Local ASGI cancellation boundary audit, synthetic provider, real Factor process.
+
+No hosted socket, server, production data or implementation changes. C01 is the
+positive control already supported by the adapter API. C02 asks whether the
+actual Data V2 HTTP route propagates request cancellation to that same API.
+"""
+from __future__ import annotations
+import asyncio
+import importlib
+import json
+from pathlib import Path
+import threading
+
+from fastapi import FastAPI, HTTPException
+import pytest
+
+pfx = "services.control_plane.bff.agora.trading_data."
+fxt = importlib.import_module(pfx + "test_factor_series")
+service_mod = importlib.import_module(pfx + "service")
+router_mod = importlib.import_module(pfx + "router")
+wr = importlib.import_module("services.control_plane.bff.agora.widget_registry")
+HERE = Path(__file__).parent
+OBS = {}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def observations():
+    yield
+    (HERE / "http-cancel-observations.json").write_text(json.dumps(OBS, indent=2, default=str) + "\n")
+
+
+class HoldingData(fxt.Data):
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.exited = threading.Event()
+
+    def get_inputs(self, **kw):
+        self.entered.set()
+        assert self.release.wait(timeout=3.0), "audit harness release timed out"
+        try:
+            return super().get_inputs(**kw)
+        finally:
+            self.exited.set()
+
+
+async def until(predicate):
+    for _ in range(300):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("audit harness did not reach its expected boundary")
+
+
+def make_service():
+    case = fxt._FIX["cases"]["real_ts_mean_3"]
+    data = HoldingData()
+    svc = service_mod.TradingDataService(factor_rule_provider=fxt.Rules(case), factor_dataset_provider=data)
+    adapter = svc.registry._adapters["factor_series"]
+    return case, data, svc, adapter
+
+
+def test_C01_adapter_async_cancellation_prevents_late_execution_and_cache_control():
+    async def run():
+        case, data, svc, adapter = make_service()
+        try:
+            task = asyncio.create_task(adapter.query_async(fxt._req(case), utc_now=fxt.CUT_Z))
+            await until(data.entered.is_set)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            data.release.set()
+            await until(data.exited.is_set)
+            await asyncio.sleep(0.1)
+            OBS["C01"] = {"cache": adapter.cache_stats(), "executor": adapter.executor.stats()}
+            assert adapter.cache_stats()["entries"] == 0
+            assert adapter.executor.stats()["completed_count"] == 0
+        finally:
+            data.release.set()
+            adapter.close()
+    asyncio.run(run())
+
+
+def test_C02_actual_data_v2_asgi_cancellation_prevents_late_execution_and_cache():
+    async def run():
+        case, data, svc, adapter = make_service()
+        app = FastAPI()
+        app.include_router(router_mod.create_trading_data_router(
+            extract_identity=lambda a: {"user_id": "u", "tenant_id": "t", "roles": ["operator"]},
+            require_read_role=lambda i: None,
+            bff_error=lambda status, code, message, reason, **kw: HTTPException(status, detail=reason),
+            utc_now=lambda: fxt.CUT_Z, service=svc,
+        ))
+        legacy = fxt._req(case)
+        payload = {
+            "request_version": "2.0", "widget_type": "factor_series", "data_source_id": "agora.factor.series",
+            "registry_version": "widget_registry.v3", "registry_checksum": wr.registry_file_checksum("widget_registry.v3"),
+            "query": legacy.params, "cutoff": legacy.cutoff,
+        }
+        body = json.dumps(payload).encode()
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+            "scheme": "http", "path": "/bff/agora/trading-data/query", "raw_path": b"/bff/agora/trading-data/query",
+            "query_string": b"", "root_path": "", "server": ("audit", 80), "client": ("local", 1234),
+            "headers": [(b"authorization", b"Bearer audit-local-not-a-credential"), (b"content-type", b"application/json")],
+        }
+        messages = []
+        sent_body = False
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+        async def send(message):
+            messages.append(message)
+        try:
+            task = asyncio.create_task(app(scope, receive, send))
+            await until(data.entered.is_set)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            data.release.set()
+            await until(lambda: adapter.cache_stats()["entries"] > 0 or adapter.executor.stats()["cancelled_count"] > 0)
+            OBS["C02"] = {
+                "asgi_request_cancelled": task.cancelled(), "response_messages": messages,
+                "cache": adapter.cache_stats(), "executor": adapter.executor.stats(),
+            }
+            assert adapter.cache_stats()["entries"] == 0, (
+                "cancelled real HTTP ASGI request still computed and populated the Factor result cache"
+            )
+            assert adapter.executor.stats()["completed_count"] == 0
+        finally:
+            data.release.set()
+            adapter.close()
+    asyncio.run(run())

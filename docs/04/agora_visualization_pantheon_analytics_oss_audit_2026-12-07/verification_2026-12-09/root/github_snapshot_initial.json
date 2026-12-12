@@ -1,0 +1,497 @@
+{
+  "observed_at": "2026-12-09T12:49:15Z",
+  "backend": {
+    "name": "dev",
+    "commit": {
+      "sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "node_id": "C_kwDOR5tTNtoAKDM0MWYyYmMwZjQ5NDAwZjE4MDFjNjVhMTg1YmI4MGVlZjE1NWU5MjU",
+      "commit": {
+        "author": {
+          "name": "ajoe734",
+          "email": "bjoe734@gmail.com",
+          "date": "2026-12-09T12:14:08Z"
+        },
+        "committer": {
+          "name": "GitHub",
+          "email": "noreply@github.com",
+          "date": "2026-12-09T12:14:08Z"
+        },
+        "message": "Merge pull request #8695 from ajoe734/tooling/register-finmind-kbar-enable-20261209\n\nOPS-REMEDIATION-PROBLEM-REGISTER-20261117: FinMind K1 activation",
+        "tree": {
+          "sha": "97d0477cdafe0c8e193892daceb217e0d2601e1e",
+          "url": "https://api.github.com/repos/ajoe734/pantheon/git/trees/97d0477cdafe0c8e193892daceb217e0d2601e1e"
+        },
+        "url": "https://api.github.com/repos/ajoe734/pantheon/git/commits/341f2bc0f49400f1801c65a185bb80eef155e925",
+        "comment_count": 0,
+        "verification": {
+          "verified": true,
+          "reason": "valid",
+          "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrGUYQCRC1aQ7uu5UhlAAANAMQAI6bx1FdtuxAkjKkOk0+XhW2\naVXJ37YtpnmjlTGcw58/TLgZYR3IRLi4sKKgod1yR0Py2MPRK9aTIlzd3FzO3Nc8\nkHnC4DBVPcHHDdoir75hvObMrZKcOg2ycxqAY1nlFBlqF/3sS6YLkzriF1yknt9N\nLFqQzF/9Umnagq5utLSoaP5jV0pYWwUqS+mM7j3Wi1tJ+1BBmM3DVKwWip9JXJtY\nb73Z/z7BK+35NH3cuVy5VESegvVtU9RD0H7Hm6lym1S1XTBNstVDsfClmC/xskJw\nE+3sa42T6pVRMIEcX8sVDTyjlfzPgv6vOSSjw2nX0YdCcJGJNS6rNVIrj0hrQnbs\n4yRMcTfb4GaLSTO8unjOqIYdeHertTlkgw1OFeeQYfQvDzxAPo4XMiYveyNh306k\nSZRu0JGq2+tQdrZuGxWvkAXQuXKD6RTaUK1JkzZDYCyLF5cIjWnOFXqmvXbBZ7P/\nYRH49ZDNEJQ9JSMlIA+m9+A1ziDcdbBbw6/gtDhL4GTZW7tj5YC85YR2BsqzGmCh\ngq5Ae5JMKSHWPTv0zPO6oOHGFHGBapwBk9jFr91paggCqjGqxHO8G0eLBL8wRi8a\nCdyFvuVcAWW1+81fQRbFbzzy5SLBN3p01Z8uuUNi2AcgV3O7IMmCNtdpGBF/teC7\nuLxiqACpztzTfeTJk8T8\n=I/o9\n-----END PGP SIGNATURE-----\n",
+          "payload": "tree 97d0477cdafe0c8e193892daceb217e0d2601e1e\nparent 47977551ce629f2878e9e1230ce4bab046f2a639\nparent 54496341d2d61fc52c1682cd5accf4e03aa20252\nauthor ajoe734 <bjoe734@gmail.com> 1796818448 +0800\ncommitter GitHub <noreply@github.com> 1796818448 +0800\n\nMerge pull request #8695 from ajoe734/tooling/register-finmind-kbar-enable-20261209\n\nOPS-REMEDIATION-PROBLEM-REGISTER-20261117: FinMind K1 activation",
+          "verified_at": "2026-12-09T12:14:08Z"
+        }
+      },
+      "url": "https://api.github.com/repos/ajoe734/pantheon/commits/341f2bc0f49400f1801c65a185bb80eef155e925",
+      "html_url": "https://github.com/ajoe734/pantheon/commit/341f2bc0f49400f1801c65a185bb80eef155e925",
+      "comments_url": "https://api.github.com/repos/ajoe734/pantheon/commits/341f2bc0f49400f1801c65a185bb80eef155e925/comments",
+      "author": {
+        "login": "ajoe734",
+        "id": 169176954,
+        "node_id": "U_kgDOChVveg",
+        "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ajoe734",
+        "html_url": "https://github.com/ajoe734",
+        "followers_url": "https://api.github.com/users/ajoe734/followers",
+        "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+        "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+        "repos_url": "https://api.github.com/users/ajoe734/repos",
+        "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "committer": {
+        "login": "web-flow",
+        "id": 19864447,
+        "node_id": "MDQ6VXNlcjE5ODY0NDQ3",
+        "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/web-flow",
+        "html_url": "https://github.com/web-flow",
+        "followers_url": "https://api.github.com/users/web-flow/followers",
+        "following_url": "https://api.github.com/users/web-flow/following{/other_user}",
+        "gists_url": "https://api.github.com/users/web-flow/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/web-flow/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/web-flow/subscriptions",
+        "organizations_url": "https://api.github.com/users/web-flow/orgs",
+        "repos_url": "https://api.github.com/users/web-flow/repos",
+        "events_url": "https://api.github.com/users/web-flow/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/web-flow/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "parents": [
+        {
+          "sha": "47977551ce629f2878e9e1230ce4bab046f2a639",
+          "url": "https://api.github.com/repos/ajoe734/pantheon/commits/47977551ce629f2878e9e1230ce4bab046f2a639",
+          "html_url": "https://github.com/ajoe734/pantheon/commit/47977551ce629f2878e9e1230ce4bab046f2a639"
+        },
+        {
+          "sha": "54496341d2d61fc52c1682cd5accf4e03aa20252",
+          "url": "https://api.github.com/repos/ajoe734/pantheon/commits/54496341d2d61fc52c1682cd5accf4e03aa20252",
+          "html_url": "https://github.com/ajoe734/pantheon/commit/54496341d2d61fc52c1682cd5accf4e03aa20252"
+        }
+      ]
+    },
+    "_links": {
+      "self": "https://api.github.com/repos/ajoe734/pantheon/branches/dev",
+      "html": "https://github.com/ajoe734/pantheon/tree/dev"
+    },
+    "protected": true,
+    "protection": {
+      "enabled": true,
+      "required_status_checks": {
+        "enforcement_level": "everyone",
+        "contexts": [
+          "Commit trailers",
+          "Runtime mirror guard",
+          "Smoke acceptance",
+          "Service suites",
+          "Pantheon canonical review gate"
+        ],
+        "checks": [
+          {
+            "context": "Commit trailers",
+            "app_id": 15368
+          },
+          {
+            "context": "Runtime mirror guard",
+            "app_id": 15368
+          },
+          {
+            "context": "Smoke acceptance",
+            "app_id": 15368
+          },
+          {
+            "context": "Service suites",
+            "app_id": 15368
+          },
+          {
+            "context": "Pantheon canonical review gate",
+            "app_id": 15368
+          }
+        ]
+      }
+    },
+    "protection_url": "https://api.github.com/repos/ajoe734/pantheon/branches/dev/protection"
+  },
+  "frontend": {
+    "name": "dev",
+    "commit": {
+      "sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "node_id": "C_kwDOSVbR4toAKDM4ZWM4NWQyN2UyNmRkMjhlODc4N2QyNDRmYmFjOGMwNGZmMzM3NGQ",
+      "commit": {
+        "author": {
+          "name": "ajoe734",
+          "email": "bjoe734@gmail.com",
+          "date": "2026-12-09T10:50:16Z"
+        },
+        "committer": {
+          "name": "GitHub",
+          "email": "noreply@github.com",
+          "date": "2026-12-09T10:50:16Z"
+        },
+        "message": "Merge pull request #1214 from ajoe734/task/AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208\n\nAGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208: Canonical fixtures, library i18n guard & real BFF Library journeys",
+        "tree": {
+          "sha": "5a76c7c1b8424d68fad66f77a5b03183d00013a9",
+          "url": "https://api.github.com/repos/ajoe734/execute-plans/git/trees/5a76c7c1b8424d68fad66f77a5b03183d00013a9"
+        },
+        "url": "https://api.github.com/repos/ajoe734/execute-plans/git/commits/38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+        "comment_count": 0,
+        "verification": {
+          "verified": true,
+          "reason": "valid",
+          "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrGTJoCRC1aQ7uu5UhlAAAolYQAH524OjC4iXArqcqPbFFMg+V\n+xvrpQ8TJxvGOXLHW2Tkf8+TKhmRwC/ArM4zjKGPzOD8dGlyJxXJ6tEjECqt3NmF\nfviq+NJBC0YOoV4/9DC/kDkz1KD//4KnozTDqQYcuUThDTB6rBV3nc2Mvl8kG0ME\nNH/cuvy0QY6KE0AgV+S5RTWxKCfA+ZEsxbOmSNZHP356KJdQ+qRl+MCXODK0M2PL\ndv/GLLVXWO+nOrn7wjfZeBadlRqtr6spiAuA9LEp05n5orZ5jF299AdpHQZym6nt\nRQ76qIz4663INm0weUO+WCMbmTMDzavkku0ZKsXl+q9Vj+38MfOl608KMjd2Oy8+\n9mIyCK4WGutVWN1QZk9XGob+Rve55oJ8vV6vw5meP2guKJobqwryjvKwdk1D3S/l\nrLq7ZHudzCpQpnoJDkogyNVWNynCfGwqk6MgFEcmnMqcUXkSRxZsYPEdo3oVR89r\nCUg81utSikc22pDWLEWzwkreS9plx6XY1IYl2QzWhKMIOUVijSO8HDeBdjGBQa0/\njBuOH3gGj8VKqKOR40HVk5nRMgIdLh4JcHiTg10JBLknvybuNEw4meXF0jfB9Uwz\n49Ie6ojLrG8VmEatslWEQEF1eS4YiYcuunwAUJjV20eSmk17IdKI+VLvQUkcNolf\nd7m4V3LUtFwC1g7jeGV4\n=H5pi\n-----END PGP SIGNATURE-----\n",
+          "payload": "tree 5a76c7c1b8424d68fad66f77a5b03183d00013a9\nparent 2562797b535e04fe10154b6310b9fbbef4dc4fe3\nparent b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175\nauthor ajoe734 <bjoe734@gmail.com> 1796813416 +0800\ncommitter GitHub <noreply@github.com> 1796813416 +0800\n\nMerge pull request #1214 from ajoe734/task/AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208\n\nAGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208: Canonical fixtures, library i18n guard & real BFF Library journeys",
+          "verified_at": "2026-12-09T10:50:17Z"
+        }
+      },
+      "url": "https://api.github.com/repos/ajoe734/execute-plans/commits/38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "html_url": "https://github.com/ajoe734/execute-plans/commit/38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "comments_url": "https://api.github.com/repos/ajoe734/execute-plans/commits/38ec85d27e26dd28e8787d244fbac8c04ff3374d/comments",
+      "author": {
+        "login": "ajoe734",
+        "id": 169176954,
+        "node_id": "U_kgDOChVveg",
+        "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ajoe734",
+        "html_url": "https://github.com/ajoe734",
+        "followers_url": "https://api.github.com/users/ajoe734/followers",
+        "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+        "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+        "repos_url": "https://api.github.com/users/ajoe734/repos",
+        "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "committer": {
+        "login": "web-flow",
+        "id": 19864447,
+        "node_id": "MDQ6VXNlcjE5ODY0NDQ3",
+        "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/web-flow",
+        "html_url": "https://github.com/web-flow",
+        "followers_url": "https://api.github.com/users/web-flow/followers",
+        "following_url": "https://api.github.com/users/web-flow/following{/other_user}",
+        "gists_url": "https://api.github.com/users/web-flow/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/web-flow/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/web-flow/subscriptions",
+        "organizations_url": "https://api.github.com/users/web-flow/orgs",
+        "repos_url": "https://api.github.com/users/web-flow/repos",
+        "events_url": "https://api.github.com/users/web-flow/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/web-flow/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "parents": [
+        {
+          "sha": "2562797b535e04fe10154b6310b9fbbef4dc4fe3",
+          "url": "https://api.github.com/repos/ajoe734/execute-plans/commits/2562797b535e04fe10154b6310b9fbbef4dc4fe3",
+          "html_url": "https://github.com/ajoe734/execute-plans/commit/2562797b535e04fe10154b6310b9fbbef4dc4fe3"
+        },
+        {
+          "sha": "b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175",
+          "url": "https://api.github.com/repos/ajoe734/execute-plans/commits/b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175",
+          "html_url": "https://github.com/ajoe734/execute-plans/commit/b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175"
+        }
+      ]
+    },
+    "_links": {
+      "self": "https://api.github.com/repos/ajoe734/execute-plans/branches/dev",
+      "html": "https://github.com/ajoe734/execute-plans/tree/dev"
+    },
+    "protected": true,
+    "protection": {
+      "enabled": true,
+      "required_status_checks": {
+        "enforcement_level": "non_admins",
+        "contexts": [
+          "Commit trailers",
+          "Generated files guard",
+          "Component merge gate",
+          "Pantheon canonical review gate"
+        ],
+        "checks": [
+          {
+            "context": "Commit trailers",
+            "app_id": 15368
+          },
+          {
+            "context": "Generated files guard",
+            "app_id": 15368
+          },
+          {
+            "context": "Component merge gate",
+            "app_id": 15368
+          },
+          {
+            "context": "Pantheon canonical review gate",
+            "app_id": 15368
+          }
+        ]
+      }
+    },
+    "protection_url": "https://api.github.com/repos/ajoe734/execute-plans/branches/dev/protection"
+  },
+  "relevant_prs": {
+    "backend": [
+      {
+        "number": 8696,
+        "title": "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209: hosted proof runner and workflow",
+        "state": "open",
+        "draft": false,
+        "merged_at": null,
+        "head": "73753ed1108a08967170f1de0bd9d745c6fb6fbe",
+        "merge_commit": "894aca8f954dc86644ff221af9ffaf97feb83773",
+        "url": "https://github.com/ajoe734/pantheon/pull/8696",
+        "body": "Adds scripts/run_agora_viz_v23_hosted_proof.py (+tests), the workflow_dispatch-only agora-viz-v23-hosted-proof.yml, and a pending evidence record. Fail-closed: unprobed keys are written false; exit 1 unless the v22 verifier accepts. Not executed live (no secrets in sandbox). verify_agora_viz_v22_hosted_acceptance.py is unchanged.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+      },
+      {
+        "number": 8689,
+        "title": "AGORA-VIZ-R2-LIVE-PROBE-UPGRADE-20261209: live read-only hosted probe + git ancestry",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T12:10:23Z",
+        "head": "5cb139898114c3c6f5002f7213b76cf7d323deb1",
+        "merge_commit": "47977551ce629f2878e9e1230ce4bab046f2a639",
+        "url": "https://github.com/ajoe734/pantheon/pull/8689",
+        "body": "Upgrades the Agora v22 hosted acceptance probe to run live read-only assertions every run (identity parity, CSP baseline, lazy bundle, BFF fail-closed 401, storage manifest) and replaces the 6h TTL/exact-SHA pin with git ancestry; exit 77 pending preserved without real 13-journey evidence.\n\nTests: pytest scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_dev_acceptance_stage.py -> 153 passed.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+      },
+      {
+        "number": 8681,
+        "title": "AGORA-VIZ-R2-P0-FACTOR-PROVIDER-WIRE-BE-20261208: wire factor providers",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T09:30:22Z",
+        "head": "3edf93d71542cdd790010294eaa44c77f01a67c6",
+        "merge_commit": "3abac86dbf34e0b23eef8f2db2e70f74a3daaf30",
+        "url": "https://github.com/ajoe734/pantheon/pull/8681",
+        "body": "Wires governed Factor providers (fail-closed, no synthetic fallback) from app_factory into create_agora_router. 99 tests pass. See evidence.json.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+      },
+      {
+        "number": 8682,
+        "title": "AGORA-VIZ-R2-WP7-STATUS-LIB-REPO-MIGRATION-BE-20261209: lib repo UoW",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T08:45:20Z",
+        "head": "6140c59f982e1505c924df3c11febabfff2766bd",
+        "merge_commit": "bb9315be9626a803541e75bb2e2042aae90e1b2f",
+        "url": "https://github.com/ajoe734/pantheon/pull/8682",
+        "body": "Migrate WidgetRuntimeStatusService._read_library_snapshot and\ntest_widget_runtime_status.py off retired library_read / library_commit /\nLibraryOpResult onto PostgresLibraryRepository and MemoryLibraryRepository\nusing transaction.py UoW (postgres_transaction / store.transaction):\n- Row-selective read-only Library queries in widget_runtime_status.py\n  without reintroducing _lib_* hydration or library_read.\n- Migrate test seed/mutation helpers and Library preview/release assertions\n  in test_widget_runtime_status.py onto LibraryRepository + UoW and\n  canonical build_library_preview_proposal_record.\n- Record frozen review evidence manifest in evidence.json.\n\nLLM-Agent: Antigravity2\nTask-ID: AGORA-VIZ-R2-WP7-STATUS-LIB-REPO-MIGRATION-BE-20261209\nReviewer: Claude2\nVerified: pytest test_widget_runtime_status.py (11 passed in-memory; 12 passed, 0 skipped on real PG16.16); BFF router/ownership/boundary/arch (91 passed); test_library_persistence (42 passed); ci_test_inventory, check_test_wall_clock, check_storage_manifest (all ok)\n\n"
+      },
+      {
+        "number": 8680,
+        "title": "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208: retire _lib_* codec, inject UoW/repo, and prove 8 PG16 audit cases",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T07:25:20Z",
+        "head": "3e1f6a211758f8432949eea75225fb624634c791",
+        "merge_commit": "e3774bfdf2564d3d7176a627a31f3c93f83b6c17",
+        "url": "https://github.com/ajoe734/pantheon/pull/8680",
+        "body": "## Summary\nDelivers Part 2 of Agora R2 P0 Library persistence & PG16 audit hardening (`AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208`):\n\n1. **UoW / Repository / WorkspaceRevisionPort Injection (`library_service.py`, `routes/common.py`, `routes/library.py`)**:\n   - Injected `PostgresLibraryRepository` (or `MemoryLibraryRepository`), `WorkspaceRevisionPort` (`StoreWorkspaceRevisionPort`), `transaction.py` UoW (`postgres_transaction` / `store.transaction`), and `StoreWorkspacePreviewPort` into `LibraryService`.\n   - Removed `TradingRoomService.store`, `library_commit`, and `library_read` closures.\n\n2. **Whole-Tenant `_lib_*` Codec Retirement & >4 KiB Replay Permission Re-Check (`library_pg.py`, `library_store.py`, `store.py`, `library_service.py`, `service.py`)**:\n   - Deleted `LibraryRelationalCodec` and shared mutable `_lib_*` whole-tenant persistence/hydration from `library_pg.py`, `library_store.py`, and `store.py` (preserving direct SQL one-time `backfill_legacy_jsonb` and `storage-manifest.json` `bound_proof`).\n   - Enforced caller permission re-check (`replay_auth`) on all non-Workspace idempotent replays including >4 KiB `export_package` immutable payload replays, and read-time `revoked_blocked` derivation without installation fan-out writes.\n\n3. **Canonical `LibraryPreviewView` Proposal Validation (`library_store.py`, `library_service.py`)**:\n   - Aligned `LibraryPreviewView`, `build_library_preview_proposal_record`, and `validate_library_preview_proposal` with canonical versioned `TradingRoomWorkspaceProposal` (`v8/trading_room_workspace_v1_7.schema.json`) and `LibraryPreviewProposalEnvelope` (`v3_1/agora_library_v1.schema.json`).\n\n4. **All 8 Evening-Audit PG16 Failure Cases Proven on Real PostgreSQL 16 (`test_library_normalized_pg.py`)**:\n   - Verified all 8 cases one-by-one on `pgvector/pgvector:pg16` (PostgreSQL 16.16) with fresh schemas and 0 skipped tests.\n\n## Verification\n- `TEST_DATABASE_URL=pg16 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/`: **192 passed, 0 failed, 0 skipped**\n- `.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_bff_test_architecture.py`: **81 passed, 0 failed, 0 skipped**\n- `.venv-pantheon/bin/python3 -m pytest -q scripts/test_agora_workshop_restart_persistence_smoke.py`: **43 passed, 0 failed, 0 skipped**\n- `.venv-pantheon/bin/python3 -m pytest -q tests/agora_write_owner/`: **19 passed, 0 failed, 0 skipped**\n- `python3 scripts/check_storage_manifest.py`: **passed (`failures: []`)**\n- Frozen evidence manifest: `docs/deployment/evidence/AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208/evidence.json`\n"
+      },
+      {
+        "number": 8679,
+        "title": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208: plugin status BE",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T07:00:19Z",
+        "head": "94019151aefce0fd9ea470a68892c078ccbfe5f4",
+        "merge_commit": "bf5c0686d69690addac240361cef8cdfd9cf34e6",
+        "url": "https://github.com/ajoe734/pantheon/pull/8679",
+        "body": "Implement WP-7 D1 BE canonical plugin proposal/review/release/revocation\npersistence, idempotent migration 002_agora_plugin_runtime_records.sql,\nstorage-manifest.json bounded writer registration, context-authorized\nGET/POST /bff/agora/widget-runtime/status endpoint with Library tombstone\nchecks and 120s lease, and thin router/app_factory wiring.\n\nOwned layer: Agora plugin runtime governance persistence, status read\noperation, storage manifest entry, thin router/app_factory wiring, and\nPostgreSQL + HTTP tests/evidence.\nNot changing: Library 001 migration, immutable widget_registry v1/v2/v3\nfiles, frontend plugin host/runtimeStatus poller.\n\nLLM-Agent: Antigravity2\nTask-ID: AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208\nReviewer: Claude2\nVerified: real PG16 12/12; router/ownership/async-guard 50/50; contracts/arch 108/108; main composition 57/57; check_storage_manifest passed\n\n"
+      },
+      {
+        "number": 8667,
+        "title": "AGORA-VIZ-R2-P0-LIB-ENTITLEMENT-AND-LOCKS-BE-20261208: entitlement, SQL search, locks",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T06:05:20Z",
+        "head": "71e607a2585eb04716a461bca0c4ea3809714f6c",
+        "merge_commit": "15f840239befecad388f3da2ebcd091518911f90",
+        "url": "https://github.com/ajoe734/pantheon/pull/8667",
+        "body": "Part 1: governed fail-closed library entitlement, SQL search_library, replay fallback deletion, dependency lock pins, PR #8646 residuals. Verified on real PG16: 217 passed.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+      },
+      {
+        "number": 8673,
+        "title": "AGORA-VIZ-R2-DEV-CI-UNBLOCK-20261209: denied contract + probe RSS",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T05:30:21Z",
+        "head": "64579eb481a6f19962d126152225d5b13a9fd6c3",
+        "merge_commit": "2eca60a9a43012318fdb6b38beaf88cc23083835",
+        "url": "https://github.com/ajoe734/pantheon/pull/8673",
+        "body": "Test-only dev CI unblock: align factor_series denied status; _run_probe measures its own child RSS via wait4 plus regression test. See evidence.json (caveat: test_worst_cold_concurrency fails on a loaded host independent of this change).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+      },
+      {
+        "number": 8668,
+        "title": "AGORA-VIZ-R2-DEV-FACTOR-DENIED-TEST-SYNC-20261209: align denied test",
+        "state": "closed",
+        "draft": false,
+        "merged_at": null,
+        "head": "626359ec1a42d1255165c4446b512b9350262dfd",
+        "merge_commit": "04c05a803fba3bf3b7547460386ab0fe5c33a2a0",
+        "url": "https://github.com/ajoe734/pantheon/pull/8668",
+        "body": "Updates test_factor_series.py line 1491 to expect status 'denied' (service._mark_denied, PR #8661). pytest trading_data: 69 passed.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+      },
+      {
+        "number": 8661,
+        "title": "AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208: data v2 + cutoff",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T01:50:21Z",
+        "head": "73a21ed9dd5049e7847c8dcd3f46b32168ee01d1",
+        "merge_commit": "7497b7c02c8a6f11667ab1cb0d31f7c900b7424c",
+        "url": "https://github.com/ajoe734/pantheon/pull/8661",
+        "body": "Extends POST /bff/agora/trading-data/query (single route) with Data V2 dispatch by data_source_id + query + Registry pin; true as-of historical cutoff or fail-closed unavailable; filter/limit, owner rank/effective_score, funnel {status,count}, DATASET_NOT_ENTITLED -> denied.\n\nTests: trading_data + servant boundary wp6 + performance widgets, 106 passed. Evidence and limitations: docs/deployment/evidence/AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208/evidence.json\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
+      },
+      {
+        "number": 8664,
+        "title": "AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208: auth cache & exec",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T01:40:35Z",
+        "head": "f5ae3c2bf5c806bab1b1763345eeb7d5e580340f",
+        "merge_commit": "4ec71cb301d7b1a48cf309e76ad43c5cd8ed1fde",
+        "url": "https://github.com/ajoe734/pantheon/pull/8664",
+        "body": "Address 2026-12-08 evening audit §6.2-6.4 (F1, F2, F4) per\nSD_FREEZE_DATA_FACTOR.md:\n- Re-validate principal entitlement before every cache lookup and purge\n  principal+dataset cache entries on revocation (DATASET_NOT_ENTITLED);\n  key cache by immutable (dataset_digest, evaluator_semantics_version,\n  pit_policy_id, entitlement_scope_hash, canonical_query).\n- Wire canonical factor_rule_eval.v2 per-bar PIT, validity_reason, and\n  exact warmup_count into factor_series.py, retiring the legacy next-bar\n  availability check and leading-null warmup heuristic.\n- Implement bounded subprocess execution in factor_executor.py with\n  weighted AST/input/memory admission, aggregate tenant fairness,\n  provider/queue/execution deadlines, in-flight cancellation/termination/\n  reaping/replacement, and worst-cold concurrency tests.\n\nLLM-Agent: Antigravity\nTask-ID: AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208\nReviewer: Claude\nVerified: pytest trading_data+agora+registry (228 passed, 0 failed)\n\n"
+      },
+      {
+        "number": 8643,
+        "title": "AGORA-VIZ-R2-WP6-SERVANT-COPY-AND-CSP-20261208: sanitize copy & CSP",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T00:55:28Z",
+        "head": "fe17022936a2908e223fbeefe1c5f0c535189a3a",
+        "merge_commit": "a706cea824786afd651d045d8e12c90a3a2610d4",
+        "url": "https://github.com/ajoe734/pantheon/pull/8643",
+        "body": "Remove internal OpenClaw, model, vendor, workspace_ref, and raw upstream\nerror prose from trader-facing Servant responses and errors in\nservices/control-plane/bff/agora/servant/router.py while preserving\nstructured server logging and backward-safe internal Persona Registry\ntelemetry. Add positive/negative leak regression tests in\ntest_servant_status.py and test_servant_research_proposal.py.\n\nAudit and update strict Caddy CSP headers in deploy/caddy/dev.Caddyfile.tmpl\n(and staging/production templates for parity) to support Firebase 12.16.0\nOAuth signInWithPopup + GCP Identity Platform, Vega-Lite AST interpreter,\nand bundled PluginHost without ever adding unsafe-eval or unsafe-inline\nscripts. Add rendered Caddy CSP header tests in\ntests/deploy/test_caddy_csp_headers.py and update existing Caddy CSP tests.\n\nLLM-Agent: Antigravity2\nTask-ID: AGORA-VIZ-R2-WP6-SERVANT-COPY-AND-CSP-20261208\nReviewer: Claude2\nCross-Dir: yes\nVerified: pytest (65+76+179+82+4 passed), ci_test_inventory, storage_manifest\n\n"
+      },
+      {
+        "number": 8642,
+        "title": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208: restore Registry v2, publish v3 and v2.3 schema bundle",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T00:40:22Z",
+        "head": "9b66efa7c204293370368c26afb8585052c003a0",
+        "merge_commit": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+        "url": "https://github.com/ajoe734/pantheon/pull/8642",
+        "body": "Restores byte-exact 42-entry widget_registry.v2.json, publishes immutable v3 (+factor_series), multi-version sha256 pin resolution, ChartSpec 2.1/WidgetSpec 2.2/Data V2/Plugin/Library v1_1 schemas in bundle_index.v1_16 (v1_15 occupied). Evidence: docs/deployment/evidence/AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208/evidence.json\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+      },
+      {
+        "number": 8646,
+        "title": "AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208: port, repo, atomic receipts",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T00:26:10Z",
+        "head": "a02872e0c77c224c57810b2083cfd130fd3ff74b",
+        "merge_commit": "889414b52e6b267f4b02bb0bf7a85e6656f0a37d",
+        "url": "https://github.com/ajoe734/pantheon/pull/8646",
+        "body": "## Summary\n- Request-scoped Postgres working copies + `transaction.py` UoW replace shared mutable hydration / `_inside_persisted_call` (fixes lost POST->GET writes and dirty reads).\n- `idempotent_receipt_call`: key lock, replay, mutation and receipt in one transaction; exact immutable payload (no truncation stub), v2 replay after v3 returns v2 body + ETag.\n- `workspace_revision_port.py` narrow port; `library_repository.py` (Postgres SQL ACL/filter/sort/keyset pagination + memory double).\n- `storage-manifest.json`: migration digest, restore proof, runtime budget proof.\n\n## Verification\n- `pytest bff/agora/trading_room`: 170 passed on real PostgreSQL 16 (TEST_DATABASE_URL); adjacent agora suites 80 passed; `check_storage_manifest.py` passed.\n- Evidence: `docs/deployment/evidence/AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208/evidence.json` (known limits listed there; repository not yet wired into LibraryService).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
+      },
+      {
+        "number": 8645,
+        "title": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208: v2 eval, PIT & reasons",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-08T17:10:24Z",
+        "head": "561ce65c24ecfb919bee98ddb4701fb62e3c4da8",
+        "merge_commit": "e3b71efb4a6c036802bd3214de738270462730ba",
+        "url": "https://github.com/ajoe734/pantheon/pull/8645",
+        "body": "Version the single canonical AST evaluator in services/registry/factor_rule.py\nwith explicit evaluator_semantics_version ('factor_rule_eval.v2' for governed\nseries/chart evaluation vs explicitly pinned 'factor_rule_eval.v1' for legacy\nscalar research/paper compatibility), removing the unversioned ContextVar split.\n\n- Constant-series ts_corr and ts_rsquare emit null ('zero_variance') under v2\n  while preserving legitimate zeros (div(0,1), uncorrelated non-constant series,\n  constant ts_std/ts_cov/ts_slope/ts_resi, zero z-score with nonzero variance).\n- Enforce per-output-bar PIT availability <= min(bar_decision_time, cutoff) and\n  event_time + governed_lag <= min(bar_decision_time, cutoff) with InputPITPolicy,\n  late-revision non-leakage, F15 later-history eligibility, intraday session\n  reset, and fail-closed metadata/axis validation.\n- Emit normative per-point validity_reason closed enum (SD_FREEZE_DATA_FACTOR.md\n  §4.3) and accurate warmup_count counting only leading insufficient_history bars.\n- Add v2 contract fixture (factor_series_semantics.v2.json) and unit/PIT/parity\n  tests in services/registry/.\n\nLLM-Agent: Antigravity\nTask-ID: AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208\nReviewer: Claude\nVerified: pytest registry+bff+research+source_ingestion+execution+deployment (487 passed, 0 failed)\n\n"
+      },
+      {
+        "number": 8612,
+        "title": "AGORA-VIZ-AUDIT-DOCS-20261208: publish implementation verification",
+        "state": "open",
+        "draft": true,
+        "merged_at": null,
+        "head": "c185e6be94caaa3d6eda6c735e7b0bf3c2ca39e8",
+        "merge_commit": "9dfa9b5fbca63b176130c9fbb732f1f592763d5f",
+        "url": "https://github.com/ajoe734/pantheon/pull/8612",
+        "body": "## Latest progress recheck — 2026-12-08 evening\n\n[Read the consolidated Chinese report](https://github.com/ajoe734/pantheon/blob/c185e6be94caaa3d6eda6c735e7b0bf3c2ca39e8/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/11_IMPLEMENTATION_PROGRESS_RECHECK_2026-12-08.md) · [BE evidence](https://github.com/ajoe734/pantheon/tree/c185e6be94caaa3d6eda6c735e7b0bf3c2ca39e8/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening) · [FE evidence](https://github.com/ajoe734/execute-plans/tree/e397b16c97ff4c111a4618bb3656f46961700bbb/docs/verification/agora_2026-12-08_evening) · [Companion PR #1206](https://github.com/ajoe734/execute-plans/pull/1206)\n\nNew module merges required a fresh review. This append tests BE `3c188663bc0b45a84a9c0f8ac6b69662e07a74ce` and FE `1f228445b71639d45729e6420c54a040d8726f6b`, then compares scoped BE source to `b864513c` and records timestamped hosted/CI readbacks. Earlier evidence below remains historical.\n\n- **703 existing product cases pass.** 73 additional cases yield **38 pass / 35 fail**; total **776 = 741 pass / 35 fail**. The 35 failing assertions are not 35 independent bugs.\n- Acceptance-validator **29 unit cases pass separately**; the executable program probe returns **77 / pending / accepted=no**. No completed hosted program journey is claimed.\n- Credit actual repairs: normalized Library tables and retired JSONB writer, Alias A removal, Agora Recharts retirement/lazy adapters, Factor timestamp/nullable/division controls, new UI and host wiring.\n- Remaining gaps: Library isolation/replay/receipt atomicity and repository ports; mutable published Registry v2; Data V2 and historical cutoff; Factor per-bar PIT/cache authorization/execution/provider; inconsistent canonical versus Workspace admission; plugin artifact/status/120-second expiry and real Library journeys.\n- Existing owner chains receive the follow-through and concrete deletion obligations. No second API, evaluator, host, registry or dispatcher is proposed.\n- Evidence bytes/hashes, unique test counts, JSON, authored links and repo boundaries verified. FE tests/config stay in execute-plans; BE archived probes use `.py.txt` to avoid accidental pytest collection. Local worker commits ran enabled hooks, and remote Git trees equal the locally validated trees.\n\nPublication commit: `c185e6be94caaa3d6eda6c735e7b0bf3c2ca39e8`. Companion evidence commit: `e397b16c97ff4c111a4618bb3656f46961700bbb`.\n\n**Review / delivery boundary:** this is a documentation and evidence append to the existing draft PR. `latest_data_factor_audit` performed a separate-agent publication-copy review within the same OpenAI family. It is not canonical cross-family product review, live TaskStore proof or hosted acceptance. No canonical review artifact was created or forged; product source, deployment and TaskStore were not changed. Governed review/merge remains pending.\n\n### Publication freshness readback\n\nAfter publication, GitHub still reports BE dev `b864513c185a599a4561b424e6699aa509060f92`. FE dev advanced to `0568a17c4b2a23deef8da1df801a819bca151c0f` via [PR #1210](https://github.com/ajoe734/execute-plans/pull/1210). [The exact comparison](https://github.com/ajoe734/execute-plans/compare/1f228445b71639d45729e6420c54a040d8726f6b...0568a17c4b2a23deef8da1df801a819bca151c0f) changes only three Trade Lesson evidence documents; no product source, dependency, test or runtime config changed. The fixed-source test results above remain scoped to their recorded pins; this comparison is not another full test run. Report/README and publication manifests were fetched back by exact commit and match locally validated content byte-for-byte.\n\n### Current publication gate\n\nAt the 21:56 Asia/Taipei readback, the `Pantheon canonical review gate` commit status is **failure** because this exact commit has no canonical review-proof tag. The status-publisher job succeeding does not mean review approval. Other docs/trailer/mirror checks remain queued. The PR is open/draft and unmerged; no review proof was fabricated.\n\n---\n\n## Earlier audit publication record — historical snapshot\n\n## Why\n\nThe latest Agora implementation verification and its reproducible evidence were delivered in chat but had not been published with the design pack. Workers need a shared, source-pinned record of reproduced failures, positive controls and remaining acceptance work.\n\n## Changes\n\n- Add document 10 to the existing design pack and link it from both entry indexes.\n- Preserve the complete 11:56 audit report, with a prominent 13:00:54 Asia/Taipei publication note: Factor #8605 was merged after testing; Library migration #8606 was open at the readback.\n- Publish 40 backend/common evidence files, exact commands, HTTP/SQL observations, JUnit outputs, source pins and SHA256 manifests.\n- Explain safe isolated reruns, absolute-path relocation, and the Library wrapper's per-suite exit-code interpretation.\n- Keep frontend tests/config/browser evidence in execute-plans. Companion PR: https://github.com/ajoe734/execute-plans/pull/1206 ; report links pin evidence commit `292445fa9d2054162e4069e8f773b939a81266b6`.\n\n## Evidence and acceptance boundary\n\nTested pair: Pantheon `a4a7056ff533d9b5af655055971ddd13cdb5eabd` and execute-plans `3bf4cc664485e9dd58732f770bfc4c3a6b5bf01b`.\n\nHistorical results: 623 existing tests passed; 52 additional cases = 28 passed / 24 failed. Total 675 cases = 651 passed / 24 failed. Multiple failures reproduce shared root causes. No test rerun against the post-#8605 dev head is claimed by this publication.\n\nThis PR changes documentation and archived evidence only. It does not repair product code, activate providers, change TaskStore, or claim SD/hosted acceptance.\n\n## Validation\n\n- All 40 evidence files match original size and SHA256; JSON documents parse.\n- New documentation links checked against the worktree or Git tree.\n- Authored-document whitespace and generated-file guard pass; original logs retain original bytes.\n- Scoped worker commits with repository hooks enabled; no hook bypass. Published via the authenticated GitHub connector because CLI push had no credential; remote Git trees exactly match the validated local trees.\n- Separate same-family publication-copy review completed by `audit_publish_freshness`; this is **not** canonical cross-family review.\n\n## Delivery status\n\nDraft publication for the user's authorized GitHub documentation request. The publication Task-ID/branch identifier does not claim a canonical TaskStore row or assigned canonical reviewer. Existing canonical review and supervisor merge requirements remain outstanding; no review-proof tag, tooling classification or approval bypass is used.\n\n## Published files\n\n- [Full report](https://github.com/ajoe734/pantheon/blob/e29c669e3f64019df9f674d7e827f9d8205a0e03/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/10_IMPLEMENTATION_VERIFICATION_2026-12-08.md)\n- [Backend evidence](https://github.com/ajoe734/pantheon/tree/e29c669e3f64019df9f674d7e827f9d8205a0e03/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08)\n- [Frontend/browser evidence](https://github.com/ajoe734/execute-plans/tree/292445fa9d2054162e4069e8f773b939a81266b6/docs/verification/agora_2026-12-08)\n"
+      }
+    ],
+    "frontend": [
+      {
+        "number": 1214,
+        "title": "AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208: Canonical fixtures, library i18n guard & real BFF Library journeys",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T10:50:17Z",
+        "head": "b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175",
+        "merge_commit": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+        "url": "https://github.com/ajoe734/execute-plans/pull/1214",
+        "body": "## Summary\nAddresses 2026-12-08 evening audit §9 FE-4 (`AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208`):\n1. **Canonical fixtures & live Registry pins (`src/agora/library/fixtures/libraryContractFixtures.ts`)**:\n   - Replaced invalid `makeVegaWidgetSpec` (ChartSpec 1.0 bar without `renderer_adapter`), invalid plugin source (`agora.candidate_pool.stage_counts`), and stale hard-coded Registry v1 checksum with live Registry pins from `loadWidgetRegistry` (`widget_registry.v2` & `widget_registry.v3`), canonical ChartSpec 2.1 / WidgetSpec 2.2 layered Vega composition (`branch_flow_price_overlay`, `renderer_adapter: \"vega_lite\"`, `VEGA_DEPENDENCY_PINS`), Registry-approved plugin source (`agora.candidate.members`), Factor series (`factor_series` / `agora.factor.series` / `factor_rule_eval.v2`), and ECharts (`branch_accumulation_heatmap`).\n2. **Library i18n guard (`src/agora/i18n.guard.test.ts`)**:\n   - Included `./library/**/*.tsx` in static key scanning and added full static `libraryCopy()` key resolution, `LIBRARY_COPY` zh-TW/en-US key & interpolation placeholder parity, and `agora.library.*` i18next bundle assertions.\n3. **Real BFF & Chromium Library journeys (`src/lib/bff-v1/agora/library.ts`, `library.test.ts`, `LibraryJourneys.test.tsx`, `e2e/agora-shell-hosted.spec.ts`)**:\n   - Added non-default strategy lens installation filters & journeys, ECharts/Vega/Factor/Plugin lifecycle (save/publish/preview/install/upgrade/rollback/revoke/uninstall), entitlement denial (`library_source_entitlement_missing` / `DATASET_NOT_ENTITLED`), 120s `PluginRuntimeStatusStore` lease expiry (`119_999ms` fresh / `120_000ms` `status_stale`), 503 retry + `Idempotency-Replayed` + 409 payload mismatch, 412 CAS refresh/re-preview, and old `widget_registry.v2` pin compatibility.\n   - Added both real hosted-BFF (`IS_HOSTED_FE`, zero interception) and local loopback Chromium production-bundle E2E journeys in `e2e/agora-shell-hosted.spec.ts`.\n\n## Verification\n- `npm run typecheck:app` & `npm run typecheck:agora`: 0 errors\n- `npm run build` (`VITE_BFF_MODE=live`, `VITE_BFF_FALLBACK=strict`, `VITE_BFF_REAL_WRITES=false`): pass (41.69s)\n- `node scripts/bundle-budget-check.mjs`: pass (`index-CDg25bGL.js` 418,857 B <= 819,200 B; `evidence-DOlHBkvJ.js` 48,104 B <= 153,600 B)\n- `node scripts/generate-plugin-manifest.mjs --check dist`: emitted artifact graph parity OK\n- `npx eslint` on all 6 touched code/test files: 0 errors\n- Vitest Library/i18n/plugins/widgets (14 files, 133/133) + Agora/contract-drift regression (29 files, 580/580): all pass\n- Playwright Chromium E2E (`e2e/agora-shell-hosted.spec.ts --grep AGORA-VIZ-R2-WP8`): 1 passed (local Chromium production bundle), 1 skipped (hosted live-BFF suite requires `PANTHEON_FE_BASE_URL` + `BFF_AUTH_TOKEN`)\n- Evidence manifest: `docs/deployment/evidence/AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208/evidence.json`"
+      },
+      {
+        "number": 1213,
+        "title": "AGORA-VIZ-R2-WP7-PLUGIN-D1-HOST-BUILD-FE-20261208: BE status lease, artifact graph, exact ABI",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T07:55:14Z",
+        "head": "d143962de3ad677fc5a71dc2c0abb8302caa1456",
+        "merge_commit": "2f004ecb41c9e0ee854def1c7468b245e7aa5901",
+        "url": "https://github.com/ajoe734/execute-plans/pull/1213",
+        "body": "WP-7 D1 FE. Emits canonical PluginArtifactManifestV1 graph + generated literal loader map; retires ?raw catalog and static manifest fallback; 120s monotonic BE status freshness lease (GET /bff/agora/widget-runtime/status); exact ABI + canonical {kind, params}; filter_workspace wired to Workspace selection. Evidence: docs/deployment/evidence/AGORA-VIZ-R2-WP7-PLUGIN-D1-HOST-BUILD-FE-20261208/evidence.json\n\nNote: reviewed plugin sources changed only in the emit call; catalog digests updated (needs D1 re-review).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+      },
+      {
+        "number": 1212,
+        "title": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208: pin & Data V2",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T02:50:17Z",
+        "head": "7b781b3750814be2eea84af8a52444e20e0bb763",
+        "merge_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2",
+        "url": "https://github.com/ajoe734/execute-plans/pull/1212",
+        "body": "Converge Workspace validation onto the single pin-aware canonical\nWidgetSpec + Registry validator and upgrade WidgetDataResolver,\nuseWidgetData, and tradingRoom client to canonical Data V2:\n\n- Resolve record-pinned (registryVersion, registryChecksum) BEFORE\n  validation in workspaceValidation.ts and WorkspaceGridEditor.tsx:\n  (a) reject candidate_funnel with unapproved plugin config as\n      RENDERER_MISMATCH,\n  (b) admit factor_series pinned to widget_registry.v3 through to\n      renderer, and\n  (c) admit Registry-approved Vega layer compositions (ChartSpec 2.0\n      without top-level .kind) through to VegaLiteChartAdapter.\n- Retire legacy default-v1 / top-level-.kind pre-validator path in\n  workspaceValidation.ts and legacy detail_type-only 412 conflict-copy\n  branch in TradingRoomWorkspace.tsx (aligned on canonical details.reason).\n- Upgrade WidgetDataResolver.ts, useWidgetData.ts, tradingRoom.ts, and\n  tradingRoomTypes.ts to send canonical Data V2 (request_version 2.0,\n  data_source_id, closed TradingSourceQueryV2 / FactorSeriesQueryV2 with\n  evaluator_semantics_version factor_rule_eval.v2, registry pins), fail\n  closed on missing Registry entry, preserve distinct data_source_id\n  (agora.candidate.members vs agora.candidate.score_components), parse\n  BE status=denied + map DATASET_NOT_ENTITLED -> denied, and align funnel\n  rows to {status, count}.\n- Commit evidence manifest and prove all 10 FE-1/FE-2 audit probes.\n\nLLM-Agent: Antigravity\nTask-ID: AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208\nReviewer: Claude\nVerified: typecheck:app+agora 0 errors; vitest 57/57 (952 tests) + contract-drift 12/12; eslint 0 errors; vite build + scan:bundle-credentials pass\n\n"
+      },
+      {
+        "number": 1211,
+        "title": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208: sync v2/v3 registry & v1.16 bundle",
+        "state": "closed",
+        "draft": false,
+        "merged_at": "2026-12-09T01:25:15Z",
+        "head": "18ae3e20c5e326776e71f5b0ebc13df7baa2a13c",
+        "merge_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035",
+        "url": "https://github.com/ajoe734/execute-plans/pull/1211",
+        "body": "Bind docs/contracts/agora/frontend-generation-output.v1_16.json and\ndocs/contracts/agora/frontend-generation-output.v1_13.json to generated\noutput commit f9e2b415a8d7b824d7ed8127f664929b1f20ac35 and add review\nevidence manifest.\n\nLLM-Agent: Antigravity\nTask-ID: AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208\nReviewer: Claude\nVerified: contract-drift-check --check + test:contract + agora_compat_manifest + check_commit_trailers\n\nRestore exact 42-entry widget_registry.v2.json bytes\n(sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225),\nadd immutable 43-entry widget_registry.v3.json\n(sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f),\nupdate registry.release.json, and add pin-aware v1/v2/v3 lookup with\nprefixed sha256 exact-byte verification in src/agora/widgets/registry.ts.\n\nUpgrade scripts/contract-drift-check.mjs default bundle from\nbundle_index.v1_13.json to bundle_index.v1_16.json (canonical v2.3 BE\nbundle from AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208 / PR #8642),\nretire hardcoded widgetV31SchemaRels supplemental schema list, and\nregenerate src/lib/bff-v1/agora/types.ts and contract-snapshot.json.\n\nLLM-Agent: Antigravity\nTask-ID: AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208\nReviewer: Claude\nVerified: typecheck:app+agora 0 errors; vitest agora 57/57 (944 tests) + contract-drift/dtos/provenance 33/33; eslint 0; vite build + scan:bundle-credentials pass\n\n"
+      },
+      {
+        "number": 1206,
+        "title": "AGORA-VIZ-AUDIT-EVIDENCE-FE-20261208: publish verification evidence",
+        "state": "open",
+        "draft": true,
+        "merged_at": null,
+        "head": "e397b16c97ff4c111a4618bb3656f46961700bbb",
+        "merge_commit": "ca88fa29de7e4e426de2276e7add3d6746be42f5",
+        "url": "https://github.com/ajoe734/execute-plans/pull/1206",
+        "body": "## Latest frontend verification — 2026-12-08 evening\n\n[FE report and reproducible evidence](https://github.com/ajoe734/execute-plans/tree/e397b16c97ff4c111a4618bb3656f46961700bbb/docs/verification/agora_2026-12-08_evening) · [Consolidated Chinese progress report](https://github.com/ajoe734/pantheon/blob/c185e6be94caaa3d6eda6c735e7b0bf3c2ca39e8/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/11_IMPLEMENTATION_PROGRESS_RECHECK_2026-12-08.md) · [BE companion PR #8612](https://github.com/ajoe734/pantheon/pull/8612)\n\nThis append verifies FE `1f228445b71639d45729e6420c54a040d8726f6b` against BE `3c188663bc0b45a84a9c0f8ac6b69662e07a74ce`, preserving the earlier snapshot.\n\n- **336 existing tests pass; 22 additional probes = 10 pass / 12 fail. Total: 358 = 346 pass / 12 fail.** Unique test identities/counts were independently checked.\n- App/Agora typecheck, production build, current contract drift, bundle budget and current plugin manifest check pass. The checker still reads bundle 1.13; these are not v2.3 acceptance.\n- Lazy adapters, Agora Recharts retirement, Library UI/client and host wiring are real progress.\n- Actual Workspace admission rejects valid Factor/Vega but admits a Registry-disallowed plugin; source/query and error/state mapping are incomplete; actual plugin host stays ready without initial authoritative status and after 121 seconds without revalidation.\n- Library journey fetch is simulated and its Vega/plugin fixtures do not establish canonical real-BFF journeys.\n- Exact original logs, JSON, source excerpts, three probes and isolated config are retained with manifests. No original product source, lockfile or config was changed. No new browser/OAuth or hosted acceptance is claimed.\n\nPublication commit: `e397b16c97ff4c111a4618bb3656f46961700bbb`. BE report commit: `c185e6be94caaa3d6eda6c735e7b0bf3c2ca39e8`.\n\n**Review / delivery boundary:** separate-agent same-OpenAI-family publication-copy review by `latest_data_factor_audit`; this is not canonical cross-family review or TaskStore/hosted proof. Existing draft PR remains subject to governed review and merge. Remote Git tree equals the locally validated tree.\n\n### Publication freshness readback\n\nAfter publication, GitHub still reports BE dev `b864513c185a599a4561b424e6699aa509060f92`. FE dev advanced to `0568a17c4b2a23deef8da1df801a819bca151c0f` via [PR #1210](https://github.com/ajoe734/execute-plans/pull/1210). [The exact comparison](https://github.com/ajoe734/execute-plans/compare/1f228445b71639d45729e6420c54a040d8726f6b...0568a17c4b2a23deef8da1df801a819bca151c0f) changes only three Trade Lesson evidence documents; no product source, dependency, test or runtime config changed. The fixed-source test results above remain scoped to their recorded pins; this comparison is not another full test run. Report/README and publication manifests were fetched back by exact commit and match locally validated content byte-for-byte.\n\n### Current publication gate\n\nAt the 21:56 Asia/Taipei readback, generated-file and commit-trailer checks remain queued. The PR is open/draft and unmerged. The companion BE canonical review gate reports missing exact-commit review proof; publication-copy review is not substituted for it.\n\n---\n\n## Earlier audit publication record — historical snapshot\n\n## Why\n\nThe Agora implementation verification needs reproducible frontend and real-browser evidence alongside the backend report. Frontend tests/configuration belong in execute-plans.\n\nCompanion report: https://github.com/ajoe734/pantheon/pull/8612\n\n## Changes\n\n- Publish 28 original evidence files under `docs/verification/agora_2026-12-08/`, plus a publication README and SHA256 manifest.\n- Preserve the 16-case real-module contract probe, the exact audit config, command outputs, bundle measurements, Chromium/Firebase CSP experiment and positive controls.\n- Explain isolated reruns, absolute-path and version-marker relocation, browser bundling prerequisites and output overwrite behavior.\n- Preserve the original bytes. No product source, lockfile, test include or CI-policy change.\n\n## Historical results and limits\n\nPinned pair: FE `3bf4cc664485e9dd58732f770bfc4c3a6b5bf01b`; BE `a4a7056ff533d9b5af655055971ddd13cdb5eabd`.\n\n315 existing FE tests passed. 16 additional cases: 9 passed / 7 failed. TypeScript, original-pair contract drift, production build and the existing Management bundle gate passed. These are selected module/component tests; the audit config explicitly omits the browser-download global setup. The separate CSP experiment is not a full OAuth or hosted-product acceptance.\n\nThe publication note records Factor #8605 merged and Library #8606 open at 13:00:54 Asia/Taipei. No latest-head cross-repository rerun is claimed.\n\n## Validation\n\n- All 28 files match original SHA256 and byte size; JSON parses.\n- Documentation links and authored-document whitespace checked; original log EOF whitespace preserved.\n- Generated-file guard and scoped worker commit with repo hooks enabled pass.\n- Remote Git tree is identical to the validated local tree.\n- `audit_publish_freshness` completed a separate same-family publication-copy review, **not** canonical cross-family review.\n\n## Delivery status\n\nDraft evidence publication authorized by the user's GitHub documentation request. This branch identifier does not claim canonical TaskStore registration, assigned canonical reviewers or merge approval. The existing review/supervisor gate remains required. No tooling label, review-proof tag or approval bypass is used.\n\n## Published files\n\n- [Full report at the publication commit](https://github.com/ajoe734/pantheon/blob/e29c669e3f64019df9f674d7e827f9d8205a0e03/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/10_IMPLEMENTATION_VERIFICATION_2026-12-08.md)\n- [Frontend/browser evidence](https://github.com/ajoe734/execute-plans/tree/292445fa9d2054162e4069e8f773b939a81266b6/docs/verification/agora_2026-12-08)\n"
+      }
+    ]
+  }
+}

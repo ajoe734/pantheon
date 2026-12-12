@@ -1,0 +1,13 @@
+{
+  "old": {
+    "sha256": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "entries": 42
+  },
+  "new": {
+    "sha256": "sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28",
+    "entries": 43
+  },
+  "reviewed": "/workspace/scratch/cf851ce4a273/audit4_evidence/root/registry_pin_revalidation.json",
+  "assessment": "The two validator results support source-level rejection of a previously published v2 checksum for the same widget, with the current checksum positive control. They do not establish a hosted instance of an old saved widget failing.",
+  "claim_limit": "Do not generalize to deployed data corruption, all saved widgets failing, or hosted acceptance failure without the corresponding instance/read path evidence."
+}

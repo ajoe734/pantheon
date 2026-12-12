@@ -1,0 +1,97 @@
+{
+  "source_sha": "3c188663bc0b45a84a9c0f8ac6b69662e07a74ce",
+  "source_status_before": "",
+  "postgres_data_directory": "/workspace/scratch/cf851ce4a273/audit4_library_pg/cluster-extra-8ywplc3e",
+  "listen_address": "127.0.0.1",
+  "port": 44479,
+  "postgres_binary_version": "postgres (PostgreSQL) 16.2",
+  "psycopg_version": "3.3.9",
+  "pytest_version": "9.2.0",
+  "commands": [
+    [
+      "/workspace/scratch/cf851ce4a273/audit4_library_venv/lib/python3.12/site-packages/pgserver/pginstall/bin/initdb",
+      "-D",
+      "/workspace/scratch/cf851ce4a273/audit4_library_pg/cluster-extra-8ywplc3e",
+      "-U",
+      "verify3_library",
+      "-A",
+      "trust",
+      "--no-locale",
+      "--encoding=UTF8"
+    ],
+    [
+      "/workspace/scratch/cf851ce4a273/audit4_library_venv/lib/python3.12/site-packages/pgserver/pginstall/bin/pg_ctl",
+      "-D",
+      "/workspace/scratch/cf851ce4a273/audit4_library_pg/cluster-extra-8ywplc3e",
+      "-l",
+      "/workspace/scratch/cf851ce4a273/audit4_evidence/library/extra-postgres.log",
+      "-o",
+      "-h 127.0.0.1 -p 44479 -c unix_socket_directories='' -c max_connections=20 -c shared_buffers=32MB",
+      "-w",
+      "-t",
+      "20",
+      "start"
+    ],
+    [
+      "/workspace/scratch/cf851ce4a273/audit4_library_venv/bin/python",
+      "-m",
+      "pytest",
+      "/workspace/scratch/cf851ce4a273/audit4_evidence/library/test_receipt_and_entitlement.py",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--timeout=45",
+      "--junitxml=/workspace/scratch/cf851ce4a273/audit4_evidence/library/receipt_and_entitlement.xml"
+    ],
+    [
+      "/workspace/scratch/cf851ce4a273/audit4_library_venv/lib/python3.12/site-packages/pgserver/pginstall/bin/pg_ctl",
+      "-D",
+      "/workspace/scratch/cf851ce4a273/audit4_library_pg/cluster-extra-8ywplc3e",
+      "-m",
+      "fast",
+      "-w",
+      "-t",
+      "20",
+      "stop"
+    ]
+  ],
+  "runs": [
+    {
+      "command": [
+        "/workspace/scratch/cf851ce4a273/audit4_library_venv/bin/python",
+        "-m",
+        "pytest",
+        "/workspace/scratch/cf851ce4a273/audit4_evidence/library/test_receipt_and_entitlement.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--timeout=45",
+        "--junitxml=/workspace/scratch/cf851ce4a273/audit4_evidence/library/receipt_and_entitlement.xml"
+      ],
+      "log": "receipt_and_entitlement.log",
+      "exit_code": 1,
+      "seconds": 4.991,
+      "name": "receipt_and_entitlement"
+    }
+  ],
+  "database_server_version": "PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit",
+  "database_fsync": "on",
+  "database_unix_socket_directories": "",
+  "postgres_shutdown": {
+    "command": [
+      "/workspace/scratch/cf851ce4a273/audit4_library_venv/lib/python3.12/site-packages/pgserver/pginstall/bin/pg_ctl",
+      "-D",
+      "/workspace/scratch/cf851ce4a273/audit4_library_pg/cluster-extra-8ywplc3e",
+      "-m",
+      "fast",
+      "-w",
+      "-t",
+      "20",
+      "stop"
+    ],
+    "log": "extra-pg-stop.log",
+    "exit_code": 0,
+    "seconds": 0.129
+  },
+  "source_status_after": ""
+}

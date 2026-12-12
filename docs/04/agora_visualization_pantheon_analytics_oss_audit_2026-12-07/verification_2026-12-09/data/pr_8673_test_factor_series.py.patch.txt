@@ -1,0 +1,7 @@
+@@ -1488,5 +1488,5 @@ def reader(*, tenant_id: str, user_id: str, dataset_ref: str, **kw: Any) -> Dict
+     entitled_flag["ok"] = False
+     denied = client.post(url, headers={"Authorization": "Bearer x"}, json=body)
+     assert denied.status_code == 200
+-    assert denied.json()["data"]["status"] == "unavailable"
++    assert denied.json()["data"]["status"] == "denied"
+     assert denied.json()["data"]["unavailable_reason"] == "DATASET_NOT_ENTITLED"

@@ -1,0 +1,2247 @@
+{
+  "observed_at": "2026-12-09 13:02:20 UTC",
+  "be_dev": {
+    "name": "dev",
+    "commit": {
+      "sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "node_id": "C_kwDOR5tTNtoAKDM0MWYyYmMwZjQ5NDAwZjE4MDFjNjVhMTg1YmI4MGVlZjE1NWU5MjU",
+      "commit": {
+        "author": {
+          "name": "ajoe734",
+          "email": "bjoe734@gmail.com",
+          "date": "2026-12-09T12:14:08Z"
+        },
+        "committer": {
+          "name": "GitHub",
+          "email": "noreply@github.com",
+          "date": "2026-12-09T12:14:08Z"
+        },
+        "message": "Merge pull request #8695 from ajoe734/tooling/register-finmind-kbar-enable-20261209\n\nOPS-REMEDIATION-PROBLEM-REGISTER-20261117: FinMind K1 activation",
+        "tree": {
+          "sha": "97d0477cdafe0c8e193892daceb217e0d2601e1e",
+          "url": "https://api.github.com/repos/ajoe734/pantheon/git/trees/97d0477cdafe0c8e193892daceb217e0d2601e1e"
+        },
+        "url": "https://api.github.com/repos/ajoe734/pantheon/git/commits/341f2bc0f49400f1801c65a185bb80eef155e925",
+        "comment_count": 0,
+        "verification": {
+          "verified": true,
+          "reason": "valid",
+          "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrGUYQCRC1aQ7uu5UhlAAANAMQAI6bx1FdtuxAkjKkOk0+XhW2\naVXJ37YtpnmjlTGcw58/TLgZYR3IRLi4sKKgod1yR0Py2MPRK9aTIlzd3FzO3Nc8\nkHnC4DBVPcHHDdoir75hvObMrZKcOg2ycxqAY1nlFBlqF/3sS6YLkzriF1yknt9N\nLFqQzF/9Umnagq5utLSoaP5jV0pYWwUqS+mM7j3Wi1tJ+1BBmM3DVKwWip9JXJtY\nb73Z/z7BK+35NH3cuVy5VESegvVtU9RD0H7Hm6lym1S1XTBNstVDsfClmC/xskJw\nE+3sa42T6pVRMIEcX8sVDTyjlfzPgv6vOSSjw2nX0YdCcJGJNS6rNVIrj0hrQnbs\n4yRMcTfb4GaLSTO8unjOqIYdeHertTlkgw1OFeeQYfQvDzxAPo4XMiYveyNh306k\nSZRu0JGq2+tQdrZuGxWvkAXQuXKD6RTaUK1JkzZDYCyLF5cIjWnOFXqmvXbBZ7P/\nYRH49ZDNEJQ9JSMlIA+m9+A1ziDcdbBbw6/gtDhL4GTZW7tj5YC85YR2BsqzGmCh\ngq5Ae5JMKSHWPTv0zPO6oOHGFHGBapwBk9jFr91paggCqjGqxHO8G0eLBL8wRi8a\nCdyFvuVcAWW1+81fQRbFbzzy5SLBN3p01Z8uuUNi2AcgV3O7IMmCNtdpGBF/teC7\nuLxiqACpztzTfeTJk8T8\n=I/o9\n-----END PGP SIGNATURE-----\n",
+          "payload": "tree 97d0477cdafe0c8e193892daceb217e0d2601e1e\nparent 47977551ce629f2878e9e1230ce4bab046f2a639\nparent 54496341d2d61fc52c1682cd5accf4e03aa20252\nauthor ajoe734 <bjoe734@gmail.com> 1796818448 +0800\ncommitter GitHub <noreply@github.com> 1796818448 +0800\n\nMerge pull request #8695 from ajoe734/tooling/register-finmind-kbar-enable-20261209\n\nOPS-REMEDIATION-PROBLEM-REGISTER-20261117: FinMind K1 activation",
+          "verified_at": "2026-12-09T12:14:08Z"
+        }
+      },
+      "url": "https://api.github.com/repos/ajoe734/pantheon/commits/341f2bc0f49400f1801c65a185bb80eef155e925",
+      "html_url": "https://github.com/ajoe734/pantheon/commit/341f2bc0f49400f1801c65a185bb80eef155e925",
+      "comments_url": "https://api.github.com/repos/ajoe734/pantheon/commits/341f2bc0f49400f1801c65a185bb80eef155e925/comments",
+      "author": {
+        "login": "ajoe734",
+        "id": 169176954,
+        "node_id": "U_kgDOChVveg",
+        "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ajoe734",
+        "html_url": "https://github.com/ajoe734",
+        "followers_url": "https://api.github.com/users/ajoe734/followers",
+        "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+        "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+        "repos_url": "https://api.github.com/users/ajoe734/repos",
+        "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "committer": {
+        "login": "web-flow",
+        "id": 19864447,
+        "node_id": "MDQ6VXNlcjE5ODY0NDQ3",
+        "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/web-flow",
+        "html_url": "https://github.com/web-flow",
+        "followers_url": "https://api.github.com/users/web-flow/followers",
+        "following_url": "https://api.github.com/users/web-flow/following{/other_user}",
+        "gists_url": "https://api.github.com/users/web-flow/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/web-flow/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/web-flow/subscriptions",
+        "organizations_url": "https://api.github.com/users/web-flow/orgs",
+        "repos_url": "https://api.github.com/users/web-flow/repos",
+        "events_url": "https://api.github.com/users/web-flow/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/web-flow/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "parents": [
+        {
+          "sha": "47977551ce629f2878e9e1230ce4bab046f2a639",
+          "url": "https://api.github.com/repos/ajoe734/pantheon/commits/47977551ce629f2878e9e1230ce4bab046f2a639",
+          "html_url": "https://github.com/ajoe734/pantheon/commit/47977551ce629f2878e9e1230ce4bab046f2a639"
+        },
+        {
+          "sha": "54496341d2d61fc52c1682cd5accf4e03aa20252",
+          "url": "https://api.github.com/repos/ajoe734/pantheon/commits/54496341d2d61fc52c1682cd5accf4e03aa20252",
+          "html_url": "https://github.com/ajoe734/pantheon/commit/54496341d2d61fc52c1682cd5accf4e03aa20252"
+        }
+      ]
+    },
+    "_links": {
+      "self": "https://api.github.com/repos/ajoe734/pantheon/branches/dev",
+      "html": "https://github.com/ajoe734/pantheon/tree/dev"
+    },
+    "protected": true,
+    "protection": {
+      "enabled": true,
+      "required_status_checks": {
+        "enforcement_level": "everyone",
+        "contexts": [
+          "Commit trailers",
+          "Runtime mirror guard",
+          "Smoke acceptance",
+          "Service suites",
+          "Pantheon canonical review gate"
+        ],
+        "checks": [
+          {
+            "context": "Commit trailers",
+            "app_id": 15368
+          },
+          {
+            "context": "Runtime mirror guard",
+            "app_id": 15368
+          },
+          {
+            "context": "Smoke acceptance",
+            "app_id": 15368
+          },
+          {
+            "context": "Service suites",
+            "app_id": 15368
+          },
+          {
+            "context": "Pantheon canonical review gate",
+            "app_id": 15368
+          }
+        ]
+      }
+    },
+    "protection_url": "https://api.github.com/repos/ajoe734/pantheon/branches/dev/protection"
+  },
+  "fe_dev": {
+    "name": "dev",
+    "commit": {
+      "sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "node_id": "C_kwDOSVbR4toAKDM4ZWM4NWQyN2UyNmRkMjhlODc4N2QyNDRmYmFjOGMwNGZmMzM3NGQ",
+      "commit": {
+        "author": {
+          "name": "ajoe734",
+          "email": "bjoe734@gmail.com",
+          "date": "2026-12-09T10:50:16Z"
+        },
+        "committer": {
+          "name": "GitHub",
+          "email": "noreply@github.com",
+          "date": "2026-12-09T10:50:16Z"
+        },
+        "message": "Merge pull request #1214 from ajoe734/task/AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208\n\nAGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208: Canonical fixtures, library i18n guard & real BFF Library journeys",
+        "tree": {
+          "sha": "5a76c7c1b8424d68fad66f77a5b03183d00013a9",
+          "url": "https://api.github.com/repos/ajoe734/execute-plans/git/trees/5a76c7c1b8424d68fad66f77a5b03183d00013a9"
+        },
+        "url": "https://api.github.com/repos/ajoe734/execute-plans/git/commits/38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+        "comment_count": 0,
+        "verification": {
+          "verified": true,
+          "reason": "valid",
+          "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrGTJoCRC1aQ7uu5UhlAAAolYQAH524OjC4iXArqcqPbFFMg+V\n+xvrpQ8TJxvGOXLHW2Tkf8+TKhmRwC/ArM4zjKGPzOD8dGlyJxXJ6tEjECqt3NmF\nfviq+NJBC0YOoV4/9DC/kDkz1KD//4KnozTDqQYcuUThDTB6rBV3nc2Mvl8kG0ME\nNH/cuvy0QY6KE0AgV+S5RTWxKCfA+ZEsxbOmSNZHP356KJdQ+qRl+MCXODK0M2PL\ndv/GLLVXWO+nOrn7wjfZeBadlRqtr6spiAuA9LEp05n5orZ5jF299AdpHQZym6nt\nRQ76qIz4663INm0weUO+WCMbmTMDzavkku0ZKsXl+q9Vj+38MfOl608KMjd2Oy8+\n9mIyCK4WGutVWN1QZk9XGob+Rve55oJ8vV6vw5meP2guKJobqwryjvKwdk1D3S/l\nrLq7ZHudzCpQpnoJDkogyNVWNynCfGwqk6MgFEcmnMqcUXkSRxZsYPEdo3oVR89r\nCUg81utSikc22pDWLEWzwkreS9plx6XY1IYl2QzWhKMIOUVijSO8HDeBdjGBQa0/\njBuOH3gGj8VKqKOR40HVk5nRMgIdLh4JcHiTg10JBLknvybuNEw4meXF0jfB9Uwz\n49Ie6ojLrG8VmEatslWEQEF1eS4YiYcuunwAUJjV20eSmk17IdKI+VLvQUkcNolf\nd7m4V3LUtFwC1g7jeGV4\n=H5pi\n-----END PGP SIGNATURE-----\n",
+          "payload": "tree 5a76c7c1b8424d68fad66f77a5b03183d00013a9\nparent 2562797b535e04fe10154b6310b9fbbef4dc4fe3\nparent b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175\nauthor ajoe734 <bjoe734@gmail.com> 1796813416 +0800\ncommitter GitHub <noreply@github.com> 1796813416 +0800\n\nMerge pull request #1214 from ajoe734/task/AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208\n\nAGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208: Canonical fixtures, library i18n guard & real BFF Library journeys",
+          "verified_at": "2026-12-09T10:50:17Z"
+        }
+      },
+      "url": "https://api.github.com/repos/ajoe734/execute-plans/commits/38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "html_url": "https://github.com/ajoe734/execute-plans/commit/38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "comments_url": "https://api.github.com/repos/ajoe734/execute-plans/commits/38ec85d27e26dd28e8787d244fbac8c04ff3374d/comments",
+      "author": {
+        "login": "ajoe734",
+        "id": 169176954,
+        "node_id": "U_kgDOChVveg",
+        "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ajoe734",
+        "html_url": "https://github.com/ajoe734",
+        "followers_url": "https://api.github.com/users/ajoe734/followers",
+        "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+        "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+        "repos_url": "https://api.github.com/users/ajoe734/repos",
+        "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "committer": {
+        "login": "web-flow",
+        "id": 19864447,
+        "node_id": "MDQ6VXNlcjE5ODY0NDQ3",
+        "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/web-flow",
+        "html_url": "https://github.com/web-flow",
+        "followers_url": "https://api.github.com/users/web-flow/followers",
+        "following_url": "https://api.github.com/users/web-flow/following{/other_user}",
+        "gists_url": "https://api.github.com/users/web-flow/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/web-flow/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/web-flow/subscriptions",
+        "organizations_url": "https://api.github.com/users/web-flow/orgs",
+        "repos_url": "https://api.github.com/users/web-flow/repos",
+        "events_url": "https://api.github.com/users/web-flow/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/web-flow/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "parents": [
+        {
+          "sha": "2562797b535e04fe10154b6310b9fbbef4dc4fe3",
+          "url": "https://api.github.com/repos/ajoe734/execute-plans/commits/2562797b535e04fe10154b6310b9fbbef4dc4fe3",
+          "html_url": "https://github.com/ajoe734/execute-plans/commit/2562797b535e04fe10154b6310b9fbbef4dc4fe3"
+        },
+        {
+          "sha": "b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175",
+          "url": "https://api.github.com/repos/ajoe734/execute-plans/commits/b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175",
+          "html_url": "https://github.com/ajoe734/execute-plans/commit/b79c8b89a35c40c5e9d4ff39e2ff9b6bb992c175"
+        }
+      ]
+    },
+    "_links": {
+      "self": "https://api.github.com/repos/ajoe734/execute-plans/branches/dev",
+      "html": "https://github.com/ajoe734/execute-plans/tree/dev"
+    },
+    "protected": true,
+    "protection": {
+      "enabled": true,
+      "required_status_checks": {
+        "enforcement_level": "non_admins",
+        "contexts": [
+          "Commit trailers",
+          "Generated files guard",
+          "Component merge gate",
+          "Pantheon canonical review gate"
+        ],
+        "checks": [
+          {
+            "context": "Commit trailers",
+            "app_id": 15368
+          },
+          {
+            "context": "Generated files guard",
+            "app_id": 15368
+          },
+          {
+            "context": "Component merge gate",
+            "app_id": 15368
+          },
+          {
+            "context": "Pantheon canonical review gate",
+            "app_id": 15368
+          }
+        ]
+      }
+    },
+    "protection_url": "https://api.github.com/repos/ajoe734/execute-plans/branches/dev/protection"
+  },
+  "proof_pr": {
+    "url": "https://api.github.com/repos/ajoe734/pantheon/pulls/8696",
+    "id": 5733144820,
+    "node_id": "PR_kwDOR5tTNs8AAAABVbjY9A",
+    "html_url": "https://github.com/ajoe734/pantheon/pull/8696",
+    "diff_url": "https://github.com/ajoe734/pantheon/pull/8696.diff",
+    "patch_url": "https://github.com/ajoe734/pantheon/pull/8696.patch",
+    "issue_url": "https://api.github.com/repos/ajoe734/pantheon/issues/8696",
+    "commits_url": "https://api.github.com/repos/ajoe734/pantheon/pulls/8696/commits",
+    "review_comments_url": "https://api.github.com/repos/ajoe734/pantheon/pulls/8696/comments",
+    "review_comment_url": "https://api.github.com/repos/ajoe734/pantheon/pulls/comments{/number}",
+    "comments_url": "https://api.github.com/repos/ajoe734/pantheon/issues/8696/comments",
+    "statuses_url": "https://api.github.com/repos/ajoe734/pantheon/statuses/73753ed1108a08967170f1de0bd9d745c6fb6fbe",
+    "number": 8696,
+    "state": "open",
+    "locked": false,
+    "title": "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209: hosted proof runner and workflow",
+    "user": {
+      "login": "ajoe734",
+      "id": 169176954,
+      "node_id": "U_kgDOChVveg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/ajoe734",
+      "html_url": "https://github.com/ajoe734",
+      "followers_url": "https://api.github.com/users/ajoe734/followers",
+      "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+      "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+      "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+      "repos_url": "https://api.github.com/users/ajoe734/repos",
+      "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "Adds scripts/run_agora_viz_v23_hosted_proof.py (+tests), the workflow_dispatch-only agora-viz-v23-hosted-proof.yml, and a pending evidence record. Fail-closed: unprobed keys are written false; exit 1 unless the v22 verifier accepts. Not executed live (no secrets in sandbox). verify_agora_viz_v22_hosted_acceptance.py is unchanged.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+    "labels": [],
+    "milestone": null,
+    "active_lock_reason": null,
+    "created_at": "2026-12-09T12:21:05Z",
+    "updated_at": "2026-12-09T12:51:30Z",
+    "closed_at": null,
+    "merged_at": null,
+    "merge_commit_sha": "894aca8f954dc86644ff221af9ffaf97feb83773",
+    "assignee": null,
+    "assignees": [],
+    "requested_reviewers": [],
+    "requested_teams": [],
+    "head": {
+      "label": "ajoe734:task/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209",
+      "ref": "task/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209",
+      "repo": {
+        "id": 1201361718,
+        "node_id": "R_kgDOR5tTNg",
+        "name": "pantheon",
+        "full_name": "ajoe734/pantheon",
+        "owner": {
+          "login": "ajoe734",
+          "id": 169176954,
+          "node_id": "U_kgDOChVveg",
+          "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+          "gravatar_id": "",
+          "url": "https://api.github.com/users/ajoe734",
+          "html_url": "https://github.com/ajoe734",
+          "followers_url": "https://api.github.com/users/ajoe734/followers",
+          "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+          "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+          "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+          "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+          "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+          "repos_url": "https://api.github.com/users/ajoe734/repos",
+          "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+          "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+          "type": "User",
+          "user_view_type": "public",
+          "site_admin": false
+        },
+        "private": false,
+        "fork": false,
+        "archived": false,
+        "disabled": false,
+        "description": "Pantheon multi-persona automated trading system",
+        "homepage": null,
+        "language": "Python",
+        "visibility": "public",
+        "is_template": false,
+        "topics": [],
+        "forks_count": 0,
+        "forks": 0,
+        "stargazers_count": 1,
+        "watchers_count": 1,
+        "watchers": 1,
+        "open_issues_count": 61,
+        "open_issues": 61,
+        "size": 186167,
+        "default_branch": "dev",
+        "has_issues": true,
+        "has_projects": true,
+        "has_wiki": false,
+        "has_pages": false,
+        "has_downloads": false,
+        "has_discussions": false,
+        "has_pull_requests": true,
+        "pushed_at": "2026-12-09T13:00:26Z",
+        "created_at": "2026-04-04T15:19:42Z",
+        "updated_at": "2026-11-23T23:38:22Z",
+        "allow_forking": true,
+        "web_commit_signoff_required": false,
+        "pull_request_creation_policy": "all",
+        "license": null,
+        "url": "https://api.github.com/repos/ajoe734/pantheon",
+        "html_url": "https://github.com/ajoe734/pantheon",
+        "archive_url": "https://api.github.com/repos/ajoe734/pantheon/{archive_format}{/ref}",
+        "assignees_url": "https://api.github.com/repos/ajoe734/pantheon/assignees{/user}",
+        "blobs_url": "https://api.github.com/repos/ajoe734/pantheon/git/blobs{/sha}",
+        "branches_url": "https://api.github.com/repos/ajoe734/pantheon/branches{/branch}",
+        "collaborators_url": "https://api.github.com/repos/ajoe734/pantheon/collaborators{/collaborator}",
+        "comments_url": "https://api.github.com/repos/ajoe734/pantheon/comments{/number}",
+        "commits_url": "https://api.github.com/repos/ajoe734/pantheon/commits{/sha}",
+        "compare_url": "https://api.github.com/repos/ajoe734/pantheon/compare/{base}...{head}",
+        "contents_url": "https://api.github.com/repos/ajoe734/pantheon/contents/{+path}",
+        "contributors_url": "https://api.github.com/repos/ajoe734/pantheon/contributors",
+        "deployments_url": "https://api.github.com/repos/ajoe734/pantheon/deployments",
+        "downloads_url": "https://api.github.com/repos/ajoe734/pantheon/downloads",
+        "events_url": "https://api.github.com/repos/ajoe734/pantheon/events",
+        "forks_url": "https://api.github.com/repos/ajoe734/pantheon/forks",
+        "git_commits_url": "https://api.github.com/repos/ajoe734/pantheon/git/commits{/sha}",
+        "git_refs_url": "https://api.github.com/repos/ajoe734/pantheon/git/refs{/sha}",
+        "git_tags_url": "https://api.github.com/repos/ajoe734/pantheon/git/tags{/sha}",
+        "git_url": "git://github.com/ajoe734/pantheon.git",
+        "issue_comment_url": "https://api.github.com/repos/ajoe734/pantheon/issues/comments{/number}",
+        "issue_events_url": "https://api.github.com/repos/ajoe734/pantheon/issues/events{/number}",
+        "issues_url": "https://api.github.com/repos/ajoe734/pantheon/issues{/number}",
+        "keys_url": "https://api.github.com/repos/ajoe734/pantheon/keys{/key_id}",
+        "labels_url": "https://api.github.com/repos/ajoe734/pantheon/labels{/name}",
+        "languages_url": "https://api.github.com/repos/ajoe734/pantheon/languages",
+        "merges_url": "https://api.github.com/repos/ajoe734/pantheon/merges",
+        "milestones_url": "https://api.github.com/repos/ajoe734/pantheon/milestones{/number}",
+        "notifications_url": "https://api.github.com/repos/ajoe734/pantheon/notifications{?since,all,participating}",
+        "pulls_url": "https://api.github.com/repos/ajoe734/pantheon/pulls{/number}",
+        "releases_url": "https://api.github.com/repos/ajoe734/pantheon/releases{/id}",
+        "ssh_url": "git@github.com:ajoe734/pantheon.git",
+        "stargazers_url": "https://api.github.com/repos/ajoe734/pantheon/stargazers",
+        "statuses_url": "https://api.github.com/repos/ajoe734/pantheon/statuses/{sha}",
+        "subscribers_url": "https://api.github.com/repos/ajoe734/pantheon/subscribers",
+        "subscription_url": "https://api.github.com/repos/ajoe734/pantheon/subscription",
+        "tags_url": "https://api.github.com/repos/ajoe734/pantheon/tags",
+        "teams_url": "https://api.github.com/repos/ajoe734/pantheon/teams",
+        "trees_url": "https://api.github.com/repos/ajoe734/pantheon/git/trees{/sha}",
+        "clone_url": "https://github.com/ajoe734/pantheon.git",
+        "mirror_url": null,
+        "hooks_url": "https://api.github.com/repos/ajoe734/pantheon/hooks",
+        "svn_url": "https://github.com/ajoe734/pantheon"
+      },
+      "sha": "73753ed1108a08967170f1de0bd9d745c6fb6fbe",
+      "user": {
+        "login": "ajoe734",
+        "id": 169176954,
+        "node_id": "U_kgDOChVveg",
+        "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ajoe734",
+        "html_url": "https://github.com/ajoe734",
+        "followers_url": "https://api.github.com/users/ajoe734/followers",
+        "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+        "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+        "repos_url": "https://api.github.com/users/ajoe734/repos",
+        "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      }
+    },
+    "base": {
+      "label": "ajoe734:dev",
+      "ref": "dev",
+      "repo": {
+        "id": 1201361718,
+        "node_id": "R_kgDOR5tTNg",
+        "name": "pantheon",
+        "full_name": "ajoe734/pantheon",
+        "owner": {
+          "login": "ajoe734",
+          "id": 169176954,
+          "node_id": "U_kgDOChVveg",
+          "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+          "gravatar_id": "",
+          "url": "https://api.github.com/users/ajoe734",
+          "html_url": "https://github.com/ajoe734",
+          "followers_url": "https://api.github.com/users/ajoe734/followers",
+          "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+          "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+          "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+          "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+          "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+          "repos_url": "https://api.github.com/users/ajoe734/repos",
+          "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+          "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+          "type": "User",
+          "user_view_type": "public",
+          "site_admin": false
+        },
+        "private": false,
+        "fork": false,
+        "archived": false,
+        "disabled": false,
+        "description": "Pantheon multi-persona automated trading system",
+        "homepage": null,
+        "language": "Python",
+        "visibility": "public",
+        "is_template": false,
+        "topics": [],
+        "forks_count": 0,
+        "forks": 0,
+        "stargazers_count": 1,
+        "watchers_count": 1,
+        "watchers": 1,
+        "open_issues_count": 61,
+        "open_issues": 61,
+        "size": 186167,
+        "default_branch": "dev",
+        "has_issues": true,
+        "has_projects": true,
+        "has_wiki": false,
+        "has_pages": false,
+        "has_downloads": false,
+        "has_discussions": false,
+        "has_pull_requests": true,
+        "pushed_at": "2026-12-09T13:00:26Z",
+        "created_at": "2026-04-04T15:19:42Z",
+        "updated_at": "2026-11-23T23:38:22Z",
+        "allow_forking": true,
+        "web_commit_signoff_required": false,
+        "pull_request_creation_policy": "all",
+        "license": null,
+        "url": "https://api.github.com/repos/ajoe734/pantheon",
+        "html_url": "https://github.com/ajoe734/pantheon",
+        "archive_url": "https://api.github.com/repos/ajoe734/pantheon/{archive_format}{/ref}",
+        "assignees_url": "https://api.github.com/repos/ajoe734/pantheon/assignees{/user}",
+        "blobs_url": "https://api.github.com/repos/ajoe734/pantheon/git/blobs{/sha}",
+        "branches_url": "https://api.github.com/repos/ajoe734/pantheon/branches{/branch}",
+        "collaborators_url": "https://api.github.com/repos/ajoe734/pantheon/collaborators{/collaborator}",
+        "comments_url": "https://api.github.com/repos/ajoe734/pantheon/comments{/number}",
+        "commits_url": "https://api.github.com/repos/ajoe734/pantheon/commits{/sha}",
+        "compare_url": "https://api.github.com/repos/ajoe734/pantheon/compare/{base}...{head}",
+        "contents_url": "https://api.github.com/repos/ajoe734/pantheon/contents/{+path}",
+        "contributors_url": "https://api.github.com/repos/ajoe734/pantheon/contributors",
+        "deployments_url": "https://api.github.com/repos/ajoe734/pantheon/deployments",
+        "downloads_url": "https://api.github.com/repos/ajoe734/pantheon/downloads",
+        "events_url": "https://api.github.com/repos/ajoe734/pantheon/events",
+        "forks_url": "https://api.github.com/repos/ajoe734/pantheon/forks",
+        "git_commits_url": "https://api.github.com/repos/ajoe734/pantheon/git/commits{/sha}",
+        "git_refs_url": "https://api.github.com/repos/ajoe734/pantheon/git/refs{/sha}",
+        "git_tags_url": "https://api.github.com/repos/ajoe734/pantheon/git/tags{/sha}",
+        "git_url": "git://github.com/ajoe734/pantheon.git",
+        "issue_comment_url": "https://api.github.com/repos/ajoe734/pantheon/issues/comments{/number}",
+        "issue_events_url": "https://api.github.com/repos/ajoe734/pantheon/issues/events{/number}",
+        "issues_url": "https://api.github.com/repos/ajoe734/pantheon/issues{/number}",
+        "keys_url": "https://api.github.com/repos/ajoe734/pantheon/keys{/key_id}",
+        "labels_url": "https://api.github.com/repos/ajoe734/pantheon/labels{/name}",
+        "languages_url": "https://api.github.com/repos/ajoe734/pantheon/languages",
+        "merges_url": "https://api.github.com/repos/ajoe734/pantheon/merges",
+        "milestones_url": "https://api.github.com/repos/ajoe734/pantheon/milestones{/number}",
+        "notifications_url": "https://api.github.com/repos/ajoe734/pantheon/notifications{?since,all,participating}",
+        "pulls_url": "https://api.github.com/repos/ajoe734/pantheon/pulls{/number}",
+        "releases_url": "https://api.github.com/repos/ajoe734/pantheon/releases{/id}",
+        "ssh_url": "git@github.com:ajoe734/pantheon.git",
+        "stargazers_url": "https://api.github.com/repos/ajoe734/pantheon/stargazers",
+        "statuses_url": "https://api.github.com/repos/ajoe734/pantheon/statuses/{sha}",
+        "subscribers_url": "https://api.github.com/repos/ajoe734/pantheon/subscribers",
+        "subscription_url": "https://api.github.com/repos/ajoe734/pantheon/subscription",
+        "tags_url": "https://api.github.com/repos/ajoe734/pantheon/tags",
+        "teams_url": "https://api.github.com/repos/ajoe734/pantheon/teams",
+        "trees_url": "https://api.github.com/repos/ajoe734/pantheon/git/trees{/sha}",
+        "clone_url": "https://github.com/ajoe734/pantheon.git",
+        "mirror_url": null,
+        "hooks_url": "https://api.github.com/repos/ajoe734/pantheon/hooks",
+        "svn_url": "https://github.com/ajoe734/pantheon"
+      },
+      "sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "user": {
+        "login": "ajoe734",
+        "id": 169176954,
+        "node_id": "U_kgDOChVveg",
+        "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ajoe734",
+        "html_url": "https://github.com/ajoe734",
+        "followers_url": "https://api.github.com/users/ajoe734/followers",
+        "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+        "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+        "repos_url": "https://api.github.com/users/ajoe734/repos",
+        "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      }
+    },
+    "_links": {
+      "comments": {
+        "href": "https://api.github.com/repos/ajoe734/pantheon/issues/8696/comments"
+      },
+      "commits": {
+        "href": "https://api.github.com/repos/ajoe734/pantheon/pulls/8696/commits"
+      },
+      "statuses": {
+        "href": "https://api.github.com/repos/ajoe734/pantheon/statuses/73753ed1108a08967170f1de0bd9d745c6fb6fbe"
+      },
+      "html": {
+        "href": "https://github.com/ajoe734/pantheon/pull/8696"
+      },
+      "issue": {
+        "href": "https://api.github.com/repos/ajoe734/pantheon/issues/8696"
+      },
+      "review_comments": {
+        "href": "https://api.github.com/repos/ajoe734/pantheon/pulls/8696/comments"
+      },
+      "review_comment": {
+        "href": "https://api.github.com/repos/ajoe734/pantheon/pulls/comments{/number}"
+      },
+      "self": {
+        "href": "https://api.github.com/repos/ajoe734/pantheon/pulls/8696"
+      }
+    },
+    "author_association": "OWNER",
+    "auto_merge": null,
+    "draft": false,
+    "merged": false,
+    "mergeable": true,
+    "rebaseable": true,
+    "mergeable_state": "blocked",
+    "merged_by": null,
+    "comments": 0,
+    "review_comments": 0,
+    "maintainer_can_modify": false,
+    "commits": 3,
+    "additions": 1907,
+    "deletions": 0,
+    "changed_files": 4
+  },
+  "be_ci": {
+    "id": 48299483131,
+    "name": "Branch CI Gate",
+    "node_id": "WFR_kwLOR5tTNs8AAAALPt-f-w",
+    "head_branch": "dev",
+    "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+    "path": ".github/workflows/branch-ci.yml",
+    "display_title": "Branch CI Gate",
+    "run_number": 36142,
+    "event": "push",
+    "status": "in_progress",
+    "conclusion": null,
+    "workflow_id": 278205246,
+    "check_suite_id": 130565644176,
+    "check_suite_node_id": "CS_kwDOR5tTNs8AAAAeZlGfkA",
+    "url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+    "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131",
+    "pull_requests": [],
+    "created_at": "2026-12-09T12:14:11Z",
+    "updated_at": "2026-12-09T13:00:59Z",
+    "actor": {
+      "login": "ajoe734",
+      "id": 169176954,
+      "node_id": "U_kgDOChVveg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/ajoe734",
+      "html_url": "https://github.com/ajoe734",
+      "followers_url": "https://api.github.com/users/ajoe734/followers",
+      "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+      "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+      "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+      "repos_url": "https://api.github.com/users/ajoe734/repos",
+      "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "run_attempt": 1,
+    "referenced_workflows": [],
+    "run_started_at": "2026-12-09T12:14:11Z",
+    "triggering_actor": {
+      "login": "ajoe734",
+      "id": 169176954,
+      "node_id": "U_kgDOChVveg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/ajoe734",
+      "html_url": "https://github.com/ajoe734",
+      "followers_url": "https://api.github.com/users/ajoe734/followers",
+      "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+      "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+      "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+      "repos_url": "https://api.github.com/users/ajoe734/repos",
+      "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "jobs_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131/jobs",
+    "logs_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131/logs",
+    "check_suite_url": "https://api.github.com/repos/ajoe734/pantheon/check-suites/130565644176",
+    "artifacts_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131/artifacts",
+    "cancel_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131/cancel",
+    "rerun_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131/rerun",
+    "previous_attempt_url": null,
+    "workflow_url": "https://api.github.com/repos/ajoe734/pantheon/actions/workflows/278205246",
+    "head_commit": {
+      "id": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "tree_id": "97d0477cdafe0c8e193892daceb217e0d2601e1e",
+      "message": "Merge pull request #8695 from ajoe734/tooling/register-finmind-kbar-enable-20261209\n\nOPS-REMEDIATION-PROBLEM-REGISTER-20261117: FinMind K1 activation",
+      "timestamp": "2026-12-09T12:14:08Z",
+      "author": {
+        "name": "ajoe734",
+        "email": "bjoe734@gmail.com"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com"
+      }
+    },
+    "repository": {
+      "id": 1201361718,
+      "node_id": "R_kgDOR5tTNg",
+      "name": "pantheon",
+      "full_name": "ajoe734/pantheon",
+      "private": false,
+      "owner": {
+        "login": "ajoe734",
+        "id": 169176954,
+        "node_id": "U_kgDOChVveg",
+        "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ajoe734",
+        "html_url": "https://github.com/ajoe734",
+        "followers_url": "https://api.github.com/users/ajoe734/followers",
+        "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+        "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+        "repos_url": "https://api.github.com/users/ajoe734/repos",
+        "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "html_url": "https://github.com/ajoe734/pantheon",
+      "description": "Pantheon multi-persona automated trading system",
+      "fork": false,
+      "url": "https://api.github.com/repos/ajoe734/pantheon",
+      "forks_url": "https://api.github.com/repos/ajoe734/pantheon/forks",
+      "keys_url": "https://api.github.com/repos/ajoe734/pantheon/keys{/key_id}",
+      "collaborators_url": "https://api.github.com/repos/ajoe734/pantheon/collaborators{/collaborator}",
+      "teams_url": "https://api.github.com/repos/ajoe734/pantheon/teams",
+      "hooks_url": "https://api.github.com/repos/ajoe734/pantheon/hooks",
+      "issue_events_url": "https://api.github.com/repos/ajoe734/pantheon/issues/events{/number}",
+      "events_url": "https://api.github.com/repos/ajoe734/pantheon/events",
+      "assignees_url": "https://api.github.com/repos/ajoe734/pantheon/assignees{/user}",
+      "branches_url": "https://api.github.com/repos/ajoe734/pantheon/branches{/branch}",
+      "tags_url": "https://api.github.com/repos/ajoe734/pantheon/tags",
+      "blobs_url": "https://api.github.com/repos/ajoe734/pantheon/git/blobs{/sha}",
+      "git_tags_url": "https://api.github.com/repos/ajoe734/pantheon/git/tags{/sha}",
+      "git_refs_url": "https://api.github.com/repos/ajoe734/pantheon/git/refs{/sha}",
+      "trees_url": "https://api.github.com/repos/ajoe734/pantheon/git/trees{/sha}",
+      "statuses_url": "https://api.github.com/repos/ajoe734/pantheon/statuses/{sha}",
+      "languages_url": "https://api.github.com/repos/ajoe734/pantheon/languages",
+      "stargazers_url": "https://api.github.com/repos/ajoe734/pantheon/stargazers",
+      "contributors_url": "https://api.github.com/repos/ajoe734/pantheon/contributors",
+      "subscribers_url": "https://api.github.com/repos/ajoe734/pantheon/subscribers",
+      "subscription_url": "https://api.github.com/repos/ajoe734/pantheon/subscription",
+      "commits_url": "https://api.github.com/repos/ajoe734/pantheon/commits{/sha}",
+      "git_commits_url": "https://api.github.com/repos/ajoe734/pantheon/git/commits{/sha}",
+      "comments_url": "https://api.github.com/repos/ajoe734/pantheon/comments{/number}",
+      "issue_comment_url": "https://api.github.com/repos/ajoe734/pantheon/issues/comments{/number}",
+      "contents_url": "https://api.github.com/repos/ajoe734/pantheon/contents/{+path}",
+      "compare_url": "https://api.github.com/repos/ajoe734/pantheon/compare/{base}...{head}",
+      "merges_url": "https://api.github.com/repos/ajoe734/pantheon/merges",
+      "archive_url": "https://api.github.com/repos/ajoe734/pantheon/{archive_format}{/ref}",
+      "downloads_url": "https://api.github.com/repos/ajoe734/pantheon/downloads",
+      "issues_url": "https://api.github.com/repos/ajoe734/pantheon/issues{/number}",
+      "pulls_url": "https://api.github.com/repos/ajoe734/pantheon/pulls{/number}",
+      "milestones_url": "https://api.github.com/repos/ajoe734/pantheon/milestones{/number}",
+      "notifications_url": "https://api.github.com/repos/ajoe734/pantheon/notifications{?since,all,participating}",
+      "labels_url": "https://api.github.com/repos/ajoe734/pantheon/labels{/name}",
+      "releases_url": "https://api.github.com/repos/ajoe734/pantheon/releases{/id}",
+      "deployments_url": "https://api.github.com/repos/ajoe734/pantheon/deployments"
+    },
+    "head_repository": {
+      "id": 1201361718,
+      "node_id": "R_kgDOR5tTNg",
+      "name": "pantheon",
+      "full_name": "ajoe734/pantheon",
+      "private": false,
+      "owner": {
+        "login": "ajoe734",
+        "id": 169176954,
+        "node_id": "U_kgDOChVveg",
+        "avatar_url": "https://avatars.githubusercontent.com/u/169176954?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ajoe734",
+        "html_url": "https://github.com/ajoe734",
+        "followers_url": "https://api.github.com/users/ajoe734/followers",
+        "following_url": "https://api.github.com/users/ajoe734/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ajoe734/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ajoe734/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ajoe734/subscriptions",
+        "organizations_url": "https://api.github.com/users/ajoe734/orgs",
+        "repos_url": "https://api.github.com/users/ajoe734/repos",
+        "events_url": "https://api.github.com/users/ajoe734/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ajoe734/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "html_url": "https://github.com/ajoe734/pantheon",
+      "description": "Pantheon multi-persona automated trading system",
+      "fork": false,
+      "url": "https://api.github.com/repos/ajoe734/pantheon",
+      "forks_url": "https://api.github.com/repos/ajoe734/pantheon/forks",
+      "keys_url": "https://api.github.com/repos/ajoe734/pantheon/keys{/key_id}",
+      "collaborators_url": "https://api.github.com/repos/ajoe734/pantheon/collaborators{/collaborator}",
+      "teams_url": "https://api.github.com/repos/ajoe734/pantheon/teams",
+      "hooks_url": "https://api.github.com/repos/ajoe734/pantheon/hooks",
+      "issue_events_url": "https://api.github.com/repos/ajoe734/pantheon/issues/events{/number}",
+      "events_url": "https://api.github.com/repos/ajoe734/pantheon/events",
+      "assignees_url": "https://api.github.com/repos/ajoe734/pantheon/assignees{/user}",
+      "branches_url": "https://api.github.com/repos/ajoe734/pantheon/branches{/branch}",
+      "tags_url": "https://api.github.com/repos/ajoe734/pantheon/tags",
+      "blobs_url": "https://api.github.com/repos/ajoe734/pantheon/git/blobs{/sha}",
+      "git_tags_url": "https://api.github.com/repos/ajoe734/pantheon/git/tags{/sha}",
+      "git_refs_url": "https://api.github.com/repos/ajoe734/pantheon/git/refs{/sha}",
+      "trees_url": "https://api.github.com/repos/ajoe734/pantheon/git/trees{/sha}",
+      "statuses_url": "https://api.github.com/repos/ajoe734/pantheon/statuses/{sha}",
+      "languages_url": "https://api.github.com/repos/ajoe734/pantheon/languages",
+      "stargazers_url": "https://api.github.com/repos/ajoe734/pantheon/stargazers",
+      "contributors_url": "https://api.github.com/repos/ajoe734/pantheon/contributors",
+      "subscribers_url": "https://api.github.com/repos/ajoe734/pantheon/subscribers",
+      "subscription_url": "https://api.github.com/repos/ajoe734/pantheon/subscription",
+      "commits_url": "https://api.github.com/repos/ajoe734/pantheon/commits{/sha}",
+      "git_commits_url": "https://api.github.com/repos/ajoe734/pantheon/git/commits{/sha}",
+      "comments_url": "https://api.github.com/repos/ajoe734/pantheon/comments{/number}",
+      "issue_comment_url": "https://api.github.com/repos/ajoe734/pantheon/issues/comments{/number}",
+      "contents_url": "https://api.github.com/repos/ajoe734/pantheon/contents/{+path}",
+      "compare_url": "https://api.github.com/repos/ajoe734/pantheon/compare/{base}...{head}",
+      "merges_url": "https://api.github.com/repos/ajoe734/pantheon/merges",
+      "archive_url": "https://api.github.com/repos/ajoe734/pantheon/{archive_format}{/ref}",
+      "downloads_url": "https://api.github.com/repos/ajoe734/pantheon/downloads",
+      "issues_url": "https://api.github.com/repos/ajoe734/pantheon/issues{/number}",
+      "pulls_url": "https://api.github.com/repos/ajoe734/pantheon/pulls{/number}",
+      "milestones_url": "https://api.github.com/repos/ajoe734/pantheon/milestones{/number}",
+      "notifications_url": "https://api.github.com/repos/ajoe734/pantheon/notifications{?since,all,participating}",
+      "labels_url": "https://api.github.com/repos/ajoe734/pantheon/labels{/name}",
+      "releases_url": "https://api.github.com/repos/ajoe734/pantheon/releases{/id}",
+      "deployments_url": "https://api.github.com/repos/ajoe734/pantheon/deployments"
+    }
+  },
+  "be_ci_jobs": {
+    "total_count": 14,
+    "jobs": [
+      {
+        "id": 148295052623,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihxLtTw",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295052623",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295052623",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:26:27Z",
+        "started_at": "2026-12-09T12:26:30Z",
+        "completed_at": "2026-12-09T12:26:58Z",
+        "name": "Runtime mirror guard",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:26:31Z",
+            "completed_at": "2026-12-09T12:26:31Z"
+          },
+          {
+            "name": "Validate explicit promote dispatch",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 2,
+            "started_at": "2026-12-09T12:26:31Z",
+            "completed_at": "2026-12-09T12:26:31Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:26:31Z",
+            "completed_at": "2026-12-09T12:26:54Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:26:54Z",
+            "completed_at": "2026-12-09T12:26:55Z"
+          },
+          {
+            "name": "Diff against base",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:26:55Z",
+            "completed_at": "2026-12-09T12:26:55Z"
+          },
+          {
+            "name": "Diff budget",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 6,
+            "started_at": "2026-12-09T12:26:55Z",
+            "completed_at": "2026-12-09T12:26:55Z"
+          },
+          {
+            "name": "Reject embedded frontend mirror",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 7,
+            "started_at": "2026-12-09T12:26:55Z",
+            "completed_at": "2026-12-09T12:26:55Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 13,
+            "started_at": "2026-12-09T12:26:55Z",
+            "completed_at": "2026-12-09T12:26:55Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 14,
+            "started_at": "2026-12-09T12:26:55Z",
+            "completed_at": "2026-12-09T12:26:55Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 15,
+            "started_at": "2026-12-09T12:26:55Z",
+            "completed_at": "2026-12-09T12:26:55Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295052623",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633239,
+        "runner_name": "GitHub Actions 1000633239",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295053193,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihxLviQ",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295053193",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295053193",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:26:27Z",
+        "started_at": "2026-12-09T12:27:01Z",
+        "completed_at": "2026-12-09T12:27:34Z",
+        "name": "Commit trailers",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:27:02Z",
+            "completed_at": "2026-12-09T12:27:04Z"
+          },
+          {
+            "name": "Validate explicit promote dispatch",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 2,
+            "started_at": "2026-12-09T12:27:04Z",
+            "completed_at": "2026-12-09T12:27:04Z"
+          },
+          {
+            "name": "Checkout",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:27:04Z",
+            "completed_at": "2026-12-09T12:27:24Z"
+          },
+          {
+            "name": "Determine commit range",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:27:24Z",
+            "completed_at": "2026-12-09T12:27:25Z"
+          },
+          {
+            "name": "Set up Python",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:27:25Z",
+            "completed_at": "2026-12-09T12:27:25Z"
+          },
+          {
+            "name": "Check commit trailers",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 6,
+            "started_at": "2026-12-09T12:27:25Z",
+            "completed_at": "2026-12-09T12:27:31Z"
+          },
+          {
+            "name": "Post Set up Python",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:27:31Z",
+            "completed_at": "2026-12-09T12:27:31Z"
+          },
+          {
+            "name": "Post Checkout",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 12,
+            "started_at": "2026-12-09T12:27:31Z",
+            "completed_at": "2026-12-09T12:27:31Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 13,
+            "started_at": "2026-12-09T12:27:31Z",
+            "completed_at": "2026-12-09T12:27:31Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295053193",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633240,
+        "runner_name": "GitHub Actions 1000633240",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295053295,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihxLv7w",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295053295",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295053295",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:26:27Z",
+        "started_at": "2026-12-09T12:27:37Z",
+        "completed_at": "2026-12-09T12:28:23Z",
+        "name": "Test inventory guard",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:27:38Z",
+            "completed_at": "2026-12-09T12:27:39Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:27:39Z",
+            "completed_at": "2026-12-09T12:27:50Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:27:50Z",
+            "completed_at": "2026-12-09T12:27:51Z"
+          },
+          {
+            "name": "Guard tests and every test file is run or listed",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:27:51Z",
+            "completed_at": "2026-12-09T12:28:19Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 7,
+            "started_at": "2026-12-09T12:28:19Z",
+            "completed_at": "2026-12-09T12:28:19Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 8,
+            "started_at": "2026-12-09T12:28:19Z",
+            "completed_at": "2026-12-09T12:28:20Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 9,
+            "started_at": "2026-12-09T12:28:20Z",
+            "completed_at": "2026-12-09T12:28:20Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295053295",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633241,
+        "runner_name": "GitHub Actions 1000633241",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295053539,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihxLw4w",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295053539",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295053539",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:26:27Z",
+        "started_at": "2026-12-09T12:28:26Z",
+        "completed_at": "2026-12-09T12:29:09Z",
+        "name": "Python packaging provision",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:28:27Z",
+            "completed_at": "2026-12-09T12:28:29Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:28:29Z",
+            "completed_at": "2026-12-09T12:28:46Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:28:46Z",
+            "completed_at": "2026-12-09T12:28:46Z"
+          },
+          {
+            "name": "Install test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:28:46Z",
+            "completed_at": "2026-12-09T12:28:58Z"
+          },
+          {
+            "name": "Provision the repository distribution",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:28:58Z",
+            "completed_at": "2026-12-09T12:29:00Z"
+          },
+          {
+            "name": "Packaging contract",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 6,
+            "started_at": "2026-12-09T12:29:00Z",
+            "completed_at": "2026-12-09T12:29:06Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:29:06Z",
+            "completed_at": "2026-12-09T12:29:06Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 12,
+            "started_at": "2026-12-09T12:29:06Z",
+            "completed_at": "2026-12-09T12:29:06Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 13,
+            "started_at": "2026-12-09T12:29:06Z",
+            "completed_at": "2026-12-09T12:29:06Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295053539",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633243,
+        "runner_name": "GitHub Actions 1000633243",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295054891,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihxL2Kw",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295054891",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295054891",
+        "status": "completed",
+        "conclusion": "skipped",
+        "created_at": "2026-12-09T12:26:27Z",
+        "started_at": "2026-12-09T12:26:27Z",
+        "completed_at": "2026-12-09T12:26:27Z",
+        "name": "Classify docs-only change",
+        "steps": [],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295054891",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": null,
+        "runner_name": null,
+        "runner_group_id": null,
+        "runner_group_name": null
+      },
+      {
+        "id": 148295732109,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihx1LjQ",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295732109",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295732109",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:27:35Z",
+        "started_at": "2026-12-09T12:29:01Z",
+        "completed_at": "2026-12-09T12:32:30Z",
+        "name": "Service suites (runtime)",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:29:01Z",
+            "completed_at": "2026-12-09T12:29:02Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:29:02Z",
+            "completed_at": "2026-12-09T12:29:21Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:29:21Z",
+            "completed_at": "2026-12-09T12:29:22Z"
+          },
+          {
+            "name": "Install test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:29:22Z",
+            "completed_at": "2026-12-09T12:29:33Z"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:29:33Z",
+            "completed_at": "2026-12-09T12:29:33Z"
+          },
+          {
+            "name": "Run runtime service tests (parallel per service)",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 6,
+            "started_at": "2026-12-09T12:29:33Z",
+            "completed_at": "2026-12-09T12:32:28Z"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 10,
+            "started_at": "2026-12-09T12:32:28Z",
+            "completed_at": "2026-12-09T12:32:28Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:32:28Z",
+            "completed_at": "2026-12-09T12:32:28Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 12,
+            "started_at": "2026-12-09T12:32:28Z",
+            "completed_at": "2026-12-09T12:32:28Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 13,
+            "started_at": "2026-12-09T12:32:28Z",
+            "completed_at": "2026-12-09T12:32:28Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295732109",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633245,
+        "runner_name": "GitHub Actions 1000633245",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295732174,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihx1Lzg",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295732174",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295732174",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:27:35Z",
+        "started_at": "2026-12-09T12:29:18Z",
+        "completed_at": "2026-12-09T12:35:21Z",
+        "name": "Service suites (misc)",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:29:18Z",
+            "completed_at": "2026-12-09T12:29:20Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:29:20Z",
+            "completed_at": "2026-12-09T12:29:40Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:29:40Z",
+            "completed_at": "2026-12-09T12:29:41Z"
+          },
+          {
+            "name": "Install test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:29:41Z",
+            "completed_at": "2026-12-09T12:29:54Z"
+          },
+          {
+            "name": "Run misc service tests (parallel per service)",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:29:54Z",
+            "completed_at": "2026-12-09T12:35:19Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 9,
+            "started_at": "2026-12-09T12:35:19Z",
+            "completed_at": "2026-12-09T12:35:19Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 10,
+            "started_at": "2026-12-09T12:35:19Z",
+            "completed_at": "2026-12-09T12:35:19Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:35:19Z",
+            "completed_at": "2026-12-09T12:35:19Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295732174",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633248,
+        "runner_name": "GitHub Actions 1000633248",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295732220,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihx1L_A",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295732220",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295732220",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:27:35Z",
+        "started_at": "2026-12-09T12:29:10Z",
+        "completed_at": "2026-12-09T12:34:13Z",
+        "name": "Service suites (postgres)",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:29:11Z",
+            "completed_at": "2026-12-09T12:29:14Z"
+          },
+          {
+            "name": "Initialize containers",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:29:14Z",
+            "completed_at": "2026-12-09T12:29:27Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:29:27Z",
+            "completed_at": "2026-12-09T12:29:50Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:29:50Z",
+            "completed_at": "2026-12-09T12:29:50Z"
+          },
+          {
+            "name": "Install test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:29:50Z",
+            "completed_at": "2026-12-09T12:30:03Z"
+          },
+          {
+            "name": "Create isolated test databases",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 6,
+            "started_at": "2026-12-09T12:30:03Z",
+            "completed_at": "2026-12-09T12:30:05Z"
+          },
+          {
+            "name": "Run postgres service tests (parallel per isolated database)",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 7,
+            "started_at": "2026-12-09T12:30:05Z",
+            "completed_at": "2026-12-09T12:34:09Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 12,
+            "started_at": "2026-12-09T12:34:09Z",
+            "completed_at": "2026-12-09T12:34:09Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 13,
+            "started_at": "2026-12-09T12:34:09Z",
+            "completed_at": "2026-12-09T12:34:09Z"
+          },
+          {
+            "name": "Stop containers",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 14,
+            "started_at": "2026-12-09T12:34:09Z",
+            "completed_at": "2026-12-09T12:34:09Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 15,
+            "started_at": "2026-12-09T12:34:09Z",
+            "completed_at": "2026-12-09T12:34:09Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295732220",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633246,
+        "runner_name": "GitHub Actions 1000633246",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295732232,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihx1MCA",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295732232",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295732232",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:27:35Z",
+        "started_at": "2026-12-09T12:29:12Z",
+        "completed_at": "2026-12-09T12:31:36Z",
+        "name": "Service suites (heavy installs)",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:29:13Z",
+            "completed_at": "2026-12-09T12:29:15Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:29:15Z",
+            "completed_at": "2026-12-09T12:29:34Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:29:34Z",
+            "completed_at": "2026-12-09T12:29:34Z"
+          },
+          {
+            "name": "Install test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:29:34Z",
+            "completed_at": "2026-12-09T12:30:24Z"
+          },
+          {
+            "name": "Run heavy service tests (parallel per service)",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:30:24Z",
+            "completed_at": "2026-12-09T12:31:32Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 9,
+            "started_at": "2026-12-09T12:31:32Z",
+            "completed_at": "2026-12-09T12:31:32Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 10,
+            "started_at": "2026-12-09T12:31:32Z",
+            "completed_at": "2026-12-09T12:31:32Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:31:32Z",
+            "completed_at": "2026-12-09T12:31:32Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295732232",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633247,
+        "runner_name": "GitHub Actions 1000633247",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295732263,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihx1MJw",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295732263",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295732263",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:27:35Z",
+        "started_at": "2026-12-09T12:29:21Z",
+        "completed_at": "2026-12-09T12:44:28Z",
+        "name": "Research suite",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:29:21Z",
+            "completed_at": "2026-12-09T12:29:22Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:29:22Z",
+            "completed_at": "2026-12-09T12:29:44Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:29:44Z",
+            "completed_at": "2026-12-09T12:29:44Z"
+          },
+          {
+            "name": "Install research dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:29:44Z",
+            "completed_at": "2026-12-09T12:30:57Z"
+          },
+          {
+            "name": "Run research suite",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:30:57Z",
+            "completed_at": "2026-12-09T12:44:25Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 9,
+            "started_at": "2026-12-09T12:44:25Z",
+            "completed_at": "2026-12-09T12:44:25Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 10,
+            "started_at": "2026-12-09T12:44:25Z",
+            "completed_at": "2026-12-09T12:44:25Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:44:25Z",
+            "completed_at": "2026-12-09T12:44:25Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295732263",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633249,
+        "runner_name": "GitHub Actions 1000633249",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295732375,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihx1Mlw",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295732375",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295732375",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:27:35Z",
+        "started_at": "2026-12-09T12:30:50Z",
+        "completed_at": "2026-12-09T12:39:37Z",
+        "name": "Test sweep (shard 1)",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:30:50Z",
+            "completed_at": "2026-12-09T12:30:52Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:30:52Z",
+            "completed_at": "2026-12-09T12:31:12Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:31:12Z",
+            "completed_at": "2026-12-09T12:31:12Z"
+          },
+          {
+            "name": "Install test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:31:12Z",
+            "completed_at": "2026-12-09T12:31:24Z"
+          },
+          {
+            "name": "Run sweep shard",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:31:24Z",
+            "completed_at": "2026-12-09T12:39:33Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 9,
+            "started_at": "2026-12-09T12:39:33Z",
+            "completed_at": "2026-12-09T12:39:33Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 10,
+            "started_at": "2026-12-09T12:39:33Z",
+            "completed_at": "2026-12-09T12:39:34Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:39:34Z",
+            "completed_at": "2026-12-09T12:39:34Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295732375",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633252,
+        "runner_name": "GitHub Actions 1000633252",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295732469,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihx1M9Q",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295732469",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295732469",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-09T12:27:35Z",
+        "started_at": "2026-12-09T12:32:33Z",
+        "completed_at": "2026-12-09T13:00:41Z",
+        "name": "Smoke acceptance",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:32:34Z",
+            "completed_at": "2026-12-09T12:32:34Z"
+          },
+          {
+            "name": "Initialize containers",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:32:35Z",
+            "completed_at": "2026-12-09T12:32:51Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:32:51Z",
+            "completed_at": "2026-12-09T12:33:26Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:33:26Z",
+            "completed_at": "2026-12-09T12:33:26Z"
+          },
+          {
+            "name": "Classify docs-only change",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5,
+            "started_at": "2026-12-09T12:33:26Z",
+            "completed_at": "2026-12-09T12:33:26Z"
+          },
+          {
+            "name": "Provision real worker sandbox",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 6,
+            "started_at": "2026-12-09T12:33:26Z",
+            "completed_at": "2026-12-09T12:33:37Z"
+          },
+          {
+            "name": "Install test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 7,
+            "started_at": "2026-12-09T12:33:37Z",
+            "completed_at": "2026-12-09T12:33:53Z"
+          },
+          {
+            "name": "BFF test architecture gate",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 8,
+            "started_at": "2026-12-09T12:33:53Z",
+            "completed_at": "2026-12-09T12:34:32Z"
+          },
+          {
+            "name": "BFF tenant fallback audit gate",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 9,
+            "started_at": "2026-12-09T12:34:32Z",
+            "completed_at": "2026-12-09T12:35:16Z"
+          },
+          {
+            "name": "Verify workflow contract",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 10,
+            "started_at": "2026-12-09T12:35:16Z",
+            "completed_at": "2026-12-09T12:35:23Z"
+          },
+          {
+            "name": "Build-input reader inventory guard",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:35:23Z",
+            "completed_at": "2026-12-09T12:35:58Z"
+          },
+          {
+            "name": "Storage manifest check",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 12,
+            "started_at": "2026-12-09T12:35:58Z",
+            "completed_at": "2026-12-09T12:36:03Z"
+          },
+          {
+            "name": "Install source ingestion dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 13,
+            "started_at": "2026-12-09T12:36:03Z",
+            "completed_at": "2026-12-09T12:36:06Z"
+          },
+          {
+            "name": "Market data budget check",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 14,
+            "started_at": "2026-12-09T12:36:06Z",
+            "completed_at": "2026-12-09T12:38:05Z"
+          },
+          {
+            "name": "Run source ingestion tests",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 15,
+            "started_at": "2026-12-09T12:38:05Z",
+            "completed_at": "2026-12-09T12:54:31Z"
+          },
+          {
+            "name": "Run compose contract tests",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 16,
+            "started_at": "2026-12-09T12:54:31Z",
+            "completed_at": "2026-12-09T12:55:00Z"
+          },
+          {
+            "name": "Install service test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 17,
+            "started_at": "2026-12-09T12:55:00Z",
+            "completed_at": "2026-12-09T12:55:06Z"
+          },
+          {
+            "name": "Run lean runtime, reconciliation drift, and service tests (parallel per service)",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 18,
+            "started_at": "2026-12-09T12:55:06Z",
+            "completed_at": "2026-12-09T12:57:29Z"
+          },
+          {
+            "name": "Verify real worker sandbox boundaries",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 19,
+            "started_at": "2026-12-09T12:57:29Z",
+            "completed_at": "2026-12-09T12:57:34Z"
+          },
+          {
+            "name": "Classify changed components",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 20,
+            "started_at": "2026-12-09T12:57:34Z",
+            "completed_at": "2026-12-09T12:57:34Z"
+          },
+          {
+            "name": "Run tooling smoke gate",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 21,
+            "started_at": "2026-12-09T12:57:34Z",
+            "completed_at": "2026-12-09T12:59:48Z"
+          },
+          {
+            "name": "Run tooling integration-authority gate",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 22,
+            "started_at": "2026-12-09T12:59:48Z",
+            "completed_at": "2026-12-09T13:00:38Z"
+          },
+          {
+            "name": "Run delivery diagnostics and exit-status regressions",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 23,
+            "started_at": "2026-12-09T13:00:38Z",
+            "completed_at": "2026-12-09T13:00:38Z"
+          },
+          {
+            "name": "Run product or mixed smoke gate",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 24,
+            "started_at": "2026-12-09T13:00:38Z",
+            "completed_at": "2026-12-09T13:00:38Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 46,
+            "started_at": "2026-12-09T13:00:38Z",
+            "completed_at": "2026-12-09T13:00:38Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 47,
+            "started_at": "2026-12-09T13:00:38Z",
+            "completed_at": "2026-12-09T13:00:38Z"
+          },
+          {
+            "name": "Stop containers",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 48,
+            "started_at": "2026-12-09T13:00:38Z",
+            "completed_at": "2026-12-09T13:00:39Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 49,
+            "started_at": "2026-12-09T13:00:39Z",
+            "completed_at": "2026-12-09T13:00:39Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295732469",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633255,
+        "runner_name": "GitHub Actions 1000633255",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148295732474,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAihx1M-g",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148295732474",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148295732474",
+        "status": "completed",
+        "conclusion": "failure",
+        "created_at": "2026-12-09T12:27:35Z",
+        "started_at": "2026-12-09T12:34:00Z",
+        "completed_at": "2026-12-09T12:51:43Z",
+        "name": "Test sweep (shard 0)",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T12:34:01Z",
+            "completed_at": "2026-12-09T12:34:02Z"
+          },
+          {
+            "name": "Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2,
+            "started_at": "2026-12-09T12:34:02Z",
+            "completed_at": "2026-12-09T12:34:24Z"
+          },
+          {
+            "name": "Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T12:34:24Z",
+            "completed_at": "2026-12-09T12:34:24Z"
+          },
+          {
+            "name": "Install test dependencies",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4,
+            "started_at": "2026-12-09T12:34:24Z",
+            "completed_at": "2026-12-09T12:34:37Z"
+          },
+          {
+            "name": "Run sweep shard",
+            "status": "completed",
+            "conclusion": "failure",
+            "number": 5,
+            "started_at": "2026-12-09T12:34:37Z",
+            "completed_at": "2026-12-09T12:51:41Z"
+          },
+          {
+            "name": "Post Run actions/setup-python@v6",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 9,
+            "started_at": "2026-12-09T12:51:41Z",
+            "completed_at": "2026-12-09T12:51:41Z"
+          },
+          {
+            "name": "Post Run actions/checkout@v6",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 10,
+            "started_at": "2026-12-09T12:51:41Z",
+            "completed_at": "2026-12-09T12:51:41Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 11,
+            "started_at": "2026-12-09T12:51:41Z",
+            "completed_at": "2026-12-09T12:51:41Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148295732474",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633262,
+        "runner_name": "GitHub Actions 1000633262",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 148310498637,
+        "run_id": 48299483131,
+        "workflow_name": "Branch CI Gate",
+        "head_branch": "dev",
+        "run_url": "https://api.github.com/repos/ajoe734/pantheon/actions/runs/48299483131",
+        "run_attempt": 1,
+        "node_id": "CR_kwDOR5tTNs8AAAAih_6dTQ",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "url": "https://api.github.com/repos/ajoe734/pantheon/actions/jobs/148310498637",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131/job/148310498637",
+        "status": "completed",
+        "conclusion": "failure",
+        "created_at": "2026-12-09T12:51:43Z",
+        "started_at": "2026-12-09T13:00:59Z",
+        "completed_at": "2026-12-09T13:01:02Z",
+        "name": "Service suites",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1,
+            "started_at": "2026-12-09T13:00:59Z",
+            "completed_at": "2026-12-09T13:01:00Z"
+          },
+          {
+            "name": "Require every leg to succeed",
+            "status": "completed",
+            "conclusion": "failure",
+            "number": 2,
+            "started_at": "2026-12-09T13:01:00Z",
+            "completed_at": "2026-12-09T13:01:00Z"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3,
+            "started_at": "2026-12-09T13:01:00Z",
+            "completed_at": "2026-12-09T13:01:00Z"
+          }
+        ],
+        "check_run_url": "https://api.github.com/repos/ajoe734/pantheon/check-runs/148310498637",
+        "labels": [
+          "ubuntu-24.04"
+        ],
+        "runner_id": 1000633399,
+        "runner_name": "GitHub Actions 1000633399",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      }
+    ]
+  }
+}

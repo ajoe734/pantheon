@@ -1,0 +1,361 @@
+{
+  "old_v2_control": {
+    "digest": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "result": {
+      "valid": true,
+      "errors": [],
+      "warnings": [],
+      "registry_version": "widget_registry.v2",
+      "schema_hash": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"
+    }
+  },
+  "new_widget_schema_control": {
+    "fixture": {
+      "spec_version": "2.2",
+      "widget_id": "w1",
+      "widget_type": "branch_flow_price_overlay",
+      "title": "t",
+      "data_source_id": "winner_branch.branch_flow_daily",
+      "query": {
+        "limit": 100
+      },
+      "registry_version": "widget_registry.v3",
+      "registry_checksum": "sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f",
+      "render_mode": "chart_spec",
+      "chart_spec": {
+        "spec_version": "2.1",
+        "chart": {
+          "node_type": "layer",
+          "node_id": "root",
+          "children": [
+            {
+              "node_type": "leaf",
+              "node_id": "price",
+              "kind": "line",
+              "encodings": {
+                "x": {
+                  "field": "trade_date",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "close",
+                  "type": "quantitative"
+                }
+              }
+            },
+            {
+              "node_type": "leaf",
+              "node_id": "flow",
+              "kind": "area",
+              "encodings": {
+                "x": {
+                  "field": "trade_date",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "cumulative_net_value",
+                  "type": "quantitative"
+                }
+              }
+            }
+          ]
+        },
+        "selections": [
+          {
+            "selection_id": "brush",
+            "type": "interval",
+            "fields": [
+              "trade_date"
+            ],
+            "encodings": [
+              "x"
+            ],
+            "resolve": "global",
+            "group_id": "g1"
+          }
+        ],
+        "interactions": [
+          {
+            "kind": "cross_highlight",
+            "params": {
+              "group_id": "g1"
+            }
+          }
+        ]
+      },
+      "renderer_adapter": "echarts",
+      "dependency_pins": {
+        "registry": {
+          "version": "widget_registry.v3",
+          "checksum": "sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f"
+        }
+      },
+      "interactions": [
+        {
+          "kind": "cross_highlight",
+          "params": {
+            "group_id": "g1"
+          }
+        }
+      ],
+      "sensitivity": "user_private",
+      "can_export": false,
+      "version": 1,
+      "created_at": "2026-12-07T00:00:00Z"
+    },
+    "errors": []
+  },
+  "new_widget_runtime": {
+    "valid": false,
+    "errors": [
+      {
+        "code": "SPEC_VERSION_UNSUPPORTED",
+        "path": "spec_version",
+        "message": "unsupported spec_version '2.2'"
+      }
+    ],
+    "warnings": [],
+    "registry_version": null,
+    "schema_hash": null
+  },
+  "new_chart_runtime": [
+    {
+      "code": "SPEC_VERSION_UNSUPPORTED",
+      "path": "chart_spec.spec_version",
+      "message": "unsupported chart spec_version '2.1'"
+    }
+  ],
+  "exact_identity_positive_control": {
+    "schema_version": "pantheon.agora.viz-v22-hosted-acceptance.v1",
+    "task_id": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207",
+    "verified_at": "2026-12-09T12:58:52.188086Z",
+    "overall_status": "passed",
+    "delivery_states": {
+      "merged": "yes",
+      "deployed": "yes",
+      "accepted": "yes"
+    },
+    "observed": {
+      "frontend_sha": "2562797b535e04fe10154b6310b9fbbef4dc4fe3",
+      "backend_sha": "47977551ce629f2878e9e1230ce4bab046f2a639",
+      "bff_version_sha": "47977551ce629f2878e9e1230ce4bab046f2a639",
+      "deployment_state": "deployed",
+      "registry_release": "reg-2.2.0"
+    },
+    "live_assertions": {},
+    "areas": {
+      "sd_closure": {
+        "status": "passed",
+        "problems": []
+      },
+      "canonical_entry_points_retirement": {
+        "status": "passed",
+        "problems": []
+      },
+      "parallel_integration": {
+        "status": "passed",
+        "problems": []
+      },
+      "canonical_contracts": {
+        "status": "passed",
+        "problems": []
+      },
+      "data_and_calculation": {
+        "status": "passed",
+        "problems": []
+      },
+      "vega_lite": {
+        "status": "passed",
+        "problems": []
+      },
+      "plugin_runtime": {
+        "status": "passed",
+        "problems": []
+      },
+      "library_experience": {
+        "status": "passed",
+        "problems": []
+      },
+      "version_lifecycle": {
+        "status": "passed",
+        "problems": []
+      },
+      "workspace_lifecycle": {
+        "status": "passed",
+        "problems": []
+      },
+      "product_boundaries": {
+        "status": "passed",
+        "problems": []
+      },
+      "resource_operation": {
+        "status": "passed",
+        "problems": []
+      },
+      "delivery_truth": {
+        "status": "passed",
+        "problems": []
+      }
+    },
+    "problems": []
+  },
+  "exact_identity_registry_negative_control": {
+    "schema_version": "pantheon.agora.viz-v22-hosted-acceptance.v1",
+    "task_id": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207",
+    "verified_at": "2026-12-09T12:58:52.200022Z",
+    "overall_status": "failed",
+    "delivery_states": {
+      "merged": "yes",
+      "deployed": "yes",
+      "accepted": "no"
+    },
+    "observed": {
+      "frontend_sha": "2562797b535e04fe10154b6310b9fbbef4dc4fe3",
+      "backend_sha": "47977551ce629f2878e9e1230ce4bab046f2a639",
+      "bff_version_sha": "47977551ce629f2878e9e1230ce4bab046f2a639",
+      "deployment_state": "deployed",
+      "registry_release": "different-registry"
+    },
+    "live_assertions": {},
+    "areas": {
+      "delivery_truth": {
+        "status": "failed",
+        "problems": [
+          "hosted Registry release differs from evidence exact_pair.registry_release"
+        ]
+      },
+      "sd_closure": {
+        "status": "passed",
+        "problems": []
+      },
+      "canonical_entry_points_retirement": {
+        "status": "passed",
+        "problems": []
+      },
+      "parallel_integration": {
+        "status": "passed",
+        "problems": []
+      },
+      "canonical_contracts": {
+        "status": "passed",
+        "problems": []
+      },
+      "data_and_calculation": {
+        "status": "passed",
+        "problems": []
+      },
+      "vega_lite": {
+        "status": "passed",
+        "problems": []
+      },
+      "plugin_runtime": {
+        "status": "passed",
+        "problems": []
+      },
+      "library_experience": {
+        "status": "passed",
+        "problems": []
+      },
+      "version_lifecycle": {
+        "status": "passed",
+        "problems": []
+      },
+      "workspace_lifecycle": {
+        "status": "passed",
+        "problems": []
+      },
+      "product_boundaries": {
+        "status": "passed",
+        "problems": []
+      },
+      "resource_operation": {
+        "status": "passed",
+        "problems": []
+      }
+    },
+    "problems": [
+      "delivery_truth: hosted Registry release differs from evidence exact_pair.registry_release"
+    ]
+  },
+  "descendant_registry_mismatch": {
+    "anchor": {
+      "frontend_sha": true,
+      "backend_sha": true,
+      "exact": false
+    },
+    "result": {
+      "schema_version": "pantheon.agora.viz-v22-hosted-acceptance.v1",
+      "task_id": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207",
+      "verified_at": "2026-12-09T12:58:52.228029Z",
+      "overall_status": "passed",
+      "delivery_states": {
+        "merged": "yes",
+        "deployed": "yes",
+        "accepted": "yes"
+      },
+      "observed": {
+        "frontend_sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+        "backend_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "bff_version_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "deployment_state": "deployed",
+        "registry_release": "different-registry"
+      },
+      "live_assertions": {},
+      "areas": {
+        "sd_closure": {
+          "status": "passed",
+          "problems": []
+        },
+        "canonical_entry_points_retirement": {
+          "status": "passed",
+          "problems": []
+        },
+        "parallel_integration": {
+          "status": "passed",
+          "problems": []
+        },
+        "canonical_contracts": {
+          "status": "passed",
+          "problems": []
+        },
+        "data_and_calculation": {
+          "status": "passed",
+          "problems": []
+        },
+        "vega_lite": {
+          "status": "passed",
+          "problems": []
+        },
+        "plugin_runtime": {
+          "status": "passed",
+          "problems": []
+        },
+        "library_experience": {
+          "status": "passed",
+          "problems": []
+        },
+        "version_lifecycle": {
+          "status": "passed",
+          "problems": []
+        },
+        "workspace_lifecycle": {
+          "status": "passed",
+          "problems": []
+        },
+        "product_boundaries": {
+          "status": "passed",
+          "problems": []
+        },
+        "resource_operation": {
+          "status": "passed",
+          "problems": []
+        },
+        "delivery_truth": {
+          "status": "passed",
+          "problems": []
+        }
+      },
+      "problems": []
+    }
+  }
+}

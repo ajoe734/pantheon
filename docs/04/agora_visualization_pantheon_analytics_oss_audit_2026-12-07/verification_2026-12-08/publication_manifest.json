@@ -1,0 +1,363 @@
+{
+  "schema": "agora.audit_publication_manifest.v1",
+  "repository": "ajoe734/pantheon",
+  "snapshot": {
+    "tested_backend": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+    "tested_frontend": "3bf4cc664485e9dd58732f770bfc4c3a6b5bf01b",
+    "publication_backend_base": "6ae45e5a9733b83d0e285d1cf20110a5819d1580",
+    "freshness_observed_at": "2026-12-08T13:00:54+08:00"
+  },
+  "original_report_sha256": "9a503679a7c014b72c0dc82060eeaea942b2abca7156b261b338ac48c157cc0d",
+  "original_zip_sha256": "562e26d2da0f0cdbec3f7c9ac151724ce3f14f2e9abdcbf299e8a4dddc70ede6",
+  "scope": "Curated final-run evidence; setup diagnostics and runtime/build dependencies remain outside Git. Original file bytes are preserved.",
+  "files": [
+    {
+      "source_path": "aggregate_results.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/aggregate_results.json",
+      "size_bytes": 117,
+      "source_sha256": "38c4252a398c0a702c2082a57e871e31027fce7be35f8079cce42137485ae0fe",
+      "published_sha256": "38c4252a398c0a702c2082a57e871e31027fce7be35f8079cce42137485ae0fe",
+      "archived_test": false
+    },
+    {
+      "source_path": "final_github_snapshot.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/final_github_snapshot.json",
+      "size_bytes": 6502,
+      "source_sha256": "667c63f9f4e9d53aca98fa045d5453972e20f50c024bff32a82a5bbb739cfe1f",
+      "published_sha256": "667c63f9f4e9d53aca98fa045d5453972e20f50c024bff32a82a5bbb739cfe1f",
+      "archived_test": false
+    },
+    {
+      "source_path": "final_source_delta.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/final_source_delta.json",
+      "size_bytes": 2358,
+      "source_sha256": "544763710ddb4cc643a356240bedf664008e29f5366b81d7f8236949bd6da6f7",
+      "published_sha256": "544763710ddb4cc643a356240bedf664008e29f5366b81d7f8236949bd6da6f7",
+      "archived_test": false
+    },
+    {
+      "source_path": "ci_summary.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/ci_summary.json",
+      "size_bytes": 8974,
+      "source_sha256": "eca01a77bbddd2beb44a50052cce84dc89e65b9785ef0d5e7c292d72cb491118",
+      "published_sha256": "eca01a77bbddd2beb44a50052cce84dc89e65b9785ef0d5e7c292d72cb491118",
+      "archived_test": false
+    },
+    {
+      "source_path": "ci_and_deployment_status.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/ci_and_deployment_status.json",
+      "size_bytes": 13247,
+      "source_sha256": "ac9b8b18e93ed93d10b2bce3bc504deab180ff92587e054ce9246edaafe74040",
+      "published_sha256": "ac9b8b18e93ed93d10b2bce3bc504deab180ff92587e054ce9246edaafe74040",
+      "archived_test": false
+    },
+    {
+      "source_path": "hosted_metadata_probe.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/hosted_metadata_probe.json",
+      "size_bytes": 8918,
+      "source_sha256": "fe0eb9af8d99b6af1d2fde679f7311b205756ad6922938834d3dd390807bbbef",
+      "published_sha256": "fe0eb9af8d99b6af1d2fde679f7311b205756ad6922938834d3dd390807bbbef",
+      "archived_test": false
+    },
+    {
+      "source_path": "hosted_metadata_recheck.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/hosted_metadata_recheck.json",
+      "size_bytes": 9956,
+      "source_sha256": "a1bc5ce58601bf72267d93a8cd8ae2292193ca9b21ba9584768823cbcec017ba",
+      "published_sha256": "a1bc5ce58601bf72267d93a8cd8ae2292193ca9b21ba9584768823cbcec017ba",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/summary.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/summary.json",
+      "size_bytes": 18909,
+      "source_sha256": "c8ad5a87164c82da21e132d9e7a45678ad52ba55ec3dfe3334bfc290e79d0aca",
+      "published_sha256": "c8ad5a87164c82da21e132d9e7a45678ad52ba55ec3dfe3334bfc290e79d0aca",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/existing_command.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/existing_command.json",
+      "size_bytes": 1122,
+      "source_sha256": "746e16985489fe18b875e657842d29b51ed744ac2ab1aff354793c62888735b3",
+      "published_sha256": "746e16985489fe18b875e657842d29b51ed744ac2ab1aff354793c62888735b3",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/integration_command.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/integration_command.json",
+      "size_bytes": 881,
+      "source_sha256": "343a8caec2416fceeb4ea1ee580658177d134beb133d89c0944634e6f67ea01f",
+      "published_sha256": "343a8caec2416fceeb4ea1ee580658177d134beb133d89c0944634e6f67ea01f",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/existing.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/existing.log",
+      "size_bytes": 983,
+      "source_sha256": "7ec9e7eb71d13c88480e0db0e66ac73f7d16280dfa1605f8faf7beb60f07bb4d",
+      "published_sha256": "7ec9e7eb71d13c88480e0db0e66ac73f7d16280dfa1605f8faf7beb60f07bb4d",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/existing.xml",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/existing.xml",
+      "size_bytes": 25548,
+      "source_sha256": "e4c5e4c0e21ca456109570c63361bf14a9c3faecef0b86a83a8f481cfcc4e324",
+      "published_sha256": "e4c5e4c0e21ca456109570c63361bf14a9c3faecef0b86a83a8f481cfcc4e324",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/integration.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/integration.log",
+      "size_bytes": 15523,
+      "source_sha256": "825ae63be12bcf79c71d6f3d02b7703c566bc3a95077ed20f5232117319cd013",
+      "published_sha256": "825ae63be12bcf79c71d6f3d02b7703c566bc3a95077ed20f5232117319cd013",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/integration.xml",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/integration.xml",
+      "size_bytes": 24656,
+      "source_sha256": "08e4b4b886cba63d48f8f74fc5532d6688b6a6f4ba7543b5acb813db2e410d8e",
+      "published_sha256": "08e4b4b886cba63d48f8f74fc5532d6688b6a6f4ba7543b5acb813db2e410d8e",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/http_observations.jsonl",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/http_observations.jsonl",
+      "size_bytes": 18197,
+      "source_sha256": "b95ac17399039c7838ee8f6a82970178f2067b51c94faecf2b60f02a2fbf49a7",
+      "published_sha256": "b95ac17399039c7838ee8f6a82970178f2067b51c94faecf2b60f02a2fbf49a7",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/current_contracts.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/current_contracts.json",
+      "size_bytes": 3296,
+      "source_sha256": "3f14d637a57a9aac8f2bf0debd64840def8701fa1882c4abdd76dcb7de1f6cf1",
+      "published_sha256": "3f14d637a57a9aac8f2bf0debd64840def8701fa1882c4abdd76dcb7de1f6cf1",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/benchmark.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/benchmark.json",
+      "size_bytes": 1064,
+      "source_sha256": "f1bbf30ad52057fa0c746a2c992b0027a529f35eb445c69b2ce5872f7d95c557",
+      "published_sha256": "f1bbf30ad52057fa0c746a2c992b0027a529f35eb445c69b2ce5872f7d95c557",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/nullable_exception.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/nullable_exception.log",
+      "size_bytes": 901,
+      "source_sha256": "85a670704d76fe0afca9de4a513485a03725da6a7281348d23d0e6ad22d9b1b3",
+      "published_sha256": "85a670704d76fe0afca9de4a513485a03725da6a7281348d23d0e6ad22d9b1b3",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/source_evidence.txt",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/source_evidence.txt",
+      "size_bytes": 53803,
+      "source_sha256": "0ac5ed6170589aa1e65f086d385cc756ac543d2bc58aa282d0500015a4675768",
+      "published_sha256": "0ac5ed6170589aa1e65f086d385cc756ac543d2bc58aa282d0500015a4675768",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/run_checks.py",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/run_checks.py",
+      "size_bytes": 2467,
+      "source_sha256": "dcc70c4a96c3bce05c86fc890c2c0134ab054cf63222ffce8a93c92994411a87",
+      "published_sha256": "dcc70c4a96c3bce05c86fc890c2c0134ab054cf63222ffce8a93c92994411a87",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/extra_probes.py",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/extra_probes.py",
+      "size_bytes": 4460,
+      "source_sha256": "3e838149851884c6803464f813c592f9daca3bf7017d8bfac5e44729396038a1",
+      "published_sha256": "3e838149851884c6803464f813c592f9daca3bf7017d8bfac5e44729396038a1",
+      "archived_test": false
+    },
+    {
+      "source_path": "data/test_http_semantics.py",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/data/test_http_semantics.py.txt",
+      "size_bytes": 15036,
+      "source_sha256": "d61782833999b723e7ac34d870dcb71d4f81b7cfc463f211199940eb9567b157",
+      "published_sha256": "d61782833999b723e7ac34d870dcb71d4f81b7cfc463f211199940eb9567b157",
+      "archived_test": true
+    },
+    {
+      "source_path": "library/README.md",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/README.md",
+      "size_bytes": 5953,
+      "source_sha256": "3688de8b6be5df1d249b5279fc2388a7cfe51b14d226fd450fbcbb704514139b",
+      "published_sha256": "3688de8b6be5df1d249b5279fc2388a7cfe51b14d226fd450fbcbb704514139b",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/summary.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/summary.json",
+      "size_bytes": 11915,
+      "source_sha256": "4f36ed4ee9440c817beab89e6d8a4d186fc24a0eef720e738079b3516135225f",
+      "published_sha256": "4f36ed4ee9440c817beab89e6d8a4d186fc24a0eef720e738079b3516135225f",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/verification-report.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/verification-report.json",
+      "size_bytes": 4532,
+      "source_sha256": "c1b5de1b2d40ed0cb746f8f1a9ef9f5ef07aeec866978b64846ebe6075e07401",
+      "published_sha256": "c1b5de1b2d40ed0cb746f8f1a9ef9f5ef07aeec866978b64846ebe6075e07401",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/repository_trading_room_suite.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/repository_trading_room_suite.log",
+      "size_bytes": 2760,
+      "source_sha256": "45a9e962d5699c5a8d16e359a4f6713dc9fc90ebf36ceebac35f631bcf8a1a90",
+      "published_sha256": "45a9e962d5699c5a8d16e359a4f6713dc9fc90ebf36ceebac35f631bcf8a1a90",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/repository_trading_room_suite.xml",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/repository_trading_room_suite.xml",
+      "size_bytes": 25246,
+      "source_sha256": "40be9f03e9dc93daad0b8c5cede4b17c8f217a33aef0cb967a99f5d68803ffa1",
+      "published_sha256": "40be9f03e9dc93daad0b8c5cede4b17c8f217a33aef0cb967a99f5d68803ffa1",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/http_replay_acceptance.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/http_replay_acceptance.log",
+      "size_bytes": 12933,
+      "source_sha256": "e398a4618feb3c2ec6f8e7cf1fe6372d45e177244b7f93fcd2a0e294137786ba",
+      "published_sha256": "e398a4618feb3c2ec6f8e7cf1fe6372d45e177244b7f93fcd2a0e294137786ba",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/http_replay_acceptance.xml",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/http_replay_acceptance.xml",
+      "size_bytes": 12144,
+      "source_sha256": "8c55506f8edcf4c1b80d4ae1b35cba2e0357158cfbaf057e76d6b52d65c5493b",
+      "published_sha256": "8c55506f8edcf4c1b80d4ae1b35cba2e0357158cfbaf057e76d6b52d65c5493b",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/realpg_isolation_acceptance.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/realpg_isolation_acceptance.log",
+      "size_bytes": 7567,
+      "source_sha256": "2cb2f3160055ff7abb84de57eeaec9a1dee402dc5d05f01c23c6f642ab8c7f28",
+      "published_sha256": "2cb2f3160055ff7abb84de57eeaec9a1dee402dc5d05f01c23c6f642ab8c7f28",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/realpg_isolation_acceptance.xml",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/realpg_isolation_acceptance.xml",
+      "size_bytes": 5506,
+      "source_sha256": "d72713ac0f9ead16d0cf6ce21476a23314177699ef844597df6286fa42ee045e",
+      "published_sha256": "d72713ac0f9ead16d0cf6ce21476a23314177699ef844597df6286fa42ee045e",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/http_replay_observations.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/http_replay_observations.json",
+      "size_bytes": 2163,
+      "source_sha256": "5215a3ff5d071b13b7fe8ca439534146ad9c7dafaa9dd79ee888175f6819ed14",
+      "published_sha256": "5215a3ff5d071b13b7fe8ca439534146ad9c7dafaa9dd79ee888175f6819ed14",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/realpg_isolation_observations.json",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/realpg_isolation_observations.json",
+      "size_bytes": 725,
+      "source_sha256": "a244c7464ef6a6097e70ea6765e11b957787d15648622f4f1be39da52419883a",
+      "published_sha256": "a244c7464ef6a6097e70ea6765e11b957787d15648622f4f1be39da52419883a",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/run_realpg_verification.py",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/run_realpg_verification.py",
+      "size_bytes": 4280,
+      "source_sha256": "f11a26c0fe81f69fc9bba16fabe095ac3d794729ca787717c3e42c8a268d14b5",
+      "published_sha256": "f11a26c0fe81f69fc9bba16fabe095ac3d794729ca787717c3e42c8a268d14b5",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/test_http_replay.py",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/test_http_replay.py.txt",
+      "size_bytes": 6001,
+      "source_sha256": "95f752955b30466f9f5f99917894bac44737240e65b7ad6a7515f385679356f0",
+      "published_sha256": "95f752955b30466f9f5f99917894bac44737240e65b7ad6a7515f385679356f0",
+      "archived_test": true
+    },
+    {
+      "source_path": "library/test_realpg_isolation.py",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/test_realpg_isolation.py.txt",
+      "size_bytes": 6750,
+      "source_sha256": "eb9803c6fa5221feda71ea3a5a29c4ec144b5405524e8a1f5fca46ee5a943000",
+      "published_sha256": "eb9803c6fa5221feda71ea3a5a29c4ec144b5405524e8a1f5fca46ee5a943000",
+      "archived_test": true
+    },
+    {
+      "source_path": "library/integrated-initdb.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/integrated-initdb.log",
+      "size_bytes": 988,
+      "source_sha256": "0d178f4e716501f327583b4e99e184c2eecef45b527694fec4158f1fa48c99c5",
+      "published_sha256": "0d178f4e716501f327583b4e99e184c2eecef45b527694fec4158f1fa48c99c5",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/integrated-pg-start.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/integrated-pg-start.log",
+      "size_bytes": 52,
+      "source_sha256": "66afd0411ccc09366e99fdd99b85f21899c8d2d064f5835126859618802153ad",
+      "published_sha256": "66afd0411ccc09366e99fdd99b85f21899c8d2d064f5835126859618802153ad",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/integrated-pg-stop.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/integrated-pg-stop.log",
+      "size_bytes": 56,
+      "source_sha256": "ca19178a35ab4153b75b494963b66ce8243e1b94c173107c87b44d09db23652d",
+      "published_sha256": "ca19178a35ab4153b75b494963b66ce8243e1b94c173107c87b44d09db23652d",
+      "archived_test": false
+    },
+    {
+      "source_path": "library/integrated-postgres.log",
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/integrated-postgres.log",
+      "size_bytes": 1181,
+      "source_sha256": "39547fc0599111a5edc8054ec53bd819502ba312e84496857cfc419077baa1b6",
+      "published_sha256": "39547fc0599111a5edc8054ec53bd819502ba312e84496857cfc419077baa1b6",
+      "archived_test": false
+    }
+  ],
+  "publication_documents": [
+    {
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/README.md",
+      "size_bytes": 5036,
+      "published_sha256": "9dfa0017b338beaa82b6c14bb5678c392045c48d0c68351a51d0f55967399144"
+    },
+    {
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/10_IMPLEMENTATION_VERIFICATION_2026-12-08.md",
+      "size_bytes": 33960,
+      "published_sha256": "d220f05c9ae1cda0edef726d17b676eee4b9f109272c8cca88bc95f3efa78bcc"
+    },
+    {
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/00_INDEX.md",
+      "size_bytes": 10543,
+      "published_sha256": "05b43fe449c3dcf951ae162de348acbfcbfeeab17e89827b3ce64a627758e995"
+    },
+    {
+      "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/README.md",
+      "size_bytes": 7544,
+      "published_sha256": "de5ba38ec100c89a53fbcf91557e42081424716ad7a138dbeefeba47b192a2f4"
+    }
+  ],
+  "companion_publication": {
+    "repository": "ajoe734/execute-plans",
+    "commit": "292445fa9d2054162e4069e8f773b939a81266b6",
+    "pull_request": "https://github.com/ajoe734/execute-plans/pull/1206",
+    "path": "docs/verification/agora_2026-12-08"
+  }
+}

@@ -1,0 +1,141 @@
+{
+  "root_widget22": {
+    "schema_errors": [],
+    "runtime": {
+      "valid": false,
+      "errors": [
+        {
+          "code": "SPEC_VERSION_UNSUPPORTED",
+          "path": "spec_version",
+          "message": "unsupported spec_version '2.2'"
+        }
+      ],
+      "warnings": [],
+      "registry_version": null,
+      "schema_hash": null
+    }
+  },
+  "root_chart21": {
+    "schema_errors": [],
+    "runtime_errors": [
+      {
+        "code": "SPEC_VERSION_UNSUPPORTED",
+        "path": "chart_spec.spec_version",
+        "message": "unsupported chart spec_version '2.1'"
+      }
+    ]
+  },
+  "registry_mismatch_control": {
+    "tested_pair": {
+      "backend_sha": "47977551ce629f2878e9e1230ce4bab046f2a639",
+      "frontend_sha": "2562797b535e04fe10154b6310b9fbbef4dc4fe3",
+      "registry_release": "reg-2.2.0",
+      "plugin_artifacts": [
+        {
+          "plugin_id": "p1",
+          "digest_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      ]
+    },
+    "observed_descendant": {
+      "frontend_sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "backend_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "bff_version_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "deployment_state": "deployed",
+      "registry_release": "different-registry"
+    },
+    "anchor": {
+      "frontend_sha": true,
+      "backend_sha": true,
+      "exact": false
+    },
+    "exact_positive": "passed",
+    "exact_changed_registry": "failed",
+    "descendant_changed_registry": "passed",
+    "descendant_delivery_states": {
+      "merged": "yes",
+      "deployed": "yes",
+      "accepted": "yes"
+    }
+  },
+  "artifact_identity_independent_rehash": [
+    {
+      "version": "1.0.0",
+      "manifest_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
+      "source_digest": "sha256:ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d",
+      "catalogue_pin": "sha256:ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d",
+      "files": [
+        {
+          "path": "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js",
+          "size": 1365,
+          "matches": true
+        }
+      ]
+    },
+    {
+      "version": "1.1.0",
+      "manifest_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
+      "source_digest": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f",
+      "catalogue_pin": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f",
+      "files": [
+        {
+          "path": "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js",
+          "size": 1414,
+          "matches": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "existing_contract_acceptance.xml": [
+      {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "0",
+        "tests": "89",
+        "time": "5.049",
+        "timestamp": "2026-12-09T20:59:34.041316+08:00",
+        "hostname": "7395fa9860f5"
+      }
+    ],
+    "contract_and_acceptance.xml": [
+      {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "3",
+        "skipped": "0",
+        "tests": "7",
+        "time": "0.250",
+        "timestamp": "2026-12-09T20:58:51.982354+08:00",
+        "hostname": "7395fa9860f5"
+      }
+    ],
+    "targeted-tests.json": {
+      "numTotalTests": 263,
+      "numPassedTests": 263,
+      "numFailedTests": 0,
+      "numPendingTests": 0,
+      "numTotalTestSuites": 64,
+      "numPassedTestSuites": 64,
+      "numFailedTestSuites": 0,
+      "actual_file_count": 20
+    },
+    "targeted-probes.json": {
+      "numTotalTests": 16,
+      "numPassedTests": 4,
+      "numFailedTests": 12,
+      "numPendingTests": 0,
+      "numTotalTestSuites": 4,
+      "numPassedTestSuites": 0,
+      "numFailedTestSuites": 4,
+      "actual_file_count": 1
+    }
+  },
+  "report12_reviewed_sha256": "1a49baba3d8232a1f24226db8eb94e09856ce8d806f73bf418b8d9f523e1c0d4",
+  "reviewed_report_placeholder": "FE_PUBLICATION_SHA: publication-time commit substitution only",
+  "report_wording_clarifications_confirmed": {
+    "G2_local_synthetic_source_bars": true,
+    "G3_controlled_pluginhost_status_not_product_admission": true
+  }
+}

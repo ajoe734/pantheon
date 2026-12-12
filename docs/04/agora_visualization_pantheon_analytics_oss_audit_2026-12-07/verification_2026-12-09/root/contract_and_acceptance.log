@@ -1,0 +1,55 @@
+..FF..F                                                                  [100%]
+=================================== FAILURES ===================================
+________________ test_published_widget22_has_runtime_admission _________________
+
+    def test_published_widget22_has_runtime_admission():
+        widget = successor_widget()
+        assert wr._schema_errors('widget_v2_2', widget) == []
+        result = wr.validate_widget_spec_any(widget)
+        _record('new_widget_runtime', result)
+>       assert result['valid'], result
+E       AssertionError: {'valid': False, 'errors': [{'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'spec_version', 'message': "unsupported spec_version '2.2'"}], 'warnings': [], 'registry_version': None, ...}
+E       assert False
+
+../audit5_evidence/root/test_contract_and_acceptance_probe.py:65: AssertionError
+_________________ test_published_chart21_has_runtime_admission _________________
+
+    def test_published_chart21_has_runtime_admission():
+        chart = successor_widget()['chart_spec']
+        assert wr._schema_errors('chart_v2_1', chart) == []
+        errors = wr.validate_chart_spec_v2(chart)
+        _record('new_chart_runtime', errors)
+>       assert errors == [], errors
+E       AssertionError: [{'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'chart_spec.spec_version', 'message': "unsupported chart spec_version '2.1'"}]
+E       assert [{'code': 'SP...rsion '2.1'"}] == []
+E         
+E         Left contains one more item: {'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'chart_spec.spec_version', 'message': "unsupported chart spec_version '2.1'"}
+E         Use -v to get more diff
+
+../audit5_evidence/root/test_contract_and_acceptance_probe.py:73: AssertionError
+_________ test_descendant_cannot_reuse_proof_for_a_different_registry __________
+
+    def test_descendant_cannot_reuse_proof_for_a_different_registry():
+        evidence, observed = make_evidence_and_observed()
+        current_be = subprocess.check_output(['git','-C',str(BE),'rev-parse','HEAD'], text=True).strip()
+        current_fe = subprocess.check_output(['git','-C',str(FE),'rev-parse','HEAD'], text=True).strip()
+        observed.update(backend_sha=current_be, bff_version_sha=current_be,
+                        frontend_sha=current_fe, registry_release='different-registry')
+        resolver = verifier.make_git_ancestry(BE, FE)
+        anchor = verifier.pair_anchor(evidence['exact_pair'], observed, resolver)
+        assert anchor['frontend_sha'] is True and anchor['backend_sha'] is True and anchor['exact'] is False
+        result = verifier.verify(evidence, observed, ancestry=resolver)
+        _record('descendant_registry_mismatch', {'anchor':anchor, 'result':result})
+>       assert result['overall_status'] == 'failed', result
+E       AssertionError: {'schema_version': 'pantheon.agora.viz-v22-hosted-acceptance.v1', 'task_id': 'AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207', 'verified_at': '2026-12-09T12:58:52.228029Z', 'overall_status': 'passed', ...}
+E       assert 'passed' == 'failed'
+E         
+E         - failed
+E         + passed
+
+../audit5_evidence/root/test_contract_and_acceptance_probe.py:115: AssertionError
+=========================== short test summary info ============================
+FAILED ../audit5_evidence/root/test_contract_and_acceptance_probe.py::test_published_widget22_has_runtime_admission
+FAILED ../audit5_evidence/root/test_contract_and_acceptance_probe.py::test_published_chart21_has_runtime_admission
+FAILED ../audit5_evidence/root/test_contract_and_acceptance_probe.py::test_descendant_cannot_reuse_proof_for_a_different_registry
+3 failed, 4 passed in 0.25s

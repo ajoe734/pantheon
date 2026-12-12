@@ -1,0 +1,138 @@
+[
+  {
+    "repository": "backend",
+    "pr": 8689,
+    "merged_at": "2026-12-09T12:10:23Z",
+    "merge_commit": "47977551ce629f2878e9e1230ce4bab046f2a639",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8681,
+    "merged_at": "2026-12-09T09:30:22Z",
+    "merge_commit": "3abac86dbf34e0b23eef8f2db2e70f74a3daaf30",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8682,
+    "merged_at": "2026-12-09T08:45:20Z",
+    "merge_commit": "bb9315be9626a803541e75bb2e2042aae90e1b2f",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8680,
+    "merged_at": "2026-12-09T07:25:20Z",
+    "merge_commit": "e3774bfdf2564d3d7176a627a31f3c93f83b6c17",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8679,
+    "merged_at": "2026-12-09T07:00:19Z",
+    "merge_commit": "bf5c0686d69690addac240361cef8cdfd9cf34e6",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8667,
+    "merged_at": "2026-12-09T06:05:20Z",
+    "merge_commit": "15f840239befecad388f3da2ebcd091518911f90",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8673,
+    "merged_at": "2026-12-09T05:30:21Z",
+    "merge_commit": "2eca60a9a43012318fdb6b38beaf88cc23083835",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8661,
+    "merged_at": "2026-12-09T01:50:21Z",
+    "merge_commit": "7497b7c02c8a6f11667ab1cb0d31f7c900b7424c",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8664,
+    "merged_at": "2026-12-09T01:40:35Z",
+    "merge_commit": "4ec71cb301d7b1a48cf309e76ad43c5cd8ed1fde",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8643,
+    "merged_at": "2026-12-09T00:55:28Z",
+    "merge_commit": "a706cea824786afd651d045d8e12c90a3a2610d4",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "backend",
+    "pr": 8642,
+    "merged_at": "2026-12-09T00:40:22Z",
+    "merge_commit": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+    "in_tested_dev": true,
+    "in_served_revision": true
+  },
+  {
+    "repository": "backend",
+    "pr": 8646,
+    "merged_at": "2026-12-09T00:26:10Z",
+    "merge_commit": "889414b52e6b267f4b02bb0bf7a85e6656f0a37d",
+    "in_tested_dev": true,
+    "in_served_revision": true
+  },
+  {
+    "repository": "backend",
+    "pr": 8645,
+    "merged_at": "2026-12-08T17:10:24Z",
+    "merge_commit": "e3b71efb4a6c036802bd3214de738270462730ba",
+    "in_tested_dev": true,
+    "in_served_revision": true
+  },
+  {
+    "repository": "frontend",
+    "pr": 1214,
+    "merged_at": "2026-12-09T10:50:17Z",
+    "merge_commit": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "frontend",
+    "pr": 1213,
+    "merged_at": "2026-12-09T07:55:14Z",
+    "merge_commit": "2f004ecb41c9e0ee854def1c7468b245e7aa5901",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "frontend",
+    "pr": 1212,
+    "merged_at": "2026-12-09T02:50:17Z",
+    "merge_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  },
+  {
+    "repository": "frontend",
+    "pr": 1211,
+    "merged_at": "2026-12-09T01:25:15Z",
+    "merge_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035",
+    "in_tested_dev": true,
+    "in_served_revision": false
+  }
+]
