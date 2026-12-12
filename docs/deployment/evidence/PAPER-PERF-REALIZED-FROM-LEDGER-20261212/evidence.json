@@ -1,0 +1,43 @@
+{
+  "task_id": "PAPER-PERF-REALIZED-FROM-LEDGER-20261212",
+  "kind": "functional (no hosted access; hosted acceptance is the operator task)",
+  "status": "implemented_blocked_on_artifact_contract",
+  "blocker": {
+    "file": "services/telemetry/test_runtime_summary_ledger_book.py",
+    "test": "OnlyBookSourcedKeysDependOnTheBook.test_every_other_summary_key_is_identical_with_and_without_the_new_fields",
+    "why": "It asserts every summary key outside a listed book-sourced set is equal with and without a published book. positions_source is book-sourced by acceptance 1 (recompute without a book, ledger_book with one), so it differs. The file is not in the task artifacts.",
+    "needed_change": "Add \"positions_source\" to the test's `sourced` tuple and assert base is recompute and with_book is ledger_book.",
+    "not_changed": true
+  },
+  "design": {
+    "positions_source": "runtime_summary._rebuild_positions sets ledger_book, ledger_book_unavailable or recompute where it chooses the book or the recompute. Cleared on a binding rollover with the other position keys. A summary with a stored book and no key (stored before this change, flat) is rebuilt on its next event. backfill_open_position_costs now passes book_superseded so it cannot mark a superseded book as used.",
+    "bff": "trading_performance._extract_fill_ledger_realized_pnl: ledger_book gives account_facts.realized_pnl minus total_costs (before any summary level realized_pnl); ledger_book_unavailable gives no value with reason ledger_book_unavailable; recompute or no key keeps the previous order. unavailable_reasons.realized_pnl is set only for the book reasons. No book gross or cost value is published.",
+    "not_changed": "_positions_by_symbol, _cost_by_symbol, the account recovery and pool_risk_snapshot.py. No summary key realized_pnl is written."
+  },
+  "probe": {
+    "positions_source": "acceptance/probes/paper-ledger-published-positions requires ledger_book for every current paper account.",
+    "bff_realized_pnl": "The same probe (paper-fleet-reconciler; its image holds the whole repository and it has read-only telemetry GETs) loads trading_performance.py and compares extract_binding_ledger_performance realized_pnl with the ledger file realized_pnl minus total_costs. It runs the release's BFF code over the served summary; it does not call the running operator-bff. The module imports with only the reconciler dependency lock installed (checked in a venv built from that lock).",
+    "cockpit_values": "Acceptance 9's cockpit value check of the running BFF stays a read-only management API check by the coordinator."
+  },
+  "tests": {
+    "services/telemetry (excluding test_lineage_write_path.py, not run)": "773 passed, 3 skipped, 1 failed (the blocker test above)",
+    "new and extended task tests (BFF ledger book, probe, positions_from_ledger)": "58 passed",
+    "BFF consumers: portfolio_book_flat_exposure, cockpit_tenant_read_model, trading_performance_account_lineage, cockpit_trading_overview, quarterly_rank_ledger_gaps, pm12_portfolio_book_contract, control_room_cpu_inventory": "161 passed, 1 skipped",
+    "scripts/check_test_wall_clock.py check": "ok"
+  },
+  "pinned_accounts": "services/control-plane/bff/tests/test_trading_performance_ledger_book.py builds the four 2026-12-12 accounts through the real telemetry store. The net realized values are the hosted ones; gross/cost and per-symbol splits, pool grouping and the persona mark (unrealized 100.0) are synthetic.",
+  "changed_existing_assertions": [],
+  "runtime_budget": "One short string key (positions_source) per rebuilt summary. Summary writes per day unchanged apart from at most one extra field write per stored book summary after the release. No new job, writer, table or file.",
+  "residual_findings": [
+    {
+      "domain": "Agora",
+      "finding": "These read a telemetry summary realized_pnl that no service writes, so they get nothing today.",
+      "readers": [
+        "services/control-plane/bff/agora/interaction/provider.py",
+        "services/control-plane/bff/agora/performance/service.py",
+        "services/control-plane/bff/agora/trading_room/paper_book_readback.py"
+      ]
+    }
+  ],
+  "hosted_acceptance": "Not performed."
+}

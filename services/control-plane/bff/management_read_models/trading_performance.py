@@ -563,7 +563,23 @@ def _extract_known_ledger_observations(
 
 
 def _extract_fill_ledger_realized_pnl(raw: Mapping[str, Any]) -> Tuple[Optional[float], Optional[str]]:
-    """Read net realized PnL from the fill ledger projection without inventing 0."""
+    """Read net realized PnL from the fill ledger projection without inventing 0.
+
+    ``positions_source`` is telemetry's decision whether the summary uses the
+    stored runtime ledger book; only the net of the book totals is exact.
+    """
+    source = raw.get("positions_source")
+    if source == "ledger_book_unavailable":
+        return None, "ledger_book_unavailable"
+    if source == "ledger_book":
+        book = raw.get("ledger_book")
+        facts = book.get("account_facts") if isinstance(book, Mapping) else None
+        gross = finite_number(facts.get("realized_pnl")) if isinstance(facts, Mapping) else None
+        costs = finite_number(facts.get("total_costs")) if isinstance(facts, Mapping) else None
+        if gross is None or costs is None:
+            return None, "ledger_book_realized_pnl_unavailable"
+        return round(gross - costs, 6), None
+
     direct = finite_number(raw.get("realized_pnl"))
     if direct is not None:
         return round(direct, 6), None
@@ -820,6 +836,8 @@ def extract_binding_ledger_performance(
         reasons["return"] = "missing_initial_cash" if pnl is not None else "missing_pnl"
 
     realized_pnl, realized_reason = _extract_fill_ledger_realized_pnl(raw)
+    if realized_reason and realized_reason.startswith("ledger_book"):
+        reasons["realized_pnl"] = realized_reason
     unrealized_pnl: Optional[float] = None
     if pnl is not None and realized_pnl is not None:
         unrealized_pnl = normalize_zero(round(pnl - realized_pnl, 6))

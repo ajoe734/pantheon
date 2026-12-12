@@ -99,6 +99,30 @@ def test_realized_pnl_is_judged_per_row_against_the_book(fx):
     assert run(fx.args(summary))[0] == 0
 
 
+def test_positions_source_must_be_the_ledger_book(fx):
+    assert fx.publish()["positions_source"] == "ledger_book"
+    for value in ("recompute", "ledger_book_unavailable", None):
+        summary = fx.publish()
+        summary["positions_source"] = value
+        status, out = run(fx.args(summary))
+        assert status == 1 and "summary_positions_source" in out["accounts"][0]["differences"], out
+
+
+def test_bff_read_model_realized_pnl_is_judged_against_the_ledger_file(fx):
+    summary = fx.publish()
+    served = probe.bff_read_model().extract_binding_ledger_performance(
+        fx.binding, summary, snapshot_at="2026-12-04T01:00:00Z")
+    assert served["realized_pnl"] == -30.495
+    # The read model follows the summary's book: a stale book net is a BFF difference too.
+    summary["ledger_book"]["account_facts"]["total_costs"] = 1.0
+    status, out = run(fx.args(summary))
+    assert status == 1 and "bff_realized_pnl" in out["accounts"][0]["differences"], out
+    # A summary the read model refuses (another binding) has no realized PnL to show.
+    summary = fx.publish()
+    summary["binding_id"] = summary["runtime_binding_id"] = "other"
+    assert "bff_realized_pnl" in run(fx.args(summary))[1]["accounts"][0]["differences"]
+
+
 def test_positions_status_and_lineage_are_judged(fx):
     summary = fx.publish()
     summary.update(positions=[], position_count=None, positions_status="unavailable")
