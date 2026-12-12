@@ -473,3 +473,19 @@ def test_widget22_vega_pins_must_be_exact_and_match_adapter():
         assert not res["valid"], bad  # refused by schema or by the exact-pin dispatch check
     res = run("echarts", good)  # Vega pins under a non-Vega adapter
     assert not res["valid"] and "PIN_MISMATCH" in codes(res)
+
+
+def test_widget22_source_query_and_factor_digest_must_match():
+    factor = {"rule_ref": "r1", "rule_digest": "d" * 64, "dataset_ref": "ds", "instrument": "2330",
+              "evaluator_semantics_version": "factor_rule_eval.v2", "frequency": "1d",
+              "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}}
+    assert "SCHEMA_INVALID" in codes(wr.validate_widget_spec_any({**_widget22(), "query": factor}))
+    w = {**_widget22(), "widget_type": "factor_series", "data_source_id": "agora.factor.series"}
+    assert "SCHEMA_INVALID" in codes(wr.validate_widget_spec_any(w))  # trading query on the factor source
+    for digest in ("latest", "*", "d" * 8):
+        res = wr.validate_widget_spec_any({**w, "query": {**factor, "rule_digest": digest}})
+        assert "PIN_MISMATCH" in codes(res), digest
+    for spec in ("2.0", "2.1", "2.2"):  # unhashable registry_version is refused, not a TypeError
+        res = wr.validate_widget_spec_any({**_widget22(), "spec_version": spec, "registry_version": [V3]})
+        assert not res["valid"], spec
+

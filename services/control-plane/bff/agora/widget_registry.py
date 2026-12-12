@@ -658,7 +658,7 @@ def validate_widget_spec_v21(widget: Any, *, spec_version: str = "2.1") -> dict:
         errors.append(_err("SPEC_VERSION_UNSUPPORTED", "spec_version", f"unsupported spec_version {widget.get('spec_version')!r}"))
         return result()
     reg_version = widget.get("registry_version")
-    if reg_version not in REGISTRY_RELEASE_FILES:
+    if not isinstance(reg_version, str) or reg_version not in REGISTRY_RELEASE_FILES:
         errors.append(_err("REGISTRY_VERSION_UNSUPPORTED", "registry_version", f"unsupported registry_version {reg_version!r}"))
         return result()
     if len(json.dumps(widget, sort_keys=True).encode()) > MAX_WIDGET_BYTES:
@@ -699,6 +699,14 @@ def validate_widget_spec_v21(widget: Any, *, spec_version: str = "2.1") -> dict:
     if _SENSITIVITY_RANK.get(widget["sensitivity"], -1) < _SENSITIVITY_RANK.get(entry.get("sensitivity", ""), 0):
         errors.append(_err("SENSITIVITY_DOWNGRADED", "sensitivity", "sensitivity lower than registry minimum"))
     _check_interactions(widget, entry, errors)
+    if spec_version == "2.2":
+        # The schema only says "either Data V2 query"; the source decides which one, and factor rules are pinned by digest.
+        query = widget["query"]
+        factor = widget["data_source_id"] == "agora.factor.series"
+        if factor != ("rule_ref" in query):
+            errors.append(_err("SCHEMA_INVALID", "query", "query type does not match data_source_id"))
+        elif factor and not re.fullmatch(r"[a-f0-9]{64}", query["rule_digest"]):
+            errors.append(_err("PIN_MISMATCH", "query.rule_digest", "rule_digest must be an exact 64-hex digest"))
 
     mode = widget["render_mode"]
     if mode != entry.get("renderer"):
@@ -763,7 +771,7 @@ def validate_widget_spec_any(widget: Any) -> dict:
     if ver == "2.0" or ver is None:
         spec = widget if isinstance(widget, dict) else {}
         pinned = spec.get("registry_version") or LEGACY_VALIDATION_REGISTRY_VERSION
-        if pinned not in REGISTRY_RELEASE_FILES:
+        if not isinstance(pinned, str) or pinned not in REGISTRY_RELEASE_FILES:
             return {
                 "valid": False,
                 "errors": [_err("REGISTRY_VERSION_UNKNOWN", "registry_version", f"unknown registry_version {pinned!r}")],

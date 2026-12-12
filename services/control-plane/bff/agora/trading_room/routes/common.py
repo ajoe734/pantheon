@@ -990,7 +990,11 @@ def _validate_widget_runtime_fields(
     chart = widget.get("chartSpec")
     # Checked before the legacy early return: explicit chart version/adapter reach the dependency lock.
     errors: List[str] = []
+    declared: List[Any] = []
+    adapters = [widget[a] for a in _WIDGET_RUNTIME_FIELD_ALIASES["renderer_adapter"] if widget.get(a) is not None]
     if isinstance(chart, dict):
+        if chart.get("adapter") is not None:
+            adapters.append(chart["adapter"])
         declared = [chart[k] for k in ("spec_version", "version") if chart.get(k) is not None]
         if any(not isinstance(v, str) or v not in ("1.0", "2.0", "2.1") for v in declared):
             errors.append(f"{path}.chartSpec.spec_version is unsupported")
@@ -1000,6 +1004,8 @@ def _validate_widget_runtime_fields(
         known = entry.get("allowed_renderer_adapters") or ["echarts", "vega_lite", "plugin"]
         if chart_adapter is not None and (not isinstance(chart_adapter, str) or chart_adapter not in known):
             errors.append(f"{path}.chartSpec.adapter {chart_adapter!r} is not allowed")
+    if any(value != adapters[0] for value in adapters[1:]):
+        errors.append(f"{path}: renderer adapter declarations disagree")
     if not (_WIDGET_RUNTIME_FIELDS & set(widget)) and not _is_vega_widget(widget):
         return errors
     for name, aliases in _WIDGET_RUNTIME_FIELD_ALIASES.items():
@@ -1049,10 +1055,10 @@ def _validate_widget_runtime_fields(
         ):
             errors.append(f"{path}: vega_lite widget requires exact vega pins")
 
-    if isinstance(chart, dict) and chart.get("spec_version") in ("2.0", "2.1"):
+    if any(v in ("2.0", "2.1") for v in declared):  # either spelling; a version-only 2.x chart fails the schema
         errors.extend(
             f"{path}.chartSpec: {e['message']}"
-            for e in _validate_chart_spec_v2(chart, entry, version=chart["spec_version"])
+            for e in _validate_chart_spec_v2(chart, entry, version=next(v for v in declared if v in ("2.0", "2.1")))
         )
     return errors
 

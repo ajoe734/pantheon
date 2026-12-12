@@ -575,6 +575,11 @@ def test_unsupported_explicit_chart_spec_version_refused_before_lock():
             assert r.status_code == 422, (bad, r.text)
 
 
+_FACTOR_QUERY = {"rule_ref": "factor_momentum_20d", "rule_digest": "7" * 64, "dataset_ref": "tw_price_daily",
+                 "evaluator_semantics_version": "factor_rule_eval.v2", "instrument": "2330", "frequency": "1d",
+                 "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}}
+
+
 def _conflicting_chart_payloads():
     plain = _vega_widget()  # legacy shape: no WidgetSpec runtime fields at all
     for field in ("rendererAdapter", "renderer_adapter", "dependency_pins", "registryVersion",
@@ -586,13 +591,31 @@ def _conflicting_chart_payloads():
             payload = copy.deepcopy(plain) if base is _vega_widget and chart_patch.get("version") else base()
             payload["chartSpec"].update(chart_patch)
             yield chart_patch, payload
+    echarts = _vega_widget(rendererAdapter="echarts", renderer_adapter="echarts")
+    echarts["dependency_pins"].pop("vega")
+    echarts["chartSpec"] = {"version": "2.1", "adapter": "vega_lite"}
+    yield "adapter_conflict", echarts
+    version_only = _vega_widget()
+    version_only["chartSpec"] = {"version": "2.1"}
+    yield "version_only_chart", version_only
+    factor = {**_factor_widget(), "specVersion": "2.2", "renderMode": "chart_spec"}
+    yield "factor_source_trading_query", {**factor, "query": {"strategy_id": "strat-1", "limit": 200}}
+    for digest in ("latest", "*"):
+        yield f"factor_digest_{digest}", {**factor, "query": {**_FACTOR_QUERY, "rule_digest": digest}}
+    yield "trading_source_factor_query", _widget22(query=dict(_FACTOR_QUERY))
+    yield "registry_version_list", _widget22(registryVersion=[_V4], registry_version=[_V4])
+    yield None, {**factor, "query": dict(_FACTOR_QUERY)}  # exact 64-hex pin stays valid
     legacy = copy.deepcopy(plain)
     legacy["chartSpec"]["version"] = "2.1"  # agreeing aliases stay valid
     yield None, legacy
 
 
 def test_conflicting_or_malformed_chart_version_and_adapter_refused_on_library_create():
+    from .library_test_support import h
     client = _client()
     for patch, payload in _conflicting_chart_payloads():
+        before = client.get(f"{_LIB}/search?scope=mine&page_size=50", headers=h()).json()["data"]
         r = _create(client, payload)
         assert r.status_code == (201 if patch is None else 422), (patch, r.text)
+        if patch is not None:
+            assert client.get(f"{_LIB}/search?scope=mine&page_size=50", headers=h()).json()["data"] == before, patch  # no write

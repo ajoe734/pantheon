@@ -493,7 +493,10 @@ class LibraryService:
 
     def _resolve_version(self, widgets: List[Dict[str, Any]]) -> str:
         """One registry release for the whole asset: explicit pins (which must agree), else inferred."""
-        declared = {v for w in widgets for v in _widget_declared_registry_values(w, "version")}
+        values = [v for w in widgets for v in _widget_declared_registry_values(w, "version")]
+        if any(not isinstance(v, str) for v in values):
+            raise validation("library_schema_or_registry_incompatible", "registry_version must be a string")
+        declared = set(values)
         if len(declared) > 1:
             raise validation("library_schema_or_registry_incompatible",
                              "Widgets declare conflicting registry versions", versions=sorted(map(str, declared)))
