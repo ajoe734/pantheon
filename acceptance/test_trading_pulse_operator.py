@@ -265,6 +265,122 @@ def test_probe_passes_independent_sources_with_zero_and_unknown():
     assert probe.check(fetcher(fixture()), "tenant-a")["passed"]
 
 
+def retained_valuation_probe_fixture():
+    """Independent raw receipt shape plus explicit, separately asserted DTOs.
+
+    No product selector builds expectations. Keep the unknown second row and
+    rejection roundtrip from the existing fixture; replace only the valued row.
+    """
+    world = fixture()
+    raw = lineage_ledger_fixture()
+    raw.update(runtime_id="r-p1", binding_id="b-p1", tenant_id="tenant-a")
+    raw["paper_account_lineage_binding_ids"][-1] = "b-p1"
+    raw["ledger_book"]["binding_id"] = "b-p1"
+    for obs in raw["quarter_equity_observations"]:
+        obs["runtime_id"] = "r-p1"
+    world["raw"]["r-p1"] = raw
+    row = world["pulse"]["runtime_rows"][0]
+    # Explicit expected cash/time from the retained known observation receipt;
+    # never call ledger_pnl_facts to construct the aggregate under test.
+    row["telemetry_summary"]["metrics"].update(pnl=16455.284196, drawdown=None,
+                                                avg_slippage_bps=None, total_trades=8)
+    row["performance_context"].update(latest_report_at="2026-12-12T08:02:31Z",
+        pnl_at="2026-12-03T23:36:20Z", pnl_period_start_at="2026-11-10T07:01:46Z")
+    summary = world["pulse"]["summary"]
+    summary["pnl_groups"] = [{"stage": "paper", "currency": "TWD",
+        "pnl_definition": "fill_cash_ledger_mark_to_market", "period_start_at": "2026-11-10T07:01:46Z",
+        "period_end_at": "2026-12-03T23:36:20Z", "as_of": "2026-12-03T23:36:20Z",
+        "value": 16455.284196, "covered_persona_count": 1, "eligible_persona_count": 2}]
+    summary["metric_coverage"] = {"pnl": {
+        "available_count": 1, "missing_count": 1, "missing_runtime_ids": ["r-p2"]}}
+    world["rankings"]["items"] = ranking_blocks(world["pulse"]["runtime_rows"])
+    item = world["rankings"]["items"][0]["items"][0]
+    item.update(ranking_metric_value=0.16455284, ranking_unit="fraction", comparison_scope={
+        "stage": "paper", "unit": "fraction", "currency": "TWD",
+        "definition": "fill_cash_ledger_mark_to_market", "period": {"basis": "return_on_capital"},
+        "basis": "return_on_capital"})
+    return world
+
+
+def test_probe_retained_valuation_passes_consistency_metrics_groups_coverage_and_rankings():
+    world = retained_valuation_probe_fixture()
+    original = copy.deepcopy(world)
+    assert probe.check(fetcher(world), "tenant-a") == {
+        "passed": True, "failed": [], "runtime_count": 2, "persona_count": 2}
+    assert world == original  # projection must not overwrite owner provenance
+
+
+@pytest.mark.parametrize("mutation", [
+    "lineage", "runtime", "tenant", "binding", "currency", "unknown", "later_invalid",
+    "ambiguous", "stale", "failure", "period", "time", "equity",
+])
+def test_probe_retained_valuation_invalid_evidence_cannot_validate_aggregate(mutation):
+    world = retained_valuation_probe_fixture()
+    raw = world["raw"]["r-p1"]
+    obs = raw["quarter_equity_observations"][-1]
+    if mutation == "lineage":
+        raw.pop("paper_account_lineage_binding_ids")
+    elif mutation in {"runtime", "tenant", "binding"}:
+        raw[{"runtime": "runtime_id", "tenant": "tenant_id", "binding": "binding_id"}[mutation]] = "foreign"
+    elif mutation == "currency":
+        obs["currency"] = "USD"
+    elif mutation == "unknown":
+        obs.update(status="unknown", reason="marks_unavailable")
+    elif mutation == "later_invalid":
+        raw["quarter_equity_observations"].append({**obs, "as_of": "2026-12-04T00:00:00Z",
+                                                  "status": "unknown", "reason": "invalid_ledger"})
+    elif mutation == "ambiguous":
+        raw["quarter_equity_observations"].append({**obs, "pnl": 0, "equity": 100000})
+    elif mutation == "stale":
+        raw["staleness"] = {"is_stale": True}
+    elif mutation == "failure":
+        raw["_valuation_failure"] = {"code": "invalid_ledger", "at": "2026-12-04T00:00:00Z"}
+    elif mutation == "period":
+        obs["period_start_at"] = "2026-11-11T00:00:00Z"
+    elif mutation == "time":
+        obs["as_of"] = "2026-12-04T00:00:00Z"
+    elif mutation == "equity":
+        obs["equity"] = 1
+    try:
+        result = probe.check(fetcher(world), "tenant-a")
+    except probe.Unverifiable:
+        return
+    assert not result["passed"]
+
+
+def test_probe_retained_valuation_changed_ranking_sample_is_unverifiable():
+    world = retained_valuation_probe_fixture()
+    world["rankings"]["items"][0]["items"][0]["performance_context"]["pnl_at"] = AT
+    with pytest.raises(probe.Unverifiable, match="ranking_sample_changed_during_read"):
+        probe.check(fetcher(world), "tenant-a")
+
+
+def test_probe_retained_valuation_moving_source_exhausts_bounded_reads():
+    world = retained_valuation_probe_fixture()
+    base = fetcher(world)
+    calls = []
+
+    def fetch(path):
+        calls.append(path)
+        if path == "/api/v1/telemetry/r-p1/summary":
+            raw = copy.deepcopy(world["raw"]["r-p1"])
+            # Every independently read sample moves after the pulse snapshot.
+            raw["quarter_equity_observations"][-1]["as_of"] = (
+                f"2026-12-04T00:00:{calls.count(path):02d}Z")
+            return {"data": raw}
+        return copy.deepcopy(base(path))
+
+    with pytest.raises(probe.Unverifiable, match="source_changed_during_read:attempts=3"):
+        probe.check(fetch, "tenant-a", attempts=3)
+    assert calls.count("/bff/management/trading-pulse") == 3
+
+
+def test_probe_retained_valuation_unchanged_source_still_detects_stale_pulse():
+    world = retained_valuation_probe_fixture()
+    world["pulse"]["runtime_rows"][0]["performance_context"]["pnl_at"] = AT
+    assert "pulse_stale_against_unchanged_source" in probe.check(fetcher(world), "tenant-a")["failed"]
+
+
 @pytest.mark.parametrize("wrong_excluded_count", [False, True])
 def test_probe_three_trading_personas_pass_with_servant_telemetry_404(wrong_excluded_count):
     world = fixture()
