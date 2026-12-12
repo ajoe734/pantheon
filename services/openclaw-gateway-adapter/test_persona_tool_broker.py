@@ -11642,6 +11642,16 @@ def test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_
         )
         assert d.status_code == 403, (denied_aid, d.body)
 
+    for agent, key, rid, ref in ((pid, panel_sk, "run-p", panel_run["run_ref"]),
+                                  ("persona-ro", ro_sk, "run-ro", ro_run["run_ref"])):
+        denied = ["tool_search", "sessions_spawn", "persona_proposal_submit"]
+        for tool in denied:
+            response = broker.handle(authorization=auth, authorize_only=True, body={
+                "agent_id": agent, "session_key": key, "run_id": rid, "tool": tool, "params": {}})
+            assert response.status_code == 403
+        rows = broker.run_record(ref)["calls"][-3:]
+        assert [(c["tool"], c["outcome"]) for c in rows] == [(t, "refused") for t in denied]
+
     # 2a. sessions_spawn accepts camelCase agentId + allowedTools + maxCalls + deadlineSeconds AND snake_case!
     sp1 = broker.handle(
         authorization=auth,
@@ -11941,6 +11951,12 @@ def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrict
         assert resp.status_code == 200 and resp.body["allowed"] is True, (params, resp.body)
         assert resp.body["resolved_tool_target"] == expected_target
 
+    record = broker.run_record(daily["run_ref"])
+    assert set(record["granted_tools"]) == set(granted_tools)
+    assert [c["native_target_id"] for c in record["calls"]] == [target for _, target in valid_cases]
+    assert all(c["tool"] == "tool_call" and c["outcome"] == "ok" and not c["canonical_ids"]
+               for c in record["calls"])
+
     # 2. Malformed, ambiguous, disallowed, and unauthorized namespace collision targets stay refused (403).
     refused_target_cases = [
         ({}, "tool_call_target_required"),
@@ -12148,6 +12164,8 @@ def test_r1_native_subagent_spawned_and_ended_correlation_once_only_and_fail_clo
     assert sp.body["child_run_id"] == "tc-spawn-orig-1"
     assert broker._active_child_count(parent_run["run_ref"]) == 1
 
+    assert broker.run_record(parent_run["run_ref"])["child_spawn"] == 0
+
     # 2. Unrelated / forged subagent_spawned events fail closed BEFORE real correlation.
     for bad_kwargs, expected_reason in (
         (
@@ -12254,7 +12272,7 @@ def test_r1_native_subagent_spawned_and_ended_correlation_once_only_and_fail_clo
         child_run_id=real_child_run_id,
         child_session_key=real_child_sk,
         requester_session_key=parent_sk,
-        outcome="ok",
+        outcome="ok", artifact_id="art-42", checksum="a" * 64,
         reason="subagent-complete",
         ended_at=1765500100.0,
     )
@@ -12268,7 +12286,7 @@ def test_r1_native_subagent_spawned_and_ended_correlation_once_only_and_fail_clo
         child_run_id=real_child_run_id,
         child_session_key=real_child_sk,
         requester_session_key=parent_sk,
-        outcome="ok",
+        outcome="ok", artifact_id="art-42", checksum="a" * 64,
         reason="subagent-complete",
     )
     assert end_dup["status"] == "duplicate_ignored" and end_dup["duplicate"] is True and end_dup["adopted"] is False
@@ -12301,6 +12319,19 @@ def test_r1_native_subagent_spawned_and_ended_correlation_once_only_and_fail_clo
     )
     child_receipts = [r for r in receipts if r["source_kind"] == "child_announce_receipt"]
     assert len(child_receipts) == 1 and child_receipts[0]["attempt_id"] == real_child_run_id and child_receipts[0]["outcome"] == "success"
+
+    record = broker.run_record(parent_run["run_ref"])
+    assert record["child_spawn"] == record["child_completion"] == record["child_announce"] == 1
+    assert record["child_artifact_readback_ok"] == 0
+    for owner_checksum, expected in (("b" * 64, 0), ("a" * 64, 1)):
+        broker._action_evidence_get = lambda *a, **kw: {
+            "ticket_id": "rt-orig-42", "kind": "research_artifact", "artifact_id": "art-42",
+            "checksum": owner_checksum, "content": "owner segment"}
+        response = call(broker, "read_action_evidence_segment", {
+            "ticket_id": "rt-orig-42", "kind": "research_artifact", "artifact_id": "art-42",
+            "checksum": "a" * 64}, agent=pid, session_key=parent_sk, run_id="gw-parent-run-1", auth=auth)
+        assert response.status_code == 200
+        assert broker.run_record(parent_run["run_ref"])["child_artifact_readback_ok"] == expected
 
     # 7. Kill-switch / revocation after spawn quarantines subagent_ended (never delivered to completed_once).
     sp2 = broker.handle(
@@ -12540,3 +12571,38 @@ def test_r1_native_child_failed_spawn_release_and_concurrent_reversed_spawn_orde
     assert len(rec_b["completed_once"]) == 1 and rec_b["completed_once"][0]["child_run_id"] == "subrun-B"
     assert len(rec_c["completed_once"]) == 1 and rec_c["completed_once"][0]["child_run_id"] == "subrun-C"
     assert restarted._active_child_count(parent_run["run_ref"]) == 0
+
+
+@pytest.mark.parametrize("store_cap", [10000, 2])
+def test_native_audit_rows_and_overflow_survive_restart_and_expire(tmp_path, store_cap):
+    from integrations.openclaw.persona_agent_sync import PERSONA_NATIVE_AGENT_TOOL_PROFILE
+    from persona_tool_broker import MAX_NATIVE_ROWS_PER_RUN
+
+    registry = Registry()
+    registry.agents[ALPHA]["tools"] = copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)
+    now = [1000.]
+    config = BrokerConfig(enabled=True, token=TOKEN, state_path=str(tmp_path / "audit.db"),
+                          max_calls=store_cap, run_ttl_seconds=3600)
+
+    def restart():
+        return PersonaToolBroker(config, agent_lookup=registry, memory_get=Memory(), clock=lambda: now[0])
+
+    broker = restart()
+    ref = register(broker)
+    cap = min(store_cap, MAX_NATIVE_ROWS_PER_RUN)
+    for i in range(cap + 2):
+        assert _authorize(broker, str(i), tool=("tool_search", "tool_describe")[i % 2]).status_code == 200
+    response = broker.handle(authorization=f"Bearer {TOKEN}", authorize_only=True, body={
+        "tool": "tool_call", "params": {"id": "openclaw:pantheon-persona-tools:persona_memory_recall"},
+        "agent_id": ALPHA, "run_id": "run-a", "session_key": SESSION_KEY})
+    assert response.status_code == 200
+    now[0] += 601
+    broker = restart()
+    record = broker.run_record(ref)
+    assert [c["tool"] for c in record["calls"]] == ["tool_search", "tool_describe"] * (cap // 2)
+    assert record["native_overflow"] == {
+        "tool_search": 1, "tool_describe": 1, "tool_call:persona_memory_recall": 1}
+    assert broker._store.count_calls_for_run(ref) == 0
+    now[0] += 3600
+    assert broker.run_record(ref) is None
+    assert broker._store.count(ref, "tool_search") == 0
