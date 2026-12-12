@@ -265,6 +265,8 @@ def _window_manifests(reader: Any, as_end: str | None, policy: MarketPolicy) -> 
         except (DailyBarsError, OSError, ValueError, KeyError, TypeError) as exc:
             raise GovernedMarketDatasetError("daily_bars_day_corrupt", f"{day}: {type(exc).__name__}: {exc}") from exc
         digests.append((day, digest))
+        # A window of parsed manifests is hundreds of MiB of retained heap; a later read re-parses the day it needs.
+        reader._manifest_cache.pop(day, None)
     return window, digests
 
 
@@ -291,6 +293,7 @@ def _list_stats(reader: Any, window: Sequence[str]) -> dict[str, list[Any]]:
                 held[0] += days
                 held[1], held[2] = min(held[1], first), max(held[2], last)
         reader._listing.clear()  # the cache is a per-call convenience here; keep the peak to one batch
+        reader._manifest_cache.clear()
     return stats
 
 
@@ -523,6 +526,8 @@ def dataset_for(
                     "instrument": symbol, "date": r["trade_date"], "open": r["open"], "high": r["high"],
                     "low": r["low"], "close": r["close"], "volume": r["volume"],
                     "traded_value": r["traded_value"], "available_time": _iso(available)})
+        reader._meta_cache.clear()
+        reader._manifest_cache.clear()
     _raise_if_available_time_null(null_days)
     if not records:
         raise GovernedMarketDatasetError("dataset_records_missing", f"no bar of {len(wanted)} symbols is available")

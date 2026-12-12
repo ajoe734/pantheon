@@ -246,6 +246,27 @@ def test_point_in_time_by_stored_available_time_and_nothing_imputed(tmp_path):
     assert dataset["bars_not_point_in_time"] == 1
 
 
+def test_the_whole_window_of_parsed_manifests_is_not_kept_after_a_read(tmp_path, monkeypatch):
+    """A reader that keeps every day's parsed manifest holds hundreds of MiB of heap at the hosted window: the
+    boundary and the dataset read must leave at most the liquidity days behind, with the snapshot and the records unchanged."""
+    build_store(tmp_path)
+    readers = []
+    real = gmd._reader
+
+    def spy(root):
+        readers.append(real(root))
+        return readers[-1]
+
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    dataset = gmd.dataset_for(boundary, root=tmp_path)
+    monkeypatch.setattr(gmd, "_reader", spy)
+    again = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    again_dataset = gmd.dataset_for(again, root=tmp_path)
+    assert len(readers) == 2 and all(len(r._manifest_cache) <= SMALL.liquidity_days < SMALL.window_days for r in readers)
+    assert again.snapshot_id == boundary.snapshot_id and again_dataset["records"] == dataset["records"]
+    assert gmd.verify_snapshot(again.snapshot_id, tmp_path, policy=SMALL)
+
+
 def test_snapshot_id_reverifies_and_changes_with_the_store(tmp_path):
     ds = build_store(tmp_path)
     boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
