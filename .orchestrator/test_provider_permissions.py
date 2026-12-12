@@ -1654,8 +1654,10 @@ EOF
         command = prompt.call_args.args[0]
         self.assertEqual(command.count("-p"), 1)
         self.assertIn("--no-session-persistence", command)
-        if "stream-json" in command:
-            self.assertIn("--verbose", command)
+        self.assertIn("stream-json", command)
+        self.assertIn("--verbose", command)
+        self.assertIn("--strict-mcp-config", command)
+        self.assertEqual(command[command.index("--tools") + 1], "")
         self.assertNotIn("private-marker", json.dumps(probe))
         return probe
 
@@ -1687,6 +1689,62 @@ EOF
                 self.assertEqual(account["quota_reset_at"], expected)
                 self.assertEqual(account["reason_kind"], "quota_terminal")
                 self.assertEqual(health["endpoints"]["claude"]["state"], "healthy")
+
+    def test_capacity_warning_and_nested_rejection_do_not_override_final_answer(self):
+        nested = {"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1797249600,
+        }}
+        noise = [
+            {"type": "assistant", "message": nested, "text": "OK"},
+            {"type": "system", "init": "private-marker"},
+            {"type": "rate_limit_event", "rate_limit_info": {
+                "status": "allowed_warning", "rateLimitType": "seven_day",
+                "overageStatus": "rejected", "resetsAt": 1797249600}},
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "unknown"}},
+        ]
+        success = {"type": "result", "subtype": "success", "is_error": False, "result": "OK"}
+        probe = self._capacity_probe(noise + [success], code=0)
+        self.assertTrue(probe["ready"])
+        self.assertNotIn("quota_reset_at", probe)
+        for tail, code in (
+            ([], 0), ([success], 1), ([{**success, "is_error": True}], 0),
+            ([{**success, "subtype": "error_max_turns"}], 0),
+            ([{**success, "result": "OK\nprivate-marker"}], 0),
+            ([success, {"type": "result", "result": "private-marker"}], 0),
+            ([{"type": "result", "result": {"text": "OK"}}], 0),
+        ):
+            with self.subTest(tail=tail, code=code):
+                probe = self._capacity_probe(noise + tail, code=code, stderr="OK")
+                self.assertFalse(probe["ready"])
+                self.assertNotEqual(probe["status"], "quota_reached")
+                self.assertNotIn("quota_reset_at", probe)
+        auth = self._capacity_probe(noise + [{"type": "result", "is_error": True,
+                                              "api_error_status": 401, "result": "private-marker"}])
+        self.assertEqual(auth["status"], "auth_failed")
+
+    def test_capacity_rejection_without_valid_epoch_uses_only_text_or_default_retry(self):
+        observed = datetime(2026, 12, 12, 18, 15, 26, tzinfo=timezone.utc)
+        for epoch in (None, True, -1, 1797249600.5, 1797249600000, "invalid", {"resetsAt": 1797249600}):
+            with self.subTest(epoch=epoch):
+                info = {"status": "rejected", "nested": {"resetsAt": 1797249600}}
+                if epoch is not None:
+                    info["resetsAt"] = epoch
+                probe = self._capacity_probe([
+                    {"type": "rate_limit_event", "rate_limit_info": info},
+                    {"type": "result", "result": "OK", "other": {"resetsAt": 1797249600}},
+                ], code=0)
+                self.assertFalse(probe["ready"])
+                self.assertEqual(probe["status"], "quota_reached")
+                self.assertNotIn("quota_reset_at", probe)
+                health = provider_health.apply_probe(
+                    {}, endpoint_id="claude", account_id="shared", probe=probe, observed_at=observed,
+                )
+                self.assertEqual(health["accounts"]["shared"]["retry_at"], "2026-12-12T18:16:26Z")
+        text = self._capacity_probe([
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1797249600}},
+            {"type": "result", "is_error": True, "result": "Hit your limit. Reset 2026-12-12 20:10 UTC"},
+        ])
+        self.assertEqual(text["quota_reset_at"], "2026-12-12T20:10:00Z")
 
     def test_claude_probe_ready_classifications(self) -> None:
         # 1. Quota reached
