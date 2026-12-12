@@ -97,7 +97,8 @@
   "verification": [
     "services/source_ingestion/tests/test_social_board_per_post_identity.py + scripts/test_rekey_social_board_sources.py: 18 passed (live pgvector/pgvector:pg16 container), after merging origin/dev",
     "services/knowledge/evidence/tests, test_collector_outcome_truth, test_source_evidence_lookup_plans, test_collector_market_provenance_bound, test_collector_bundle_connector, test_industry_classification_storage_guard, search test_index_one_active_row_per_page, scripts/test_check_storage_manifest.py: 338 passed, 12 skipped (skips are not passes)",
-    "scripts/check_storage_manifest.py: passed"
+    "scripts/check_storage_manifest.py: passed",
+    "Baseline refresh 2026-12-12 (dev 76d5e430c6b5 merged at 72e123284; product files unchanged): the two new test files, knowledge evidence, the source-ingest suites above plus test_ingest_schedule_incremental_replay.py, search test_index_one_active_row_per_page and test_check_storage_manifest.py: 370 passed, 9 skipped (real-PostgreSQL scale/lookup proofs without a DSN and a private RSS pack; skips are not passes); check_storage_manifest.py passed"
   ],
   "operator_notes": [
     "Run order: serving Root with this pipeline.py first (new posts then get per-post keys), then the dry run, then operator approval, then apply, then let the search index sweep run (the re-keyed knowledge objects carry a fresh metadata.updated_at; phase C also detects the key change).",
