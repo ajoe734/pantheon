@@ -10,9 +10,14 @@ binding the authenticated principal, dataset, and active entitlement revision.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import hashlib
 import json
 from typing import Any, Callable, Dict, Mapping, Optional
+
+# Set only by the authenticated HTTP handler. TradingDataService copies this
+# request context into the bounded provider pool, including for cache checks.
+factor_identity: ContextVar[Any] = ContextVar("factor_identity", default=None)
 
 RuleLookup = Callable[..., Optional[Dict[str, Any]]]
 DatasetReader = Callable[..., Optional[Dict[str, Any]]]
@@ -160,5 +165,7 @@ class GovernedFactorDatasetProvider:
             return self._reader(
                 tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref, **kw
             )
+        except PermissionError:
+            raise
         except Exception:  # fail closed: reader errors mean unavailable
             return None

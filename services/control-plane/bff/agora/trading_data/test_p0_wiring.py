@@ -407,7 +407,8 @@ def test_app_factory_defaults_are_real_governed_fail_closed_callbacks():
     with pytest.raises(Exception):
         kw["factor_rule_lookup"](tenant_id="t", user_id="u", rule_ref="r")
     assert kw["factor_dataset_reader"](tenant_id="t", user_id="u", dataset_ref="tw_price_1d",
-                                       instrument="2330", frequency="1d") is None
+                                       instrument="2330", frequency="1d", start=NOW, end=NOW,
+                                       cutoff=NOW, warmup_bars=0, limit=1) is None
     assert kw["factor_entitlement_check"](tenant_id="t", user_id="u", dataset_ref="not-governed") is False
     assert kw["factor_entitlement_check"](tenant_id="", user_id="u", dataset_ref="tw_price_1d") is False
 
@@ -424,12 +425,11 @@ def test_default_rule_lookup_maps_registry_alpha_template_entry():
 
 def test_default_dataset_reader_never_synthesises_from_bare_closes():
     from ...core.app_factory import make_default_factor_dataset_reader as mk
-    r = mk(lambda path: {"symbol": "2330", "closes": [1.0, 2.0, 3.0]})
-    assert r(tenant_id="t", user_id="u", dataset_ref="d", instrument="2330", frequency="1d") is None
-    full = {"timestamps": ["2026-11-02T00:00:00Z"], "inputs": {"close": [1.0]},
-            "dataset_version": "v", "unit": "price", "adjustment": "none"}
-    r2 = mk(lambda path: {"factor_dataset": full})
-    assert r2(tenant_id="t", user_id="u", dataset_ref="d", instrument="2330", frequency="1d") == full
+    query = dict(tenant_id="t", user_id="u", dataset_ref="tw_price_daily", instrument="2330",
+                 frequency="1d", start="2026-11-02T00:00:00Z", end=NOW, cutoff=NOW, warmup_bars=0, limit=1)
+    assert mk(lambda path: {"symbol": "2330", "closes": [1.0, 2.0]})(**query) is None
+    assert mk(lambda path: {"factor_dataset": {"timestamps": [NOW]}})(**query) is None
+    assert mk(lambda path: {"schema_version": "daily_bars.window.v1", "query": {}, "bars": []})(**query) is None
 
 
 # ---- Data V2 agora.factor.series HTTP (Factor F1-F4) ----
@@ -563,13 +563,22 @@ def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
     monkeypatch.setattr(owner_reads, "http_request_json", local_http)
     app = FastAPI()
     app.add_middleware(owner_reads.OwnerReadContextMiddleware)
+    from services.control_plane.bff.agora.trading_data.factor_series import FactorSeriesWidgetAdapter
+    adapters = []
+    original_query = FactorSeriesWidgetAdapter.query
+
+    def observe(adapter, *args, **kw):
+        adapters.append(adapter)
+        return original_query(adapter, *args, **kw)
+
+    monkeypatch.setattr(FactorSeriesWidgetAdapter, "query", observe)
     kwargs = _capture_agora_router_kwargs()
     kwargs.update(extract_identity=policy.extract_identity_jwt, require_read_role=policy.require_read_role,
                   bff_error=policy.bff_error, utc_now=lambda: NOW)
     app.include_router(agora.create_agora_router(**kwargs))
     bff = TestClient(app)
-    window = {"start": "2026-11-04T05:30:00Z", "end": "2026-11-06T05:30:00Z"}
-    body = _factor_body(case, cutoff="2026-11-06T05:45:00Z", window=window,
+    window = {"start": "2026-11-04T05:30:00Z", "end": "2026-11-06T00:00:00Z"}
+    body = _factor_body(case, cutoff="2026-11-06T01:00:00Z", window=window,
                         dataset_ref="tw_price_daily", instrument=symbol)
 
     def query(headers=operator, request=body):
@@ -583,3 +592,51 @@ def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
         {"timestamp": "2026-11-04T05:30:00Z", "value": None, "validity_reason": "not_yet_available"},
         {"timestamp": "2026-11-05T05:30:00Z", "value": 12.5, "validity_reason": None},
     ]
+
+    path, params, payload = reads[0]
+    assert path == "/api/source-ingest/history/daily-bars"
+    assert params == {"dataset_ref": "tw_price_daily", "symbol": symbol, "frequency": "1d",
+                      **window, "cutoff": body["cutoff"], "warmup_bars": "2", "limit": "504"}
+    assert [b["event_time"][:10] for b in payload["bars"]] == dates[:4]
+    assert first["data"]["dataset_version"] == payload["dataset_version"]
+    assert first["data"]["calendar_version"] == payload["calendar_version"]
+    assert first["data"]["pit_policy_version"] == payload["pit_policy_version"]
+    assert first["cutoff"] == body["cutoff"]
+    adapter = adapters[0]
+    assert query() == first
+    assert adapter.cache_stats()["hits"] == 1
+    assert query(headers("viewer"))["status"] == "denied"
+    assert bff.post(URL, headers={**operator, "X-Tenant-Id": "tenant-b"}, json=body).status_code == 403
+    assert len(reads) == 2
+
+    # The exact same signed JWT remains valid. Change the current issuer grant
+    # without losing the required sources, then revoke one while both keys are warm.
+    override = "PANTHEON_BFF_DEV_LOGIN_OPERATOR_A_DATA_SOURCES"
+    monkeypatch.setenv(override, "agora.factor.series,market.ohlcv")
+    revised = query()
+    assert revised["data"] == first["data"]
+    assert revised["lineage"] != first["lineage"]
+    assert adapter.cache_stats()["hits"] == 1 and adapter.cache_stats()["entries"] == 2
+    monkeypatch.setenv(override, "agora.factor.series")
+    denied = query()
+    assert denied["status"] == "denied" and denied["unavailable_reason"] == "DATASET_NOT_ENTITLED"
+    assert not denied["data"] and adapter.cache_stats()["entries"] == 0
+    assert adapter.cache_stats()["purges"] == 2 and len(reads) == 3
+    monkeypatch.setenv(override, "market.ohlcv")
+    assert query()["status"] == "denied"
+    without_factor = headers("operator_a")
+    monkeypatch.delenv(override)
+    assert query(without_factor)["status"] == "denied"
+    assert query()["status"] == "ok"
+
+    missing = query(request={**body, "query": {**body["query"], "instrument": "9999"}})
+    assert missing["unavailable_reason"] == "DATA_MISSING" and not missing["data"]
+
+    def outage(*args, **kwargs):
+        raise OSError("store offline")
+
+    monkeypatch.setattr(runtime._min_closes_reader, "read_daily_window", outage)
+    unavailable = query()
+    assert unavailable["status"] == "unavailable" and not unavailable["data"]
+    assert unavailable["unavailable_reason"] == "DATASET_UNAVAILABLE"
+    adapter.close()

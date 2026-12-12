@@ -73,6 +73,7 @@ _KNOWN_ERROR_CODES = frozenset({
     "RULE_DIGEST_MISMATCH",
     "DATASET_NOT_ENTITLED",
     "DATASET_UNAVAILABLE",
+    "DATA_MISSING",
     "WINDOW_TOO_LARGE",
     "INVALID_RULE",
     "INVALID_REQUEST",
@@ -705,6 +706,8 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
             return self._unavailable(now, cutoff, "COMPUTE_DEADLINE_EXCEEDED")
         if ds_st in ("busy", "cancelled"):
             return self._unavailable(now, cutoff, "COMPUTE_BUSY")
+        if ds_st == "ok" and isinstance(ds, Mapping) and ds.get("unavailable_reason"):
+            return self._unavailable(now, cutoff, ds["unavailable_reason"])
         if ds_st != "ok" or not isinstance(ds, Mapping) or not ds.get("timestamps"):
             return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
 
