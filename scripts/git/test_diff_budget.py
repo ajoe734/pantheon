@@ -175,6 +175,43 @@ class PromoteBudgetTest(unittest.TestCase):
         self.assertIn(f"{bad} Merge pull request #8242", result.stderr)
         self.assertIn("adds 401 lines (cap 400)", result.stderr)
 
+    def test_update_branch_keeps_original_publish_change_in_both_checks(self) -> None:
+        bad = self.merge_to_dev(8242, 401)
+        self.publish()
+        self.git("tag", "-a", "release/v2026.12.11.12", "-m", "publish snapshot", "dev")
+        self.git("branch", "-d", "publish/v2026.12.11.12")
+        self.git("checkout", "-q", "master")
+        (self.root / "hotfix.py").write_text("fixed = True\n")
+        self.git("add", "hotfix.py")
+        self.git("commit", "-qm", "hotfix on master")
+        self.git("update-ref", "refs/remotes/origin/master", "master")
+        self.git("checkout", "-q", self.promote)
+        self.git("merge", "--no-ff", "-qm", "Merge master into promote", "master")
+        self.git("checkout", "-qB", "test-merge", "master")
+        self.git("merge", "--no-ff", "-qm", "Merge updated promote head", self.promote)
+
+        pr = self.budget()
+        dispatch = self.budget(f"{self.promote}~1", self.promote, "workflow_dispatch")
+        self.assertIn("| docs/evidence | +401 | -0 | +401 |", pr.stdout)
+        self.assertIn("| production | +1 | -0 | +1 |", dispatch.stdout)
+        for event, result in (("pull_request", pr), ("workflow_dispatch", dispatch)):
+            with self.subTest(event=event):
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"{bad} Merge pull request #8242", result.stderr)
+                self.assertIn("adds 401 lines (cap 400)", result.stderr)
+
+    def test_missing_or_wrong_version_snapshot_fails_closed(self) -> None:
+        self.merge_to_dev(8242, 300)
+        self.publish()
+        wrong_version = "promote/v2026.12.11.13"
+        missing = self.budget(branch=wrong_version)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("v2026.12.11.13", missing.stderr)
+        self.git("tag", "release/v2026.12.11.13", "master")
+        mismatch = self.budget(branch=wrong_version)
+        self.assertEqual(mismatch.returncode, 1)
+        self.assertIn("v2026.12.11.13", mismatch.stderr)
+
     def test_direct_dev_change_after_empty_commit_is_checked(self) -> None:
         self.git("commit", "--allow-empty", "-qm", "empty checkpoint")
         (self.root / self.evidence).write_text("x\n" * 401)
