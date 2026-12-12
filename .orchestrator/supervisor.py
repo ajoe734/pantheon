@@ -14280,6 +14280,38 @@ def worker_recovery_assignment_pair(
             owner=pair[0], reviewer=pair[1], target_agent=pair[0],
         ):
             return pair
+    # Exhaust ready pairs and incumbent retries first. A terminal owner
+    # should not strand source work until an independent reviewer can run.
+    if (
+        role == "owner"
+        and task.get("status") == "in_progress"
+        and owner and reviewer
+        and not task.get("execution_resources")
+        and "hosted" not in (task.get("completion_tracks") or {})
+        and not task_has_explicit_recovery_hold(status, task)
+        and assignment_terminal_unavailability(config, state, owner)
+    ):
+        # With no health observations, only static configuration (roster,
+        # capacity and delivery topology) can rule out a future reviewer.
+        # The planner still restricts this set to its normal reviewer graph.
+        configured = [
+            name for name in known_agent_display_names(config)
+            if agent_family(name) and not assignment_terminal_unavailability(config, {}, name)
+        ]
+        for candidate_owner in owner_candidates:
+            family = agent_family(candidate_owner)
+            if not family:
+                continue
+            pair = plan_task_assignment_pair(
+                config, task, state=state, owner_candidates=[candidate_owner],
+                allowed_reviewers=[name for name in configured if agent_family(name) != family],
+                require_reviewer_ready=False,
+            )
+            if pair and _worker_recovery_candidate_has_capacity(
+                config, state, status, task,
+                owner=pair[0], reviewer=pair[1], target_agent=pair[0],
+            ):
+                return pair
     return None
 
 
