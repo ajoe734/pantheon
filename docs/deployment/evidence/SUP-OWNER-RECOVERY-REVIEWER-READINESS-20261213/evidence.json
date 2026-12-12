@@ -4,7 +4,7 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "root_cause_class": "RC4 WP4.3 lost-lease recovery and cross-family review (problem-register.md, #7681, #7697, #7965)",
-  "source_base": "1350b447321e2ddecdcce0a3fd796b11ea04a970",
+  "source_base": "c52328684ad01d83c5929ede5da9b8a36586d3cd",
   "scope": {
     "production": ".orchestrator/supervisor.py, lost-lease owner planning and unavailable assignment reconciliation including reassignment CAS",
     "tests": ".orchestrator/test_shared_quota_config.py",
@@ -25,7 +25,7 @@
     "For a terminal quota or auth failure without an active receipt, exhaust ordinary pairs before considering the rejecting reviewer as the source owner. Require a pending generation and actor matched requeue, rejected PR evidence and an unchanged local task head. Recheck task and holds at the existing assignment transaction. Only the exact rejection handoff may accompany this fallback.",
     "Check the whole Git range including merges. Exclude authors, prefer ready independent reviewers, account for earlier assignments and reserve nothing outside the normal planner. Reassignment retires the old intent and advances one generation. Reviewer replacement on later-generation PRs checks frozen Git authorship before switching.",
     "Fail closed when the task branch has moved from the rejected head, history is shallow or task author trailers are missing, ambiguous or unknown. A fresh handoff must bind the changed head. No automatic approval.",
-    "Allow a trailer-free merge only when it has two parents, the second is an ancestor of the pinned base, and Git's remerge diff is empty. Reject extra merge changes, including dropping an upstream file. Keep the existing task and author checks for source commits.",
+    "Check attributed merges as source commits, including conflict resolutions. Only a trailer-free merge needs two parents, a second parent in the pinned base and an empty Git remerge diff. Reject unattributed edits such as dropping an upstream file.",
     "Before deferring review for lost-lease recovery, exclude authors from both local and origin-tracking task refs relative to the repository base. An empty branch has no authors. Unknown history stops the fallback. No remote fetch or new review authority."
   ],
   "verification": {
@@ -38,14 +38,14 @@
     },
     "green": {
       "source_blobs": {
-        ".orchestrator/supervisor.py": "1c3dd132fd8448c21859619c24274fb15666ecd1",
-        ".orchestrator/test_shared_quota_config.py": "0ca240985be3158e946a69943303f876b22c36cb"
+        ".orchestrator/supervisor.py": "124a98c1691526847c60c89b5b9b0674f5f4d0eb",
+        ".orchestrator/test_shared_quota_config.py": "a6fd55832d6ce48de36846ac1e05b6b84d88a400"
       },
       "batches": [
         {
           "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 360 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_supervisor.py .orchestrator/test_shared_quota_config.py",
           "exit": 0,
-          "passed": 490,
+          "passed": 492,
           "subtests_passed": 239
         },
         {
@@ -83,6 +83,13 @@
       "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py -k 'reopened_owner or lost_owner'",
       "exit": 1,
       "result": "reconcile_unavailable_assignments returned false. Three lost-owner tests passed. Subsequent negative controls on 5596a1476 exposed stale requeue intent falling through after reviewer drift and prior-author selection when quota recovered during review."
+    },
+    "conflict_resolution": {
+      "reopened_head": "d4745303b",
+      "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py -k 'reviewer_only or conflict_resolution or dev_refresh'",
+      "red": "67a28dfb4 after #8863, exit 1. Reviewer replacement returned false after resolving a real add/add conflict. Four controls passed.",
+      "green": "15bf2fec1, exit 0. All five passed. Codex authored only the pushed resolution, Claude2 the first commit. Both were counted. Generation 2 review moved from Claude to Antigravity with the frozen binding unchanged. A mismatched Task-ID and an altered trailer-free merge were rejected.",
+      "offline_check": "Read local Git objects with synthetic pull_request bindings and Codex as owner. With only the source root pointed at this checkout, _task_source_authors returned Codex and Claude2 for DEV-RESTORE-WHOLE-CONTAINER-ENV-20261212 (c52328684..9ff347115, nonempty remerge diff at 0dbe20290) and Codex and Claude for INTRADAY-KBAR-CONNECTOR-20261111 (ffb30d7b9..495dafc8f, nonempty at d78af34b7). Exit 0. No canonical task data used."
     },
     "red_refresh": {
       "base": "34ffea4d7",
