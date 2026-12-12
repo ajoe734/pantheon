@@ -6,28 +6,56 @@
  "stage_status": {
   "source": "done: 3 files changed (see changes)",
   "tested": "done: new tests fail on the unfixed controller (5 failed, 1 passed); after the final source edit test_replication_controller + test_card_gate_evaluation_ready 51 passed and test_alpha_template_schedule (all but test_cycle_directories_beyond_keep_are_removed, untouched code) + test_card_gate_evaluation_ready 37 passed; earlier full batches (alpha_replication 151, card admission integration 6) were run before the final _due/_run_batch refinement and not re-run",
-  "merged": "not done: no PR yet",
+  "merged": "not done: PR #8824 open, not merged",
   "deployed": "not done: nothing deployed; no Dev container touched, restarted or re-limited",
   "accepted": "not done: AC6 (>=10 min 1 s cgroup sampling on the exact Dev deployment) and AC7 (independent review) are open"
  },
  "ac1_reproducer": {
-  "result": "NOT reproduced; OOM neither confirmed nor excluded on Dev. The Dev volumes, Dev cgroup OOM log and the 60-323 MiB child PID were not reachable from this worker (mounting the Dev volume was refused for approval; no sudo/dmesg).",
-  "method": "synthetic governed daily_bars store (1429 symbols x 540 sessions, same shape as the hosted measurement), locked services-research requirements, python:3.12 in a throwaway container --memory 768m --memory-swap 768m --network none, scripts kept outside the repo",
-  "measured_rss_mib": {
-   "after_controller_imports": 55,
-   "card_readiness_dataset_load": 216,
-   "template_due_boundary_read": 157,
-   "template_universe_loaded": 243,
-   "template_18_batches_end": 330,
-   "template_peak_during_batches": 347
+  "result": "PARTIALLY CONFIRMED, root cause on Dev still open. EXCLUDED: the two unlocked whole-market allocations (template _due boundary read, card readiness dataset load) are not sufficient to reach 768 MiB at the hosted data shape; they overlapped on the unfixed tree and peaked at 392 MiB RSS / 349 MiB cgroup, no OOM. CONFIRMED on Dev (CI deploy logs): the restart loop correlates with DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED=true. CODE-EVIDENCED, size not measurable here: the card path's per-tick unscoped runs read (candidate stage, below). The Dev run-list payload size and the cgroup OOM record were not reachable from this worker, so the exact RSS-crossing stage on Dev is not confirmed.",
+  "dev_evidence_ci_deploy_logs": {
+   "source": "GitHub Actions job logs of the Dev deploy (gh api repos/ajoe734/pantheon/actions/jobs/<id>/logs); sha256 of the downloaded logs and the matching lines are in traces/dev-deploy-log-excerpts.txt",
+   "card_admission_true": "run 48765491407 job 149916027411 (release 5b268b5a1 over served ea4eb09fc alpha code: git log ea4eb09fc..5b268b5a1 on services/research/alpha_replication, alpha_templates, replication, vectorbt shows no change): alpha-replication-worker StartedAt 11:22:46.97Z -> 11:24:28.77Z -> 11:26:12.13Z, restart_count 4 -> 5 -> 6 within the 10 minute observation, a restart every about 100 s; container log is only repeated 'Starting Alpha Replication Controller loop' lines (no Python traceback, i.e. the process was killed, not raised); deploy failed. exit_code/oom_killed in that log describe the live restarted container, not the killed one, so they neither confirm nor exclude OOM.",
+   "card_admission_false": "run 48779230531 job 149962983345 (release 185019354, repo variable DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED set false 2026-12-11T11:45:30Z, 18 min after the first failure): no alpha-replication-worker restart line in the log (the deploy failed for another reason).",
+   "consequence": "Template evaluation (ALPHA_TEMPLATE_EVAL_ENABLED=1) runs in both; only the card path differs, so the trigger is a card-path stage, not the template cycle alone."
   },
-  "container_cgroup": {
-   "memory_peak_bytes": 346177536,
-   "oom": 0,
-   "oom_kill": 0
+  "reproducer": {
+   "files": "reproducer/ (driver.py, run.sh, runs_server.py, summarize.py, build_store.py, Dockerfile.repro); sha256 in digests",
+   "method": "throwaway docker containers: docker run --memory 768m --memory-swap 768m --network none, repo services/research/Dockerfile image (python 3.11, locked requirements) plus pytest, source trees from git archive (base 76d5e430c unfixed, head = this branch) mounted read-only, synthetic governed daily_bars store 1429 symbols x 540 sessions mounted read-only, driver.py outside the repo tree. Real code: governed dataset loaders, card_evaluation_readiness, AlphaRevalidationWorker._evaluate with the real backtest protocol and ReplicationGate, template scheduler wrapped by start_template_evaluation. Synthetic: the store, the card spec (repo test screen_artifact, pool 60), the Registry entry fetch, the research authority (FakeAuthority) and the survivorship attestation. 0.25 s samples of process RSS and cgroup memory.current/anon/file with the current stage name; exit code and OOMKilled from docker inspect.",
+   "commands": [
+    "docker build -f services/research/Dockerfile -t rc3-ac1-research:local <tree>; docker build -f reproducer/Dockerfile.repro -t rc3-ac1-repro:local reproducer",
+    "docker run --rm --network none -v <tree>:/workspace:ro -v <store>:/store -v reproducer:/repro:ro -w /workspace rc3-ac1-repro:local python /repro/build_store.py /store",
+    "reproducer/run.sh <tree> <store> card|template|card_with_template|runs_list <log>   (RUNS=<n> ROW_BYTES=<b> for runs_list)",
+    "python3 -I reproducer/summarize.py <log>"
+   ],
+   "results_mib_peak_rss_cgroup": {
+    "card only, base": "readiness+evaluation+gate peak RSS 246, cgroup 185; gate reached, card_evaluations=1, exit 0, OOMKilled false",
+    "template only, base": "peak RSS 358 (run_batch), cgroup 317; exit 0, OOMKilled false",
+    "card + template concurrent, base": "peak RSS 392, cgroup 349; readiness ran while the template thread loaded its universe (the unlocked overlap); exit 0, OOMKilled false",
+    "card + template concurrent, head (fixed)": "peak RSS 366, cgroup 379 (page cache); card readiness answered template_evaluation_batch_running without loading; exit 0, OOMKilled false"
+   },
+   "traces": "traces/*.log.gz (full 0.25 s sample logs), traces/summary.txt (per-stage peaks), traces/dev-deploy-log-excerpts.txt; sha256 below"
   },
-  "stage_found": "Two unlocked whole-market allocations existed beside MARKET_EVALUATION_LOCK: (a) TemplateEvaluationScheduler._due -> build_market_boundary (+~100 MiB RSS measured) ran outside the lock (only _run_batch held it); (b) card_evaluation_readiness only looked at lock.locked() and then loaded the 60-symbol dataset (+~160 MiB) without holding it. Arithmetic, not an observed OOM: a card evaluation is admitted at RSS <= 243 MiB (90% of 768 MiB minus the 448 MiB increment) and peaks near 690 MiB; one unlocked boundary read on top exceeds 768 MiB. It requires a due check with no cycle in progress, so it does not by itself explain repeated restarts.",
-  "child_or_parallel_path": "The controller spawns no child process (only git rev-parse in _get_git_commit_sha, short). The 60-323 MiB PID in the Dev OOM reports is not created by this code; a docker exec / healthcheck / probe process in the same cgroup is the open candidate and is invisible to memory_refusal, which reads only the process's own RSS. Left as an open finding for the existing RC3 memory-guard category; no cgroup-wide guard added."
+  "stage_found": "No stage reproduced an OOM. Excluded as sufficient: template due/boundary read and card readiness load beside a template batch (392 MiB at the hosted shape). Previous 'arithmetic' claim (a card admitted at <= 243 MiB peaking near 690 MiB) is not supported: the measured card evaluation peaks at 246 MiB RSS here, so the 448 MiB admission increment is conservative and the card+template unlocked overlap alone does not explain a 779-783 MiB RSS. The two locks added by this PR still close a real race (readiness load and boundary read beside a batch) and stay.",
+  "candidate_stage": "replication_controller._register_card_passes -> AlphaRevalidationWorker.list_runs -> ResearchAuthorityHttpClient.list_runs: for every admitted card entry of every tick it GETs /api/research-orchestrator/runs WITHOUT limit/cursor (main.py list_runs returns list(matches), the whole unscoped run list of all tenants) and filters tenant and strategy_spec_id client side. Only the card path calls it, which matches the Dev correlation. Same defect class as CARD-ADMISSION-DRAFT-READ-BOUNDED-20261125 (unpaged owner list read). Measured scaling in the 768 MiB container with a stub server: a 100 MiB response raises worker RSS from 61 to 156 MiB (about 1x payload for flat rows; nested real runs parse larger), a 25 MiB response by about 21 MiB. Whether the Dev run list is large enough (several hundred MiB) is not known: it needs one read-only Dev measurement (size of GET /api/research-orchestrator/runs, count of admitted cards) from Human/Ops. No code change is made for it in this PR because it is unconfirmed; once confirmed it belongs to the existing RC3 unpaged-owner-read category (server-side filter or the existing limit/cursor page).",
+  "child_or_parallel_path": "Unchanged: the controller spawns no child process (revalidation_worker.py:100 subprocess.run is git rev-parse). The 60-323 MiB PID in the Dev OOM report is still unidentified from here (no Dev dmesg/cgroup access; the container healthcheck is a short python -c). Residual stays with the existing RC3 memory-guard class (cgroup child/probe accounting).",
+  "digests_sha256": {
+   "reproducer/Dockerfile.repro": "f5cd3a00719182aefc76ae0c30e0363ad94bb63f926c8b1d35e7add65a883c87",
+   "reproducer/build_store.py": "d30196604098705a002045229afd265b1d0247c214d872c41587cb3e740c94ae",
+   "reproducer/driver.py": "49ee3f483e0974240e120d61d975440e71027b6c163306c844ed6aa6e276eeea",
+   "reproducer/run.sh": "2c96b43d9c0338c33e7ea84c5b5a4f681ed8624b501aee8122d0253d17319d7f",
+   "reproducer/runs_server.py": "cd467d5c6404451a9cf41d62ec4c414642b59c57bb974ce6be71434e5bdef475",
+   "reproducer/summarize.py": "68bde4ade4c51f3fc25455f87ddaf7965eb21191ba613c6b9a69162d6a5235ac",
+   "traces/base-card.log.gz": "5553abb575f95e9b28d9d5603246ba64d0b1a22194b8777ae65a811c123017dd",
+   "traces/base-cwt-d0.log.gz": "b69df29e1c915bb0ace2a90168bcb300e28de7ae20389c2f4139812df80e4b12",
+   "traces/base-template.log.gz": "632586c932da605df6addc5e18a05f65339bc9622d126d8bba93d19f6217f06d",
+   "traces/head-cwt-d0.log.gz": "84d3bec3072a3e26c794df9577b28da457b0ec20bb9684ba4a4923585775fbb1",
+   "traces/base-runs-100MiB.log.gz": "d897dd57c55bb4fcbe1d01d5a793194076853ad9da113096b2b1d4fc91b66d26",
+   "traces/base-runs-25MiB.log.gz": "23d5b7e1239aa8bf5a28ae1650cb832f0871ca0fb7b1ff116ebe8333484bb7ee",
+   "traces/dev-deploy-log-excerpts.txt": "04bfc29383cf633f94161cef8a67426fd0b0a7b964cd02af32f9d30a8e5c9a5d",
+   "traces/summary.txt": "9c38964dcd660201b2593b4436bdde341c1292a3422c1add1f47f50f9539e67b",
+   "downloaded Dev deploy job log 149916027411": "c1b384ea581b08f947837835d28bb11ce3ee8d3ad93b953e2efab65ed15762a8",
+   "downloaded Dev deploy job log 149962983345": "16c767ea9bf6d8f07ef7104cf92847d1149ba8363ab64dc8d00ef473336fbb8d"
+  }
  },
  "ac2_seed_lineage": "SeedLineageCounter source is byte-identical between ea4eb09 and origin/dev 76d5e430c; unchanged by this task (bounded incremental reader of PR #7902 kept, not redone).",
  "ac3_contract": {
@@ -53,8 +81,8 @@
  },
  "not_changed": "card_production_wiring.py and test_card_production_wiring.py untouched",
  "open_for_review": [
-  "AC1 Dev-side confirmation of the OOM stage and the child PID identity (needs Dev cgroup/dmesg access)",
-  "AC6 10-minute 1 s cgroup sampling after merge and deployment",
-  "AC7 independent review by a different model family; other findings go under the existing RC3 memory-guard category"
+  "AC1 remainder: one read-only Dev measurement (Human/Ops): byte size and run count of GET /api/research-orchestrator/runs, number of admitted card entries, and the container OOM/dmesg record with the 60-323 MiB PID name; decides whether candidate_stage is the cause. Filed under the existing RC3 unpaged-owner-read / memory-guard classes, no second mechanism",
+  "AC6 exact-deployment >=600 one-second cgroup samples, zero OOM kills and restarts: POST-deploy obligation, hosted track stays pending; source/tested/merged/deployed/accepted are kept separate in stage_status",
+  "AC7 independent review by a different model family"
  ]
 }

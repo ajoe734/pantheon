@@ -1,0 +1,26 @@
+# run 48765491407 job 149916027411 (card admission ENABLED: true), sha256 c1b384ea581b08f947837835d28bb11ce3ee8d3ad93b953e2efab65ed15762a8
+24015:2026-12-11T10:40:51.2632776Z   DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED: true
+31653:2026-12-11T11:27:03.9550716Z [remote-deploy] required component(s) not in stable running state: alpha-replication-worker: StartedAt changed (2026-12-11T11:22:46.965308859Z -> 2026-12-11T11:24:28.774929193Z) alpha-replication-worker: restart_count changed during observation (4 -> 5)
+31656:2026-12-11T11:27:10.6325863Z status=running restart_count=6 health=healthy exit_code=0 oom_killed=false started_at=2026-12-11T11:26:12.127914279Z finished_at=2026-12-11T11:26:12.093580526Z
+31664:2026-12-11T11:27:10.7328409Z Starting Alpha Replication Controller loop, interval=60s
+31665:2026-12-11T11:27:10.7328998Z Starting Alpha Replication Controller loop, interval=60s
+31666:2026-12-11T11:27:10.7329929Z Warning: failed to write to LoopControllerWriter: Active lease exists for loop 'alpha_replication'; fenced owner is controller 'alpha-replication-controller-1', so the stale or foreign writer was rejected.
+31667:2026-12-11T11:27:10.7330848Z Starting Alpha Replication Controller loop, interval=60s
+31668:2026-12-11T11:27:10.7332006Z Warning: failed to write to LoopControllerWriter: Active lease exists for loop 'alpha_replication'; fenced owner is controller 'alpha-replication-controller-1', so the stale or foreign writer was rejected.
+31669:2026-12-11T11:27:10.7332887Z Starting Alpha Replication Controller loop, interval=60s
+31670:2026-12-11T11:27:10.7333784Z Warning: failed to write to LoopControllerWriter: Active lease exists for loop 'alpha_replication'; fenced owner is controller 'alpha-replication-controller-1', so the stale or foreign writer was rejected.
+31671:2026-12-11T11:27:10.7335281Z Warning: failed to write to LoopControllerWriter: Active lease exists for loop 'alpha_replication'; fenced owner is controller 'alpha-replication-controller-1', so the stale or foreign writer was rejected.
+31672:2026-12-11T11:27:10.7336168Z Starting Alpha Replication Controller loop, interval=60s
+31673:2026-12-11T11:27:10.7337058Z Warning: failed to write to LoopControllerWriter: Active lease exists for loop 'alpha_replication'; fenced owner is controller 'alpha-replication-controller-1', so the stale or foreign writer was rejected.
+31674:2026-12-11T11:27:10.7337928Z Starting Alpha Replication Controller loop, interval=60s
+31675:2026-12-11T11:27:10.7338797Z Warning: failed to write to LoopControllerWriter: Active lease exists for loop 'alpha_replication'; fenced owner is controller 'alpha-replication-controller-1', so the stale or foreign writer was rejected.
+31676:2026-12-11T11:27:10.7339792Z Starting Alpha Replication Controller loop, interval=60s
+31677:2026-12-11T11:27:10.7340666Z Warning: failed to write to LoopControllerWriter: Active lease exists for loop 'alpha_replication'; fenced owner is controller 'alpha-replication-controller-1', so the stale or foreign writer was rejected.
+32415:2026-12-11T11:28:18.6608333Z {"deadline_seconds": 900, "operation": "restore-compose-up", "services": ["agora-interaction-worker", "loop-run-projector-scheduler", "operator-bff"]}
+32473:2026-12-11T11:29:40.8528351Z {"deadline_seconds": 745, "operation": "restore-compose-up", "services": ["alpha-replication-worker", "broker", "capital", "consultation-svc", "deployment", "deployment-outbox-consumer", "dev-paper-principal-issuer", "evaluation", "evolution", "evolution-daily-sweep-scheduler", "evolution-dispatch-worker", "evolution-threshold-sweep-producer", "feedback", "governance", "hindsight", 
+32664:2026-12-11T11:34:23.8710845Z {"deadline_seconds": 300, "operation": "restore-compose-up", "services": ["source-ingest-controller-migrate"]}
+33364:2026-12-11T11:41:24.8938757Z {"deadline_seconds": 900, "operation": "restore-compose-up", "services": ["agora-interaction-worker", "loop-run-projector-scheduler", "operator-bff"]}
+
+# run 48779230531 job 149962983345 (card admission ENABLED: false), sha256 16c767ea9bf6d8f07ef7104cf92847d1149ba8363ab64dc8d00ef473336fbb8d
+23991:2026-12-11T12:30:24.2906222Z   DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED: false
+alpha-replication restart lines in the card=false job: 0
