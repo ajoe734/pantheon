@@ -335,15 +335,16 @@ class PoolAutonomyCycle:
                             "request_id": consult.get("request_id"), "decision_id": consult.get("decision_id")}
                 else:
                     base["consultation_memo_id"] = consult["memo_id"]
-            if confirmed_dispatch:
-                # One owner binding snapshot per cycle: the confirmation has used
-                # this tick's budget. Publish the changed version on the next tick.
+            policy_approved = base.get("decision_mode") == "paper_auto_policy"
+            if confirmed_dispatch and not policy_approved:
+                # Ordinary changes defer after confirming an earlier dispatch.
+                # The policy requires publishing its own version in this cycle.
                 return {**base, "status": "published", "pool_version": latest["pool_version"],
                         "next_pool_version": pool["pool_version"], "publication_pending": True,
                         "envelope_artifact_id": latest.get("envelope_artifact_id")}
             # Only policy approvals request synchronous owner readback. A dispatch
             # alone is still unconfirmed and follows the normal reconciliation path.
-            if base.get("decision_mode") == "paper_auto_policy":
+            if policy_approved:
                 receipt = ports.publish_pool(persona, pool["pool_version"], defer_confirmation=False)
             else:
                 receipt = ports.publish_pool(persona, pool["pool_version"])

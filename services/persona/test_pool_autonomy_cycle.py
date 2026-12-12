@@ -1625,3 +1625,14 @@ def test_policy_dispatch_without_owner_confirmation_stays_unconfirmed(monkeypatc
     world.ports.publish_pool = lambda *args, **kwargs: {"status": "dispatched"}
     receipt = world.cycle._publish(PERSONA, "pk-1")
     assert receipt["decision_mode"] == "paper_auto_policy" and receipt["status"] == "unconfirmed"
+
+
+def test_policy_receipt_never_attributes_an_older_confirmation_to_the_new_escalation(monkeypatch):
+    world = _escalated_world(monkeypatch)
+    world.history["published"]["2"]["status"] = "dispatched"
+    world.governance.policy = True
+    result = world.cycle._publish(PERSONA, "pk-1")
+    assert result["status"] == "published" and result["pool_version"] == 5
+    assert result["envelope_artifact_id"] == "env-5" and result["decision_mode"] == "paper_auto_policy"
+    assert world.published == [{"pool_version": 2, "stage": "paper", "defer_confirmation": True},
+                               {"pool_version": 5, "stage": "paper", "defer_confirmation": False}]
