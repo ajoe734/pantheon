@@ -1,2 +1,0 @@
-FROM rc3-ac1-research:local
-RUN pip install --no-cache-dir pytest
