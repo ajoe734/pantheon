@@ -31,7 +31,7 @@ CLOSED_COMPACT_AFTER = timedelta(days=60)
 _COMPACTED_ATTEMPT_KEYS = ("template_id", "family_id", "family_trial_count", "template_checksum", "demand_ref",
                            "persona_id", "tenant_id", "paper_only", "dataset_id", "boundary_symbols",
                            "symbols_without_inputs", "status", "registration", "registry_id", "baseline_ref",
-                           "mechanism_status")
+                           "mechanism_status", "attempt_day", "reused_from", "summary")
 
 
 class DemandError(ValueError):
@@ -113,9 +113,11 @@ class ResearchDemandStore:
         return lock
 
     def _load(self) -> list[dict[str, Any]]:
-        if not self.path.exists() or not self.path.read_text().strip():
+        try:
+            text = self.path.read_text()
+        except FileNotFoundError:
             return []
-        return json.loads(self.path.read_text())
+        return json.loads(text) if text.strip() else []
 
     def _save(self, rows: list[dict[str, Any]]) -> None:
         descriptor, temporary = tempfile.mkstemp(dir=self.path.parent)
