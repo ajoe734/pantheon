@@ -1,0 +1,29 @@
+{
+  "task_id": "BFF-PORTFOLIO-BOOK-FLAT-EXPOSURE-20261208",
+  "kind": "functional",
+  "mechanism": "gross_exposure was round(unrounded equity - 6dp cash, 6); half-unit residue gave -1e-06 and round() of tiny negatives gave -0.0",
+  "change": "management_read_models/trading_performance.py: gross_exposure = round(round(nav,6) - cash, 6); normalize_zero (x + 0.0) applied to nav, cash, gross_exposure, pnl, unrealized_pnl, pnl_today, summary sums and leverage; realized_pnl also normalized via normalize_zero",
+  "reproduction": "round(99411.2453125 - 99411.245313, 6) == -1e-06 before; row now serves 0.0",
+  "tests": {
+    "command": "pytest tests/test_portfolio_book_flat_exposure.py tests/test_cockpit_trading_overview.py tests/test_capital_router.py tests/test_control_room_cpu_inventory.py tests/test_bff_test_architecture.py",
+    "result": "75 passed, 1 skipped (includes test_bff_test_architecture.py)",
+    "new": [
+      "test_portfolio_book_flat_exposure.py (8 tests, hosted cap-r90-1 row shapes)",
+      "test_served_portfolio_book_and_cockpit_text_has_no_negative_zero",
+      "test_flat_cap_r90_1_books_serve_zero_exposure_through_both_endpoints (portfolio-book + cockpit?view=overview portfolio_book_summary, raw JSON has no -0.0/-1e-06)",
+      "test_realized_pnl_negative_residue_is_served_as_positive_zero"
+    ],
+    "changed_or_removed_assertions": "none"
+  },
+  "runtime_budget": "no new store, writer, job, thread or network read; one subtraction and one sign normalization per served value",
+  "not_changed": [
+    "frontend",
+    "cockpit deadlines",
+    "gross exposure definition",
+    "problem-register"
+  ],
+  "hosted_verification": "deferred to operator acceptance / chain owner 52a1dacf",
+  "inventory_fix": "bff_test_architecture_inventory.json layer for test_portfolio_book_flat_exposure.py changed unit -> application (valid layer)",
+  "ci_triage": "PR #8652 run 48123284459: Test sweep (shard 0) failed only on tests/test_cockpit_late_section_completion.py::test_other_caller_is_never_served_continued_value (_wait timeout, 'cockpit section read budget exhausted' late worker thread on loaded runner); file and code path untouched by this task; all other legs incl. test_portfolio_book_flat_exposure and test_cockpit_trading_overview passed. Treated as timing flake; resubmitted on a new head (branch already contains current dev).",
+  "ci_triage_2": "PR #8652 run 48130438492: Test sweep (shard 0) failed only on test_mgmt_load_005_read_concurrency.py::test_jobs_router_returns_narrow_port_records_without_legacy_reader (elapsed 0.252s vs hard 0.25s wall-clock bound; jobs router, untouched by this task); 455 passed. Timing flake on loaded runner; resubmitted on new head merged with current dev."
+}

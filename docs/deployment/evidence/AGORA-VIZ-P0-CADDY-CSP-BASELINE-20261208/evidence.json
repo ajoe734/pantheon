@@ -1,0 +1,90 @@
+{
+  "task_id": "AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208",
+  "title": "P0-5: Ship strict Caddy CSP baseline without unsafe-eval across dev/staging/prod",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "ead9b7c60d5dfb4e74f9da9c4d588132a4a8914e",
+  "delivery_state": "source_ready_for_review",
+  "governing_contracts": [
+    "SD_FREEZE_VEGA_LITE.md §1 & §4 (AGORA-VIZ-ARCH-V23-DOCS-20261208)",
+    "SD_FREEZE_PLUGIN_RUNTIME.md §1 (AGORA-VIZ-ARCH-V23-DOCS-20261208)"
+  ],
+  "summary": "Shipped strict Content-Security-Policy headers without unsafe-eval or inline scripts across all dev, staging, and production Caddyfiles, added post-reload CSP verification in deploy/caddy/sync-caddy.sh, and added regression tests in deploy/caddy/test_caddy_security_headers.py and services/control-plane/bff/tests/test_caddy_csp_baseline.py.",
+  "csp_policies": {
+    "frontend_spa_template": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://<BFF_HOST> wss://<BFF_HOST> https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://*.web.app; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    "bff_api_edge": "default-src 'none'; frame-ancestors 'none'",
+    "origin_audit": {
+      "script_src": "'self' only: Vite static bundles (/assets/*.js, lazy Vega-Lite and D1-reviewed plugin chunks) and same-origin /runtime-config.js; zero unsafe-eval and zero unsafe-inline scripts per SD_FREEZE_VEGA_LITE §4.2 and SD_FREEZE_PLUGIN_RUNTIME §1.",
+      "style_src": "'self' 'unsafe-inline': Vite CSS bundles plus React style={{...}}, Radix UI, ECharts, and Vega-Lite container positioning; no remote style origins.",
+      "img_src": "'self' data: blob:: static SVG/assets, canvas.toDataURL()/inline SVG data URIs, and URL.createObjectURL(blob) in execute-plans; no remote image origins.",
+      "font_src": "'self' data:: bundled local fonts only; no external font CDNs.",
+      "connect_src": "'self', exact environment BFF https:// and wss:// origin (__BFF_HOST__ / __STAGING_BFF_HOST__ / {$PROD_BFF_HOST}) for fetch() and EventSource SSE, plus GCP Identity Platform endpoints (https://identitytoolkit.googleapis.com and https://securetoken.googleapis.com) verified against execute-plans src/integrations/gcp/identity.ts and e2e/helpers/auth.ts; no wildcards or open schemes.",
+      "frame_src": "'self' plus Firebase Auth popup relay origins (https://*.firebaseapp.com, https://*.web.app) per execute-plans src/config/publicGcpIdentity.ts.",
+      "lockdown_directives": "worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'."
+    }
+  },
+  "artifacts": [
+    "deploy/caddy/dev.Caddyfile.tmpl",
+    "deploy/caddy/staging.Caddyfile.tmpl",
+    "deploy/caddy/sync-caddy.sh",
+    "deploy/caddy/test_caddy_security_headers.py",
+    "deploy/staging/Caddyfile.staging.tmpl",
+    "deploy/production/Caddyfile",
+    "services/control-plane/bff/tests/test_caddy_csp_baseline.py",
+    "docs/deployment/evidence/AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208/evidence.json"
+  ],
+  "acceptance_mapping": {
+    "ac1_strict_csp_across_dev_staging_prod": "Added strict Content-Security-Policy without unsafe-eval or inline scripts to deploy/caddy/dev.Caddyfile.tmpl (__BFF_HOST__ + __FE_HOST__, removing the stale 'CSP is intentionally omitted' comment), deploy/caddy/staging.Caddyfile.tmpl (__BFF_HOST__), deploy/staging/Caddyfile.staging.tmpl (__STAGING_BFF_HOST__ + shared (staging_fe_routes) imported by both HTTPS and loopback collector FE sites), and deploy/production/Caddyfile ({$PROD_BFF_HOST} + {$PROD_FE_HOST}). Added post-reload CSP check to deploy/caddy/sync-caddy.sh.",
+    "ac2_regression_tests_no_unsafe_eval_and_valid_origins": "Expanded deploy/caddy/test_caddy_security_headers.py and added services/control-plane/bff/tests/test_caddy_csp_baseline.py verifying parsed CSP directives across all 4 Caddyfiles, strict script-src 'self', zero unsafe-eval anywhere in rendered configs, exact rendered BFF/Vite/GCP Identity origins, zero unresolved placeholders, cross-environment FE CSP parity, BFF API default-src 'none' lockdown, structural Caddyfile brace/quote balance, and caddy validate when the caddy binary is installed."
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v deploy/caddy/test_caddy_security_headers.py services/control-plane/bff/tests/test_caddy_csp_baseline.py scripts/test_deploy_nonprod_caddy_bootstrap_contract.py",
+      "exit_code": 0,
+      "result": "21 passed, 3 skipped (caddy binary not installed on worker host; structural syntax checks and all CSP/origin assertions passed)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "exit_code": 0,
+      "result": "179 passed, 1 skipped"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_security_headers.py",
+      "exit_code": 0,
+      "result": "4 passed"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_production_release.py -k test_caddy",
+      "exit_code": 0,
+      "result": "2 passed, 147 deselected"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_staging_release.py -k \"runtime_config or caddy\"",
+      "exit_code": 0,
+      "result": "2 passed, 84 deselected"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "test inventory ok"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-p05.json",
+      "exit_code": 0,
+      "result": "passed=true, failures=[]"
+    },
+    {
+      "command": "bash -n deploy/caddy/sync-caddy.sh && git diff --check",
+      "exit_code": 0,
+      "result": "syntax valid, zero whitespace/diff errors"
+    }
+  ],
+  "runtime_budget": "No recurring jobs, emitters, or persistent writers added or modified (storage manifest check passed with 0 failures).",
+  "residual_findings": [],
+  "not_claimed": [
+    "Live hosted dev/staging/production VM Caddy reload (takes effect on next deploy_nonprod_vm.sh / sync-caddy.sh / staging bootstrap / prod release after merge)",
+    "Live caddy binary validation on this worker host (caddy binary is not installed locally; caddy validate runs on target VMs during deploy and in CI/hosts with caddy installed)"
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "task_id": "CASE-FILE-EVIDENCE-REAL-QUESTION-CONTINUATION-20261211",
+  "kind": "source verification only; hosted natural-consult readback is a separate acceptance step and is not claimed here",
+  "frozen_trace": {
+    "path": "persona-consult-question-search-20261211.json",
+    "sha256": "2229ad32f32103f56936589710e7ef2bab6e6d3b4561435b5b2e87bd07a5f159",
+    "finding": "two different explicit 2317 questions both searched 'Recent news, filings and research about 鴻海 (2317)'"
+  },
+  "design": {
+    "wire": "existing open_persona_meeting metadata field: metadata.evidence_question, set by MeetingTriggers only from an explicit string consult_request.parameters.question (whitespace-normalised, 500 chars); generated titles and params.topic are never carried",
+    "composer": "meetings._explicit_evidence_question reads it for persona convened meetings in the open and in the legacy recompose; case_file.build_evidence_question applies its existing scrub/200-char/terms rules",
+    "unchanged": "operator entry (topic is the question), idempotency fingerprint (topic already equals the question), legacy meetings without metadata (no_question), no new builder/service/LLM/storage"
+  },
+  "tests": {
+    "services/consultation/tests/test_persona_meetings.py::test_persona_explicit_question_reaches_search_distinctly_and_title_stays_out": "two questions send distinct queries, title/week id absent",
+    "services/persona/test_meeting_triggers.py::test_evidence_question_body_carries_only_explicit_question": "only explicit question carried, bounded",
+    "existing no_question and generated-topic tests": "still pass",
+    "run": "291 passed (test_meeting_triggers.py + test_persona_meetings.py)"
+  },
+  "runtime_budget": {
+    "writer": "existing persona_meeting upsert in consult_lifecycle_events.jsonl (convene_persona_meeting -> store.put_meeting); no new writer, job, emitter or cadence",
+    "cadence_and_count": "event-driven by existing MeetingTriggers only: max_meetings_per_persona_per_week=3 and max_meetings_per_cycle=3; hosted scale 3 enrolled trading personas => <= 9 meetings/week (~1.3/day), per docs/operations/storage-manifest.json (persona_meeting writer). Field is written only when a consult_request carries an explicit string question; at most one value per meeting, copied into each full-snapshot upsert of that meeting (~4-6 per meeting)",
+    "size": "metadata.evidence_question <= 500 characters after whitespace normalisation. Worst case measured with json.dumps(ensure_ascii=False) of 500 three-byte CJK characters: 1539 bytes including key and wrapper (~1.5 KB); ASCII ~0.55 KB",
+    "growth_per_day": "worst case 100% of meetings carry a maximal CJK question: 1.3 meetings/day x ~6 upserts x ~1.5 KB = ~12 KB/day (~9 meetings/week x 6 x 1.5 KB = ~81 KB/week); typical ASCII/short question is a few KB/day. Against the manifest's ~90-320 KB/day base meeting lifecycle this is <= ~4-13% incremental",
+    "cap": "per-value 500 chars and the existing meeting-count caps above. Honest gap: no whole-writer byte/row cap exists in code for consult_lifecycle_events.jsonl (manifest bound_status=unreviewed, RC3 WP3.1); this task does not add one",
+    "cleanup": "none added; existing append-only journal retention/compaction remains open under RC3 WP3.1 and covers this field unchanged. Unchanged retries write 0 new events. Storage manifest entry for the writer is unchanged (no new writer registered; field growth recorded here)"
+  },
+  "baseline_refresh": {
+    "merged_dev_commit": "7e9e1850dfa10c797810737828a7ea5d20a5f5b3",
+    "merge_commit": "5e1b5c84b0afa25c943972ec9bf411ccd6045eec",
+    "conflicts": "none; product diff against the merged baseline is unchanged (same six task files)",
+    "run": "at merge commit: 559 passed, 19 skipped (test_meeting_triggers.py, test_persona_meetings.py, test_persona_meeting_action_loop.py, test_consultation_meeting_rounds.py, test_ingest_schedule_incremental_replay.py, test_meeting_action_execution.py); 101 passed, 202 deselected (test_ci_docs_only_change.py and test_auto_deploy_dev_pair.py, -k 'reader or inventory or audit')",
+    "skips": "skipped and deselected tests are not counted as verified; full required CI runs on the new head",
+    "prior_head": "0277eac1d results (424 passed, 18 skipped at 4db9e6d6e) are historical and do not approve this head"
+  }
+}

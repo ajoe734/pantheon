@@ -5,11 +5,17 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
+import shutil
+import socket
+import subprocess
 import sys
 import uuid
 import pytest
+import yaml
 from pathlib import Path
 from fastapi.testclient import TestClient
+from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 main = importlib.import_module("services.memory.main")
@@ -17,6 +23,64 @@ from services.persona.lesson_governance import utc_now
 from services.runtime_auth_inbound import encode_jwt_hs256
 
 JWT_SECRET = "memory-lesson-test-secret"
+
+_ALL_OWNER_URL_ENV_KEYS = (
+    "PANTHEON_GOVERNANCE_APPROVAL_API_URL",
+    "PANTHEON_GOVERNANCE_API_URL",
+    "PANTHEON_GOVERNANCE_SERVICE_URL",
+    "PANTHEON_GOVERNANCE_AUTHZ_URL",
+    "PANTHEON_DEPLOYMENT_API_URL",
+    "PANTHEON_DEPLOYMENT_SERVICE_URL",
+    "DEPLOYMENT_API_URL",
+    "DEPLOYMENT_URL",
+)
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """Treat Compose's !override tag as its underlying YAML value."""
+
+
+def _construct_compose_override(loader: _ComposeLoader, node: yaml.Node) -> object:
+    if isinstance(node, MappingNode):
+        return loader.construct_mapping(node)
+    if isinstance(node, SequenceNode):
+        return loader.construct_sequence(node)
+    if isinstance(node, ScalarNode):
+        return loader.construct_scalar(node)
+    raise TypeError(f"unsupported !override node: {type(node).__name__}")
+
+
+_ComposeLoader.add_constructor("!override", _construct_compose_override)
+
+
+def _expand_compose_default(raw: object) -> str:
+    """Resolve Compose `${VAR:-default}` expressions with an empty host env."""
+    text = str(raw if raw is not None else "")
+    pattern = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:-([^{}]*)\}")
+    while True:
+        updated = pattern.sub(r"\1", text)
+        if updated == text:
+            return updated
+        text = updated
+
+
+def _load_native_memory_compose_env(repo_root: Path, compose_filename: str = "docker-compose.yml") -> dict[str, str]:
+    """Return Memory's native rendered environment from the repo's Compose file."""
+    compose = yaml.load((repo_root / compose_filename).read_text(encoding="utf-8"), Loader=_ComposeLoader)
+    raw_env = compose["services"]["memory"]["environment"]
+    assert isinstance(raw_env, dict), f"Expected mapping environment on memory in {compose_filename}"
+    return {str(k): _expand_compose_default(v) for k, v in raw_env.items()}
+
+
+def _apply_native_memory_owner_env(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> dict[str, str]:
+    """Clear all owner URL env aliases and load ONLY Memory's native docker-compose.yml URLs."""
+    for key in _ALL_OWNER_URL_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    native_env = _load_native_memory_compose_env(repo_root, "docker-compose.yml")
+    for key in _ALL_OWNER_URL_ENV_KEYS:
+        if key in native_env:
+            monkeypatch.setenv(key, native_env[key])
+    return native_env
 
 
 @pytest.fixture
@@ -227,6 +291,37 @@ def test_api_rbac_authorization_failures(client: TestClient) -> None:
     assert resp.status_code == 401
 
 
+def make_governance_decision(
+    decision_id: str,
+    candidate: dict,
+    overrides: dict | None = None,
+) -> dict:
+    base = {
+        "decision_id": decision_id,
+        "tenant_id": candidate.get("tenant_id") or "tenant-alpha",
+        "target_type": "trade_lesson_candidate",
+        "target_id": candidate["lesson_candidate_id"],
+        "target_version": candidate["reflection_version"],
+        "persona_id": candidate["persona_id"],
+        "decision": "approved",
+        "decision_state": "decided",
+        "actor_id": "human-reviewer-1",
+        "actor_role": "governance_reviewer",
+        "risk_level": "medium",
+        "decided_at": utc_now(),
+        "expires_at": "2099-01-01T00:00:00Z",
+        "recorded_at": utc_now(),
+        "authority_status": "authoritative",
+        "controller_record_ref": f"governance-controller://approval-{decision_id}",
+        "version": 3,
+        "event_id": f"evt-{decision_id}",
+        "conditions": [],
+    }
+    if overrides:
+        base.update(overrides)
+    return base
+
+
 def test_api_decide_receipt_validation_sensitive(client: TestClient, monkeypatch) -> None:
     # Sensitive change: scope is 'risk'
     payload = make_valid_candidate_payload({
@@ -239,7 +334,7 @@ def test_api_decide_receipt_validation_sensitive(client: TestClient, monkeypatch
     decide_payload = {
         "action": "endorse",
         "operator_id": "op-alice",
-        "reason": "Approved decision app-123 and deployment plan-456",
+        "reason": "已確認治理核准紀錄，同意於模擬盤套用此調整。",
         "audit_receipt_id": audit_receipt_id,
         "actor_roles": ["operator"],
     }
@@ -255,14 +350,7 @@ def test_api_decide_receipt_validation_sensitive(client: TestClient, monkeypatch
     assert "not found" in resp.json()["detail"]["message"]
 
     # Case B: Mock governance approval with mismatched persona_id -> 403
-    mock_mismatched_decision = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-micro",  # candidate is persona-macro
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": payload["reflection_version"],
-    }
+    mock_mismatched_decision = make_governance_decision(audit_receipt_id, payload, {"persona_id": "persona-micro"})
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_mismatched_decision)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
@@ -272,44 +360,95 @@ def test_api_decide_receipt_validation_sensitive(client: TestClient, monkeypatch
     assert resp.status_code == 403
     assert "persona mismatch" in resp.json()["detail"]["message"]
 
-    # Case C: Mock governance approval in unapproved state -> 403
-    mock_unapproved_decision = {
-        "decision_id": audit_receipt_id,
-        "decision": "rejected",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": payload["reflection_version"],
-    }
-    monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_unapproved_decision)
+    # Case C: Mock governance approval in rejected / pending / expired / automated_gate state -> 403
+    for overrides, expected_err in (
+        ({"decision": "rejected"}, "governance_approval_refused"),
+        ({"decision_state": "proposed", "decision": None}, "governance_approval_pending"),
+        ({"expires_at": "2000-01-01T00:00:00Z"}, "governance_approval_expired"),
+        ({"actor_role": "automated_gate", "risk_level": "low"}, "governance_approval_human_required"),
+        ({"tenant_id": "tenant-other"}, "governance_approval_mismatch"),
+        ({"target_type": "lesson_gate_check_proposal"}, "governance_approval_mismatch"),
+    ):
+        bad_dec = make_governance_decision(audit_receipt_id, payload, overrides)
+        monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id, dec=bad_dec: dec)
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_payload,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 403, (overrides, resp.text)
+        assert resp.json()["detail"]["error"] == expected_err
+
+    # Case D: Placeholder gov-approval-default is rejected outright -> 403
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-        json=decide_payload,
+        json={**decide_payload, "audit_receipt_id": "gov-approval-default"},
         headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
     )
     assert resp.status_code == 403
-    assert "is not approved" in resp.json()["detail"]["message"]
+    assert resp.json()["detail"]["error"] == "governance_approval_invalid"
 
-    # Case D: Mock governance approved decision matching persona_id -> 200
-    mock_approved_decision = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": payload["reflection_version"],
-    }
+    # Case E: Valid human approved governance decision passes with zh-TW rationale -> 200
+    mock_approved_decision = make_governance_decision(audit_receipt_id, payload)
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
         json=decide_payload,
         headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.text
     assert resp.json()["review_state"] == "endorsed"
+    assert resp.json()["governance_decision"]["decision_id"] == audit_receipt_id
 
 
-def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
+def make_registry_governance_decision(
+    decision_id: str,
+    *,
+    registry_id: str,
+    registry_version: str = "1.2.0",
+    checksum: str = "sha256:" + "a" * 64,
+    tenant_id: str = "tenant-alpha",
+    persona_id: str | None = "persona-macro",
+    capital_pool_id: str = "pool-paper-1",
+    overrides: dict | None = None,
+) -> dict:
+    now = utc_now()
+    base = {
+        "decision_id": decision_id,
+        "tenant_id": tenant_id,
+        "target_type": "registry_entry",
+        "target_id": registry_id,
+        "target_version": registry_version,
+        "persona_id": persona_id,
+        "capital_pool_id": capital_pool_id,
+        "risk_level": "medium",
+        "decision_state": "decided",
+        "decision": "approved",
+        "actor_id": "rev-alice",
+        "actor_role": "governance_reviewer",
+        "decided_at": now,
+        "recorded_at": now,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "conditions": [],
+        "authority_status": "authoritative",
+        "controller_record_ref": f"gov-rec-{decision_id}",
+        "candidate_digest": checksum,
+        "version": 3,
+        "event_id": f"evt-{decision_id}",
+    }
+    if overrides:
+        base.update(overrides)
+    return base
+
+
+def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) -> None:
+    import socket
+    import subprocess
+    import threading
+    import time
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
     episodes = [
         {"trade_episode_id": "ep1", "persona_id": "persona-macro", "tenant_id": "tenant-alpha", "regime": "bull_market"},
         {"trade_episode_id": "ep2", "persona_id": "persona-macro", "tenant_id": "tenant-alpha", "regime": "bear_market"},
@@ -323,64 +462,609 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
     })
     client.post("/api/memory/trade-lessons", json=payload)
 
-    # Set up mock governance decision
-    audit_receipt_id = str(uuid.uuid4())
-    mock_approved_decision = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": payload["reflection_version"],
-    }
-    monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
-
-    # 1. Promote to live directly from paper -> 422 (TradeLessonCandidateError block)
-    decide_live_payload = {
-        "action": "endorse",
-        "operator_id": "op-alice",
-        "reason": "Approved decision app-123 and deployment plan-456",
-        "audit_receipt_id": audit_receipt_id,
-        "actor_roles": ["operator"],
-        "target_env": "live",
-        "episodes": episodes,
-    }
-    resp = client.post(
-        f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-        json=decide_live_payload,
-        headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+    lesson_approval_id = f"apv-tlc-{uuid.uuid4().hex[:12]}"
+    lesson_decision = make_governance_decision(
+        lesson_approval_id,
+        payload,
+        {
+            "evidence_refs": [
+                {"ref_type": "evaluation_result", "ref_id": "unrelated-evaluation-only"},
+            ]
+        },
     )
-    assert resp.status_code == 422
-    assert "Promotion to live is blocked" in resp.json()["detail"]["message"]
 
-    # 2. Promote to canary -> 200
-    decide_canary_payload = {
-        "action": "endorse",
-        "operator_id": "op-alice",
-        "reason": "Approved decision app-123 and deployment plan-456",
-        "audit_receipt_id": audit_receipt_id,
-        "actor_roles": ["operator"],
-        "target_env": "canary",
-        "episodes": episodes,
+    reg_checksum = "sha256:" + "b" * 64
+    reg_approval_id = f"apv-reg-{uuid.uuid4().hex[:12]}"
+    reg_approval = make_registry_governance_decision(
+        reg_approval_id,
+        registry_id="reg-strat-lesson-1",
+        registry_version="1.2.0",
+        checksum=reg_checksum,
+        tenant_id="tenant-alpha",
+        persona_id="persona-macro",
+        capital_pool_id="pool-paper-1",
+    )
+    reg_other_persona_approval_id = f"apv-reg-otherp-{uuid.uuid4().hex[:8]}"
+    reg_other_persona_approval = make_registry_governance_decision(
+        reg_other_persona_approval_id,
+        registry_id="reg-strat-otherp-1",
+        registry_version="1.2.0",
+        checksum=reg_checksum,
+        tenant_id="tenant-alpha",
+        persona_id="persona-other",
+        capital_pool_id="pool-paper-1",
+    )
+    reg_other_tenant_approval_id = f"apv-reg-othert-{uuid.uuid4().hex[:8]}"
+    reg_other_tenant_approval = make_registry_governance_decision(
+        reg_other_tenant_approval_id,
+        registry_id="reg-strat-othert-1",
+        registry_version="1.2.0",
+        checksum=reg_checksum,
+        tenant_id="tenant-beta",
+        persona_id="persona-macro",
+        capital_pool_id="pool-paper-1",
+    )
+
+    approvals_by_id: dict[str, dict] = {
+        lesson_approval_id: lesson_decision,
+        reg_approval_id: dict(reg_approval),
+        reg_other_persona_approval_id: dict(reg_other_persona_approval),
+        reg_other_tenant_approval_id: dict(reg_other_tenant_approval),
     }
-    resp = client.post(
-        f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-        json=decide_canary_payload,
-        headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
-    )
-    assert resp.status_code == 200
-    assert resp.json()["target_env"] == "canary"
-    assert resp.json()["promotion_stage"] == "canary_approved"
+    registry_entries: dict[str, dict] = {
+        "reg-strat-lesson-1": {
+            "owner_tenant": "tenant-alpha",
+            "registry_id": "reg-strat-lesson-1",
+            "artifact_type": "model_artifact",
+            "strategy_id": "strat-lesson-1",
+            "version": "1.2.0",
+            "artifact_state": "approved",
+            "checksum": reg_checksum,
+            "approval_decision_id": reg_approval_id,
+            "lineage": {"source_run_ids": ["run-lesson-1"]},
+            "deployment_summary": {"current_stage": "paper"},
+        },
+        "reg-strat-otherp-1": {
+            "owner_tenant": "tenant-alpha",
+            "registry_id": "reg-strat-otherp-1",
+            "artifact_type": "model_artifact",
+            "strategy_id": "strat-otherp-1",
+            "version": "1.2.0",
+            "artifact_state": "approved",
+            "checksum": reg_checksum,
+            "approval_decision_id": reg_other_persona_approval_id,
+            "lineage": {"source_run_ids": ["run-otherp-1"]},
+            "deployment_summary": {"current_stage": "paper"},
+        },
+        "reg-strat-othert-1": {
+            "owner_tenant": "tenant-beta",
+            "registry_id": "reg-strat-othert-1",
+            "artifact_type": "model_artifact",
+            "strategy_id": "strat-othert-1",
+            "version": "1.2.0",
+            "artifact_state": "approved",
+            "checksum": reg_checksum,
+            "approval_decision_id": reg_other_tenant_approval_id,
+            "lineage": {"source_run_ids": ["run-othert-1"]},
+            "deployment_summary": {"current_stage": "paper"},
+        },
+    }
 
-    # 3. Promote to live from canary_approved -> 200
-    resp = client.post(
-        f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-        json=decide_live_payload,
-        headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+    reg_service_token = "registry-read-token-test"
+    gov_service_token = "governance-read-token-test"
+
+    class OwnersStubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return None
+
+        def _write_json(self, status: int, body: dict) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            if self.path.startswith("/api/registry/entries/"):
+                if auth != f"Bearer {reg_service_token}":
+                    self._write_json(401, {"detail": "unauthorized"})
+                    return
+                rid = self.path[len("/api/registry/entries/"):]
+                entry = registry_entries.get(rid)
+                if not entry:
+                    self._write_json(404, {"detail": "not found"})
+                    return
+                self._write_json(200, {"entry": entry})
+                return
+            if self.path.startswith("/api/governance/approvals/"):
+                if not auth.startswith("Bearer "):
+                    self._write_json(401, {"detail": "unauthorized"})
+                    return
+                did = self.path[len("/api/governance/approvals/"):]
+                dec = approvals_by_id.get(did)
+                if not dec:
+                    self._write_json(404, {"detail": "not found"})
+                    return
+                self._write_json(200, dec)
+                return
+            self._write_json(404, {"detail": "unknown route"})
+
+    def _free_port() -> int:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    owners_port = _free_port()
+    owners_httpd = ThreadingHTTPServer(("127.0.0.1", owners_port), OwnersStubHandler)
+    owners_thread = threading.Thread(target=owners_httpd.serve_forever, daemon=True)
+    owners_thread.start()
+    owners_base = f"http://127.0.0.1:{owners_port}"
+
+    dep_port = _free_port()
+    dep_base = f"http://127.0.0.1:{dep_port}"
+    dep_dir = tmp_path / "real_deployment_owner"
+    dep_dir.mkdir(parents=True, exist_ok=True)
+    dep_env = dict(os.environ)
+    dep_env.update({
+        "CAPITAL_DATA_DIR": str(dep_dir),
+        "DEPLOYMENT_DATA_DIR": str(dep_dir),
+        "PANTHEON_GOVERNANCE_DATA_DIR": str(dep_dir),
+        "PANTHEON_RUNTIME_BINDING_STORE_PATH": str(dep_dir / "runtime_bindings.json"),
+        "PANTHEON_DEPLOYMENT_OUTBOX_LEASE_REQUIRED": "false",
+        "PANTHEON_DEPLOYMENT_AUTH_MODE": "strict",
+        "PANTHEON_DEPLOYMENT_JWT_SECRET": JWT_SECRET,
+        "DEPLOYMENT_REGISTRY_BASE_URL": owners_base,
+        "DEPLOYMENT_REGISTRY_SERVICE_TOKEN": reg_service_token,
+        "DEPLOYMENT_GOVERNANCE_BASE_URL": owners_base,
+        "DEPLOYMENT_GOVERNANCE_SERVICE_TOKEN": gov_service_token,
+    })
+    repo_root = str(Path(__file__).resolve().parents[2])
+    dep_proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "services.deployment.service:app", "--host", "127.0.0.1", "--port", str(dep_port)],
+        cwd=repo_root,
+        env=dep_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
-    assert resp.status_code == 200
-    assert resp.json()["target_env"] == "live"
-    assert resp.json()["promotion_stage"] == "live_approved"
+
+    def _create_real_plan(body: dict, *, tenant: str = "tenant-alpha") -> tuple[int, dict]:
+        jwt_tok = encode_jwt_hs256(
+            {"sub": "op-alice", "roles": ["operator"], "tenant_id": tenant, "exp": 4102444800},
+            secret=JWT_SECRET,
+        )
+        req = urllib.request.Request(
+            f"{dep_base}/api/deployment/plans",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {jwt_tok}",
+                "X-Tenant-Id": tenant,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+
+    try:
+        deadline = time.time() + 15.0
+        ready = False
+        while time.time() < deadline:
+            if dep_proc.poll() is not None:
+                stderr_out = dep_proc.stderr.read().decode("utf-8", "replace") if dep_proc.stderr else ""
+                raise AssertionError(f"Real Deployment service exited early: {stderr_out}")
+            try:
+                with urllib.request.urlopen(f"{dep_base}/health", timeout=1) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        assert ready, "Real Deployment service failed to start within 15s"
+
+        # Apply ONLY Memory's unmodified native docker-compose.yml owner origins (zero Deployment URL env vars).
+        _apply_native_memory_owner_env(monkeypatch, Path(repo_root))
+        assert not any(
+            k in os.environ
+            for k in (
+                "PANTHEON_DEPLOYMENT_API_URL",
+                "PANTHEON_DEPLOYMENT_SERVICE_URL",
+                "DEPLOYMENT_API_URL",
+                "DEPLOYMENT_URL",
+            )
+        )
+        assert main._governance_base_url() == "http://governance:8082"
+        assert main._deployment_base_url() == "http://deployment:8095"
+
+        # Simulate Compose default-network DNS resolution for the native service origins only.
+        real_create_connection = socket.create_connection
+        compose_dns = {
+            ("deployment", 8095): ("127.0.0.1", dep_port),
+            ("governance", 8082): ("127.0.0.1", owners_port),
+        }
+        routed_native_origins: list[tuple[str, int]] = []
+
+        def _compose_network_create_connection(address, *args, **kwargs):
+            host, port = address[0], int(address[1])
+            mapped = compose_dns.get((host, port))
+            if mapped is not None:
+                routed_native_origins.append((host, port))
+                return real_create_connection(mapped, *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "create_connection", _compose_network_create_connection)
+
+        rollback_body = {
+            "target_artifact_id": "reg-strat-lesson-0",
+            "target_version": "1.1.0",
+            "action_type": "replace",
+        }
+        base_meta = {
+            "persona_id": "persona-macro",
+            "lesson_candidate_id": payload["lesson_candidate_id"],
+            "reflection_version": payload["reflection_version"],
+        }
+
+        # 0. Prove real Deployment owner rejects the trade_lesson_candidate approval ID (incompatible target_type).
+        bad_code, bad_body = _create_real_plan({
+            "plan_id": "plan-using-lesson-approval",
+            "approval_decision_id": lesson_approval_id,
+            "registry_id": "reg-strat-lesson-1",
+            "capital_pool_id": "pool-paper-1",
+            "sponsor_persona_id": "persona-macro",
+            "current_stage": "paper",
+            "target_stage": "canary",
+            "rollback": rollback_body,
+            "metadata": base_meta,
+        })
+        assert bad_code == 422, (bad_code, bad_body)
+
+        # Create real DeploymentPlans via the real installed Deployment owner and its Registry/Governance contracts.
+        for plan_req, tenant in (
+            ({
+                "plan_id": "plan-canary-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "schedule_window": {"start_at": utc_now(), "end_at": "2099-01-01T00:00:00Z"},
+                "metadata": dict(base_meta),
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-live-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "canary",
+                "target_stage": "live",
+                "rollback": rollback_body,
+                "schedule_window": {"start_at": utc_now(), "end_at": "2099-01-01T00:00:00Z"},
+                "metadata": {**base_meta, "lesson_approval_decision_id": lesson_approval_id},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-draft-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "status": "draft",
+                "rollback": rollback_body,
+                "metadata": dict(base_meta),
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-wrong-ver-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {**base_meta, "reflection_version": "v999"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-wrong-cand-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {**base_meta, "lesson_candidate_id": "other-cand-id"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-unlinked-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {"persona_id": "persona-macro"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-wrong-lesson-apv-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {**base_meta, "lesson_approval_decision_id": "apv-tlc-wrong"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-wrong-persona-real",
+                "approval_decision_id": reg_other_persona_approval_id,
+                "registry_id": "reg-strat-otherp-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-other",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {**base_meta, "persona_id": "persona-other"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-other-tenant-real",
+                "approval_decision_id": reg_other_tenant_approval_id,
+                "registry_id": "reg-strat-othert-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": dict(base_meta),
+            }, "tenant-beta"),
+        ):
+            code, created_plan = _create_real_plan(plan_req, tenant=tenant)
+            assert code == 201, (plan_req["plan_id"], code, created_plan)
+            assert created_plan["artifact_type"] == "model_artifact"
+            assert created_plan["approval_decision_id"] != lesson_approval_id
+
+        # 1. Promote to live directly from paper -> 422 (stage transition block)
+        decide_live_payload = {
+            "action": "endorse",
+            "operator_id": "op-alice",
+            "reason": "已確認部署計畫與治理核准，進入正式環境。",
+            "audit_receipt_id": lesson_approval_id,
+            "deployment_plan_ref": "plan-live-real",
+            "actor_roles": ["operator"],
+            "target_env": "live",
+            "episodes": episodes,
+        }
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_live_payload,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 422
+        assert "Promotion to live is blocked" in resp.json()["detail"]["message"]
+
+        # 2. Promote to canary with unrelated evaluation_result evidence_refs and no deployment_plan_ref -> 422
+        decide_canary_no_plan = {
+            "action": "endorse",
+            "operator_id": "op-alice",
+            "reason": "Approved decision app-123 and deployment plan-456",
+            "audit_receipt_id": lesson_approval_id,
+            "actor_roles": ["operator"],
+            "target_env": "canary",
+            "episodes": episodes,
+        }
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_canary_no_plan,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["error"] == "deployment_plan_required"
+        assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
+
+        # 3. Nonexistent or cross-tenant plan MUST fail without mutation
+        for missing_ref in ("does-not-exist", "plan-other-tenant-real"):
+            resp = client.post(
+                f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+                json={**decide_canary_no_plan, "deployment_plan_ref": missing_ref},
+                headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+            )
+            assert resp.status_code == 422, (missing_ref, resp.text)
+            assert resp.json()["detail"]["error"] == "deployment_plan_not_found"
+            assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
+
+        # 4. Draft or wrong-link real DeploymentPlans MUST fail without mutation
+        for bad_ref in (
+            "plan-draft-real",
+            "plan-wrong-ver-real",
+            "plan-wrong-cand-real",
+            "plan-unlinked-real",
+            "plan-wrong-lesson-apv-real",
+            "plan-wrong-persona-real",
+        ):
+            resp = client.post(
+                f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+                json={**decide_canary_no_plan, "deployment_plan_ref": bad_ref},
+                headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+            )
+            assert resp.status_code == 422, (bad_ref, resp.text)
+            assert resp.json()["detail"]["error"] == "deployment_plan_invalid"
+            assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
+
+        # 5. Unconfigured / explicitly disabled Deployment owner fails closed with 503 without mutation
+        before_attempts = len(routed_native_origins)
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", "")
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json={**decide_canary_no_plan, "deployment_plan_ref": "plan-canary-real"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 503
+        assert resp.json()["detail"]["error"] == "deployment_owner_unconfigured"
+        assert len(routed_native_origins) == before_attempts + 1  # Governance check only; zero Deployment HTTP attempts
+        # Remove override to restore unmodified native docker-compose.yml resolution (zero Deployment URL env vars).
+        monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
+        assert main._deployment_base_url() == "http://deployment:8095"
+
+        # 6. Promote to canary with real DeploymentPlan + distinct registry_entry and trade_lesson_candidate approvals -> 200
+        decide_canary_payload = {
+            "action": "endorse",
+            "operator_id": "op-alice",
+            "reason": "已確認部署計畫，核准進入金絲雀階段。",
+            "audit_receipt_id": lesson_approval_id,
+            "deployment_plan_ref": "plan-canary-real",
+            "actor_roles": ["operator"],
+            "target_env": "canary",
+            "episodes": episodes,
+        }
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_canary_payload,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["target_env"] == "canary"
+        assert resp.json()["promotion_stage"] == "canary_approved"
+
+        # 7. Promote to live from canary_approved with real live DeploymentPlan -> 200
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_live_payload,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["target_env"] == "live"
+        assert resp.json()["promotion_stage"] == "live_approved"
+
+        # 8. Merge of live candidate re-verifies BOTH DeploymentPlan and its registry_entry Governance approval
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
+            params={"deployment_plan_ref": "does-not-exist"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"},
+        )
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["error"] == "deployment_plan_not_found"
+
+        # Revoking the registry_entry approval behind the real DeploymentPlan blocks merge without mutating.
+        approvals_by_id[reg_approval_id] = {
+            **reg_approval,
+            "decision_state": "revoked",
+            "revoked_at": utc_now(),
+        }
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
+            params={"deployment_plan_ref": "plan-live-real"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["detail"]["error"] == "deployment_plan_invalid"
+        assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["review_state"] == "endorsed"
+
+        # Restoring valid registry_entry approval allows merge -> 200.
+        approvals_by_id[reg_approval_id] = dict(reg_approval)
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
+            params={"deployment_plan_ref": "plan-live-real"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["review_state"] == "merged"
+        assert ("deployment", 8095) in routed_native_origins
+        assert ("governance", 8082) in routed_native_origins
+    finally:
+        dep_proc.terminate()
+        try:
+            dep_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            dep_proc.kill()
+            dep_proc.wait(timeout=5)
+        owners_httpd.shutdown()
+        owners_httpd.server_close()
+
+
+def test_memory_native_compose_resolves_deployment_and_governance_owner_origins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Memory resolves trusted Deployment owner origin under the unmodified native docker-compose.yml env."""
+    repo_root = Path(__file__).resolve().parents[2]
+    compose = yaml.load((repo_root / "docker-compose.yml").read_text(encoding="utf-8"), Loader=_ComposeLoader)
+    memory_svc = compose["services"]["memory"]
+    raw_env = memory_svc["environment"]
+
+    assert raw_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "${PANTHEON_GOVERNANCE_AUTHZ_URL:-http://governance:8082}"
+    assert raw_env["PANTHEON_MEMORY_AUTH_MODE"] == "strict"
+    assert "PANTHEON_MEMORY_AUTHZ_MODE" not in raw_env
+    assert "default" in (memory_svc.get("networks") or [])
+    assert compose["services"]["governance"]["environment"]["PORT"] == "8082"
+    assert compose["services"]["deployment"]["environment"]["PORT"] == "8095"
+
+    rendered_env = _load_native_memory_compose_env(repo_root, "docker-compose.yml")
+    assert rendered_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "http://governance:8082"
+
+    if shutil.which("docker"):
+        proc = subprocess.run(
+            ["docker", "compose", "--profile", "root", "--env-file", "/dev/null", "-f", "docker-compose.yml", "config", "--format", "json"],
+            cwd=repo_root,
+            env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            rendered_doc = json.loads(proc.stdout)
+            dc_env = rendered_doc["services"]["memory"]["environment"]
+            assert dc_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "http://governance:8082"
+            rendered_env = {str(k): str(v) for k, v in dc_env.items() if v is not None}
+
+    # 1. Exact native docker-compose.yml Memory environment (zero Deployment URL env vars).
+    for key in _ALL_OWNER_URL_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    for key in _ALL_OWNER_URL_ENV_KEYS:
+        if key in rendered_env:
+            monkeypatch.setenv(key, rendered_env[key])
+
+    assert not any(
+        k in os.environ
+        for k in (
+            "PANTHEON_DEPLOYMENT_API_URL",
+            "PANTHEON_DEPLOYMENT_SERVICE_URL",
+            "DEPLOYMENT_API_URL",
+            "DEPLOYMENT_URL",
+        )
+    )
+    assert main._governance_base_url() == "http://governance:8082"
+    assert main._deployment_base_url() == "http://deployment:8095"
+
+    # 2. Authz path suffix on PANTHEON_GOVERNANCE_AUTHZ_URL still resolves canonical compose sibling.
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", "http://governance:8082/api/governance/authz/check")
+    assert main._governance_base_url() == "http://governance:8082"
+    assert main._deployment_base_url() == "http://deployment:8095"
+
+    # 3. Explicit empty Deployment alias disables fallback and fails closed.
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", "")
+    assert main._deployment_base_url() == ""
+    monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
+
+    # 4. Explicit non-empty override always takes precedence.
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", "https://dep.internal:8095/")
+    assert main._deployment_base_url() == "https://dep.internal:8095"
+    monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
+
+    # 5. Non-compose Governance origin or completely unconfigured env never guesses a Deployment host.
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", "http://127.0.0.1:18082")
+    assert main._deployment_base_url() == ""
+    monkeypatch.delenv("PANTHEON_GOVERNANCE_AUTHZ_URL", raising=False)
+    assert main._deployment_base_url() == ""
 
 
 def test_api_promotion_stage_bypass_repro(client: TestClient, monkeypatch) -> None:
@@ -399,22 +1083,16 @@ def test_api_promotion_stage_bypass_repro(client: TestClient, monkeypatch) -> No
     client.post("/api/memory/trade-lessons", json=payload)
 
     audit_receipt_id = str(uuid.uuid4())
-    mock_approved_decision = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": payload["reflection_version"],
-    }
+    mock_approved_decision = make_governance_decision(audit_receipt_id, payload)
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
 
     # 1. Attempt to endorse target_env=paper with promotion_stage=canary_approved via API -> should return 422
     decide_bypass_payload = {
         "action": "endorse",
         "operator_id": "op-alice",
-        "reason": "Approved decision app-123 and deployment plan-456",
+        "reason": "Bypass attempt step 1",
         "audit_receipt_id": audit_receipt_id,
+        "deployment_plan_ref": "plan-456",
         "actor_roles": ["operator"],
         "target_env": "paper",
         "promotion_stage": "canary_approved",
@@ -438,8 +1116,9 @@ def test_api_promotion_stage_bypass_repro(client: TestClient, monkeypatch) -> No
     decide_live_bypass_payload = {
         "action": "endorse",
         "operator_id": "op-alice",
-        "reason": "Approved decision app-123 and deployment plan-456",
+        "reason": "Bypass attempt step 2",
         "audit_receipt_id": audit_receipt_id,
+        "deployment_plan_ref": "plan-456",
         "actor_roles": ["operator"],
         "target_env": "live",
         "promotion_stage": "live_approved",
@@ -539,27 +1218,20 @@ def test_api_merge_revalidate_receipt_sensitive(client: TestClient, monkeypatch)
     decide_payload = {
         "action": "endorse",
         "operator_id": "op-alice",
-        "reason": "Approved decision app-123 and deployment plan-456",
+        "reason": "已確認治理核准，準備合併。",
         "audit_receipt_id": audit_receipt_id,
         "actor_roles": ["operator"],
     }
 
     # Endorse first with valid mocked approval
-    mock_approved_decision = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": payload["reflection_version"],
-    }
+    mock_approved_decision = make_governance_decision(audit_receipt_id, payload)
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
         json=decide_payload,
         headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.text
 
     # Case A: At merge, mock decision to be None (revoked or not found) -> 403
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: None)
@@ -570,22 +1242,20 @@ def test_api_merge_revalidate_receipt_sensitive(client: TestClient, monkeypatch)
     assert resp.status_code == 403
     assert "not found at merge" in resp.json()["detail"]["message"]
 
-    # Case B: At merge, mock decision is not approved (rejected) -> 403
-    mock_rejected_decision = {
-        "decision_id": audit_receipt_id,
-        "decision": "rejected",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": payload["reflection_version"],
-    }
-    monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_rejected_decision)
-    resp = client.post(
-        f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
-        headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
-    )
-    assert resp.status_code == 403
-    assert "is not approved at merge" in resp.json()["detail"]["message"]
+    # Case B: At merge, mock decision is not approved (rejected / revoked / expired) -> 403
+    for overrides, expected_err in (
+        ({"decision": "rejected"}, "governance_approval_refused"),
+        ({"decision_state": "revoked", "revoked_at": utc_now()}, "governance_approval_refused"),
+        ({"expires_at": "2000-01-01T00:00:00Z"}, "governance_approval_expired"),
+    ):
+        bad_dec = make_governance_decision(audit_receipt_id, payload, overrides)
+        monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id, dec=bad_dec: dec)
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 403
+        assert resp.json()["detail"]["error"] == expected_err
 
     # Case C: At merge, mock decision matches approved -> 200
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
@@ -609,19 +1279,14 @@ def test_api_decide_and_merge_target_validation_negative(client: TestClient, mon
     decide_payload = {
         "action": "endorse",
         "operator_id": "op-alice",
-        "reason": "Approved decision app-123 and deployment plan-456",
+        "reason": "已確認治理核准紀錄。",
         "audit_receipt_id": audit_receipt_id,
         "actor_roles": ["operator"],
     }
 
     # Case A: Missing target_id at decide -> 403
-    mock_missing_target_id = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_version": payload["reflection_version"],
-    }
+    mock_missing_target_id = make_governance_decision(audit_receipt_id, payload)
+    mock_missing_target_id.pop("target_id")
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_missing_target_id)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
@@ -632,14 +1297,7 @@ def test_api_decide_and_merge_target_validation_negative(client: TestClient, mon
     assert "target_id is missing or empty" in resp.json()["detail"]["message"]
 
     # Case B: Mismatched target_id at decide -> 403
-    mock_wrong_target_id = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": "wrong-id",
-        "target_version": payload["reflection_version"],
-    }
+    mock_wrong_target_id = make_governance_decision(audit_receipt_id, payload, {"target_id": "wrong-id"})
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_wrong_target_id)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
@@ -650,13 +1308,8 @@ def test_api_decide_and_merge_target_validation_negative(client: TestClient, mon
     assert "target_id mismatch" in resp.json()["detail"]["message"]
 
     # Case C: Missing target_version at decide -> 403
-    mock_missing_target_version = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-    }
+    mock_missing_target_version = make_governance_decision(audit_receipt_id, payload)
+    mock_missing_target_version.pop("target_version")
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_missing_target_version)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
@@ -667,14 +1320,7 @@ def test_api_decide_and_merge_target_validation_negative(client: TestClient, mon
     assert "target_version is missing or empty" in resp.json()["detail"]["message"]
 
     # Case D: Mismatched target_version at decide -> 403
-    mock_wrong_target_version = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": "v999",
-    }
+    mock_wrong_target_version = make_governance_decision(audit_receipt_id, payload, {"target_version": "v999"})
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_wrong_target_version)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
@@ -685,21 +1331,14 @@ def test_api_decide_and_merge_target_validation_negative(client: TestClient, mon
     assert "target_version mismatch" in resp.json()["detail"]["message"]
 
     # Endorse it with correct mock to test merge negative cases
-    mock_approved_decision = {
-        "decision_id": audit_receipt_id,
-        "decision": "approved",
-        "decision_state": "decided",
-        "persona_id": "persona-macro",
-        "target_id": payload["lesson_candidate_id"],
-        "target_version": payload["reflection_version"],
-    }
+    mock_approved_decision = make_governance_decision(audit_receipt_id, payload)
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
         json=decide_payload,
         headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.text
 
     # Case E: Missing target_id at merge -> 403
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_missing_target_id)
@@ -736,6 +1375,23 @@ def test_api_decide_and_merge_target_validation_negative(client: TestClient, mon
     )
     assert resp.status_code == 403
     assert "target_version mismatch" in resp.json()["detail"]["message"]
+
+
+def test_governance_base_url_reuses_authz_origin(monkeypatch) -> None:
+    for key in (
+        "PANTHEON_GOVERNANCE_APPROVAL_API_URL",
+        "PANTHEON_GOVERNANCE_API_URL",
+        "PANTHEON_GOVERNANCE_SERVICE_URL",
+        "PANTHEON_GOVERNANCE_AUTHZ_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    assert main._governance_base_url() == ""
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", "http://governance:8082/")
+    assert main._governance_base_url() == "http://governance:8082"
+    assert main._governance_authz_url() == "http://governance:8082/api/governance/authz/check"
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", "http://governance:8082/api/governance/authz/check")
+    assert main._governance_base_url() == "http://governance:8082"
+    assert main._governance_authz_url() == "http://governance:8082/api/governance/authz/check"
 
 
 def test_content_bound_lesson_replay_and_conflict(client: TestClient) -> None:

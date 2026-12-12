@@ -2728,3 +2728,273 @@ def test_governed_lag_worker_reuses_card_retires_cache_and_compiles_seed_once(tm
     assert store.get_outcome(card_key(card))["status"] == "compiled"
     assert next(reversed(queue.get(job.source_id).defect_reattempts)) == COMPILER_GOVERNED_INPUT_LAG_DEFECT
     assert worker.run_pending().processed == 0 and len(calls) == 1
+
+
+def test_run_pending_shared_deadline_bounds_extraction_and_avoids_defer_storm(tmp_path) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: after a 60s cold read, a 210s shared tick
+    deadline allows one 90s extraction attempt, cleanly defers at most one job when remaining
+    time cannot fit another 90s call, and leaves the other 98 jobs unclaimed (zero defer storm)."""
+    from services.source_ingestion.hypothesis_card import ExtractionOutcome
+
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite3")
+    seeds = StrategySpecSeedStore(tmp_path / "seeds.jsonl")
+    for idx in range(100):
+        queue.enqueue_source_record(
+            _normalized_source(f"news-{idx:03d}", source_type="news", tenant_id="test"),
+        )
+    clock_state = {"now": 60.0}  # 60s already spent in cold source read
+    calls: list[str] = []
+
+    class _SlowTimeoutExtractor:
+        call_deadline_seconds = 90.0
+
+        class ledger:  # noqa: N801
+            @staticmethod
+            def summary() -> dict[str, Any]:
+                return {}
+
+        def extract(self, source, *, digest="", reuse_answers=True):
+            calls.append(source.source_id)
+            clock_state["now"] += 90.0
+            return ExtractionOutcome("unavailable", detail="timeout: OPENCLAW_RESPONSES_TIMEOUT")
+
+    worker = DistillationWorker(
+        queue,
+        seeds,
+        hypothesis_extractor=_SlowTimeoutExtractor(),
+    )
+    result = worker.run_pending(
+        limit=100,
+        tenant_id="test",
+        deadline=210.0,
+        monotonic=lambda: clock_state["now"],
+    )
+    assert calls == ["news-000"]
+    assert result.extraction_retried == 1
+    assert result.deferred == 1
+    assert result.failed == 0
+    assert result.tick_deadline_reached is True
+    assert clock_state["now"] == 150.0
+    metrics = queue.metrics()
+    assert metrics["leased"] == 0
+    assert metrics["pending"] == 98
+    assert metrics["extraction_retry"] == 1
+    assert metrics["deferred"] == 1
+    # Deferred job burned zero attempts and remains immediately due next tick.
+    deferred_job = queue.get("news-001")
+    assert deferred_job is not None
+    assert deferred_job.attempts == 0
+
+
+def test_run_pending_defers_compiler_before_deadline_preserving_cached_card(tmp_path) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: when extraction leaves less than one call
+    deadline before the shared tick deadline, compiler execution defers to the next tick
+    while retaining the cached card in ExtractionLedger so no second model call is made."""
+    from services.source_ingestion.hypothesis_card import ExtractionLedger, ExtractionOutcome
+    from services.source_ingestion.hypothesis_compiler import COMPILED, CompileOutcome
+
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite3")
+    seeds = StrategySpecSeedStore(tmp_path / "seeds.jsonl")
+    ledger = ExtractionLedger(tmp_path / "ledger.sqlite", daily_cap=400)
+    source = _normalized_source("news-compile-defer", source_type="news", tenant_id="test")
+    queue.enqueue_source_record(source)
+
+    clock_state = {"now": 60.0}
+    extract_calls = 0
+    compile_calls = 0
+    synced: list[str] = []
+
+    sample_card = {
+        "claim": "Revenue momentum predicts 1m excess return",
+        "mechanism": "Earnings drift",
+        "signal_inputs": ["monthly_revenue_yoy"],
+        "rule_sketch": "rank by monthly_revenue_yoy",
+        "horizon": "1m",
+        "universe": "TWSE",
+        "direction": "long",
+        "conditions": [],
+        "cited_spans": [{"source_record_id": source.source_id, "start": 0, "end": 4, "exact_text": "test"}],
+        "testability": "testable",
+        "origin": "news",
+    }
+
+    class _CachingExtractor:
+        call_deadline_seconds = 90.0
+
+        def __init__(self) -> None:
+            self.ledger = ledger
+
+        def extract(self, src, *, digest="", reuse_answers=True):
+            nonlocal extract_calls
+            cached = self.ledger.get_card(src.source_id, digest)
+            if cached is not None:
+                return ExtractionOutcome("card", card=cached, detail="cached")
+            extract_calls += 1
+            clock_state["now"] += 70.0  # leaves 210 - 130 = 80s < 90s call deadline
+            self.ledger.record(src.source_id, "card", "testable")
+            self.ledger.put_card(src.source_id, digest, sample_card)
+            return ExtractionOutcome("card", card=sample_card)
+
+    class _Compiler:
+        ledger = None
+
+        def compile(self, card, *, source_id="", digest=""):
+            nonlocal compile_calls
+            compile_calls += 1
+            clock_state["now"] += 15.0
+            return CompileOutcome(
+                COMPILED,
+                artifact={"rule_name": "rev_mom", "strategy_logic": {"inputs": []}},
+                fingerprint="fp-rev-mom",
+            )
+
+    worker = DistillationWorker(
+        queue,
+        seeds,
+        hypothesis_extractor=_CachingExtractor(),
+        hypothesis_compiler=_Compiler(),
+        registry_sync=lambda req: (
+            synced.append(req.source.source_id)
+            or RegistrySyncResult(registry_id=f"reg-{req.source.source_id}", status="synced")
+        ),
+    )
+
+    # Tick 1: extraction finishes at t=130s, leaving 80s <= 90s; compile defers without burning attempts.
+    tick1 = worker.run_pending(
+        limit=10,
+        tenant_id="test",
+        deadline=210.0,
+        monotonic=lambda: clock_state["now"],
+    )
+    assert extract_calls == 1
+    assert compile_calls == 0
+    assert synced == []
+    assert tick1.deferred == 1
+    assert tick1.tick_deadline_reached is True
+    assert queue.metrics()["leased"] == 0
+    assert queue.get(source.source_id).attempts == 0
+
+    # Tick 2: fresh budget reuses cached card (0 new extract calls), compiles, and syncs to Registry.
+    clock_state["now"] = 300.0
+    tick2 = worker.run_pending(
+        limit=10,
+        tenant_id="test",
+        deadline=510.0,
+        monotonic=lambda: clock_state["now"],
+    )
+    assert extract_calls == 1
+    assert compile_calls == 1
+    assert synced == [source.source_id]
+    assert tick2.created == 1
+    assert tick2.registry_synced == 1
+    assert queue.get(source.source_id).status == DistillationJobStatus.DONE
+
+
+def test_run_pending_non_extraction_deadline_leaves_zero_orphaned_leases(tmp_path) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: when L2 extraction is off and Registry sync is
+    slow, stopping on the shared tick deadline claims one job at a time and leaves zero leased rows."""
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite3")
+    seeds = StrategySpecSeedStore(tmp_path / "seeds.jsonl")
+    for idx in range(10):
+        queue.enqueue_source_record(
+            _normalized_source(f"note-{idx:02d}", source_type="internal_note", tenant_id="test"),
+        )
+    clock_state = {"now": 100.0}
+    synced: list[str] = []
+
+    def slow_registry_sync(req: RegistrySyncRequest) -> RegistrySyncResult:
+        clock_state["now"] += 25.0
+        synced.append(req.source.source_id)
+        return RegistrySyncResult(registry_id=f"reg-{req.source.source_id}", status="synced")
+
+    worker = DistillationWorker(queue, seeds, registry_sync=slow_registry_sync)
+    tick1 = worker.run_pending(
+        limit=10,
+        tenant_id="test",
+        deadline=160.0,
+        monotonic=lambda: clock_state["now"],
+    )
+    # 3 syncs advance clock 100 -> 125 -> 150 -> 175 >= 160; stops before claiming note-03.
+    assert tick1.registry_synced == 3
+    assert tick1.tick_deadline_reached is True
+    assert queue.metrics()["done"] == 3
+    assert queue.metrics()["pending"] == 7
+    assert queue.metrics()["leased"] == 0
+
+    # Tick 2 finishes the remaining 7 with terminal Registry acknowledgement.
+    tick2 = worker.run_pending(
+        limit=10,
+        tenant_id="test",
+        deadline=clock_state["now"] + 500.0,
+        monotonic=lambda: clock_state["now"],
+    )
+    assert tick2.registry_synced == 7
+    assert tick2.tick_deadline_reached is False
+    assert len(synced) == 10
+    assert queue.metrics()["done"] == 10
+    assert queue.metrics()["pending"] == 0
+    assert queue.metrics()["leased"] == 0
+
+
+# DISTILLATION-SHARED-BUDGET-COMPILE-HANDOFF-20261204
+
+
+def test_reopen_and_redrive_use_step_aware_can_attempt_at_compile_reserve_boundary(
+    tmp_path, monkeypatch
+) -> None:
+    """At 5/6 calls with compile reserve active, reopening/redriving allows jobs that
+    already have a persisted card (needing step='compile') while blocking extraction-only
+    retries (needing step='extraction'), and blocks both at the true 6/6 hard limit."""
+    from services.source_ingestion import hypothesis_card as hc
+
+    day = ["2026-12-03"]
+    monkeypatch.setattr(hc, "_today", lambda: day[0])
+
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "ledger.sqlite", daily_cap=400, reserve_compile_slot=True)
+
+    # Source A: closed compiler-only defect WITH persisted card at 5/6 calls -> eligible to reopen.
+    compile_job = _closed_compile_job(queue, ledger, "src-compile-5", _fixed_number_reason("z", legacy=True))
+    # Source B: closed extraction defect WITHOUT card at 5/6 calls -> blocked by compile reserve.
+    extract_job = queue.enqueue_source_record(_normalized_source("src-extract-5"), enqueued_at=101)
+    with sqlite3.connect(queue.path) as c:
+        c.execute(
+            "UPDATE distillation_outbox SET status='skipped', skip_reason=? WHERE job_id=?",
+            (CITATION_DEFECT_REASON, extract_job.job_id),
+        )
+    # Source C: dead-lettered extraction unavailable WITH persisted card at 5/6 calls -> eligible to redrive.
+    dl_card_job = queue.enqueue_source_record(_normalized_source("src-dl-card-5"), enqueued_at=102)
+    ledger.put_card(dl_card_job.source_id, dl_card_job.source_digest, {"claim": "c", "testability": "testable"})
+    _force_dead_letter(queue, dl_card_job, reason="hypothesis_extraction_unavailable: timeout")
+    # Source D: dead-lettered extraction unavailable WITHOUT card at 5/6 calls -> blocked by compile reserve.
+    dl_nocard_job = queue.enqueue_source_record(_normalized_source("src-dl-nocard-5"), enqueued_at=103)
+    _force_dead_letter(queue, dl_nocard_job, reason="hypothesis_extraction_unavailable: timeout")
+
+    # Spend 3 calls on Day 1 and 2 calls on Day 2 for all four sources (total=5, today=2).
+    for sid in ("src-compile-5", "src-extract-5", "src-dl-card-5", "src-dl-nocard-5"):
+        for _ in range(3):
+            assert ledger.reserve_attempt(sid) == hc.RESERVED
+    day[0] = "2026-12-04"
+    for sid in ("src-compile-5", "src-extract-5", "src-dl-card-5", "src-dl-nocard-5"):
+        for _ in range(2):
+            assert ledger.reserve_attempt(sid) == hc.RESERVED
+
+    reopened = queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200)
+    assert reopened == [compile_job.job_id]
+    assert queue.get("src-extract-5").status == DistillationJobStatus.SKIPPED
+
+    redriven = queue.redrive_extraction_unavailable_dead_letters(requested_by="ctl", ledger=ledger, now=200)
+    assert redriven["redriven"] == [dl_card_job.job_id]
+    assert queue.get("src-dl-nocard-5").status == DistillationJobStatus.DEAD_LETTER
+
+    # Consume the 6th call via compile on a fresh compile-defect job -> true hard limit blocks reopen.
+    compile_at_6 = _closed_compile_job(queue, ledger, "src-compile-6", _fixed_number_reason("y", legacy=True))
+    day[0] = "2026-12-03"
+    for _ in range(3):
+        assert ledger.reserve_attempt("src-compile-6") == hc.RESERVED
+    day[0] = "2026-12-04"
+    for _ in range(2):
+        assert ledger.reserve_attempt("src-compile-6") == hc.RESERVED
+    assert ledger.reserve_attempt("src-compile-6", step="compile") == hc.RESERVED
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=201) == []
+    assert queue.get("src-compile-6").status == DistillationJobStatus.SKIPPED

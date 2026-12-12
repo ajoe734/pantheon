@@ -23,6 +23,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from services.agora import store as agora_store_module
 from services.agora.store import (
     TRADER_REPORT_MAX_BYTES,
     TRADER_REPORT_ONDEMAND_DAILY_CAP,
@@ -30,6 +31,7 @@ from services.agora.store import (
     TRADER_REPORT_WEEKLY_HISTORY_CAP,
 )
 from services.control_plane.bff.agora.servant import reports as reports_module
+from services.control_plane.bff.agora.servant import turn_worker as turn_worker_module
 from services.control_plane.bff.agora.servant.reports import (
     REQUIRED_REPORT_SECTIONS,
     RUNTIME_BUDGET_SPEC,
@@ -100,7 +102,7 @@ def _bootstrap_workspace(client: TestClient, strategy_id: str = "strat_alpha") -
 
     accept_resp = client.post(
         f"/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/accept",
-        headers={**AUTH, "Idempotency-Key": f"accept-prop-{strategy_id}"},
+        headers={**AUTH, "Idempotency-Key": f"accept-prop-{strategy_id}", "If-Match": '"tr-workspace:none"'},
         json={"expectedStatus": "preview"},
     )
     assert accept_resp.status_code == 200, accept_resp.text
@@ -348,11 +350,43 @@ def _assert_every_number_has_owner_source_and_as_of(node: Any, path: str = "root
             _assert_every_number_has_owner_source_and_as_of(item, f"{path}[{idx}]")
 
 
+def _pin_trader_report_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    initial_clock: str,
+) -> tuple[List[str], Any]:
+    """Pin route, worker, and Agora owner list/prune reads to one test-local UTC clock."""
+    current_clock = [initial_clock]
+
+    def _clock() -> str:
+        return current_clock[0]
+
+    monkeypatch.setattr(agora_store_module, "_utc_now_rfc3339", _clock)
+    monkeypatch.setattr(sessions, "_utc_now_rfc3339", _clock)
+    return current_clock, _clock
+
+
+def _freeze_ambient_datetime(monkeypatch: pytest.MonkeyPatch, iso_ts: str) -> None:
+    """Force ambient datetime.now() in report/store/worker modules to verify clock independence."""
+    frozen = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+
+    class _AmbientDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return frozen.replace(tzinfo=None)
+            return frozen.astimezone(tz)
+
+    monkeypatch.setattr(agora_store_module, "datetime", _AmbientDateTime)
+    monkeypatch.setattr(reports_module, "datetime", _AmbientDateTime)
+    monkeypatch.setattr(turn_worker_module, "datetime", _AmbientDateTime)
+    monkeypatch.setattr(sessions, "datetime", _AmbientDateTime)
+
+
 def test_trader_report_sections_owner_attribution_number_guard_and_daily_cap(monkeypatch, tmp_path):
     sessions.FakeOwnerTable.reset()
     owner = sessions._build_owner()
-    current_clock = "2026-11-27T09:00:00Z"
-    report_service = TraderReportService(owner=owner, clock=lambda: current_clock)
+    _current_clock, clock = _pin_trader_report_clock(monkeypatch, "2026-11-27T09:00:00Z")
+    report_service = TraderReportService(owner=owner, clock=clock)
     monkeypatch.setattr(
         reports_module,
         "build_default_trader_report_service",
@@ -443,6 +477,7 @@ def test_trader_report_sections_owner_attribution_number_guard_and_daily_cap(mon
 def test_command_bar_quick_task_generates_trader_report_in_servant_turn_worker(monkeypatch, tmp_path):
     sessions.FakeOwnerTable.reset()
     owner = sessions._build_owner()
+    _current_clock, clock = _pin_trader_report_clock(monkeypatch, "2026-11-27T10:00:00Z")
     client, _fake = sessions._install_client(monkeypatch, tmp_path, owner=owner, reset_rows=False)
 
     ensured = client.post(
@@ -473,13 +508,41 @@ def test_command_bar_quick_task_generates_trader_report_in_servant_turn_worker(m
     )
     assert msg_resp.status_code == 202, msg_resp.text
 
-    worker = ServantTurnWorker(owner=owner, clock=lambda: "2026-11-27T10:00:00Z")
+    worker = ServantTurnWorker(owner=owner, clock=clock)
     assert worker.run_once() == 1
     assert worker.metrics["reports_generated"] == 1
 
-    reports = owner.list_trader_reports(tenant_id=TENANT, user_id=USER, strategy_id="strat_alpha")
+    reports = owner.list_trader_reports(
+        tenant_id=TENANT,
+        user_id=USER,
+        strategy_id="strat_alpha",
+        now=clock(),
+    )
     assert len(reports) == 1
     assert reports[0]["trigger"] == "on_demand"
+
+
+@pytest.mark.parametrize(
+    "ambient_utc",
+    [
+        "2026-01-15T00:00:00Z",  # well before 2026-11-27 fixture date
+        "2026-12-04T15:00:00Z",  # after 7-day expiry cutoff when CI first failed
+        "2028-06-01T00:00:00Z",  # well after 2026-11-27 fixture date
+    ],
+)
+def test_trader_report_original_cases_pass_independent_of_ambient_wall_clock(
+    monkeypatch, tmp_path, ambient_utc
+):
+    """Prove both original failure cases pass at ambient wall-clock times well before and after
+    the 2026-11-27 fixture date while preserving number guard, owner scope, 3/day cap, and worker contract.
+    """
+    _freeze_ambient_datetime(monkeypatch, ambient_utc)
+    test_trader_report_sections_owner_attribution_number_guard_and_daily_cap(
+        monkeypatch, tmp_path / "route_case"
+    )
+    test_command_bar_quick_task_generates_trader_report_in_servant_turn_worker(
+        monkeypatch, tmp_path / "worker_case"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -746,3 +809,118 @@ def test_runtime_budget_26_weekly_cap_7d_ondemand_purge_and_storage_manifest():
     assert entry["task"] == "AGORA-SERVANT-REVISIONS-AND-REPORT-20261127"
     assert RUNTIME_BUDGET_SPEC["max_row_bytes"] == TRADER_REPORT_MAX_BYTES
     assert RUNTIME_BUDGET_SPEC["ondemand_retention_days"] == TRADER_REPORT_ONDEMAND_RETENTION_DAYS
+
+
+def test_trader_report_seven_day_retention_boundary_positive_and_negative_controls(
+    monkeypatch, tmp_path
+):
+    """Prove actual 7-day on-demand retention across both route and worker paths:
+    reports stay readable just before 7 days (pre-expiry positive control) and are pruned
+    once the test-local clock passes 7 days (expired negative control), while weekly reports stay.
+    """
+    # 1. Route path: 3 on-demand + 1 weekly created at 2026-11-27T09:00:00Z
+    sessions.FakeOwnerTable.reset()
+    owner = sessions._build_owner()
+    current_clock, clock = _pin_trader_report_clock(monkeypatch, "2026-11-27T09:00:00Z")
+    report_service = TraderReportService(owner=owner, clock=clock)
+    monkeypatch.setattr(
+        reports_module,
+        "build_default_trader_report_service",
+        lambda *a, **k: report_service,
+    )
+    client, _fake = sessions._install_client(monkeypatch, tmp_path / "route", owner=owner, reset_rows=False)
+
+    for n in (1, 2, 3):
+        resp = client.post(
+            "/bff/agora/servant/reports",
+            headers={**AUTH, "Idempotency-Key": f"ret-ondemand-{n}"},
+            json={"strategy_id": "strat_alpha", "trigger": "on_demand"},
+        )
+        assert resp.status_code == 201, resp.text
+    resp_weekly = client.post(
+        "/bff/agora/servant/reports",
+        headers={**AUTH, "Idempotency-Key": "ret-weekly-1"},
+        json={
+            "strategy_id": "strat_alpha",
+            "trigger": "weekly_post_attribution",
+            "attribution_run_id": "attr-weekly-2026W48",
+        },
+    )
+    assert resp_weekly.status_code == 201, resp_weekly.text
+
+    # Pre-expiry positive control: 1 second before the 7-day boundary -> all 4 retained, purge removes 0
+    current_clock[0] = "2026-12-04T08:59:59Z"
+    pre_expiry_purge = owner.purge_expired_trader_reports(
+        now=clock(),
+        actor_roles=("system",),
+    )
+    assert pre_expiry_purge["expired_on_demand"] == 0
+    pre_list = client.get("/bff/agora/servant/reports", headers=AUTH)
+    assert pre_list.status_code == 200
+    assert pre_list.json()["data"]["total"] == 4
+
+    # Expired negative control: 1 second after the 7-day boundary -> 3 on-demand pruned, 1 weekly retained
+    current_clock[0] = "2026-12-04T09:00:01Z"
+    post_list = client.get("/bff/agora/servant/reports", headers=AUTH)
+    assert post_list.status_code == 200
+    post_data = post_list.json()["data"]
+    assert post_data["total"] == 1
+    assert post_data["items"][0]["trigger"] == "weekly_post_attribution"
+
+    # 2. Worker quick-task path: 1 on-demand report created at 2026-11-27T10:00:00Z
+    sessions.FakeOwnerTable.reset()
+    worker_owner = sessions._build_owner()
+    worker_clock_box, worker_clock = _pin_trader_report_clock(monkeypatch, "2026-11-27T10:00:00Z")
+    worker_client, _worker_fake = sessions._install_client(
+        monkeypatch, tmp_path / "worker", owner=worker_owner, reset_rows=False
+    )
+    assert (
+        worker_client.post(
+            "/bff/agora/servant/ensure",
+            headers={**AUTH, "Idempotency-Key": "ret-ens", "X-Request-Id": "req-ret-ens"},
+        ).status_code
+        in (200, 201)
+    )
+    sess_resp = worker_client.post(
+        "/bff/agora/servant/sessions",
+        headers={**AUTH, "Idempotency-Key": "ret-sess", "X-Request-Id": "req-ret-sess"},
+        json={"intent": "review_week", "strategy_ref": "strat_alpha"},
+    )
+    assert sess_resp.status_code == 201, sess_resp.text
+    sess_id = sess_resp.json()["data"]["session_id"]
+    msg_resp = worker_client.post(
+        f"/bff/agora/servant/sessions/{sess_id}/messages",
+        headers={**AUTH, "Idempotency-Key": "ret-msg", "X-Request-Id": "req-ret-msg"},
+        json={
+            "content": "整理本週報表",
+            "context": {
+                "page": "trading_room",
+                "strategy_id": "strat_alpha",
+                "quick_task": "整理本週報表",
+            },
+        },
+    )
+    assert msg_resp.status_code == 202, msg_resp.text
+
+    worker = ServantTurnWorker(owner=worker_owner, clock=worker_clock)
+    assert worker.run_once() == 1
+    assert worker.metrics["reports_generated"] == 1
+
+    # Pre-expiry positive control: 1 second before 7 days -> retained (1)
+    worker_clock_box[0] = "2026-12-04T09:59:59Z"
+    pre_worker_reports = worker_owner.list_trader_reports(
+        tenant_id=TENANT,
+        user_id=USER,
+        strategy_id="strat_alpha",
+    )
+    assert len(pre_worker_reports) == 1
+    assert pre_worker_reports[0]["trigger"] == "on_demand"
+
+    # Expired negative control: 1 second after 7 days -> pruned (0)
+    worker_clock_box[0] = "2026-12-04T10:00:01Z"
+    post_worker_reports = worker_owner.list_trader_reports(
+        tenant_id=TENANT,
+        user_id=USER,
+        strategy_id="strat_alpha",
+    )
+    assert len(post_worker_reports) == 0

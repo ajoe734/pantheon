@@ -36,7 +36,8 @@ LEGACY_V1 = {"risk_policy_id": f"rp-{POOL}", "version": "1.0", "status": "active
              "gross_limit": 2.0, "net_limit": 2.0, "max_leverage": 2.0}
 DRAFT = {"risk_policy_id": f"rp-{POOL}", "version": "2.0", "status": "active", "allowed_stages": ["paper"],
          "gross_limit": 0.1, "net_limit": 0.1, "max_leverage": 0.1,
-         "max_single_name_weight": 0.05, "min_cash_reserve_pct": 0.5}
+         "max_single_name_weight": 0.05, "min_cash_reserve_pct": 0.5,
+         "drawdown_actions": {"warn": 0.04, "risk_off": 0.08}}
 
 
 class _Response(io.BytesIO):

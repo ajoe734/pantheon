@@ -1,5 +1,10 @@
 """vectorbt governed adapter package."""
 from .vectorbt_adapter import (
+    ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES,
+    ALLOWED_GOVERNED_BACKTEST_MARKETS,
+    GOVERNED_BACKTEST_ABS_TOL,
+    GOVERNED_BACKTEST_REL_TOL,
+    GovernedBacktestRefusal,
     GovernedVectorbtInputAdapter,
     StubVectorbtBackend,
     VectorbtBackend,
@@ -7,10 +12,17 @@ from .vectorbt_adapter import (
     BacktestConfig,
     BacktestRunResult,
     VectorbtRunResult,
+    run_governed_persona_backtest,
     run_vectorbt_workflow,
+    verify_backtest_reproducibility,
 )
 
 __all__ = [
+    "ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES",
+    "ALLOWED_GOVERNED_BACKTEST_MARKETS",
+    "GOVERNED_BACKTEST_ABS_TOL",
+    "GOVERNED_BACKTEST_REL_TOL",
+    "GovernedBacktestRefusal",
     "GovernedVectorbtInputAdapter",
     "StubVectorbtBackend",
     "VectorbtBackend",
@@ -18,5 +30,7 @@ __all__ = [
     "BacktestConfig",
     "BacktestRunResult",
     "VectorbtRunResult",
+    "run_governed_persona_backtest",
     "run_vectorbt_workflow",
+    "verify_backtest_reproducibility",
 ]

@@ -406,6 +406,8 @@ def reason_code(raw: Any) -> str:
     if not text:
         return "reason_not_recorded"
     low = text.lower()
+    if low == "run_canceled" or low.startswith("run_canceled:"):
+        return "run_canceled"
     for known in _KNOWN_REASON_CODES:
         if known in low:
             return known
@@ -420,12 +422,47 @@ def _is_template_search_run(run: Dict[str, Any]) -> bool:
     return params.get("action_type") == _TEMPLATE_SEARCH_ACTION and bool(str(params.get("demand_id") or "").strip())
 
 
+def _format_cancel_reason(code: Any, detail: Any) -> Optional[str]:
+    clean_code = str(code or "").strip()
+    clean_detail = str(detail or "").strip()
+    if clean_code and clean_detail:
+        low_code = clean_code.lower()
+        low_detail = clean_detail.lower()
+        if low_detail == low_code or low_detail.startswith(f"{low_code}:"):
+            return clean_detail
+        return f"{clean_code}: {clean_detail}"
+    if clean_code:
+        return clean_code
+    if clean_detail:
+        low_detail = clean_detail.lower()
+        if low_detail == "run_canceled" or low_detail.startswith("run_canceled:"):
+            return clean_detail
+        return f"run_canceled: {clean_detail}"
+    return None
+
+
 def _run_reason(run: Dict[str, Any]) -> Optional[str]:
+    """Single shared reader for template-search run reasons (Alpha Factory and Research Tasks).
+
+    Order: rejection.detail -> template_search.reason -> typed cancellation -> legacy run_canceled event -> None.
+    """
     rejection = run.get("rejection") if isinstance(run.get("rejection"), dict) else {}
     result = run.get("template_search") if isinstance(run.get("template_search"), dict) else {}
     for candidate in (rejection.get("detail"), result.get("reason")):
         if str(candidate or "").strip():
             return str(candidate).strip()
+    cancellation = run.get("cancellation")
+    if isinstance(cancellation, dict):
+        formatted = _format_cancel_reason(cancellation.get("code"), cancellation.get("reason"))
+        if formatted:
+            return formatted
+    events = run.get("events")
+    if isinstance(events, list):
+        for event in reversed(events):
+            if not isinstance(event, dict):
+                continue
+            if str(event.get("event_type") or "").strip().lower() == "run_canceled":
+                return _format_cancel_reason("run_canceled", event.get("summary"))
     return None
 
 
@@ -501,7 +538,9 @@ def _search_items(
         raw = _run_reason(latest)
         result = latest.get("template_search") if isinstance(latest.get("template_search"), dict) else {}
         receipts = result.get("attempts") if isinstance(result.get("attempts"), dict) else {}
-        templates_attempted = result.get("templates_attempted", len(receipts))
+        templates_attempted = result.get("templates_attempted")
+        if templates_attempted is None:
+            templates_attempted = sum(isinstance(r, dict) and "reused_from" not in r for r in receipts.values())
         excluded_by_reason: Dict[str, int] = {}
         # Older hosted runs predate the aggregate; derive it from their recorded rows.
         for exclusion in result.get("excluded") or []:

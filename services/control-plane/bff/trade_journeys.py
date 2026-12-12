@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -2013,7 +2014,14 @@ def create_trade_journeys_router(
         if list_incidents is None or not wanted:
             return {}
         try:
-            incidents = list_incidents() or []
+            kwargs: Dict[str, Any] = {}
+            try:
+                params = inspect.signature(list_incidents).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "open_only" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kwargs["open_only"] = True
+            incidents = list_incidents(**kwargs) or []
         except Exception:
             return {}
         found: Dict[str, str] = {}

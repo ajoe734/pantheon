@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import base64
+from datetime import datetime, timedelta, timezone
+import email.utils
 import hashlib
+import http.server
 import json
 import os
 import shutil
@@ -8,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -669,3 +674,479 @@ def test_rate_limited_heartbeat_loss_preserves_rate_limit_failure_json_for_compe
         persisted = json.loads(paths["failure"].read_text(encoding="utf-8"))
         assert persisted["reason"] == "rate_limited"
         assert persisted["rateLimitResetAt"] == "2026-11-14T07:58:56Z"
+
+
+def _make_real_cli_proxy_fixture(root: Path, api_url: str) -> dict[str, Path]:
+    guard_dir = root / "guard"
+    guard_dir.mkdir()
+    guard = guard_dir / GUARD_SCRIPT.name
+    shutil.copy2(GUARD_SCRIPT, guard)
+    adjacent_cli = guard_dir / "dev_environment_lease.py"
+    adjacent_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"sys.path.insert(0, {str(LEASE_CLI.parent)!r})\n"
+        "import dev_environment_lease as lease\n"
+        "argv = list(sys.argv[1:])\n"
+        "if argv and argv[0] in ('verify', 'heartbeat-loop', 'acquire', 'release'):\n"
+        f"    argv.extend(['--api-url', {api_url!r}])\n"
+        "lease.__file__ = __file__\n"
+        "sys.argv = [__file__, *argv]\n"
+        "lease.main()\n",
+        encoding="utf-8",
+    )
+    adjacent_cli.chmod(0o755)
+    return {
+        "guard": guard,
+        "cli": adjacent_cli,
+        "state": root / "state.json",
+        "heartbeat_pid": root / "heartbeat.pid",
+        "heartbeat_identity": root / "heartbeat-identity.json",
+        "failure": root / "guard-failure.json",
+        "shutdown": root / "heartbeat-stop.json",
+        "heartbeat_log": root / "heartbeat.log",
+    }
+
+
+class _MockGitHubLeaseServer:
+    def __init__(self, initial_state: dict, content_sha: str) -> None:
+        self.lock = threading.Lock()
+        self.state = dict(initial_state)
+        self.content_sha = content_sha
+        self.put_count = 0
+        self.post_reset_puts = 0
+        self.mode = "ok"
+        self.remaining = 4900
+        self.reset_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+        self.quota_403_until: float = 0.0
+        self.quota_403_reset_at: datetime | None = None
+        self.foreign_after_reset = False
+        self.secondary_429 = False
+        self.plain_403 = False
+
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+            def _send(self, status: int, body: dict, extra_headers: dict[str, str] | None = None) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                now_dt = datetime.now(timezone.utc)
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Date", email.utils.format_datetime(now_dt, usegmt=True))
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _maybe_fail(self) -> bool:
+                with outer.lock:
+                    if outer.plain_403:
+                        self._send(
+                            403,
+                            {"message": "Resource not accessible by integration"},
+                            {"X-RateLimit-Remaining": "4900"},
+                        )
+                        return True
+                    if outer.secondary_429:
+                        self._send(
+                            429,
+                            {"message": "You have exceeded a secondary rate limit."},
+                            {"Retry-After": "180"},
+                        )
+                        return True
+                    if outer.quota_403_until and time.monotonic() < outer.quota_403_until:
+                        reset_dt = outer.quota_403_reset_at or (
+                            datetime.now(timezone.utc) + timedelta(seconds=600)
+                        )
+                        self._send(
+                            403,
+                            {"message": "API rate limit exceeded for user ID 169176954."},
+                            {
+                                "X-RateLimit-Remaining": "0",
+                                "X-RateLimit-Reset": str(int(reset_dt.timestamp())),
+                            },
+                        )
+                        return True
+                    if outer.foreign_after_reset and outer.quota_403_until and time.monotonic() >= outer.quota_403_until:
+                        outer.state["leaseId"] = "22222222-2222-4222-8222-222222222222"
+                        outer.state["owner"] = "pantheon:foreign-holder"
+                        outer.content_sha = "f" * 40
+                return False
+
+            def do_GET(self) -> None:
+                if self._maybe_fail():
+                    return
+                with outer.lock:
+                    encoded = base64.b64encode(
+                        (json.dumps(outer.state, sort_keys=True) + "\n").encode("utf-8")
+                    ).decode("ascii")
+                    payload = {
+                        "encoding": "base64",
+                        "content": encoded,
+                        "sha": outer.content_sha,
+                    }
+                    headers = {
+                        "X-RateLimit-Remaining": str(outer.remaining),
+                        "X-RateLimit-Reset": str(int(outer.reset_at.timestamp())),
+                    }
+                self._send(200, payload, headers)
+
+            def do_PUT(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b"{}"
+                if self._maybe_fail():
+                    return
+                req = json.loads(raw.decode("utf-8"))
+                with outer.lock:
+                    if req.get("sha") != outer.content_sha:
+                        self._send(409, {"message": "CAS conflict"})
+                        return
+                    outer.state = json.loads(base64.b64decode(req["content"]).decode("utf-8"))
+                    outer.put_count += 1
+                    if outer.quota_403_until and time.monotonic() >= outer.quota_403_until:
+                        outer.post_reset_puts += 1
+                    outer.content_sha = f"{outer.put_count:040x}"
+                    headers = {
+                        "X-RateLimit-Remaining": str(max(0, outer.remaining - 1)),
+                        "X-RateLimit-Reset": str(int(outer.reset_at.timestamp())),
+                    }
+                    new_sha = outer.content_sha
+                self._send(200, {"content": {"sha": new_sha}}, headers)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        host, port = self.server.server_address
+        return f"http://{host}:{port}"
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _start_real_heartbeat(
+    paths: dict[str, Path], *, interval_seconds: float = 1.0, ttl_seconds: int = 30
+) -> subprocess.Popen[str]:
+    env = dict(os.environ)
+    env.pop(TOKEN_ENV, None)
+    log_handle = open(paths["heartbeat_log"], "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(paths["cli"]),
+            "heartbeat-loop",
+            "--state-file",
+            str(paths["state"]),
+            "--ttl-seconds",
+            str(ttl_seconds),
+            "--interval-seconds",
+            str(interval_seconds),
+            "--failure-json-out",
+            str(paths["failure"]),
+            "--shutdown-json-out",
+            str(paths["shutdown"]),
+            "--identity-json-out",
+            str(paths["heartbeat_identity"]),
+            "--token-stdin",
+        ],
+        env=env,
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+    )
+    assert proc.stdin is not None
+    proc.stdin.write(TEST_TOKEN + "\n")
+    proc.stdin.close()
+    proc.stdin = None
+    log_handle.close()
+    paths["heartbeat_pid"].write_text(f"{proc.pid}\n", encoding="utf-8")
+    wait_for_file(paths["heartbeat_identity"])
+    return proc
+
+
+def _real_guard_env(paths: dict[str, Path], *, verify_interval: int = 1) -> dict[str, str]:
+    return {
+        **os.environ,
+        "TARGET_ENV": "dev",
+        TOKEN_ENV: TEST_TOKEN,
+        "PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE": str(paths["state"]),
+        "PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE": str(paths["heartbeat_pid"]),
+        "PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_IDENTITY_FILE": str(paths["heartbeat_identity"]),
+        "PANTHEON_DEV_ENVIRONMENT_LEASE_FAILURE_FILE": str(paths["failure"]),
+        "PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_LOG": str(paths["heartbeat_log"]),
+        "PANTHEON_DEV_ENVIRONMENT_LEASE_VERIFY_INTERVAL_SECONDS": str(verify_interval),
+        "PANTHEON_DEV_ENVIRONMENT_LEASE_MAX_HEARTBEAT_AGE_SECONDS": "120",
+    }
+
+
+def _initial_lease_state(now: datetime, *, expires: datetime) -> dict:
+    return {
+        "schemaVersion": 1,
+        "resource": "pantheon-dev-environment",
+        "mode": "deployment",
+        "owner": "pantheon:ajoe734/pantheon:47959867093:1",
+        "leaseId": TEST_LEASE_ID,
+        "acquiredAt": now.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "heartbeatAt": now.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "expiresAt": expires.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "repository": "ajoe734/execute-plans",
+        "branch": "environment-coordination",
+        "path": ".pantheon/environment-leases/pantheon-dev-environment.json",
+        "expectedBackendSha": "a" * 40,
+        "runUrl": "https://github.com/ajoe734/pantheon/actions/runs/47959867093",
+    }
+
+
+def test_root_47959867093_guard_ends_deploy_when_unextended_heartbeat_hits_12min_quota_403() -> None:
+    now = datetime.now(timezone.utc)
+    initial = _initial_lease_state(now, expires=now + timedelta(seconds=300))
+    mock_gh = _MockGitHubLeaseServer(initial, "1" * 40)
+    mock_gh.start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = _make_real_cli_proxy_fixture(root, mock_gh.url)
+            paths["state"].write_text(
+                json.dumps({**initial, "contentSha": "1" * 40}) + "\n", encoding="utf-8"
+            )
+            heartbeat = _start_real_heartbeat(paths, interval_seconds=1.0, ttl_seconds=300)
+            switch_marker = root / "switch-happened"
+            try:
+                guard = subprocess.Popen(
+                    [
+                        "bash",
+                        str(paths["guard"]),
+                        "bash",
+                        "-c",
+                        f"sleep 15; touch {switch_marker}",
+                    ],
+                    cwd=REPO_ROOT,
+                    env=_real_guard_env(paths, verify_interval=1),
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                time.sleep(0.6)
+                with mock_gh.lock:
+                    mock_gh.quota_403_until = time.monotonic() + 720.0
+                    mock_gh.quota_403_reset_at = datetime.now(timezone.utc) + timedelta(minutes=12)
+                _stdout, stderr = guard.communicate(timeout=15)
+                heartbeat.wait(timeout=5)
+            finally:
+                stop_process(heartbeat)
+
+            assert guard.returncode == 75, stderr
+            assert not switch_marker.exists()
+            failure = json.loads(paths["failure"].read_text(encoding="utf-8"))
+            assert failure["status"] == "lost"
+            assert failure["reason"] == "rate_limited"
+    finally:
+        mock_gh.stop()
+
+
+def test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_at_without_starving_command() -> None:
+    now = datetime.now(timezone.utc)
+    initial = _initial_lease_state(now, expires=now + timedelta(seconds=30))
+    mock_gh = _MockGitHubLeaseServer(initial, "1" * 40)
+    # First renewal observes remaining < 1500 and extends expiresAt to reset + 120s.
+    reset_target = now + timedelta(seconds=6)
+    mock_gh.remaining = 1200
+    mock_gh.reset_at = reset_target
+    mock_gh.start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = _make_real_cli_proxy_fixture(root, mock_gh.url)
+            paths["state"].write_text(
+                json.dumps({**initial, "contentSha": "1" * 40}) + "\n", encoding="utf-8"
+            )
+            heartbeat = _start_real_heartbeat(paths, interval_seconds=1.0, ttl_seconds=30)
+            tick_log = root / "command-ticks.txt"
+            try:
+                # Wait for the first low-quota renewal to extend expiresAt in state.json.
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    if mock_gh.put_count >= 1:
+                        break
+                    time.sleep(0.05)
+                assert mock_gh.put_count >= 1
+                extended_state = json.loads(paths["state"].read_text(encoding="utf-8"))
+                extended_exp = datetime.fromisoformat(
+                    extended_state["expiresAt"].replace("Z", "+00:00")
+                )
+                assert extended_exp >= reset_target.replace(microsecond=0) + timedelta(seconds=120)
+
+                # Launch a guarded command that ticks every 0.25s for ~7s; while running,
+                # inject primary quota 403 for 3s so both heartbeat and periodic verify wait.
+                tick_script = root / "tick.py"
+                tick_script.write_text(
+                    "import sys, time\n"
+                    "path = sys.argv[1]\n"
+                    "with open(path, 'a', encoding='utf-8') as handle:\n"
+                    "    for _ in range(28):\n"
+                    "        handle.write(f'{time.monotonic():.3f}\\n')\n"
+                    "        handle.flush()\n"
+                    "        time.sleep(0.25)\n",
+                    encoding="utf-8",
+                )
+                guard = subprocess.Popen(
+                    ["bash", str(paths["guard"]), sys.executable, str(tick_script), str(tick_log)],
+                    cwd=REPO_ROOT,
+                    env=_real_guard_env(paths, verify_interval=1),
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                # Wait until command has started ticking, then trigger 3s primary quota 403.
+                wait_for_file(tick_log, timeout=5.0)
+                with mock_gh.lock:
+                    mock_gh.quota_403_reset_at = datetime.now(timezone.utc) + timedelta(seconds=3)
+                    mock_gh.quota_403_until = time.monotonic() + 3.0
+                    mock_gh.remaining = 4999
+                    mock_gh.reset_at = datetime.now(timezone.utc) + timedelta(hours=1)
+                _stdout, stderr = guard.communicate(timeout=25)
+                heartbeat.terminate()
+                heartbeat.wait(timeout=5)
+            finally:
+                stop_process(heartbeat)
+
+            assert guard.returncode == 0, (stderr, paths["heartbeat_log"].read_text(encoding="utf-8"))
+            assert not paths["failure"].exists()
+            assert mock_gh.post_reset_puts >= 1
+            # Command must NOT have been stalled by SIGSTOP across the 3s quota wait.
+            ticks = [float(line) for line in tick_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert len(ticks) == 28
+            max_gap = max(b - a for a, b in zip(ticks, ticks[1:]))
+            assert max_gap < 2.2, f"command was starved during quota wait: max_gap={max_gap:.2f}s"
+
+            # Both verify (stderr) and heartbeat (heartbeat.log) logged the structured wait line.
+            verify_wait_events = [
+                json.loads(line)
+                for line in stderr.splitlines()
+                if line.strip().startswith("{") and '"rate_limit_waiting"' in line
+            ]
+            hb_wait_events = [
+                json.loads(line)
+                for line in paths["heartbeat_log"].read_text(encoding="utf-8").splitlines()
+                if line.strip().startswith("{") and '"rate_limit_waiting"' in line
+            ]
+            assert any(
+                ev.get("phase") == "verify"
+                and ev.get("rateLimitResetAt")
+                and ev.get("waitSeconds")
+                and ev.get("verifiedExpiresAt")
+                for ev in verify_wait_events
+            ), stderr
+            assert any(
+                ev.get("phase") == "heartbeat"
+                and ev.get("rateLimitResetAt")
+                and ev.get("waitSeconds")
+                and ev.get("verifiedExpiresAt")
+                for ev in hb_wait_events
+            ), paths["heartbeat_log"].read_text(encoding="utf-8")
+            # No transient quota-wait temp files left behind.
+            assert not list(root.glob(".quota-wait.*"))
+    finally:
+        mock_gh.stop()
+
+
+def test_guard_fails_closed_after_primary_quota_403_when_foreign_owner_replaces_lease() -> None:
+    now = datetime.now(timezone.utc)
+    initial = _initial_lease_state(now, expires=now + timedelta(seconds=300))
+    mock_gh = _MockGitHubLeaseServer(initial, "1" * 40)
+    mock_gh.remaining = 4900
+    mock_gh.start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = _make_real_cli_proxy_fixture(root, mock_gh.url)
+            paths["state"].write_text(
+                json.dumps({**initial, "contentSha": "1" * 40}) + "\n", encoding="utf-8"
+            )
+            heartbeat = _start_real_heartbeat(paths, interval_seconds=1.0, ttl_seconds=300)
+            started_marker = root / "started"
+            try:
+                guard = subprocess.Popen(
+                    [
+                        "bash",
+                        str(paths["guard"]),
+                        "bash",
+                        "-c",
+                        f"echo started > {started_marker}; sleep 20",
+                    ],
+                    cwd=REPO_ROOT,
+                    env=_real_guard_env(paths, verify_interval=1),
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                wait_for_file(started_marker, timeout=5.0)
+                with mock_gh.lock:
+                    mock_gh.quota_403_reset_at = datetime.now(timezone.utc) + timedelta(seconds=2)
+                    mock_gh.quota_403_until = time.monotonic() + 2.0
+                    mock_gh.foreign_after_reset = True
+                _stdout, stderr = guard.communicate(timeout=20)
+                heartbeat.wait(timeout=5)
+            finally:
+                stop_process(heartbeat)
+
+            assert guard.returncode == 75, stderr
+            assert mock_gh.post_reset_puts == 0
+    finally:
+        mock_gh.stop()
+
+
+def test_guard_fails_closed_on_secondary_429_and_plain_403_even_with_extended_expires_at() -> None:
+    for mode in ("secondary_429", "plain_403"):
+        now = datetime.now(timezone.utc)
+        initial = _initial_lease_state(now, expires=now + timedelta(seconds=900))
+        mock_gh = _MockGitHubLeaseServer(initial, "1" * 40)
+        mock_gh.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = _make_real_cli_proxy_fixture(root, mock_gh.url)
+                paths["state"].write_text(
+                    json.dumps({**initial, "contentSha": "1" * 40}) + "\n", encoding="utf-8"
+                )
+                heartbeat = _start_real_heartbeat(paths, interval_seconds=1.0, ttl_seconds=300)
+                started_marker = root / "started"
+                try:
+                    guard = subprocess.Popen(
+                        [
+                            "bash",
+                            str(paths["guard"]),
+                            "bash",
+                            "-c",
+                            f"echo started > {started_marker}; sleep 20",
+                        ],
+                        cwd=REPO_ROOT,
+                        env=_real_guard_env(paths, verify_interval=1),
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                    wait_for_file(started_marker, timeout=5.0)
+                    with mock_gh.lock:
+                        if mode == "secondary_429":
+                            mock_gh.secondary_429 = True
+                        else:
+                            mock_gh.plain_403 = True
+                    _stdout, stderr = guard.communicate(timeout=15)
+                    heartbeat.wait(timeout=5)
+                finally:
+                    stop_process(heartbeat)
+
+                assert guard.returncode == 75, (mode, stderr)
+        finally:
+            mock_gh.stop()

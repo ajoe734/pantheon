@@ -614,7 +614,8 @@ def stage_template_search(board: Dict[str, Any], now: datetime) -> Dict[str, Any
             for s in searches[:-1]
         )
         if not earlier_result:
-            code = (latest.get("reason_code") or str(latest.get("reason") or "").split(":", 1)[0].strip()
+            code = (str(latest.get("reason_code") or "").strip()
+                    or str(latest.get("reason") or "").split(":", 1)[0].strip()
                     or "reason_not_recorded")
             return _failed(name, "last_search_attempted_nothing:" + str(code), **values)
     if _search_unavailable(latest):

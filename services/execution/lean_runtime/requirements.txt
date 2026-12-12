@@ -1,6 +1,7 @@
 jsonschema>=4.21.0
 redis>=5.0.4
 asyncpg>=0.29.0
+pyarrow>=15,<30  # instrument_candidates.read_avg_daily_volume reads the daily_bars store (DailyBarsReader)
 # Pinned dependency lock: dependencies/locks/services-execution-lean_runtime.txt
 
 # LEAN runtime dependency — not a PyPI package.

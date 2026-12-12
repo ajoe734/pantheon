@@ -1,0 +1,13 @@
+{
+  "task_id": "CONSULT-MTG-DEAD-LETTER-ANY-ROUND-20261202",
+  "source": "recorded hosted row shape mtg-4aa14e1dff8715bf (in_round, round 1, dead_letter 3/3); functional evidence only, no VM/SSH access",
+  "acceptance": {
+    "1_any_round": "test_dead_letter_at_round_1_and_2_is_execution_failed (excluded from upcoming, counted in dead_letter_count, included with include_failed)",
+    "2_redrive_closed": "test_redriven_or_closed_round_1_meeting_keeps_stored_status; stored record asserted unchanged",
+    "3_existing_tests": "existing round-0 tests unchanged and passing",
+    "4_contract": "BFF_API_CONTRACT.md consultation meetings bullet updated",
+    "5_runtime_budget": "projection only: removed the round==0 condition in _effective_status; no new writer, job, request or stored field",
+    "6_hosted": "pending operator acceptance task; reported as merged/deployed only",
+    "7_tests_changed": "none weakened or deleted"
+  }
+}

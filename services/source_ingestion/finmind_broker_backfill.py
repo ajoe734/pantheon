@@ -52,6 +52,7 @@ from .connectors.finmind_taiwan import (
     FinMindFetchError,
     FinMindLiveFetcher,
     FinMindQuotaError,
+    FinMindTransientError,
     sanitize_finmind_message,
     _quota_pause_until,
     FinMindTaiwanBrokerDailyReportAdapter,
@@ -916,6 +917,9 @@ WHOLE_MARKET_MAX_WALL_SECONDS = 2400.0
 WHOLE_MARKET_DEFAULT_WALL_SECONDS = 480.0
 WHOLE_MARKET_MAX_SYMBOLS = 3000
 WHOLE_MARKET_BATCH_SYMBOLS = 100
+# Consecutive transient transport failures that end a window as a provider outage.
+# Worst case at the 30 s request timeout: 5 * 30 s + 4 * 1.5 s spacing = 156 s.
+WHOLE_MARKET_MAX_CONSECUTIVE_TRANSIENT = 5
 CURSOR_RETENTION_SESSIONS = 10
 CURSOR_MAX_BYTES = 262144
 
@@ -1079,8 +1083,21 @@ def run_whole_market_session(
         _save_cursor(path, cursor)
         batch, batch_symbols = [], 0
 
+    transient_failures = 0
+    consecutive_transient = 0
+    skipped: list[str] = []
+    receipt.update(transient_failures=0, transient_skipped=0,
+                   transient_stop_bound=WHOLE_MARKET_MAX_CONSECUTIVE_TRANSIENT)
+
+    def symbol_queue() -> Iterable[tuple[str, bool]]:
+        for item in order:
+            yield item, False
+        # One retry of skipped symbols at the end of the same window, budget permitting.
+        for item in list(skipped):
+            yield item, True
+
     try:
-        for symbol in order:
+        for symbol, is_retry in symbol_queue():
             delay = max(0.0, next_request - monotonic())
             # Budget the entire HTTP timeout plus a bounded batch write before starting a request.
             reserve = delay + fetcher.timeout_seconds + 5
@@ -1093,7 +1110,24 @@ def run_whole_market_session(
             if delay:
                 sleep(delay)
             receipt["requests_made"] += 1
-            payload, meta = fetcher.fetch_broker_report(symbol, trade_date)
+            try:
+                payload, meta = fetcher.fetch_broker_report(symbol, trade_date)
+            except FinMindTransientError as exc:
+                # No provider answer: the symbol is neither attempted nor done; it stays pending.
+                next_request = monotonic() + receipt["min_interval_seconds"]
+                transient_failures += 1
+                consecutive_transient += 1
+                if not is_retry:
+                    skipped.append(symbol)
+                receipt.update(transient_failures=transient_failures, last_transient_error=_safe_reason(exc, token),
+                               provider_http_status=getattr(exc, "quota_meta", {}).get("http_status"))
+                if consecutive_transient >= WHOLE_MARKET_MAX_CONSECUTIVE_TRANSIENT:
+                    stopped = "provider_transient_outage"
+                    break
+                continue
+            consecutive_transient = 0
+            if is_retry:
+                skipped.remove(symbol)
             receipt["provider_http_status"] = meta.get("http_status")
             receipt["provider_quota"] = {k: v for k, v in meta.items() if k in {
                 "ratelimit_remaining", "ratelimit_limit", "ratelimit_reset", "retry_after_seconds",
@@ -1108,7 +1142,8 @@ def run_whole_market_session(
                                                 trade_date=trade_date, available_time=stamp.isoformat())
             batch.extend(report.compact_keyed_records(rows, run_id=run_id))
             attempted.add(symbol)
-            cursor["after_symbol"] = symbol
+            if not is_retry:
+                cursor["after_symbol"] = symbol
             if rows:
                 cursor["first_observed_at"] = cursor.get("first_observed_at") or stamp.isoformat()
                 cursor.setdefault("first_observed_unix_by_symbol", {}).setdefault(symbol, int(stamp.timestamp()))
@@ -1141,6 +1176,7 @@ def run_whole_market_session(
     cursor["complete"] = complete
     _save_cursor(path, cursor)
     receipt["stopped_reason"] = stopped
+    receipt.update(transient_skipped=len(skipped), symbols_pending=len(expected - attempted))
     return finish("complete" if complete else provider_status or "partial",
                   None if complete else stopped)
 

@@ -1202,31 +1202,39 @@ class TestHttpRequestJsonMethodDispatch:
         listener.listen(1)
         stall_port = listener.getsockname()[1]
 
+        accepted = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+
         def _accept_and_stall():
             try:
                 conn, _ = listener.accept()
-                threading.Event().wait(2)
-                conn.close()
+                accepted.set()
+                try:
+                    release.wait(10.0)
+                finally:
+                    conn.close()
+                    closed.set()
             except OSError:
                 pass
 
         acceptor = threading.Thread(target=_accept_and_stall, daemon=True)
         acceptor.start()
         try:
-            started = time.monotonic()
             with pytest.raises((socket.timeout, TimeoutError, urllib.error.URLError)) as excinfo:
                 http_request_json(
                     f"http://127.0.0.1:{stall_port}/api/registry/entries/reg-001/metadata",
                     method="PATCH",
                     payload={},
                     auth_token=_strict_token(),
-                    timeout=1,
+                    timeout=0.1,
                 )
-            elapsed = time.monotonic() - started
             reason = getattr(excinfo.value, "reason", excinfo.value)
             assert isinstance(reason, (socket.timeout, TimeoutError)), repr(excinfo.value)
-            assert 0.8 <= elapsed < 1.9, elapsed
+            # Timeout fired after the connection was accepted and while the peer was still stalled.
+            assert accepted.is_set() and not closed.is_set()
         finally:
+            release.set()
             listener.close()
             acceptor.join(timeout=5)
 

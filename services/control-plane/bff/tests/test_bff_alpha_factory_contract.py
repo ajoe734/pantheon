@@ -1304,3 +1304,273 @@ def test_owner_step_split_passes_through_board_with_total_contract(monkeypatch, 
     assert (total["value"], total["distinct_sources"], total["calls_per_source"]) == (2, 1, 2.0)
     split = body["data"]["discovery_summary"]["llm_calls"]
     assert (split["extraction_calls"], split["compile_calls"], split["extraction_calls_per_source"]) == (1, 1, 1.0)
+
+
+def test_run_reason_precedence_and_legacy_run_canceled_event() -> None:
+    from services.control_plane.bff.console_gap.alpha_factory import _run_reason, reason_code
+
+    hosted_reason = "Stop this Dev paper attempt after two confirmed 3 GiB Research memory kills"
+    # Precedence: rejection.detail > template_search.reason > cancellation > legacy run_canceled event.
+    assert _run_reason(
+        {
+            "rejection": {"detail": "market_evaluation_over_memory:1:2"},
+            "template_search": {"reason": "survivorship_limited"},
+            "cancellation": {"code": "run_canceled", "reason": hosted_reason, "actor": "operator"},
+        }
+    ) == "market_evaluation_over_memory:1:2"
+    assert _run_reason(
+        {
+            "rejection": {},
+            "template_search": {"reason": "survivorship_limited"},
+            "cancellation": {"code": "run_canceled", "reason": hosted_reason, "actor": "operator"},
+        }
+    ) == "survivorship_limited"
+    typed = _run_reason(
+        {
+            "status": "canceled",
+            "rejection": None,
+            "cancellation": {"code": "run_canceled", "reason": hosted_reason, "actor": "operator"},
+            "events": [{"event_type": "run_canceled", "summary": "older event text"}],
+        }
+    )
+    assert typed == f"run_canceled: {hosted_reason}"
+    assert reason_code(typed) == "run_canceled"
+
+    # A cancel reason mentioning another known code still normalizes to run_canceled.
+    assert reason_code("run_canceled: operator canceled while dataset missing") == "run_canceled"
+    assert reason_code("run_canceled") == "run_canceled"
+
+    # Legacy event-only canceled run (hosted rrun-20261203-051 shape, no cancellation dict).
+    legacy = _run_reason(
+        {
+            "run_id": "rrun-20261203-051",
+            "status": "canceled",
+            "cancellation_fence": "2026-12-03T18:26:25Z",
+            "rejection": None,
+            "events": [
+                {"event_type": "run_queued", "summary": "Template search queued."},
+                {"event_type": "run_canceled", "summary": hosted_reason, "actor": "operator"},
+            ],
+        }
+    )
+    assert legacy == f"run_canceled: {hosted_reason}"
+    assert reason_code(legacy) == "run_canceled"
+
+    # A run with no rejection, template_search reason, cancellation dict, or run_canceled event has no reason.
+    assert _run_reason({"status": "canceled", "rejection": None, "events": []}) is None
+
+
+def test_alpha_factory_board_projects_canceled_template_search_and_legacy_event_only_record(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timezone
+    from acceptance import discovery_pipeline_day as probe
+
+    hosted_reason = "Stop this Dev paper attempt after two confirmed 3 GiB Research memory kills"
+    typed_run = {
+        **_search_run("rrun-20261203-052", "dem-typed", "2026-12-03T18:30:00Z", reason=None, status="canceled"),
+        "updated_at": "2026-12-03T18:31:00Z",
+        "cancellation_fence": "2026-12-03T18:31:00Z",
+        "cancellation": {
+            "code": "run_canceled",
+            "reason": hosted_reason,
+            "actor": "operator",
+            "canceled_at": "2026-12-03T18:31:00Z",
+        },
+        "events": [{"event_type": "run_canceled", "summary": hosted_reason, "actor": "operator"}],
+    }
+    legacy_hosted_run = {
+        **_search_run("rrun-20261203-051", "dem-legacy", "2026-12-03T18:25:00Z", reason=None, status="canceled"),
+        "updated_at": "2026-12-03T18:26:25Z",
+        "cancellation_fence": "2026-12-03T18:26:25Z",
+        "rejection": None,
+        "events": [
+            {"event_type": "run_queued", "summary": "Template search run queued."},
+            {
+                "event_type": "run_canceled",
+                "summary": hosted_reason,
+                "actor": "operator",
+                "emitted_at": "2026-12-03T18:26:25Z",
+            },
+        ],
+    }
+    unrecorded_run = {
+        **_search_run("rrun-20261203-053", "dem-empty", "2026-12-03T18:20:00Z", reason=None, status="canceled"),
+        "updated_at": "2026-12-03T18:20:05Z",
+        "rejection": None,
+        "events": [],
+    }
+    demands = [
+        _demand("dem-typed", "persona-a"),
+        _demand("dem-legacy", "persona-b"),
+        _demand("dem-empty", "persona-c"),
+    ]
+    client = _make_bff_client(
+        monkeypatch,
+        http_get=_owner_router([], runs=[typed_run, legacy_hosted_run, unrecorded_run], demands=demands),
+    )
+    board = _get(client)
+    searches = {i["demand_id"]: i for i in board["data"]["scaffolded"] if i["kind"] == "template_search"}
+
+    assert searches["dem-typed"]["outcome"] == "canceled"
+    assert searches["dem-typed"]["reason_code"] == "run_canceled"
+    assert hosted_reason in searches["dem-typed"]["reason"]
+
+    assert searches["dem-legacy"]["outcome"] == "canceled"
+    assert searches["dem-legacy"]["latest_run_id"] == "rrun-20261203-051"
+    assert searches["dem-legacy"]["reason_code"] == "run_canceled"
+    assert hosted_reason in searches["dem-legacy"]["reason"]
+
+    assert searches["dem-empty"]["outcome"] == "canceled"
+    assert searches["dem-empty"]["reason_code"] is None
+    assert searches["dem-empty"]["reason"] is None
+
+    # End-to-end with the probe: newest canceled run reports last_search_attempted_nothing:run_canceled.
+    now = datetime(2026, 12, 3, 19, 0, tzinfo=timezone.utc)
+    stage_typed = probe.stage_template_search(board, now)
+    assert stage_typed["status"] == "failed"
+    assert stage_typed["reason"] == "last_search_attempted_nothing:run_canceled"
+    assert hosted_reason in str(stage_typed["values"]["owner_reason"])
+
+    # Also verify a real Research cancel_run + cancel_task record flows cleanly through the board into the probe.
+    research_dir = tmp_path / "research-cancel-e2e"
+    env = {
+        "RESEARCH_ORCHESTRATOR_DATA_DIR": str(research_dir),
+        "ALPHA_REPLICATION_DATA_DIR": str(tmp_path / "alpha-cancel-e2e"),
+    }
+    module_name = "research_main_cancel_e2e"
+    with mock.patch.dict(os.environ, env):
+        spec = importlib.util.spec_from_file_location(
+            module_name, REPO_ROOT / "services" / "research" / "main.py"
+        )
+        assert spec and spec.loader
+        owner_mod = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = owner_mod
+        spec.loader.exec_module(owner_mod)
+
+    owner_client = TestClient(owner_mod.app)
+    owner_mod.store.put_task({"task_id": "t-e2e", "id": "t-e2e", "status": "running", "tenant_id": "tenant-dev"})
+    owner_mod.store.put_run(
+        {
+            "run_id": "rrun-e2e-cancel",
+            "id": "rrun-e2e-cancel",
+            "task_id": "t-e2e",
+            "tenant_id": "tenant-dev",
+            "status": "running",
+            "created_at": "2026-12-03T18:40:00Z",
+            "updated_at": "2026-12-03T18:40:00Z",
+            "adapter": "stub",
+            "parameters": {"action_type": "template_search", "demand_id": "dem-e2e"},
+            "events": [],
+        }
+    )
+    cancel_resp = owner_client.post(
+        "/api/research-orchestrator/tasks/t-e2e/cancel",
+        json={"reason": "Task cancel from E2E test", "actor_id": "operator", "canceled_at": "2026-12-03T18:45:00Z"},
+    )
+    assert cancel_resp.status_code == 200
+    persisted_run = owner_mod.store.get_run("rrun-e2e-cancel")
+    assert persisted_run is not None
+
+    e2e_client = _make_bff_client(
+        monkeypatch,
+        http_get=_owner_router([], runs=[persisted_run], demands=[_demand("dem-e2e", "persona-a")]),
+    )
+    e2e_board = _get(e2e_client)
+    e2e_stage = probe.stage_template_search(e2e_board, now)
+    assert e2e_stage["status"] == "failed"
+    assert e2e_stage["reason"] == "last_search_attempted_nothing:run_canceled"
+    assert "Task cancel from E2E test" in str(e2e_stage["values"]["owner_reason"])
+
+
+@pytest.mark.parametrize("cancel_mode", ["run", "task"])
+def test_alpha_factory_board_and_probe_keep_cancel_reason_after_stale_worker_write(
+    monkeypatch, tmp_path, cancel_mode: str
+) -> None:
+    """Deterministic regression: run/task cancel -> stale worker put_run -> board -> probe."""
+    import importlib.util
+    import os
+    import sys
+    from datetime import datetime, timezone
+    from unittest import mock
+
+    from acceptance import discovery_pipeline_day as probe
+
+    research_dir = tmp_path / f"research-stale-{cancel_mode}"
+    env = {
+        "RESEARCH_ORCHESTRATOR_DATA_DIR": str(research_dir),
+        "ALPHA_REPLICATION_DATA_DIR": str(tmp_path / f"alpha-stale-{cancel_mode}"),
+    }
+    module_name = f"research_main_stale_{cancel_mode}_e2e"
+    with mock.patch.dict(os.environ, env):
+        spec = importlib.util.spec_from_file_location(
+            module_name, REPO_ROOT / "services" / "research" / "main.py"
+        )
+        assert spec and spec.loader
+        owner_mod = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = owner_mod
+        spec.loader.exec_module(owner_mod)
+
+    owner_client = TestClient(owner_mod.app)
+    task_id = f"t-stale-{cancel_mode}"
+    run_id = f"rrun-stale-{cancel_mode}"
+    demand_id = f"dem-stale-{cancel_mode}"
+    owner_mod.store.put_task({"task_id": task_id, "id": task_id, "status": "running", "tenant_id": "tenant-dev"})
+    owner_mod.store.put_run(
+        {
+            "run_id": run_id,
+            "id": run_id,
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "running",
+            "created_at": "2026-12-03T18:40:00Z",
+            "updated_at": "2026-12-03T18:40:00Z",
+            "adapter": "template_demand_gate",
+            "parameters": {"action_type": "template_search", "demand_id": demand_id},
+            "events": [],
+        }
+    )
+
+    # Worker holds a pre-cancel running snapshot before cancel arrives.
+    stale_snapshot = owner_mod.store.get_run(run_id)
+    assert stale_snapshot is not None
+
+    cancel_reason = f"Operator {cancel_mode} cancel during active search"
+    cancel_url = (
+        f"/api/research-orchestrator/runs/{run_id}/cancel"
+        if cancel_mode == "run"
+        else f"/api/research-orchestrator/tasks/{task_id}/cancel"
+    )
+    cancel_resp = owner_client.post(
+        cancel_url,
+        json={"reason": cancel_reason, "actor_id": "operator", "canceled_at": "2026-12-03T18:45:00Z"},
+    )
+    assert cancel_resp.status_code == 200, cancel_resp.text
+
+    # Stale in-flight worker writes its pre-cancel running snapshot back.
+    stale_snapshot["status"] = "running"
+    stale_snapshot["updated_at"] = "2026-12-03T18:45:01Z"
+    owner_mod.store.put_run(stale_snapshot)
+
+    persisted_run = owner_mod.store.get_run(run_id)
+    assert persisted_run is not None
+    assert persisted_run["status"] == "canceled"
+    assert persisted_run["cancellation"]["reason"] == cancel_reason
+    assert any(e["event_type"] == "run_canceled" for e in persisted_run["events"])
+
+    bff_client = _make_bff_client(
+        monkeypatch,
+        http_get=_owner_router([], runs=[persisted_run], demands=[_demand(demand_id, "persona-a")]),
+    )
+    board = _get(bff_client)
+    item = next(
+        row for row in board["data"]["scaffolded"] if row["kind"] == "template_search" and row["demand_id"] == demand_id
+    )
+    assert item["outcome"] == "canceled"
+    assert item["reason_code"] == "run_canceled"
+    assert cancel_reason in str(item["reason"])
+
+    stage = probe.stage_template_search(board, datetime(2026, 12, 3, 19, 0, tzinfo=timezone.utc))
+    assert stage["status"] == "failed"
+    assert stage["reason"] == "last_search_attempted_nothing:run_canceled"
+    assert cancel_reason in str(stage["values"]["owner_reason"])

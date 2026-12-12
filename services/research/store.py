@@ -97,6 +97,43 @@ class PostgresResearchEventStore:
         return records
 
 
+_TERMINAL_STATUSES = frozenset(
+    {"completed", "complete", "succeeded", "success", "failed", "canceled", "cancelled", "rejected", "expired", "done", "closed"}
+)
+
+
+def _store_record_cap(env_name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(env_name, str(default)))
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+def prune_record_map(records: Dict[str, Dict[str, Any]], cap: int) -> Dict[str, Dict[str, Any]]:
+    """Deterministically drop the oldest terminal records until ``len(records) <= cap``.
+
+    Records without a status (artifacts) are treated as terminal. Non-terminal (active) records
+    are never pruned. Ordering: (updated_at/created_at, id) ascending, so the result is stable.
+    """
+    overflow = len(records) - cap
+    if overflow <= 0:
+        return records
+
+    def _sort_key(item: Any) -> Any:
+        rid, rec = item
+        stamp = str(rec.get("updated_at") or rec.get("completed_at") or rec.get("created_at") or "")
+        return (stamp, rid)
+
+    candidates = [
+        item for item in records.items()
+        if not str(item[1].get("status") or "").strip() or str(item[1].get("status")).strip().lower() in _TERMINAL_STATUSES
+    ]
+    for rid, _ in sorted(candidates, key=_sort_key)[:overflow]:
+        records.pop(rid, None)
+    return records
+
+
 class ResearchOrchestratorStore:
     def __init__(self, data_dir: str | Path, event_store: PostgresResearchEventStore | None = None) -> None:
         self.data_dir = Path(data_dir)
@@ -108,6 +145,12 @@ class ResearchOrchestratorStore:
         self.events_path = self.data_dir / "research_events.jsonl"
         self.event_store = event_store
         self._lock = threading.RLock()
+        # Runtime budget: bounded record counts, oldest terminal records pruned on write.
+        self._record_caps = {
+            "research_tasks.json": _store_record_cap("RESEARCH_STORE_MAX_TASKS", 5000),
+            "research_runs.json": _store_record_cap("RESEARCH_STORE_MAX_RUNS", 5000),
+            "research_artifacts.json": _store_record_cap("RESEARCH_STORE_MAX_ARTIFACTS", 10000),
+        }
 
     def _read_map(self, path: Path) -> Dict[str, Dict[str, Any]]:
         if not path.exists():
@@ -131,9 +174,13 @@ class ResearchOrchestratorStore:
             raise ValueError("record_id is required")
         with self._lock:
             records = self._read_map(path)
-            records[record_id] = json.loads(json.dumps(record))
+            stored = json.loads(json.dumps(record))
+            records[record_id] = stored
+            cap = self._record_caps.get(path.name)
+            if cap is not None:
+                prune_record_map(records, cap)
             self._write_map(path, records)
-            return records[record_id]
+            return stored
 
     def _list_records(self, path: Path) -> List[Dict[str, Any]]:
         with self._lock:

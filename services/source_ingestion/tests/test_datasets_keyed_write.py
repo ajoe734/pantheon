@@ -50,6 +50,9 @@ def _sample(dataset: str, i: int, value: float = 1.0) -> dict:
         "tw_macro_series": {"series_code": f"M{i:03d}", "date": "2026-10"},
         "tw_community_daily": {"symbol": f"{1000 + i // 2}", "platform": ("ptt", "dcard")[i % 2]},
         "collector_news": {"url": f"https://example.test/n/{i}"}, "collector_social_posts": {"url": f"https://example.test/p/{i}"},
+        "tw_trading_suspension": {"venue": "TWSE", "symbol": f"{1000 + i}", "suspended_date": DAY},
+        "tw_trading_holidays": {"venue": "TWSE", "holiday_name": f"H{i}", "is_closed": True, "closed": True},
+        "tw_market_status_capture": {"venue": f"V{i}", "status_known": True, "no_data": False, "row_count": 10, "non_traded": []},
     }[dataset]
     return {**base, **extra}
 
@@ -225,6 +228,7 @@ HOSTED_ROWS = {  # section 6A row counts
     "tw_margin_short_balance": 1_900, "tw_broker_top": 200 * 2 * 15, "tw_broker_branch_detail": 200 * 15 * 3,
     "taifex_ssf_contracts": 600, "taifex_tx_daily": 4, "tw_macro_series": 100, "tw_community_daily": 2_000 * 2,
     "collector_news": 45, "collector_social_posts": 30,
+    "tw_trading_suspension": 783, "tw_trading_holidays": 3, "tw_market_status_capture": 2,
 }
 
 
@@ -268,7 +272,8 @@ def test_retention_is_declared_next_to_the_key_as_in_section_6a():
         "tw_index_daily": 2555, "tw_index_ohlc_daily": 2555, "tw_market_breadth_daily": 2555, "tw_institutional_flow": 2555,
         "tw_margin_short_balance": 2555, "tw_broker_top": 750, "tw_broker_branch_detail": 250, "taifex_ssf_contracts": 750,
         "taifex_tx_daily": 2555, "tw_macro_series": None, "tw_community_daily": 180, "collector_news": 365,
-        "collector_social_posts": 365}
+        "collector_social_posts": 365, "tw_trading_suspension": 2555, "tw_trading_holidays": 2555,
+        "tw_market_status_capture": 2555}
 
 
 def test_crash_before_manifest_rename_leaves_the_previous_set_readable(tmp_path):

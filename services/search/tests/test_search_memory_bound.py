@@ -420,3 +420,20 @@ def test_runtime_budget_at_observed_growth_is_stated() -> None:
     fixed_model_mb = 1_550  # e5-large ONNX measured in SEARCH-SVC-PEAK-MEMORY-AND-STALL-SIGNAL-20261120
     embed_mb = 600
     assert fixed_model_mb + embed_mb + page_mb + batch_mb < 13 * 1024 * 0.25
+
+
+def test_query_point_read_has_a_transaction_local_statement_limit_and_index_reads_do_not() -> None:
+    """Only the tenant-scoped point read of the query path gets the query limit; paging/counting is index work."""
+    from services.search.filters import QUERY_READ_STATEMENT_TIMEOUT_MS
+
+    table = _GeneratedKoTable(10)
+    repo = _streaming_repo(table)
+    table.statements.clear()
+    repo.get_knowledge_object("ko-3", tenant_id="default")
+    assert table.statements[0] == f"SET LOCAL statement_timeout = {QUERY_READ_STATEMENT_TIMEOUT_MS}"
+    assert "record_id = %s" in table.statements[1] and len(table.statements) == 2
+
+    table.statements.clear()
+    repo.fetch_knowledge_object_page(0, 5)
+    repo.count_knowledge_objects()
+    assert table.statements and not any(s.startswith("SET LOCAL") for s in table.statements)

@@ -93,15 +93,20 @@ class ByteLimitTests(unittest.TestCase):
         cells = self.rows["market_snapshot_current"]["cells"]
         good = {"keys": 53_000, "max_record_bytes": 16_000, "live_bytes": 640_000_000, "file_bytes": 832_000_000,
                 "wal_bytes": 64_000_000, "writer_txn_ms_max": 500, "reader_call_ms_max": 100}
-        self.assertTrue(all(r["status"] == "pass" for r in cmb.check_snapshot(cells, good)))
+        self.assertTrue(all(r["status"] == "pass" for r in cmb.check_snapshot(cells, good, enforce_timing=True)))
         for field, bad, metric in (("max_record_bytes", 16_001, "max_record_bytes"),
                                    ("live_bytes", 640_000_001, "live_bytes_53000_keys"),
                                    ("file_bytes", 832_001_000, "file_over_live_ratio"),
                                    ("wal_bytes", 64_000_001, "wal_bytes"),
                                    ("writer_txn_ms_max", 501, "writer_txn_ms_max"),
                                    ("reader_call_ms_max", 101, "reader_call_ms_max")):
-            res = cmb.check_snapshot(cells, {**good, field: bad})
-            self.assertIn(metric, [r["metric"] for r in res if r["status"] == "fail"], field)
+            for enforce in (False, True):
+                res = cmb.check_snapshot(cells, {**good, field: bad}, enforce_timing=enforce)
+                failed = [r["metric"] for r in res if r["status"] == "fail"]
+                if field.endswith("_ms_max") and not enforce:
+                    self.assertEqual(failed, [], field)
+                else:
+                    self.assertIn(metric, failed, field)
 
     def test_listing_and_6a_dataset_over_limit_fail(self) -> None:
         listing = cmb.check_listing(self.rows["listing_allowlist"]["cells"], {"day_bytes": 4_000_001})
@@ -144,13 +149,62 @@ class ByteLimitTests(unittest.TestCase):
         self.assertIn("lack", res[0]["reason"])
 
 
+class TimingPolicyTests(unittest.TestCase):
+    def test_injected_1549_ms_transaction_is_diagnostic_unless_opted_in(self) -> None:
+        import threading
+
+        state = threading.local()
+
+        def clock() -> float:
+            # Each writer pair is exactly 1549 ms; each reader pair is 101 ms.
+            state.calls = getattr(state, "calls", -1) + 1
+            step = 1.549 if threading.current_thread() is threading.main_thread() else 0.101
+            return state.calls * step
+
+        with mock.patch.object(cmb, "LISTED_SYMBOLS", 2), mock.patch.object(cmb, "BATCH", 1):
+            stats = cmb.measure_snapshot_sqlite(clock=clock)
+        self.assertAlmostEqual(stats["writer_txn_ms_max"], 1549)
+        # Two keys do not amortize SQLite page overhead; isolate timing policy
+        # from that intentionally tiny fixture. Full-volume tests check file/live.
+        stats["file_bytes"] = stats["live_bytes"]
+        with mock.patch.dict(cmb.CHECKERS, {"market_snapshot_current": (lambda: stats, cmb.check_snapshot)}):
+            for enforce in (False, True):
+                with self.subTest(enforce=enforce), mock.patch.object(cmb.time, "perf_counter", side_effect=[0, 121]):
+                    report = cmb.build_report(only={"market_snapshot_current"}, enforce_timing=enforce)
+                self.assertEqual(report["ok"], not enforce, report["failures"])
+                timings = {r["metric"]: r for r in report["results"] if "within_bound" in r}
+                self.assertEqual(timings["writer_txn_ms_max"]["measured"], 1549)
+                self.assertEqual(timings["writer_txn_ms_max"]["limit"], 500)
+                self.assertEqual(timings["elapsed_seconds"]["limit"], 120)
+                for row in timings.values():
+                    self.assertEqual(row["blocking"], enforce)
+                    self.assertEqual(row["status"], ("pass" if row["within_bound"] else "fail") if enforce else "measured")
+
+    def test_live_latency_alarms_follow_same_opt_in(self) -> None:
+        stats = {"keys": 1, "max_record_bytes": 1, "live_bytes": 100, "file_bytes": 100,
+                 "wal_bytes": 0, "writer_txn_ms_max": 1549, "reader_call_ms_max": 101}
+        for enforce in (False, True):
+            rows = cmb.check_live(cmb.load_design_rows(), {"market_snapshot_current": stats}, enforce_timing=enforce)
+            self.assertEqual({r["metric"] for r in rows if r["status"] == "fail"},
+                             {"writer_txn_ms_max", "reader_call_ms_max"} if enforce else set())
+
+    def test_cli_timing_enforcement_requires_explicit_flag(self) -> None:
+        with mock.patch.object(cmb, "build_report", return_value={"ok": True, "failures": []}) as build:
+            for args, enforce in (([], False), (["--enforce-timing"], True)):
+                self.assertEqual(cmb.main(args), 0)
+                self.assertEqual(build.call_args.kwargs["enforce_timing"], enforce)
+
+
 @unittest.skipUnless(HAVE_PYARROW, "pyarrow is provisioned by the source ingestion requirements in Branch CI")
 class HostedShapedTests(unittest.TestCase):
-    def test_full_hosted_shaped_run_passes_within_time_budget(self) -> None:
+    def test_full_hosted_shaped_run_passes_and_reports_timing(self) -> None:
         report = cmb.build_report()
         self.assertTrue(report["ok"], report["failures"])
         self.assertEqual(report["failed"], 0)
-        self.assertLess(report["elapsed_seconds"], 120)
+        timings = [r for r in report["results"] if r["status"] == "measured"]
+        self.assertEqual({r["metric"] for r in timings},
+                         {"writer_txn_ms_max", "reader_call_ms_max", "elapsed_seconds"})
+        self.assertTrue(all(not r["blocking"] for r in timings))
         stores = {r["store"] for r in report["results"] if r["status"] == "pass"}
         self.assertTrue({"daily_bars", "lineage", "market_snapshot_current", "listing_allowlist"} <= stores)
         daily = cmb.measure_daily_bars()

@@ -218,11 +218,18 @@ def test_calculate_source_allowed_actions_fails_closed_when_import_unavailable()
     """Re-import the real module with the policy unavailable; a permissive fallback in it fails this test."""
     module_name = "services.control_plane.bff.console_gap.datasources"
     unavailable = {"services.source_ingestion.connector_definitions": None, "connector_definitions": None}
-    with unittest.mock.patch.dict("sys.modules", unavailable):  # patch.dict restores sys.modules, including the real module
-        sys.modules.pop(module_name, None)
-        module = importlib.import_module(module_name)
-        with pytest.raises(RuntimeError, match="Source action policy is unavailable"):
-            module.calculate_source_allowed_actions({}, {}, {}, {})
+    package = importlib.import_module("services.control_plane.bff.console_gap")
+    real_module = importlib.import_module(module_name)
+    try:
+        with unittest.mock.patch.dict("sys.modules", unavailable):  # patch.dict restores sys.modules, including the real module
+            sys.modules.pop(module_name, None)
+            module = importlib.import_module(module_name)
+            with pytest.raises(RuntimeError, match="Source action policy is unavailable"):
+                module.calculate_source_allowed_actions({}, {}, {}, {})
+    finally:
+        # The re-import also rebinds the package attribute; patch.dict does not undo that, so later
+        # `from ...console_gap import datasources` would get a second copy with its own summary cache.
+        package.datasources = real_module
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +317,7 @@ def test_bff_management_data_sources_empty_v2_store_returns_degraded_legacy_proj
         def __init__(self) -> None:
             super().__init__(base_url="http://source-ingest:8000", service_token="svc-token")
 
-        def list_sources(self, *, source_kind: Any = None, lifecycle_state: Any = None) -> dict[str, Any]:
+        def list_sources(self, *, source_kind: Any = None, lifecycle_state: Any = None, include_state: bool = False) -> dict[str, Any]:
             return {"sources": [], "count": 0}
 
         def list_connector_definitions(self) -> dict[str, Any]:
@@ -373,3 +380,239 @@ def test_bff_management_data_sources_empty_v2_store_returns_degraded_legacy_proj
         assert "persona_fleet_status" not in item
         assert "inferred_persona_fleet_status" not in item
 
+
+def test_bff_management_data_sources_v2_partial_owner_failure_contract_and_auth() -> None:
+    """Contract test for v2 list, summary, and detail envelopes on partial owner detail failure."""
+    from services.control_plane.bff.console_gap.datasources import clear_data_sources_summary_cache
+    from services.control_plane.bff.source_management_client import (
+        SourceManagementClient,
+        SourceManagementClientError,
+    )
+
+    class _PartialFailV2Client(SourceManagementClient):
+        def __init__(self) -> None:
+            super().__init__(base_url="http://source-ingest:8000", service_token="svc-token")
+
+        def list_sources(self, *, source_kind: Any = None, lifecycle_state: Any = None, include_state: bool = False) -> dict[str, Any]:
+            return {
+                "sources": [
+                    {
+                        "data_source_id": "src-stale-fail",
+                        "source_instance_id": "src-stale-fail",
+                        "definition_id": "def-twse",
+                        "provider": "TWSE",
+                        "source_class": "market_daily",
+                        "lifecycle_state": "enabled",
+                        "revision": 1,
+                    },
+                    {
+                        "data_source_id": "src-healthy-ok",
+                        "source_instance_id": "src-healthy-ok",
+                        "definition_id": "def-twse",
+                        "provider": "TWSE",
+                        "source_class": "market_daily",
+                        "lifecycle_state": "enabled",
+                        "revision": 1,
+                    },
+                ],
+                "count": 2,
+            }
+
+        def list_connector_definitions(self) -> dict[str, Any]:
+            return {
+                "definitions": [
+                    {
+                        "definition_id": "def-twse",
+                        "provider": "TWSE",
+                        "definition_state": "supported",
+                        "deployment_sha": "sha256-test",
+                    }
+                ],
+                "count": 1,
+            }
+
+        def get_source(self, source_instance_id: str) -> dict[str, Any]:
+            if source_instance_id == "src-stale-fail":
+                raise SourceManagementClientError(
+                    "detail unavailable",
+                    status_code=503,
+                    error_code="DEPENDENCY_UNAVAILABLE",
+                )
+            return {
+                "source": {
+                    "data_source_id": "src-healthy-ok",
+                    "source_instance_id": "src-healthy-ok",
+                    "definition_id": "def-twse",
+                    "provider": "TWSE",
+                    "lifecycle_state": "enabled",
+                    "revision": 1,
+                },
+                "desired": {"desired_lifecycle": "enabled", "revision": 1, "definition_id": "def-twse"},
+                "observed": {
+                    "effective_lifecycle": "enabled",
+                    "health_state": "healthy",
+                    "freshness": {"status": "fresh"},
+                    "reasons": [],
+                    "observed_at": "2026-12-03T12:00:00Z",
+                },
+            }
+
+        def get_connector_definition(self, definition_id: str) -> dict[str, Any]:
+            return {
+                "definition": {
+                    "definition_id": definition_id,
+                    "provider": "TWSE",
+                    "definition_state": "supported",
+                    "deployment_sha": "sha256-test",
+                }
+            }
+
+    clear_data_sources_summary_cache()
+    store = create_in_memory_read_surface_ports()
+    store.get_source_connector_registry = lambda: {"source": "missing", "connectors": []}
+    app = FastAPI()
+    register_error_handlers(app)
+    app.include_router(
+        create_datasources_router(
+            read_surface=store,
+            extract_identity=_default_extract_identity,
+            require_read_role=_default_require_read_role,
+            snapshot_meta=_default_snapshot_meta,
+            utc_now=_utc_now_rfc3339,
+            get_source_management_client=lambda: _PartialFailV2Client(),
+            bff_error=_default_bff_error,
+        )
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    # Auth guard across all three read views
+    assert client.get("/bff/management/data-sources").status_code == 401
+    assert client.get("/bff/management/data-sources/summary").status_code == 401
+    assert client.get("/bff/management/data-sources/src-healthy-ok").status_code == 401
+
+    # Full list envelope contract
+    full = client.get("/bff/management/data-sources", headers=OPERATOR_HEADERS)
+    assert full.status_code == 200, full.text
+    full_payload = full.json()
+    assert "items" not in full_payload
+    assert full_payload["meta"]["status"] == "degraded"
+    assert full_payload["meta"]["surfaces"]["data_sources"]["status"] == "degraded"
+    assert full_payload["meta"]["degradation"]["reason"]
+    assert full_payload["data"]["status"] == "degraded"
+    assert full_payload["page_info"]["total"] == 2
+
+    # Summary envelope contract
+    summary = client.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS)
+    assert summary.status_code == 200, summary.text
+    sum_payload = summary.json()
+    assert "items" not in sum_payload
+    assert sum_payload["meta"]["status"] == "degraded"
+    assert sum_payload["meta"]["surfaces"]["data_sources"]["status"] == "degraded"
+    assert sum_payload["data"]["summary"]["total_items"] == 2
+    assert sum_payload["data"]["summary"]["degraded_items"] == 1
+    sum_rows = {r["id"]: r for r in sum_payload["data"]["items"]}
+    assert sum_rows["src-stale-fail"]["status"] == "unavailable"
+    assert sum_rows["src-stale-fail"]["reason"] == "source_observation_unavailable"
+    assert sum_rows["src-healthy-ok"]["status"] == "healthy"
+
+    # Direct detail typed 503 on failed source, 200 with lineage_summary.health on healthy sibling
+    assert client.get("/bff/management/data-sources/src-stale-fail", headers=OPERATOR_HEADERS).status_code == 503
+    ok_detail = client.get("/bff/management/data-sources/src-healthy-ok", headers=OPERATOR_HEADERS)
+    assert ok_detail.status_code == 200, ok_detail.text
+    assert ok_detail.json()["data"]["lineage_summary"]["health"]["health_state"] == "healthy"
+
+
+
+def test_hosted_shape_list_state_matches_point_reads_and_handles_partial_batch():
+    """35 hosted-shaped rows; unchanged full/summary DTOs, bounded reads and partial fallback."""
+    from collections import Counter
+    from copy import deepcopy
+    from services.control_plane.bff.console_gap.datasources import clear_data_sources_summary_cache
+    from services.control_plane.bff.source_management_client import SourceManagementClient
+    from services.control_plane.bff.tests.test_cockpit_hosted_scale_routes import _hosted_data_sources
+
+    dataset = _hosted_data_sources(35)
+
+    class Client(SourceManagementClient):
+        def __init__(self):
+            super().__init__(base_url="http://unused")
+            self.calls = Counter()
+            self.states = None
+
+        def list_sources(self, *, source_kind=None, lifecycle_state=None, include_state=False):
+            assert include_state
+            self.calls["list"] += 1
+            response = {"sources": deepcopy(dataset["sources"]), "count": 35}
+            if self.states is not None:
+                response["states"] = deepcopy(self.states)
+            return response
+
+        def get_source(self, sid):
+            self.calls["point"] += 1
+            return deepcopy(dataset["details_by_id"][sid])
+
+        def list_connector_definitions(self):
+            self.calls["definitions"] += 1
+            return {"definitions": dataset["definitions"]}
+
+    owner = Client()
+    app = FastAPI()
+    app.include_router(create_datasources_router(
+        read_surface=create_in_memory_read_surface_ports(), extract_identity=_default_extract_identity,
+        require_read_role=_default_require_read_role, snapshot_meta=_default_snapshot_meta,
+        utc_now=lambda: "2026-12-04T22:00:00Z", get_source_management_client=lambda: owner))
+    http = TestClient(app)
+    states = {sid: {k: detail[k] for k in ("desired", "observed")}
+              for sid, detail in dataset["details_by_id"].items()}
+    # True nulls in the owner response still avoid redundant point reads and remain unavailable.
+    first, second = list(states)[:2]
+    for sid in (first, second):
+        states[sid]["observed"] = None
+        dataset["details_by_id"][sid]["observed"] = None
+    states[first]["desired"] = dataset["details_by_id"][first]["desired"] = None
+    for route, definition_calls in (("/bff/management/data-sources/summary?page_size=200", 0),
+                                    ("/bff/management/data-sources?page_size=200", 1)):
+        owner.states = None
+        owner.calls.clear()
+        clear_data_sources_summary_cache()
+        legacy = http.get(route, headers=OPERATOR_HEADERS)
+        assert legacy.status_code == 200
+        assert owner.calls["list"] == 1 and owner.calls["point"] == 35
+        assert owner.calls["definitions"] == definition_calls
+        owner.states = states
+        owner.calls.clear()
+        clear_data_sources_summary_cache()
+        embedded = http.get(route, headers=OPERATOR_HEADERS)
+        assert embedded.status_code == 200
+        assert embedded.json() == legacy.json()
+        assert owner.calls["list"] == 1 and owner.calls["definitions"] == definition_calls
+        assert owner.calls["point"] == 0
+        # Incomplete or malformed batch rows individually fall back; valid nulls do not.
+        third = list(states)[2]
+        for bad in ({"observed": states[third]["observed"]}, {"desired": [], "observed": None}, "bad", None):
+            owner.states = {**states, third: bad}
+            owner.calls.clear()
+            clear_data_sources_summary_cache()
+            assert http.get(route, headers=OPERATOR_HEADERS).json() == legacy.json()
+            assert owner.calls["point"] == 1
+
+
+def test_source_client_opts_in_without_changing_default_and_retries_legacy(monkeypatch):
+    from services.control_plane.bff.source_management_client import SourceManagementClient, SourceManagementClientError
+    client = SourceManagementClient(base_url="http://unused")
+    calls = []
+
+    def request(method, path, *, params):
+        calls.append((method, path, dict(params)))
+        if "include_state" in params:
+            raise SourceManagementClientError("batch unavailable", status_code=500, error_code="batch_error")
+        return {"sources": [], "count": 0}
+
+    monkeypatch.setattr(client, "_http_request", request)
+    client.list_sources(source_kind="data_source", lifecycle_state="enabled")
+    legacy_params = {"source_kind": "data_source", "lifecycle_state": "enabled"}
+    assert calls[-1][2] == legacy_params
+    calls.clear()
+    assert client.list_sources(**legacy_params, include_state=True) == {"sources": [], "count": 0}
+    assert [c[2] for c in calls] == [{**legacy_params, "include_state": "true"}, legacy_params]
+    assert all(c[:2] == ("GET", "/api/source-ingest/management/sources") for c in calls)

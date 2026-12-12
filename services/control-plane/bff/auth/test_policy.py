@@ -17,6 +17,7 @@ root, directly or via subprocess.
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import replace
 import json
 import os
@@ -37,12 +38,14 @@ from services.control_plane.bff.models import ErrorCode, OperatorIdentity
 from services.control_plane.bff.session_lifecycle_store import SessionLifecycleStore
 from services.control_plane.bff.auth.handlers import create_auth_handlers
 from services.control_plane.bff.auth.policy import (
+    _DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES,
     AuthDependencies,
     SessionLogoutGuard,
     bff_error,
     bff_me_tenant_payload,
     create_auth_dependencies,
     create_session_logout_guard,
+    dev_login_identity_registry,
     get_legacy_session_key,
     get_session_id,
     get_session_key,
@@ -755,3 +758,120 @@ def test_bff_preserves_hs256_selection_when_jwks_configured(tmp_path: Path, monk
     assert data["operator_id"] == "bff-operator-with-jwks"
     assert data["tenant"]["id"] == "tenant-dev"
 
+
+
+# ==============================================================================
+# Dev-login data_sources entitlements
+# ==============================================================================
+
+_DATA_GRANTED_IDENTITIES = ("operator", "operator_a", "operator_b", "test_admin")
+_DATA_UNGRANTED_IDENTITIES = ("viewer", "approver", "risk_owner")
+
+
+def _configure_dev_login_identities(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.startswith("PANTHEON_BFF_DEV_LOGIN_"):
+            monkeypatch.delenv(key)
+    monkeypatch.delenv("PANTHEON_ENV", raising=False)
+    monkeypatch.delenv("PANTHEON_DEPLOYMENT_STAGE", raising=False)
+    monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", TEST_JWT_SECRET)
+    monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", TEST_JWT_ISSUER)
+    monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", TEST_JWT_AUDIENCE)
+    for name in _DATA_GRANTED_IDENTITIES + _DATA_UNGRANTED_IDENTITIES:
+        monkeypatch.setenv(f"PANTHEON_BFF_DEV_LOGIN_{name.upper()}_CLIENT_ID", f"client-{name}")
+        monkeypatch.setenv(f"PANTHEON_BFF_DEV_LOGIN_{name.upper()}_CLIENT_SECRET", f"synthetic-{name}")
+
+
+def _dev_login(client: TestClient, name: str, **extra: Any) -> Any:
+    return client.post(
+        "/bff/auth/dev-login",
+        json={"client_id": f"client-{name}", "client_secret": f"synthetic-{name}", **extra},
+    )
+
+
+def _jwt_claims(token: str) -> Dict[str, Any]:
+    segment = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+
+
+def test_dev_login_data_sources_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _configure_dev_login_identities(monkeypatch)
+    client = TestClient(_build_standalone_app(SessionLifecycleStore(str(tmp_path / "s.json"))))
+    expected = sorted(_DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES)
+    assert "*" not in expected
+    assert not {"options.greeks", "options.vol_surface", "execution.slippage_capacity", "industry.supply_chain"} & set(expected)
+
+    registry = dev_login_identity_registry()
+    for name in _DATA_GRANTED_IDENTITIES:
+        assert registry[name]["data_sources"] == expected
+        resp = _dev_login(client, name)
+        assert resp.status_code == 200, resp.text
+        assert _jwt_claims(resp.json()["access_token"])["data_sources"] == expected
+    for name in _DATA_UNGRANTED_IDENTITIES:
+        assert registry[name]["data_sources"] == []
+        resp = _dev_login(client, name)
+        assert resp.status_code == 200, resp.text
+        assert "data_sources" not in _jwt_claims(resp.json()["access_token"])
+
+
+@pytest.mark.parametrize(
+    "override, expected",
+    [
+        ("market.ohlcv, *, agora.factor.series,market.ohlcv", ["agora.factor.series", "market.ohlcv"]),
+        ("*", []),
+        ("", []),
+        ("  ", []),
+    ],
+)
+def test_dev_login_data_sources_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str, expected: List[str]
+):
+    _configure_dev_login_identities(monkeypatch)
+    monkeypatch.setenv("PANTHEON_BFF_DEV_LOGIN_OPERATOR_B_DATA_SOURCES", override)
+    assert dev_login_identity_registry()["operator_b"]["data_sources"] == expected
+    # The override is per identity.
+    assert dev_login_identity_registry()["operator_a"]["data_sources"] == sorted(_DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES)
+
+    client = TestClient(_build_standalone_app(SessionLifecycleStore(str(tmp_path / "s.json"))))
+    resp = _dev_login(client, "operator_b")
+    assert resp.status_code == 200, resp.text
+    assert _jwt_claims(resp.json()["access_token"]).get("data_sources", []) == expected
+
+
+@pytest.mark.parametrize(
+    "name, extra",
+    [
+        ("operator_b", {"data_sources": ["*"]}),
+        ("operator_b", {"data_sources": "*"}),
+        ("operator_b", {"dataSources": ["market.ohlcv", "options.greeks"]}),
+        ("operator_b", {"data_sources": "market.ohlcv,options.greeks"}),
+        ("operator_b", {"data_sources": {"market.ohlcv": True}}),
+        ("operator_b", {"data_sources": [["market.ohlcv"]]}),
+        ("test_admin", {"data_sources": ["options.greeks"]}),
+        ("viewer", {"data_sources": ["market.ohlcv"]}),
+    ],
+)
+def test_dev_login_data_sources_escalation_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, extra: Dict[str, Any]
+):
+    _configure_dev_login_identities(monkeypatch)
+    client = TestClient(_build_standalone_app(SessionLifecycleStore(str(tmp_path / "s.json"))))
+    resp = _dev_login(client, name, **extra)
+    assert resp.status_code == 403, resp.text
+    err = _extract_error(resp)
+    assert err["code"] == "FORBIDDEN"
+    assert err["details"]["reason"] == "AUTH_DEV_LOGIN_ESCALATION_DENIED"
+    assert err["details"]["precondition_failed"] == "data_sources"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"data_sources": ["market.ohlcv"]}, {"dataSources": "market.ohlcv,agora.factor.series"}],
+)
+def test_dev_login_data_sources_granted_subset_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: Dict[str, Any]
+):
+    _configure_dev_login_identities(monkeypatch)
+    client = TestClient(_build_standalone_app(SessionLifecycleStore(str(tmp_path / "s.json"))))
+    resp = _dev_login(client, "operator_b", **extra)
+    assert resp.status_code == 200, resp.text

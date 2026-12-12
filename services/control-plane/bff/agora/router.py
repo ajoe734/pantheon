@@ -11,8 +11,9 @@ Route ownership per capability_manifest.json (frozen AG-XR-001):
 from __future__ import annotations
 
 import json
+import logging
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Response
 from ..models import CommandResponse, DecisionJournalEntryDTO
@@ -55,12 +56,18 @@ from .candidate_decisions.adapters import (
 from .candidate_decisions.router import create_candidate_decision_router
 from .candidate_decisions.service import CandidateDecisionService
 from .candidate_decisions.store import CandidateDecisionStore
+from .trading_data.factor_providers import (
+    GovernedFactorDatasetProvider,
+    GovernedFactorRuleProvider,
+)
 from .trading_data.router import create_trading_data_router
 from .decision_projection.router import create_decision_projection_router
 from .operational_readiness import (
     AgoraOperationalReadinessService,
     create_operational_readiness_router,
 )
+from .widget_runtime_records import make_plugin_runtime_record_store
+from .widget_runtime_status import create_widget_runtime_status_router
 from .service import AgoraService
 
 
@@ -109,6 +116,38 @@ def _default_decision_lock_owner() -> Optional[Any]:
 
 
 _UNSET_DECISION_LOCK_OWNER = object()
+_UNSET_PLUGIN_RECORD_STORE = object()
+
+
+def _default_plugin_record_store() -> Optional[Any]:
+    """Build the configured canonical plugin record store; return None (fail closed) on init error."""
+    try:
+        return make_plugin_runtime_record_store()
+    except Exception:
+        logging.getLogger(__name__).exception("agora plugin runtime record store unavailable")
+        return None
+
+
+def make_fail_closed_entitlement_fn(
+    provider: Optional[Callable[[str, str], Any]],
+) -> Callable[[str, str], Set[str]]:
+    """Library data-source entitlement: no provider, None, or any provider error => empty allowlist (deny)."""
+
+    def entitlement_fn(tenant_id: str, user_id: str, *, claimed_sources: Any = ()) -> Set[str]:
+        if provider is None:
+            return set()
+        try:
+            if getattr(provider, "accepts_claimed_sources", False):
+                allowed = provider(tenant_id, user_id, claimed_sources=claimed_sources)
+            else:
+                allowed = provider(tenant_id, user_id)
+        except Exception:
+            logging.getLogger(__name__).exception("library entitlement provider failed; denying")
+            return set()
+        return set(allowed) if allowed is not None else set()
+
+    entitlement_fn.accepts_claimed_sources = True  # type: ignore[attr-defined]
+    return entitlement_fn
 
 
 def create_agora_router(
@@ -147,6 +186,16 @@ def create_agora_router(
     journal_write_owner: Optional[Any] = None,
     get_journal_write_owner: Optional[Callable[[], Any]] = None,
     dataset_store: Optional[Any] = None,
+    trading_room_store: Optional[Any] = None,
+    plugin_record_store: Optional[Any] = _UNSET_PLUGIN_RECORD_STORE,
+    plugin_registry_pin_resolver: Optional[Callable[[Any, Any], Any]] = None,
+    plugin_status_rate_limiter: Optional[Any] = None,
+    library_entitlement_provider: Optional[Callable[[str, str], Any]] = None,
+    factor_rule_lookup: Optional[Callable[..., Any]] = None,
+    factor_dataset_reader: Optional[Callable[..., Any]] = None,
+    factor_entitlement_check: Optional[Callable[..., bool]] = None,
+    factor_entitlement_scope: Optional[Callable[..., Any]] = None,
+    factor_dataset_metadata: Optional[Callable[..., Any]] = None,
 ) -> APIRouter:
     """Return the Agora top-level APIRouter.
 
@@ -181,7 +230,13 @@ def create_agora_router(
     proposal_store = ProposalStore()
     interaction_lifecycle = InteractionLifecycleStore.from_governance_store(proposal_store)
     candidate_store = CandidateDecisionStore.from_governance_store(proposal_store)
-    trading_room_store = make_trading_room_store()
+    trading_room_store = trading_room_store if trading_room_store is not None else make_trading_room_store()
+    if plugin_record_store is _UNSET_PLUGIN_RECORD_STORE:
+        resolved_plugin_record_store = _default_plugin_record_store()
+    elif callable(plugin_record_store):
+        resolved_plugin_record_store = plugin_record_store()
+    else:
+        resolved_plugin_record_store = plugin_record_store
     candidate_service = CandidateDecisionService(
         candidate_store,
         interaction_store=interaction_lifecycle,
@@ -397,8 +452,11 @@ def create_agora_router(
         resolved_decision_lock_owner = decision_lock_owner()
     else:
         resolved_decision_lock_owner = decision_lock_owner
+    library_entitlement_fn = make_fail_closed_entitlement_fn(library_entitlement_provider)
+
     router.include_router(create_trading_room_router(
         **_kw,
+        library_entitlement_fn=library_entitlement_fn,
         require_write_role=require_write_role,
         trading_room_store=trading_room_store,
         workshop_store=workshop_store,
@@ -443,13 +501,36 @@ def create_agora_router(
         list_approval_decisions=lambda: get_read_store().list_approval_decisions(),
         store=proposal_store,
     ))
-    router.include_router(create_trading_data_router(**_kw))
-    router.include_router(create_decision_projection_router(**_kw, require_write_role=require_write_role))
+    router.include_router(create_trading_data_router(
+        **_kw,
+        trading_room_store=trading_room_store,
+        research_store=router.research_store,
+        # Governed live Factor providers; fail-closed (unavailable) unless all are wired.
+        factor_rule_provider=(
+            GovernedFactorRuleProvider(factor_rule_lookup) if factor_rule_lookup else None
+        ),
+        factor_dataset_provider=(
+            GovernedFactorDatasetProvider(
+                factor_dataset_reader, factor_entitlement_check,
+                entitlement_scope=factor_entitlement_scope,
+                dataset_metadata=factor_dataset_metadata,
+            )
+            if factor_dataset_reader and factor_entitlement_check else None
+        ),
+    ))
+    router.include_router(create_decision_projection_router(**_kw, require_write_role=require_write_role, trading_room_store=trading_room_store))
     router.include_router(create_operational_readiness_router(
         **_kw,
         get_read_store=get_read_store,
         surfaces_reader=_operational_surface_readback,
         workshop_store=workshop_store,
+    ))
+    router.include_router(create_widget_runtime_status_router(
+        **_kw,
+        trading_room_store=trading_room_store,
+        plugin_record_store=resolved_plugin_record_store,
+        registry_pin_resolver=plugin_registry_pin_resolver,
+        rate_limiter=plugin_status_rate_limiter,
     ))
     # ------------------------------------------------------------------ #
     # Migrated Agora Route Handlers (40 decorators, 38 endpoints/aliases)
@@ -578,6 +659,7 @@ def create_agora_router(
     router.dataset_store = ds_store
     router.proposal_store = proposal_store
     router.trading_room_store = trading_room_store
+    router.plugin_record_store = resolved_plugin_record_store
     router.decision_lock_owner = resolved_decision_lock_owner
     router.agora_service = agora_service
 

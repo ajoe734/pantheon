@@ -336,6 +336,7 @@ def owner_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
                 "max_leverage": 0.25,
                 "max_single_name_weight": 0.10,
                 "min_cash_reserve_pct": 0.50,
+                "drawdown_actions": {"warn": 0.04, "risk_off": 0.08},
             },
             provenance={
                 "source": "risk_officer_draft",

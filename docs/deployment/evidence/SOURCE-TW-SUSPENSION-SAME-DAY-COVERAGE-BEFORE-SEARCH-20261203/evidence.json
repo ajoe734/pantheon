@@ -1,0 +1,116 @@
+{
+  "task_id": "SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE-BEFORE-SEARCH-20261203",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "delivery": {
+    "state": "implemented_pending_review",
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "hosted_access": "none; the worker did not touch the collector host or hosted. Install and the two-trading-day read-only hosted proof belong to market-data owner cb4f6795 (operator approved the fix 2026-12-03)."
+  },
+  "root_cause": {
+    "register_row": "docs/operations/problem-register.md survivorship row (Historical all-market pages lack no-close rows ...), same-day ordering defect",
+    "collector": "spiders.TwTradingSuspensionSpider.collect defaults endDate to latest_published_trading_date(fetched_at), the previous weekday before 15:00 Taipei (07:00Z). The generic pantheon-collector@.timer fires 00/06/12/18:15Z, so the first bundle naming session D is D's 12:15Z run (observed run-20261202T001641Z and run-20261202T061902Z endDate=20261201; run-20261202T121542Z endDate=20261202).",
+    "hosted": "runtime._connector_freshness_summary_from_snapshot: due_at = last_success_at + schedule.interval_seconds. The persisted connector_schedule row has interval_seconds 86400 (updated 2026-11-17), so the pull is due once per UTC day from about 00:16Z (observed 12/3 00:16:23Z), then controller continuations while the bundle cursor is behind (_collector_continuation_pending), then nothing until the next UTC day.",
+    "attestation": "candidate_pool_market_feed._suspension_windows reads TWSE coverage from the stored endpoint startDate..endDate, so a window ending at D has no TWSE suspension coverage until a bundle with endDate >= D is stored: D+1 about 01:00Z before this change."
+  },
+  "implementation": {
+    "collector": [
+      "deploy/collector/collector_stack/runner.py capture_post_close_suspension(): called by `capture-close` (cli.py) right after the price close in the same process on the existing pantheon-collector-close.timer tick; from 15:00 Taipei on a trading day and only when latest_published_trading_date(now) == D, one TWTAWU request startDate=20240101&endDate=D and one TPEx sprcHis request for D's year, each its own bundle (run ids postclose-twse-D-HHMM, postclose-tpex-D-HHMM; not close-/backfill- ids, so hosted partial-recovery trade-date rules do not apply to them).",
+      "Policy unchanged: the run goes through run_source and the source's PolicyEnforcedFetcher (allowed hosts, one connection, shared per-host request gate, min_interval_seconds 5 s, source enabled flag). Disabled source -> no request.",
+      "Bounded: POST_CLOSE_SUSPENSION_MAX_REQUESTS = 2 post-close requests per trading day in total across both venues, failures and exceptions included (the counter is incremented and durably persisted via record_close_capture before each runner.run_source call; each venue run is exactly one request). ListingUnavailable from LISTING_FILTERED_SOURCES is caught via _listing_unavailable_types() like capture_same_day_close, and cli.py wraps capture_post_close_suspension in try/except Exception so an unhandled failure never hides the already-captured price-close JSON (reports post_close_suspension.state='failed:<Type>' with exit 2). Once the total is reached, any venue not captured is 'gave_up' and the regular 6-hourly runs remain the fallback. State: the existing close-capture state store entry close_capture['collector-tw-trading-suspension'] (CollectorStateStore.record_close_capture, keyed by trade_date so each trading day starts a fresh budget) published by the existing BundleWriter.publish_close_capture status writer; no separate ledger file. The 6-hourly runs and the 15:00 publish rule for every other use are untouched; timer and service files are unchanged."
+    ],
+    "hosted": [
+      "services/source_ingestion/chip_publication_schedule.py COLLECTOR_PUBLICATION_DUE_SCHEDULES + collector_publication_due_at(): reuse of the existing ChipPublicationSchedule publication-time mechanism for collector-tw-trading-suspension only (slot 15:30 Taipei = 07:30Z, offset 0, governed session days). It is not added to CHIP_PUBLICATION_SCHEDULES, so no chip freshness verdict, controller chip checks or runtime chip paths change.",
+      "services/source_ingestion/runtime.py: due_at = min(last_success_at + interval_seconds, next publication slot after last_success_at) for connectors in that registry only; every other connector keeps last_success + interval.",
+      "Survives the persisted schedule row: the rule is code keyed on the connector id and reads interval_seconds 86400 unchanged; no hand edit of hosted state, no migration. select_collector_pull_connectors already pulls any connector whose freshness is_due is true, and the steady controller ticks every 60 s (SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS default), so the pull starts about 07:31Z, well before 07:45Z."
+    ]
+  },
+  "timeline_on_a_trading_day_D": {
+    "07:00Z (15:00 Taipei)": "capture-close tick: price close, then TWTAWU endDate=D (about 5 s after the price requests), then TPEx sprcHis D's year; bundles written by about 07:01Z. No further post-close request that day once 2 have been made (a failed venue is not retried; the 12:15Z generic run is the fallback).",
+    "07:30Z": "hosted due slot; controller pulls collector-tw-trading-suspension within 60 s.",
+    "by 07:45Z": "TWSE suspension coverage for D stored on hosted (acceptance AC2).",
+    "08:00Z": "acceptance deadline for coverage of the newest session."
+  },
+  "coverage_semantics_unchanged": {
+    "twse": "Coverage still comes only from a stored request whose endDate includes D. The post-close request is made only when the existing publish rule latest_published_trading_date(now) already names D; the 00:15Z/06:15Z requests still end at D-1 and never claim D. Test: test_generic_run_before_1500_taipei_never_names_session_d and test_post_close_capture_makes_no_request_before_publish_rule_or_off_session.",
+    "tpex_ac4": "Hosted TPEx coverage is the annual range date=YYYY (candidate_pool_market_feed._suspension_windows: first=YYYY-01-01, last=YYYY-12-31), so any stored 2026 sprcHis response already 'covers' D regardless of its fetch time; the 00:15Z run therefore does not block the attestation for TPEx, and the TPEx side was never the ordering blocker. That rule does not check that the list was fetched after D's publish rule, which differs from the stricter wording of AC3; it is existing behaviour in a file outside this task's artifacts and is not changed here. To make the stored TPEx list actually reflect D's post-close announcements, the post-close run also fetches the current-year sprcHis (1 request, within the budget). Proving from live recorded sprcHis responses when a same-day halt appears needs a live fetch on the collector host and is left to cb4f6795's read-only proof (no recorded same-day response exists in the repository)."
+  },
+  "live_record_pending": {
+    "ac1_twtawu_for_D_complete": "Not proven from a live response by this worker: workers do not fetch from the collector host, and the repository fixtures are recorded on a Sunday. cb4f6795 records the 07:00Z post-close TWTAWU bundle's endDate=D response on the first serving trading day (bundle raw file under /data/bundles/collector-tw-trading-suspension/<date>/postclose-twse-*/raw) and compares its D rows with the 12:15Z run's response for the same endDate; if the 07:00Z response is ever incomplete for D, move the slot later (POST_CLOSE_SUSPENSION_START and the hosted slot together)."
+  },
+  "tests": {
+    "collector": "deploy/collector/tests/test_tw_suspension_holidays.py (13 new cases: publish-rule boundary at 06:59:59Z/07:00:00Z, one TWTAWU endDate=D + one sprcHis with 5 s spacing and per-venue bundles, once per day, no request before 15:00 / after 23:05 / weekend / listed closure, total cap of 2 requests over all 7 ticks of a day when TPEx fails, when both venues fail, when run_source raises FetchBackendUnavailableError, and when run_source raises OSError(28) with durable attempt_count persisted before run_source plus fail-closed check when record_close_capture itself raises OSError(28), ListingUnavailable caught cleanly via _listing_unavailable_types(), CLI exception isolation preserving price-close JSON with post_close_suspension.state='failed:OSError' and exit 2, state kept in the existing close_capture state entry and status.json with no post-close ledger file, disabled policy makes no request, timer slot and unchanged generic timer); tests/test_spiders_and_pollers.py updated for the extra capture-close JSON key.",
+    "hosted_due_rule": "services/source_ingestion/tests/test_chip_publication_schedule.py (3 new cases: slot on session days only, Friday/closure skipping, other connectors return None; runtime freshness with the unchanged 86400 schedule: due false at 07:29Z, true at 07:30Z, next due the next session's slot, Friday keeps the +86400 cadence, collector-tw-trading-holidays unchanged).",
+    "attestation": "services/source_ingestion/tests/test_tw_suspension_holidays_intake.py::test_window_ending_at_d_attests_suspension_only_with_the_post_close_capture: with the post-close bundle includes_suspended is true for the window ending 2026-11-10 (TWSE ref endDate=20261110, 2314.TWSE suspended); with only the 00:15Z generic run it is false with 'no official tw_trading_suspension list fetched for TWSE covering 2026-11-10'.",
+    "fail_on_dev": "The new tests were run against an export of origin/dev: all new collector, due-rule and attestation tests fail there (ImportError of the new symbols / missing coverage).",
+    "results": {
+      "deploy/collector/tests": "391 passed, 6 skipped",
+      "services/source_ingestion/tests (chip schedule, chip readback freshness, controller worker x3, finmind freshness, scheduled connector x1, scheduler, newest-valid-receipt freshness, registry read cost, survivorship attestation, suspension intake)": "547 passed, 1 skipped"
+    },
+    "return_fix_dec03_8321": "The 4 cap/state tests fail against the returned commit 9094add53 (3 or 6 requests on a degraded day; separate post-close.json ledger and no close_capture entry) and pass after the fix.",
+    "return_fix_dec03_8321_reopen_23d609c49": "The 3 new regression tests (test_post_close_capture_cap_persists_before_run_source_on_oserror, test_post_close_capture_handles_listing_unavailable_without_crashing, test_capture_close_cli_isolates_post_close_suspension_exception) all fail on rejected head 23d609c490f499369d4b80093f30750e9438cbe9 (3 failed, 23 deselected) and pass here."
+  },
+  "runtime_budget": {
+    "collector_extra_requests_per_day": "At most 2 on every trading day, degraded days included (1 TWTAWU + 1 TPEx sprcHis; hard total cap POST_CLOSE_SUSPENSION_MAX_REQUESTS=2 counted before each request, failures and exceptions included); 0 on weekends and closures.",
+    "collector_bytes_per_day": "about 181 KB per trading day (TWTAWU 2024..D recorded at 178,795 B + sprcHis year 2,364 B) plus two small bundles written under /data/bundles.",
+    "hosted_extra_pulls_per_day": "0 in steady state: the 07:30Z slot replaces the 00:16Z-after-last-success pull (due_at = min(last_success + 86400, slot)); one extra pull on the transition day; weekends and closures keep the +86400 cadence, so no pulls are added there.",
+    "hosted_bytes_per_day": "about 181 KB pulled per trading day plus its raw rows, the same bundle shape the daily pull already ingests (the generic runs' bundles are still delivered by the same cursor).",
+    "new_writers_or_caps": "none: no new writer, state file, timer, unit, connector, cap, or schedule row change. Post-close state reuses the existing close-capture state entry (CollectorStateStore.record_close_capture) and the existing BundleWriter.publish_close_capture status writer; bundles are written by the existing run_source bundle writer. max_requests_per_run 4 for the source is unchanged."
+  },
+  "operator_gated": {
+    "install": "cb4f6795 deploys deploy/collector to /opt/pantheon-collector after merge (no systemd unit change; docker image/code rebuild only) and confirms collector-tw-trading-suspension is enabled in the host fetch-policy.json (the repo default stays disabled).",
+    "hosted_proof": "Read-only on two consecutive trading days after the first serving Root: (1) a stored collector-tw-trading-suspension bundle with endDate=D fetched 07:00Z-07:20Z, (2) hosted pull started by 07:45Z, TWSE suspension coverage for D present before 08:00Z, (3) python -m services.source_ingestion.survivorship_attestation ROOT --require-complete on the window ending D passes before 10:00Z.",
+    "rollback": "Revert the commit, or disable collector-tw-trading-suspension in the host policy (the post-close step then makes no request); the hosted slot only moves a pull earlier and needs no cleanup."
+  },
+  "scope_notes": [
+    "runner.py, cli.py, runtime.py and tests/test_spiders_and_pollers.py are the actual homes of capture-close and the hosted due computation (added to the canonical artifact contract via DEC03_8321_EXACT_EXISTING_PATHS); connector_definitions.py, scheduler.py, controller_worker.py, config.py, spiders.py and fetch-policy.json needed no change.",
+    "Consumer-side template search window change (2dc972b7) is independent and not part of this task."
+  ],
+  "residual_findings": [
+    {
+      "id": "R1-TPEX-ANNUAL-COVERAGE-SEMANTICS",
+      "severity": "medium",
+      "file": "services/source_ingestion/candidate_pool_market_feed.py",
+      "symbol": "_suspension_windows",
+      "summary": "Hosted TPEx suspension coverage maps annual sprcHis?date=YYYY responses to YYYY-01-01..YYYY-12-31 without checking whether the list was fetched after session D's publish rule, so an earlier same-year response is treated as covering D.",
+      "disposition": "Out of task artifact scope; carried in the existing Source survivorship work package in docs/operations/problem-register.md (market-data owner cb4f6795) and listed in the re-handoff message."
+    }
+  ],
+  "review_returns": [
+    {
+      "id": "DEC03_8321_RETURN_ORIGINAL_ACCEPTANCE_FIX",
+      "frozen": "9094add536dc3b8d094b48b0c200d92a03ea255f",
+      "fixed": [
+        "removed the independently persisted state/same-day-close/collector-tw-trading-suspension.post-close.json (_store_post_close); state now in the existing close_capture state entry + publish_close_capture",
+        "replaced 3 attempts per venue (up to 6 extra requests) with a hard total cap of 2 requests per trading day, enforced under failures"
+      ],
+      "preserved": [
+        "TPEx timing evidence requirement (tpex_ac4, live proof by cb4f6795)",
+        "existing fetch-policy ownership (no fetch-policy.json change)",
+        "post-merge install/observations by cb4f6795"
+      ]
+    },
+    {
+      "id": "DEC03_8321_RESUME_EXISTING_SOURCE_PR",
+      "frozen": "23d609c490f499369d4b80093f30750e9438cbe9",
+      "fixed": [
+        "persisted record_close_capture immediately after incrementing attempt_count and before runner.run_source in deploy/collector/collector_stack/runner.py so unhandled exceptions (including OSError(28)) durably consume the 2-attempt daily cap and a persistence failure fails closed with 0 source calls",
+        "caught *_listing_unavailable_types() in capture_post_close_suspension so stale listing on LISTING_FILTERED_SOURCES returns failed:ListingUnavailable instead of crashing",
+        "wrapped capture_post_close_suspension in deploy/collector/collector_stack/cli.py with try/except Exception so already-captured price-close JSON still prints with post_close_suspension.state='failed:<Type>' and exit 2",
+        "added explicit residual_findings entry and carried the TPEx whole-year coverage residual in docs/operations/problem-register.md survivorship row",
+        "removed stale 'retries at 15:10/15:20' wording in services/source_ingestion/chip_publication_schedule.py and added missing space before 2026-12-03 in docs/operations/problem-register.md",
+        "added 3 regression tests (OSError(28) durable pre-call cap + fail-closed persistence, ListingUnavailable handling, CLI exception isolation), all 3 proven to fail on 23d609c490f499369d4b80093f30750e9438cbe9 and pass here"
+      ],
+      "preserved": [
+        "established close_capture state store entry and publish_close_capture writer (no new writer or ledger file)",
+        "hosted 15:30 Taipei due slot surviving persisted interval_seconds=86400",
+        "existing price-close behavior, TWSE coverage semantics, and cb4f6795 post-merge install/proof"
+      ]
+    }
+  ],
+  "independent_measurement": {
+    "DEC03_ROOT51": "Hosted live Source image sha256:e2fb59f0e507a9a1df79b67584e243d99f1087f67be7fa4f09ff739ec24eadb6, 502 stored days 2024-11-11..2026-12-03: --require-complete returned 1 with exactly one gap (no official tw_trading_suspension list fetched for TWSE covering 2026-12-03), delisted complete; 2026-12-02 full 501 sessions already complete. This is the same-day ordering defect this task fixes. Receipt SHA256 b7a68107152f25291d8d381db8274aa1ce0c3126ba4228bbc27a89568df8f5fc (reviewer read-only check; no writes)."
+  }
+}

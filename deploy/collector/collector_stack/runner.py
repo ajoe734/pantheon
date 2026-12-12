@@ -43,6 +43,7 @@ from .spiders import (
     TwseTaiexHistorySpider,
     TwseT86DailySpider,
     TW_EXCHANGE_HOLIDAYS,
+    latest_published_trading_date,
 )
 from .state import CollectorStateStore, SourceRuntimeState
 
@@ -686,7 +687,7 @@ class CloseCaptureResult:
 
     @property
     def retry_needed(self) -> bool:
-        return any(v not in {"captured", "already_captured", "disabled"} for v in self.sources.values())
+        return any(v not in {"captured", "already_captured", "disabled", "gave_up"} for v in self.sources.values())
 
     def to_dict(self) -> dict[str, Any]:
         return {"trade_date": self.trade_date, "state": self.state, "sources": dict(self.sources)}
@@ -813,4 +814,135 @@ def capture_same_day_close(
             result.sources[source_id] = f"retry:{outcome.bundle.manifest.get('reason') or outcome.status}"
             publish("gave_up" if final_tick else "retrying",
                     result.sources[source_id], attempted=True)
+    return result
+
+
+# --- SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE-BEFORE-SEARCH-20261203: post-close suspension capture -----
+# The 6-hourly `run --source collector-tw-trading-suspension` asks TWTAWU only through
+# `latest_published_trading_date`, so before 15:00 Taipei it never names session D and the first
+# bundle that covers D was the 20:15 Taipei (12:15Z) run.  The same `capture-close` timer tick that
+# fires at 15:00 Taipei now also asks, once per trading day:
+#   * TWSE TWTAWU with endDate = D (start 2024-01-01, the shape of the regular request), and
+#   * TPEx sprcHis for D's year (the annual query the regular run already makes),
+# each as its own bundle so one venue failing never discards the other.  The request is only made
+# when the existing publish rule already names D (`latest_published_trading_date(now) == D`), so a
+# fetch before the D publish rule never claims D.  Every request goes through the source's
+# PolicyEnforcedFetcher (allowed hosts, one connection, shared per-host gate, >= min_interval).
+# Hard cap: at most POST_CLOSE_SUSPENSION_MAX_REQUESTS (2) post-close requests per trading day in
+# total, failures included (each venue run is exactly one request).  A venue that failed after the
+# cap is reached is not retried; the regular 6-hourly runs remain the fallback.
+# State: the existing close-capture state store entry for the source (`record_close_capture`) and
+# the existing `publish_close_capture` status writer -- no separate ledger file.
+
+POST_CLOSE_SUSPENSION_SOURCE = "collector-tw-trading-suspension"
+POST_CLOSE_SUSPENSION_START = dtime(15, 0)
+POST_CLOSE_SUSPENSION_TWSE_START_DATE = "2024-01-01"
+POST_CLOSE_SUSPENSION_MAX_REQUESTS = 2
+POST_CLOSE_SUSPENSION_VENUES = ("TWSE", "TPEX")
+
+
+def post_close_suspension_collect_kwargs(venue: str, trade_date: str) -> dict[str, Any]:
+    """The exact request of the post-close capture for one venue (TWTAWU endDate = D; sprcHis year of D)."""
+    if venue == "TWSE":
+        return {"venues": ("TWSE",), "start_date": POST_CLOSE_SUSPENSION_TWSE_START_DATE, "end_date": trade_date}
+    if venue == "TPEX":
+        return {"venues": ("TPEX",), "years": (int(trade_date[:4]),)}
+    raise CollectorConfigError(f"unknown post-close suspension venue {venue!r}")
+
+
+def capture_post_close_suspension(
+    runner: CollectorRunner,
+    *,
+    now: datetime,
+    holidays: Iterable[str] = TW_EXCHANGE_HOLIDAYS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    after_requests: bool = False,
+) -> CloseCaptureResult:
+    """Fetch session D's official suspension lists once after the 15:00 Taipei publish rule."""
+    local = now.astimezone(TAIPEI)
+    trade_date = local.date().isoformat()
+    clock = dtime(local.hour, local.minute)
+    holiday_set = set(holidays)
+    if local.weekday() >= 5 or trade_date in holiday_set:
+        return CloseCaptureResult(trade_date, "not_trading_day")
+    if not POST_CLOSE_SUSPENSION_START <= clock < FINAL_TICK_GRACE_END:
+        return CloseCaptureResult(trade_date, "outside_window")
+    # Coverage rule unchanged: D is requested only once the existing publish rule names D.
+    if latest_published_trading_date(utc_iso(now), holidays=holiday_set) != trade_date:
+        return CloseCaptureResult(trade_date, "outside_window")
+
+    result = CloseCaptureResult(trade_date, "attempted")
+    snapshot = runner.state_store.close_capture_state(POST_CLOSE_SUSPENSION_SOURCE, trade_date)
+    snapshot.update(trade_date=trade_date)
+    snapshot.setdefault("attempt_count", 0)
+    snapshot.setdefault("first_failure_at", None)
+    venues = dict(snapshot.get("venues") or {})
+    changed = False
+    requested = after_requests
+    listing_exc_types = _listing_unavailable_types()
+    for venue in POST_CLOSE_SUSPENSION_VENUES:
+        key = f"{POST_CLOSE_SUSPENSION_SOURCE}:{venue}"
+        if venues.get(venue) == "captured":
+            result.sources[key] = "already_captured"
+            continue
+        if int(snapshot["attempt_count"]) >= POST_CLOSE_SUSPENSION_MAX_REQUESTS:
+            # Total daily cap reached (failures included); the 6-hourly runs stay the fallback.
+            result.sources[key] = "gave_up"
+            if venues.get(venue) != "gave_up":
+                venues[venue] = "gave_up"
+                changed = True
+            continue
+        run_id = f"postclose-{venue.lower()}-{trade_date}-{local.strftime('%H%M')}"
+        try:
+            policy = runner.config.get_source(POST_CLOSE_SUSPENSION_SOURCE)
+            if not policy.enabled:
+                raise SourceDisabledError(POST_CLOSE_SUSPENSION_SOURCE)
+            interval = float(policy.min_interval_seconds)
+            if requested and interval > 0:
+                sleep_fn(interval)
+            requested = True
+            # Counted and persisted before the request so a crash or unhandled exception can never exceed the cap.
+            snapshot["attempt_count"] = int(snapshot["attempt_count"]) + 1
+            snapshot["last_attempt_at"] = utc_iso(now)
+            snapshot["venues"] = dict(venues)
+            runner.state_store.record_close_capture(POST_CLOSE_SUSPENSION_SOURCE, snapshot)
+            changed = True
+            outcome = runner.run_source(
+                POST_CLOSE_SUSPENSION_SOURCE, run_id=run_id, started_at=now, finished_at=now,
+                collect_kwargs=post_close_suspension_collect_kwargs(venue, trade_date),
+            )
+        except SourceDisabledError:
+            result.sources[key] = "disabled"
+            continue
+        except (
+            SourcePausedError,
+            FetchAccessBlockedError,
+            FetchBackendUnavailableError,
+            CollectorConfigError,
+            *listing_exc_types,
+        ) as exc:
+            result.sources[key] = f"failed:{type(exc).__name__}"
+            changed = True
+        else:
+            if outcome.status == "complete":
+                result.sources[key] = "captured"
+                snapshot.setdefault("captured_run_ids", {})
+                snapshot["captured_run_ids"] = {**snapshot["captured_run_ids"], venue: run_id}
+            else:
+                result.sources[key] = f"retry:{outcome.bundle.manifest.get('reason') or outcome.status}"
+        venues[venue] = "captured" if result.sources[key] == "captured" else result.sources[key]
+        if result.sources[key] != "captured":
+            snapshot["first_failure_at"] = snapshot["first_failure_at"] or utc_iso(now)
+            snapshot["last_reason"] = result.sources[key]
+        # Persist after every request so the outcome survives a crash between venues.
+        snapshot["venues"] = dict(venues)
+        runner.state_store.record_close_capture(POST_CLOSE_SUSPENSION_SOURCE, snapshot)
+    if changed:
+        snapshot["venues"] = dict(venues)
+        done = all(v == "captured" for v in venues.values()) and len(venues) == len(POST_CLOSE_SUSPENSION_VENUES)
+        snapshot["state"] = "captured" if done else (
+            "gave_up" if int(snapshot["attempt_count"]) >= POST_CLOSE_SUSPENSION_MAX_REQUESTS else "retrying")
+        runner.state_store.record_close_capture(POST_CLOSE_SUSPENSION_SOURCE, snapshot)
+        # Reuse the existing close-capture status publication (no new writer).
+        runner.bundle_writer.publish_close_capture(now=utc_iso(now))
     return result

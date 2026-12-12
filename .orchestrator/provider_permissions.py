@@ -799,7 +799,7 @@ def _codex_auth_probe(
         "-C",
         str(ROOT),
         "-c",
-        'ask_for_approval="never"',
+        'approval_policy="never"',
         "-s",
         "read-only",
         "--skip-git-repo-check",

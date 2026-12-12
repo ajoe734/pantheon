@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+# acceptance-owner: RD-CASE-FILE-SEARCH-GRANT-20261208
+"""Read-only release probe: a natural research demand case file cites a non-test Search research excerpt.
+
+After the dev release that serves RD-CASE-FILE-SEARCH-GRANT-20261208 (and SEARCH-HYBRID-SEMANTIC-HNSW-INDEX-
+SCAN-20261208) the research demand case file (case-file-rd-*) reads Search with its own read-only principal.
+This probe passes when at least one research demand created after the cut-off cites a non-test
+``search_excerpt`` item.
+
+Existing read-only product read only: GET /bff/management/evidence?scope=cited (every page), whose
+``research_demand`` citations come from the recorded ``retrieval_influence.metadata.cited_item_ids`` of each
+demand. It never sends a Search query, never creates a demand and never reads a credential other than the viewer
+login exchange. The cut-off is FIXED_AFTER (the operator decision instant; research demand case files returned
+0 Search rows before it, so an earlier instant cannot produce a false pass); a valid ACCEPTANCE_RD_CASE_FILE_AFTER
+(ISO-8601) overrides it and an invalid one fails (exit 1). The report states the instant and its source.
+Output lists counts and reference ids only, never excerpt text, tokens or environment values.
+Exit 0 passed, 1 failed (a read failed, or an invalid override, or demands after the cut-off exist and none cites
+an excerpt), 77 skipped (BFF URL or
+viewer credential missing, or no research demand cites anything after the cut-off yet).
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
+FIXED_AFTER = "2026-12-08T13:00:00Z"
+NO_DEMAND = "no_natural_research_demand_citation_after_release"
+TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
+MAX_PAGES = 50
+PATH = "/bff/management/evidence?scope=cited&page_size=100"
+
+
+def _instant(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def _is_test(row):
+    blob = " ".join(str(row.get(k) or "") for k in ("id", "ref_id", "label", "source_id")).lower()
+    return any(marker in blob for marker in TEST_MARKERS)
+
+
+def _is_search_excerpt(row):
+    """Real cited_evidence row shape: ref_kind knowledge_object/evidence_item, source_owner search, and
+    ref_id/cited_as 'evidence:search_excerpt:<source_id>' (services/control-plane/bff/management_read_models/cited_evidence.py)."""
+    if row.get("source_owner") != "search" or row.get("ref_kind") not in {"knowledge_object", "evidence_item"}:
+        return False
+    names = [str(row.get("ref_id") or "")] + [str(x) for x in (row.get("cited_as") or [])]
+    return any(n.startswith("evidence:search_excerpt:") for n in names)
+
+
+def _pages(fetch):
+    token = None
+    for _ in range(MAX_PAGES):
+        body = fetch(PATH + ("&page_token=" + urllib.parse.quote(token, safe="") if token else ""))
+        data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+        if (data.get("summary") or {}).get("incomplete") and "research_demands" in (
+                (data.get("summary") or {}).get("sources_not_ok") or []):
+            raise RuntimeError("research_demands_source_not_ok")
+        yield from (r for r in data.get("items") or [] if isinstance(r, dict))
+        info = body.get("page_info") if isinstance(body.get("page_info"), dict) else {}
+        token = info.get("next_page_token")
+        if not token:
+            return
+    raise RuntimeError("pagination_exceeded")
+
+
+def run(fetch, after, source="constant"):
+    demands_after, cited = set(), {}
+    for row in _pages(fetch):
+        for by in row.get("cited_by") or []:
+            if not isinstance(by, dict) or by.get("entity_type") != "research_demand":
+                continue
+            when = _instant(by.get("time"))
+            if when is None or when <= after:
+                continue
+            demand = str(by.get("entity_ref") or "")
+            demands_after.add(demand)
+            if _is_search_excerpt(row) and not row.get("redacted") and not _is_test(row):
+                cited.setdefault(demand, set()).add(str(row.get("ref_id") or row.get("id") or "?"))
+    report = {"after": after.isoformat(), "after_source": source,
+              "research_demands_citing_after_release": len(demands_after),
+              "research_demands_citing_non_test_excerpt": len(cited),
+              "cited": [{"demand_id": d, "excerpt_ref_ids": sorted(ids)[:5], "excerpt_count": len(ids)}
+                        for d, ids in sorted(cited.items())[:20]]}
+    report["passed"] = bool(cited)
+    report["skipped"] = not demands_after
+    if report["skipped"]:
+        report["reason"] = NO_DEMAND
+    return report
+
+
+def _request(request):
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310 - operator-supplied BFF URL
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"http_{exc.code}") from None
+    except Exception as exc:  # never echo URLs or bodies
+        raise RuntimeError(f"request_failed:{type(exc).__name__}") from None
+
+
+def main() -> int:
+    missing = [name for name in REQUIRED if not os.environ.get(name, "").strip()]
+    if missing:
+        print("skipped: missing " + ", ".join(missing))
+        return 77
+    override = os.environ.get("ACCEPTANCE_RD_CASE_FILE_AFTER", "").strip()
+    after = _instant(override or FIXED_AFTER)
+    if after is None:
+        print("failed: ACCEPTANCE_RD_CASE_FILE_AFTER is not an ISO-8601 instant")
+        return 1
+    base = os.environ["ACCEPTANCE_BFF_URL"].rstrip("/")
+    try:
+        body = json.dumps({"grant_type": "client_credentials",
+                           "client_id": os.environ["ACCEPTANCE_VIEWER_CLIENT_ID"],
+                           "client_secret": os.environ["ACCEPTANCE_VIEWER_CLIENT_SECRET"]}).encode()
+        token = str(_request(urllib.request.Request(
+            base + "/bff/auth/dev-login", data=body, method="POST",
+            headers={"Content-Type": "application/json"})).get("access_token") or "")
+        if not token:
+            raise RuntimeError("no_access_token")
+        report = run(lambda path: _request(urllib.request.Request(
+            base + path, method="GET", headers={"Authorization": "Bearer " + token})), after,
+            "variable" if override else "constant")
+    except RuntimeError as exc:
+        print(f"failed: {exc}")
+        return 1
+    print(json.dumps(report, sort_keys=True))
+    if report["passed"]:
+        return 0
+    return 77 if report["skipped"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

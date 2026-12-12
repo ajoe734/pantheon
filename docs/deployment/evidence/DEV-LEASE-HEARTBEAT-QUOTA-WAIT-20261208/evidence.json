@@ -1,0 +1,150 @@
+{
+  "task_id": "DEV-LEASE-HEARTBEAT-QUOTA-WAIT-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "problem_register": "docs/operations/problem-register.md RC1 WP1.3 transient GitHub API row (line 552, Root 47959867093 2026-12-08 instance)",
+  "delivery_state": "source_ready_for_review",
+  "incident_reference": {
+    "run_id": 47959867093,
+    "detected_at": "2026-12-08T01:35:37Z",
+    "admitted_at": "2026-12-08T01:13:12Z",
+    "admitted_remaining_quota": 2270,
+    "quota_floor": 1500,
+    "reset_at": "2026-12-08T01:47:03Z",
+    "root_cause": "During the dev image build the shared ajoe734 core REST quota reached 0 with the reset ~12 minutes away. Heartbeat renewals kept writing expiresAt = now + 300s even after remaining dropped below 1500, and heartbeat_loop capped rate_limited retries to the 120s freshness window, so at 01:35:37Z the heartbeat reported lost (reason=rate_limited) and run_with_dev_environment_lease.sh terminated the deploy (exit 75, dev_remote_guarded_exec.py exit 143) before any switch."
+  },
+  "immutable_controller": {
+    "commit_sha": "09955f592202d0896ccc982fd76862184ee16859",
+    "cli_path": "scripts/dev_environment_lease.py",
+    "cli_sha256": "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1",
+    "wrapper_path": "scripts/run_with_dev_environment_lease.sh",
+    "wrapper_sha256": "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9",
+    "previous_commit_sha": "a4b0cdca261b714c386341534b07fc43badd1a7e",
+    "previous_cli_sha256": "d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac",
+    "previous_wrapper_sha256": "6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2",
+    "pinned_in": [
+      ".github/workflows/nonprod-deploy.yml",
+      ".github/workflows/agora-hosted-acceptance.yml",
+      ".github/workflows/dev-finmind-broker-backfill.yml",
+      ".github/workflows/dev-tw-market-refresh.yml",
+      ".github/workflows/persona-owner-contract.yml",
+      "scripts/compensate_cross_repo_release.sh",
+      "scripts/test_dev_environment_lease_deploy_contract.py",
+      "scripts/test_dev_finmind_broker_backfill_workflow.py",
+      "scripts/test_nonprod_dev_artifact_workflow.py",
+      "scripts/test_dev_tw_market_refresh_workflow.py",
+      "scripts/test_dev_paper_diagnostics_failure_path.py"
+    ],
+    "scope_note": ".github/workflows/persona-owner-contract.yml and scripts/test_dev_paper_diagnostics_failure_path.py carry mechanical CONTROLLER_SHA pin updates only (no logic changes) because test_dev_environment_lease_deploy_contract.py asserts persona-owner-contract.yml fetches CONTROLLER_SHA and test_dev_paper_diagnostics_failure_path.py checks out PINNED_LEASE_CONTROLLER_SHA for compensate_cross_repo_release.sh; historical evidence files under docs/deployment/evidence/ were not rewritten.",
+    "integration_constraint": "Merge with MERGE (not squash) so commit 09955f592202d0896ccc982fd76862184ee16859 stays reachable; workflows fetch this exact commit and verify both sha256 checksums."
+  },
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_lease_json_fields": 0,
+    "lease_file_writes_per_renewal": 1,
+    "new_tokens_credentials_platforms_dispatchers_or_gates": 0,
+    "extended_lease_max_hold_on_midrun_death_seconds": 3600,
+    "extended_lease_hold_detail": "Unchanged 3600s max TTL cap; low-quota renewal sets expiresAt to min(reset + 120s, now + 3600s) using existing fields only. Transient per-check quota-wait handoff file under the private lease dir is unlinked immediately after read and on guard cleanup."
+  },
+  "acceptance": {
+    "AC1": {
+      "status": "verified_locally",
+      "summary": "Reproduced Root 47959867093 unextended 12-minute primary quota 403 loss (heartbeat exit 75 reason=rate_limited, guard exit 75 before any switch) and verified the fixed low-quota extension + wait path.",
+      "tests": [
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_root_47959867093_unextended_primary_403_12min_reset_still_fails_closed",
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_root_47959867093_low_quota_renewal_then_12min_primary_403_waits_and_renews_after_reset",
+        "scripts/test_dev_environment_lease_guard.py::test_root_47959867093_guard_ends_deploy_when_unextended_heartbeat_hits_12min_quota_403"
+      ]
+    },
+    "AC2": {
+      "status": "verified_locally",
+      "summary": "GitHubClient.get_content and put_content parse x-ratelimit-remaining and x-ratelimit-reset from their own responses; when remaining < PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA (default 1500), renewal writes expiresAt to max(now + ttl_seconds, min(reset + 120s, now + 3600s)) in the same single PUT with zero new lease fields.",
+      "tests": [
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_renewal_reads_http_headers_extends_expires_at_below_floor_and_caps_at_3600s"
+      ]
+    },
+    "AC3": {
+      "status": "verified_locally",
+      "summary": "On primary quota 403, heartbeat-loop and wrapper remote verify wait for reset only while server now and scheduled wakeup stay strictly earlier than verified expiresAt minus 30s safety margin (PRIMARY_QUOTA_WAIT_SAFETY_MARGIN_SECONDS = 30.0); periodic wrapper verify defers via exit 76 so the guarded process group (and dev_remote_watchdog.py 120s silence_kill) is not starved by a long SIGSTOP while heartbeat_is_healthy continues polling every 0.5s; after reset, ownership is proved with a fresh authoritative GET and fresh CAS renewal before the Root continues.",
+      "tests": [
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_root_47959867093_low_quota_renewal_then_12min_primary_403_waits_and_renews_after_reset",
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_primary_403_on_renewal_put_waits_inside_verified_expires_at_and_renews_with_fresh_cas",
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_verify_waits_for_primary_quota_403_within_verified_expires_at_and_renews_with_fresh_cas",
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_verify_reuses_fresh_heartbeat_renewal_after_primary_quota_403_without_duplicate_put",
+        "scripts/test_dev_environment_lease_guard.py::test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_at_without_starving_command"
+      ]
+    },
+    "AC4": {
+      "status": "verified_locally",
+      "summary": "Mutual exclusion unchanged: acquire and stale takeover treat any lease with expiresAt > now as busy even when heartbeatAt is stale; heartbeat never certifies freshness beyond verified expiresAt; foreign replacement after reset immediately raises LeaseLost / exits 75 with zero PUTs.",
+      "tests": [
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_mutual_exclusion_acquire_treats_extended_expires_at_as_busy_despite_stale_heartbeat",
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_primary_quota_403_wait_fails_closed_when_foreign_holder_took_lease_after_reset",
+        "scripts/test_dev_environment_lease_guard.py::test_guard_fails_closed_after_primary_quota_403_when_foreign_owner_replaces_lease"
+      ]
+    },
+    "AC5": {
+      "status": "verified_locally",
+      "summary": "Resets beyond verified expiresAt or inside the 30s safety margin, secondary rate limits (429 / Retry-After), plain 401/403 without rate-limit evidence, and primary 403 without authoritative Date keep current fail-closed behavior.",
+      "tests": [
+        "scripts/test_dev_environment_lease.py::HeartbeatQuotaWaitTests::test_negative_cases_keep_current_fail_closed_behavior",
+        "scripts/test_dev_environment_lease_guard.py::test_guard_fails_closed_on_secondary_429_and_plain_403_even_with_extended_expires_at"
+      ]
+    },
+    "AC6": {
+      "status": "verified_locally",
+      "summary": "Each primary quota wait emits one flushed JSON line to stderr with phase, rateLimitResetAt, waitSeconds, and verifiedExpiresAt; nonprod-deploy.yml forwards PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA to heartbeat-loop and prints LEASE_HEARTBEAT_LOG in lease_cleanup so wait lines appear in the Root log on success; docs/deployment/nonprod-ci-cd.md documents the extended lease hold duration (up to reset + 120s, at most 3600s) after mid-run Root death.",
+      "tests": [
+        "scripts/test_dev_environment_lease_deploy_contract.py::test_heartbeat_forwards_quota_floor_and_cleanup_surfaces_heartbeat_log"
+      ]
+    },
+    "AC7": {
+      "status": "verified_locally",
+      "summary": "All controller commit and sha256 pins updated in one change across every live workflow, script, and contract test; zero stale pins remain outside docs/; historical evidence files untouched.",
+      "tests": [
+        "scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files",
+        "scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller",
+        "scripts/test_dev_finmind_broker_backfill_workflow.py::test_workflow_uses_pinned_direct_ssh_and_dev_environment_lease",
+        "scripts/test_nonprod_dev_artifact_workflow.py::test_baseline_is_guarded_and_uploaded_before_candidate_mutation"
+      ]
+    },
+    "AC8": {
+      "status": "verified_locally",
+      "summary": "All positive/negative tests and existing lease, guard, deploy-contract, workflow-pin, rate-limit compensation, and paper-diagnostics compensation fixture suites pass; no new credential, platform, dispatcher, blocking gate, or persistent writer.",
+      "verification_summary": "686 passed, 79 subtests passed (exit 0) across 7 suites + 8 passed (exit 0) on test_dev_paper_diagnostics_failure_path compensation/lease fixtures"
+    },
+    "AC9": {
+      "status": "pending_hosted_event",
+      "summary": "Read-only hosted acceptance waits for the next genuine dev Root that encounters a primary quota 403 inside its verified expiresAt after merge/deploy; register row stays open until observed."
+    }
+  },
+  "verification": {
+    "commands": [
+      {
+        "command": "bash -n scripts/run_with_dev_environment_lease.sh scripts/compensate_cross_repo_release.sh",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 -m py_compile scripts/dev_environment_lease.py",
+        "exit_code": 0
+      },
+      {
+        "command": "yaml.safe_load on all 5 edited workflows (.github/workflows/nonprod-deploy.yml, agora-hosted-acceptance.yml, dev-finmind-broker-backfill.yml, dev-tw-market-refresh.yml, persona-owner-contract.yml)",
+        "exit_code": 0,
+        "result": "ALL 5 WORKFLOWS VALID YAML"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q scripts/test_dev_environment_lease.py scripts/test_dev_environment_lease_guard.py scripts/test_dev_environment_lease_deploy_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_dev_finmind_broker_backfill_workflow.py scripts/test_dev_tw_market_refresh_workflow.py scripts/test_compensate_cross_repo_release_rate_limit.py",
+        "exit_code": 0,
+        "result": "686 passed, 79 subtests passed in 258.31s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q scripts/test_dev_paper_diagnostics_failure_path.py -k 'compensation or lease'",
+        "exit_code": 0,
+        "result": "8 passed, 20 deselected in 22.67s"
+      }
+    ],
+    "local_host_notes": "scripts/dev_remote_guarded_exec.py was not modified; local execution of scripts/test_dev_remote_guarded_exec.py hits the pre-existing host umask 0002 check at dev_remote_guarded_exec.py:76 (same as documented in DEV-LEASE-INITIAL-VISIBILITY-MISSING-20261126/evidence.json) and is verified by CI under standard 0022 permissions."
+  },
+  "residual_findings": []
+}

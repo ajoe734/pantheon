@@ -1,0 +1,105 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://pantheon/agora/widget_spec/v2_1",
+  "title": "WidgetSpecV2_1",
+  "description": "Registry-pinned WidgetSpec 2.1 with render_mode (builtin|chart_spec|plugin), ChartSpec 2.0 and dependency pins.",
+  "type": "object",
+  "required": ["spec_version", "widget_id", "widget_type", "title", "data_source_id", "query", "interactions", "sensitivity", "can_export", "registry_version", "registry_checksum", "render_mode", "dependency_pins", "version", "created_at"],
+  "properties": {
+    "spec_version": {"type": "string", "const": "2.1"},
+    "widget_id": {"type": "string", "minLength": 1},
+    "widget_type": {"type": "string", "minLength": 1},
+    "title": {"type": "string", "minLength": 1},
+    "description": {"type": "string"},
+    "why_this_widget": {"type": "string"},
+    "data_source_id": {"type": "string", "minLength": 1},
+    "query": {
+      "type": "object",
+      "required": ["filters"],
+      "properties": {
+        "filters": {"type": "object", "additionalProperties": true},
+        "sort": {"type": "object", "additionalProperties": {"enum": ["asc", "desc"]}},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "window": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "registry_version": {"enum": ["widget_registry.v1", "widget_registry.v2"]},
+    "registry_checksum": {"$ref": "#/definitions/sha256"},
+    "render_mode": {"enum": ["builtin", "chart_spec", "plugin"]},
+    "chart_spec": {"$ref": "chart_spec_v2.schema.json"},
+    "renderer_adapter": {"enum": ["echarts", "recharts", "builtin", "vega_lite"]},
+    "plugin": {"$ref": "#/definitions/plugin_pin_with_config"},
+    "dependency_pins": {
+      "type": "object",
+      "required": ["registry"],
+      "properties": {
+        "registry": {
+          "type": "object",
+          "required": ["version", "checksum"],
+          "properties": {
+            "version": {"enum": ["widget_registry.v1", "widget_registry.v2"]},
+            "checksum": {"$ref": "#/definitions/sha256"}
+          },
+          "additionalProperties": false
+        },
+        "plugin": {"$ref": "#/definitions/plugin_pin"},
+        "vega": {
+          "type": "object",
+          "required": ["vega_lite", "vega", "vega_interpreter"],
+          "properties": {
+            "vega_lite": {"type": "string", "minLength": 1},
+            "vega": {"type": "string", "minLength": 1},
+            "vega_interpreter": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "interactions": {"type": "array", "maxItems": 16, "items": {"$ref": "chart_spec_v2.schema.json#/definitions/interaction"}},
+    "sensitivity": {"enum": ["public_market", "user_private", "broker_sensitive", "restricted"]},
+    "can_export": {"type": "boolean"},
+    "layout_constraints": {
+      "type": "object",
+      "properties": {
+        "min_w": {"type": "integer", "minimum": 1},
+        "min_h": {"type": "integer", "minimum": 1},
+        "max_w": {"type": "integer", "minimum": 1},
+        "max_h": {"type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "version": {"type": "integer", "minimum": 1},
+    "content_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "created_at": {"type": "string", "format": "date-time"},
+    "updated_at": {"type": "string", "format": "date-time"}
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "plugin_pin": {
+      "type": "object",
+      "required": ["plugin_id", "plugin_version", "artifact_digest", "host_api_version"],
+      "properties": {
+        "plugin_id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"},
+        "plugin_version": {"type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]+)?$"},
+        "artifact_digest": {"$ref": "#/definitions/sha256"},
+        "host_api_version": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
+    "plugin_pin_with_config": {
+      "type": "object",
+      "required": ["plugin_id", "plugin_version", "artifact_digest", "host_api_version", "config"],
+      "properties": {
+        "plugin_id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"},
+        "plugin_version": {"type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]+)?$"},
+        "artifact_digest": {"$ref": "#/definitions/sha256"},
+        "host_api_version": {"type": "string", "minLength": 1},
+        "config": {"type": "object"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

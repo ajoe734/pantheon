@@ -1,0 +1,34 @@
+{
+  "task_id": "PAPER-DECISION-ID-SAME-BAR-SCREENED-20261210",
+  "delivery_state": "merged-pending; not deployed, not accepted",
+  "change": {
+    "file": "services/execution/lean_runtime/paper_signal_producer.py",
+    "summary": "decision_key no longer contains candidate_pool_digest (screened single binding). For a portfolio binding member_candidate_pool_digests is always the constant empty mapping, which is the exact value unscreened portfolio bindings already hash today. Digests stay in decision metadata (candidate_pool_digest, member_candidate_pool_digests, candidate_pool_snapshot) and in the stored candidate-pool-<binding>-<digest> snapshot records."
+  },
+  "why_digests_were_in_the_key": "They tied a decision to the exact pool that screened it, so a changed pool would not be mistaken for the same decision. The pool snapshot digest hashes source_refs, which include daily_bars@sha256 of the day manifest content digests, so any manifest rewrite of an unchanged bar (06:40Z refresh then 23:34Z official write, or a history correction) changed the digest, hence decision_id and signal_id, hence a new index slot, a new pending record and a second settlement/enqueue.",
+  "changed_pool_same_bar_now": "A pool that changes on the same admitted bar (symbol, reconcile instrument, model) is the same decision: the first parked/admitted decision wins, later polls are deduplicated by decision_id/signal_id (is_signal_already_admitted and the existing index slot). The pool actually used is recorded in that decision's metadata; later snapshots are still stored under their own digest key but create no second decision.",
+  "tests": {
+    "new_file": "services/execution/lean_runtime/test_paper_decision_identity_same_bar.py",
+    "fail_on_old_code_pass_on_new": [
+      "test_screened_decision_id_ignores_daily_bars_manifest_rewrite[single|portfolio]",
+      "test_rewrite_between_polls_gives_one_slot_one_pending_one_enqueue[single|portfolio] (real InMemoryPendingSignalStore, real candidate pool code, recorded market fixture, rewritten source_refs; asserts one index slot, one pending record, one enqueue; before the change the second poll parked slot 1 and enqueued again)",
+      "test_grading_lookup_reproduces_earlier_screened_portfolio_decisions"
+    ],
+    "kept_passing": [
+      "test_new_bar_date_is_a_new_decision",
+      "test_unscreened_ids_are_unchanged_fixed_inputs (fixed ids captured from the code before the change: single dec-rb-daily-1a4fb3f34cba1f98291be644; unscreened portfolio 2330.TW dec-rb-screen-recorded-9ad55b41072e229d26081ebb, 2317.TW dec-rb-screen-recorded-38b2fee43da7f5463077f63f; separate symbols keep separate ids)"
+    ],
+    "no_existing_test_changed": true
+  },
+  "grading_lookup": {
+    "mechanism": "decision_id_for_bar(bar) rebuilds an earlier bar's id from today's decision_key with bar replaced.",
+    "screened_single_binding": "Grading input is None for screened single bindings (expression grading is only wired when not screened), so decision_id_for_bar is not used for them before or after.",
+    "portfolio_with_screened_member_before": "Today's member_candidate_pool_digests was in the key, so the rebuilt earlier-bar id never matched the earlier decision (different pool digest each day): earlier decisions were not found for grading.",
+    "portfolio_with_screened_member_after": "Matches earlier decisions; covered by test_grading_lookup_reproduces_earlier_screened_portfolio_decisions.",
+    "unscreened": "Unchanged."
+  },
+  "no_migration": "Hosted read (2026-12-10 22:00Z, per task brief): the three deciding bindings carry no candidate_pool_digest and empty member_candidate_pool_digests; all 71 index entries 2026-11-25..2026-12-10 are slot 0. Code: screened ids exist only when view/portfolio result carries a pool digest, and no screened binding has decided on hosted, so no screened parked or admitted record exists to orphan. Unscreened ids are byte-identical (fixed-id test). No path found that requires migration.",
+  "runtime_budget": "No new writer, job, or key family. Decision records per binding per symbol per bar are at most one (previously unbounded by manifest rewrites for screened bindings, 2 per day expected with refresh+official write); growth per day does not increase; cleanup unchanged.",
+  "hosted_acceptance": "Coordinator, after a release containing this task and once a screened binding is deciding: after the next same-date daily_bars rewrite the decision day still has one index slot per symbol. Until then report deployed only.",
+  "residual_findings": []
+}

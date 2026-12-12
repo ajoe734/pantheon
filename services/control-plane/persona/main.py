@@ -804,6 +804,26 @@ def _pool_call(fn):
         raise HTTPException(status_code=exc.status_code, detail=reason or str(exc)) from exc
 
 
+@app.get("/api/personas/{persona_id}/instruments")
+def get_persona_instruments(
+    persona_id: str,
+    tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+    authorization: str | None = Header(default=None),
+):
+    """Narrow read of the persona's watched instruments for case-file composers.
+
+    Returns only the persona id and ``metadata.traits.instruments``; the full persona record stays
+    closed to ``persona_pool_reader`` (GET /api/personas/{persona_id} is unchanged).
+    """
+    _, admitted = _pool_scope(persona_id, authorization, tenant_id, write=False, pool_get=True)
+    raw = getattr(getattr(PERSONA_OWNER_API.state, "persona_owner", None), "_records", None) or {}
+    meta = (raw.get(persona_id) or {}).get("metadata")
+    traits = meta.get("traits") if isinstance(meta, dict) else None
+    items = traits.get("instruments") if isinstance(traits, dict) else None
+    instruments = [str(i).strip() for i in items if str(i).strip()] if isinstance(items, list) else []
+    return {"persona_id": persona_id, "instruments": instruments}
+
+
 @app.get("/api/personas/{persona_id}/strategy-pool")
 def get_strategy_pool(
     persona_id: str,

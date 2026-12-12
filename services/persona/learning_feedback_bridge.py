@@ -10,8 +10,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
+from urllib.parse import quote
 
 from services.runtime_auth import resolve_runtime_manager_auth
+from services.service_token_file import configured_service_token
+
+
+class BindingOwnerResolutionError(ValueError):
+    """Fail-closed error when a persona_capital_binding_id owner cannot be resolved."""
 
 
 def _memory_headers() -> Dict[str, str]:
@@ -21,6 +27,129 @@ def _memory_headers() -> Dict[str, str]:
         default_token="",
     ).headers()}
 
+
+def _resolve_capital_token() -> str:
+    for variable in (
+        "PANTHEON_CAPITAL_AUTH_TOKEN",
+        "DEPLOYMENT_CAPITAL_SERVICE_TOKEN",
+        "AUTO_CONSUMER_CAPITAL_TOKEN",
+    ):
+        try:
+            token = configured_service_token(variable)
+        except RuntimeError as exc:
+            raise BindingOwnerResolutionError(f"{variable} credential unavailable: {exc}") from exc
+        if token:
+            return token
+    return ""
+
+
+def _capital_headers(*, tenant_id: str = "") -> Dict[str, str]:
+    token = _resolve_capital_token()
+    if not token:
+        raise BindingOwnerResolutionError(
+            "Capital binding reader credential unavailable "
+            "(PANTHEON_CAPITAL_AUTH_TOKEN / DEPLOYMENT_CAPITAL_SERVICE_TOKEN / AUTO_CONSUMER_CAPITAL_TOKEN)"
+        )
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    clean_tenant = str(tenant_id or "").strip()
+    if clean_tenant:
+        headers["X-Tenant-Id"] = clean_tenant
+    return headers
+
+
+def resolve_persona_owner_for_binding(
+    binding_id: str,
+    *,
+    capital_api_url: str,
+    tenant_id: str = "",
+    capital_pool_id: str = "",
+    expected_persona_id: str = "",
+    cache: Optional[Dict[tuple[str, str], Mapping[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Resolve the real Persona owner of persona_capital_binding_id from Capital.
+
+    Calls the existing Capital binding owner route ``GET /api/bindings/{binding_id}``.
+    Never derives a persona_id by stripping ``pcb-`` or other identifier prefixes.
+    Fails closed on missing credentials, transport/HTTP errors, malformed payloads,
+    or mismatched binding, tenant, capital pool, or claimed persona.
+    """
+    binding_key = str(binding_id or "").strip()
+    if not binding_key:
+        raise BindingOwnerResolutionError("persona_capital_binding_id is required")
+    base_url = str(capital_api_url or "").strip().rstrip("/")
+    if not base_url:
+        raise BindingOwnerResolutionError("Capital API URL is required for binding owner resolution")
+
+    expected_tenant = str(tenant_id or "").strip()
+    expected_pool = str(capital_pool_id or "").strip()
+    claimed_persona = str(expected_persona_id or "").strip()
+    cache_key = (expected_tenant, binding_key)
+
+    row: Optional[Mapping[str, Any]] = cache.get(cache_key) if cache is not None else None
+    if row is None:
+        headers = _capital_headers(tenant_id=expected_tenant)
+        url = f"{base_url}/api/bindings/{quote(binding_key, safe='')}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise BindingOwnerResolutionError(
+                f"Capital binding owner lookup failed for {binding_key!r}: {exc}"
+            ) from exc
+        if not isinstance(parsed, Mapping):
+            raise BindingOwnerResolutionError(
+                f"Capital binding owner returned malformed payload for {binding_key!r}"
+            )
+        actual_binding_id = str(parsed.get("binding_id") or "").strip()
+        if actual_binding_id != binding_key:
+            raise BindingOwnerResolutionError(
+                f"Capital binding key mismatch: expected {binding_key!r}, got {actual_binding_id!r}"
+            )
+        actual_tenant_id = str(parsed.get("tenant_id") or "").strip()
+        if not actual_tenant_id:
+            raise BindingOwnerResolutionError(
+                f"Capital binding {binding_key!r} has no non-empty tenant_id"
+            )
+        if expected_tenant and actual_tenant_id != expected_tenant:
+            raise BindingOwnerResolutionError(
+                f"Capital binding tenant mismatch for {binding_key!r}: "
+                f"expected {expected_tenant!r}, got {actual_tenant_id!r}"
+            )
+        resolved_persona_id = str(parsed.get("persona_id") or "").strip()
+        if not resolved_persona_id:
+            raise BindingOwnerResolutionError(
+                f"Capital binding {binding_key!r} has no non-empty persona_id"
+            )
+        row = parsed
+        if cache is not None:
+            cache[cache_key] = row
+
+    actual_binding_id = str(row.get("binding_id") or "").strip()
+    actual_tenant_id = str(row.get("tenant_id") or "").strip()
+    actual_pool_id = str(row.get("capital_pool_id") or "").strip()
+    resolved_persona_id = str(row.get("persona_id") or "").strip()
+
+    if expected_pool and actual_pool_id != expected_pool:
+        raise BindingOwnerResolutionError(
+            f"Capital binding pool mismatch for {binding_key!r}: "
+            f"expected {expected_pool!r}, got {actual_pool_id!r}"
+        )
+    if claimed_persona and claimed_persona != resolved_persona_id:
+        raise BindingOwnerResolutionError(
+            f"Capital binding persona mismatch for {binding_key!r}: "
+            f"claimed {claimed_persona!r}, owner is {resolved_persona_id!r}"
+        )
+    return {
+        "binding_id": actual_binding_id,
+        "persona_id": resolved_persona_id,
+        "tenant_id": actual_tenant_id,
+        "capital_pool_id": actual_pool_id,
+    }
+
 # Setup logs
 log = logging.getLogger("learning-feedback-bridge")
 if not log.handlers:
@@ -28,24 +157,6 @@ if not log.handlers:
     handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s [%(name)s]: %(message)s"))
     log.addHandler(handler)
     log.setLevel(logging.INFO)
-
-
-def parse_persona_id_from_pcb(pcb_id: str) -> str:
-    """Extract persona_id from persona_capital_binding_id or similar strings.
-    e.g. pcb-persona-crypto-paper -> persona-crypto
-         pcb-usability-persona-crypto -> persona-crypto
-         pcb-persona-crypto -> persona-crypto
-    """
-    if not pcb_id:
-        return ""
-    s = str(pcb_id).strip()
-    if s.startswith("pcb-usability-"):
-        s = s[len("pcb-usability-"):]
-    elif s.startswith("pcb-"):
-        s = s[len("pcb-"):]
-    if s.endswith("-paper"):
-        s = s[:-len("-paper")]
-    return s
 
 
 def load_local_decisions(storage_path: Path) -> List[Dict[str, Any]]:
@@ -87,6 +198,7 @@ def run_learning_feedback_bridge(
     evolution_api_url: Optional[str] = None,
     postmortems_api_url: Optional[str] = None,
     memory_api_url: Optional[str] = None,
+    capital_api_url: Optional[str] = None,
     decisions_store_path: Optional[Path] = None,
     incidents_store_path: Optional[Path] = None,
     persona_store: Optional[Any] = None,
@@ -101,6 +213,14 @@ def run_learning_feedback_bridge(
     evo_url = (evolution_api_url or os.getenv("EVOLUTION_API_URL", "http://localhost:8093")).strip().rstrip("/")
     pm_url = (postmortems_api_url or os.getenv("POSTMORTEMS_API_URL", "http://localhost:8091")).strip().rstrip("/")
     mem_url = (memory_api_url or os.getenv("MEMORY_API_URL", "http://localhost:8086")).strip().rstrip("/")
+    cap_url = (
+        capital_api_url
+        or os.getenv("CAPITAL_API_URL")
+        or os.getenv("PANTHEON_CAPITAL_API_URL")
+        or os.getenv("AUTO_CONSUMER_CAPITAL_URL")
+        or "http://localhost:8092"
+    ).strip().rstrip("/")
+    binding_cache: Dict[tuple[str, str], Mapping[str, Any]] = {}
 
     evo_dir = os.getenv("EVOLUTION_DATA_DIR", "/tmp/pantheon/evolution")
     inc_dir = os.getenv("INCIDENT_DATA_DIR", "/tmp/pantheon/incident")
@@ -180,15 +300,36 @@ def run_learning_feedback_bridge(
     # 4. Process Decisions → write feedback to memory plane
     for d in executed_decisions:
         decision_id = d["decision_id"]
-        persona_id = d.get("persona_id") or parse_persona_id_from_pcb(d.get("persona_capital_binding_id") or "")
-        if not persona_id:
+        tenant_id = str(d.get("tenant_id") or os.getenv("EVOLUTION_DEFAULT_TENANT_ID") or "").strip()
+        pcb_id = str(d.get("persona_capital_binding_id") or "").strip()
+        claimed_persona_id = str(d.get("persona_id") or "").strip()
+        if claimed_persona_id and not pcb_id:
+            persona_id = claimed_persona_id
+        elif pcb_id:
+            try:
+                resolved = resolve_persona_owner_for_binding(
+                    pcb_id,
+                    capital_api_url=cap_url,
+                    tenant_id=tenant_id,
+                    capital_pool_id=str(d.get("capital_pool_id") or "").strip(),
+                    expected_persona_id=claimed_persona_id,
+                    cache=binding_cache,
+                )
+            except BindingOwnerResolutionError as exc:
+                msg = f"Decision {decision_id} binding owner resolution failed: {exc}"
+                report["errors"].append(msg)
+                log.warning("%s", msg)
+                continue
+            persona_id = resolved["persona_id"]
+            tenant_id = resolved["tenant_id"]
+        else:
             report["errors"].append(f"Decision {decision_id} has no persona attribution")
-            log.warning("Decision %s has no persona_id or valid PCB; skipping", decision_id)
+            log.warning("Decision %s has no persona_id or persona_capital_binding_id; skipping", decision_id)
             continue
-        
+
         exec_res = d["execution_result"]
         outcome = exec_res["outcome_summary"]
-        
+
         payload = {
             "source_event_type": "evolution_decision_approved",
             "source_event_id": decision_id,
@@ -196,7 +337,7 @@ def run_learning_feedback_bridge(
             "sponsor_persona_id": persona_id,
             "contributing_persona_ids": [persona_id],
             "summary": f"Executed evolution decision: {outcome}",
-            "tenant_id": d.get("tenant_id") or os.getenv("EVOLUTION_DEFAULT_TENANT_ID"),
+            "tenant_id": tenant_id or None,
             "runtime_telemetry_evidence": [
                 {
                     "type": "evolution_decision",
@@ -249,12 +390,33 @@ def run_learning_feedback_bridge(
         if str(pm.get("status") or "").lower() != "published":
             continue
         pm_id = pm["postmortem_id"]
-        persona_id = pm.get("persona_id") or parse_persona_id_from_pcb(pm.get("persona_capital_binding_id") or "")
-        if not persona_id:
+        tenant_id = str(pm.get("tenant_id") or os.getenv("EVOLUTION_DEFAULT_TENANT_ID") or "").strip()
+        pcb_id = str(pm.get("persona_capital_binding_id") or "").strip()
+        claimed_persona_id = str(pm.get("persona_id") or "").strip()
+        if pcb_id:
+            try:
+                resolved = resolve_persona_owner_for_binding(
+                    pcb_id,
+                    capital_api_url=cap_url,
+                    tenant_id=tenant_id,
+                    capital_pool_id=str(pm.get("capital_pool_id") or "").strip(),
+                    expected_persona_id=claimed_persona_id,
+                    cache=binding_cache,
+                )
+            except BindingOwnerResolutionError as exc:
+                msg = f"Postmortem {pm_id} binding owner resolution failed: {exc}"
+                report["errors"].append(msg)
+                log.warning("%s", msg)
+                continue
+            persona_id = resolved["persona_id"]
+            tenant_id = resolved["tenant_id"]
+        elif claimed_persona_id:
+            persona_id = claimed_persona_id
+        else:
             report["errors"].append(f"Postmortem {pm_id} has no persona attribution")
-            log.warning("Postmortem %s has no valid persona_capital_binding_id; skipping", pm_id)
+            log.warning("Postmortem %s has no persona_id or persona_capital_binding_id; skipping", pm_id)
             continue
-        
+
         root_cause = str(pm.get("root_cause") or pm.get("title") or "").strip()
         if not root_cause:
             report["errors"].append(f"Postmortem {pm_id} has no published findings")
@@ -266,7 +428,7 @@ def run_learning_feedback_bridge(
             "sponsor_persona_id": persona_id,
             "contributing_persona_ids": [persona_id],
             "summary": f"Published postmortem: {root_cause}",
-            "tenant_id": pm.get("tenant_id") or os.getenv("EVOLUTION_DEFAULT_TENANT_ID"),
+            "tenant_id": tenant_id or None,
             "runtime_telemetry_evidence": [
                 {
                     "type": "postmortem",

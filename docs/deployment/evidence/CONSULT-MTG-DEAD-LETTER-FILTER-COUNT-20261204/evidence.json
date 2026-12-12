@@ -1,0 +1,68 @@
+{
+  "task_id": "CONSULT-MTG-DEAD-LETTER-FILTER-COUNT-20261204",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "delivery_state": "source_ready_for_review",
+  "parent_task": "CONSULT-MTG-DEAD-LETTER-ANY-ROUND-20261202",
+  "problem_register_ref": "docs/operations/problem-register.md (RC6 row 965)",
+  "base_ref": "origin/dev",
+  "base_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
+  "recorded_hosted_readback": {
+    "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/hosted-47274656383/original-card-candidate-1191/288917a1-scoped-owner-status-rows.json",
+    "bff_sha": "0f3c8acc0115b93596de5f14e6fa1817aa5e8ed5",
+    "observed_at": "2026-12-04T07:11:37.328938+00:00",
+    "observed_defect": "status=upcoming&type=MT-2 reported owner_excluded=2 while include_failed=true returned 1 row (mtg-4aa14e1dff8715bf, MT-2 round 1 in_round dead_letter); status=upcoming&type=MT-6 reported owner_excluded=2 while include_failed=true returned 0 rows; active MT-1 dead_letter mtg-7087ea03a30a391a (round 0 convened) and completed MT-1 raw dead_letter mtg-ce73f5966e7f23be (round 2 closed) were present in the same tenant."
+  },
+  "root_cause_and_fix": {
+    "file": "services/consultation/meetings.py",
+    "function": "list_meetings_view",
+    "summary": "Apply meeting_type and persona_id filters before status/dead-letter filtering so summary.dead_letter_count counts only active execution_failed meetings actually omitted by the owner within the request's tenant, meeting_type/alias, and persona_id (chair/convenor/participant) filters across the full filtered set before sort and pagination.",
+    "runtime_budget": "Projection-only reorder in list_meetings_view. Preserves one caller-tenant workflow_state.list_items(tenant_id=...) call per list. No additional service calls, endpoints, tables, queues, caches, writers, or recurring jobs.",
+    "not_changed": "get_meeting_detail_view, _effective_status, BFF response shape and open_count semantics, execute-plans #1191 UI display scope."
+  },
+  "acceptance": {
+    "1_scoped_counts_and_shapes": "Extended services/consultation/tests/test_persona_meetings.py with test_dead_letter_count_respects_type_alias_and_persona_filters and test_dead_letter_count_paginated_request_counts_full_filtered_set using the recorded hosted shapes (mtg-7087ea03a30a391a MT-1 round 0 convened dead_letter, mtg-4aa14e1dff8715bf MT-2 round 1 in_round dead_letter, mtg-ce73f5966e7f23be MT-1 round 2 closed raw dead_letter, plus redriven MT-2, active MT-1, closed MT-2, other-tenant dead_letter, and distinct personas). Verified unfiltered upcoming=2, MT-2=1, MT-1=1, MT-6=0, catalogue aliases, chair/convenor/participant/shared/unrelated persona filters, combined type+persona, redriven and closed/completed/history=0, include_failed=true=0, paginated numeric and meeting_id cursors matching full filtered set, and all-status=0 returning full scoped records.",
+    "2_preserved_semantics_and_budget": "Verified single caller-tenant workflow_state.list_items call per list across all queries and pages, preserved sort order (created_at, meeting_id), pagination, type aliases, chair/convenor/participant semantics, effective_status, raw execution_state diagnostics retained on closed MT-1 history, stored records unmutated, and existing BFF_API_CONTRACT.md bullet updated.",
+    "3_bff_read_and_hosted_acceptance": "Local authenticated BFF read parity verified via test_bff_meetings_list_preserves_scoped_dead_letter_count_and_include_failed against create_meetings_router (/bff/meetings and /bff/management/meetings) comparing include_failed=false vs include_failed=true for 0, 1, and 2 excluded rows plus all-status closed raw dead_letter diagnostics. Source merge and post-deploy read-only hosted verification on the exact deployed FE/BFF pair containing this merged change remain pending as separate independent steps."
+  },
+  "local_validation": [
+    {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py -k \"dead_letter or include_failed\"",
+      "result": "6 passed, 194 deselected in 4.72s (3 existing + 3 new tests)"
+    },
+    {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_routes.py",
+      "result": "34 passed in 4.43s"
+    },
+    {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_list_conclusion.py services/control-plane/bff/meetings/ services/control-plane/bff/tests/test_strategy_synthetic_stubs.py",
+      "result": "51 passed in 6.95s"
+    },
+    {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_current_provider_handoff.py",
+      "result": "15 passed in 17.80s"
+    },
+    {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_meeting_list_conclusion.py services/control-plane/bff/meetings/ services/control-plane/bff/tests/test_strategy_synthetic_stubs.py",
+      "result": "242 passed; 5 failed and 4 errored exclusively from transient host ENOSPC ([Errno 28] No space left on device on /dev/root at 240G/242G in /tmp/pantheon-worker-temp)"
+    },
+    {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py::test_chair_synthesis_records_why_empty_or_unreadable_cause_on_meeting services/consultation/tests/test_persona_meetings.py::test_execute_preserves_explicit_evidence_and_supplied_facts_and_migrates_only_legacy_placeholders services/consultation/tests/test_persona_meetings.py::test_operator_review_disposition_exposes_specific_cause_when_stored_and_unknown_on_legacy services/consultation/tests/test_persona_meetings.py::test_two_meetings_adoption_actual_round_inputs_review_same_ticket services/consultation/tests/test_persona_meetings.py::test_operator_subject_ref_resolves_roster_with_issued_directory_credential services/consultation/tests/test_persona_meetings.py::test_adoption_declines_forged_capability_review_and_keeps_legacy_minutes",
+      "result": "14 passed in 72.47s (clean rerun of all 9 tests that hit transient ENOSPC plus siblings)"
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "HOST-DISK-ROOT-PRESSURE-20261204",
+      "scope": "outside_task_scope",
+      "summary": "Worker host /dev/root was at 100% (240G-241G used of 242G; 1.1G-1.4G available) at 2026-12-04T07:27Z-07:30Z, causing transient ENOSPC in /tmp/pantheon-worker-temp during pytest runs. Needs coordinator triage under the host storage / runtime-budget problem register class."
+    }
+  ],
+  "scoped_files": [
+    "services/consultation/meetings.py",
+    "services/consultation/tests/test_persona_meetings.py",
+    "services/control-plane/bff/BFF_API_CONTRACT.md",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/CONSULT-MTG-DEAD-LETTER-FILTER-COUNT-20261204/evidence.json"
+  ]
+}

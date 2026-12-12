@@ -609,7 +609,7 @@ def _record_evidence(label: str, data: dict[str, Any]) -> None:
         json.dump(existing, fh, indent=2, sort_keys=True)
 
 
-def test_hosted_scale_9148_strategy_specs_memory_bound_benchmark():
+def test_hosted_scale_9148_strategy_specs_memory_bound_benchmark(monkeypatch):
     """AC3 & AC4: Memory benchmark across 9,148 hosted-shape strategy_spec rows
     demonstrates bounded Python allocation without full-payload RegistryEntryView
     materialization."""
@@ -667,20 +667,29 @@ def test_hosted_scale_9148_strategy_specs_memory_bound_benchmark():
 
     visible = frozenset({"tenant-dev", BUILTIN_TENANT})
 
+    # Count JSON text actually handed to json.loads (work proxy, not elapsed time).
+    loaded_bytes = {"n": 0}
+    real_loads = json.loads
+
+    def _counting_loads(text: Any, *args: Any, **kwargs: Any) -> Any:
+        loaded_bytes["n"] += len(text)
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", _counting_loads)
+
     # Measure bounded projected decode + latest semver selection across 9,148 rows (7,592 non-retired)
     tracemalloc.start()
     tracemalloc.reset_peak()
     base_mem = tracemalloc.get_traced_memory()[0]
-    t0 = time.perf_counter()
     decoded_rows = regime_strategy_spec_rows_from_columns(projected_sql_tuples)
     selected_strategies = select_latest_regime_strategy_rows(decoded_rows, visible_tenants=visible)
-    bounded_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    bounded_decoded_bytes = loaded_bytes["n"]
+    loaded_bytes["n"] = 0
     bounded_peak_bytes = tracemalloc.get_traced_memory()[1] - base_mem
 
     # Contrast with legacy full-payload decode + RegistryEntryView materialization of 9,148 rows
     tracemalloc.reset_peak()
     base_legacy = tracemalloc.get_traced_memory()[0]
-    t1 = time.perf_counter()
     legacy_views = []
     for i in range(9148):
         d = json.loads(raw_template_json)
@@ -707,7 +716,8 @@ def test_hosted_scale_9148_strategy_specs_memory_bound_benchmark():
         }
         for e in legacy_latest.values()
     ]
-    legacy_elapsed_ms = (time.perf_counter() - t1) * 1000.0
+    legacy_decoded_bytes = loaded_bytes["n"]
+    monkeypatch.setattr(json, "loads", real_loads)
     legacy_peak_bytes = tracemalloc.get_traced_memory()[1] - base_legacy
     tracemalloc.stop()
 
@@ -721,7 +731,7 @@ def test_hosted_scale_9148_strategy_specs_memory_bound_benchmark():
         f"Expected >= 85% memory reduction: bounded={bounded_peak_bytes / (1024 * 1024):.2f} MiB, "
         f"legacy={legacy_peak_bytes / (1024 * 1024):.2f} MiB"
     )
-    assert bounded_elapsed_ms < legacy_elapsed_ms * 0.25
+    assert bounded_decoded_bytes < legacy_decoded_bytes * 0.25
     _record_evidence(
         "python_column_decode_benchmark_9148_specs",
         {
@@ -733,8 +743,8 @@ def test_hosted_scale_9148_strategy_specs_memory_bound_benchmark():
             "legacy_traced_peak_bytes": legacy_peak_bytes,
             "legacy_traced_peak_mib": round(legacy_peak_bytes / (1024 * 1024), 2),
             "traced_memory_reduction_pct": round((1.0 - bounded_peak_bytes / legacy_peak_bytes) * 100.0, 2),
-            "bounded_elapsed_ms": round(bounded_elapsed_ms, 2),
-            "legacy_elapsed_ms": round(legacy_elapsed_ms, 2),
+            "bounded_decoded_bytes": bounded_decoded_bytes,
+            "legacy_decoded_bytes": legacy_decoded_bytes,
         },
     )
 

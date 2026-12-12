@@ -69,6 +69,11 @@ class ReconcileError(RuntimeError):
     pass
 
 
+class OfficialDailyUnavailableError(ReconcileError):
+    """Official daily price store is absent or holds no trading days yet (distinct from corruption)."""
+    pass
+
+
 # ---------------------------------------------------------------- config
 @dataclass(frozen=True)
 class ReconcileConfig:
@@ -285,7 +290,7 @@ class OfficialDaily:
         elif base.name == "tw_price_daily" and base.parent.name == "normalized":
             snapshot_root = base.parent.parent  # direct dataset dir: components live at the canonical root
         if not base.is_dir():
-            raise ReconcileError(f"official tw_price_daily snapshot missing: {base}")
+            raise OfficialDailyUnavailableError(f"official tw_price_daily snapshot missing: {base}")
         rows: list[OfficialRow] = []
         dates: set[str] = set()
         for path in sorted(p for p in base.rglob("*.jsonl") if p.is_file()):
@@ -341,12 +346,12 @@ class OfficialDaily:
         elif base.name == "tw_price_daily" and base.parent.name == "normalized":
             snapshot_root = base = base.parent.parent
         if not (base / "daily_bars").is_dir():
-            raise ReconcileError(f"governed daily bars directory missing: {base / 'daily_bars'}")
+            raise OfficialDailyUnavailableError(f"governed daily bars directory missing: {base / 'daily_bars'}")
         try:
             store = DailyBarsReader(base)
             dates = store.trade_dates()
             if not dates:
-                raise ReconcileError(f"daily bars hold no trading day under {base}")
+                raise OfficialDailyUnavailableError(f"daily bars hold no trading day under {base}")
             names = sorted(store.list_symbols())
             digests: dict[str, Any] = {}
             rows: list[OfficialRow] = []

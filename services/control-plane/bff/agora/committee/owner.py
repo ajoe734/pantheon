@@ -76,10 +76,14 @@ def project_case_file(case: Any, *, tenant_id: str, private_persona_ids: frozens
             items.append({"item_id": item["item_id"], "kind": item.get("kind"), "excerpt": item.get("excerpt"),
                           "source_owner": item.get("source_owner"), "source_id": item.get("source_id"),
                           "retrieval_mode": item.get("retrieval_mode"),
-                          "retrieval_score": item.get("retrieval_score")})
+                          "retrieval_score": item.get("retrieval_score"),
+                          "page_ref": item.get("page_ref"),
+                          "citations": [c for c in (item.get("citations") or []) if isinstance(c, str)][:3]})
         groups[name] = {"status": group.get("status"), "reason": group.get("reason"), "items": items,
                         "unavailable": list(group.get("unavailable") or []),
                         "truncated": bool(group.get("truncated"))}
+        if isinstance(group.get("question"), Mapping):  # the evidence question the composer recorded (no excerpt text)
+            groups[name]["question"] = dict(group["question"])
     return {"status": "ok", "reason": None, "case_file": {
         "case_file_id": case["case_file_id"], "digest": case.get("digest"),
         "decision_type": subject.get("decision_type"), "persona_id": subject.get("persona_id"),

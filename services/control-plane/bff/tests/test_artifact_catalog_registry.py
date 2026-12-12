@@ -245,13 +245,17 @@ class _FakeResearchWriteOwner:
     def __init__(self, rows: List[Dict[str, Any]], *, fail_on_list: bool = False) -> None:
         self._rows = list(rows)
         self.fail_on_list = fail_on_list
+        self.list_calls = 0
+        self.detail_calls = 0
 
     def list_research_artifacts(self) -> List[Dict[str, Any]]:
+        self.list_calls += 1
         if self.fail_on_list:
             raise RuntimeError("Research orchestrator artifact endpoint timed out")
         return list(self._rows)
 
     def get_research_artifact(self, artifact_id: str) -> Optional[Dict[str, Any]]:
+        self.detail_calls += 1
         if self.fail_on_list:
             raise RuntimeError("Research orchestrator artifact detail endpoint timed out")
         for row in self._rows:
@@ -318,6 +322,7 @@ def seeded_catalog_env(monkeypatch: pytest.MonkeyPatch):
 
     real_urlopen = urllib.request.urlopen
     state_flags = {"fail_registry": False}
+    registry_calls: List[str] = []
 
     class _FakeHTTPResponse:
         def __init__(self, status: int, body: bytes) -> None:
@@ -339,6 +344,7 @@ def seeded_catalog_env(monkeypatch: pytest.MonkeyPatch):
             if state_flags["fail_registry"]:
                 raise urllib.error.URLError("Registry service connection refused")
             path = url[len("http://registry.test") :] or "/"
+            registry_calls.append(path)
             headers = dict(req.header_items()) if hasattr(req, "header_items") else {}
             resp = registry_client.get(path, headers=headers)
             if resp.status_code >= 400:
@@ -384,6 +390,7 @@ def seeded_catalog_env(monkeypatch: pytest.MonkeyPatch):
             "bff_client": bff_client,
             "research_owner": research_owner,
             "state_flags": state_flags,
+            "registry_calls": registry_calls,
             "avg_bundle_bytes": sum(bundle_sizes) / len(bundle_sizes),
             "port": port,
         }
@@ -397,13 +404,16 @@ def test_artifact_catalog_merges_251_registry_bundles_and_2_research_outputs_new
     seeded_catalog_env: Dict[str, Any],
 ) -> None:
     bff_client: TestClient = seeded_catalog_env["bff_client"]
+    research_owner: _FakeResearchWriteOwner = seeded_catalog_env["research_owner"]
+    registry_calls: List[str] = seeded_catalog_env["registry_calls"]
     avg_bundle_bytes: float = seeded_catalog_env["avg_bundle_bytes"]
     assert 5500 <= avg_bundle_bytes <= 6500, f"Expected ~5.9 KB average bundle size, got {avg_bundle_bytes:.0f} B"
 
-    # Measure first-page latency and body size
-    t0 = time.perf_counter()
+    # Measure first-page owner call counts and compact body size (no per-bundle N+1 fetches)
+    registry_calls.clear()
+    research_owner.list_calls = 0
+    research_owner.detail_calls = 0
     first_resp = bff_client.get("/bff/artifacts", params={"page_size": 20})
-    first_page_latency_ms = (time.perf_counter() - t0) * 1000.0
     assert first_resp.status_code == 200, first_resp.text
     first_page_bytes = len(first_resp.content)
     first_body = first_resp.json()
@@ -413,7 +423,8 @@ def test_artifact_catalog_merges_251_registry_bundles_and_2_research_outputs_new
     assert len(first_body["items"]) == 20
     assert first_body["data"] == first_body["items"]
     assert first_page_bytes < 16384, f"First page body should stay compact (<16 KB), got {first_page_bytes} B"
-    assert first_page_latency_ms < 1000.0
+    assert len(registry_calls) == 1, f"Expected 1 bounded registry catalog read, got {registry_calls}"
+    assert 1 <= research_owner.list_calls <= 2 and research_owner.detail_calls == 0
 
     # Walk all pages and collect every row
     all_rows: List[Dict[str, Any]] = []

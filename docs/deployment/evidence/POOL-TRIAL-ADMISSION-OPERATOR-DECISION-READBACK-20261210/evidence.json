@@ -1,0 +1,46 @@
+{
+  "task": "POOL-TRIAL-ADMISSION-OPERATOR-DECISION-READBACK-20261210",
+  "owner": "Claude",
+  "reviewer": "Antigravity",
+  "status_claim": "code complete on branch; not merged, not deployed, not accepted",
+  "change": {
+    "services/persona/pool_publish_port.py": [
+      "shared read: read_operator_decision (GET /api/evolution/proposals/{id}; only a confirmed 404 is 'not queued') + operator_decision_from_record (tenant, persona, consultation_decision_id, and for trial admission candidate artifact_ref+checksum must bind, else operator_decision_binding_mismatch). publication_operator_decision now calls the same code (no second reader)",
+      "trial_admission_operator_decision_id: 'trial-admission-op-' + sha256(consultation decision_id)[:24]. The reason is no longer hashed in, so a changing memo reason cannot re-queue; the consultation id already binds tenant, persona, candidate artifact_ref+checksum and pool version",
+      "PoolPublishPort.trial_admission_operator_decision: the cycle-side read for an escalated admission"
+    ],
+    "services/persona/pool_autonomy_cycle.py": [
+      "_consult_gate state 'operator' -> _trial_operator_gate: read first; absent -> queue once (queue_operator_decision, same body as before, target_version = consultation pool version); approved/executed -> gate returns operator_decision_id and _act calls decide_pool with operator_decision_id instead of consultation_memo_id; rejected/canceled/cancelled/superseded -> receipt status operator_rejected (operator note as reason), nothing queued, nothing admitted; any other state -> awaiting_operator; read failure or binding mismatch -> read_failed, held. OPERATOR_APPROVED/CLOSED are the shared constants from pool_publish_port"
+    ],
+    "services/control-plane/persona/persona_strategy_pool.py": [
+      "PoolDecisionRequest.operator_decision_id (a pointer, not trusted)",
+      "decide(): a persona-initiated admit needs consultation_memo_id OR operator_decision_id; the same stale-membership check (consultation_pool_version) applies; _check_operator_decision derives the expected id from tenant+persona+candidate+pool version (a forged id is refused without a read), reads the record itself via http_operator_decision_reader, and accepts only approved/executed with the shared binding check. All other admission checks untouched. Applied decision records operator_decision_id and evidence_refs [{ref_type: operator_decision, ref_id}]; refused decisions carry neither"
+    ]
+  },
+  "acceptance": {
+    "2_cycle": "test_escalated_trial_admission_queues_once_then_admits_on_operator_approval; test_operator_rejection_of_trial_admission_is_named_and_not_escalated_again; test_unreadable_or_mismatched_trial_operator_decision_is_never_an_approval (services/persona/test_pool_autonomy_cycle.py; real HttpPoolCyclePorts + GovernanceDouble + real consultation-request shapes)",
+    "3_owner": "test_persona_admission_follows_the_operator_decision_the_owner_reads_itself (real PersonaStrategyPoolStore: forged id, not found, proposed, rejected, other tenant / persona / consultation / checksum / artifact refused; evolution down refused; approved admits once with evidence); test_operator_decision_does_not_cover_a_pool_whose_membership_changed; memo path tests unchanged and passing",
+    "5_tests": "services/persona/test_pool_autonomy_cycle.py + test_pool_publish_port.py + services/control-plane/persona/test_persona_strategy_pool.py: 133 passed (2026-12-10)",
+    "7_runtime_budget": "no new job or writer. Cycle: 1 GET per escalated persona per cycle (+1 POST only on 404, once per consultation). Owner: 1 GET per operator-approved admission attempt; forged/stale claims make 0 reads"
+  },
+  "wiring": {
+    "owner_url": "EVOLUTION_API_URL (default http://evolution:8093)",
+    "owner_principal": "EVOLUTION_AUTH_TOKEN / EVOLUTION_AUTH_TOKEN_FILE, X-Tenant-Id = persona tenant: the persona service's existing evolution credential (the pool owner runs inside the persona service, services/control-plane/persona/Dockerfile), the one the cycle already uses for GET/POST /api/evolution/proposals",
+    "compose": "docker-compose.yml service 'persona' (EVOLUTION_AUTH_TOKEN, EVOLUTION_AUTH_TOKEN_FILE, EVOLUTION_API_URL, PANTHEON_EVOLUTION_API_URL ~L2279-2282)",
+    "issuing_script": "scripts/issue_dev_paper_principals.py:452 / :510 (EVOLUTION_AUTH_TOKEN); no new variable, so no compose or script change was needed",
+    "hosted_presence_check": "on the persona container: report only whether EVOLUTION_AUTH_TOKEN or EVOLUTION_AUTH_TOKEN_FILE is set and then the HTTP status (no body, no token) of GET $EVOLUTION_API_URL/api/evolution/proposals/trial-admission-op-presence-probe with that bearer and X-Tenant-Id; expect 404 (reachable and authorised); 401/403 means the principal is not accepted, a connection error means the URL is wrong"
+  },
+  "management_write_path": {
+    "write": [
+      "Management ReviewMutation -> services/control-plane/bff/command_executor.py:1118 _execute_review_mutation -> POST /api/evolution/proposals/{id}/review",
+      "ApproveEvolutionDecision -> command_executor.py:735 _execute_approve_evolution_decision -> POST /api/evolution/proposals/{id}/approve|reject",
+      "evolution owner services/evolution/main.py:2365 review_proposal, :2396 approve_proposal, :2475 reject_proposal persist the EvolutionDecision (decision_state)"
+    ],
+    "read": "services/evolution/main.py:2205 get_proposal (GET /api/evolution/proposals/{decision_id}) is what read_operator_decision (pool_publish_port.py:58) calls for both the cycle and the pool owner; trial-admission-op-* decisions are the same flag_for_review records as pool-publication-op-* ones, so the same Management commands write the state this read consumes"
+  },
+  "residual_risks": [
+    "Evolution single-active rule: one active decision per tenant+persona; an active publication or admission operator decision blocks queuing the other until decided (queue_failed, retried next cycle)",
+    "An approved flag_for_review stays 'approved' (not consumed) until evolution dispatches it; the cycle follows it only while the consultation's pool membership is unchanged, else the stale-membership refusal applies and a new consultation is opened"
+  ],
+  "delivery": "merged / deployed / accepted: none yet. Accepted only when the first escalated trial admission on hosted is admitted or rejected by name after the operator decides"
+}

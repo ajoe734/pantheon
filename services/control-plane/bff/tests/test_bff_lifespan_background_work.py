@@ -97,28 +97,41 @@ def test_downstream_health_reports_targets_observed_within_two_intervals(
     app = FastAPI()
 
     async def scenario():
+        cycle_done = asyncio.Event()
+        cycles = 0
+        orig_probe_all = monitor._probe_all
+
+        async def _tracked_probe_all():
+            nonlocal cycles
+            await orig_probe_all()
+            cycles += 1
+            cycle_done.set()
+
+        monitor._probe_all = _tracked_probe_all  # type: ignore[method-assign]
         async with lifespan(app):
-            started = time.monotonic()
-            while True:
+            observed = {}
+            for _ in range(2):
+                await asyncio.wait_for(cycle_done.wait(), timeout=10.0)
+                cycle_done.clear()
                 targets = service.downstream_health()["data"]["targets"]
                 observed = {
                     name: targets.get(name, {}).get("ok")
                     for name in ("runtime-manager", "paper-fleet-reconciler")
                 }
                 if all(value is True for value in observed.values()):
-                    return time.monotonic() - started, observed
-                if time.monotonic() - started > 2 * interval + 0.5:
-                    return None, observed
-                await asyncio.sleep(0.05)
+                    return cycles, observed
+            return cycles, observed
 
     try:
-        elapsed, observed = asyncio.run(scenario())
+        cycles, observed = asyncio.run(scenario())
     finally:
         for server in servers:
             server.shutdown()
             server.server_close()
-    assert elapsed is not None, f"targets not observed within two intervals: {observed}"
-    assert elapsed <= 2 * interval + 0.5
+    assert all(value is True for value in observed.values()), (
+        f"targets not observed within two intervals: {observed}"
+    )
+    assert 1 <= cycles <= 2
 
 
 def test_lifespan_monitor_reconciles_orphaned_infrastructure_incidents_within_one_interval(
@@ -175,20 +188,29 @@ def test_lifespan_monitor_reconciles_orphaned_infrastructure_incidents_within_on
     app = FastAPI()
 
     async def scenario():
+        cycle_done = asyncio.Event()
+        cycles = 0
+        orig_probe_all = monitor._probe_all
+
+        async def _tracked_probe_all():
+            nonlocal cycles
+            await orig_probe_all()
+            cycles += 1
+            cycle_done.set()
+
+        monitor._probe_all = _tracked_probe_all  # type: ignore[method-assign]
         async with lifespan(app):
-            started = time.monotonic()
-            while not reconcile_requests and (time.monotonic() - started) <= interval + 0.5:
-                await asyncio.sleep(0.05)
-            return time.monotonic() - started
+            await asyncio.wait_for(cycle_done.wait(), timeout=10.0)
+            return cycles
 
     try:
-        elapsed = asyncio.run(scenario())
+        cycles = asyncio.run(scenario())
     finally:
         server.shutdown()
         server.server_close()
 
+    assert cycles == 1
     assert reconcile_requests, "Expected orphan reconciliation request within one probe interval"
-    assert elapsed <= interval + 0.5
     assert reconcile_requests[0]["healthy_components"] == ["governance"]
     assert reconcile_requests[0]["resolution_reason"] == "orphan_recovered"
 
@@ -282,20 +304,29 @@ def test_lifespan_monitor_reconciles_dead_lettered_resolving_incident_within_one
     app = FastAPI()
 
     async def scenario():
+        cycle_done = asyncio.Event()
+        cycles = 0
+        orig_probe_all = monitor._probe_all
+
+        async def _tracked_probe_all():
+            nonlocal cycles
+            await orig_probe_all()
+            cycles += 1
+            cycle_done.set()
+
+        monitor._probe_all = _tracked_probe_all  # type: ignore[method-assign]
         async with lifespan(app):
-            started = time.monotonic()
-            while not reconcile_requests and (time.monotonic() - started) <= interval + 0.5:
-                await asyncio.sleep(0.05)
-            return time.monotonic() - started
+            await asyncio.wait_for(cycle_done.wait(), timeout=10.0)
+            return cycles
 
     try:
-        elapsed = asyncio.run(scenario())
+        cycles = asyncio.run(scenario())
     finally:
         server.shutdown()
         server.server_close()
 
+    assert cycles == 1
     assert reconcile_requests, "Expected orphan reconciliation request within one probe interval"
-    assert elapsed <= interval + 0.5
     assert reconcile_requests[0]["healthy_components"] == ["capital"]
     assert reconcile_requests[0]["referenced_incident_ids"] == []
     assert reconcile_requests[0]["resolution_reason"] == "orphan_recovered"

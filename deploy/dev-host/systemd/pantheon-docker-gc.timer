@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly Pantheon dev host Docker cleanup
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+Unit=pantheon-docker-gc.service
+
+[Install]
+WantedBy=timers.target

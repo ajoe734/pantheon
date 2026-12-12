@@ -128,6 +128,9 @@ class AdapterDeliveryPolicyTests(unittest.TestCase):
                             "cli": "codex",
                             "model": "gpt-6-astra",
                             "model_reasoning_effort": "high",
+                            "ask_for_approval": "never",
+                            "sandbox_mode": "workspace-write",
+                            "dangerously_bypass": True,
                         }
                     }
                 },
@@ -148,6 +151,10 @@ class AdapterDeliveryPolicyTests(unittest.TestCase):
             result.command[result.command.index("model_reasoning_effort=\"high\"")],
             'model_reasoning_effort="high"',
         )
+        self.assertIn('approval_policy="never"', result.command)
+        self.assertFalse([arg for arg in result.command if arg.startswith("ask_for_approval")])
+        self.assertEqual(result.command[result.command.index("-s") + 1], "workspace-write")
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", result.command)
 
     def test_codex_without_api_key_env_does_not_inherit_parent_openai_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

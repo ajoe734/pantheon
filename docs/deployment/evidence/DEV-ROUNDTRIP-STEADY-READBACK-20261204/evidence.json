@@ -1,0 +1,195 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "DEV-ROUNDTRIP-STEADY-READBACK-20261204",
+  "title": "Verify every steady service after each existing Dev roundtrip leg",
+  "owner": "Claude",
+  "reviewer": "Claude2",
+  "register_class": "RC1 WP1.3",
+  "delivery_state": "open_source_ready_for_review",
+  "base_commit": "7cf7e207fb22139c6da2741a476418b9af7e3e7d",
+  "refreshed_dev_base": "c89837db6f3dd35ae5b89445c62e5623ca2ba39f",
+  "changed_files_relative_to_dev": [
+    "scripts/dev_release_artifact_driver.py",
+    "scripts/test_dev_release_artifact_driver.py",
+    ".github/workflows/nonprod-deploy.yml",
+    "scripts/deploy_nonprod_vm.sh",
+    "docs/operations/problem-register.md",
+    "docs/operations/storage-manifest.json",
+    "docs/deployment/evidence/DEV-ROUNDTRIP-STEADY-READBACK-20261204/evidence.json"
+  ],
+  "unchanged_declared_artifacts": [
+    "scripts/fetch_dev_artifact_evidence.py",
+    "scripts/test_fetch_dev_artifact_evidence.py"
+  ],
+  "review_remediation_from_pr8456_9a9028d40": {
+    "removed_ordinary_verify_final_steady_check_and_writer": true,
+    "removed_duplicated_fetch_checker_and_workflow_ssh_blocks": true,
+    "single_steady_contract": "dev_release_artifacts._stack_rows / _stack_control / validate_stack / readback_stack / _stack_problems in scripts/dev_release_artifact_driver.py for is_restore and scope == 'images' on v2 baselines only",
+    "added_ordinary_roundtrip_off_regression_control": true,
+    "git_diff_check_exit_code": 0
+  },
+  "reproduction_before_fix": {
+    "source_ref": "root63-roundtrip-unhealthy-nonsealed-replay.json",
+    "candidate_commit": "7cf7e207fb22139c6da2741a476418b9af7e3e7d",
+    "base_dev_commit": "e3420aad00e6702a5ab8e24559d448e37d2223be",
+    "driver_sha256": "ce05f4ea8c240a6e87341eb13c1fb1f69b2058b91e619563e74805431aa23ba4",
+    "fault": {
+      "steady_service": "memory",
+      "health": "unhealthy",
+      "healthy_when_captured": true,
+      "occurred_after": "verify --target final (last pre-drill check)"
+    },
+    "baseline_component_restore": {
+      "passed": true,
+      "nonsealed_service_health_reads": 0,
+      "stack_receipt": false
+    },
+    "return_to_final": {
+      "passed": true,
+      "nonsealed_service_health_reads": 0,
+      "stack_receipt": false
+    },
+    "existing_steady_check_faults": {
+      "hard": {},
+      "soft": {
+        "memory": "not-healthy"
+      }
+    }
+  },
+  "ordinary_roundtrip_off_regression_control": {
+    "base_e3420aad0": {
+      "healthy_memory": {
+        "passed": true,
+        "memory_health_reads": 0,
+        "stack_files_written": []
+      },
+      "unhealthy_memory": {
+        "passed": true,
+        "memory_health_reads": 0,
+        "stack_files_written": []
+      }
+    },
+    "current_fix": {
+      "healthy_memory": {
+        "passed": true,
+        "memory_health_reads": 0,
+        "stack_files_written": []
+      },
+      "unhealthy_memory": {
+        "passed": true,
+        "memory_health_reads": 0,
+        "stack_files_written": []
+      }
+    },
+    "parity_with_frozen_base": true
+  },
+  "verification_after_fix": {
+    "driver_sha256": "bacabf4e69da5c5344a45140e9756f9b2cbaba6c62ab5021d9e36bfac432af06",
+    "fetch_evidence_sha256_unchanged_from_dev": "9ed52a99a116e21f4bfc50bc444d2bb889c87326756761047eb7589a47644b54",
+    "isolated_replay_unhealthy_memory": {
+      "baseline_component_restore": {
+        "passed": false,
+        "named_services": [
+          "memory"
+        ],
+        "nonsealed_service_health_reads": 2
+      },
+      "return_to_final": {
+        "passed": false,
+        "named_services": [
+          "memory"
+        ],
+        "nonsealed_service_health_reads": 2
+      }
+    },
+    "preserved_invariants": {
+      "ordinary_verify_final_unchanged": true,
+      "component_only_mutation_scope": true,
+      "deploy_acceptance_split_unchanged": true,
+      "pinned_lease_controller_unchanged": true,
+      "fe_bff_exact_pair_guard_unchanged": true,
+      "protected_owner_checks_unchanged": true,
+      "readback_v1_schema_unchanged": true,
+      "no_new_dispatch_inputs": true,
+      "no_second_checker_or_scheduler": true,
+      "live_hosted_actions": 0
+    },
+    "workflow_sha256": "92c280d6a31f6ed3ad809d01e21f7c7ed599732416e3aff793515c94055dd13c"
+  },
+  "runtime_budget_and_evidence_size": {
+    "measured_hosted_scale_service_count": 58,
+    "periodic_writes_per_day": 0,
+    "cadence": "event-driven opt-in run_exact_artifact_roundtrip dispatch only (0 extra writes on ordinary releases)",
+    "actions_release_evidence_sink": {
+      "artifact_name": "pantheon-cross-repo-release-<run_id>-<attempt>",
+      "retention_days": 30,
+      "reuses_existing_upload_step": "release_evidence_upload",
+      "reuses_existing_files": [
+        "roundtrip-baseline-readback.json",
+        "roundtrip-final-readback.json"
+      ],
+      "per_ordinary_non_roundtrip_run_new_bytes": 0,
+      "per_opt_in_roundtrip_run_new_bytes": 0
+    },
+    "vm_per_run_baseline_store": {
+      "path": "<ARTIFACT_ROOT>/baseline-<run_id>-<attempt>-<candidate_id>/roundtrip-candidate-stack.json",
+      "written_on_ordinary_runs": false,
+      "ordinary_run_bytes": 0,
+      "written_on_opt_in_roundtrip_baseline_leg_pass": true,
+      "measured_58_service_size_bytes": 13074,
+      "cap_and_cleanup": "Pruned with its parent baseline directory by existing prune_dev_release_artifacts_for_build under PANTHEON_DEV_ARTIFACT_KEEP_ACCEPTED (default 3)"
+    }
+  },
+  "test_runs": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifact_driver.py -k \"roundtrip or ordinary_final_verify\"",
+      "result": "20 passed, 305 deselected in 6.27s",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifact_driver.py scripts/test_dev_artifact_compensation_evidence.py scripts/test_compensation_restores_steady_services.py",
+      "result": "453 passed in 74.41s",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_fetch_dev_artifact_evidence.py scripts/test_nonprod_dev_artifact_workflow.py",
+      "result": "378 passed in 20.29s",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py -k \"roundtrip or whole_stack or steady or compensation\"",
+      "result": "97 passed, 177 deselected in 35.79s",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_capture_dev_artifact_baseline.py scripts/test_cross_repo_release_controller.py scripts/test_nonprod_restore_accepted_baseline.py",
+      "result": "314 passed in 22.70s",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"roundtrip or paper_expression_layer\"",
+      "result": "2 passed, 301 deselected in 2.41s",
+      "exit_code": 0
+    },
+    {
+      "command": "isolated base (e3420aad0) vs current fix replay matrix (ordinary verify/final healthy+unhealthy & roundtrip baseline+final unhealthy memory)",
+      "result": "1 passed in 2.89s (ordinary parity exact: 0 reads/0 stack files; roundtrip baseline+final both fail naming ['memory'])",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    "No live hosted deploy or opt-in roundtrip drill was started from this worker task; hosted verification of the opt-in roundtrip legs remains with the deployment coordinator after review and merge."
+  ],
+  "review_remediation_round2_20261205": {
+    "p1_expected_images_bound_to_verified_candidate": "Opt-in only: the final `verify` step (workflow sets PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY=true only when run_exact_artifact_roundtrip; forwarded by deploy_nonprod_vm.sh as driver --roundtrip-steady, because compensation prepare() rewrites scope auto to images on every final verify) reads the live steady stack once, requires healthy/single/declared services via readback_stack, and seals roundtrip-candidate-stack.json. Both legs compare against that seal; a pre-leg live image/health is never adopted. A missing seal fails closed.",
+    "p1_healthy_required": "Sealed non-sealed services with a healthcheck get healthy_at_capture=true regardless of baseline health; an unhealthy service fails verify (cannot seal) and both legs.",
+    "retired_minio_scope": "Baseline-running services the exact leg Compose does not declare (retired minio) are hidden from the shared readback listing by a driver-local _ScopedDocker (shared checker unchanged) only when baseline-running and undeclared; stray undeclared services still fail candidate-only-still-running; no Docker/data/rollback mutation.",
+    "p2_storage": "roundtrip-candidate-stack.json is registered in docs/operations/storage-manifest.json under runtime_budgets: event-driven, 0 periodic writes, <=16 KiB per opt-in run, 0 B on ordinary runs, pruned with its parent baseline-* directory.",
+    "tests": "focused: pre-leg wrong image both legs, unhealthy at capture, missing seal, retired undeclared container, plus existing healthy control and fault matrix"
+  },
+  "review_remediation_round3_20261207": {
+    "p1_ordinary_release_regression": "Opt-in is now the explicit driver flag --roundtrip-steady (env PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY=true from the workflow only when run_exact_artifact_roundtrip). scope=images, which prepare() produces for every final verify, no longer seals; ordinary releases do 0 steady reads and 0 seal writes. Regression: test_ordinary_release_scope_images_without_roundtrip_flag_never_reads_or_seals.",
+    "p1_retired_declared_service": "Baseline leg treats a baseline service omitted from the seal as retired unless it is still running and declared by the leg Compose (truncated seal fails closed). Regression: test_roundtrip_baseline_leg_accepts_service_retired_by_candidate_compose. _declared_services now passes --profile '*' for parity with compose_image_refs.",
+    "residual": "A retired service whose container is still running AND declared by the baseline Compose fails the baseline leg (indistinguishable from a truncated seal without extra seal data)."
+  }
+}

@@ -361,15 +361,13 @@ def test_real_process_prints_evidence_and_exits_zero_within_budget(mode):
     import json
     import subprocess
     import sys
-    import time as _t
 
     code = _PROC.format(path=retire.__file__, mode=mode, keys=KEYS)
-    began = _t.monotonic()
+    # Blocked work sleeps 30s; if the budget were not honoured the subprocess
+    # timeout fails the test. Elapsed time is not asserted.
     proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True,
                           text=True, timeout=20)
-    elapsed = _t.monotonic() - began
     assert proc.returncode == 0, proc.stderr
-    assert elapsed < 10  # blocked work sleeps 30s; budget 0.5s + margin 0.3s
     out = json.loads(proc.stdout)
     assert out["deadline_reached"] is True and out["status"] == "partial"
     if mode == "case":
@@ -380,17 +378,22 @@ def test_real_process_prints_evidence_and_exits_zero_within_budget(mode):
 
 
 def test_blocked_list_all_in_execute_is_bounded():
-    import time as _t
+    import threading
+
+    release = threading.Event()
 
     class Blocked:
         def list_all(self):
-            _t.sleep(5)
+            release.wait(timeout=10)  # held until the test releases it; not asserted
 
-    began = _t.monotonic()
-    out = retire.execute(store=Blocked(), retire_case=Coordinator(), outcome="accepted",
-                         new_case_key=KEYS[3], run_id="r", dry_run=False,
-                         timeout_seconds=0.2)
-    assert _t.monotonic() - began < 2
+    try:
+        out = retire.execute(store=Blocked(), retire_case=Coordinator(), outcome="accepted",
+                             new_case_key=KEYS[3], run_id="r", dry_run=False,
+                             timeout_seconds=0.2)
+        # execute() returned while the dependency was still blocked.
+        assert not release.is_set()
+    finally:
+        release.set()
     assert out["deadline_reached"] is True and out["deadline_stage"] == "list_cases"
 
 

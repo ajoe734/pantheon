@@ -267,7 +267,10 @@ class StatsmodelsBackend:
         series_name = next(iter(dataset.factor_series))
         values = list(dataset.factor_series[series_name])
         dates = dataset.metadata.get("session_dates")
-        index = pd.Index(pd.to_datetime(dates)) if dates and len(dates) == len(values) else pd.date_range(
+        have_dates = bool(dates) and len(dates) == len(values)
+        # Without caller-attested session dates the index is only a positional placeholder; it is
+        # never reported (labels below become obs_<n>), so no invented calendar date leaks out.
+        index = pd.Index(pd.to_datetime(dates)) if have_dates else pd.date_range(
             "2000-01-03", periods=len(values), freq="B")
         frame = pd.DataFrame({"return_pct": [float(v) for v in values]}, index=index)
         try:
@@ -285,7 +288,10 @@ class StatsmodelsBackend:
             "filtered_marginal_probabilities": [[s.probabilities[label] for label in labels] for s in sessions],
             "transition_matrix": model.transition_matrix,
             "expected_durations": model.expected_durations(),
-            "sessions": [s.to_dict() for s in sessions],
+            "sessions": [
+                ({**s.to_dict()} if have_dates else {**s.to_dict(), "session": f"obs_{i}", "last_switch_session": None})
+                for i, s in enumerate(sessions)
+            ],
         }
 
 

@@ -1,0 +1,293 @@
+{
+  "task_id": "BFF-COCKPIT-PARALLEL-READS-REVERT-20261203",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "scope": "Revert PR #8287 only; functional evidence, no hosted execution",
+  "base": "88c9797f64e3c06e22ded66c7c72a50ac48ebfda",
+  "reverted_merge": "90e582051479035b3466262b245fb2af8ea4bdf9",
+  "revert_command": "git revert --no-commit -m 1 90e582051479035b3466262b245fb2af8ea4bdf9",
+  "conflicts": [
+    {
+      "path": "docs/operations/problem-register.md",
+      "resolution": "Kept current dev row and later directory-timeout finding, replacing only round-four status with revert and round-five ownership."
+    },
+    {
+      "path": "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+      "resolution": "Merged origin/dev 1bb00fb6239dbec4ff715e648ee8e67893d29c52 without rewriting published task commits. Derived total_test_files=419 from 419 unique registered tests, each present on disk (dev has 420 registered entries but stale total=410). Removed only tests/test_cockpit_section_start_order.py; kept the #8355 directory timeout entry. Kept inherited layer summary except the required router decrement for the deleted entry."
+    }
+  ],
+  "preserved_round_four_evidence": "docs/deployment/evidence/BFF-COCKPIT-SECTION-PARALLEL-READS-20261202/evidence.json",
+  "removed_test": "tests/test_cockpit_section_start_order.py asserts the reverted parallel section behavior and is removed by the inverse merge patch, not to pass tests.",
+  "validation": {
+    "status": "Current-dev refresh: all 466 local tests passed; repository CI and independent exact-head review pending on PR #8369.",
+    "batches": [
+      {
+        "name": "combined_focused",
+        "limit_seconds": 300,
+        "exit_code": 124,
+        "result": "Timed out before terminal pytest summary, exit 124; not passed. Superseded by the passing isolated profiling and contract batches.",
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_bff_test_architecture.py"
+      },
+      {
+        "name": "local_roster",
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -s -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py::test_reverted_cockpit_keeps_hosted_roster_under_six_concurrent_reads",
+        "exit_code": 0,
+        "result": "1 passed, 3 warnings in 31.06s"
+      },
+      {
+        "name": "control_plane_service_slice",
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control_plane services/control-plane/bff/pm12/test_holdings_serving_binding.py services/control-plane/bff/test_persona_provisioning_route_security.py",
+        "exit_code": 0,
+        "result": "36 passed, 3 warnings in 14.22s"
+      },
+      {
+        "name": "cockpit_and_profiling",
+        "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -v -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+        "exit_code": 0,
+        "result": "64 passed, 11 warnings in 214.77s (0:03:34)",
+        "log_sha256": "002111e34a9827d848af7dbee9c3457ab09f18bcd56440a69bc856d91380f0e5"
+      },
+      {
+        "name": "pulse_inbox_budget_architecture",
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -v -p no:cacheprovider services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "234 passed, 4 warnings in 163.87s (0:02:43)",
+        "log_sha256": "4a973b490ed18c230e99df1941f3bd77cd38ffeeb1355c51337ef8994378f620"
+      },
+      {
+        "name": "refreshed_base_acceptance_probe",
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py",
+        "exit_code": 0,
+        "result": "107 passed in 4.87s"
+      },
+      {
+        "name": "refresh_combined_before_directory_helper_composition",
+        "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 143,
+        "result": "Stopped with SIGTERM after 64 progress dots and no terminal summary: not passed. First directory helper deadlocked at Barrier(2) because health/pulse are intentionally sequential after revert. Superseded by reruns after helper composition fix."
+      },
+      {
+        "name": "refresh_cockpit_and_roster",
+        "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 0,
+        "result": "69 passed, 11 warnings in 247.53s (0:04:07)",
+        "log_sha256": "d246733712add806706fe1ccfaabd24922907d1d4672180985eac117878d9bff"
+      },
+      {
+        "name": "refresh_pulse_inbox_budget_architecture",
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "234 passed, 4 warnings in 160.57s (0:02:40)",
+        "log_sha256": "0e29568ca38622ea192bd8bbffc5a9c72990fe7330ae35a44f91259c448862ca"
+      },
+      {
+        "name": "refresh_service_and_acceptance",
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control_plane services/control-plane/bff/pm12/test_holdings_serving_binding.py services/control-plane/bff/test_persona_provisioning_route_security.py acceptance/test_cockpit_roster_under_concurrent_reads.py acceptance/test_trading_pulse_operator.py",
+        "exit_code": 0,
+        "result": "163 passed, 3 warnings in 20.70s",
+        "log_sha256": "a92127ec8819d6411d63e3ab696f45dc25b45e52693e72af3f8aadf2a8cb1409"
+      },
+      {
+        "name": "refresh_directory_standalone",
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 0,
+        "result": "5 passed, 2 warnings in 0.70s",
+        "log_sha256": "9fe67b19ed6fda5cdfb4b8256c2b4438ad09523365be06b7e9dfe0152c0da985"
+      },
+      {
+        "name": "contract_repair_directory_roster",
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 0,
+        "result": "5 passed, 2 warnings in 0.72s",
+        "scope": "Pushed head 5caec30280801c6869b03acf06fdb150f1402d5c; source/test blobs unchanged by subsequent docs-only base refresh."
+      },
+      {
+        "name": "current_dev_cockpit_roster",
+        "command": "timeout 600 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "limit_seconds": 600,
+        "exit_code": 0,
+        "result": "69 passed, 11 warnings in 257.03s (0:04:17)",
+        "log_sha256": "38dae98cdec1c45272982f9068fbec9c4378e1073636f69efdfc96e9fd5630e8"
+      },
+      {
+        "name": "current_dev_pulse_inbox_budget_architecture",
+        "command": "timeout 360 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "limit_seconds": 360,
+        "exit_code": 0,
+        "result": "234 passed, 4 warnings in 204.03s (0:03:24)",
+        "log_sha256": "46b55ac06da220d8889dcc0006acad1a885ffaf736a7338d44ff9499f206e0da"
+      },
+      {
+        "name": "current_dev_service_acceptance",
+        "command": "timeout 120 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/control_plane services/control-plane/bff/pm12/test_holdings_serving_binding.py services/control-plane/bff/test_persona_provisioning_route_security.py acceptance/test_cockpit_roster_under_concurrent_reads.py acceptance/test_trading_pulse_operator.py",
+        "limit_seconds": 120,
+        "exit_code": 0,
+        "result": "163 passed, 3 warnings in 20.63s",
+        "log_sha256": "fcb52e9d223ae23a267eea4fffaf304cc8b443c1f91cf00941ff516a86405491"
+      }
+    ],
+    "static_checks": [
+      "git diff --check: exit 0",
+      "Round-four evidence byte comparison against base: identical",
+      "Pre-round-four source/test byte comparison: identical except preserved 0bccea65a and added roster regression",
+      "Commit trailers checked on task range: exit 0"
+    ],
+    "refresh_static_checks": [
+      "Service/router blobs exactly match a private-index reverse application of the original #8287 patch to current dev, preserving #8355 and 0bccea65a.",
+      "All #8355 assertion AST nodes are unchanged; only helper synchronization and its unused import changed.",
+      "Round-four and #8355 original evidence, hosted probe and acceptance tests are byte-identical to dev.",
+      "Inventory: exactly the start-order entry removed; all 419 other entries equal dev, unique and present on disk.",
+      "git diff --check, commit trailers and diff_budget: exit 0."
+    ]
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "chain owner after deploy",
+    "requirement": "Ten rounds of six control-room reads; all 200, cockpit verified runtime count matches standalone pulse or surface reason read_timeout.",
+    "routes": [
+      "cockpit",
+      "portfolio-book",
+      "quarterly-ranking",
+      "quarterly-ranking/formula",
+      "data-sources/summary?page_size=200",
+      "shell-summary"
+    ]
+  },
+  "residual_findings": [
+    {
+      "finding": "Restored hosted_acceptance defaults cover five routes, without shell-summary and without page_size=200. This is the required inverse of #8287, not a six-route hosted acceptance result.",
+      "disposition": "RC3 WP3.4 chain owner must use an explicit six-read harness (or #8355 probe when merged); round five owns future defaults. New local regression lists all six current routes explicitly."
+    },
+    {
+      "finding": "Pre-existing architecture inventory metadata drift: latest dev has 420 registered files but total_test_files=410; layer_summary counts 405 versus 420 entries, and live test/support discovery is broader (571 on dev, 570 after reverting start-order). This task corrects the conflicted total to the 419 actual registered files and retains the inherited per-layer summaries except its required router decrement.",
+      "disposition": "Handoff to RC3 WP3.4 coordinator for routing to the existing BFF test architecture/inventory owner; no new test entries or scanner policy changes in this revert."
+    }
+  ],
+  "source_invariants": {
+    "anchor_commit": "0620c0c2105deaa9dfd1e7feedd98fa7c9825daf",
+    "round_four_evidence_sha256": "ada67d374f08352fadfa0fc120d7a4ae3ba866a21d9be7d4e621e691b23e7e05",
+    "round_four_evidence_unchanged": true,
+    "later_commit_kept": "0bccea65ae57c7f09340f450d2a34ee3b5d01b7f: currency cohort key and dimensionless fraction unit; only service delta against pre-#8287 tree.",
+    "pre_round_four_bytes_match": [
+      "management_read_models/router.py",
+      "tests/test_bff_management_cockpit.py",
+      "tests/test_cockpit_idle_and_routes_cpu.py",
+      "tests/test_cockpit_fanout_cpu.py"
+    ],
+    "hosted_scale_test_delta": "Pre-#8287 fixture and assertions restored byte-for-byte, plus one new ten-round identity regression test.",
+    "pr_8355": "Merged as c747bd01de9a23fb553c0afc2879e792aee4388b; directory timeout source fix, registered test entry, hosted probe, acceptance tests and original evidence retained. Regression helper adapted to sequential sections: remove Barrier(2), retain event-controlled owner and every assertion.",
+    "unreverted_source_or_test_hunks": []
+  },
+  "test_change_justifications": [
+    {
+      "path": "tests/test_cockpit_section_start_order.py",
+      "change": "Delete all 356 lines from #8287 as required by acceptance 1: section start/dependency order, queue/deadline and parallel/reference parity tests belong to the removed implementation."
+    },
+    {
+      "path": "tests/test_bff_management_cockpit.py",
+      "change": "Exact inverse of #8287: restore ManagementReadTimeout, saturation and generic-error cases; remove built-in TimeoutError case with the reverted router mapping."
+    },
+    {
+      "path": "tests/test_cockpit_fanout_cpu.py",
+      "change": "Exact inverse: restore the pre-round-four owner fixture instead of the concurrent-server substitution."
+    },
+    {
+      "path": "tests/test_cockpit_hosted_scale_routes.py",
+      "change": "Exact inverse: restore server listen backlog and direct instance method resolver; keep all existing assertions. Add identity/roster regression using existing hosted-scale owner rows."
+    },
+    {
+      "path": "tests/test_cockpit_idle_and_routes_cpu.py",
+      "change": "Exact inverse: restore five-route probe defaults and original assertion; new roster test explicitly sends all six current reads."
+    },
+    {
+      "path": "tests/bff_test_architecture_inventory.json",
+      "change": "Remove only the deleted start-order test entry and decrement total/router counts; existing migration/import ceilings remain unchanged."
+    },
+    {
+      "path": "tests/test_cockpit_directory_timeout_roster.py",
+      "change": "#8355 helper blocked health at Barrier(2), which requires health and pulse to run concurrently and deadlocks after the required #8287 revert. Remove only this scheduling precondition and unused import. Keep owner start/release events, one-directory-call assertion, all three error cases, genuine-empty-tenant and byte-identical success assertions unchanged."
+    }
+  ],
+  "local_roster_evidence": {
+    "test": "test_reverted_cockpit_keeps_hosted_roster_under_six_concurrent_reads",
+    "fixture": "Existing hosted_scale_dataset: 173 personas (3 hosted trading personas, 1 Agora servant persona, 169 retired), 172 pools, 39 sources, 9 inbox items including 4 large incidents; real bound persona/runtime row identities and telemetry shapes.",
+    "runtime_ids": [
+      "rt-3b65a843",
+      "rt-3252fa75",
+      "rt-ad81501b"
+    ],
+    "rounds": 10,
+    "http_200": true,
+    "verified_runtime_count_each_round": 3,
+    "today_items_each_round": 3,
+    "cockpit_bytes_each_round": 126829,
+    "standalone_pulse_runtime_ids_match_each_round": true,
+    "read_timeout_surfaces": 0,
+    "limits": "Local owner HTTP fixture only. No hosted latency/CPU claim; rounds are immediate cold-cache rounds, not hosted 20-second samples. Fixture includes a non-trading servant persona but no active servant runtime binding; hosted acceptance must verify the actual excluded runtime too."
+  },
+  "runtime_budget": {
+    "change": "Removes the lazy process-wide 40-thread cockpit section executor. No added or changed persistent writer, recurring job or cache. Existing owner pool, cache caps/TTLs and jobs are restored to pre-#8287 behavior."
+  },
+  "delivery": {
+    "source": "pending independent review and merge",
+    "deployed": false,
+    "accepted": false,
+    "required_checks": "Commit trailers; Runtime mirror guard; Smoke acceptance; Service suites; Pantheon canonical review gate"
+  },
+  "original_base": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+  "base_refresh": {
+    "reason": "Dev advanced with PR #8357 before first handoff; first admission rejected without task state change.",
+    "method": "Normal merge of origin/dev, preserving published task commits without force push.",
+    "commit": "47737542148e81072fbb583e7c818ad53f24f340",
+    "bff_subtree_unchanged": true,
+    "verification": "git diff --exit-code c4400d58e HEAD -- services/control-plane/bff: exit 0",
+    "pr_8355": "Still OPEN, no #8355 source/test changes reverted."
+  },
+  "inventory_refresh": {
+    "base": "1bb00fb6239dbec4ff715e648ee8e67893d29c52",
+    "registered_unique_existing_files": 419,
+    "dev_registered_files": 420,
+    "dev_stale_total": 410,
+    "live_discovery_files_including_support": 570,
+    "note": "total_test_files describes registered inventory entries; live AST scan additionally discovers unregistered test/support files. No entries were added or removed beyond the reverted start-order test."
+  },
+  "latest_base_refresh": {
+    "conflict_merge": "303a8f4eab70b9afa1beaebe93a85433b891e046",
+    "conflict_base": "1bb00fb6239dbec4ff715e648ee8e67893d29c52",
+    "test_helper_anchor": "80ce1fca6332f519964e4a34abef9a8482fa7890",
+    "final_base": "edfed1280e8c7b1ae87abadbc9e171f8be674082",
+    "final_base_delta": "Only one additional problem-register row from PR #8361; BFF and acceptance sources/tests unchanged from the tested tree. Normal merges preserve all published task commits."
+  },
+  "contract_repair_refresh": {
+    "reason": "Human/Ops added the #8355 roster test to the artifact contract. Handoff then rejected because dev advanced to 8f3739ce9187626b6a3bd468adbfc8a716e226a7 during admission.",
+    "method": "Normal no-conflict merge preserving published task commits; dev delta changes only docs/operations/problem-register.md.",
+    "prior_head": "5caec30280801c6869b03acf06fdb150f1402d5c",
+    "base": "8f3739ce9187626b6a3bd468adbfc8a716e226a7",
+    "source_and_tests_unchanged": true,
+    "verification": "git diff --cached --exit-code -- services/control-plane/bff acceptance: exit 0 before manifest update; all previous passing source batches remain applicable.",
+    "assertion_parity": "All 27 assertion AST nodes and all three roster test functions match origin/dev, including the shared request snapshot assertion.",
+    "round_four_evidence_unchanged": true
+  },
+  "current_dev_conflict_refresh": {
+    "prior_reviewed_head": "feda225354c691fb758143941083ce2c8934eac0",
+    "base": "88c9797f64e3c06e22ded66c7c72a50ac48ebfda",
+    "method": "Normal merge of latest origin/dev preserving all published task commits.",
+    "conflict": "Only docs/operations/problem-register.md, WP3.4 cockpit row.",
+    "resolution": "Retained the reviewed round-four revert disposition and unchanged round-four evidence. Preserved every newer dev register line and the chain-owner follow-up paragraph naming BFF-COCKPIT-SHARED-READ-DEADLINE-20261203 and BFF-INBOX-READINESS-READ-LESS-20261203. Corrected the revert reviewer label from Claude2 to the canonical assigned reviewer Claude; follow-up task identities stay as recorded by dev.",
+    "runtime_and_test_scope": "BFF source/tests unchanged from reviewed head feda225354c691fb758143941083ce2c8934eac0; incoming dev changes in other services and their evidence are retained from the merge parent, with no task edits.",
+    "validation": "All bounded foreground batches completed with exit 0: 69 Cockpit/roster, 234 pulse/inbox/budget/architecture, 163 service/acceptance tests (466 total). No test assertion or runtime/test file changed during this refresh.",
+    "hosted": "Ten hosted six-read rounds remain the chain owner post-deployment obligation; no deployed or accepted claim.",
+    "conflict_base": "9d5fc9f3a750701a03fa53fe0fad6f7ab4aff7be",
+    "conflict_anchor": "b21156ac2f28eb6f766be39cfc0027f17df8d0ff",
+    "subsequent_base_refresh": "Dev advanced to 5b34a9eb106421a98ccd71c37d783c5093766ef6 with one unrelated register row only; merged cleanly while validations ran. BFF source/tests remain unchanged.",
+    "final_base_delta": "After the 5b34a9eb1 register-only merge, dev advanced to 88c9797f64e3c06e22ded66c7c72a50ac48ebfda with only scripts/ci_docs_only_change.py and scripts/test_ci_docs_only_change.py. Retained both unchanged from dev. No BFF, owner API, test fixture or acceptance change.",
+    "static_checks": [
+      "BFF subtree exactly equals prior reviewed head feda225354c691fb758143941083ce2c8934eac0.",
+      "419 unique registered inventory entries exist and equal current dev; only section-start-order entry removed.",
+      "All 27 directory-roster assertion AST nodes match dev.",
+      "Round-four evidence and hosted concurrent-roster probe/acceptance tests remain byte-identical to dev.",
+      "Every dev register line outside the cockpit row is retained unchanged; newer chain-owner follow-up paragraph is preserved.",
+      "git diff --check, commit trailers, ci_test_inventory.py check and diff_budget.py passed. Production net -34; tests net -359."
+    ]
+  }
+}

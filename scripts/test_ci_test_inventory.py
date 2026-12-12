@@ -158,6 +158,46 @@ def test_stage0_matrix_json_commands_are_read(tmp_path):
     assert cov == {"scripts/test_m.py": "whole"}
 
 
+def test_stage0_only_commands_are_not_counted_as_required_coverage(tmp_path):
+    assert ".github/workflows/stage-0-ci.yml" not in inv.WORKFLOW_SOURCES
+    assert ".github/pantheon-stage0-matrix.json" not in inv.WORKFLOW_SOURCES
+
+    stage0_wf = textwrap.dedent("""
+        jobs:
+          stage0:
+            steps:
+              - run: python3 -m pytest -q scripts/test_stage0_wf_only.py
+    """)
+    stage0_matrix = json.dumps({
+        "baseline": {"commands": ["python3 -m pytest -q scripts/test_stage0_matrix_only.py"]},
+    })
+    files = {
+        "scripts/test_one.py": "",
+        "scripts/test_stage0_wf_only.py": "",
+        "scripts/test_stage0_matrix_only.py": "",
+        ".github/workflows/stage-0-ci.yml": stage0_wf,
+        ".github/pantheon-stage0-matrix.json": stage0_matrix,
+    }
+    root = make_repo(tmp_path, files, CMD_WORKFLOW)
+    cov = inv.covered_files(root)
+    assert "scripts/test_one.py" in cov
+    assert "scripts/test_stage0_wf_only.py" not in cov
+    assert "scripts/test_stage0_matrix_only.py" not in cov
+    errors = inv.check(root)
+    assert any("scripts/test_stage0_wf_only.py" in e for e in errors)
+    assert any("scripts/test_stage0_matrix_only.py" in e for e in errors)
+
+    # When the default sweep is wired in branch-ci.yml, stage-0-only files enter the sweep.
+    root_sweep = make_repo(tmp_path / "with_sweep", files, CMD_WORKFLOW + SWEEP_STEP)
+    swept = inv.sweep_files(root_sweep)
+    assert "scripts/test_stage0_wf_only.py" in swept
+    assert "scripts/test_stage0_matrix_only.py" in swept
+    cov_sweep = inv.covered_files(root_sweep)
+    assert cov_sweep["scripts/test_stage0_wf_only.py"] == "sweep"
+    assert cov_sweep["scripts/test_stage0_matrix_only.py"] == "sweep"
+    assert inv.check(root_sweep) == []
+
+
 def test_sweep_runs_everything_not_exempt_by_default(tmp_path):
     wf = CMD_WORKFLOW + SWEEP_STEP
     files = {"scripts/test_one.py": "", "scripts/test_new.py": "", "scripts/test_red.py": ""}
@@ -190,3 +230,10 @@ def test_real_repository_passes_guard():
 def test_real_workflow_sweep_is_wired():
     ok, problems = inv._sweep_declared(inv.REPO_ROOT, inv.WORKFLOW_SOURCES)
     assert ok, problems
+
+
+def test_real_persona_strategy_discovery_runs_in_named_vectorbt_job():
+    target = "services/control-plane/persona/test_persona_strategy_discovery.py"
+    named = inv.covered_files(inv.REPO_ROOT, with_sweep=False)
+    assert named.get(target) == "whole"
+    assert target not in inv.sweep_files(inv.REPO_ROOT)

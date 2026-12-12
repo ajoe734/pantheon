@@ -1,0 +1,46 @@
+{
+  "scope": "local validation replay, no Research write, sample evidence envelope",
+  "production_blob": "ee2f18f9bfa71ef4da0f93c43ec4600881e380b4",
+  "deployed_backend": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
+  "cases": {
+    "original_return_only": {
+      "adopted_source_ids": [],
+      "reviewed_ids": [
+        "rt-action-978778a2e816de5292558b64c31fb79e"
+      ],
+      "rejections": []
+    },
+    "actual_id_collision": {
+      "adopted_source_ids": [
+        "rt-action-978778a2e816de5292558b64c31fb79e"
+      ],
+      "reviewed_ids": [
+        "rt-action-978778a2e816de5292558b64c31fb79e"
+      ],
+      "rejections": []
+    },
+    "independent_work_with_return": {
+      "adopted_source_ids": [
+        "independent-paper-valuation"
+      ],
+      "reviewed_ids": [
+        "rt-action-978778a2e816de5292558b64c31fb79e"
+      ],
+      "rejections": []
+    },
+    "repeated_new_action": {
+      "adopted_source_ids": [
+        "independent-paper-valuation"
+      ],
+      "reviewed_ids": [
+        "rt-action-978778a2e816de5292558b64c31fb79e"
+      ],
+      "rejections": [
+        {
+          "index": 1,
+          "reason": "duplicate_source_action_id"
+        }
+      ]
+    }
+  }
+}

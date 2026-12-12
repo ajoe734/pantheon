@@ -1,0 +1,18 @@
+{
+  "task": "TW-BROKER-PER-SYMBOL-TIMEOUT-CONTINUE-20261210",
+  "base": "ae099f87e",
+  "transient_classes": ["URLError (connect timeout/refused)", "TimeoutError (read timeout outside URLError)", "ConnectionError (reset)", "http.client.HTTPException", "HTTP 5xx"],
+  "still_stop_at_once": {"http": [401, 402, 403, 429], "classes": ["FinMindCredentialError", "FinMindQuotaError"], "rate_limit_header": "provider_rate_limit_header", "status": "provider_refused"},
+  "consecutive_transient_bound": 5,
+  "stopped_reason_on_bound": "provider_transient_outage",
+  "status_on_bound": "partial",
+  "worst_case_outage_seconds": {"formula": "5 * 30 s request timeout + 4 * 1.5 s spacing", "seconds": 156},
+  "retry": "skipped symbols are retried once at the end of the same window if wall and request budget remain; never marked attempted without a provider answer; cursor after_symbol only advances on main-pass answers, so the next window reaches skipped symbols",
+  "budgets": "failed requests count in requests_made, wall budget and 1.5 s spacing; quiet/market guard unchanged per request",
+  "receipt_new_counters": ["transient_failures", "transient_skipped", "symbols_pending", "transient_stop_bound", "last_transient_error"],
+  "refresh_summary_new_fields": ["transient_failures=", "pending="],
+  "tests": {"per_symbol_and_whole_market": "60 passed", "refresh_summary_subset (-k whole_market/broker/outcome)": "68 passed", "new tests failing on base": "11 failed on ae099f87e"},
+  "hosted_acceptance": "pending: market-data coordinator, read-only, a dedicated window with transient_failures >= 1 that continues to use its wall budget or completes",
+  "not_run": "full scripts/test_dev_tw_market_refresh.py exceeds bounded batch (>280 s); no provider calls, nothing run on hosted",
+  "findings_outside_scope": "none beyond: bound constant is module-level, not env-tunable"
+}

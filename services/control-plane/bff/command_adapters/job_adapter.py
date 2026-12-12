@@ -31,6 +31,7 @@ from .base import (
 
 try:
     from services.control_plane.bff.ports.research_commands import (
+        ResearchCommandAuthError,
         ResearchCommandConflictError,
         ResearchCommandError,
         ResearchCommandNotFoundError,
@@ -40,6 +41,7 @@ try:
     )
 except (ImportError, ValueError):
     from ..ports.research_commands import (
+        ResearchCommandAuthError,
         ResearchCommandConflictError,
         ResearchCommandError,
         ResearchCommandNotFoundError,
@@ -143,6 +145,7 @@ class JobCommandAdapter(DomainCommandAdapter):
                     native_id=native_id,
                     action_id=action_id,
                     params=params,
+                    auth_token=auth_token,
                 )
             if normalized_action == "archive":
                 _raise_job_action_unavailable(
@@ -316,19 +319,53 @@ class JobCommandAdapter(DomainCommandAdapter):
         native_id: str,
         action_id: str,
         params: Dict[str, Any],
+        auth_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         port = self._get_commands_port()
-        actor_id = str(params.get("actor_id") or "operator")
+        reason = str(params.get("reason") or "").strip()
+        if not reason:
+            err = ActionUnavailableError(
+                f"Cannot retry {job_id!r}: retry reason is required.",
+                action_id=action_id,
+                entity_type="Job",
+                error_code="VALIDATION_FAILED",
+                suggestion="Provide a non-empty reason when retrying a research run.",
+                retryable=False,
+                downstream_status=422,
+            )
+            err.job_id = job_id  # type: ignore[attr-defined]
+            err.source = "research_orchestrator"  # type: ignore[attr-defined]
+            err.reason = "validation_failed"  # type: ignore[attr-defined]
+            raise err
+        on_behalf_of = str(params.get("on_behalf_of") or params.get("actor_id") or "").strip() or None
+        tenant_id = str(params.get("tenant_id") or "").strip() or None
         idempotency_key = params.get("idempotency_key")
         requested_at = params.get("requested_at")
 
         try:
             result = port.retry_run(
                 native_id,
-                actor_id=actor_id,
+                reason=reason,
+                on_behalf_of=on_behalf_of,
+                auth_token=auth_token,
+                tenant_id=tenant_id,
                 idempotency_key=idempotency_key,
                 requested_at=requested_at,
             )
+        except ResearchCommandAuthError as exc:
+            err = ActionUnavailableError(
+                f"Cannot retry {job_id!r}: {exc.message}",
+                action_id=action_id,
+                entity_type="Job",
+                error_code="JOB_RETRY_UNAUTHORIZED" if exc.status_code == 401 else "JOB_RETRY_FORBIDDEN",
+                suggestion="Ensure the caller holds a valid, tenant-scoped operator credential accepted by the research orchestrator.",
+                retryable=False,
+                downstream_status=exc.status_code,
+            )
+            err.job_id = job_id  # type: ignore[attr-defined]
+            err.source = "research_orchestrator"  # type: ignore[attr-defined]
+            err.reason = "owner_auth_rejected"  # type: ignore[attr-defined]
+            raise err from exc
         except ResearchCommandNotFoundError as exc:
             err = ActionUnavailableError(
                 f"Cannot retry {job_id!r}: {exc.message}",

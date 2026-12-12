@@ -4031,6 +4031,13 @@ def _sem_bff_health_payload() -> Dict[str, Any]:
             "source_commit_sha": commit,
         }
     )
+    try:
+        from .personas.service import paper_risk_renewal_status
+
+        # Informational only: never feeds readiness or any deploy gate.
+        payload["paper_risk_renewal"] = paper_risk_renewal_status()
+    except Exception as exc:  # noqa: BLE001
+        payload["paper_risk_renewal"] = {"error": str(exc)[:200]}
     return payload
 async def sem_bff_health_alias():
     return _sem_bff_health_payload()

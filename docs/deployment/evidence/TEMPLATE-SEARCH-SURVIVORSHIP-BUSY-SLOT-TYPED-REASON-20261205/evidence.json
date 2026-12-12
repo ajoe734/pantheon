@@ -1,0 +1,18 @@
+{
+  "task": "TEMPLATE-SEARCH-SURVIVORSHIP-BUSY-SLOT-TYPED-REASON-20261205",
+  "change": "services/research/template_demand_search.py::_read_survivorship: busy slot (acquire(blocking=False) fails) now records survivorship_read_busy; measurement adds slot_busy (true only for busy). Real timeout keeps survivorship_read_timeout with slot_busy false.",
+  "unchanged": ["read itself", "timeout value", "slot size", "memo", "fail-closed behavior", "no retry added"],
+  "runtime_budget": "no new writer, file, table, job, cadence or cache; one boolean key in the existing survivorship_read measurement dict",
+  "consumers": [
+    {"path": "services/research/template_demand_search.py::_survivorship_refusal", "result": "no code change; embeds block reasons verbatim after template_search_unavailable:survivorship_unattested:, so the busy reason is carried as a typed unavailable refusal (test asserts)"},
+    {"path": "services/control-plane/bff/console_gap/alpha_factory.py::reason_code", "result": "no string match on survivorship_read_*; prefix split yields template_search_unavailable for busy and timeout alike; no change needed"},
+    {"path": "acceptance/discovery_pipeline_day.py::_search_unavailable / stage_template_search", "result": "classifies by 'unavailable' in reason or UNAVAILABLE_CODES; busy handled identically to timeout, not reason_not_recorded; no code change; test parametrized in acceptance/test_discovery_pipeline_day.py"},
+    {"path": "/bff/research-tasks last_reason_code", "result": "raw text passthrough, no matcher in repo"}
+  ],
+  "tests": {
+    "command": "/tmp/alpha-summary-venv/bin/python -m pytest -q services/research/tests/test_template_demand_search.py acceptance/test_discovery_pipeline_day.py",
+    "result": "152 passed, 18 skipped",
+    "cases": ["held slot -> survivorship_read_busy, slot_busy true, elapsed <5s", "slow read vs 0.01s timeout -> survivorship_read_timeout, slot_busy false", "normal read attested, slot_busy false"]
+  },
+  "hosted_proof": "pending: requires first serving Root after merge; read-only, no runs triggered"
+}

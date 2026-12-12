@@ -838,3 +838,62 @@ def test_declined_meeting_action_decisions_publish_their_own_recorded_reason(see
     assert mismatched.status_code == 200
     assert mismatched.json()["data"]["case_file_view"] == {
         "status": "unavailable", "reason": "case_file_invalid", "case_file": None}
+
+
+# --- the case-file research probe reads what the real BFF surfaces return (CASE-FILE-EVIDENCE-REAL-QUESTION-20261210)
+
+def _question_case_file(case_id="casefile-q"):
+    def ex(n, text):
+        return {"item_id": f"evidence:search_excerpt:ko-{n}", "kind": "search_excerpt", "source_owner": "search",
+                "source_id": f"ko-{n}", "excerpt": text, "retrieval_mode": "hybrid", "retrieval_score": 0.7,
+                "page_ref": f"https://news.example/{n}", "citations": [f"doc:ko-{n}"]}
+    return {"case_file_id": case_id, "digest": "d", "composed_at": "2026-12-11T00:00:00Z",
+            "subject": {"decision_type": "weight_change", "persona_id": "persona-a", "tenant_id": TENANT},
+            "groups": {"evidence": {
+                "status": "ok", "truncated": False, "unavailable": [],
+                "question": {"version": "evidence_question.v1", "keyword_terms": ["鴻海", "2317"],
+                             "mechanism_terms": ["momentum"], "underlyings": ["2317"],
+                             "search_query": "Recent news about 鴻海 (2317) momentum"},
+                "items": [ex(1, "鴻海 reports record shipments"), ex(2, "Hon Hai 2317 shares rise"),
+                          ex(3, "Taiwan index closes flat")]}}}
+
+
+def _load_probe():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    path = Path(__file__).resolve().parents[4] / "acceptance" / "probes" / "case-file-research-evidence"
+    loader = SourceFileLoader("cf_probe_real_bff", str(path))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def test_probe_judges_the_real_packet_projection(stack, tmp_path, monkeypatch):
+    packet = packet_with(_question_case_file())
+    client = packet_client(packet, tmp_path, monkeypatch)
+    view = client.get("/bff/ooda/packets/cycle-1", headers=headers()).json()["data"]["case_file_view"]
+    evidence = view["case_files"][0]["groups"]["evidence"]
+    assert evidence["question"]["version"] == "evidence_question.v1"
+    assert evidence["items"][0]["page_ref"] == "https://news.example/1"
+    assert evidence["items"][0]["citations"] == ["doc:ko-1"]
+    probe = _load_probe()
+    verdict = probe._judge(probe._case_files({"data": {"case_file_view": view}})[0])
+    assert verdict["verdict"] == "relevant" and verdict["distinct_pages"] == 3
+
+
+def test_probe_judges_the_real_meeting_shape_and_no_question_reason():
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+    probe = _load_probe()
+    case = _question_case_file()
+
+    def shaped(group):
+        raw = {"meeting_id": "mtg-1", "case_file": {"groups": {"evidence": group}}}
+        return shape_meeting_detail(raw, is_operator=True, caller_user_id="op", snapshot_at="2026-12-11T00:00:00Z")
+
+    found = probe._case_files({"data": shaped(case["groups"]["evidence"])})
+    assert probe._judge(found[0])["verdict"] == "relevant"
+    empty = {"status": "empty", "reason": "no_question", "items": [], "unavailable": [],
+             "question": {"version": "evidence_question.v1", "keyword_terms": [], "mechanism_terms": [],
+                          "underlyings": [], "missing": ["underlying", "mechanism"]}}
+    found = probe._case_files({"data": shaped(empty)})
+    assert probe._judge(found[0])["verdict"] == "no_question"

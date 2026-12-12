@@ -146,7 +146,9 @@ def test_session_close_boundary_and_normal_1440_capture(tmp_path, fetched, event
     assert len(result.records) == 2
     for row in result.records:
         assert row.metadata["event_time"] == f"2026-11-11T{event}Z"
-        assert row.metadata["available_time"] == f"2026-11-11T{fetched}Z"
+        # a price is available from its publication; the fetch time is kept separately
+        assert row.metadata["available_time"] == f"2026-11-11T{event}Z"
+        assert row.metadata["collector_capture_time"] == f"2026-11-11T{fetched}Z"
         invalid = replace(row, metadata={**row.metadata, "available_time": "2026-11-11T05:29:59Z"})
         with pytest.raises(cb.SourceEvidenceError, match="available_time must be >= event_time"):
             validate_external_source_record(invalid, connector=a.connector(), force=True)

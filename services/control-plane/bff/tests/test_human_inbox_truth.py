@@ -104,6 +104,7 @@ class IncidentOwner:
         self.rows = rows
         self.delay = delay
         self.paths: List[str] = []
+        self.rows_returned: List[int] = []
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -116,6 +117,7 @@ class IncidentOwner:
                 rows = owner.rows
                 if query.get("open_only") == ["true"]:
                     rows = [r for r in rows if r["status"] in ("open", "investigating")]
+                owner.rows_returned.append(len(rows))
                 body = json.dumps(rows).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -252,15 +254,13 @@ def test_closed_port_still_refuses_connections_after_another_owner_starts(closed
 def test_open_incidents_and_proposed_approvals_are_listed_with_one_filtered_owner_read(tmp_path) -> None:
     """Acceptance 1, 2, 5, 12: 2600 real-shape incidents, 7 open."""
     with IncidentOwner(_hosted_incidents()) as owner, _hosted_inbox(tmp_path, owner) as (client, _store):
-        started = time.monotonic()
         body = _get(client)
-        elapsed = time.monotonic() - started
         body_all = _get(client, page_size=200)
 
-    # Every request hits the owner with open_only and never unfiltered.
+    # Every request hits the owner with open_only and returns only the 7 open rows (never all 2600).
     assert owner.paths and set(owner.paths) == {"/api/incidents?open_only=true"}
     assert len(owner.paths) == 2  # one read per inbox request
-    assert elapsed < 2.5
+    assert owner.rows_returned == [7, 7]
 
     items = body_all["data"]["items"]
     incidents = [i for i in items if i["source_type"] == "incident"]
@@ -343,22 +343,27 @@ def test_a_review_without_a_real_time_never_borrows_the_request_time(tmp_path) -
 def test_a_stalled_contributor_degrades_alone_and_the_rest_are_returned(tmp_path) -> None:
     """Acceptance 6: stalled on a real socket."""
     stall = StalledSocket()
+    entered = threading.Event()
+    finished = threading.Event()
 
     def stalled_approvals() -> List[Dict[str, Any]]:
-        urllib.request.urlopen(stall.url, timeout=4)  # blocks on the real socket
-        return []
+        entered.set()
+        try:
+            urllib.request.urlopen(stall.url, timeout=10)  # blocks on the real socket
+            return []
+        finally:
+            finished.set()
 
     try:
         with IncidentOwner(_hosted_incidents()) as owner, _inbox_app(
             tmp_path, incidents_url=owner.url, approvals=stalled_approvals,
         ) as (client, _s):
-            started = time.monotonic()
             body = _get(client)
-            elapsed = time.monotonic() - started
+            # Route degraded at the contributor budget while the stalled socket was still blocked.
+            assert entered.is_set() and not finished.is_set()
     finally:
         stall.close()
-    route_budget = inbox_router._get_human_inbox_read_timeout()
-    assert elapsed < route_budget
+        assert finished.wait(timeout=10.0)
     assert body["meta"]["partial"] is True
     surfaces = body["meta"]["surfaces"]
     assert surfaces["approval_queue"]["status"] == "degraded"

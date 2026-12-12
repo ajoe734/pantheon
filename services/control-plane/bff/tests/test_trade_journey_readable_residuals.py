@@ -879,60 +879,24 @@ def test_producer_to_projector_to_bff_omitted_or_invalid_fee_and_tax():
 
 def _ephemeral_postgres_dsn():
     import os
-    import shutil
-    import socket
-    import subprocess
-    import time
-    import uuid
     import pytest
+    from scripts.disposable_container import PostgresUnavailable, postgres_container
 
     explicit = os.getenv("TEST_DATABASE_URL")
     if explicit:
         yield explicit
         return
-    if shutil.which("docker") is None:
-        pytest.skip("TEST_DATABASE_URL is not set and Docker is not available")
-    probe = subprocess.run(["docker", "info"], capture_output=True, text=True, check=False)
-    if probe.returncode != 0:
-        pytest.skip("TEST_DATABASE_URL is not set and Docker daemon is not reachable")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
-    cname = f"pantheon-tj-bff-{uuid.uuid4().hex[:10]}"
-    started = subprocess.run(
-        [
-            "docker", "run", "--rm", "-d", "--name", cname,
-            "-e", "POSTGRES_PASSWORD=postgres",
-            "-e", "POSTGRES_USER=postgres",
-            "-e", "POSTGRES_DB=postgres",
-            "-p", f"127.0.0.1:{port}:5432",
-            "postgres:16-alpine",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if started.returncode != 0:
-        pytest.skip(f"Failed to start PostgreSQL container: {started.stderr}")
-    dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
     import psycopg  # type: ignore[import]
 
-    deadline = time.monotonic() + 15.0
-    connected = False
-    while time.monotonic() < deadline:
-        try:
-            with psycopg.connect(dsn, connect_timeout=1):
-                connected = True
-                break
-        except Exception:
-            time.sleep(0.2)
-    if not connected:
-        subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
-        pytest.skip("PostgreSQL container did not become healthy in time")
+    def _connect(dsn):
+        with psycopg.connect(dsn, connect_timeout=1):
+            pass
+
     try:
-        yield dsn
-    finally:
-        subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
+        with postgres_container("pantheon-tj-bff", _connect) as dsn:
+            yield dsn
+    except PostgresUnavailable as exc:
+        pytest.skip(str(exc))
 
 
 def test_database_backed_recon_mismatch_and_attention_routes_align_with_read_model_and_acceptance_probe():

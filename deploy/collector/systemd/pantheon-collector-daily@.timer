@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule Pantheon Collector Daily Source (%i)
+
+[Timer]
+OnCalendar=*-*-* 10:45:00 UTC
+RandomizedDelaySec=300
+Persistent=true
+Unit=pantheon-collector@%i.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+{
+  "task": "DEV-CI-RESEARCH-TRIAL-OP-READBACK-MOCK-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "status_claim": "test-only fix on task branch; not merged at time of writing",
+  "cause": "4c920d3a44 (POOL-TRIAL-ADMISSION-OPERATOR-DECISION-READBACK-20261210) made the cycle read GET /api/evolution/proposals/{decision_id}; the fake transport in this integration test handled only POST, so the read raised AssertionError and the receipt was read_failed instead of queued",
+  "change": {
+    "services/research/tests/test_persona_cycle_demand_integration.py": [
+      "transport() serves GET /api/evolution/proposals/{decision_id}: the queued body plus decision_state=proposed, empty review_chain, null approval_decision_id; an error with code=404 when absent (same shape as GovernanceDouble in services/persona/test_pool_autonomy_cycle.py)",
+      "repeat-cycle assertion changed from operator_decision.status=already_queued to the full awaiting_operator receipt (decision_id, decision_state=proposed): under the readback contract the cycle reads the existing decision and does not POST again. The one-proposal, one-consultation and not-admitted assertions are unchanged"
+    ]
+  },
+  "verification": {
+    "command": "python -m pytest -q -p no:cacheprovider services/research/tests/test_persona_cycle_demand_integration.py",
+    "before": "1 failed (test_risk_oppose_becomes_operator_decision_and_never_admits), 5 passed",
+    "after": "6 passed (local, 2026-12-10)",
+    "not_run": "full Research suite and hosted Branch CI Gate / Nonprod Deploy"
+  }
+}

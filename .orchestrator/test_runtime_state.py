@@ -415,6 +415,22 @@ class LoadRuntimeStateTests(unittest.TestCase):
             "2026-06-20T07:00:00Z",
         )
 
+    def test_host_storage_records_survive_save_and_reload(self) -> None:
+        state = runtime_state.default_state()
+        host = {"low": True, "free_gb": 12.0, "min_free_gb": 30.0, "path": "/", "changed_at": "2026-12-12T17:00:00Z"}
+        state["host_storage"] = host
+        failures = {"/wt/a": {"status_sha256": "abc", "attempts": 2, "reason": "incomplete"}}
+        sweep = {"at": "2026-12-12T17:12:12Z", "antigravity_history_removed": 4000}
+        state["worker_worktree_cleanup"]["archive_failures"] = failures
+        state["worker_worktree_cleanup"]["host_storage_sweep"] = sweep
+
+        runtime_state.save_runtime_state(self.config, state)
+        reloaded = runtime_state.load_runtime_state(self.config)
+
+        self.assertEqual(reloaded["host_storage"], host)
+        self.assertEqual(reloaded["worker_worktree_cleanup"]["archive_failures"], failures)
+        self.assertEqual(reloaded["worker_worktree_cleanup"]["host_storage_sweep"], sweep)
+
     def test_ordinary_v2_load_rejects_a_retired_cache_shape(self) -> None:
         self._write_json(
             self.root / "state.json",

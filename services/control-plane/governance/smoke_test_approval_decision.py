@@ -15,6 +15,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from approval_decision import (
     ActorRole,
     ApprovalDecision,
@@ -134,6 +138,8 @@ def main() -> int:
         "rationale": "Good",
         "created_at": "2026-04-10T00:00:00Z",
         "decided_at": "2026-04-10T00:01:00Z",
+        "tenant_id": "pantheon-test",
+        "owner_user_id": "test-user",
     }
     errors = validate_decision_json(valid_data)
     check("valid JSON decision has no errors", len(errors) == 0, str(errors))

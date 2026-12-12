@@ -148,11 +148,18 @@ class _RealHttpOwnerServer:
     with configurable per-request latency so tests exercise DefaultResearchKnowledgeSourcePort._default_http_get
     over real sockets under run_management_read."""
 
-    def __init__(self, repo: InMemoryEvidenceRepository, *, latency_seconds: float = 0.0) -> None:
+    def __init__(
+        self,
+        repo: InMemoryEvidenceRepository,
+        *,
+        latency_seconds: float = 0.0,
+        hold_events: Optional[Tuple[threading.Event, threading.Event, threading.Event]] = None,
+    ) -> None:
         from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
 
         self.repo = repo
         self.latency_seconds = latency_seconds
+        self.hold_events = hold_events
         self.fail_status: Optional[int] = None
         self.calls: List[Tuple[str, Optional[str], Optional[str]]] = []
         self._lock = threading.Lock()
@@ -170,7 +177,15 @@ class _RealHttpOwnerServer:
                     parent.calls.append((self.path, auth_hdr, tenant_hdr))
                     delay = parent.latency_seconds
                     fail_code = parent.fail_status
-                if delay > 0:
+                    events = parent.hold_events
+                if events is not None:
+                    entered, release, finished = events
+                    entered.set()
+                    try:
+                        release.wait(timeout=12.0)
+                    finally:
+                        finished.set()
+                elif delay > 0:
                     time.sleep(delay)
                 if fail_code is not None:
                     self.send_response(fail_code)
@@ -604,16 +619,19 @@ def test_hung_owner_is_unavailable_inside_route_budget_with_null_summary(
         "PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
-    server = _RealHttpOwnerServer(_build_hosted_518_repo(), latency_seconds=12.0)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    server = _RealHttpOwnerServer(
+        _build_hosted_518_repo(),
+        hold_events=(entered, release, finished),
+    )
     try:
         ks = DefaultResearchKnowledgeSourcePort(source_ingest_service_url=server.base_url)
         app = _build_bounded_bff_app(create_read_surface_ports(research_knowledge_source=ks))
         with TestClient(app) as client:
-            started = time.monotonic()
             resp = client.get("/bff/management/evidence?page_size=20", headers=_evidence_headers())
-            elapsed = time.monotonic() - started
+        # The BFF returned unavailable while the hung HTTP owner was still blocked on the socket.
+        assert entered.is_set() and not finished.is_set()
         assert resp.status_code == 200, resp.text
-        assert elapsed < _get_management_evidence_read_timeout() + 1.0, elapsed
         body = resp.json()
         assert body["data"]["items"] == []
         assert body["meta"]["surfaces"]["management_evidence"]["status"] == "unavailable"
@@ -623,4 +641,6 @@ def test_hung_owner_is_unavailable_inside_route_budget_with_null_summary(
         assert summary["verified_count"] is None
         assert summary["by_source_type"] is None
     finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
         server.close()

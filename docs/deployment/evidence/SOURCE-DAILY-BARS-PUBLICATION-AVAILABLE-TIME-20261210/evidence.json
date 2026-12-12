@@ -1,0 +1,160 @@
+{
+  "task_id": "SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "delivery_state": "source change only; nothing was run on hosted",
+  "capture_time_field": "collector_capture_time (record metadata of the run file line; not a daily_bars column)",
+  "rule": {
+    "new_rows": "collector_bundle.py _record: for collector-tw-twse-price-history / collector-tw-tpex-price-history rows of dataset tw_price_daily with a trade_date (status captures and other row datasets excluded), metadata.available_time = metadata.event_time (the value _market_event_time returns) and metadata.collector_capture_time = fetched_at. Never before 13:30 Taipei of the trade date, never after the fetch.",
+    "retained_copies": "daily_bars_store.price_available_time (one rule): a collector price-history copy whose available_time equals its own capture time (metadata.available_time) maps to metadata.event_time when that is on its own Taipei trade date, >= 13:30 and <= capture. Otherwise it is returned unchanged and counted (store counter capture_time_without_publication; backfill report days[d].capture_time_without_publication). Used by extract_rows (store merge, completion stage, capture repair) and scripts/backfill_daily_bars.py _avail. Completion stage schemas bumped to v3 so saved stages restart.",
+    "scope_pins": "tests in test_collector_bundle_connector.py: status capture (available_time = fetched_at, _status_captures fetched_at, observed_after_day hash), corporate actions (available_time = fetched_at, as_of revision order), news item, institutional flow."
+  },
+  "reader_inventory_daily_price_available_time": {
+    "method": "static reading by a read-only search agent, key claims re-checked in code; hosted PANTHEON_DAILY_PRICE_READER mode is not determinable from the repo (default run_files, market_data_storage.py:24-33)",
+    "needs_capture_time_now_reads_new_field": [
+      {
+        "site": "services/source_ingestion/tw_close_reconcile.py:178-182",
+        "before": "fetch-before-receipt proof on fetch time",
+        "after_without_fix": "fetched == event, check silently weakened",
+        "result": "reads collector_capture_time first (fallback available_time); runtime.py provenance_keys carries the field; test_close_lineage_fetch_proof_and_freshness_use_the_capture_time"
+      },
+      {
+        "site": "services/source_ingestion/pipeline.py:902-943 source_timestamp_state_for_result (-> runtime.py:1451-1558 stale status)",
+        "before": "freshness = last fetch",
+        "after_without_fix": "freshness = newest publication, false stale over weekends/holidays",
+        "result": "collector_capture_time is the first candidate, so freshness stays the last fetch"
+      }
+    ],
+    "point_in_time_readers_gain_history_by_design": [
+      "research/governed_market_dataset.py:480-490, 583-618, 1031-1051 (dataset_for, _resolve_symbol_sessions, read_governed_market_snapshot): bars of 2024-11-11..2026-11-06 were dropped at any earlier as_of, now included",
+      "research/template_demand_search.py:343-347 market_from_dataset: copies stored value",
+      "registry/candidate_pool.py:201-208 _visible_bars, :247-290 _BarIndex: hidden before 2026-11-11, visible from publication (tested)",
+      "source_ingestion/candidate_pool_market_feed.py:222-243 (daily_bars reader): carries stored value",
+      "research/alpha_templates/evaluator.py:632-642,756 and schedule.py:101-109: available_time becomes the bar timestamp; one timestamp per session instead of one for all backfilled bars",
+      "member virtual books: execution/lean_runtime/member_virtual_book.py:492-502 resolve_governed_dataset(sessions=...) -> _resolve_symbol_sessions: confirmed to read through governed_market_dataset; same result for a now cutoff after 2026-11-11",
+      "training-session/source_dataset_authority.py:823-826: latest-record not-in-future only, default connector is official; unchanged; tw_price_daily excluded from feature wrappers",
+      "persona/pool_dataset_authority.py, openclaw persona_tool_broker, research/main.py, card_production_wiring.py, distillation_controller.py, persona_strategy_pool.py, research-worker-gateway: indirect through governed_market_dataset"
+    ],
+    "null_checks_only": [
+      "daily_bars_completion.py:241-265,338-378",
+      "daily_bars_store.py volume_health (~1823-1864)"
+    ],
+    "capture_time_readers_unchanged_by_design": [
+      "daily_bars_store.py status capture fetched_at and observed_after_day (~2006, ~2227-2230)",
+      "candidate_pool_market_feed.py:447 status captures",
+      "corporate_action_reader.py"
+    ],
+    "known_residuals_not_changed": [
+      "candidate_pool_market_feed.py:113-121 _bar and :186-192 _read_bars (run_files mode) take the string-larger available_time per (symbol, session) and do not apply price_available_time: old run files still carry capture time, so in run_files mode history stays invisible before 2026-11-11; the restamp fixes the parquet store only. Needs the hosted reader mode confirmed by the coordinator.",
+      "pipeline.py:236-239 and runtime.py:2808-2836 use available_time as a same-source newer-revision tiebreak; for re-fetches of identical price content it now ties. pipeline.py:1696-1698 reuse identity includes available_time, so a re-fetch of identical content is reused and the newer collector_capture_time is not persisted (first one kept). Low impact, prices identical.",
+      "evidence captured_at (pipeline.py:247,261-273 -> research_knowledge_source.py:414, pg_store.py:535) now shows publication for new price bundles; summary metadata allowlist drops collector_capture_time.",
+      "price_adjustment.py: historical as_of reads now return bars while corporate actions captured later stay hidden (unadjusted for events unknown then)."
+    ]
+  },
+  "pin_inventory": {
+    "method": "static reading by a read-only search agent; load-bearing claims below re-read before this note",
+    "after_restamp_every_affected_row_content_hash_day_content_digest_generation_and_gmd_id_changes": true,
+    "recomputed": [
+      "daily_bars_store.restamp_available_time -> _publish_day: row hash, day digest, generation, survivorship evidence bound to the new digest in the same write",
+      "governed_market_dataset.py:233-236 _snapshot_id, :262-319 boundary, :336-358/:960-998 manifest digest",
+      "daily_bars_completion.py:305-312,403-409: stored digest differs, each day is re-examined in bounded runs (pending_days and unexamined counts rise temporarily)",
+      "candidate_pool_market_feed.py:196-209,916 _daily_bars_digest / bars_ref; survivorship_attestation caches",
+      "intraday_reconcile.py:372-378,765-776 line_sha256 from row content_hash; rewritten only if a past session is reconciled again (reconciled_at moves to the re-run time)",
+      "persona/pool_dataset_authority.py:210-222, pool_autonomy_cycle.py, persona_strategy_pool.py: resolve fresh each cycle, no snapshot_id"
+    ],
+    "refused": [
+      {
+        "id": "A1",
+        "site": "Registry card StrategySpec metadata.backtest_dataset (strategy_spec/conversion.py:408-418, minted distillation_controller.py:419-431,542) compared in card_production_wiring.py:333,361 -> governed_market_dataset.py:549,681 snapshot_not_reproducible",
+        "effect": "revalidation_worker.py:1308-1318 swallows the error and drops the dataset, gate fails missing_backtest_run, queue goes to DLQ after 3 attempts; replay_dlq cannot succeed because the pin is in the immutable spec",
+        "affects": "specs pending, in DLQ, or gate-ready drafts (replication_controller.py:184-231); already revalidated specs are not re-resolved",
+        "undetermined": "whether the card path is on in hosted and how many such specs exist"
+      },
+      {
+        "id": "A2",
+        "site": "distillation_controller.py:404-408 _BINDING_CACHE keyed without a daily_bars signature",
+        "effect": "a running strategy-distillation-worker keeps minting specs with the pre-restamp gmd id after the restamp",
+        "action": "restart strategy-distillation-worker after --apply"
+      },
+      {
+        "id": "A3",
+        "site": "distillation_controller.py:645-652 crash replay of an unacknowledged job",
+        "effect": "rebuilds payload with a new id and raises conflicting distillation lineage; only for jobs in flight across the restamp",
+        "action": "drain the distillation queue before --apply"
+      },
+      {
+        "id": "A4",
+        "site": "PANTHEON_L2_CARD_DATASET_ID if set to a pinned gmd id",
+        "effect": "status unavailable, retried every 15 min; compose default is the logical id governed-market:tw-daily; hosted value undetermined"
+      },
+      {
+        "id": "C",
+        "sites": "alpha_templates/schedule.py:173-175 (cycle abandoned, recovers automatically); persona_tool_broker.py:6245-6292 and research/main.py:1452-1463 (409/422, re-read); research-worker-gateway/main.py:798-815 and persona_research_workflow.py:439-490 (403 for old pins, new read); scripts/cleanup_market_run_files.py:256-261 (backfill report digest differs, re-run the backfill report); governed_market_dataset.py probes",
+        "effect": "caller-held pins refuse, recover by re-reading"
+      }
+    ],
+    "live_paper_path": [
+      {
+        "id": "B1",
+        "site": "candidate_pool_market_feed.py:205-209,916 bars_ref daily_bars@sha256:<digest of all day manifests> -> pool_market_inputs.py:199 source_ref -> member_virtual_book.py:931-937",
+        "effect": "a decision day marked before the restamp and observed again after it raises conflicting virtual mark for the same bar; the signal_generation event is DLQ'd; next decision day appends normally",
+        "note": "pre-existing for any daily_bars write between two observations of one day"
+      },
+      {
+        "id": "B2",
+        "site": "registry/candidate_pool.py:754-759 digest -> paper_signal_producer.py:1124-1144 decision_id / signal_id",
+        "effect": "a re-poll of the same bar after the restamp has a new id and is not deduped; duplicate paper decision for the day is not ruled out for non-portfolio screened artifacts"
+      }
+    ],
+    "historical_record": [
+      "schedule.py:218,237,263 cycle snapshot ids",
+      "persona_strategy_pool.py:736,571-576",
+      "research/pool_admission.py:182",
+      "template_demand_search.py:367,417,446,573-580,670",
+      "replication/gate.py:1459-1475",
+      "persona_tool_broker.py:6350-6430 receipts",
+      "persona_research_workflow.py:636,940-1065",
+      "paper_signal_producer.py:3422-3436 stored candidate pool snapshots",
+      "member_virtual_book.py:534,1252-1273 governed-replay source_ref"
+    ],
+    "STOP_CONDITION_REPORT": "Acceptance 5 says the task stops and reports before any hosted step if a live paper or persona path would refuse. Items A1 (persistent, manual repair) and B1/B2 (same-day, paper) are such paths. The source change and tool are delivered; no hosted step may run until the market-data coordinator has listed Registry card specs and replication queue/DLQ entries with backtest_dataset.dataset_id starting gmd-, drained the distillation queue, paused the paper signal producer or picked a window with no open decision for the current day, and agreed to restart strategy-distillation-worker after --apply."
+  },
+  "restamp_tool": {
+    "path": "scripts/restamp_daily_bars_available_time.py",
+    "defaults": "dry run; --apply writes; --root, --from, --to required",
+    "writes": "DailyBarsStore.restamp_available_time under the manifest flock: new generation per changed day, available_time and row hash only, survivorship evidence rebuilt by _publish_day; part files left by an interrupted write of the day are removed under the same lock; the store is opened with a no-op fault hook so its start-up repair of another dataset cannot write in a dry run",
+    "classification": "rows_to_change when the stored time is the capture time of a retained identical-price collector copy that has a valid publication time; rows_already_correct; rows_without_retained_copy; price_conflicts; rows_without_valid_publication",
+    "report": "per venue and total: days, days_to_change, rows_examined, rows_to_change, rows_already_correct, rows_without_retained_copy, price_conflicts, rows_without_valid_publication, old/new available_time range, bytes_to_write; total: peak_rss_mb, elapsed_seconds, max_day_bytes_to_write; per-venue bytes_to_write is the total shared by the venue's rows to change",
+    "resume": "per-day commits; interruption tests at after_temp_write, after_lineage, before_manifest_rename, after_manifest_rename; second run writes nothing (snapshot of the tree is byte-equal)"
+  },
+  "runtime_budget": {
+    "new_job_or_recurring_writer": false,
+    "added_bytes_per_row": "0 in daily_bars (no new column); about 48 bytes per collector run-file line for the metadata field collector_capture_time",
+    "added_bytes_per_day": "0 in daily_bars",
+    "bytes_written_for_483_days": "not measured here (no hosted access). Bound: each day is rewritten as one generation of about its current size; the store design target is 4,000,000 bytes per day (alarm 6,000,000), so at most about 483 x 4 MB = 1.9 GB written, within the 2.5 GB store ceiling. The coordinator's dry run reports the exact bytes_to_write.",
+    "temporary_extra_disk": "one day at a time: _publish_day removes the previous generation's part files right after the manifest swap, so at most one day (<= 6 MB alarm line) exists twice; hosted had 12 GB free on 2026-12-10",
+    "old_generation_removal": "automatic, in the same write (daily_bars_store._publish_day stale unlink); leftovers of an interrupted write are removed by the next restamp run for that day"
+  },
+  "tests": {
+    "passed": [
+      "scripts/test_restamp_daily_bars_available_time.py (10)",
+      "scripts/test_backfill_daily_bars.py (19)",
+      "services/source_ingestion/tests/test_daily_bars_store.py (64)",
+      "test_daily_bars_completion.py (49)",
+      "test_collector_bundle_connector.py and all test_collector_*.py",
+      "test_tw_close_reconcile.py (39)",
+      "test_candidate_pool_market_feed.py, test_controller_worker.py, services/registry/test_candidate_pool.py (366 with close reconcile and provisional open)",
+      "services/research/tests/test_template_demand_search.py::test_history_captured_on_one_day_is_point_in_time_visible_after_restamp",
+      "test_governed_market_dataset.py",
+      "other source_ingestion pipeline/runtime/market_data_storage/survivorship/connector files"
+    ],
+    "point_in_time": "hosted-shaped fixture (history captured 2026-11-11, 2025 and 2026-10/11 sessions): invisible at a 2025 decision day before the restamp, visible after; a bar is visible from the start of the next Taipei day, not at 00:00 or 14:29:59 of its own day, visible at 14:30:00; open/high/low/close/volume/traded_value/trading_status of every row unchanged; _visible_bars and _BarIndex agree",
+    "existing_tests_updated": [
+      "test_collector_bundle_connector.py price rows now expect available_time = event_time and collector_capture_time = fetched",
+      "test_collector_market_early_fetch_pit.py same (in the artifact contract)",
+      "deploy/collector/tests/test_price_published_not_after_fetch.py: current reader expects available_time = published_at and collector_capture_time = fetched_at; older reader revisions still expect fetched_at (CI shard 0 found it; added to the artifact contract by Human/Ops, PR #8725)"
+    ],
+    "failing_not_caused_here": "scripts/test_cleanup_market_run_files.py: 5 tests fail (test_known_readers_list_matches_the_code, test_every_run_file_reader_in_the_code_is_listed, and the dual-write cases for tw_market_status_capture, tw_trading_holidays, tw_trading_suspension). The same 5 fail on an unmodified origin/dev ef9b9393c export, so this task does not cause them."
+  },
+  "residual_finding_other_collector_datasets_backfilled_2026_11_11": "Institutional flow (tw_institutional_flow), margin and index (tw_index_daily) rows from the same backfill keep available_time = fetch time by decision. They carry the same defect (capture day as availability). Not changed and not counted here (no hosted access); the coordinator should count the stored rows of those datasets with available_time on 2026-11-11."
+}

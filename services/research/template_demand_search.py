@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 from collections import Counter
+from datetime import timezone
 import fcntl
 import hashlib
 import json
@@ -24,37 +25,40 @@ from pathlib import Path
 from queue import Queue
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, Sequence
 
 from services.execution.shioaji_adapter import normalize_taiwan_symbol
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
 from services.registry.candidate_pool import market_survivorship_attested, missing_survivorship_attestations
 from services.registry.strategy_artifact import validate_strategy_artifact
+from services.source_ingestion.candidate_pool_market_feed import _PRICE_LIKE as _DAILY_PRICE_LIKE_DATASETS
 from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
 from services.source_ingestion.survivorship_attestation import attest_daily_bars_window
 
 FAMILY_TRIAL_BUDGET = 500
 RUN_BUDGET = 50
-# Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125):
-# 1. Memory guard: peak RSS of evaluate_template_candidate is not driven by symbols x days alone. Measured in a
-#    standalone Python 3.12 process on the dev VM over recorded TWSE series (KMID): the interpreter baseline before
-#    evaluation is 118 MiB (123,731,968 B), 2x680 peaked at 364 MiB (381,681,664 B, +246 MiB) and 10x520 peaked at
-#    316 MiB (+198 MiB). One evaluation therefore adds up to 246 MiB (257,949,696 B) over the process baseline.
-#    Before evaluating, we read process RSS (/proc/self/statm) and the container memory limit (/sys/fs/cgroup/memory.max,
-#    falling back to RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the 1024 MiB compose limit of research-orchestrator-svc)
-#    and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 246 MiB exceeds 90% of the limit
-#    (or when RSS or the limit is unreadable).
-# 2. Symbol-day guard (second bound): the registry replays the screen once per trading day over the whole market
-#    (43.6 s for 2x520, 161.6 s for 5x520, 286.6 s for 10x520 at ~90 MiB). 10x520 = 5200 symbol-days remains the second
-#    bound; a boundary above either guard is refused before compiling or spending a family trial, never truncated.
-# Service cap measured with the governed dataset loaded and one 60x485 real backtest; see task evidence.
+# Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125, re-derived by
+# TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
+# 1. Template-search memory: cold bound covers the 563 MiB hosted-shape replay.
+#    Use the cold bound until a warm evaluation has been measured, then its maximum plus 32 MiB.
+#    Keep the original 448 MiB export for the independent revalidation worker.
+# 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
+#    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
+#    45.2-46.7 s at 50x487, and 52.6-54.1 s at 58x487 (OLS 3.28 s + 1.757 ms/symbol-day -> 56.10 s at hosted 60x501
+#    and 58.10 s at 60x520; screened+control diagnostic 157.6 s at 58x487 under load 5.9-9.6), well within the 287 s at
+#    which the former 10x520 bound (5,200 symbol-days) was measured. MAX_EVALUATION_SYMBOL_DAYS is set to 31,200
+#    (60x520, +10.5% above measured 58x487), admitting hosted 60x500 and observed 60x501 (30,060) plus 2-year calendar
+#    variance; any boundary above either guard is refused before compiling or spending a trial, never truncated.
+# Service cap evidence: docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json.
 # The source-attestation preflight runs before either resource guard.
-EVALUATION_MEMORY_INCREMENT_BYTES = 246 * 1024 * 1024
+EVALUATION_MEMORY_INCREMENT_BYTES = 448 * 1024 * 1024
+SEARCH_COLD_BYTES = 640 * 1024 * 1024
+SEARCH_MARGIN_BYTES = 32 * 1024 * 1024
 DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
-MAX_EVALUATION_SYMBOL_DAYS = 5200
+MAX_EVALUATION_SYMBOL_DAYS = 31200
 _UNSET = object()
 # Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
 # hosted combined cold read took 64.399 s; allow 25.601 s margin (39.8%). No
@@ -115,15 +119,19 @@ def _validated_survivorship(owner: Mapping, sessions: list[str], memo: dict) -> 
     return result
 
 
-def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) -> tuple[dict, dict]:
+def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float, *,
+                      symbols: list[str] | None = None) -> tuple[dict, dict]:
     started = time.monotonic()
     output: Queue = Queue(maxsize=1)
     abandoned = threading.Event()
+    slot_busy = False
 
     def read():
         try:
             try:
-                result = _validated_survivorship(attest_daily_bars_window(root, sessions), sessions, _SURVIVORSHIP_MEMO)
+                result = _validated_survivorship(
+                    attest_daily_bars_window(root, sessions, **({"symbols": symbols} if symbols is not None else {})),
+                    sessions, _SURVIVORSHIP_MEMO)
             except Exception as exc:
                 result = _survivorship_failure(sessions, "survivorship_read_error:" + type(exc).__name__)
             if not abandoned.is_set():
@@ -145,13 +153,16 @@ def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) 
         else:
             result = output.get_nowait()
     else:
-        result = _survivorship_failure(sessions, "survivorship_read_timeout")
+        # An earlier abandoned read still holds the slot: name it separately
+        # from a real timeout of this read. No retry; the read is unchanged.
+        slot_busy = True
+        result = _survivorship_failure(sessions, "survivorship_read_busy")
     try:
         memory_peak = int(Path("/sys/fs/cgroup/memory.peak").read_text().strip())
     except (OSError, ValueError):
         memory_peak = None
     return result, {"elapsed_seconds": time.monotonic() - started, "timeout_seconds": timeout_seconds,
-                    "cgroup_memory_peak_bytes": memory_peak}
+                    "slot_busy": slot_busy, "cgroup_memory_peak_bytes": memory_peak}
 
 
 def _survivorship_refusal(market: Mapping) -> str:
@@ -225,13 +236,115 @@ def _symbols(universe):
                    for code, venue in map(normalize_taiwan_symbol, universe)})
 
 
+# The status of the corporate-action store is one local indexed read; a slow or unreadable one is an unknown status.
+CORPORATE_ACTION_READ_TIMEOUT_SECONDS = 10.0
+_VENUE_OF_KEY = {"TW": "TWSE", "TWO": "TPEx"}
+
+
+def _non_traded_sessions(attestation: Mapping) -> dict:
+    """Per-session non-traded map from the owner's attestation, keyed by ``candidate_pool_market`` symbols.
+
+    Additive and execution-only: screen eligibility, factors and selection never read it. A missing or
+    malformed owner block is an unknown status (empty map, every venue unknown), never "traded".
+    """
+    from services.registry.candidate_pool import canonical_symbol
+
+    block = (attestation.get("suspended") or {}).get("non_traded") if isinstance(attestation, Mapping) else None
+    if not isinstance(block, Mapping) or not isinstance(block.get("sessions"), Mapping):
+        return {"schema_version": "non_traded_sessions.v1", "status": "unknown", "sessions": {},
+                "status_unknown": {}, "reason": "attestation carries no non-traded status"}
+    sessions: dict[str, dict] = {}
+    for session, venues in block["sessions"].items():
+        for venue, item in (venues or {}).items():
+            for name in ("no_close_row", "suspension_record"):
+                for symbol in item.get(name) or ():
+                    try:
+                        key = canonical_symbol(symbol)
+                    except ValueError:  # not a screenable equity: no screen decision can name it
+                        continue
+                    sessions.setdefault(session, {}).setdefault(key, {
+                        "inputs": [], "ref": str(item.get("ref") or "")})["inputs"].append(name)
+    unknown = {}
+    for venue, days in (block.get("status_unknown") or {}).items():
+        unknown["TW" if venue == "TWSE" else "TWO"] = list(days)
+    return {"schema_version": "non_traded_sessions.v1", "status": "known", "sessions": sessions,
+            "status_unknown": unknown}
+
+
+def _corporate_action_halts(root: Path, symbols: list[str], sessions: list[str],
+                            timeout_seconds: float = CORPORATE_ACTION_READ_TIMEOUT_SECONDS) -> dict:
+    """Official half-open halt windows of the corporate-action reader; a failure or timeout is unknown."""
+    from datetime import date, timedelta
+    from services.source_ingestion.corporate_action_reader import MAX_SPAN_DAYS, read_corporate_actions
+
+    result: dict = {}
+
+    def read() -> None:
+        try:
+            qualified = sorted({f"{key.split('.')[0]}.{_VENUE_OF_KEY[key.split('.')[1]]}" for key in symbols})
+            first, last, windows, seen = date.fromisoformat(sessions[0]), date.fromisoformat(sessions[-1]), [], set()
+            while first <= last:
+                stop = min(last, first + timedelta(days=MAX_SPAN_DAYS))
+                got = read_corporate_actions(root, qualified, first.isoformat(), stop.isoformat())
+                by_id = {a["action_id"]: a for a in got["actions"]}
+                for w in got["halt_windows"]:
+                    if w["action_id"] in seen:
+                        continue
+                    seen.add(w["action_id"])
+                    action = by_id.get(w["action_id"]) or {}
+                    code = w["symbol"]
+                    windows.append({"symbol": f"{code}.{'TW' if w['venue'] == 'TWSE' else 'TWO'}",
+                                    "halt_start": w["halt_start"], "resume_date": w["resume_date"],
+                                    "action_id": w["action_id"],
+                                    "ref": f"tw_corporate_action/{w['action_id']}#rev{action.get('revision_id')}"})
+                first = stop + timedelta(days=1)
+            result["value"] = {"schema_version": "corporate_action_halts.v1", "status": "known",
+                               "windows": sorted(windows, key=lambda w: (w["symbol"], w["halt_start"]))}
+        except Exception as exc:
+            result["value"] = {"schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+                               "reason": "corporate_action_read_error:" + type(exc).__name__}
+
+    worker = threading.Thread(target=read, name="discovery-corporate-action-read", daemon=True)
+    worker.start()
+    worker.join(timeout_seconds)
+    if worker.is_alive() or "value" not in result:
+        return {"schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+                "reason": "corporate_action_read_timeout"}
+    return result["value"]
+
+
+# Single definition of the datasets carried by ``market_from_dataset`` (the gate market).
+# Reuses candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS);
+# no second hand-written dataset list. Add a dataset here only when ``market_from_dataset`` attaches it.
+GATE_MARKET_SERVED_DATASETS: frozenset[str] = _DAILY_PRICE_LIKE_DATASETS
+
+
+def unserved_gate_market_datasets(
+    inputs: Sequence[Mapping[str, Any]] | None,
+    *,
+    served: Collection[str] | None = None,
+) -> tuple[str, ...]:
+    """Sorted unique dataset names in ``strategy_logic.inputs`` not carried by ``market_from_dataset``."""
+    available = GATE_MARKET_SERVED_DATASETS if served is None else served
+    missing = {
+        str(item.get("dataset") or "").strip()
+        for item in (inputs or ())
+        if isinstance(item, Mapping)
+    }
+    missing.discard("")
+    return tuple(sorted(ds for ds in missing if ds not in available))
+
+
 def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
-                        timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS) -> dict:
+                        timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS,
+                        project_non_traded: bool = False) -> dict:
     """``candidate_pool_market.v1`` of the governed boundary, from the dataset's own stored bars only.
 
     The source owner attests the exact sessions carried by this payload once,
     before any template is evaluated. Errors and mismatched windows fail closed.
     A bar without a stored ``available_time`` is left out; nothing is invented or imputed.
+    Template search opts into non-traded code projection; other shared callers
+    retain the full owner response by default.
     """
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("invalid_survivorship_read_timeout")
@@ -259,13 +372,19 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     from services.research.governed_market_dataset import store_root
 
     attestation, measurement = _read_survivorship(
-        Path(root) if root is not None else store_root(), ordered, timeout_seconds)
+        Path(root) if root is not None else store_root(), ordered, timeout_seconds,
+        symbols=sorted(symbols) if project_non_traded else None)
     return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
             "source_refs": list(dataset["source_dataset_refs"]), "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,
+            "non_traded_sessions": _non_traded_sessions(attestation),
+            "corporate_action_halts": _corporate_action_halts(
+                Path(root) if root is not None else store_root(), sorted(symbols), ordered),
             "includes_delisted": attestation["includes_delisted"],
             "includes_suspended": attestation["includes_suspended"],
-            "survivorship_attestation": attestation, "survivorship_read": measurement}
+            "survivorship_attestation": attestation, "survivorship_read": measurement,
+            **({"price_adjustment": copy.deepcopy(dataset["price_adjustment"])}
+               if isinstance(dataset.get("price_adjustment"), Mapping) else {})}
 
 
 def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
@@ -386,6 +505,99 @@ def inputs_available(template: Mapping, universe: list[str], dataset: Mapping) -
     return bool(usable_symbols(template, universe, dataset)[0])
 
 
+
+class _SearchMemory:
+    """Process-wide, serialized by the template search lock across demand runs."""
+
+    def __init__(self):
+        self.pid = os.getpid()
+        self.completed = False
+        self.largest = None
+        self.valid = False
+
+    def begin(self, cold: int) -> tuple[int, int | None]:
+        if self.pid != os.getpid():
+            self.__init__()
+        try:
+            # Linux clear_refs mode 5 resets VmHWM to current RSS.
+            Path("/proc/self/clear_refs").write_text("5")
+            baseline = _peak_bytes()
+        except OSError:
+            baseline = None
+        if baseline is not None and self.valid and self.largest is not None:
+            return self.largest + SEARCH_MARGIN_BYTES, baseline
+        return cold, baseline
+
+    def finish(self, baseline: int | None) -> None:
+        peak = _peak_bytes() if baseline is not None else None
+        self.valid = peak is not None and peak >= baseline
+        # The first evaluation loads libraries and allocator arenas already
+        # included in subsequent RSS. Only later evaluations are warm samples.
+        if self.completed and self.valid:
+            self.largest = max(self.largest or 0, peak - baseline)
+        self.completed = True
+
+
+def _peak_bytes() -> int | None:
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                _, value, unit = line.split()
+                if unit == "kB" and int(value) > 0:
+                    return int(value) * 1024
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+_SEARCH_MEMORY = _SearchMemory()
+_COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1")
+
+
+def _gate_digest(gate) -> str:
+    config = getattr(gate, "config", None)
+    if config is None or isinstance(config, Mapping):
+        return _digest(config)
+    # GateConfig.to_dict() includes criteria but omits daily numeric thresholds.
+    return _digest([config.to_dict(), {k: v for k, v in vars(config).items()
+                                      if k not in ("required_criteria", "optional_criteria")}])
+
+
+def _reusable_attempts(rows, demand, day):
+    sources = {}
+    for row in rows:
+        if (row["status"] != "open" or row["tenant_id"] != demand["tenant_id"]
+                or row["demand_id"] == demand["demand_id"]):
+            continue
+        search = (row.get("discovery") or {}).get("template_search") or {}
+        for aid, receipt in (search.get("attempts") or {}).items():
+            if not isinstance(receipt, dict) or receipt.get("attempt_day") != day or "reused_from" in receipt:
+                continue
+            gate = receipt.get("gate")
+            status = receipt.get("status")
+            if (status not in ("rejected", "insufficient_history") or not isinstance(gate, dict)
+                    or not gate.get("gate_run_id") or gate.get("admission_status", status) != status
+                    or gate.get("replication_status", "failed") not in ("failed", "insufficient_history")
+                    or gate.get("passed") is True or "artifact" in receipt):
+                continue
+            key = receipt.get("reuse_key")
+            if not isinstance(key, str):
+                continue
+            summary = str(gate.get("summary") or status)[:96]
+            if len(json.dumps(summary)) > 100:
+                summary = status
+            sources[key] = {
+                "reused_from": {"demand_id": row["demand_id"], "attempt_id": aid,
+                                "gate_run_id": gate["gate_run_id"]},
+                "status": status, "summary": summary,
+            }
+    return sources
+
+
+def _registration_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}:{str(exc)[:200]}"
+
+
 class TemplateDemandSearch:
     """One bounded search, using the same durable gate counters as replication."""
 
@@ -393,7 +605,7 @@ class TemplateDemandSearch:
                  registrar=None, family_budget=FAMILY_TRIAL_BUDGET, run_budget=RUN_BUDGET,
                  max_symbol_days=MAX_EVALUATION_SYMBOL_DAYS,
                  memory_limit_bytes: Any = _UNSET,
-                 memory_increment_bytes: int = EVALUATION_MEMORY_INCREMENT_BYTES,
+                 memory_increment_bytes: int = SEARCH_COLD_BYTES,
                  cgroup_memory_max_path: Path = CGROUP_MEMORY_MAX_PATH,
                  statm_path: Path = PROC_STATM_PATH):
         if not 0 < family_budget <= FAMILY_TRIAL_BUDGET or not 0 < run_budget <= RUN_BUDGET:
@@ -408,7 +620,7 @@ class TemplateDemandSearch:
         if not isinstance(memory_increment_bytes, int) or isinstance(memory_increment_bytes, bool) \
                 or memory_increment_bytes < EVALUATION_MEMORY_INCREMENT_BYTES:
             raise ValueError("invalid_template_search_memory_increment")
-        self.memory_increment_bytes = memory_increment_bytes
+        self.memory_increment_bytes = max(SEARCH_COLD_BYTES, memory_increment_bytes)
         if memory_limit_bytes is _UNSET:
             env_limit = os.getenv(MEMORY_LIMIT_ENV)
             self.memory_limit_bytes = env_limit if env_limit is not None else DEFAULT_MEMORY_LIMIT_BYTES
@@ -423,18 +635,22 @@ class TemplateDemandSearch:
             fcntl.flock(lock, fcntl.LOCK_EX)
             # Refresh after acquiring the search lock: concurrent persona cycles
             # must see the prior receipt before they can run the same candidate.
-            demand = next(r for r in self.store.list(demand["tenant_id"], demand["persona_id"])
-                          if r["demand_id"] == demand["demand_id"])
+            rows = self.store.list(demand["tenant_id"])
+            demand = next(r for r in rows
+                          if r["demand_id"] == demand["demand_id"] and r["persona_id"] == demand["persona_id"])
             if demand["status"] != "open":
                 return demand
-            return self._run(demand)
+            timestamp = self.store._now().astimezone(timezone.utc).isoformat()
+            sources = _reusable_attempts(rows, demand, timestamp[:10])
+            del rows  # retain only compact references while running a backtest
+            return self._run(demand, timestamp, sources)
 
-    def _run(self, demand):
+    def _run(self, demand, timestamp, sources):
         from services.research.alpha_replication.admission import evaluate_template_candidate
         from services.research.candidate_registration import TemplateProofCapturingGate
 
-        timestamp = self.store._now().isoformat()
         previous = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
+        seen = {r.get("template_id") for r in previous.values() if isinstance(r, Mapping)}
         record = {"run_at": timestamp, "attempts": {}, "templates_attempted": 0,
                   "excluded": [], "excluded_by_reason": {}, "paper_only": True}
         tried = set(demand["tried_families"])
@@ -459,7 +675,7 @@ class TemplateDemandSearch:
             # A market supplied by the dataset owner is retained. Otherwise read
             # its exact-window attestation once before any template or trial.
             gate_dataset = {**dataset, "candidate_pool_market": dataset.get("candidate_pool_market")
-                            or market_from_dataset(dataset)}
+                            or market_from_dataset(dataset, project_non_traded=True)}
             market = gate_dataset["candidate_pool_market"]
             record["survivorship"] = {
                 "window": (market.get("survivorship_attestation") or {}).get("window"),
@@ -473,6 +689,7 @@ class TemplateDemandSearch:
                 record["reason"] = _survivorship_refusal(market)
                 return persist()
             entries = context["templates"]
+            gate_digest = _gate_digest(self.gate)
             if self.registrar is not None:
                 for prev_aid, prev_receipt in previous.items():
                     if (isinstance(prev_receipt, Mapping)
@@ -489,10 +706,15 @@ class TemplateDemandSearch:
                                if tpl_entry is not None
                                else {"template_id": tid, "inputs": prev_receipt["artifact"]["strategy_logic"]["inputs"]})
                         updated = copy.deepcopy(dict(prev_receipt))
-                        reg = self.registrar.register_passed_attempt(
-                            demand=demand, template=tpl, artifact=updated["artifact"], receipt=updated)
-                        updated.update(registration=reg, registry_id=reg["registry_id"],
-                                       baseline_ref=reg["approval_decision_id"])
+                        try:
+                            reg = self.registrar.register_passed_attempt(
+                                demand=demand, template=tpl, artifact=updated["artifact"], receipt=updated)
+                        except Exception as exc:  # a failed retry never stops the search
+                            updated["registration_error"] = _registration_error(exc)
+                        else:
+                            updated.pop("registration_error", None)
+                            updated.update(registration=reg, registry_id=reg["registry_id"],
+                                           baseline_ref=reg["approval_decision_id"])
                         record["attempts"][prev_aid] = updated
                         persist()
             for view in sorted(entries, key=lambda v: v["entry"]["registry_id"]):
@@ -515,29 +737,41 @@ class TemplateDemandSearch:
                     tried.add(family)
                     record["excluded"].append({"template_id": tid, "family_id": family, "reason": "family_tried"})
                     continue
-                if any(isinstance(r, Mapping) and r.get("template_id") == tid for r in previous.values()):
+                if tid in seen:
                     continue  # evaluated once per demand: a newer daily snapshot never re-spends a family trial
                 usable, dropped = usable_symbols(template, universe, dataset)
                 if not usable:
                     record["excluded"].append({"template_id": tid, "reason": "template_inputs_missing"})
                     continue
+                key = _digest([tid, entry["checksum"], dataset["dataset_id"], usable,
+                               _COMPILE_CONVENTION, gate_digest])
+                identity = {"template_id": tid, "family_id": family, "dataset_id": dataset["dataset_id"],
+                            "attempt_day": timestamp[:10], "demand_ref": demand["demand_id"]}
+                if key in sources:
+                    aid = "reuse-" + _digest([demand["demand_id"], key])[:24]
+                    seen.add(tid)
+                    record["attempts"][aid] = {**identity, **sources[key]}
+                    continue
                 if new_attempts >= self.run_budget:
                     record["reason"] = "run_budget_exhausted"
                     break
+                increment, baseline = _SEARCH_MEMORY.begin(self.memory_increment_bytes)
                 rss = process_rss_bytes(self.statm_path)
                 mem_limit = container_memory_limit_bytes(self.cgroup_memory_max_path, self.memory_limit_bytes)
-                if rss is None or mem_limit is None or (rss + self.memory_increment_bytes) * 10 > mem_limit * 9:
+                if rss is None or mem_limit is None or (rss + increment) * 10 > mem_limit * 9:
                     # Fail closed before compiling or spending a trial when RSS + increment exceeds 90% of the limit
                     # or when either RSS or the memory limit cannot be read.
+                    record["refused_template_id"] = tid
                     rss_label = "unreadable" if rss is None else str(rss)
                     limit_label = "unreadable" if mem_limit is None else str(mem_limit)
                     record["reason"] = (
-                        f"market_evaluation_over_memory:{rss_label}+{self.memory_increment_bytes}:{limit_label}"
+                        f"market_evaluation_over_memory:{rss_label}+{increment}:{limit_label}"
                     )
                     break
                 n_symbols, n_days = evaluation_cost(usable, dataset)
                 if n_symbols * n_days > self.max_symbol_days:
                     # Second bound: fail closed before compiling or spending a trial; the boundary is never truncated.
+                    record["refused_template_id"] = tid
                     record["reason"] = f"market_evaluation_over_limit:{n_symbols}x{n_days}:{self.max_symbol_days}"
                     break
                 artifact = compile_template(template, universe=usable, demand=demand,
@@ -550,21 +784,23 @@ class TemplateDemandSearch:
                 response = evaluate_template_candidate(
                     gate=capturing_gate, artifact=artifact, dataset=dict(gate_dataset), demand=demand,
                     family_id=family, source_ref="registry:" + entry["registry_id"], timestamp=timestamp)
+                _SEARCH_MEMORY.finish(baseline)
                 # Incomplete histories / invalid backtests return before the gate's
                 # numeric trial check. They still consumed one compiled-template trial.
                 if self.gate.get_family_total_trial_count(family) == before:
                     self.gate.record_family_trial(family)
                 total = self.gate.get_family_total_trial_count(family)
-                receipt = {"template_id": tid, "family_id": family, "family_trial_count": total,
+                receipt = {**identity, "reuse_key": key, "family_trial_count": total,
                            "template_checksum": entry["checksum"],
-                           "demand_ref": demand["demand_id"], "persona_id": demand["persona_id"],
+                           "persona_id": demand["persona_id"],
                            "tenant_id": demand["tenant_id"], "paper_only": True,
-                           "dataset_id": dataset["dataset_id"], "boundary_symbols": len(usable),
+                           "boundary_symbols": len(usable),
                            "symbols_without_inputs": len(dropped),
                            "status": response.admission_status.value, "gate": response.to_dict()}
                 if response.passed:
                     receipt.update(artifact=artifact, mechanism_status="mechanism_untested",
                                    mechanism_support=None)
+                seen.add(tid)
                 record["attempts"][aid] = receipt
                 record["templates_attempted"] += 1
                 # Commit each terminal receipt before starting registration or the next backtest.
@@ -572,11 +808,15 @@ class TemplateDemandSearch:
                     tried.add(family)
                 persist()
                 if response.passed and self.registrar is not None:
-                    reg = self.registrar.register_passed_attempt(
-                        demand=demand, template=template, artifact=artifact, receipt=receipt,
-                        backtest_evaluation=capturing_gate.last_evaluation)
-                    receipt.update(registration=reg, registry_id=reg["registry_id"],
-                                   baseline_ref=reg["approval_decision_id"])
+                    try:
+                        reg = self.registrar.register_passed_attempt(
+                            demand=demand, template=template, artifact=artifact, receipt=receipt,
+                            backtest_evaluation=capturing_gate.last_evaluation)
+                    except Exception as exc:  # attempt stays admitted; retried first on the next run
+                        receipt["registration_error"] = _registration_error(exc)
+                    else:
+                        receipt.update(registration=reg, registry_id=reg["registry_id"],
+                                       baseline_ref=reg["approval_decision_id"])
                     persist()
             integrity_excluded = sum(item["reason"] in (
                 "template_checksum_mismatch", "template_tenant_mismatch"

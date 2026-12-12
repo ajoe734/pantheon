@@ -151,6 +151,7 @@ def owners(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str, str, Any]
     monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", _ISS)
     monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", _AUD)
     monkeypatch.setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "2.0")
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", "bounded-owner-list-gateway-token")
     for name in _ALL_ENVS:
         monkeypatch.delenv(name, raising=False)
     empty_srv = _LocalOwnerServer(None, lambda _q: (200, {"items": []}))
@@ -447,3 +448,83 @@ def test_port_without_limit_keeps_single_page_and_crawl_forms(monkeypatch: pytes
 
 def _unused(_: Optional[int] = None) -> None:  # pragma: no cover - keeps Optional import meaningful
     return None
+
+
+def test_training_session_source_is_bounded_with_200_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.control_plane.bff.ports.job_read import _JOB_SOURCES
+
+    spec = next(s for s in _JOB_SOURCES if s.name == "training_session")
+    assert spec.bounded_list and spec.owner_max_page_size == 200
+    monkeypatch.setenv("PANTHEON_TRAINING_SESSION_API_URL", "http://owner-t")
+    rows = [{"job_id": f"pj-{i:04d}", "status": "queued", "requested_at": _ts(i)} for i in range(450)]
+    seen: List[str] = []
+
+    def http_get(url: str) -> Tuple[bool, Any]:
+        q = parse_qs(urlparse(url).query)
+        seen.append(url)
+        size = int(q["page_size"][0])
+        assert size <= 200
+        off = int((q.get("page_token") or ["0"])[0] or "0")
+        page = rows[off: off + size]
+        nxt = off + len(page)
+        return True, {"jobs": page, "page_info": {"total": len(rows), "page_size": size,
+                                                  "next_page_token": str(nxt) if nxt < len(rows) else None}}
+
+    port = JobReadPort(http_get=http_get, sources=tuple(s for s in _JOB_SOURCES if s.name == "training_session"))
+    diagnostics: Dict[str, Any] = {}
+    jobs = port.list_jobs_bff(diagnostics=diagnostics, limit=30)
+    assert len(seen) == 1 and "page_size=30" in seen[0]
+    assert [j["id"] for j in jobs][0] == "job-trainer-pj-0000"
+    assert diagnostics["total"] == 450
+    full = port.list_jobs_bff(diagnostics=diagnostics)
+    assert len(full) == 450 and diagnostics["total"] == 450
+
+
+def test_training_preview_rows_with_only_requested_at_sort_newest_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.control_plane.bff.ports.job_read import _JOB_SOURCES
+
+    monkeypatch.setenv("PANTHEON_TRAINING_SESSION_API_URL", "http://owner-t")
+    rows = [{"job_id": "pj-b", "status": "queued", "requested_at": "2026-12-02T00:00:00Z"},
+            {"job_id": "pj-a", "status": "queued", "requested_at": "2026-12-01T00:00:00Z"}]
+    port = JobReadPort(http_get=lambda url: (True, {"jobs": rows, "page_info": {"total": 2, "next_page_token": None}}),
+                       sources=tuple(s for s in _JOB_SOURCES if s.name == "training_session"))
+    assert [j["id"] for j in port.list_jobs_bff(limit=10)] == ["job-trainer-pj-b", "job-trainer-pj-a"]
+
+
+def test_gateway_service_call_sends_the_tenant_header_the_gateway_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BFF -> research worker gateway must use X-Pantheon-Tenant-Id (what the gateway job routes read)."""
+    import re
+    from pathlib import Path
+    from unittest import mock
+
+    from services.control_plane.bff.ports import job_read as job_read_module
+
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", "gw-token")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", _SECRET)
+    monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", _ISS)
+    monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", _AUD)
+    token = _headers()["Authorization"]
+    seen: Dict[str, Any] = {}
+
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"{}"
+
+    def fake_urlopen(req, timeout=None):
+        seen.update({k.lower(): v for k, v in req.header_items()})
+        return _Resp()
+
+    ctx_tokens = (job_read_module.authorization.set(token), job_read_module.selected_tenant.set("tenant-dev"))
+    try:
+        with mock.patch.object(job_read_module.urllib.request, "urlopen", fake_urlopen):
+            ok, _ = job_read_module._default_http_get("http://x/api/research-worker-gateway/jobs")
+    finally:
+        job_read_module.authorization.reset(ctx_tokens[0])
+        job_read_module.selected_tenant.reset(ctx_tokens[1])
+    assert ok is True
+    assert seen.get("x-pantheon-tenant-id") == "tenant-dev"
+    assert "x-tenant-id" not in seen
+    gateway_src = (Path(__file__).resolve().parents[4] / "services" / "research-worker-gateway" / "main.py").read_text()
+    assert re.search(r'alias="X-Pantheon-Tenant-Id"', gateway_src)

@@ -1,0 +1,12 @@
+{
+  "task_id": "PAPER-DECISION-MARK-SESSION-OPEN-R1-PARITY-FIXTURE-20261209",
+  "base": "dev bb9315be9",
+  "claim": "merged only (no deployed or accepted claim)",
+  "change": "services/research/tests/test_portfolio_envelope_parity.py recorded_binding: each fixture snapshot gets opens=[{event_time: <date>T00:00:00Z, open: features open[-1]}]; no product code changed",
+  "venv": "fresh python3.12 venv with the Branch CI Research suite install steps (requirements.txt, quantlib, mlflow, vectorbt, statsmodels, ruptures, pytest-xdist); vectorbt installed so the real-vectorbt test ran",
+  "runs": [
+    {"command": "python -m pytest -q -n 8 --dist=loadfile services/research", "result": "1508 passed, 117 skipped, 0 failed (CI red was 1 failed 1507 passed 117 skipped)"},
+    {"command": "python -m pytest -q services/research/tests/test_portfolio_envelope_parity.py services/execution/lean_runtime/test_paper_signal_producer.py test_member_virtual_book.py test_paper_runtime.py test_current_artifact_signal.py", "result": "469 passed, 0 failed, 0 skipped"}
+  ],
+  "coordinator_todo": "record the first dev push Branch CI run containing the merge"
+}

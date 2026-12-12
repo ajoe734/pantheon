@@ -1,0 +1,392 @@
+{
+  "task_id": "PERSONA-TOOL-P2-B-20261201",
+  "owner": "Antigravity2",
+  "reviewer": "Antigravity",
+  "review_independence_note": "Task owner=Antigravity2 and assigned reviewer=Antigravity belong to the same model family; recorded as open residual finding RES-P2B-001 pending Human/Ops cross-family capacity check or formal capacity exception per AGENTS.md Review Independence.",
+  "base_branch": "dev",
+  "base_dev_sha": "29f8b9161e163bf97c978645ef150d42a787be9e",
+  "source_head": "560d6fddc4e4d207f3bb21e6626a76e4c9494baa",
+  "design_prs": [8196, 8268],
+  "prerequisite_tasks": [
+    "PERSONA-TOOL-P2-A-20261201",
+    "PERSONA-TOOL-P1-B-20261201"
+  ],
+  "requirements": [
+    "REQ-006",
+    "REQ-013",
+    "REQ-014",
+    "R02",
+    "V05",
+    "S01",
+    "P2B-01",
+    "P2B-02",
+    "SEC-01",
+    "SEC-02",
+    "CLEAN-01"
+  ],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "tool_contract": {
+    "tool_name": "quant_research_run_diagnostics",
+    "canonical_alias": "quant_research.run_diagnostics",
+    "server_id": "pantheon-research-worker-gateway-mcp",
+    "server_version": "1.0.0",
+    "tool_version": "1.0.0",
+    "mcp_protocol_version": "2025-03-26",
+    "mcp_endpoint": "/mcp",
+    "owner_service": "research-worker-gateway",
+    "underlying_oss": "statsmodels",
+    "worker_entrypoint": "services/research/statsmodels/worker.py",
+    "activation_evidence_ref": "support/evidence/RES-ACT-STAT-001-V2/closeout.md",
+    "activation_criteria_ref": "services/research/statsmodels/ACTIVATION_CRITERIA.md",
+    "schema_digest": "sha256:4e4189fbfc032707209cf9c4b883642798c6c7ed84eb15fd987b3e901a8c05bb",
+    "side_effects": "read_only",
+    "effect_class": "read_only_research_compute",
+    "production_activation": "disabled",
+    "default_enabled": false,
+    "enable_envs": [
+      "RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED",
+      "PANTHEON_STATSMODELS_BACKEND=real",
+      "PERSONA_RESEARCH_WORKER_MCP_ENABLED"
+    ],
+    "tolerance_policy": {
+      "abs_tol": 1e-09,
+      "rel_tol": 1e-07
+    },
+    "sandbox_controls": {
+      "network_isolation": "linux_unshare_unprivileged_user_netns (unshare --user --map-current-user --net; default-denied outbound traffic)",
+      "input_isolation": "read-only 0400 file in 0500 directory enforced by unprivileged UID DAC",
+      "rlimits": "RLIMIT_CPU<=60s, RLIMIT_AS<=4096MiB, RLIMIT_FSIZE<=50MiB, RLIMIT_NOFILE<=1024, bounded RLIMIT_NPROC",
+      "output_cap_bytes": 262144,
+      "wall_timeout_seconds": 30.0,
+      "env_policy": "allowlist-only secret-free environment (PATH/LANG/LC_ALL + single-threaded BLAS + worker params)",
+      "workspace_cleanup": "ephemeral mkdtemp workspace deleted in finally with verified workspace_cleaned=true",
+      "fail_closed_if_unavailable": true
+    }
+  },
+  "changed_files_and_symbols": {
+    "services/research/statsmodels/worker.py": [
+      "SUPPORTED_ANALYSIS_PATHS, _sha256_canonical, _canonicalize_value, _code_digest, _runtime_versions, _parse_seed, _apply_seed, _parse_analysis_paths, _safe_dataset_metadata",
+      "main (preserves legacy fail-closed StubStatsmodelsBackend refusal outside pytest; adds STATSMODELS_STRICT_GOVERNED_INPUT=1 refusing sample fallback and non-real backend even under pytest, deterministic seed, governed mathematical input_digest/result_digest/code_digest/env_digest, full real results_summary, draft-only/no-live-influence governance assertions)"
+    ],
+    "services/research-worker-gateway/sandbox.py": [
+      "SandboxLimits, IsolationProbeResult, SandboxExecutionResult, SandboxUnavailableError",
+      "probe_sandbox_isolation (live verification of POSIX rlimits + unshare --user --map-current-user --net; fails closed if unavailable)",
+      "execute_isolated_worker (bounded CPU/memory/file/process/open-file/output/wall-time controls, unprivileged user+netns egress denial, 0400/0500 read-only input staging, secret-free allowlist env, process-group SIGKILL on timeout/output-cap/cancel, guaranteed workspace cleanup in finally)",
+      "compare_reproducible_results (prespecified abs_tol=1e-9 / rel_tol=1e-7 numeric & exact-digest reproducibility verifier rejecting stub/non-real outputs)"
+    ],
+    "services/research-worker-gateway/mcp_facade.py": [
+      "MCP_SERVER_ID, MCP_SERVER_VERSION, MCP_PROTOCOL_VERSION, TOOL_QUANT_DIAGNOSTICS, TOOL_QUANT_DIAGNOSTICS_ALIAS, QUANT_DIAGNOSTICS_PARAMETERS_SCHEMA, QUANT_DIAGNOSTICS_SCHEMA_DIGEST, DEFERRED_WORKER_TOOL_MAP, STUB_WORKER_IDENTITIES, FORBIDDEN_CAPABILITY_MARKERS, FORBIDDEN_PARAM_KEYS",
+      "HostInvocationContext, McpFacadeRefusal, validate_diagnostics_arguments, ResearchWorkerMcpFacade (JSON-RPC 2.0 initialize, notifications/initialized, ping, tools/list, tools/describe, tools/call; exposes only activated non-stub statsmodels when enabled+real+isolated; rejects deferred/stub/forbidden/forged inputs fail-closed)",
+      "serve_stdio (newline-delimited JSON-RPC 2.0 stdio transport)",
+      "probe_research_worker_mcp & CLI --probe (executable read-only acceptance probe mutating zero gateway state)"
+    ],
+    "services/research-worker-gateway/store.py": [
+      "ResearchWorkerGatewayStore (adds threading.RLock synchronization across all job/event/output operations, atomic tempfile+fsync+os.replace writes in _write_map, and atomic update_job read-modify-write helper preventing concurrent worker_jobs.json corruption or lost cancel updates)"
+    ],
+    "services/research-worker-gateway/main.py": [
+      "_statsmodels_mcp_enabled, _statsmodels_real_backend_enabled, _mcp_auth_token, _sandbox_limits, _statsmodels_mcp_readiness, _verify_internal_auth",
+      "_idempotent_match (tenant-scoped idempotency isolating tenants and legacy unscoped jobs)",
+      "capabilities (preserves existing WORKER_REGISTRY and fail-closed safety_boundary while reporting truthful sandbox_isolation and mcp_facade readiness)",
+      "dispatch_isolated_statsmodels_job & POST /api/research-worker-gateway/isolated-jobs & POST /mcp (offloads blocking isolated execution off the asyncio event loop via asyncio.to_thread; persists strictly to existing ResearchWorkerGatewayStore with zero second job store; serializes initial admission under store._lock; commits post-execution transitions via store.update_job preserving cancel_reason, operator job_canceled event, and workspace_cleaned; enforces MAX_ACTIVE_JOBS, tenant-scoped idempotency & 409 conflict detection, real_backend/stub=false/draft-only verification)",
+      "_verify_internal_auth & _enforce_job_tenant_access on GET /jobs, GET /jobs/{job_id}, GET /jobs/{job_id}/status, POST /jobs/{job_id}/cancel (401/403 bearer enforcement when RESEARCH_WORKER_GATEWAY_AUTH_TOKEN is configured preventing unauthenticated X-Pantheon-Tenant-Id spoofing; 403 tenant_isolation_denied on cross-tenant or unscoped access; atomic cancel_job via store.update_job)"
+    ],
+    "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py": [
+      "test_mcp_facade_fail_closed_defaults_and_rejects_deferred_stub_forbidden",
+      "test_mcp_facade_fail_closed_when_isolation_unavailable_or_backend_not_real",
+      "test_mcp_facade_rejects_forged_params_missing_host_context_and_auth (covers 401/403 bearer enforcement on /mcp and all 4 job readback/list/status/cancel routes even with spoofed X-Pantheon-Tenant-Id)",
+      "test_mcp_stdio_transport_handshake_list_and_describe",
+      "test_real_sandbox_denies_outbound_network_readonly_input_secrets_timeout_output_and_cleans_workspace",
+      "test_real_isolated_statsmodels_mcp_reproducibility_readback_idempotency_and_tenant_isolation",
+      "test_executable_readonly_mcp_probe_over_real_uvicorn_http",
+      "test_store_concurrent_updates_are_thread_safe_and_atomic",
+      "test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace (live uvicorn HTTP mid-flight cancel against both /mcp and /isolated-jobs proving non-blocking event loop, 401/403/cross-tenant cancel denial, workspace_cleaned=true on disk & store, and preserved cancel_reason/events)"
+    ],
+    "services/research/tests/test_p2b_statsmodels_worker.py": [
+      "test_strict_governed_mode_refuses_sample_fallback_and_stub_even_under_pytest",
+      "test_strict_governed_real_worker_deterministic_digest_and_no_stub"
+    ],
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": [
+      "PERSONA_QUANT_DIAGNOSTICS_TOOL, QUANT_DIAGNOSTICS_TOOL_ALIASES, QUANT_DIAGNOSTICS_MCP_SERVER_ID, QUANT_DIAGNOSTICS_TOOL_VERSION, QUANT_DIAGNOSTICS_PARAMETERS_SCHEMA, QUANT_DIAGNOSTICS_SCHEMA_DIGEST, QUANT_DIAGNOSTICS_REQUIRED_SCOPES, QUANT_DIAGNOSTICS_DEFERRED_WORKERS, QUANT_DIAGNOSTICS_STUB_WORKERS",
+      "BrokerConfig (+research_worker_mcp_enabled=False, research_worker_gateway_url, research_worker_gateway_token, research_worker_timeout_seconds)",
+      "ResearchWorkerCallError, ResearchWorkerCall, _QuantDiagnosticsInput, http_research_worker_mcp_call",
+      "PersonaToolBroker._reject_forged_quant_params, _reject_deferred_or_stub_worker_param, _verify_research_worker_grant, _quant_research_diagnostics (daily_cycle-only, Consultation/research_readonly/research_child deny, Governance tool_use_grant + live owner pin + expiry + revocation + kill switch + schema_digest/version/server_id pin + per-run quota + SQLite audit recording rwg_job & statsmodels_artifact canonical IDs)"
+    ],
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
+      "test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota (CI-safe pure-Python parity, denials, deferred/stub rejection, revocation, kill switch, quota)",
+      "test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_tenant (real PersonaToolBroker -> real HTTP uvicorn Research Worker Gateway /mcp -> real isolated unshare statsmodels worker -> 401/403 unauthenticated/wrong-bearer refusal on all 4 job routes, Bearer-authenticated owner readback, cross-tenant 403 denial, and independent Persona Beta rerun reproducibility)"
+    ]
+  },
+  "existing_oss_inventory_and_reuse_matrix": {
+    "baseline_sha": "29f8b9161e163bf97c978645ef150d42a787be9e",
+    "search_scope": [
+      "services/research-worker-gateway/",
+      "services/research/statsmodels/",
+      "services/research/quantlib/",
+      "services/research/qlib/",
+      "services/research/vectorbt/",
+      "services/research/finrl/",
+      "services/research/rllib/",
+      "services/research/experiment_orchestrator/",
+      "services/persona/oss_runtime.py",
+      "services/control-plane/bff/data/",
+      "services/openclaw-gateway-adapter/"
+    ],
+    "oss_component_inventory": [
+      {
+        "component": "statsmodels",
+        "adapter_and_worker": "services/research/statsmodels/adapter/statsmodels_adapter.py + services/research/statsmodels/worker.py",
+        "backend_classification": "real (StatsmodelsBackend via PANTHEON_STATSMODELS_BACKEND=real; StubStatsmodelsBackend test-only and refused in strict/production mode)",
+        "activation_and_proof": "EXEC-OSS-STATSMODELS-001 (ACTIVATION_CRITERIA.md governed/evidence-complete) + RES-ACT-STAT-001-V2 (Claude-approved ProductionDataProof.v1 & PromotionReadinessPacket.v1)",
+        "gateway_and_mcp_status": "activated_isolated_read_only_when_enabled (fail-closed default; exposed as quant_research_run_diagnostics on same-owner RWG /mcp when enabled+real+isolated)",
+        "artifact_owner_and_readback": "Research Worker Gateway store GET /api/research-worker-gateway/jobs/{job_id} (tenant-scoped; draft-only, deployment_stage=none)"
+      },
+      {
+        "component": "QuantLib",
+        "adapter_and_worker": "services/research/quantlib/adapter/quantlib_adapter.py + services/research/quantlib/worker.py",
+        "backend_classification": "real_backend_gated (PANTHEON_QUANTLIB_BACKEND=real; default smoke uses StubQuantLibBackend & sample dataset)",
+        "activation_and_proof": "services/research/quantlib/ACTIVATION_CRITERIA.md + support/evidence/RES-ACT-QUANTLIB-001-V2/closeout.md",
+        "gateway_and_mcp_status": "activation_deferred (explicitly rejected on RWG MCP with activation_deferred until dedicated MCP onboarding/governed instrument snapshot binding)",
+        "artifact_owner_and_readback": "Research orchestrator / deferred RWG"
+      },
+      {
+        "component": "Qlib",
+        "adapter_and_worker": "services/research/qlib/adapter/qlib_adapter.py + services/research/qlib/worker.py",
+        "backend_classification": "real_backend_gated (PANTHEON_QLIB_ACTIVATION_READY_ENABLED; upstream qlib package absent in worker-test-python)",
+        "activation_and_proof": "support/evidence/RES-ACT-QLIB-001-V2/closeout.md + services/research/qlib/preflight.py",
+        "gateway_and_mcp_status": "activation_deferred (explicitly rejected on RWG MCP with activation_deferred)",
+        "artifact_owner_and_readback": "Research orchestrator / deferred RWG"
+      },
+      {
+        "component": "vectorbt",
+        "adapter_and_worker": "services/research/vectorbt/adapter/vectorbt_adapter.py + services/research/vectorbt/worker.py",
+        "backend_classification": "real_backend_gated (PANTHEON_VECTORBT_BACKEND=real; stub smoke default in worker.py)",
+        "activation_and_proof": "services/research/vectorbt/ACTIVATION_CRITERIA.md (real backtest & OOS artifact readback owned by P2-C)",
+        "gateway_and_mcp_status": "activation_deferred (explicitly rejected on RWG MCP with activation_deferred; scheduled for P2-C)",
+        "artifact_owner_and_readback": "Research orchestrator / deferred RWG"
+      },
+      {
+        "component": "FinRL / RLlib / Ray Tune / TRL / W&B / OpenClaw",
+        "adapter_and_worker": "services/research/{finrl,rllib}/worker.py, services/learning/trl/worker.py",
+        "backend_classification": "real_backend_gated / deferred",
+        "activation_and_proof": "Individually gated via PANTHEON_*_PREP_ENABLED / ACTIVATION_READY_ENABLED",
+        "gateway_and_mcp_status": "activation_deferred (explicitly rejected on RWG MCP with activation_deferred)",
+        "artifact_owner_and_readback": "Deferred"
+      },
+      {
+        "component": "stub / handoff_only / manual",
+        "adapter_and_worker": "services/research-worker-gateway/main.py SAFE_WORKERS",
+        "backend_classification": "stub_contract_test_only",
+        "activation_and_proof": "Safe contract-test REST modes only",
+        "gateway_and_mcp_status": "stub_worker_forbidden (never exposed in MCP tools/list; explicitly refused with stub_worker_forbidden on MCP/broker)",
+        "artifact_owner_and_readback": "Contract tests only"
+      }
+    ],
+    "reuse_matrix": [
+      {
+        "surface": "services/research-worker-gateway/main.py + store.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "research-worker-gateway (ResearchWorkerGatewayStore)",
+        "notes": "Mounted same-owner MCP JSON-RPC 2.0 facade (/mcp) and isolated sandbox controls directly on existing gateway; zero second job store or worker registry."
+      },
+      {
+        "surface": "services/research/statsmodels/worker.py + adapter/statsmodels_adapter.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "statsmodels research adapter (stateless draft artifact producer)",
+        "notes": "Reused existing StatsmodelsBackend (Engle-Granger, VAR, filtered-only MarkovRegression); added strict governed real-backend mode & deterministic digests."
+      },
+      {
+        "surface": "services/research/experiment_orchestrator/parallel_dispatch.py + authority.py",
+        "disposition": "reuse_unchanged",
+        "single_writer": "research-orchestrator",
+        "notes": "Verified already fail-closed against stub statsmodels/runs; left untouched for P2-C formal ExperimentTask/Run workflows."
+      },
+      {
+        "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaToolBroker SQLite store",
+        "notes": "Reused existing Governance tool_use_grant, live Persona owner verification, revocation, kill switch, per-run quota, and SQLite audit store."
+      },
+      {
+        "surface": "services/control-plane/bff/data/mcp_servers.json & mcp_tools.json",
+        "disposition": "inventoried_management_catalog_only",
+        "single_writer": "BFF management catalog",
+        "notes": "Retained as management metadata only (outside P2-B artifact contract); never treated as OpenClaw runtime capability truth (tracked in RES-P2B-004)."
+      }
+    ]
+  },
+  "legacy_removal_report": {
+    "deleted_or_replaced_legacy_paths": [
+      "None deleted in this PR: full repository audit confirmed zero prior Persona-callable Research Worker Gateway MCP facade or generic Python sandbox engine existed on dev; existing REST contract-test modes (stub/handoff_only/manual) are preserved strictly for REST contract tests and hard-blocked from Persona MCP invocation."
+    ],
+    "retained_consumers_with_retirement_conditions": [
+      {
+        "surface": "services/research/statsmodels/worker.py default sample fallback when STATSMODELS_STRICT_GOVERNED_INPUT is unset",
+        "named_consumers": [
+          "services/research/statsmodels/test_adapter.py::test_production_entry_points_fail_closed",
+          "integrations/statsmodels/smoke_test.md (local container smoke)"
+        ],
+        "owner": "Research statsmodels owner",
+        "retirement_condition": "Retained solely for existing fail-closed smoke/contract tests; isolated RWG MCP always enforces STATSMODELS_STRICT_GOVERNED_INPUT=1 and PANTHEON_STATSMODELS_BACKEND=real."
+      },
+      {
+        "surface": "services/control-plane/bff/data/mcp_servers.json & mcp_tools.json (static research-worker-gateway descriptors)",
+        "named_consumers": [
+          "services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py",
+          "services/control-plane/bff/ (management MCP catalog UI)"
+        ],
+        "owner": "BFF / Research Worker Gateway owner",
+        "retirement_condition": "Replace static capabilities_reported=null descriptors with live RWG /capabilities + /mcp discovery once BFF catalog reconciliation task is opened (tracked as RES-P2B-004)."
+      },
+      {
+        "surface": "services/persona/oss_runtime.py (in-process Persona OSS demo harness)",
+        "named_consumers": [
+          "services/research/statsmodels/test_adapter.py::test_production_entry_points_fail_closed",
+          "services/persona/tests/"
+        ],
+        "owner": "Persona OSS runtime owner",
+        "retirement_condition": "Not an MCP server; retains existing fail-closed statsmodels behavior for in-process composition tests until retired after P2-C."
+      }
+    ],
+    "duplicate_writer_and_sandbox_audit": "Full grep across services/ and integrations/ confirmed zero second job store, zero second worker registry, zero generic Python sandbox engine, and zero new persistent tables or recurring jobs."
+  },
+  "verification": {
+    "service_integration_and_e2e_tests": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/research-worker-gateway/tests/ services/research/statsmodels/test_adapter.py services/research/statsmodels/test_production_cointegration.py services/research/tests/test_p2b_statsmodels_worker.py",
+        "result": "76 passed, 0 failed (exit 0)",
+        "proves": "Real FastAPI Research Worker Gateway + real HTTP uvicorn /mcp, /isolated-jobs & stdio MCP JSON-RPC 2.0 + real Linux unshare --user --map-current-user --net sandbox + real POSIX rlimits + real StatsmodelsBackend (Engle-Granger cointegration, VAR/VECM, filtered-only MarkovRegression): outbound public/metadata network refusal (Errno 101), 0400/0500 read-only input enforcement (PermissionError 13), secret env stripping, wall-timeout process-group kill, output byte cap kill, live uvicorn HTTP mid-flight cancel against both /mcp and /isolated-jobs without event-loop deadlock proving workspace_cleaned=true on disk and preserved cancel_reason/events, thread-safe atomic store.py concurrency, 401/403 internal bearer auth on /mcp and all 4 job readback/cancel routes, independent cross-tenant rerun reproducibility (exact result_digest match, max_abs_diff=0.0 within abs_tol=1e-9/rel_tol=1e-7), owner GET readback, cross-tenant 403 read/status/cancel/list denial, tenant-scoped idempotency & 409 conflict detection, fail-closed isolation-unavailable (503), deferred/stub/forbidden rejection, and executable read-only MCP acceptance probe."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'not compiled_plugin and not real_http_node_e2e'",
+        "result": "58 passed, 4 skipped, 3 deselected, 0 failed (exit 0)",
+        "proves": "Real SQLite PersonaToolBroker -> real HTTP uvicorn Research Worker Gateway /mcp -> real isolated statsmodels worker E2E (Persona Alpha canonical dot alias quant_research.run_diagnostics, 401/403 unauthenticated & wrong-bearer refusals on GET /jobs, GET /jobs/{id}, GET /jobs/{id}/status, POST /jobs/{id}/cancel even with spoofed X-Pantheon-Tenant-Id, Bearer-authenticated owner GET readback, Tenant B cross-tenant 403 denial, independent Persona Beta rerun exact reproducibility, SQLite rwg_job & statsmodels_artifact audit recording, mid-session Governance revocation 403) plus pure-Python governance/quota/kill-switch/schema-parity/deferred/stub/forged-param denial suite and all 56 existing non-Node broker regressions."
+      }
+    ],
+    "ci_environment_simulation": [
+      {
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking statsmodels>; pytest.main([\"-v\", \"services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"(p2b or mcp or sandbox or midflight or atomic) and not p2a\"])'",
+        "result": "9 passed, 2 skipped, 63 deselected, 0 failed (exit 0)",
+        "proves": "Simulates Branch CI Gate / Service suites (research-worker-gateway & runtime) without statsmodels installed: all 9 contract, protocol, sandbox security, live uvicorn mid-flight cancel, atomic store concurrency, 401/403 auth, probe, and broker governance tests execute and pass without skipping, while the 2 real-statsmodels E2E tests skip cleanly via pytest.importorskip('statsmodels.tsa.stattools')."
+      }
+    ],
+    "unit_and_contract_regression_suites": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/experiment_orchestrator/test_parallel_dispatch.py services/research/experiment_orchestrator/test_authority.py services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py",
+        "result": "38 passed, 0 failed (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; ci_stage0 validate passed)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m py_compile <all 9 touched Python files> && git diff --check origin/dev",
+        "result": "passed (exit 0)"
+      }
+    ],
+    "executable_readonly_acceptance_probe": {
+      "command": ".venv-pantheon/bin/python3 services/research-worker-gateway/mcp_facade.py --probe --url http://127.0.0.1:8103",
+      "verified_in": "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py::test_executable_readonly_mcp_probe_over_real_uvicorn_http"
+    }
+  },
+  "negative_samples": [
+    "RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED=false (default) -> tools/list returns [] and tools/call refuses research_worker_connector_disabled.",
+    "PANTHEON_STATSMODELS_BACKEND!=real -> tools/list returns [] and tools/call refuses activation_deferred.",
+    "OS sandbox isolation unavailable -> tools/list returns [] and tools/call refuses 503 sandbox_isolation_unavailable (never falls back to unisolated execution).",
+    "Deferred OSS workers (qlib, vectorbt, quantlib, finrl, rllib, ray_tune, trl, wandb, openclaw) -> 403 activation_deferred with real activation_gate reference.",
+    "Stub/fixture/manual identities (stub, handoff_only, manual, stub_statsmodels, fixture, smoke) -> 403 stub_worker_forbidden.",
+    "Shell/secret/admin/order/trade/capital/RuntimeBinding/LEAN/registry_write capabilities -> 403 forbidden_capability.",
+    "Model-supplied forged identity/sandbox-bypass params (tenant_id, persona_id, governance_decision_id, allow_stub, bypass_sandbox, network_access, server_url, dataset_path) -> 403 forged_identity_parameter.",
+    "Outbound network attempts (1.1.1.1:80 and 169.254.169.254:80) inside sandbox -> blocked at kernel netns with OSError Errno 101.",
+    "Write attempt to staged input file inside sandbox -> blocked with PermissionError Errno 13 (unprivileged UID + 0400/0500).",
+    "Host secrets (DATABASE_URL, PANTHEON_MEMORY_AUTH_TOKEN, AWS_SECRET_ACCESS_KEY) -> stripped from worker env (zero leaked keys).",
+    "Runaway sleep exceeding wall_timeout_seconds -> SIGKILL to process group, worker_timeout (504), workspace_cleaned=true.",
+    "Runaway stdout exceeding max_output_bytes -> SIGKILL to process group, output_limit_exceeded (422), workspace_cleaned=true.",
+    "Active live HTTP POST /jobs/{job_id}/cancel during in-flight /mcp and /isolated-jobs execution over real uvicorn -> responds immediately (no event-loop deadlock), SIGKILL to process group, worker_canceled (409), workspace_cleaned=true verified on disk & readback, cancel_reason and operator job_canceled event preserved atomically.",
+    "Unauthenticated (401) and wrong-Bearer (403) requests to GET /jobs, GET /jobs/{job_id}, GET /jobs/{job_id}/status, and POST /jobs/{job_id}/cancel when RESEARCH_WORKER_GATEWAY_AUTH_TOKEN is configured -> rejected even when X-Pantheon-Tenant-Id is spoofed.",
+    "Cross-tenant GET /jobs/{job_id}, /status, /cancel, or unscoped GET/list on tenant-scoped job -> 403 tenant_isolation_denied / excluded from list.",
+    "Same-tenant idempotency_key reused with altered parameters -> 409 idempotency_conflict.",
+    "Consultation (panel_interpretation), un-granted persona, expired grant, schema_digest/tool_version/server_id drift, prohibited/revoked data_classes, live Governance revocation, kill switch, and per-run quota exhaustion -> all fail closed in PersonaToolBroker (403/429/503)."
+  ],
+  "rollback_and_readback": {
+    "mechanisms": [
+      "Set RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED=false (default) to immediately hide quant_research_run_diagnostics from MCP tools/list and refuse tools/call (503 research_worker_connector_disabled) while retaining historical GET /jobs/{job_id} readback.",
+      "Set PERSONA_RESEARCH_WORKER_MCP_ENABLED=false (default) on openclaw-gateway-adapter to disable broker dispatch immediately (503 research_worker_connector_disabled).",
+      "Set PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH=true or revoke the Governance tool_use_grant decision / roll back the Persona tool profile revision (revoked grants never resurrect on rollback)."
+    ],
+    "verified_by": [
+      "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py",
+      "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota",
+      "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_tenant"
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "storage_manifest_registered": true,
+    "storage_manifest_path": "docs/operations/storage-manifest.json",
+    "new_recurring_jobs": 0,
+    "new_storage_tables": 0,
+    "new_persistent_writers": 0,
+    "changed_existing_writers": [],
+    "ephemeral_workspace_budget": {
+      "cadence": "on-demand per isolated diagnostics call (bounded by PersonaToolBroker default 6 calls/run and RWG MAX_ACTIVE_JOBS=4)",
+      "max_size_per_job": "input JSON <= 10 MiB (RLIMIT_FSIZE default 10 MiB, hard cap 50 MiB), stdout+stderr <= 256 KiB",
+      "concurrent_count_cap": "RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS=4",
+      "growth_per_day": "0 steady-state bytes (deleted synchronously in finally before response returns)",
+      "cleanup": "sandbox._cleanup_workspace restores write bits and removes ephemeral mkdtemp directory in finally; workspace_cleaned=true verified in job receipt and broker response"
+    },
+    "notes": "Zero new tables, zero new JSONL/SQLite files, and zero recurring jobs. Reuses existing ResearchWorkerGatewayStore (worker_jobs.json, worker_events.jsonl, worker_outputs.json; RC3 WP3.1 tracked) and existing bounded PersonaToolBroker SQLite store (MAX_RUNS=500, MAX_CALLS=10000, MAX_AUTHORIZATIONS=2000, run_ttl_seconds=3600s)."
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P2B-001",
+      "category": "review_independence",
+      "severity": "governance_policy",
+      "status": "open_for_coordinator",
+      "summary": "Task owner=Antigravity2 and assigned reviewer=Antigravity belong to the same model family. Per AGENTS.md Review Independence, reassign to a different model family (Claude/Codex) if capacity is available, or record an explicit capacity exception on the canonical task before approval.",
+      "recommended_owner": "Human/Ops / Supervisor coordinator"
+    },
+    {
+      "id": "RES-P2B-002",
+      "category": "hosted_deployment_and_acceptance",
+      "severity": "delivery_state",
+      "status": "open_post_merge",
+      "summary": "This PR delivers source implementation, real HTTP/uvicorn MCP + real unshare + real statsmodels E2E tests, and executable read-only acceptance probe (mcp_facade.py --probe). Hosted dev deployment, container userns/netns verification, Governance tool_use_grant activation, and live hosted Persona call + owner readback with release SHA/digest and trace IDs follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages pass.",
+      "recommended_owner": "Deployment coordinator / Research Worker Gateway & OpenClaw owners"
+    },
+    {
+      "id": "RES-P2B-003",
+      "category": "upstream_mcp_python_sdk_pin",
+      "severity": "low",
+      "status": "open_followup",
+      "summary": "The official upstream 'mcp' Python SDK is not currently pinned in services/research-worker-gateway/requirements.txt, dependencies/locks/services-research-worker-gateway.txt, or worker-test-python. Per 13_TRACEABILITY_RACI_AND_RELEASE_GATES.md (SDK/OSS pin bumps go through independent OSS-A PRs), P2-B implements a zero-dependency standard MCP JSON-RPC 2.0 (2025-03-26) facade in services/research-worker-gateway/mcp_facade.py; evaluate swapping transport framing to official mcp Python SDK once OSS-A pins and validates it against OpenClaw 2026.7.1.",
+      "recommended_owner": "OSS-A / Research Worker Gateway owner"
+    },
+    {
+      "id": "RES-P2B-004",
+      "category": "bff_mcp_catalog_alignment",
+      "severity": "low",
+      "status": "open_followup",
+      "summary": "services/control-plane/bff/data/mcp_servers.json and mcp_tools.json (outside P2-B artifact contract) still store static management descriptors for deferred workers (qlib/vectorbt/finrl/quantlib) with capabilities_reported=null. Reconcile BFF management catalog reads against live RWG /api/research-worker-gateway/capabilities and /mcp in a follow-up BFF task; never treat those JSON files as OpenClaw runtime capability truth.",
+      "recommended_owner": "BFF / Research Worker Gateway owner"
+    },
+    {
+      "id": "RES-P2B-005",
+      "category": "deferred_oss_workers",
+      "severity": "informational",
+      "status": "by_design_deferred",
+      "summary": "QuantLib, Qlib, vectorbt, FinRL, RLlib, Ray Tune, TRL, W&B, and OpenClaw remain intentionally activation_deferred on RWG MCP facade until each completes its dedicated activation, governed dataset proof, and owner approval (e.g. vectorbt/Qlib real backtest workflow in PERSONA-TOOL-P2-C-20261201).",
+      "recommended_owner": "Respective OSS adapter owners / P2-C"
+    },
+    {
+      "id": "RES-P2B-006",
+      "category": "hosted_compose_and_sandbox_runtime_wiring",
+      "severity": "medium",
+      "status": "open_followup",
+      "summary": "Hosted compose files (outside P2-B artifact contract) do not yet install statsmodels into the research-worker-gateway image, enable RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED=true + PANTHEON_STATSMODELS_BACKEND=real + PERSONA_RESEARCH_WORKER_MCP_ENABLED=true, or grant unprivileged userns capability required by unshare --user --map-current-user --net. Until explicitly wired and verified on hosted, both gateway and broker fail closed (research_worker_connector_disabled / sandbox_isolation_unavailable).",
+      "recommended_owner": "DevOps / Research Worker Gateway deployment owner"
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "task_id": "DEV-DEPLOY-FAILURE-DUMP-NAMED-COMPONENTS-20261204",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "review_status": "pending independent review of the committed PR head",
+  "root_cause_class": "RC1 WP1.3 failure dump omits the component named by stack health",
+  "incident": {
+    "run_url": "https://github.com/ajoe734/pantheon/actions/runs/47239745390",
+    "source": "Supervisor task brief and problem-register failure-dump row; no hosted access performed by this worker",
+    "component": "strategy-distillation-worker",
+    "health_failure_at": "2026-12-04T01:49:12Z",
+    "failure": "The fixed diagnostic list omitted the unhealthy worker before compensation replaced its container."
+  },
+  "changes": [
+    "Reset an in-memory failed-service list at the start of each exact component check. Populate it from that check's missing, duplicate, restarting/stability, unhealthy, revision and identity failure lists, plus services still starting when observation expires. Match only requested service names and deduplicate in request order before receipt I/O.",
+    "Before the existing fixed-list diagnostics and sealed restore, dump at most eight named components: allowlisted container state, last five health results with exit code/start/end and output limited to 300 characters, and last 200 Docker log lines with stdout/stderr merged. Report missing containers without a log call; list excess names without inspecting or logging them.",
+    "Use the existing bearer/JWT redactor, including before health-output truncation. Inspect only explicit state fields or Health.Log; never whole container objects or environment/configuration. Docker and parsing failures are best effort.",
+    "Keep all existing fixed-list output and the search-index-scheduler structure-only path unchanged. A named search-index-scheduler is handled exclusively by that existing path so business snapshots and arbitrary health output cannot bypass its filter.",
+    "Extend the existing real-function Docker-stub harness to execute the real verifier, diagnostics and rollback together. Supply the pre-existing restore-verification stub missing from the old harness; production restore code is unchanged."
+  ],
+  "acceptance_evidence": [
+    {
+      "criteria": [1, 2, 3, 4, 6, 7],
+      "tests": ["test_named_unhealthy_component_dumps_candidate_before_compensation"],
+      "proof": "The real component check fails on strategy-distillation-worker outside the fixed list. State includes restart count, health, exit code, OOM, start and finish time. Seven synthetic health results produce only the last five, each with 300-character redacted output. Both Docker log streams appear redacted before the restore marker; stub assertions fail if collection occurs after restore. Rollout exit remains 1."
+    },
+    {
+      "criteria": [1, 3, 5, 6],
+      "tests": ["test_named_component_failure_categories_are_taken_from_same_check", "test_named_component_dump_is_deduplicated_capped_and_cleared_after_success"],
+      "proof": "Missing, restarting, wrong-revision, duplicate and exhausted-starting cases all select their actual service. Missing containers receive no inspect/log calls. Ten failing services dump eight once each and list two names only; a healthy service is omitted. A passing check clears seeded stale names."
+    },
+    {
+      "criteria": [4, 6, 7, 8],
+      "tests": ["test_named_diagnostic_errors_preserve_exit_code_and_compensation", "test_named_search_scheduler_keeps_structure_only_output", "test_search_worker_failure_retained_before_compensation_without_payloads", "test_search_worker_diagnostics_unavailable_preserve_failure_and_rollback"],
+      "proof": "Inspect failure, logs failure and malformed health JSON preserve exit 1 across successful restore, failed restore and baseline-only verification. Existing scheduler payload suppression and both-stream traceback selection stay intact. No new gate or compensation change."
+    }
+  ],
+  "validation": [
+    {
+      "command": "timeout 90s /tmp/dev-deploy-named-components-20261204-venv/bin/python -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py -k 'search_worker or root_failure or named_'",
+      "exit_status": 0,
+      "result": "36 passed, 17 deselected in 54.64s; all terminal output and exit status collected"
+    },
+    {
+      "command": "timeout 180s /tmp/dev-deploy-named-components-20261204-venv/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py -k 'verify_exact_component or stack_check'",
+      "exit_status": 0,
+      "result": "11 passed, 284 deselected in 32.20s"
+    },
+    {
+      "command": "PATH=/tmp/dev-deploy-named-components-20261204-venv/bin:$PATH timeout 180s /tmp/dev-deploy-named-components-20261204-venv/bin/python -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py",
+      "exit_status": 1,
+      "result": "51 passed, 2 pre-existing preflight harness failures in 69.97s; see residual findings. All diagnostics cases passed."
+    },
+    {"command": "bash -n scripts/deploy_nonprod_vm.sh", "exit_status": 0},
+    {"command": "git diff --check", "exit_status": 0}
+  ],
+  "runtime_budget": {
+    "cadence": "Only on a deployment failure, before existing diagnostics/compensation; no recurring job or emitter",
+    "count_at_hosted_scale": "At most eight names receive additional detailed diagnostics per failure; remaining failed names receive one name-only line each",
+    "size_at_hosted_scale": "Up to 1600 log lines, 40 health result records with at most 12000 total health-output characters, eight state records and headings; existing fixed-list diagnostics unchanged. Log line byte length follows Docker output; no new byte-level cap is claimed.",
+    "growth_per_day": "Zero new application storage; deploy job log grows only on a failed deploy by the bounded diagnostic output times failures/day",
+    "cap": "8 detailed components, 5 health results/component, 300 output characters/result, 200 log lines/component",
+    "cleanup": "Names live only in process memory, reset on every exact check and discarded at process exit. Output goes only to existing deployment job logs under their existing retention; no file/table/queue/cache writer or cleanup job added.",
+    "storage_manifest_registration": "Not applicable: no new persistent writer"
+  },
+  "residual_findings": [
+    {
+      "finding": "The pre-existing _run_embedded_preflight harness omits TW_REFRESH_SHARED_HELPERS_PY. Both taifex_preflight tests fail with KeyError before evaluating their assertions; the production shell already supplies this helper.",
+      "disposition": "Outside the named-component diagnostic scope. Coordinator must attach to the owning deploy/test work package (RC1 WP1.3) before closing the chain; no unrelated preflight code or assertion changed."
+    },
+    {
+      "finding": "Read-only rerun of the two preflight tests with the actual emit_taiwan_refresh_shared_helpers body supplied through the environment yields 1 passed and 1 failed: the existing November 5 stale-SSF fixture returns noop where the test expects proceed (test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale).",
+      "disposition": "Coordinator must retain under the owning source-refresh acceptance class for fixture/semantics triage. This task does not change preflight helper, session rules or fixtures."
+    }
+  ],
+  "hosted_acceptance": {
+    "performed": false,
+    "delivery_state": "Source review pending; neither merged nor deployed nor accepted is claimed",
+    "probe": "Read-only inspection of the first dev release job log after deployment that actually fails the stack component check. Verify named-component state, last-five health results and redacted merged log tail precede compensation; check the hosted manifest and expected steady-service versions for deployed evidence.",
+    "until_trigger": "After deployment, report deployed and not accepted until a qualifying real failure supplies this evidence. Do not induce an unhealthy stack just to exercise diagnostics."
+  }
+}

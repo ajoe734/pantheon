@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-REVIEW-NOTE-TEST-CONTEXT-20261203",
+  "owner": "Antigravity2",
+  "reviewer": "Codex2",
+  "root_cause_class": "RC4 WP4.3",
+  "related_tasks": [
+    "SUP-REJECTION-NOTE-NEGATION-20261201",
+    "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203"
+  ],
+  "delivery": {
+    "repository": "ajoe734/pantheon",
+    "branch": "task/SUP-REVIEW-NOTE-TEST-CONTEXT-20261203",
+    "base_sha": "9b411d5ab08819fed3735c8bbff36449dcff1184",
+    "scope": "Development tooling shared rejection-note classifier predicate, focused regression/replay tests, WP4.3 register update, and task evidence. Source review pending; no live command-runtime promotion or operational acceptance performed."
+  },
+  "implementation": [
+    "Reuse REVOCATION_NOTE_MARKERS and the existing _is_rejection_note predicate in scripts/git/task_review_merge_gate.py, which load_approval_record already calls for both merge gating and integration_resume_error.",
+    "Evaluate each marker occurrence independently on read so any unexcused occurrence in a mixed note still revokes approval non-resumably.",
+    "Preserve prior #8166 local-negation behavior verbatim (_NEGATED_MARKER_PREFIX_RE on text[:start]; the internal 'not' in 'do not merge' is never in the prefix).",
+    "Extract each occurrence's local clause bounded by line/sentence/semicolon/pipe delimiters, splitting leading contrast conjunctions (but, however, so, therefore, yet, instead, otherwise) only before the marker so earlier commentary cannot excuse a later directive and trailing hold adverbs (such as 'yet') cannot be truncated off the suffix.",
+    "Require positive full-clause validation of both the entire prefix and the entire remaining suffix (in addition to directive-signal, live-target, and hold-condition guards) for every non-negated exception: (1) verified quotations and unquoted test/marker noun phrases must fullmatch either a pure subject determiner prefix plus a safe descriptive predicate to end-of-clause, a benign descriptive subject/verb prefix (with singular/plural agreement and no subjectless base-form imperatives) plus safe trailing scope/quoted-series modifiers to end-of-clause, or narrow log-recorded-in-test-fixture / test-added forms, preventing partial descriptive suffixes from excusing unknown imperatives ('Follow...', 'Honor...') or binding assertions ('... is binding.'); (2) explanatory/test enumerations positively validate both the prefix before the list introducer and the full remaining clause suffix (rejecting unknown imperative/binding tokens and internal articles in list items as well as comma-spliced directives).",
+    "Keep conservative fail-closed revocation whenever an instruction cannot be ruled out; retain all exact-head, cross-family, ordering, actor, and terminal invariants and the PR #8304 task-scoped audit spool in load_approval_record.",
+    "Add no new approval path, schema, periodic job, or persistent writer."
+  ],
+  "instance_replay": {
+    "task_id": "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203",
+    "repository": "ajoe734/pantheon",
+    "pr": 8304,
+    "approved_head": "523edba60d13dc05b73778ce7b76c84343b5fd98",
+    "merge_commit": "ebacb06e9ba3167a8e5661414634b76cc524e574",
+    "green_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47026337711",
+    "triggering_note_event_id": "ai-status-event-3512725bb54628a2b60f9218100dcabb85638cfe064ffb6157d3f487dfa64b74",
+    "triggering_phrase": "Rotation parity covers approval, reopen, do-not-merge, blocker/resume and reapproval without a recent cap;",
+    "source": "Read-only sanitized projection of the three Dec 3 #8304 canonical audit events up to 03:33:08Z from coordination-root/ai-activity-log.jsonl; preserves timestamps, actors, messages, exact review binding, operator mode, and event ids while omitting worker transport/lease fields.",
+    "fixture": "scripts/git/test_task_review_merge_gate.py::pr_8304_audit_events",
+    "projected_events_sha256": "41a26c57c6afe491edab16085bc429b2bbf26a8490d606c41f285abb4a3393ec",
+    "event_sequence": [
+      {
+        "ts": "2026-12-03T03:16:56Z",
+        "type": "handoff",
+        "agent": "Antigravity2",
+        "event_id": "ai-status-event-ac586e09eeb79485ed395ecab7834398296cbcc4b408afa5f80cbf6660163f53"
+      },
+      {
+        "ts": "2026-12-03T03:22:51Z",
+        "type": "review_approved",
+        "agent": "Codex",
+        "event_id": "ai-status-event-c494e9c97180f544669f204bf042ae69af20621ea690f8e242c53c24a27b814b"
+      },
+      {
+        "ts": "2026-12-03T03:33:08Z",
+        "type": "note",
+        "agent": "Human/Ops",
+        "event_id": "ai-status-event-3512725bb54628a2b60f9218100dcabb85638cfe064ffb6157d3f487dfa64b74"
+      }
+    ],
+    "failing_controls": [
+      {
+        "source_commit": "7f6aaa6fc6e887f9aefd7ad63ebc981b35219ff1",
+        "is_rejection_note": true,
+        "revoked": true,
+        "revocation_type": "note:do_not_merge",
+        "non_resumable_revocation": true,
+        "allow_merge": false,
+        "reason": "approval_revoked",
+        "resume_error": "approval was revoked by a non-resumable decision"
+      },
+      {
+        "source_commit": "b6414d45277df32a739e1b6d2373583e4c98ba8b",
+        "is_rejection_note": true,
+        "revoked": true,
+        "revocation_type": "note:do_not_merge",
+        "non_resumable_revocation": true,
+        "allow_merge": false,
+        "reason": "approval_revoked",
+        "resume_error": "approval was revoked by a non-resumable decision"
+      }
+    ],
+    "fixed": {
+      "is_rejection_note": false,
+      "revoked": false,
+      "revocation_type": "",
+      "non_resumable_revocation": false,
+      "allow_merge": true,
+      "reason": "exact_head_approved",
+      "resume_error": ""
+    },
+    "sequence_replay": "test_replay_approval_commentary_genuine_rejection_and_later_reapproval and test_replay_imperative_and_mixed_holds_revoke_and_require_reapproval replay initial independent approval -> recorded #8304 commentary note -> genuine/imperative/trailing-directive non-resumable rejection notes (+ ignored integration_resumed) -> later independent reapproval across rotated activity logs, confirming parity between full stream_logical_activity and task-scoped load_approval_record plus exact-head, cross-family/actor, ordering, and terminal invariants.",
+    "review_remediation_controls": {
+      "reopened_heads": [
+        "d13d06f80c3639734fa122f9a2d3d02a82a9c554",
+        "b5fcbf98c514adbd4b3c2ea29c84cf10e959a3f8"
+      ],
+      "control_commits": [
+        "7f6aaa6fc6e887f9aefd7ad63ebc981b35219ff1",
+        "b2aa279afeb7f8bb4ec9304b4e2c0458f4a0fc81",
+        "50559ed95bca2a43ce5fd892f56b53a8185bae4d"
+      ],
+      "preserved_directive_cases": [
+        "Apply the do-not-merge marker to PR #8312 until CI passes.",
+        "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
+        "Set the \"do-not-merge\" state for this PR until CI passes.",
+        "Tests cover approval, reopen, and do not merge pending independent review.",
+        "Follow the \"do-not-merge\" marker in the prior review summary.",
+        "Honor the do-not-merge marker in the prior review summary.",
+        "The do-not-merge marker in the prior review summary is binding."
+      ],
+      "result": "All seven directive cases return _is_rejection_note=True on all control commits and on the remediated head, revoking approval non-resumably (revoked=True, non_resumable_revocation=True, allow_merge=False, reason=approval_revoked, integration_resume_error non-empty, ignored integration_resumed) while the recorded #8304 commentary note stays non-revoking."
+    }
+  },
+  "verification": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
+      "exit_code": 0,
+      "result": "Checkout-scoped editable distribution verified from foreign cwd without PYTHONPATH."
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_common.py scripts/git/test_task_review_merge_gate.py scripts/git/test_canonical_review_check.py",
+      "exit_code": 0,
+      "result": "328 passed, 327 subtests passed"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k resume_integration",
+      "exit_code": 0,
+      "result": "5 passed, 549 deselected, 6 subtests passed"
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m unittest scripts.test_ai_status.ReviewApprovedWorkflowTests -q",
+      "exit_code": 0,
+      "result": "176 tests passed"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m py_compile scripts/git/task_review_merge_gate.py scripts/git/test_task_review_merge_gate.py",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/SUP-REVIEW-NOTE-TEST-CONTEXT-20261203/evidence.json >/dev/null",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "result": "Evidence file stays well below the 400-line diff_budget cap; exact base/head summary verified on the committed PR head."
+    }
+  ],
+  "test_integrity": {
+    "existing_tests_weakened_or_deleted": false,
+    "changed_existing_assertions": []
+  },
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_runtime_writers": 0,
+    "new_runtime_files": 0,
+    "new_schemas": 0,
+    "new_approval_paths": 0,
+    "cadence": "On-demand read-only audit replay inside existing load_approval_record; no recurring job added.",
+    "hosted_size_and_count": "Zero additional retained runtime bytes or objects.",
+    "growth_per_day_bytes": 0,
+    "cap": "Existing activity audit retention and task-scoped SQLite spool unchanged.",
+    "cleanup": "No new runtime resource to clean."
+  },
+  "operator_acceptance_pending": [
+    "Complete ordinary independent Codex2 review, required CI checks, and supervisor integration into dev.",
+    "Promote the command runtime through the existing governed promotion flow to a commit containing this fix.",
+    "Existing runtime owner can verify the promoted command with a read-only replay over the recorded #8304 audit history before recording operational acceptance."
+  ],
+  "residual_findings": []
+}

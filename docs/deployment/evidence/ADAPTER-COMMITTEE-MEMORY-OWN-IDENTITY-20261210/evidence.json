@@ -1,0 +1,20 @@
+{
+  "task": "ADAPTER-COMMITTEE-MEMORY-OWN-IDENTITY-20261210",
+  "delivery_state": "merged-pending (not deployed, not accepted)",
+  "fix": "consultation_provider._uses_adapter_memory_identity is true whenever OPENCLAW_ADAPTER_MEMORY_TOKEN_FILE is configured; the committee memory read then takes token (adapter_memory_credential, read per call, unreadable file raises, no fallback), actor (adapter_memory_actor_id, default openclaw-persona-sync) and roles (adapter_memory_actor_roles, default persona_memory_reader) from the adapter's own identity. Without the file the shared PANTHEON_MEMORY_* variables work as before.",
+  "refusal_text": "panel committee memory retrieval unavailable keeps its text; on a 401/403 it appends ': ' + persona_tool_broker._auth_refusal_class(...) and, when the interpretation fell back, ' (interpretation fallback: <reason>)'. Unreadable adapter file appends ': memory_credential_unavailable'. No token, URL or body recorded.",
+  "changed_existing_expectations": [
+    "tests/test_consultation_meeting_rounds.py::test_memory_token_fallback_keeps_actor_and_roles_aligned: shared-wins expectation for shared_source env/file changed to adapter-file-wins; actor/roles/token still from one identity; adapter file now chmod 0600 (service_token_file requires it)",
+    "test_configured_missing_shared_token_file_does_not_downgrade_to_adapter: replaced by test_configured_missing_adapter_file_never_falls_back_to_shared (old shared-file-wins expectation inverted)"
+  ],
+  "new_tests": "tests/test_committee_memory_identity.py: real strict memory app; persona-svc token in PANTHEON_MEMORY_AUTH_TOKEN plus valid adapter file returns hits; shared identity without file; per-call read and unreadable file never falls back; bounded refusal suffix; persona_private never reaches panel memory",
+  "readers_of_PANTHEON_MEMORY_AUTH_TOKEN_under_services_openclaw_gateway_adapter": [
+    {"reader": "consultation_provider._memory_auth_token (via _default_committee_memory_fetcher)", "hosted_identity": "adapter own file identity after this change (was persona-svc)"},
+    {"reader": "persona_tool_broker.adapter_memory_credential", "hosted_identity": "adapter file when configured, shared env only without the file (fixed 2026-11-25)"},
+    {"reader": "persona_tool_broker.BrokerConfig.from_env memory_auth_token", "hosted_identity": "dropped when adapter file configured, so adapter file"},
+    {"reader": "main.py line ~4052 via adapter_memory_credential", "hosted_identity": "adapter file"}
+  ],
+  "validation": "services/openclaw-gateway-adapter full suite: 860 passed, 14 skipped, 35 subtests passed",
+  "hosted_acceptance": "pending; coordinator after a release containing this task",
+  "residual_findings": []
+}

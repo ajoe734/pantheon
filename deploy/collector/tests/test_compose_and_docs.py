@@ -112,6 +112,55 @@ def test_documented_source_timers_match_enabled_policy_cadences() -> None:
         assert interval <= enabled[sid].cadence_seconds, f"{sid} needs a faster timer than {template}"
 
 
+def test_daily_timer_unit_and_corporate_actions_readme() -> None:
+    timer_path = COLLECTOR_DIR / "systemd" / "pantheon-collector-daily@.timer"
+    service_path = COLLECTOR_DIR / "systemd" / "pantheon-collector@.service"
+    assert timer_path.is_file(), "pantheon-collector-daily@.timer must exist"
+    assert service_path.is_file(), "pantheon-collector@.service must exist"
+
+    raw_text = timer_path.read_text(encoding="utf-8")
+    in_timer_section = False
+    on_calendar_values: list[str] = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_timer_section = line == "[Timer]"
+            continue
+        if in_timer_section and "=" in line:
+            key, value = line.split("=", 1)
+            if key.strip() == "OnCalendar":
+                on_calendar_values.append(value.strip())
+
+    assert on_calendar_values == ["*-*-* 10:45:00 UTC"], (
+        "pantheon-collector-daily@.timer must define a single daily OnCalendar slot at 10:45:00 UTC "
+        f"(18:45 Asia/Taipei), got {on_calendar_values!r}"
+    )
+
+    unit = configparser.ConfigParser(interpolation=None, strict=True)
+    assert unit.read(timer_path, encoding="utf-8")
+    assert unit["Timer"]["OnCalendar"] == "*-*-* 10:45:00 UTC"
+    assert unit["Timer"].getboolean("Persistent") is True
+    delay_sec = int(unit["Timer"]["RandomizedDelaySec"])
+    assert 0 <= delay_sec <= 300, f"RandomizedDelaySec must be <= 300, got {delay_sec}"
+    assert unit["Timer"]["Unit"] == "pantheon-collector@%i.service"
+    assert unit["Install"]["WantedBy"] == "timers.target"
+
+    readme = (COLLECTOR_DIR / "README.md").read_text(encoding="utf-8")
+    assert "enable --now pantheon-collector@collector-tw-corporate-actions.timer" not in readme
+    assert "enable --now \"pantheon-collector@collector-tw-corporate-actions.timer\"" not in readme
+    corp_section = readme.split("## Taiwan corporate actions", 1)[1]
+    corp_flat = re.sub(r"\s+", " ", corp_section)
+    assert "systemctl enable --now pantheon-collector-daily@collector-tw-corporate-actions.timer" in corp_section
+    assert "pantheon-collector@collector-tw-corporate-actions.timer" in corp_section
+    assert re.search(
+        r"never\b[^.]*6-hourly[^.]*pantheon-collector@",
+        corp_flat,
+        flags=re.IGNORECASE,
+    ), "Corporate-action README section must explicitly warn never to enable the 6-hourly pantheon-collector@ timer"
+
+
 def test_no_secret_or_real_token_is_committed() -> None:
     secret_patterns = [
         re.compile(r"AIza[0-9A-Za-z_-]{35}"),  # Google API key

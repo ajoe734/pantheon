@@ -1,0 +1,190 @@
+{
+  "task_id": "COLLECTOR-INTAKE-RESOLVED-PARTIAL-CONTINUATION-20261202",
+  "parent_task_id": "COLLECTOR-INTAKE-MARKET-EMPTY-PARTIAL-TRAVERSAL-20261202",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "delivery_state": "source and tests ready for independent review; not merged, deployed or accepted",
+  "problem_register_row": "Collector intake for TWSE price history fails every second scheduled run (RC2 collector intake; market-data owner cb4f6795; docs/operations/problem-register.md)",
+  "reproduction": {
+    "hosted_facts_20261202": {
+      "source": "Read-only hosted facts recorded in the task brief and PR #8254 (2026-12-02 08:12Z and 08:55Z, source_health.jsonl on volume pantheon_source-ingest-data; Root 46820973472 on 4aa0b7c67 switched source-ingest ~06:29Z serving #8230 / a3dfa27ff); worker did not access hosted or the collector host.",
+      "stalled_after_first_capped_pull": [
+        {
+          "source_id": "collector-tw-twse-index-breadth",
+          "cadence_seconds": 86400,
+          "watermark_after_first_pull": "2026-11-21T12:18:48Z#run-20261121T121848Z|items=44",
+          "last_success_at": "2026-12-02T06:37:18Z",
+          "dlq_count_unchanged": 1143,
+          "bundles_ahead_20261202_033xZ": "38 complete and 16 empty partials interleaved"
+        },
+        {
+          "source_id": "collector-tw-twse-t86",
+          "cadence_seconds": 86400,
+          "watermark_after_first_pull": "2026-11-11T10:43:11Z#backfill-2026-07-13|items=500",
+          "last_success_at": "2026-12-02T06:38:09Z",
+          "dlq_count_unchanged": 366,
+          "bundles_ahead_20261202_033xZ": "165 complete and 1 partial backfill-2026-10-23 (no_data_for_date, 0 items)"
+        },
+        {
+          "source_id": "collector-tw-trading-suspension",
+          "cadence_seconds": 86400,
+          "watermark_after_first_pull": "2026-11-30T12:16:52Z#run-20261130T121652Z|items=500",
+          "last_success_at": "2026-12-02T06:33:48Z",
+          "dlq_count_unchanged": 146,
+          "bundles_ahead_20261202_033xZ": "6 complete and 1 partial (run-20261201T061937Z)"
+        }
+      ],
+      "symptom": "After #8230 deployed, all three 86,400 s daily market connectors traversed their stuck partial bundle on the first pull without adding any DLQ line, delivered up to the 500-item output cap, and then stopped advancing through 08:55Z (while 600 s TWSE/TPEx price-history connectors reached close-2026-12-02 and kept updating)."
+    },
+    "code_cause": "In services/source_ingestion/connectors/collector_bundle.py (_pull_ordered, line 1848), observed['continuation_pending'] = True required all(b.status == 'complete' for b in verified). A partial bundle acknowledged by _resolve_partial_bundle is replaced with items=() and resolution=<reason>, but keeps manifest status == 'partial', so any pull window traversing a resolved partial withheld continuation_pending. Because controller_worker._collector_continuation_pending only selects non-due connectors when observed.continuation_pending is True, these 86,400 s daily connectors waited a full day after every pull that traversed a resolved partial."
+  },
+  "resolution_contract": {
+    "files_changed": [
+      "services/source_ingestion/connectors/collector_bundle.py",
+      "services/source_ingestion/tests/test_collector_partial_bundle_resolution.py",
+      "services/source_ingestion/tests/test_controller_worker.py",
+      "docs/operations/problem-register.md",
+      "docs/deployment/evidence/COLLECTOR-INTAKE-RESOLVED-PARTIAL-CONTINUATION-20261202/evidence.json"
+    ],
+    "change_summary": "In CollectorBundleAdapter._pull_ordered (services/source_ingestion/connectors/collector_bundle.py:1848-1855), the continuation_pending predicate now accepts each verified bundle b when b.status == 'complete' or (b.status == 'partial' and bool(b.resolution) and not b.items). No other continuation, partial resolution, controller selection, or no-new-data rule changed.",
+    "preserved_invariants": [
+      "Unresolved partial bundles (b.status == 'partial' with empty resolution) in the window still withhold continuation_pending so producer failures wait for normal cadence.",
+      "Paused bundles (b.status == 'paused' / non-empty paused list) still withhold continuation_pending.",
+      "Nonempty partial bundles (b.items non-empty) never satisfy the resolved-partial predicate and still withhold continuation_pending.",
+      "Pulls that end complete (complete == True) or deliver zero records still report no continuation_pending.",
+      "controller_worker._collector_continuation_pending and select_collector_pull_connectors are unchanged and select the resolved-partial continuation case before its 86,400 s cadence while leaving unresolved/complete pulls on cadence."
+    ]
+  },
+  "validation": {
+    "baseline_on_origin_dev": {
+      "head": "41a8cfb0e730ca8c4314888b09a90d5f3f074233 (origin/dev prior to docs-only PR #8254; collector_bundle.py identical on 75cd193b6)",
+      "commands": [
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py -k continuation",
+          "exit_status": 1,
+          "result": "4 failed, 5 passed, 41 deselected in 3.12s (all 4 resolved-empty-partial capped-prefix cases failed because continuation_pending was absent; 4 unresolved/paused negative cases and 1 complete case passed)."
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_controller_worker.py -k test_resolved_partial_pull_selected_before_86400s_cadence",
+          "exit_status": 1,
+          "result": "1 failed, 222 deselected in 6.92s (_collector_continuation_pending returned False on the real resolved-partial capped-prefix pull output)."
+        }
+      ]
+    },
+    "post_fix_on_rebased_head": {
+      "base": "75cd193b6cc94be67abe9e5601aee49c5aa2cd89 (origin/dev including PR #8254)",
+      "batches": [
+        {
+          "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py",
+          "exit_status": 0,
+          "result": "50 passed in 20.26s"
+        },
+        {
+          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_controller_worker.py -k \"continuation or resolved_partial or selection\"",
+          "exit_status": 0,
+          "result": "26 passed, 197 deselected in 15.93s"
+        },
+        {
+          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py services/source_ingestion/tests/test_collector_outcome_truth.py",
+          "exit_status": 0,
+          "result": "151 passed in 89.51s"
+        },
+        {
+          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py",
+          "exit_status": 0,
+          "result": "129 passed, 1 skipped in 113.90s"
+        },
+        {
+          "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_priority_metadata_reads.py services/source_ingestion/tests/test_collector_source_alignment_contract.py services/source_ingestion/tests/test_collector_market_early_fetch_pit.py",
+          "exit_status": 0,
+          "result": "20 passed in 55.12s"
+        },
+        {
+          "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k reader",
+          "exit_status": 0,
+          "result": "77 passed, 154 deselected in 59.29s"
+        },
+        {
+          "command": "python3 scripts/check_storage_manifest.py",
+          "exit_status": 0,
+          "result": "passed; 382 entries, 0 failures, 4 waivers; 0 new writers"
+        },
+        {
+          "command": "git diff --check",
+          "exit_status": 0,
+          "result": "clean"
+        }
+      ]
+    }
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "existing_bounds_unchanged": {
+      "per_pull_output_cap_max_records": 500,
+      "per_pull_read_deadline_seconds": 15.0,
+      "continuation_pause_seconds": 1,
+      "scheduler_max_concurrency": 1,
+      "controller_timeout_seconds": 30,
+      "per_tick_wall_seconds_range": "2 to 20 s (1 s continuation pause + 1-15 s bounded collector pull + persistence/readback; capped by 30 s controller timeout)",
+      "cadence_seconds_after_catchup": 86400
+    },
+    "catch_up_estimates_at_hosted_cap": {
+      "basis": "2026-12-02 03:3xZ collector index bundle counts and 08:55Z hosted watermarks from the task brief, combined with recorded bundle row shapes in prior repository evidence (no live hosted or collector host access by worker). Empty resolved partials consume 0 items from the 500-item output cap.",
+      "collector-tw-twse-index-breadth": {
+        "bundles_ahead_033xZ": "38 complete + 16 empty partials interleaved",
+        "recorded_items_per_complete_bundle": 57,
+        "item_size_source": "REGIME-DATA-INDEX-BREADTH-INTAKE-20261114 (56 tw_index_daily + 1 tw_market_breadth_daily); corroborated by hosted 06:37:18Z pull stopping at run-20261121T121848Z|items=44 (8 * 57 + 44 = 500 items exact).",
+        "total_pulls_from_baseline": 5,
+        "already_completed_pulls": 1,
+        "remaining_continuation_pulls": 4,
+        "expected_wall_time_standalone": "8 to 80 s (~0.2 to 1.5 min)",
+        "expected_wall_time_interleaved_concurrency_1": "0.5 to 4 min (~12 to 15 shared ticks)"
+      },
+      "collector-tw-trading-suspension": {
+        "bundles_ahead_033xZ": "6 complete + 1 empty partial (run-20261201T061937Z)",
+        "recorded_items_per_complete_bundle": 2476,
+        "item_size_source": "SOURCE-WARRANT-LISTING-EXPIRY-20261117 (2,476 tw_trading_suspension items in recorded 2024-2026 listed-warrant bundle); hosted 06:33:48Z pull hit the exact 500-item cap on the first complete bundle (run-20261130T121652Z|items=500).",
+        "total_pulls_from_baseline": 30,
+        "already_completed_pulls": 1,
+        "remaining_continuation_pulls": 29,
+        "sensitivity_range_1500_to_3000_items_per_bundle": "17 to 35 remaining pulls",
+        "expected_wall_time_standalone": "1 to 10 min",
+        "expected_wall_time_interleaved_concurrency_1": "2 to 32 min (~65 to 95 shared ticks)"
+      },
+      "collector-tw-twse-t86": {
+        "bundles_ahead_033xZ": "165 complete + 1 empty closure partial (backfill-2026-10-23)",
+        "recorded_items_per_complete_bundle": 1349,
+        "item_size_source": "COLLECTOR-HOSTED-INTAKE-THROUGHPUT-20261113 (1,349 rows/complete daily bundle); hosted 06:38:09Z pull hit the exact 500-item cap on backfill-2026-07-13|items=500.",
+        "total_pulls_from_baseline": 446,
+        "already_completed_pulls": 1,
+        "remaining_continuation_pulls": 445,
+        "sensitivity_range_1000_to_1400_items_per_bundle": "329 to 461 remaining pulls (more pulls if individual pulls hit the 15 s read budget before 500 items)",
+        "expected_wall_time_standalone_and_interleaved": "15 to 150 min (~0.25 to 2.5 h) under concurrency=1 and 1 s continuation pause (vs ~445 days at 86,400 s daily cadence)"
+      },
+      "combined_all_three": {
+        "remaining_continuation_pulls": 478,
+        "total_pulls_from_baseline": 481,
+        "expected_total_wall_time": "16 to 160 min (~0.3 to 2.7 h) at concurrency=1, with normal due pulls (such as 600 s price-history) interleaving via limit_collector_pull_batch; once caught up, all three return to their normal 86,400 s cadence with 0 continuation ticks."
+      }
+    },
+    "growth_cap_and_cleanup": "No new file, table, queue, cache, or temporary directory added; growth per day in steady state is unchanged (normal 1 pull/day per connector once caught up). Catch-up writes only the already-collected historical bundles into the existing normalized/evidence stores governed by existing retention and RC3 writer caps."
+  },
+  "hosted_acceptance": {
+    "status": "pending independent review, merge, and first Root serving the change",
+    "owner": "market-data owner cb4f6795 (read-only; worker never touches hosted or the collector host)",
+    "criteria": [
+      "After the first Root serving this change, collector-tw-twse-index-breadth, collector-tw-trading-suspension, and collector-tw-twse-t86 advance through their pending bundles via continuation pulls and reach their newest complete bundle within the stated wall time (~0.3 to 2.7 h combined).",
+      "failure_count stays 0 for all three connectors.",
+      "No new DLQ line is added for these connectors.",
+      "Completes the open hosted acceptance of COLLECTOR-INTAKE-MARKET-EMPTY-PARTIAL-TRAVERSAL-20261202."
+    ]
+  },
+  "residual_findings": [
+    {
+      "finding": "Parent PR #8230 owner pre-review residuals N1 (nonempty price-history partials resolve only for reason late_data) and N2 (has_same_day_data scan in the recorded-closure branch has no deadline check).",
+      "disposition": "Already recorded on docs/operations/problem-register.md row Collector intake for TWSE price history fails every second scheduled run (RC2 collector intake; market-data owner cb4f6795) and explicitly out of scope for this task."
+    }
+  ]
+}

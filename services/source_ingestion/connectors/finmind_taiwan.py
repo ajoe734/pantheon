@@ -9,6 +9,7 @@ generation.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import fcntl
 import re
 import json
@@ -903,6 +904,13 @@ class FinMindQuotaError(FinMindFetchError):
     """Raised when the FinMind API quota is exhausted."""
 
 
+class FinMindTransientError(FinMindFetchError):
+    """A transport-level failure for one request (connect/read timeout, reset, HTTP 5xx).
+
+    Says nothing about credentials or quota; callers may skip the item and continue.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Rate-limit / quota header extraction
 # ---------------------------------------------------------------------------
@@ -1375,11 +1383,17 @@ class FinMindLiveFetcher:
             if budget:
                 budget.observe(quota_meta, quota_refused=exc.code in (402, 429))
             error = (FinMindCredentialError if exc.code in (401, 403) or "your level is" in msg.lower()
-                     else FinMindQuotaError if exc.code in (402, 429) else FinMindFetchError)
+                     else FinMindQuotaError if exc.code in (402, 429)
+                     else FinMindTransientError if 500 <= exc.code <= 599 else FinMindFetchError)
             raise error(f"FinMind API error HTTP {exc.code}: {msg or sanitize_finmind_message(exc.reason, token)}",
                         provider_msg=msg, quota_meta=quota_meta) from None
         except urllib.error.URLError as exc:
-            raise FinMindFetchError(f"FinMind connection error: {exc.reason}") from exc
+            raise FinMindTransientError(f"FinMind connection error: {exc.reason}") from exc
+        except (TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+            # Read timeout / reset while streaming the body is raised outside URLError.
+            raise FinMindTransientError(
+                f"FinMind connection error: {type(exc).__name__}: {sanitize_finmind_message(str(exc), token)}"
+            ) from exc
         if budget:
             budget.observe(quota_meta)
         return raw, quota_meta

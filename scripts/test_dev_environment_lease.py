@@ -2019,5 +2019,811 @@ class RateLimitHandlingTests(unittest.TestCase):
         self.assertEqual(logs[2]["remaining"], 5000)
 
 
+class HeartbeatQuotaWaitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        jitter = mock.patch.object(lease.random, "uniform", return_value=2.0)
+        jitter.start()
+        self.addCleanup(jitter.stop)
+
+    @staticmethod
+    def _mock_http_response(
+        status: int,
+        payload: dict,
+        headers: dict[str, str],
+    ) -> mock.MagicMock:
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.status = status
+        response.headers = headers
+        response.read.return_value = json.dumps(payload).encode("utf-8")
+        return response
+
+    def test_root_47959867093_unextended_primary_403_12min_reset_still_fails_closed(
+        self,
+    ) -> None:
+        # Exact Root 47959867093 failure geometry without prior low-quota extension:
+        # heartbeat at 01:34:37Z with 300s TTL -> expiresAt 01:39:37Z.
+        # At 01:35:37Z a primary quota 403 arrives with reset at 01:47:03Z (686s away > expiresAt).
+        hb_at = datetime(2026, 12, 8, 1, 34, 37, tzinfo=timezone.utc)
+        exp_at = datetime(2026, 12, 8, 1, 39, 37, tzinfo=timezone.utc)
+        fail_at = datetime(2026, 12, 8, 1, 35, 37, tzinfo=timezone.utc)
+        reset_at = datetime(2026, 12, 8, 1, 47, 3, tzinfo=timezone.utc)
+
+        client = FakeClient()
+        client.now = fail_at
+        client.state = state_for(
+            owner="pantheon:ajoe734/pantheon:47959867093:1",
+            mode="deployment",
+            heartbeat=hb_at,
+            expires=exp_at,
+        )
+        client.content_sha = "1" * 40
+        client.get_content = mock.MagicMock(  # type: ignore[method-assign]
+            side_effect=lease.GitHubRateLimitError(
+                403,
+                "API rate limit exceeded for user ID 169176954.",
+                '{"message":"API rate limit exceeded for user ID 169176954."}',
+                rate_limit_kind="primary",
+                remaining=0,
+                reset_at=reset_at,
+                server_now=fail_at,
+            )
+        )
+        mgr = manager(client)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = root / "state.json"
+            failure_file = root / "failure.json"
+            lease.atomic_write_json(
+                state_file,
+                lease.public_state(client.state, content_sha="1" * 40),
+                0o600,
+            )
+            args = lease.build_parser().parse_args(
+                [
+                    "heartbeat-loop",
+                    "--state-file",
+                    str(state_file),
+                    "--interval-seconds",
+                    "60",
+                    "--parent-pid",
+                    "99999",
+                    "--failure-json-out",
+                    str(failure_file),
+                ]
+            )
+            with mock.patch.object(lease.signal, "signal"), mock.patch.object(
+                lease.time, "sleep"
+            ) as sleep_mock, mock.patch.object(lease.os, "kill") as kill_mock:
+                rc = lease.heartbeat_loop(args, mgr)
+
+            self.assertEqual(rc, 75)
+            self.assertEqual(sum(call.args[0] for call in sleep_mock.call_args_list), 60.0)
+            kill_mock.assert_called_once_with(99999, signal.SIGTERM)
+            failure = lease.read_json_file(failure_file, "failure")
+            self.assertEqual(failure["status"], "lost")
+            self.assertEqual(failure["reason"], "rate_limited")
+            self.assertEqual(failure["rateLimitKind"], "primary")
+            self.assertEqual(failure["rateLimitResetAt"], "2026-12-08T01:47:03Z")
+
+    def test_renewal_reads_http_headers_extends_expires_at_below_floor_and_caps_at_3600s(
+        self,
+    ) -> None:
+        base_now = datetime(2026, 12, 8, 1, 28, 37, tzinfo=timezone.utc)
+        base_date = "Tue, 08 Dec 2026 01:28:37 GMT"
+        cases = [
+            (
+                "at_floor_not_extended",
+                {},
+                1500,
+                base_now + timedelta(seconds=1106),
+                base_now + timedelta(seconds=300),
+            ),
+            (
+                "below_default_floor_extends_to_reset_plus_120s",
+                {},
+                1499,
+                datetime(2026, 12, 8, 1, 47, 3, tzinfo=timezone.utc),
+                datetime(2026, 12, 8, 1, 49, 3, tzinfo=timezone.utc),
+            ),
+            (
+                "below_floor_caps_at_3600s_ttl_limit",
+                {},
+                100,
+                base_now + timedelta(seconds=3550),
+                base_now + timedelta(seconds=3600),
+            ),
+            (
+                "below_floor_near_reset_preserves_normal_ttl",
+                {},
+                100,
+                base_now + timedelta(seconds=60),
+                base_now + timedelta(seconds=300),
+            ),
+            (
+                "custom_env_floor_2000_triggers_extension",
+                {"PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA": "2000"},
+                1999,
+                datetime(2026, 12, 8, 1, 47, 3, tzinfo=timezone.utc),
+                datetime(2026, 12, 8, 1, 49, 3, tzinfo=timezone.utc),
+            ),
+        ]
+        for label, env_patch, remaining, reset_at, expected_expires in cases:
+            with self.subTest(label=label):
+                initial = state_for(
+                    owner="pantheon:ajoe734/pantheon:47959867093:1",
+                    mode="deployment",
+                    heartbeat=base_now - timedelta(seconds=60),
+                    expires=base_now + timedelta(seconds=240),
+                )
+                get_payload = {
+                    "encoding": "base64",
+                    "content": lease.base64.b64encode(
+                        json.dumps(initial).encode("utf-8")
+                    ).decode("ascii"),
+                    "sha": "a" * 40,
+                }
+                get_resp = self._mock_http_response(
+                    200,
+                    get_payload,
+                    {
+                        "Date": base_date,
+                        "X-RateLimit-Remaining": str(remaining),
+                        "X-RateLimit-Reset": str(int(reset_at.timestamp())),
+                    },
+                )
+                put_resp = self._mock_http_response(
+                    200,
+                    {"content": {"sha": "b" * 40}},
+                    {
+                        "Date": base_date,
+                        "X-RateLimit-Remaining": str(max(0, remaining - 1)),
+                        "X-RateLimit-Reset": str(int(reset_at.timestamp())),
+                    },
+                )
+                client = lease.GitHubClient("secret-sentinel")
+                mgr = manager(client)
+                with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                    lease.urllib.request, "urlopen", side_effect=[get_resp, put_resp]
+                ) as urlopen_mock:
+                    renewed, content_sha, _ = mgr.heartbeat(
+                        lease.public_state(initial, content_sha="a" * 40),
+                        ttl_seconds=300,
+                    )
+                self.assertEqual(urlopen_mock.call_count, 2)
+                self.assertEqual(content_sha, "b" * 40)
+                self.assertEqual(renewed["expiresAt"], lease.utc_iso(expected_expires))
+                # No new lease field is added.
+                self.assertEqual(set(renewed.keys()), set(initial.keys()))
+                # Exactly one PUT request containing the exact renewed JSON.
+                put_req = urlopen_mock.call_args_list[1].args[0]
+                self.assertEqual(put_req.method, "PUT")
+                put_body = json.loads(put_req.data.decode("utf-8"))
+                written_state = json.loads(
+                    lease.base64.b64decode(put_body["content"]).decode("utf-8")
+                )
+                self.assertEqual(set(written_state.keys()), set(initial.keys()))
+                self.assertEqual(
+                    written_state["expiresAt"], lease.utc_iso(expected_expires)
+                )
+
+    def test_root_47959867093_low_quota_renewal_then_12min_primary_403_waits_and_renews_after_reset(
+        self,
+    ) -> None:
+        # Root 47959867093 timeline with low-quota expiresAt extension:
+        # - 01:28:37Z: renewal sees remaining=1420 (< 1500), reset=01:47:03Z -> writes expiresAt=01:49:03Z.
+        # - 01:35:37Z: primary quota 403 arrives (reset=01:47:03Z, 686s away < safe deadline 01:48:33Z).
+        # - Heartbeat logs one structured wait line, waits 688s until 01:47:05Z, then proves ownership
+        #   with a fresh authoritative GET and fresh CAS PUT renewal.
+        t_extend = datetime(2026, 12, 8, 1, 28, 37, tzinfo=timezone.utc)
+        t_403 = datetime(2026, 12, 8, 1, 35, 37, tzinfo=timezone.utc)
+        reset_at = datetime(2026, 12, 8, 1, 47, 3, tzinfo=timezone.utc)
+        expected_extended_exp = datetime(2026, 12, 8, 1, 49, 3, tzinfo=timezone.utc)
+
+        client = FakeClient()
+        client.now = t_extend
+        client.state = state_for(
+            owner="pantheon:ajoe734/pantheon:47959867093:1",
+            mode="deployment",
+            heartbeat=t_extend - timedelta(seconds=60),
+            expires=t_extend + timedelta(seconds=240),
+        )
+        client.content_sha = "1" * 40
+        mgr = manager(client)
+
+        phase = ["extend"]
+        original_get = client.get_content
+        original_put = client.put_content
+        put_calls = 0
+
+        def scripted_get(repository: str, branch: str, path: str):
+            if phase[0] == "extend":
+                remote = original_get(repository, branch, path)
+                assert remote is not None
+                return lease.RemoteContent(
+                    state=remote.state,
+                    content_sha=remote.content_sha,
+                    server_now=client.now,
+                    rate_limit_remaining=1420,
+                    rate_limit_reset_at=reset_at,
+                )
+            if client.now < reset_at:
+                raise lease.GitHubRateLimitError(
+                    403,
+                    "API rate limit exceeded for user ID 169176954.",
+                    '{"message":"API rate limit exceeded for user ID 169176954."}',
+                    rate_limit_kind="primary",
+                    remaining=0,
+                    reset_at=reset_at,
+                    server_now=client.now,
+                )
+            remote = original_get(repository, branch, path)
+            assert remote is not None
+            return lease.RemoteContent(
+                state=remote.state,
+                content_sha=remote.content_sha,
+                server_now=client.now,
+                rate_limit_remaining=4999,
+                rate_limit_reset_at=client.now + timedelta(hours=1),
+            )
+
+        def scripted_put(*args, **kwargs):
+            nonlocal put_calls
+            put_calls += 1
+            result = original_put(*args, **kwargs)
+            if put_calls == 1:
+                phase[0] = "quota_exhausted"
+                # Set clock 60s before 01:35:37Z so the next 60s heartbeat interval lands at 01:35:37Z.
+                client.now = t_403 - timedelta(seconds=60)
+            else:
+                self.stop_loop()
+            return result
+
+        slept: list[float] = []
+
+        def advance_sleep(seconds: float) -> None:
+            slept.append(seconds)
+            if phase[0] == "quota_exhausted":
+                client.now = client.now + timedelta(seconds=seconds)
+
+        client.get_content = scripted_get  # type: ignore[method-assign]
+        client.put_content = scripted_put  # type: ignore[method-assign]
+        client.sleep = advance_sleep  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = root / "state.json"
+            failure_file = root / "failure.json"
+            lease.atomic_write_json(
+                state_file,
+                lease.public_state(client.state, content_sha="1" * 40),
+                0o600,
+            )
+            args = lease.build_parser().parse_args(
+                [
+                    "heartbeat-loop",
+                    "--state-file",
+                    str(state_file),
+                    "--interval-seconds",
+                    "60",
+                    "--parent-pid",
+                    "99999",
+                    "--failure-json-out",
+                    str(failure_file),
+                ]
+            )
+            handlers = {}
+            self.stop_loop = lambda: handlers[signal.SIGTERM](signal.SIGTERM, None)
+            stderr_buf = io.StringIO()
+            with mock.patch.object(
+                lease.signal,
+                "signal",
+                side_effect=lambda sig, handler: handlers.update({sig: handler}),
+            ), mock.patch.object(lease.os, "kill") as kill_mock, mock.patch(
+                "sys.stderr", stderr_buf
+            ):
+                rc = lease.heartbeat_loop(args, mgr)
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(failure_file.exists())
+            kill_mock.assert_not_called()
+            self.assertEqual(put_calls, 2)
+            # First PUT used initial blob and extended expiresAt to reset + 120s;
+            # second PUT used blob-1 (fresh authoritative GET after reset) and restored normal TTL.
+            self.assertEqual(client.put_expected_shas, ["1" * 40, "blob-1"])
+            saved = lease.read_json_file(state_file, "state")
+            self.assertEqual(saved["contentSha"], "blob-2")
+            self.assertEqual(saved["heartbeatAt"], "2026-12-08T01:47:05Z")
+            self.assertEqual(saved["expiresAt"], "2026-12-08T01:52:05Z")
+
+            wait_logs = [
+                json.loads(line)
+                for line in stderr_buf.getvalue().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(wait_logs), 1)
+            entry = wait_logs[0]
+            self.assertEqual(entry["status"], "rate_limit_waiting")
+            self.assertEqual(entry["phase"], "heartbeat")
+            self.assertEqual(entry["rateLimitResetAt"], "2026-12-08T01:47:03Z")
+            self.assertEqual(entry["waitSeconds"], 688.0)
+            self.assertEqual(
+                entry["verifiedExpiresAt"], lease.utc_iso(expected_extended_exp)
+            )
+
+    def test_primary_403_on_renewal_put_waits_inside_verified_expires_at_and_renews_with_fresh_cas(
+        self,
+    ) -> None:
+        t_403 = datetime(2026, 12, 8, 1, 35, 37, tzinfo=timezone.utc)
+        reset_at = datetime(2026, 12, 8, 1, 47, 3, tzinfo=timezone.utc)
+        extended_exp = datetime(2026, 12, 8, 1, 49, 3, tzinfo=timezone.utc)
+
+        client = FakeClient()
+        client.now = t_403
+        client.state = state_for(
+            owner="pantheon:ajoe734/pantheon:47959867093:1",
+            mode="deployment",
+            heartbeat=t_403 - timedelta(seconds=60),
+            expires=extended_exp,
+        )
+        client.content_sha = "1" * 40
+        mgr = manager(client)
+
+        original_put = client.put_content
+        put_attempts = 0
+
+        def put_403_then_ok(*args, **kwargs):
+            nonlocal put_attempts
+            put_attempts += 1
+            if put_attempts == 1:
+                raise lease.GitHubRateLimitError(
+                    403,
+                    "API rate limit exceeded",
+                    rate_limit_kind="primary",
+                    remaining=0,
+                    reset_at=reset_at,
+                    server_now=client.now,
+                )
+            result = original_put(*args, **kwargs)
+            self.stop_loop()
+            return result
+
+        def advance_sleep(seconds: float) -> None:
+            if put_attempts >= 1:
+                client.now = client.now + timedelta(seconds=seconds)
+
+        client.put_content = put_403_then_ok  # type: ignore[method-assign]
+        client.sleep = advance_sleep  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = root / "state.json"
+            failure_file = root / "failure.json"
+            lease.atomic_write_json(
+                state_file,
+                lease.public_state(client.state, content_sha="1" * 40),
+                0o600,
+            )
+            args = lease.build_parser().parse_args(
+                [
+                    "heartbeat-loop",
+                    "--state-file",
+                    str(state_file),
+                    "--interval-seconds",
+                    "60",
+                    "--failure-json-out",
+                    str(failure_file),
+                ]
+            )
+            handlers = {}
+            self.stop_loop = lambda: handlers[signal.SIGTERM](signal.SIGTERM, None)
+            stderr_buf = io.StringIO()
+            with mock.patch.object(
+                lease.signal,
+                "signal",
+                side_effect=lambda sig, handler: handlers.update({sig: handler}),
+            ), mock.patch("sys.stderr", stderr_buf):
+                rc = lease.heartbeat_loop(args, mgr)
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(failure_file.exists())
+            self.assertEqual(put_attempts, 2)
+            self.assertEqual(client.get_content_calls, 2)
+            saved = lease.read_json_file(state_file, "state")
+            self.assertEqual(saved["heartbeatAt"], "2026-12-08T01:47:05Z")
+            wait_logs = [
+                json.loads(line)
+                for line in stderr_buf.getvalue().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(wait_logs), 1)
+            self.assertEqual(wait_logs[0]["phase"], "heartbeat")
+            self.assertEqual(wait_logs[0]["rateLimitResetAt"], "2026-12-08T01:47:03Z")
+            self.assertEqual(wait_logs[0]["waitSeconds"], 688.0)
+            self.assertEqual(wait_logs[0]["verifiedExpiresAt"], "2026-12-08T01:49:03Z")
+
+    def test_verify_waits_for_primary_quota_403_within_verified_expires_at_and_renews_with_fresh_cas(
+        self,
+    ) -> None:
+        t_403 = datetime(2026, 12, 8, 1, 35, 37, tzinfo=timezone.utc)
+        reset_at = datetime(2026, 12, 8, 1, 47, 3, tzinfo=timezone.utc)
+        extended_exp = datetime(2026, 12, 8, 1, 49, 3, tzinfo=timezone.utc)
+
+        client = FakeClient()
+        client.now = t_403
+        client.state = state_for(
+            owner="pantheon:ajoe734/pantheon:47959867093:1",
+            mode="deployment",
+            heartbeat=t_403 - timedelta(seconds=60),
+            expires=extended_exp,
+        )
+        client.content_sha = "1" * 40
+        original_get = client.get_content
+
+        def get_403_until_reset(repository: str, branch: str, path: str):
+            if client.now < reset_at:
+                raise lease.GitHubRateLimitError(
+                    403,
+                    "API rate limit exceeded",
+                    rate_limit_kind="primary",
+                    remaining=0,
+                    reset_at=reset_at,
+                    server_now=client.now,
+                )
+            return original_get(repository, branch, path)
+
+        slept: list[float] = []
+
+        def advance_sleep(seconds: float) -> None:
+            slept.append(seconds)
+            client.now = client.now + timedelta(seconds=seconds)
+
+        client.get_content = get_403_until_reset  # type: ignore[method-assign]
+        client.sleep = advance_sleep  # type: ignore[attr-defined]
+        mgr = manager(client)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            local = lease.public_state(client.state, content_sha="1" * 40)
+            lease.atomic_write_json(state_file, local, 0o600)
+            stderr_buf = io.StringIO()
+            with mock.patch("sys.stderr", stderr_buf):
+                verified = mgr.verify(
+                    local,
+                    max_heartbeat_age_seconds=120,
+                    state_file=str(state_file),
+                )
+            self.assertEqual(verified["status"], "verified")
+            self.assertEqual(verified["heartbeatAt"], "2026-12-08T01:47:05Z")
+            self.assertEqual(verified["heartbeatAgeSeconds"], 0)
+            self.assertEqual(verified["contentSha"], "blob-1")
+            self.assertEqual(client.put_expected_shas, ["1" * 40])
+            self.assertEqual(slept, [688.0])
+            persisted = lease.read_json_file(state_file, "state")
+            self.assertEqual(persisted["contentSha"], "blob-1")
+            logs = [
+                json.loads(line)
+                for line in stderr_buf.getvalue().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0]["phase"], "verify")
+            self.assertEqual(logs[0]["rateLimitResetAt"], "2026-12-08T01:47:03Z")
+            self.assertEqual(logs[0]["waitSeconds"], 688.0)
+            self.assertEqual(logs[0]["verifiedExpiresAt"], "2026-12-08T01:49:03Z")
+
+    def test_verify_reuses_fresh_heartbeat_renewal_after_primary_quota_403_without_duplicate_put(
+        self,
+    ) -> None:
+        t_403 = datetime(2026, 12, 8, 1, 35, 37, tzinfo=timezone.utc)
+        reset_at = datetime(2026, 12, 8, 1, 47, 3, tzinfo=timezone.utc)
+        extended_exp = datetime(2026, 12, 8, 1, 49, 3, tzinfo=timezone.utc)
+
+        client = FakeClient()
+        client.now = t_403
+        client.state = state_for(
+            owner="pantheon:ajoe734/pantheon:47959867093:1",
+            mode="deployment",
+            heartbeat=t_403 - timedelta(seconds=60),
+            expires=extended_exp,
+        )
+        client.content_sha = "1" * 40
+        local = lease.public_state(client.state, content_sha="1" * 40)
+        original_get = client.get_content
+
+        def get_403_then_already_renewed(repository: str, branch: str, path: str):
+            if client.now < reset_at:
+                raise lease.GitHubRateLimitError(
+                    403,
+                    "API rate limit exceeded",
+                    rate_limit_kind="primary",
+                    remaining=0,
+                    reset_at=reset_at,
+                    server_now=client.now,
+                )
+            # Simulate heartbeat-loop having already completed its post-reset CAS renewal.
+            client.state["heartbeatAt"] = lease.utc_iso(reset_at + timedelta(seconds=1))
+            client.state["expiresAt"] = lease.utc_iso(reset_at + timedelta(seconds=301))
+            client.content_sha = "2" * 40
+            return original_get(repository, branch, path)
+
+        client.get_content = get_403_then_already_renewed  # type: ignore[method-assign]
+        client.sleep = lambda s: setattr(client, "now", client.now + timedelta(seconds=s))  # type: ignore[attr-defined]
+        mgr = manager(client)
+
+        verified = mgr.verify(local, max_heartbeat_age_seconds=120)
+        self.assertEqual(verified["status"], "verified")
+        self.assertEqual(verified["contentSha"], "2" * 40)
+        self.assertEqual(client.put_expected_shas, [])
+
+    def test_primary_quota_403_wait_fails_closed_when_foreign_holder_took_lease_after_reset(
+        self,
+    ) -> None:
+        t_403 = datetime(2026, 12, 8, 1, 35, 37, tzinfo=timezone.utc)
+        reset_at = datetime(2026, 12, 8, 1, 47, 3, tzinfo=timezone.utc)
+        extended_exp = datetime(2026, 12, 8, 1, 49, 3, tzinfo=timezone.utc)
+
+        for caller in ("heartbeat_loop", "verify"):
+            with self.subTest(caller=caller), tempfile.TemporaryDirectory() as tmp:
+                client = FakeClient()
+                client.now = t_403
+                owned = state_for(
+                    owner="pantheon:ajoe734/pantheon:47959867093:1",
+                    mode="deployment",
+                    heartbeat=t_403 - timedelta(seconds=60),
+                    expires=extended_exp,
+                )
+                foreign = state_for(
+                    owner="pantheon:foreign-holder",
+                    mode="deployment",
+                    lease_id="22222222-2222-4222-8222-222222222222",
+                    heartbeat=reset_at + timedelta(seconds=1),
+                    expires=reset_at + timedelta(seconds=301),
+                )
+                client.state = copy.deepcopy(owned)
+                client.content_sha = "1" * 40
+                local = lease.public_state(owned, content_sha="1" * 40)
+
+                def get_403_then_foreign(repository: str, branch: str, path: str):
+                    if client.now < reset_at:
+                        raise lease.GitHubRateLimitError(
+                            403,
+                            "API rate limit exceeded",
+                            rate_limit_kind="primary",
+                            remaining=0,
+                            reset_at=reset_at,
+                            server_now=client.now,
+                        )
+                    return lease.RemoteContent(
+                        state=copy.deepcopy(foreign),
+                        content_sha="9" * 40,
+                        server_now=client.now,
+                    )
+
+                client.get_content = get_403_then_foreign  # type: ignore[method-assign]
+                waited_once = [False]
+
+                def advance_sleep(seconds: float) -> None:
+                    if caller == "verify" or waited_once[0]:
+                        client.now = client.now + timedelta(seconds=seconds)
+
+                client.sleep = advance_sleep  # type: ignore[attr-defined]
+                mgr = manager(client)
+
+                if caller == "verify":
+                    with self.assertRaisesRegex(lease.LeaseLost, "leaseId changed"):
+                        mgr.verify(local, max_heartbeat_age_seconds=120)
+                else:
+                    root = Path(tmp)
+                    state_file = root / "state.json"
+                    failure_file = root / "failure.json"
+                    lease.atomic_write_json(state_file, local, 0o600)
+
+                    def hb_sleep(seconds: float) -> None:
+                        if waited_once[0]:
+                            client.now = client.now + timedelta(seconds=seconds)
+
+                    def hb_get(repository: str, branch: str, path: str):
+                        waited_once[0] = True
+                        return get_403_then_foreign(repository, branch, path)
+
+                    client.get_content = hb_get  # type: ignore[method-assign]
+                    client.sleep = hb_sleep  # type: ignore[attr-defined]
+                    args = lease.build_parser().parse_args(
+                        [
+                            "heartbeat-loop",
+                            "--state-file",
+                            str(state_file),
+                            "--interval-seconds",
+                            "60",
+                            "--failure-json-out",
+                            str(failure_file),
+                        ]
+                    )
+                    with mock.patch.object(lease.signal, "signal"):
+                        rc = lease.heartbeat_loop(args, mgr)
+                    self.assertEqual(rc, 75)
+                    failure = lease.read_json_file(failure_file, "failure")
+                    self.assertEqual(failure["status"], "lost")
+                    self.assertIn("leaseId changed", failure["error"])
+                self.assertEqual(client.put_expected_shas, [])
+
+    def test_mutual_exclusion_acquire_treats_extended_expires_at_as_busy_despite_stale_heartbeat(
+        self,
+    ) -> None:
+        now = datetime(2026, 12, 8, 1, 44, 0, tzinfo=timezone.utc)
+        client = FakeClient()
+        client.now = now
+        # Heartbeat is 10 minutes stale during a quota wait, but expiresAt is still 5 minutes ahead.
+        client.state = state_for(
+            owner="pantheon:ajoe734/pantheon:47959867093:1",
+            mode="deployment",
+            heartbeat=now - timedelta(minutes=10),
+            expires=now + timedelta(minutes=5),
+        )
+        client.content_sha = "1" * 40
+        with self.assertRaisesRegex(lease.LeaseBusy, "47959867093"):
+            manager(client).acquire(
+                mode="deployment",
+                owner="pantheon:competitor",
+                ttl_seconds=300,
+                wait_seconds=0,
+                poll_seconds=0.01,
+            )
+        self.assertEqual(client.put_expected_shas, [])
+
+    def test_negative_cases_keep_current_fail_closed_behavior(self) -> None:
+        base_now = datetime(2026, 12, 8, 1, 35, 37, tzinfo=timezone.utc)
+        extended_exp = datetime(2026, 12, 8, 1, 49, 3, tzinfo=timezone.utc)
+        cases = [
+            (
+                "reset_beyond_verified_expires_at",
+                base_now,
+                extended_exp,
+                lease.GitHubRateLimitError(
+                    403,
+                    "API rate limit exceeded",
+                    rate_limit_kind="primary",
+                    remaining=0,
+                    reset_at=extended_exp + timedelta(seconds=60),
+                    server_now=base_now,
+                ),
+            ),
+            (
+                "reset_inside_safety_margin",
+                base_now,
+                extended_exp,
+                lease.GitHubRateLimitError(
+                    403,
+                    "API rate limit exceeded",
+                    rate_limit_kind="primary",
+                    remaining=0,
+                    reset_at=extended_exp - timedelta(seconds=20),
+                    server_now=base_now,
+                ),
+            ),
+            (
+                "now_inside_safety_margin",
+                extended_exp - timedelta(seconds=20),
+                extended_exp,
+                lease.GitHubRateLimitError(
+                    403,
+                    "API rate limit exceeded",
+                    rate_limit_kind="primary",
+                    remaining=0,
+                    reset_at=extended_exp - timedelta(seconds=10),
+                    server_now=extended_exp - timedelta(seconds=20),
+                ),
+            ),
+            (
+                "secondary_429_beyond_freshness",
+                base_now,
+                extended_exp,
+                lease.GitHubRateLimitError(
+                    429,
+                    "You have exceeded a secondary rate limit.",
+                    rate_limit_kind="secondary",
+                    retry_after_seconds=180.0,
+                    server_now=base_now,
+                ),
+            ),
+            (
+                "secondary_403_retry_after_beyond_freshness",
+                base_now,
+                extended_exp,
+                lease.GitHubRateLimitError(
+                    403,
+                    "Forbidden",
+                    rate_limit_kind="secondary",
+                    retry_after_seconds=180.0,
+                    server_now=base_now,
+                ),
+            ),
+            (
+                "plain_401_unauthorized",
+                base_now,
+                extended_exp,
+                lease.classify_github_http_error(401, "Bad credentials"),
+            ),
+            (
+                "plain_403_without_rate_limit_evidence",
+                base_now,
+                extended_exp,
+                lease.classify_github_http_error(
+                    403,
+                    "Resource not accessible by integration",
+                    headers={
+                        "Date": "Tue, 08 Dec 2026 01:35:37 GMT",
+                        "X-RateLimit-Remaining": "4900",
+                    },
+                ),
+            ),
+            (
+                "primary_403_missing_server_date",
+                base_now,
+                extended_exp,
+                lease.GitHubRateLimitError(
+                    403,
+                    "API rate limit exceeded",
+                    rate_limit_kind="primary",
+                    remaining=0,
+                    reset_at=base_now + timedelta(seconds=120),
+                    server_now=None,
+                ),
+            ),
+        ]
+        for label, now, expires, error in cases:
+            for caller in ("verify", "heartbeat_loop"):
+                with self.subTest(label=label, caller=caller), tempfile.TemporaryDirectory() as tmp:
+                    client = FakeClient()
+                    client.now = now
+                    client.state = state_for(
+                        owner="pantheon:ajoe734/pantheon:47959867093:1",
+                        mode="deployment",
+                        heartbeat=now - timedelta(seconds=60),
+                        expires=expires,
+                    )
+                    client.content_sha = "1" * 40
+                    client.get_content = mock.MagicMock(side_effect=error)  # type: ignore[method-assign]
+                    local = lease.public_state(client.state, content_sha="1" * 40)
+                    mgr = manager(client)
+
+                    if caller == "verify":
+                        with mock.patch.object(mgr, "_sleep") as sleep_mock:
+                            with self.assertRaises(lease.GitHubApiError):
+                                mgr.verify(local, max_heartbeat_age_seconds=120)
+                        sleep_mock.assert_not_called()
+                    else:
+                        root = Path(tmp)
+                        state_file = root / "state.json"
+                        failure_file = root / "failure.json"
+                        lease.atomic_write_json(state_file, local, 0o600)
+                        args = lease.build_parser().parse_args(
+                            [
+                                "heartbeat-loop",
+                                "--state-file",
+                                str(state_file),
+                                "--interval-seconds",
+                                "60",
+                                "--failure-json-out",
+                                str(failure_file),
+                            ]
+                        )
+                        with mock.patch.object(lease.signal, "signal"), mock.patch.object(
+                            lease.time, "sleep"
+                        ) as sleep_mock:
+                            rc = lease.heartbeat_loop(args, mgr)
+                        self.assertEqual(rc, 75)
+                        # Only the initial 60s interval sleep occurred; zero rate-limit wait sleep.
+                        self.assertEqual(
+                            sum(call.args[0] for call in sleep_mock.call_args_list), 60.0
+                        )
+                        self.assertEqual(
+                            lease.read_json_file(failure_file, "failure")["status"],
+                            "lost",
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

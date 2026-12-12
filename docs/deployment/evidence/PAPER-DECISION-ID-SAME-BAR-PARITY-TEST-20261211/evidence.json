@@ -1,0 +1,190 @@
+{
+  "task_id": "PAPER-DECISION-ID-SAME-BAR-PARITY-TEST-20261211",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "delivery_state": "merged-pending; test-only, not deployed, not accepted",
+  "post_merge_verification": "After merge to dev, the next dev push branch-ci.yml run must be green on the Research suite job.",
+  "failure_context": {
+    "introducing_commit": "3d38dfebd2062fb7dc700324d93ffdef15b47bbc",
+    "introducing_pr": 8772,
+    "introducing_task": "PAPER-DECISION-ID-SAME-BAR-SCREENED-20261210",
+    "failed_dev_push_runs": [
+      {
+        "run_id": 48666437165,
+        "head_sha": "3d38dfebd2062fb7dc700324d93ffdef15b47bbc",
+        "job_name": "Research suite",
+        "job_id": 149590576936,
+        "summary": "1 failed, 1552 passed, 117 skipped, 5576 warnings, 10 subtests passed in 440.52s"
+      },
+      {
+        "run_id": 48671384257,
+        "head_sha": "bf00f60bf8aac74cb4ddc46d9831c6d6b3538cad",
+        "job_name": "Research suite",
+        "job_id": 149606404683,
+        "summary": "1 failed, 1552 passed, 117 skipped, 5576 warnings, 10 subtests passed in 569.51s"
+      }
+    ],
+    "failed_test": "services/research/tests/test_candidate_pool_parity.py::test_paper_persists_pool_even_on_hold_day_and_digest_changes_decision_key",
+    "failure_line": 102,
+    "failure_message": "AssertionError: assert 'dec-rb-screen-recorded-1120c9e17e29c2a3bcd6993c' != 'dec-rb-screen-recorded-1120c9e17e29c2a3bcd6993c'",
+    "local_reproduction_before_edit": "1 failed, 10 passed in 20.95s (exact line 102 AssertionError reproduced)"
+  },
+  "owner_decision": {
+    "authority": "persona-loop owner (2026-12-11)",
+    "contract": "PAPER-DECISION-ID-SAME-BAR-SCREENED-20261210 (evidence field changed_pool_same_bar_now)",
+    "summary": "The test's fault injection marks a past bar of 2317.TW suspended while keeping the artifact and decision bar fixed; that is a rewrite of stored history on the same admitted bar and is therefore the same decision. The old expectation is superseded; product code does not change."
+  },
+  "change": {
+    "product_files_changed": [],
+    "test_files_changed": [
+      "services/research/tests/test_candidate_pool_parity.py"
+    ],
+    "renamed_test": {
+      "from": "test_paper_persists_pool_even_on_hold_day_and_digest_changes_decision_key",
+      "to": "test_paper_persists_pool_even_on_hold_day_and_rewritten_pool_keeps_same_bar_decision_id"
+    },
+    "assertions_verified": [
+      "Kept producer.degraded_bindings == {}, all HOLD action assertions (before and after), and stored candidate-pool-<binding_id>-<digest> snapshot record assertion.",
+      "Asserts per symbol (2317.TW -> dec-rb-screen-recorded-1120c9e17e29c2a3bcd6993c, 2330.TW -> dec-rb-screen-recorded-01ef228d6f8cb893fd187583) that decision_id is equal before and after rewriting 2317.TW bar 0 to suspended=True.",
+      "Asserts candidate_pool_snapshot['digest'] in metadata differs before vs after (sha256:3946ee2c955b916f224320008e5ae5a827ec4227f632d7850c810f594c6384da -> sha256:25719c25f3140d59746802ec10d6a0df28ff5e8d74a3bcfa38b0fcdeb6885c62) and candidate_pool_digest matches the changed digest.",
+      "Asserts after's metadata carries the exact changed snapshot returned by build_candidate_pool_snapshot(artifact, changed['features'][MARKET_FEATURE_KEY], '2026-09-02'), with members == ['2330.TW'] and {'symbol': '2317.TW', 'reason': 'suspended'} in excluded.",
+      "No other test deleted or weakened."
+    ]
+  },
+  "services_search": {
+    "scope": "All 1,469 test-related Python files under services/",
+    "method": "git grep and Python AST scan across all test functions in services/ for candidate_pool_digest, candidate_pool_snapshot, member_candidate_pool_digests, pool_digest, pool_snapshot, candidate_pool, screen_artifact, paper_binding combined with decision_id, signal_id, decision_key, !=, assertNotEqual, or set-size distinctness checks.",
+    "other_tests_asserting_pool_digest_changes_decision_or_signal_id": [],
+    "adjacent_tests_inspected_and_run": [
+      {
+        "test": "services/execution/lean_runtime/test_paper_decision_identity_same_bar.py",
+        "contract_checked": "Asserts same-bar decision_id invariance across daily_bars manifest rewrites for screened single and portfolio bindings while metadata pool digests change, plus one pending/enqueued/index slot and grading lookup.",
+        "result": "7 passed in 2.87s (exit 0)"
+      },
+      {
+        "test": "services/research/tests/test_portfolio_target_parity.py",
+        "contract_checked": "Asserts metadata['member_candidate_pool_digests'] matches expected snapshots and excludes decision_id when comparing expression decisions to research replay; never asserts pool digest changes decision_id.",
+        "result": "passed (included in 22 passed parity batch and Research suite Shard 1)"
+      },
+      {
+        "test": "services/research/tests/test_portfolio_envelope_parity.py",
+        "contract_checked": "Checks portfolio envelope backtest/paper parity; never asserts pool digest changes decision_id or signal_id.",
+        "result": "passed (included in 22 passed parity batch and Research suite Shard 6)"
+      },
+      {
+        "test": "services/registry/test_candidate_pool.py",
+        "contract_checked": "Tests candidate pool snapshot computation and digest stability/PIT rules; no paper decision_id or signal_id assertions.",
+        "result": "passed (included in 105 passed registry/persona batch)"
+      },
+      {
+        "test": "services/registry/test_portfolio_envelope.py",
+        "contract_checked": "Tests portfolio envelope pinning of pool_snapshot/pool_digest metadata; no paper decision_id or signal_id assertions.",
+        "result": "passed (included in 105 passed registry/persona batch)"
+      },
+      {
+        "test": "services/registry/test_factor_rule.py",
+        "contract_checked": "Checks candidate_pool_digest presence in screened view; decision_id usages are evolution mutation ids only.",
+        "result": "passed (included in 105 passed registry/persona batch)"
+      },
+      {
+        "test": "services/persona/test_pool_publish_port.py",
+        "contract_checked": "Checks persona pool publication consultation/operator decision_id changes when pool_version or membership changes (governance publication identity, unrelated to paper trading decision_id/signal_id or candidate pool snapshots).",
+        "result": "passed (included in 105 passed registry/persona batch)"
+      }
+    ]
+  },
+  "local_validation": {
+    "python_provision": "scripts/dev/provision_python_distribution.py (via $PANTHEON_DEPENDENCY_PYTHON -> .venv-pantheon/bin/python3, verified clean with --check-only)",
+    "tested_base_commits": {
+      "full_suites": "ad2b8761be428283af7950120e2d613ab0ff2f74",
+      "post_fast_forward_reverification": "bd93f50e8d832177d00fcf49846c7d3b34267157"
+    },
+    "research_suite_full": {
+      "scope": "services/research (all 101 test files, 1670 collected tests, matching CI Research suite item count 1+1552+117=1670)",
+      "execution": "8 deterministic file shards mirroring CI --dist=loadfile (shards 0-3,5-7 completed in first batch; shard 4's 13 files completed in parallel across 8 workers in second batch after single-process shard 4 hit its 600s batch timeout)",
+      "totals": {
+        "collected": 1670,
+        "passed": 1550,
+        "skipped": 118,
+        "failed": 2,
+        "errors": 0
+      },
+      "shard_breakdown": {
+        "shard_0": "93 passed, 116 skipped (rc=0, 368.49s)",
+        "shard_1": "208 passed, 1 skipped (rc=0, 400.13s)",
+        "shard_2": "207 passed, 2 failed (rc=1, 273.06s; 2 mlflow-only failures below)",
+        "shard_3": "209 passed (rc=0, 286.01s)",
+        "shard_4": "209 passed across 13 files (rc=0, 4m38s parallel)",
+        "shard_5": "209 passed (rc=0, 128.79s)",
+        "shard_6": "208 passed (rc=0, 219.09s)",
+        "shard_7": "207 passed, 1 skipped (rc=0, 386.25s; includes services/research/tests/test_candidate_pool_parity.py)"
+      },
+      "local_env_only_failures": [
+        "services/research/mlflow/test_security_boundary.py::MlflowRuntimeTrackingTests::test_sqlite_tracking_and_artifact_roundtrip (ModuleNotFoundError: No module named 'mlflow')",
+        "services/research/mlflow/test_security_boundary.py::MlflowBasicAuthSecurityBoundaryTests::test_basic_auth_boundary_rejection_and_admission (ModuleNotFoundError: No module named 'mlflow')"
+      ],
+      "local_env_only_failure_reason": "$PANTHEON_DEPENDENCY_PYTHON (worker-test-python) installs requirements.txt, services/control-plane/bff/requirements.txt, and services/research/runtime-requirements.txt without services/research/mlflow/requirements.txt; standalone services/research/mlflow/test_security_boundary.py confirmed 2 failed (ModuleNotFoundError: mlflow), 7 passed in 0.35s. CI Research suite installs services/research/mlflow/requirements.txt and passed both tests on runs 48666437165 and 48671384257. Zero non-mlflow failures across all 1,670 tests."
+    },
+    "lean_runtime_and_paper_suites": {
+      "full_lean_runtime": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime",
+        "result": "1187 passed, 13 skipped, 103 warnings, 176 subtests passed in 343.31s",
+        "exit_status": 0
+      },
+      "canonical_paper_lifecycle": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+        "result": "1 passed in 1.97s",
+        "exit_status": 0
+      },
+      "paper_decision_identity_same_bar": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_decision_identity_same_bar.py",
+        "result": "7 passed in 2.87s",
+        "exit_status": 0
+      },
+      "paper_signal_producer": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_signal_producer.py",
+        "result": "197 passed, 3 warnings, 15 subtests passed in 28.97s",
+        "exit_status": 0
+      },
+      "paper_runtime": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py",
+        "result": "200 passed, 44 warnings, 113 subtests passed in 39.77s",
+        "exit_status": 0
+      },
+      "other_lean_runtime_paper_files": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_{decision_identity_same_bar,fill_booking_evidence,fill_trade_session,parked_operator_pause,runtime_smoke,submission_no_trade_status}.py services/execution/lean_runtime/test_agora_paper_intent_consumer.py services/execution/lean_runtime/test_intraday_paper_grading.py",
+        "result": "191 passed, 3 warnings in 43.93s",
+        "exit_status": 0
+      },
+      "portfolio_target_and_current_artifact": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_portfolio_target_positions.py services/execution/lean_runtime/test_current_artifact_signal.py",
+        "result": "24 passed, 1 warning in 10.39s",
+        "exit_status": 0
+      }
+    },
+    "focused_parity_and_registry_suites": {
+      "candidate_pool_parity_standalone": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_candidate_pool_parity.py",
+        "result": "11 passed in 16.46s",
+        "exit_status": 0
+      },
+      "rebased_parity_and_same_bar": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_candidate_pool_parity.py services/execution/lean_runtime/test_paper_decision_identity_same_bar.py",
+        "result": "18 passed in 10.94s (on origin/dev bd93f50e8)",
+        "exit_status": 0
+      },
+      "all_three_parity_files": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_target_parity.py services/research/tests/test_portfolio_envelope_parity.py",
+        "result": "22 passed, 1 warning, 5 subtests passed in 59.83s",
+        "exit_status": 0
+      },
+      "registry_and_persona_pool_tests": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry/test_candidate_pool.py services/registry/test_portfolio_envelope.py services/registry/test_factor_rule.py services/persona/test_pool_publish_port.py",
+        "result": "105 passed, 3 warnings, 7 subtests passed in 42.57s",
+        "exit_status": 0
+      }
+    }
+  },
+  "runtime_budget": "Test-only change; adds no recurring job, emitter, or persistent runtime writer.",
+  "residual_findings": []
+}

@@ -360,3 +360,26 @@ def test_reader_mints_a_tenant_bound_read_identity_when_the_caller_credential_is
     with pytest.raises(LessonRuleError) as caught:
         reader.get("lc", "tenant-a", "Bearer opaque-service-token")
     assert caught.value.reason == "lesson_source_unavailable"
+
+
+@pytest.mark.parametrize(("patch_type", "bad_change", "expected_marker"), [
+    ("threshold", {"guardrails": {"allowed_tools": ["exec"], "forbidden_solo_actions": []}}, "use_tool_capability_request"),
+    ("threshold", {"cycle_thresholds": {"minimum_evidence_count": 4, "minimum_confidence": 0.9, "allowed_tools": ["exec"]}}, "use_tool_capability_request"),
+    ("threshold", {"cycle_thresholds": {"minimum_evidence_count": 4, "minimum_confidence": 0.9, "sandbox": "off"}}, "forbidden_nested_harness_field"),
+    ("consult_policy", {"consult_policy": [{"action": "trial_admission", "required_roles": ["risk_persona"], "tenant_id": "t2"}]}, "forbidden_nested_harness_field"),
+    ("consult_policy", {"consult_policy": [{"action": "trial_admission", "required_roles": ["risk_persona"], "governance_decision": "approved"}]}, "forbidden_nested_harness_field"),
+    ("consult_policy", {"consult_policy": [{"action": "trial_admission", "required_roles": ["risk_persona"], "credential": "secret"}]}, "forbidden_nested_harness_field"),
+])
+def test_harness_patch_spec_rejects_nested_permission_and_security_mutations(patch_type, bad_change, expected_marker):
+    from pydantic import ValidationError
+    from services.persona.lesson_rule_proposals import HarnessPatchSpec
+
+    with pytest.raises(ValidationError) as exc_info:
+        HarnessPatchSpec.model_validate({
+            "session_id": "session-1",
+            "base_version": 1,
+            "patch_type": patch_type,
+            "proposed_change": bad_change,
+            "rollback_target": 1,
+        })
+    assert expected_marker in str(exc_info.value)

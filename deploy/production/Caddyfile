@@ -6,6 +6,7 @@
 {$PROD_BFF_HOST} {
 	header {
 		Strict-Transport-Security "max-age=31536000"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
 		X-Pantheon-Environment "production"
 		-Server
 	}
@@ -17,11 +18,14 @@
 
 {$PROD_FE_HOST} {
 	root * {$PROD_ROOT}/fe/current
+	# Strict CSP per SD_FREEZE_VEGA_LITE §1 & §4 + Firebase 12.16.0 OAuth + bundled PluginHost
+	# (never adds dynamic JS eval or inline scripts; exact parity with dev and staging).
 	header {
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy no-referrer
 		Strict-Transport-Security "max-age=31536000"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://apis.google.com https://www.gstatic.com/recaptcha/ https://www.google.com/recaptcha/; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://{$PROD_BFF_HOST} wss://{$PROD_BFF_HOST} https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://*.web.app; frame-src 'self' https://*.firebaseapp.com https://*.web.app https://accounts.google.com https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 		X-Pantheon-Environment "production"
 		-Server
 	}

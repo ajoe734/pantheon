@@ -1,0 +1,23 @@
+{
+ "schema_version": 1,
+ "area": "bff",
+ "rule": "docs/operations/test-wall-clock-baseline/README.md",
+ "entries": [
+  {
+   "path": "services/control-plane/bff/tests/test_meetings_human_inbox.py",
+   "function": "test_common_owner_deadline_never_extends_parent",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209",
+   "allowed": true,
+   "reason": "asserts that a propagated deadline value equals the parent's deadline object; it reads the deadline, it does not bound elapsed time"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py",
+   "function": "test_gen2_servant_paper_book_drawdown_actions_redraft_passes_gen2_binding_id_and_renews",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209",
+   "allowed": true,
+   "reason": "asserts a scheduled next_check_at timestamp is more than ten hours after a captured now; it compares a stored timestamp, not measured elapsed time"
+  }
+ ]
+}

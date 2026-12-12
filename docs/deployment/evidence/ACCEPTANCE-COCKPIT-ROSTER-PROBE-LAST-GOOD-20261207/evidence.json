@@ -1,0 +1,163 @@
+{
+  "task_id": "ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207",
+  "title": "Cockpit roster probe checks last-good sections and cut names",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "register_class": "RC3 WP3.4 cockpit row (opened by cockpit roster probe coordinator fce0cde2; docs/operations/problem-register.md untouched per task rules)",
+  "review": {
+    "status": "pending independent exact-head review",
+    "assigned_reviewer": "Claude",
+    "model_family_independence": "Antigravity owner; Claude reviewer (distinct model families)."
+  },
+  "pre_change_reproduction": {
+    "base_commit": "11aa05d19fa81afdee04ddc337e11262497fff53",
+    "unmodified_probe_blob": "4fc3530815efbe530ee6ea65403d3055315652ad",
+    "command": ".venv-pantheon/bin/python3 -m pytest -vv -p no:cacheprovider acceptance/test_cockpit_roster_under_concurrent_reads.py::test_root_47880246529_round4_incomplete_trading_pulse_naming",
+    "exit_code": 1,
+    "observed_report": {
+      "passed": false,
+      "failed": [
+        "pulse_scope_not_explicit",
+        "system_health_healthy_roster_unverified_or_mismatched",
+        "runtime_health_healthy_roster_unverified_or_mismatched"
+      ],
+      "cockpit_view": "overview",
+      "cockpit_meta_view": "overview",
+      "capital_status": "ok",
+      "capital_total_nav": 301403.22,
+      "rankings_count": null,
+      "pulse_scope": null,
+      "pulse_reason": null,
+      "roster_personas": null,
+      "roster_runtimes": null,
+      "today_status": "unavailable",
+      "today_persona_count": 0,
+      "system_health_status": "ok",
+      "system_health_total": 3,
+      "runtime_health_status": "ok",
+      "runtime_health_total": 3
+    },
+    "cause": "Before this change, check() read only trading_pulse.summary.operator_scope without checking data.incomplete_sections or surface source == 'incomplete_read', so a timed-out trading_pulse (Root 47880246529 round 4) was misreported as pulse_scope_not_explicit plus false system_health/runtime_health healthy_roster_unverified_or_mismatched failures even when both health sections reported status ok with 3 runtimes."
+  },
+  "merged_bff_marker_shape": {
+    "source_task": "BFF-COCKPIT-SECTION-LAST-GOOD-20261207",
+    "pr": 8586,
+    "merge_commit": "11aa05d19fa81afdee04ddc337e11262497fff53",
+    "citations": [
+      {
+        "file": "services/control-plane/bff/management_read_models/service.py",
+        "lines": "200-222",
+        "summary": "_COCKPIT_LAST_GOOD_SECTIONS maps trading_pulse -> management_trading_pulse, today -> today, attention -> attention, capital_snapshot -> capital_snapshot (excluding runtime_health and system_health); PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS defaults to 300.0 s (capped at 600.0 s)."
+      },
+      {
+        "file": "services/control-plane/bff/management_read_models/service.py",
+        "lines": "240-291",
+        "summary": "_cockpit_remember_section stores completed non-unavailable sections with UTC ISO last_known_at and rejects unavailable/partial trading_pulse scope or error/timeout reasons; _cockpit_last_good_section returns a deepcopy with surface status='degraded' and staleness={'served_from': 'cache', 'last_known_at': ...}."
+      },
+      {
+        "file": "services/control-plane/bff/management_read_models/service.py",
+        "lines": "6460-6500,6644-6682",
+        "summary": "compose_management_cockpit_sections serves missing overview sections from _cockpit_last_good_section, appends their names to meta.last_good_sections (omitting them from incomplete_sections), keeps unserved missing sections in data.incomplete_sections and meta.incomplete_sections with status='unavailable', source='incomplete_read', reason='read_timeout', and emits data.snapshot_at, meta.snapshot_at, meta.surfaces (trading_pulse, management_trading_pulse, today, attention, capital_snapshot, runtime_health), and meta.last_good_sections."
+      },
+      {
+        "file": "services/control-plane/bff/management_read_models/router.py",
+        "lines": "177-200",
+        "summary": "_get_management_cockpit_degraded_payload invokes compose_management_cockpit_sections(..., incomplete_reason=cockpit_surface['reason'], view=view) when cockpit aggregation hits the read timeout."
+      },
+      {
+        "file": "services/control-plane/bff/BFF_API_CONTRACT.md",
+        "lines": "1528-1550",
+        "summary": "Documents GET /bff/management/cockpit?view=overview section last-good: meta.last_good_sections, per-section meta.surfaces status: degraded and staleness: {served_from: 'cache', last_known_at}, exclusion of runtime_health/system_health/health_status, and PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS (default 300, cap 600)."
+      }
+    ]
+  },
+  "probe_contract": {
+    "path": "acceptance/probes/cockpit-roster-under-concurrent-reads",
+    "acceptance_owner_header": "# acceptance-owner: ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207",
+    "incomplete_section_rules": "Any of trading_pulse, today, attention, capital_snapshot listed in data.incomplete_sections (or meta.incomplete_sections) or carrying a section surface with source == 'incomplete_read' is reported as <section>_incomplete_read (and not as pulse_scope_not_explicit). When pulse scope is not verified because trading_pulse is incomplete, healthy (status == 'ok') system_health and runtime_health only require a positive total; when pulse scope is verified they are cross-checked against runtime_count, and explicit degraded pulse scope still rejects healthy unverified totals.",
+    "last_good_cached_rules": "Each section in meta.last_good_sections counts as present but stale and passes only when its meta.surfaces entry has status == 'degraded', staleness.served_from == 'cache', and a valid timezone-aware last_known_at that is not later than snapshot_at and not older than ACCEPTANCE_COCKPIT_MAX_AGE_SECONDS (default 300). Unlisted cache staleness markers fail (<section>_last_good_unlisted). Roster and wrong-data rules apply to cached trading_pulse, today, and capital_snapshot content exactly as to fresh content.",
+    "health_cache_prohibition": "runtime_health, system_health, or health_status listed in meta.last_good_sections or carrying staleness.served_from == 'cache' on any health surface, object, or runtime group fails as health_served_from_cache (including in round 1).",
+    "round_1_cold_round_rule": "Round 1 is the cold round for the probe's own caller: <section>_incomplete_read items in round 1 are reported under cold_round_incomplete and do not change the exit code, while wrong-data defects and health_served_from_cache still fail round 1 (exit 1). In rounds 2 to 5 every overview section must be fresh or a valid cached value and any incomplete section fails (exit 1). Every round emits fresh_sections, cached_sections (section -> age in seconds), and incomplete_sections.",
+    "limits": "Unchanged: 1 login POST (/bff/auth/dev-login), 1 /bff/me GET, 1..5 rounds (default 5, 20 s between round starts) of 4 concurrent GETs, plus 1 standalone default cockpit GET; 30 s per request and 5 MiB per response; exit 0 (pass), 1 (defect), or 77 (unverifiable)."
+  },
+  "test_changes_and_ac7_justification": {
+    "existing_assertions_weakened": 0,
+    "owner_header_update": "test_paths_and_owner_header_match_overview_contract updated to assert '# acceptance-owner: ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207' per AC 6.",
+    "round_1_cold_round_justification": "Justified by BFF-COCKPIT-SECTION-LAST-GOOD-20261207 acceptance 9 (PR #8586, archived done 2026-12-08T01:54:28Z): 'in every round after the first of each sample every overview card has a fresh value or a cached value no older than the maximum age labelled with its time; rounds served from cache and any cut in the first cold round are counted and reported'. Because the probe authenticates with its own viewer credential digest, round 1 after deploy has an empty per-caller last-good store; incomplete sections in round 1 are therefore printed in cold_round_incomplete without changing the exit code, whereas rounds 2 to 5 require every overview section to be fresh or a valid cached value."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "Post-deploy dev acceptance stage / manual read-only probe invocation only; zero recurring jobs.",
+    "hosted_count_and_size": "At most 23 transient HTTP requests per 5-round invocation (1 login POST + 1 /bff/me GET + 5x4 concurrent GETs + 1 default cockpit GET), 30 s per request, 5 MiB max response bytes; 6 compact JSON stdout lines (~3.3 KiB total, bounded within existing stage stdout handling).",
+    "growth_bytes_per_day": 0,
+    "cap": "Zero persistent files, tables, queues, caches, or temporary directories written; stdout bounded to 5 round lines plus 1 default_cockpit line, clipped by existing scripts/dev_acceptance_stage.py DETAIL_LIMIT (2000 chars).",
+    "cleanup": "ThreadPoolExecutor joins all 4 futures per round; urlopen context managers close every socket; all in-memory objects freed on process exit."
+  },
+  "dev_base": "9c68e69897fc008a89ed8c9c158d5eddce0d6a33",
+  "source_commit": "88c53094222323da27bbf90ff48a67b4bcebb417",
+  "source_blobs": {
+    "acceptance/probes/cockpit-roster-under-concurrent-reads": "7702faa2193e7f92a29b16f765a8312cd6d6afb8",
+    "acceptance/test_cockpit_roster_under_concurrent_reads.py": "a0a448c7e3fe33ab9001aadd051164e485e57917"
+  },
+  "validation": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_cockpit_roster_under_concurrent_reads.py scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "result": "160 passed, 1 warning in 58.82s (67 probe unit tests + 93 dev acceptance stage tests)"
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_cockpit_roster_under_concurrent_reads.py",
+      "exit_code": 0,
+      "result": "67 passed in 3.09s"
+    },
+    {
+      "command": "python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "test inventory ok"
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head 88c53094222323da27bbf90ff48a67b4bcebb417",
+      "exit_code": 0,
+      "result": "production +236/-18 (+218), test +467/-1 (+466), docs/evidence +0/-0 (+0)"
+    },
+    {
+      "command": "git diff --check origin/dev..88c53094222323da27bbf90ff48a67b4bcebb417",
+      "exit_code": 0,
+      "result": "clean (no whitespace issues)"
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..88c53094222323da27bbf90ff48a67b4bcebb417 --delivery-class auto",
+      "exit_code": 0,
+      "result": "[trailers] 88c53094222323da27bbf90ff48a67b4bcebb417: delivery_class=product"
+    },
+    {
+      "command": "scripts.dev_acceptance_stage.discover_probes(Path('acceptance/probes'))",
+      "exit_code": 0,
+      "result": "probe:cockpit-roster-under-concurrent-reads discovered with owner=ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207 and executable=True"
+    },
+    {
+      "command": "in-process cross-check: probe.run() against calibrated_control_room_client (3 rounds: cold timeout -> fresh -> warm last-good cache timeout, 1.1 s round spacing)",
+      "exit_code": 0,
+      "result": "REAL_BFF_EXIT_CODE: 0; round 1 cold_round_incomplete=['trading_pulse_incomplete_read','today_incomplete_read','attention_incomplete_read'], fresh=['capital_snapshot']; round 2 all 4 fresh; round 3 cached_sections={'attention':1.331,'today':1.05,'trading_pulse':1.345}, fresh=['capital_snapshot']; default_cockpit passed"
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "cockpit chain coordinator fce0cde2",
+    "required": "After a release containing BFF-COCKPIT-SECTION-LAST-GOOD-20261207, FE-COCKPIT-SECTION-LAST-GOOD-20261207, and this probe change is deployed, replay the probe read-only once in daytime and once between 18:00Z and 21:00Z, record every round with its fresh_sections, cached_sections, and incomplete_sections, and verify the Root verdict line for probe:cockpit-roster-under-concurrent-reads shows the same per-round fields. Worker made zero VM/SSH/hosted/secret accesses."
+  },
+  "delivery": {
+    "status": "source_review_pending (not merged, not deployed, not accepted)",
+    "merge_authority": "canonical supervisor integrator after independent exact-head review by Claude"
+  },
+  "residual_findings": [
+    {
+      "scope": "outside_task_scope",
+      "location": "services/control-plane/bff/management_read_models/service.py:266 vs services/control-plane/bff/management_read_models/router.py:320 and service.py:371",
+      "observed_in": "In-process cross-check of probe.run() against calibrated_control_room_client with zero sleep between rounds",
+      "symptom": "_cockpit_remember_section() records last_known_at with microsecond precision (datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')), whereas _utc_now_rfc3339() truncates snapshot_at to whole seconds (.replace(microsecond=0)). When a section is stored in the same UTC second as a subsequent degraded response's snapshot_at (e.g., rapid consecutive reads or a late-finishing section completing during the same second as a timed-out request's fallback), last_known_at can exceed snapshot_at by up to 0.999999 s (observed: age -0.277 s -> today_last_good_future_timestamp).",
+      "disposition": "Recorded as residual finding for RC3 WP3.4 cockpit owner / coordinator triage; probe retains strict last_known_at <= snapshot_at per AC 3 and does not modify BFF code outside task scope."
+    }
+  ]
+}

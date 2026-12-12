@@ -1,0 +1,225 @@
+{
+  "task_id": "PERSONA-TOOL-P0-C-20261201",
+  "pr": 8490,
+  "owner": "Antigravity",
+  "reviewer": "Antigravity2",
+  "review_independence_note": "Canonical task assignment currently pairs owner=Antigravity with reviewer=Antigravity2 (same model family); flagged in residual_findings RES-P0C-002 for cross-family reviewer assignment whenever another family has capacity.",
+  "base_branch": "dev",
+  "base_dev_sha": "94f68faaa8b7fde6f3f5c3ccc819469e037cb632",
+  "source_head": "83c5f5d971f90f4a19c5807250163ee77265017f",
+  "manifest_note": "source_head records the verified code+test commit immediately preceding this manifest-only commit; PR handoff binds the exact commit containing this manifest.",
+  "design_pr": 8196,
+  "requirements": ["REQ-003", "REQ-013", "REQ-014", "V01", "V02", "V03", "V04", "V05", "S01"],
+  "stages": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "reopen_closure_map": {
+    "A1_native_tool_search_and_research_child": {
+      "files": [
+        "integrations/openclaw/persona_agent_sync.py",
+        "integrations/openclaw/test_persona_agent_sync.py",
+        "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+        "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
+        "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts",
+        "integrations/openclaw/persona_ooda_runtime.py",
+        "integrations/openclaw/test_persona_ooda_runtime.py",
+        "CONSULTATION_SESSION_PROTOCOL.md"
+      ],
+      "symbols": [
+        "PERSONA_NATIVE_AGENT_TOOL_PROFILE",
+        "PERSONA_RESEARCH_CHILD_TOOL_PROFILE",
+        "assert_persona_research_child_tool_profile",
+        "persona_agent_runtime_policy",
+        "persona_research_child_runtime_policy",
+        "build_research_child_persona_soul",
+        "PURPOSE_RESEARCH_CHILD",
+        "compute_research_child_intersection",
+        "PersonaToolBroker.register_child_delegation",
+        "PersonaToolBroker.record_child_announce",
+        "PersonaToolBroker.revoke_child_delegation",
+        "PersonaToolBroker.recover_case_delegations",
+        "NATIVE_GOVERNED_TOOLS"
+      ],
+      "summary": "Versioned v3 ordinary native profile (P0-A verified embedded tool_search/tool_describe/tool_call + sessions_spawn/sessions_yield) and depth-1 read-only research_child profile with dedicated workspace/SOUL; broker target enforcement + parent-child scope/budget intersection + durable SQLite delegation/announce/revocation/restart once-only recovery; plugin cold+warm per-session native hook isolation (daily_cycle vs panel_interpretation vs research_child vs consultation deny-all); daily prompt guidance."
+    },
+    "A2_chair_in_round_wait_lease_release_single_resume": {
+      "files": [
+        "services/consultation/workflow_state.py",
+        "services/consultation/meeting_outputs.py",
+        "services/consultation/meetings.py",
+        "services/consultation/workflow_executor.py",
+        "services/openclaw-gateway-adapter/consultation_provider.py",
+        "services/consultation/tests/test_persona_meetings.py"
+      ],
+      "symbols": [
+        "WorkflowStateStore.park_waiting",
+        "WorkflowStateStore.wake_waiting",
+        "read_same_meeting_waited_ticket",
+        "_build_in_round_wait_state",
+        "execute_persona_meeting",
+        "_execute_meeting_claim"
+      ],
+      "summary": "Explicit round-2 chair_decision.wait_for_evidence binds original meeting_id+ticket_id (or idempotently dispatches via meeting_outputs.dispatch_meeting_actions), parks workflow lease without incrementing blocked_count or entering dead_letter, resumes once reusing persisted Rounds 1-2 on verified return or timeout, runs Round 3 only when eligible new evidence arrived, and refuses late arrivals (409)."
+    },
+    "A3_long_note_excerpt_truncated_and_continuation": {
+      "files": [
+        "services/persona/persona_cycle_controller.py",
+        "services/persona/test_meeting_action_execution.py"
+      ],
+      "symbols": [
+        "MEETING_ACTION_EVIDENCE_EXCERPT_BYTES",
+        "_slice_utf8_bytes",
+        "_action_source_excerpt_max_bytes",
+        "_bound_action_source_excerpts",
+        "CycleOwners._action_evidence",
+        "CycleOwners.read_action_evidence_segment"
+      ],
+      "summary": "Preserves short and 2,161-byte diagnostic notes in full within the 65,536-byte turn budget, marks longer or budget-shrunk notes with excerpt_truncated/original_bytes/offset_bytes/kept_bytes/continuation_hint, and supports authorized named segment continuation with revision and checksum checks."
+    },
+    "A4_failed_chair_review_batch_readback": {
+      "files": [
+        "services/persona/persona_cycle_controller.py",
+        "services/persona/test_meeting_action_execution.py"
+      ],
+      "symbols": [
+        "CycleOwners._lookup_failed_chair_reviews",
+        "CycleOwners.observe_meeting_actions",
+        "_action_case_file",
+        "_DUPLICATED_ACTION_CASE_FIELDS"
+      ],
+      "summary": "One bounded batch ConsultationServiceClient.lookup_failed_chair_reviews call for submitted unreviewed verified_results attaches last_failed_chair_review on Observe and CaseFile (compacted via observe_ref), stays fail-soft on Consultation outage, and leaves decision to the model."
+    },
+    "A5_ticket_revision_canonical_criterion_lookup": {
+      "files": [
+        "services/consultation/meetings.py",
+        "services/openclaw-gateway-adapter/consultation_provider.py",
+        "services/consultation/tests/test_persona_meetings.py"
+      ],
+      "symbols": ["_validate_adopted_actions", "MEETING_SYNTHESIS_EVENT_CONTENT_SCHEMA"],
+      "summary": "Allows omitting restated acceptance_criterion when exact action_id + integer submitted_revision match the frozen submitted snapshot, retrieving canonical acceptance_criterion from owner data while still rejecting modified restatements (criterion_changed) and missing/mismatched revisions."
+    },
+    "B1_B4_pr8490_functional_bugs": {
+      "B1": "acceptance/meeting_action_followthrough.py fails closed on missing revision/checksum and deduplicates replayed item_ids; probe reports invalid env revision as Operator:invalid_expected_ticket_revision.",
+      "B2": "services/persona/persona_cycle_controller.py tracks per-cursor pending state so pool top-up exhaustion with 0 personal rows clears pending_pages.verified_results.",
+      "B3": "services/consultation/workflow_executor.py strips detail-injected live_owner_status, last_failed_chair_review (including synthesis.actions), chair_review_readback, and prior_action_review_failures before building resumed round inputs.",
+      "B4": "services/consultation/meeting_outputs.py reflects named_original failures in result status/agenda and marks named_original unavailable when the 524,288-byte context budget strips evidence."
+    },
+    "C1_C6_bb6b3be20_reopen_fixes": {
+      "C1_tenant_isolation_sessions_spawn": "services/openclaw-gateway-adapter/persona_tool_broker.py never lets untrusted params.tenant_id override target_agent.tenant_id, rejects any mismatch against parent_tenant/target_agent.tenant_id, fails closed on missing verified parent_tenant in both sessions_spawn and register_child_delegation, and intersects child allowed_tools with live owner_eff_tools.",
+      "C2_tool_call_owner_authority_and_recursion": "services/openclaw-gateway-adapter/persona_tool_broker.py disallows meta-tools (tool_call, tool_search, tool_describe) in _TOOL_CALL_DISALLOWED_TARGETS and requires tool_call targets to pass both agent profile and live owner_eff_tools checks (propagating pin-conflict reasons).",
+      "C3_a4_real_consultation_store_schema": "services/persona/persona_cycle_controller.py matches ConsultationStore.lookup_failed_chair_reviews items by (action_id, origin_meeting_id, submitted_revision), preserves reviewing_meeting_id, reviewing_meeting_href, and reviewed_at in Observe and CaseFile, and is tested against a real ConsultationStore instance.",
+      "C4_a2_wait_resume_prearrived_evidence": "services/consultation/meetings.py always refreshes waited_tid snapshot and evidence into prior_actions and prior_action_evidence on resuming_wait even when chair /evidence arrived before executor resume, idempotently recording any missing evidence items.",
+      "C5_read_action_evidence_segment_attachment": "services/persona/persona_cycle_controller.py verifies ref is attached to ticket_id's evidence_refs (or human_input.evidence_refs) before fetching, rejecting unbound same-tenant research_artifact or research_note reads with evidence_not_attached_to_ticket.",
+      "C6_executor_detail_strip": "services/consultation/workflow_executor.py also strips detail-injected prior_action_review_failures and synthesis.actions last_failed_chair_review in _HttpMeetingStoreProxy.get_meeting."
+    }
+  },
+  "legacy_inventory_and_consumer_migration": {
+    "retained_with_retirement_conditions": [
+      {
+        "surface": "PERSONA_AGENT_TOOL_PROFILE (v2) and LEGACY_PERSONA_BROKERED_TOOLS (v1) in integrations/openclaw/persona_agent_sync.py",
+        "consumers": ["services/control-plane/bff/tools_integrations/capability_catalog.py", "services/control-plane/bff/persona_paper_enrollment.py", "services/control-plane/persona/persona_policy_resolver.py"],
+        "disposition": "retain_rolling_compat",
+        "retirement_condition": "Retire v1 once zero dev/prod agents run persona-tool-profile-v1; promote v3 as default after hosted dev P0-C acceptance passes."
+      },
+      {
+        "surface": "Restated acceptance_criterion in synthesis action_reviews (services/consultation/meetings.py)",
+        "consumers": ["existing consultation synthesis prompts and historical test fixtures"],
+        "disposition": "retain_backward_compat",
+        "retirement_condition": "Keep accepting verbatim restatement so legacy models stay valid while preferring action_id + submitted_revision lookup."
+      }
+    ],
+    "migrated_consumers": [
+      "integrations/openclaw/persona_ooda_runtime.py::build_brokered_cycle_prompt (migrated from P0-B snapshot-only guidance to P0-C native Tool Search, research child, and long-note continuation)",
+      "integrations/openclaw/test_persona_ooda_runtime.py (migrated Gen 3 P0-C exclusion guard to P0-C positive + P2 exclusion assertions)",
+      "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts (migrated before_tool_call from read-only native hook to all NATIVE_GOVERNED_TOOLS with per-session allowed_native_tools)"
+    ],
+    "removed_legacy_behaviors": [
+      "Unmarked 800-byte hard truncation in CycleOwners._action_evidence replaced by 4,096-byte UTF-8 boundary slicing with explicit excerpt_truncated and continuation_hint.",
+      "Mandatory restated acceptance_criterion in consultation_provider.py schema replaced by optional restatement backed by exact ticket+submitted_revision lookup."
+    ]
+  },
+  "negative_samples": [
+    "tool_call targeting empty, exec, order_place, runtime_binding_update, persona_proposal_submit, sessions_spawn, recursive tool_call/tool_search/tool_describe -> 403",
+    "tool_call targeting owner-revoked persona_memory_recall/read or pin-conflicted persona_mental_model_read -> 403 tool_not_authorized_by_owner / schema_digest_mismatch (matches direct call)",
+    "sessions_spawn targeting ordinary persona, consultation deny-all agent, cross-tenant research_child (including untrusted params.tenant_id override), mismatched params.tenant_id, missing verified parent_tenant, depth=2, forbidden tool, >2 concurrent children -> 403/429",
+    "cold and warm concurrent panel_interpretation calling tool_search/sessions_spawn/sessions_yield/persona_proposal_submit -> blocked (403 tool_not_allowed_for_purpose)",
+    "research_child calling read/sessions_spawn/sessions_yield/persona_memory_recall/persona_proposal_submit -> blocked (403)",
+    "formal consultation deny-all agent calling tool_search -> 403 not_a_persona_agent",
+    "revoked child delegation receiving late announce -> revoked_ignored (adopted=false); duplicate announce -> duplicate_ignored (once-only)",
+    "read_action_evidence_segment targeting unbound same-tenant research_artifact or another ticket's research_note -> ValueError(evidence_not_attached_to_ticket)",
+    "chair action_review with modified acceptance_criterion -> criterion_changed; missing both revision and criterion -> not_the_submitted_revision",
+    "late evidence delivery after meeting close/cutoff -> 409 meeting_closed_evidence_not_usable",
+    "in-round named_ticket missing revision or checksum -> violation named_ticket_version_or_checksum_mismatch; non-int probe env -> Operator:invalid_expected_ticket_revision",
+    "Consultation outage during Observe lookup_failed_chair_reviews -> fail-soft chair_review_readback.status=unavailable with Research rows intact"
+  ],
+  "runtime_budget_and_storage": {
+    "new_recurring_jobs": 0,
+    "new_storage_files_or_tables": 0,
+    "reused_writers": [
+      {
+        "writer": "services/openclaw-gateway-adapter/persona_tool_broker.py (existing calls table in SQLite broker store)",
+        "cadence": "per parent daily_cycle delegation/announce/revoke event (<=2 concurrent children/run, ~3-10 runs/day)",
+        "cap_and_cleanup": "Bounded by existing MAX_RUNS=500, MAX_CALLS=10000, run_ttl_seconds=3600s atomic whole-run eviction already registered in docs/operations/storage-manifest.json."
+      },
+      {
+        "writer": "services/consultation/workflow_state.py (existing consultation_work_items table)",
+        "cadence": "per explicit round-2 wait park/wake transition (0 schema changes, 0 new rows)",
+        "cap_and_cleanup": "Updates existing per-meeting work item row in place; same row cardinality and lifecycle."
+      }
+    ],
+    "storage_manifest_check": "scripts/check_storage_manifest.py -> passed=true, 389 entries, 0 failures"
+  },
+  "rollback_and_readback": {
+    "steps": [
+      "Keep or revert ordinary persona sync to v2 policy via persona_agent_runtime_policy(enable_native_search_and_subagent=False).",
+      "Revoke any pending child delegations via PersonaToolBroker.revoke_child_delegation so late announces cannot be adopted.",
+      "Re-verify ordinary daily_cycle, panel_interpretation recall-only, and formal consultation deny-all via P0-A read-only probe docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/probe_openclaw_p0_a.py."
+    ]
+  },
+  "verification": {
+    "batch_1_sync_ooda_broker_rounds_followthrough": "359 passed, 4 skipped, 0 failed (42.36s)",
+    "batch_2_persona_actions_triggers_controller": "348 passed, 1 skipped, 0 failed (244.69s)",
+    "batch_3_consultation_meetings_action_loop": "271 passed, 18 skipped, 0 failed (181.53s)",
+    "batch_4_adapter_tests_and_bff_tools_integrations": "349 passed, 0 failed (44.03s)",
+    "batch_5_consultation_outputs_binding_recovery_routes_panel": "211 passed, 0 failed (77 + 38 + 29 + 27 + 40 across outputs/binding/recovery/routes/panel suites)",
+    "batch_6_casefile_policy_resolver_bff_meetings_client": "86 passed, 7 subtests passed, 0 failed (31 + 55)",
+    "typescript_plugin_typecheck_and_tests": "npm run typecheck && npm test -> 31 passed, 0 failed (tsc --noEmit clean)",
+    "guards": "check_storage_manifest.py (389 entries, 0 failures), ci_test_inventory.py check (ok), git diff --check (exit 0), diff_budget.py (prod +1932/-105 net +1827, test +1455/-5 net +1450, exit 0)",
+    "ci_red_return_triage_20261206": {
+      "returned_head": "70399fb33f4cfada289a3b3780768492623649ee",
+      "ci_run_id": 47667092975,
+      "failed_job_id": 146137739801,
+      "failed_check": "Test sweep (shard 1) (431 passed, 1 failed) -> Service suites",
+      "failed_test": "services/control-plane/bff/tests/test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds",
+      "unrelated_pr_corroboration": "Same test failed identically on unrelated PR task/SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 (run 47666137002, Test sweep shard 1, 431 passed, 1 failed); PR #8490 touches 0 files under services/control-plane/bff/",
+      "local_reproduction_on_70399fb33": "pytest -vv services/control-plane/bff/tests/test_control_room_cpu_inventory.py -> 3 passed, 1 skipped (28.00s)",
+      "fresh_regression_batches": "434 passed/4 skipped (sync, ooda, broker, consultation_meeting_rounds, followthrough, meeting_triggers), 138 passed (test_persona_cycle_controller), 59 passed/18 skipped (test_persona_meeting_action_loop), 79 passed/7 subtests (case_file, risk_runtime_capability, persona_paper_enrollment), 209 passed/3 skipped (bff test_client_conclusion, test_meeting_action_human_response), 33 passed (test_persona_policy_resolver), 8 passed (test_meeting_outputs), 69 passed (test_meeting_action_review_evidence_binding, test_meeting_action_review_recovery_http), 31/31 TS plugin tests, check_storage_manifest (389 entries, 0 failures), ci_test_inventory check (ok), git diff --check (exit 0)"
+    }
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P0C-001",
+      "severity": "info",
+      "description": "Hosted dev real-OpenClaw parent/child run, native announce, independent Research/Consultation owner readback, and release SHA/digest/trace IDs require merging and deploying this PR head to managed dev; local replay and service-bound HTTP tests are verified here while hosted acceptance remains stages.accepted=false."
+    },
+    {
+      "id": "RES-P0C-002",
+      "severity": "governance",
+      "description": "Current canonical reviewer Antigravity2 shares the Antigravity model family with owner Antigravity; supervisor/operator should confirm cross-family review assignment if another model family has capacity."
+    },
+    {
+      "id": "RES-P0C-003",
+      "severity": "info",
+      "description": "Per P0-A baseline, claude-cli remains not_supported and codex-plugin remains unknown/closed; native Tool Search and research_child apply only to verified embedded OpenClaw runners."
+    },
+    {
+      "id": "RES-P0C-004",
+      "severity": "medium",
+      "register_class": "RC1 / BFF-DATA-SOURCES-ONE-OWNER-READ-20261204 (paired-response mismatch under CI load)",
+      "description": "Out-of-scope CI flake observed during PR #8490 integration: services/control-plane/bff/tests/test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds failed in Branch CI Gate Test sweep (shard 1) on run 47667092975 (job 146137739801, PR #8490 head 70399fb33) and identically on unrelated PR task/SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 (run 47666137002). PR #8490 touches 0 files under services/control-plane/bff/ and the test passes locally (3 passed, 1 skipped in 28.00s). Matches the existing paired-response mismatch residual recorded in docs/operations/problem-register.md under BFF-DATA-SOURCES-ONE-OWNER-READ-20261204; coordinator should attach these two CI instances to that register class."
+    }
+  ]
+}

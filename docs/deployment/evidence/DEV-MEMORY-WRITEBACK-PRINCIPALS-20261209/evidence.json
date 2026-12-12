@@ -1,0 +1,20 @@
+{
+  "task_id": "DEV-MEMORY-WRITEBACK-PRINCIPALS-20261209",
+  "date": "2026-12-09",
+  "local_verification": {
+    "command": "pytest -q scripts/test_issue_dev_paper_principals.py scripts/test_dev_paper_principal_renewal.py services/research/tests/test_memory_writeback_wiring.py",
+    "result": "152 passed, 0 failed"
+  },
+  "principals": {
+    "LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN": {"subject": "pantheon-dev-learning-feedback-bridge-memory-writer", "roles": ["evolution-svc", "incident-svc"], "scope": "pantheon:dev-owner-write"},
+    "RESEARCH_MEMORY_WRITE_TOKEN": {"subject": "pantheon-dev-research-memory-writer", "roles": ["research-svc"], "scope": "pantheon:dev-owner-write"}
+  },
+  "strict_memory_checks": {
+    "permitted_write_authority": "HTTP 200/201",
+    "refused_write_authority": ["telemetry-svc", "consultation-svc", "persona-svc", "cross-service"],
+    "refused_status": 403,
+    "revoked_environment_clears_tokens": true
+  },
+  "runtime_budget": {"new_recurring_jobs": 0, "new_db_tables_or_queues": 0, "token_file_size": "<1 KB each"},
+  "hosted_acceptance": "pending deploy: confirm pantheon-learning-feedback-bridge-1 delivers pm-inc-drift-81c0a1940304 with 0 HTTP 403"
+}

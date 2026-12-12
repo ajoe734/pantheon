@@ -294,6 +294,14 @@ def create_jobs_router(
                 "Job not found",
                 f"Job {job_id} does not exist",
             )
+        if action_id.strip().lower() == "retry" and job_id.startswith("job-orchestrator-"):
+            if not str(payload.get("reason") or "").strip():
+                raise bff_error(
+                    422,
+                    ErrorCode.VALIDATION_FAILED,
+                    "Retry reason is required",
+                    "Provide a non-empty reason to retry a research run.",
+                )
         return submit_job_action(job_id, action_id, resolved_key, identity, payload, authorization=authorization)
 
     return router

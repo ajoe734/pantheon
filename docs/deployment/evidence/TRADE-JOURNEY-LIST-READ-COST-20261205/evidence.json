@@ -1,0 +1,46 @@
+{
+  "task_id": "TRADE-JOURNEY-LIST-READ-COST-20261205",
+  "status": "functional_evidence_only_hosted_acceptance_pending",
+  "change": {
+    "total": "trade_journey_projection_store._journey_total_query: (COUNT scope+filters) - (COUNT same rows whose identity summary contains a probe persona id, array and scalar shape via @> on idx_journeys_summary_gin). Page SQL, cursors, sorts, filters unchanged. No migration/index/table/cache.",
+    "incidents": "trade_journeys._open_incident_ids reads list_incidents(open_only=True) once per list request when the page has a completed_with_variance row; zero-arg readers still accepted; failures still swallowed to no links."
+  },
+  "tests": {
+    "command": "pytest test_trade_journey_list_event_order.py test_tj_e2e_005_trade_journeys_read_api.py test_trade_journey_readable.py test_trade_journey_list_read_cost.py",
+    "result": "109 passed",
+    "wider": "tests/test_trade_journey_*.py, test_journey_search_latency.py, test_tj_e2e_*.py: 189 passed 3 skipped before a pre-existing failure in test_architecture_boundaries.py (fails identically without this change: 2 failed on clean branch)",
+    "acceptance_1": "test_total_equals_current_exclusion_count: 8 filter cases x 5 probe lists x with/without exclusion vs old COUNT SQL on Postgres, incl. array, scalar, absent and unwrapped persona_id rows",
+    "acceptance_6": "test_variance_row_links_open_incident_older_than_newest_1000"
+  },
+  "explain_158131_row_fixture_plus_73_probe_rows": {
+    "total_default": {
+      "execution_ms_not_asserted": 62.554,
+      "journeys_seq_scan": false,
+      "nodes": [
+        "Bitmap Heap Scan:journeys",
+        "Bitmap Index Scan:idx_journeys_summary_gin",
+        "Index Only Scan:journeys_pkey"
+      ]
+    },
+    "total_status": {
+      "execution_ms_not_asserted": 14.94,
+      "journeys_seq_scan": false,
+      "nodes": [
+        "Bitmap Heap Scan:journeys",
+        "Bitmap Index Scan:idx_journeys_summary_gin",
+        "Index Only Scan:idx_journeys_tenant_env_status_first_occurred_journey"
+      ]
+    }
+  },
+  "changed_assertion": {
+    "test": "test_trade_journey_readable::test_probe_exclusion_is_in_sql_and_total_counts_the_filtered_result",
+    "justification": "Old assertion required NOT COALESCE in the count SQL, which is the heap-scan shape this task removes. Now asserts the page SQL still has the NOT COALESCE exclusion and the total carries both containment shapes of the probe id."
+  },
+  "changed_test_setup": "test_hosted_scale_plans_use_event_indexes: probe rows added and VACUUM (PARALLEL 0, ANALYZE) so the visibility map matches hosted autovacuum; existing page-plan assertions untouched.",
+  "runtime_budget": {
+    "new_jobs_emitters_writers_caches": "none",
+    "incident_owner_response": "newest 1000 rows (~5.1 MB) -> open set (8 rows, ~0.46 MB on 2026-12-05)",
+    "total": "no journeys heap scan (452 MB table)"
+  },
+  "hosted_acceptance": "pending operator task (item 8); no hosted access used"
+}

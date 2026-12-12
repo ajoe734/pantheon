@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -422,7 +423,7 @@ sys.exit(code)
     assert 'tw-official-twse-margin-balances exit 1' in (tmp_path / 'chip-refresh-failed-profiles.txt').read_text()
     calls = [json.loads(l) for l in (tmp_path / 'calls').read_text().splitlines()]
     chip_profiles = {k: v for k, v in TW_CHIP_REFRESH_PROFILES.items() if v['base'] != 'tw-finmind-fundamentals'}
-    assert len(calls) == len(chip_profiles) == 6
+    assert len(calls) == len(chip_profiles) == 8  # + TWSE and TPEx industry classification
     for call in calls:
         cid = call[call.index('--connector-id') + 1]
         assert call[call.index('--dataset') + 1] == chip_profiles[cid]['dataset']
@@ -602,10 +603,10 @@ def test_steady_check_step_runs_after_refresh_steps_and_before_upload_and_releas
     assert "cancelled" not in _step("Upload refresh outcome")["if"]
 
 
-def test_chip_step_budget_covers_six_profiles_at_measured_time() -> None:
+def test_chip_step_budget_covers_every_profile_at_measured_time() -> None:
     chip = _step("Taiwan chip refresh")
     profiles = [ln for ln in chip["run"].splitlines() if ln.startswith("tw-") or ln.strip().startswith("tw-")]
-    assert len(profiles) == 6
+    assert len(profiles) == 8  # six chip profiles + TWSE/TPEx industry classification (a noop on an already collected day)
     per_profile_minutes = 9.5  # measured in run 44273374890
     assert chip["timeout-minutes"] >= len(profiles) * per_profile_minutes
     assert "timeout --kill-after=60 900 ./scripts/deploy_nonprod_vm.sh" in chip["run"]
@@ -676,6 +677,7 @@ _spec.loader.exec_module(summary_mod)
 _FUNDAMENTALS = ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation")
 _CHIPS = (
     "tw-official-twse-margin-balances", "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow",
+    "tw-official-twse-industry-classification", "tw-official-tpex-industry-classification",
     "tw-taifex-institutional-positions", "tw-taifex-put-call", "tw-taifex-tx-daily",
 )
 
@@ -1049,8 +1051,13 @@ FULL_RUN_UNION = {
 }
 
 
-def _install_fixed_clock_summary_shim(scripts_dir: Path, now_iso: str) -> None:
-    """Test-only CLI wrapper that patches summary.datetime before invoking production main()."""
+def _install_fixed_clock_summary_shim(
+    scripts_dir: Path,
+    now_iso: str,
+    *,
+    sleep_log: Path | None = None,
+) -> None:
+    """Test-only CLI wrapper that patches summary.datetime (and virtual clock sleep) before production main()."""
     scripts_dir.mkdir(parents=True, exist_ok=True)
     shim = scripts_dir / "tw_refresh_outcome_summary.py"
     if shim.is_symlink() or shim.exists():
@@ -1058,15 +1065,28 @@ def _install_fixed_clock_summary_shim(scripts_dir: Path, now_iso: str) -> None:
     shim.write_text(
         "#!/usr/bin/env python3\n"
         "import sys\n"
-        "from datetime import datetime\n"
+        "from datetime import datetime, timedelta\n"
         f"sys.path.insert(0, {str(ROOT)!r})\n"
         "from scripts import tw_refresh_outcome_summary as summary\n"
-        f"_FIXED = datetime.fromisoformat({now_iso.replace('Z', '+00:00')!r})\n"
+        f"_BASE = datetime.fromisoformat({now_iso.replace('Z', '+00:00')!r})\n"
+        "_ELAPSED = [0.0]\n"
+        f"_SLEEP_LOG = {(str(sleep_log) if sleep_log is not None else None)!r}\n"
         "class _FixedDateTime(datetime):\n"
         "    @classmethod\n"
         "    def now(cls, tz=None):\n"
-        "        return _FIXED.astimezone(tz) if tz is not None else _FIXED.replace(tzinfo=None)\n"
+        "        cur = _BASE + timedelta(seconds=_ELAPSED[0])\n"
+        "        return cur.astimezone(tz) if tz is not None else cur.replace(tzinfo=None)\n"
+        "def _vmonotonic():\n"
+        "    return _ELAPSED[0]\n"
+        "def _vsleep(sec):\n"
+        "    _ELAPSED[0] += float(sec)\n"
+        "    if _SLEEP_LOG:\n"
+        "        with open(_SLEEP_LOG, 'a', encoding='utf-8') as f:\n"
+        "            f.write(f'{float(sec):.1f}\\n')\n"
         "summary.datetime = _FixedDateTime\n"
+        "if hasattr(summary, 'time'):\n"
+        "    summary.time.monotonic = _vmonotonic\n"
+        "    summary.time.sleep = _vsleep\n"
         "raise SystemExit(summary.main())\n",
         encoding="utf-8",
     )
@@ -1155,7 +1175,7 @@ def test_chip_and_fundamentals_profile_hosts_match_the_plan_table() -> None:
     spec.loader.exec_module(module)
     text = WORKFLOW_PATH.read_text(encoding="utf-8")
     rows = re.findall(r"(?:^|[\s'=])(tw-[a-z0-9-]+) ([a-z_]+) ((?:[a-z0-9.-]+,?)+)(?=\s*(?:'|$))", text, flags=re.M)
-    assert len(rows) == 9, rows  # six chip profiles and three fundamentals profiles
+    assert len(rows) == 11, rows  # eight chip profiles (incl. two industry classification) and three fundamentals profiles
     for connector, _dataset, hosts in rows:
         assert module.PROFILE_HOSTS[connector] == hosts, connector
     for connector in module.PROFILE_HOSTS:
@@ -1225,50 +1245,134 @@ def _run_lease_step(
     now_iso: str,
     *,
     extra_env: dict[str, str] | None = None,
+    acquire_busy_holder: str | None = None,
+    acquire_busy_until: str = "2026-12-08T11:06:00Z",
+    acquire_busy_attempts: int | None = None,
+    deploy_responder: Any = None,
+    record_details: dict[str, Any] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
     steps = {s.get("id"): s for s in _steps() if s.get("id")}
     lease_run = steps["lease"]["run"]
-    assert "a4b0cdca261b714c386341534b07fc43badd1a7e" in lease_run
+    assert "09955f592202d0896ccc982fd76862184ee16859" in lease_run
     assert "sha256sum --check --strict" in lease_run
     # Execute the exact post-pin lease admission lines from the workflow YAML.
-    body = lease_run.split("sha256sum --check --strict\n", 1)[1].replace("${{ github.event.schedule }}", schedule)
+    body = lease_run.split("sha256sum --check --strict\n", 1)[1]
     ctrl_dir = tmp_path / ".lease-controller/scripts"
     ctrl_dir.mkdir(parents=True, exist_ok=True)
     acquire_log = tmp_path / "lease_acquire.log"
+    acquire_env_log = tmp_path / "lease_acquire_env.log"
+    sleep_log = tmp_path / "lease_sleep.log"
     cli = ctrl_dir / "dev_environment_lease.py"
+    busy_block = ""
+    if acquire_busy_holder:
+        limit_expr = "True" if acquire_busy_attempts is None else f"attempt <= {int(acquire_busy_attempts)}"
+        busy_block = (
+            f"if {limit_expr}:\n"
+            f"    sys.stderr.write('environment lease busy: dev environment is leased by "
+            f"{acquire_busy_holder} (deployment) until {acquire_busy_until}\\n')\n"
+            "    sys.exit(75)\n"
+        )
     cli.write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
-        "with open(os.environ['ACQUIRE_LOG'], 'a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        "log_path = os.environ['ACQUIRE_LOG']\n"
+        "attempt = (len(open(log_path, encoding='utf-8').read().splitlines()) if os.path.exists(log_path) else 0) + 1\n"
+        "with open(log_path, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "with open(os.environ['ACQUIRE_ENV_LOG'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'has_github_token': 'GITHUB_TOKEN' in os.environ, 'has_lease_token': bool(os.environ.get('PANTHEON_ENVIRONMENT_LEASE_TOKEN'))}) + '\\n')\n"
+        + busy_block,
         encoding="utf-8",
     )
     cli.chmod(0o755)
-    _install_fixed_clock_summary_shim(tmp_path / "scripts", now_iso)
-    runner_temp = tmp_path / "runner_temp"
-    runner_temp.mkdir(exist_ok=True)
-    gh_out = tmp_path / "gh_output"
-    env = {
-        **os.environ,
-        "CONTROLLER": str(tmp_path / ".lease-controller"),
-        "RUNNER_TEMP": str(runner_temp),
-        "GITHUB_RUN_ID": "46770364252",
-        "GITHUB_RUN_ATTEMPT": "1",
-        "GITHUB_REPOSITORY": "ajoe734/pantheon",
-        "GITHUB_SERVER_URL": "https://github.com",
-        "GITHUB_OUTPUT": str(gh_out),
-        "ACQUIRE_LOG": str(acquire_log),
-        **(extra_env or {}),
-    }
-    proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", body],
-        cwd=tmp_path,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=20,
-    )
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", now_iso, sleep_log=sleep_log)
+
+    deploy_requests: list[dict[str, Any]] = []
+
+    class _DeployApiHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            req_index = len(deploy_requests)
+            rec = {
+                "index": req_index,
+                "path": self.path,
+                "authorization": self.headers.get("Authorization", ""),
+                "accept": self.headers.get("Accept", ""),
+            }
+            deploy_requests.append(rec)
+            if deploy_responder is not None:
+                status_code, headers, raw_body = deploy_responder(req_index, rec)
+            else:
+                status_code = 200
+                headers = {"Content-Type": "application/json"}
+                raw_body = json.dumps({
+                    "workflow_runs": [
+                        {
+                            "id": 1,
+                            "status": "completed",
+                            "html_url": "https://github.com/ajoe734/pantheon/actions/runs/1",
+                        }
+                    ]
+                }).encode("utf-8")
+            self.send_response(status_code)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw_body if isinstance(raw_body, bytes) else raw_body.encode("utf-8"))
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _DeployApiHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        runner_temp = tmp_path / "runner_temp"
+        runner_temp.mkdir(exist_ok=True)
+        gh_out = tmp_path / "gh_output"
+        summary_file = tmp_path / "step_summary.md"
+        env = {
+            **os.environ,
+            "CONTROLLER": str(tmp_path / ".lease-controller"),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_RUN_ID": "46770364252",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_REPOSITORY": "ajoe734/pantheon",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_API_URL": f"http://127.0.0.1:{port}",
+            "GITHUB_TOKEN": "ghs_test_job_token",
+            "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "pat_test_coordination_token",
+            "GITHUB_OUTPUT": str(gh_out),
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+            "SCHEDULE": schedule,
+            "ACQUIRE_LOG": str(acquire_log),
+            "ACQUIRE_ENV_LOG": str(acquire_env_log),
+            **(extra_env or {}),
+        }
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", body],
+            cwd=tmp_path,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
     acquires = acquire_log.read_text(encoding="utf-8").splitlines() if acquire_log.exists() else []
+    if record_details is not None:
+        record_details["deploy_requests"] = deploy_requests
+        record_details["sleeps"] = [
+            float(x) for x in sleep_log.read_text(encoding="utf-8").splitlines() if x.strip()
+        ] if sleep_log.exists() else []
+        record_details["acquire_envs"] = [
+            json.loads(x) for x in acquire_env_log.read_text(encoding="utf-8").splitlines() if x.strip()
+        ] if acquire_env_log.exists() else []
     return proc, acquires
 
 
@@ -1391,15 +1495,31 @@ sys.exit(0)
 
 
 def test_dedicated_broker_cron_lease_step_refuses_protected_and_allows_permitted_windows(tmp_path: Path) -> None:
-    for idx, now_iso in enumerate(("2026-12-01T22:20:00Z", "2026-12-01T23:30:35Z", "2026-12-02T00:30:00Z")):
-        proc, acquires = _run_lease_step(tmp_path / f"blocked-{idx}", "30 11,13 * * 1-5", now_iso)
+    for idx, now_iso in enumerate(("2026-12-01T22:20:00Z", "2026-12-01T23:30:35Z", "2026-12-08T00:43:00Z", "2026-12-02T00:30:00Z")):
+        case_dir = tmp_path / f"blocked-{idx}"
+        details: dict[str, Any] = {}
+        proc, acquires = _run_lease_step(case_dir, "broker_window", now_iso, record_details=details)
         assert proc.returncode == 75
         assert "Broker collection lease not acquired" in proc.stdout
+        assert "Broker collection lease not acquired: quiet or market window" in (case_dir / "step_summary.md").read_text(encoding="utf-8")
         assert acquires == []
-    for idx, now_iso in enumerate(("2026-12-01T11:30:00Z", "2026-12-01T13:30:00Z", "2026-12-01T22:19:59Z")):
-        proc, acquires = _run_lease_step(tmp_path / f"allowed-{idx}", "30 11,13 * * 1-5", now_iso)
+        assert details["deploy_requests"] == []
+    for idx, now_iso in enumerate((
+        "2026-12-08T11:30:00Z",
+        "2026-12-08T13:30:00Z",
+        "2026-12-08T22:10:00Z",
+        "2026-12-01T22:19:59Z",
+    )):
+        details = {}
+        proc, acquires = _run_lease_step(tmp_path / f"allowed-{idx}", "broker_window", now_iso, record_details=details)
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert len(acquires) == 1 and json.loads(acquires[0])[0] == "acquire"
+        assert len(details["deploy_requests"]) == 1
+        assert len(acquires) == 1
+        argv = json.loads(acquires[0])
+        assert argv[0] == "acquire"
+        # Dedicated broker window delegates zero-wait acquire to the pinned lease CLI.
+        assert argv[argv.index("--wait-seconds") + 1] == "0"
+        assert argv[argv.index("--poll-seconds") + 1] == "5"
 
 
 @pytest.mark.parametrize("env_value", ["2026-12-01T11:30:00Z", "not-a-timestamp"])
@@ -1409,7 +1529,7 @@ def test_workflow_steps_ignore_pantheon_refresh_now_env_override(tmp_path: Path,
 
     lease_proc, acquires = _run_lease_step(
         tmp_path / "lease",
-        "30 11,13 * * 1-5",
+        "broker_window",
         protected_now,
         extra_env={"PANTHEON_REFRESH_NOW": env_value},
     )
@@ -1670,3 +1790,528 @@ def test_dispatch_window_probe_error_fails_instead_of_skipping(tmp_path: Path) -
     assert proc.returncode == 2
     payload = json.loads(broker_out.read_text(encoding="utf-8"))
     assert payload["status"] == "failed" and payload["reason"] == "broker_window_check_exit_2"
+
+
+# --- TW-REFRESH-BROKER-WINDOW-DEV-HOST-DISPATCH-20261208 --------------------
+# Dedicated broker_window workflow_dispatch path, lease busy wait/summary,
+# unchanged ordinary timer dispatches (including force), and dev-host units.
+
+
+def test_dedicated_broker_window_dispatch_lease_busy_waits_and_names_holder(tmp_path: Path) -> None:
+    # Reproduce 2026-12-04 19:52Z (late busy lease), 2026-12-08 11:30Z, and 22:10Z clamp:
+    # dedicated broker window polls at fixed 60 s intervals using zero-wait pinned CLI acquire
+    # inside the admission clamp and writes holder summary on exit 75.
+    holder = "pantheon:ajoe734/pantheon:99900001:1"
+    for idx, (now_iso, expected_wait, expected_sleeps) in enumerate((
+        ("2026-12-08T11:30:00Z", 3600, 60),
+        ("2026-12-04T19:52:00Z", 3600, 60),
+        ("2026-12-08T22:10:00Z", 539, 8),
+    )):
+        case_dir = tmp_path / f"busy-{idx}"
+        details: dict[str, Any] = {}
+        proc, acquires = _run_lease_step(
+            case_dir,
+            "broker_window",
+            now_iso,
+            acquire_busy_holder=holder,
+            acquire_busy_until="2026-12-08T11:35:00Z",
+            record_details=details,
+        )
+        assert proc.returncode == 75
+        assert len(details["sleeps"]) == expected_sleeps
+        assert all(s == 60.0 for s in details["sleeps"])
+        assert sum(details["sleeps"]) <= expected_wait
+        assert len(details["deploy_requests"]) == expected_sleeps + 1
+        assert len(acquires) == expected_sleeps + 1
+        for raw_argv in acquires:
+            argv = json.loads(raw_argv)
+            assert argv[argv.index("--wait-seconds") + 1] == "0"
+            assert argv[argv.index("--poll-seconds") + 1] == "5"
+        summary = (case_dir / "step_summary.md").read_text(encoding="utf-8")
+        assert holder in summary
+        assert f"waited up to {expected_wait}s" in summary
+        assert "exit 75" in summary
+        assert "durable cursor" in summary
+        assert holder in proc.stderr
+
+
+def test_dedicated_broker_window_dispatch_runs_broker_only_path_and_budgets(tmp_path: Path) -> None:
+    wf = _load_workflow()
+    job = wf["jobs"]["refresh"]
+    steps = {s.get("id"): s for s in job["steps"] if s.get("id")}
+
+    # Verify all workflow expressions evaluate consistently for workflow_dispatch + broker_window=true.
+    from scripts.test_dev_tw_market_refresh import _eval_gha_expr
+
+    slot = _eval_gha_expr(job["env"]["REFRESH_SLOT"], event_name="workflow_dispatch", schedule=None, broker_window=True)
+    assert slot == "broker_window"
+    assert _eval_gha_expr(steps["broker_preflight"]["if"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot=slot) is True
+    for skipped_id in ("refresh", "taifex_refresh", "chip_refresh", "finmind_fundamentals_refresh"):
+        assert _eval_gha_expr(steps[skipped_id]["if"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot=slot) is False
+    fm = steps["finmind_refresh"]
+    assert _eval_gha_expr(fm["if"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot=slot, broker_window_open="true") is True
+    assert _eval_gha_expr(fm["timeout-minutes"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot=slot) == 48
+    assert _eval_gha_expr(fm["env"]["BROKER_WHOLE_MARKET_MAX_WALL_SECONDS"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot=slot) == 2400
+    assert _eval_gha_expr(fm["env"]["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot=slot) == 2820
+    assert _eval_gha_expr(fm["env"]["DEV_DEPLOY_DEADLINE_SECONDS"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot=slot) == 2820
+    assert _eval_gha_expr(fm["env"]["SOURCE_INGEST_BOUNDED_READY_SECONDS"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot=slot) == 300
+    assert steps["steady_check"]["timeout-minutes"] == 10
+
+    # Ordinary dispatch without broker_window gets the short 480s / 900s / 15m profile even with force=true.
+    ordinary_slot = _eval_gha_expr(job["env"]["REFRESH_SLOT"], event_name="workflow_dispatch", schedule=None, broker_window=False)
+    assert ordinary_slot == ""
+    assert _eval_gha_expr(steps["broker_preflight"]["if"], event_name="workflow_dispatch", schedule=None, broker_window=False, refresh_slot=ordinary_slot) is False
+    for ordinary_id in ("refresh", "taifex_refresh", "chip_refresh", "finmind_fundamentals_refresh"):
+        assert _eval_gha_expr(steps[ordinary_id]["if"], event_name="workflow_dispatch", schedule=None, broker_window=False, refresh_slot=ordinary_slot) is True
+    assert _eval_gha_expr(fm["timeout-minutes"], event_name="workflow_dispatch", schedule=None, broker_window=False, refresh_slot=ordinary_slot) == 15
+    assert _eval_gha_expr(fm["env"]["BROKER_WHOLE_MARKET_MAX_WALL_SECONDS"], event_name="workflow_dispatch", schedule=None, broker_window=False, refresh_slot=ordinary_slot) == 480
+    assert _eval_gha_expr(fm["env"]["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"], event_name="workflow_dispatch", schedule=None, broker_window=False, refresh_slot=ordinary_slot) == 900
+
+    # Plan step for broker_window produces broker-only egress and max_records=500.
+    now_iso = "2026-12-08T11:30:00Z"
+    plan_out = tmp_path / "plan_out"
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", now_iso)
+    plan_proc = _run(
+        steps["plan"]["run"],
+        tmp_path,
+        {**os.environ, "SCHEDULE": "broker_window", "HAS_FINMIND_TOKEN": "true", "GITHUB_OUTPUT": str(plan_out)},
+    )
+    assert plan_proc.returncode == 0, plan_proc.stdout + plan_proc.stderr
+    plan = dict(line.split("=", 1) for line in plan_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert plan == {
+        "hosts": "api.finmindtrade.com,storage.googleapis.com",
+        "finmind": "true",
+        "broker_window_open": "true",
+        "max_records": "500",
+    }
+
+
+@pytest.mark.parametrize(
+    ("now_iso", "collect", "force"),
+    [
+        ("2026-12-08T06:40:00Z", True, "false"),
+        ("2026-12-08T07:40:00Z", True, "true"),
+        ("2026-12-08T10:50:00Z", True, "true"),
+        ("2026-12-07T23:30:00Z", False, "true"),
+        ("2026-12-08T00:25:00Z", False, "true"),
+    ],
+)
+def test_ordinary_dispatch_at_all_five_timer_slots_and_force_preserves_behavior(
+    tmp_path: Path, now_iso: str, collect: bool, force: str
+) -> None:
+    steps = {s.get("id"): s for s in _steps() if s.get("id")}
+    lease_proc, acquires = _run_lease_step(tmp_path / "lease", "", now_iso)
+    assert lease_proc.returncode == 0, lease_proc.stdout + lease_proc.stderr
+    argv = json.loads(acquires[0])
+    assert argv[argv.index("--wait-seconds") + 1] == "0"
+    assert argv[argv.index("--poll-seconds") + 1] == "5"
+
+    plan_out = tmp_path / "plan_out"
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", now_iso)
+    plan_proc = _run(
+        steps["plan"]["run"],
+        tmp_path,
+        {**os.environ, "SCHEDULE": "", "HAS_FINMIND_TOKEN": "true", "GITHUB_OUTPUT": str(plan_out)},
+    )
+    assert plan_proc.returncode == 0, plan_proc.stdout + plan_proc.stderr
+    plan = dict(line.split("=", 1) for line in plan_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert plan["broker_window_open"] == ("true" if collect else "false")
+    assert ("storage.googleapis.com" in plan["hosts"].split(",")) is collect
+    assert int(plan["max_records"]) >= 3000
+
+    # Verify FORCE_REFRESH=true cannot bypass closed window in finmind_refresh step.
+    if not collect:
+        work = tmp_path / "closed"
+        env = _layout(work, "import sys\nsys.exit(99)\n")
+        _install_fixed_clock_summary_shim(work / "scripts", now_iso)
+        out = work / "temp/finmind-broker-refresh-outcome.json"
+        proc = _run(
+            steps["finmind_refresh"]["run"],
+            work,
+            {
+                **env,
+                "SCHEDULE": "",
+                "FORCE_REFRESH": force,
+                "FINMIND_API_TOKEN": "secret-token",
+                "REFRESH_OUTPUT_PATH": str(out),
+            },
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert json.loads(out.read_text(encoding="utf-8"))["reason"] == "broker window closed: quiet or market window"
+        assert not (work / "calls").exists()
+
+
+def test_dev_host_systemd_units_and_readme_contract() -> None:
+    timer_path = ROOT / "deploy" / "dev-host" / "systemd" / "pantheon-tw-broker-window-dispatch.timer"
+    service_path = ROOT / "deploy" / "dev-host" / "systemd" / "pantheon-tw-broker-window-dispatch.service"
+    readme_path = ROOT / "deploy" / "dev-host" / "README.md"
+    for path in (timer_path, service_path, readme_path):
+        assert path.is_file(), f"Missing dev-host dispatch artifact: {path}"
+
+    timer_text = timer_path.read_text(encoding="utf-8")
+    assert "OnCalendar=Mon..Fri 11:30 UTC" in timer_text
+    assert "OnCalendar=Mon..Fri 13:30 UTC" in timer_text
+    assert "Persistent=false" in timer_text
+    assert "Unit=pantheon-tw-broker-window-dispatch.service" in timer_text
+    assert "WantedBy=timers.target" in timer_text
+
+    service_text = service_path.read_text(encoding="utf-8")
+    assert "Type=oneshot" in service_text
+    assert "Environment=GH_PROMPT_DISABLED=1" in service_text
+    assert (
+        "ExecStart=/usr/bin/gh workflow run dev-tw-market-refresh.yml "
+        "--repo ajoe734/pantheon --ref dev -f broker_window=true"
+    ) in service_text
+
+    readme_text = readme_path.read_text(encoding="utf-8")
+    for required in (
+        "pantheon-tw-refresh-dispatch.timer",
+        "pantheon-tw-broker-window-dispatch.timer",
+        "Mon..Fri 06:40 UTC",
+        "Mon..Fri 07:40 UTC",
+        "Mon..Fri 10:50 UTC",
+        "Mon..Sat 07:30 Asia/Taipei",
+        "Mon..Sat 08:25 Asia/Taipei",
+        "Mon..Fri 11:30 UTC",
+        "Mon..Fri 13:30 UTC",
+        "Persistent=false",
+        "systemctl --user daemon-reload",
+        "systemctl --user enable --now pantheon-tw-broker-window-dispatch.timer",
+        "systemctl --user disable --now pantheon-tw-broker-window-dispatch.timer",
+    ):
+        assert required in readme_text, f"Missing expected entry in deploy/dev-host/README.md: {required}"
+
+
+# --- TW-REFRESH-BROKER-WINDOW-ROOT-LEASE-GAP-20261208 -----------------------
+# Dedicated broker window must not take the shared lease while any nonprod-deploy.yml
+# run is queued/waiting/in_progress (including between deploy-dev release and admit/acceptance).
+
+
+def test_root_48039381445_gap_between_deploy_and_admit_does_not_acquire_until_completed(tmp_path: Path) -> None:
+    # Exact 2026-12-08 Root 48039381445 timeline:
+    # - deploy-dev ran 10:39:02Z..11:28:54Z and released the shared lease at 11:28:54Z
+    # - coordinate-dev-release ("Admit and switch") started 11:30:55Z..12:28:17Z (no lease of its own)
+    # - 11:30:00Z broker_window dispatches into the 11:28:54Z..11:30:55Z gap while the lease is FREE
+    #   and Root 48039381445 is still in_progress until 12:28:17Z.
+    from datetime import datetime, timedelta, timezone
+
+    dispatch_start = datetime(2026, 12, 8, 11, 30, 0, tzinfo=timezone.utc)
+    root_completed_at = datetime(2026, 12, 8, 12, 28, 17, tzinfo=timezone.utc)
+    root_url = "https://github.com/ajoe734/pantheon/actions/runs/48039381445"
+
+    def responder(req_index: int, rec: dict[str, Any]) -> tuple[int, dict[str, str], str]:
+        assert rec["path"] == "/repos/ajoe734/pantheon/actions/workflows/nonprod-deploy.yml/runs?per_page=100"
+        assert rec["authorization"] == "Bearer ghs_test_job_token"
+        sim_now = dispatch_start + timedelta(seconds=60 * req_index)
+        status = "in_progress" if sim_now < root_completed_at else "completed"
+        payload = {
+            "total_count": 1,
+            "workflow_runs": [
+                {"id": 48039381445, "status": status, "html_url": root_url},
+            ],
+        }
+        return 200, {"Content-Type": "application/json"}, json.dumps(payload)
+
+    details: dict[str, Any] = {}
+    # Fake lease CLI models a FREE lease throughout the gap (returns exit 0 whenever called).
+    proc, acquires = _run_lease_step(
+        tmp_path,
+        "broker_window",
+        "2026-12-08T11:30:00Z",
+        deploy_responder=responder,
+        record_details=details,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # Polls at 11:30..12:28 (59 polls while Root 48039381445 is in_progress), then acquires on poll #60 at 12:29:00Z.
+    assert len(details["deploy_requests"]) == 60
+    assert len(details["sleeps"]) == 59
+    assert all(s == 60.0 for s in details["sleeps"])
+    assert sum(details["sleeps"]) == 3540.0 <= 3600.0
+    # Zero acquire calls during the 11:28:54Z..11:30:55Z gap or while Root 48039381445 ran; 1 acquire after completion.
+    assert len(acquires) == 1
+    argv = json.loads(acquires[0])
+    assert argv[0] == "acquire"
+    assert argv[argv.index("--wait-seconds") + 1] == "0"
+    assert root_url in proc.stderr
+
+
+@pytest.mark.parametrize("active_status", ["queued", "waiting", "in_progress"])
+def test_dedicated_broker_window_blocks_on_active_deploy_statuses_then_acquires(
+    tmp_path: Path, active_status: str
+) -> None:
+    run_url = "https://github.com/ajoe734/pantheon/actions/runs/48099999001"
+
+    def responder(req_index: int, _rec: dict[str, Any]) -> tuple[int, dict[str, str], str]:
+        status = active_status if req_index < 2 else "completed"
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"workflow_runs": [{"id": 48099999001, "status": status, "html_url": run_url}]}),
+        )
+
+    details: dict[str, Any] = {}
+    proc, acquires = _run_lease_step(
+        tmp_path,
+        "broker_window",
+        "2026-12-08T13:30:00Z",
+        deploy_responder=responder,
+        record_details=details,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(details["deploy_requests"]) == 3
+    assert details["sleeps"] == [60.0, 60.0]
+    assert len(acquires) == 1
+    argv = json.loads(acquires[0])
+    assert argv[argv.index("--wait-seconds") + 1] == "0"
+
+
+def test_dedicated_broker_window_waits_for_non_deploy_lease_holder_release_and_acquires(tmp_path: Path) -> None:
+    holder = "pantheon:ajoe734/pantheon:48077777001:1"
+    details: dict[str, Any] = {}
+    proc, acquires = _run_lease_step(
+        tmp_path,
+        "broker_window",
+        "2026-12-08T13:30:00Z",
+        acquire_busy_holder=holder,
+        acquire_busy_until="2026-12-08T13:33:00Z",
+        acquire_busy_attempts=2,
+        record_details=details,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(details["deploy_requests"]) == 3
+    assert details["sleeps"] == [60.0, 60.0]
+    assert len(acquires) == 3
+    assert all(json.loads(a)[json.loads(a).index("--wait-seconds") + 1] == "0" for a in acquires)
+
+
+@pytest.mark.parametrize(
+    ("now_iso", "expected_wait", "expected_sleeps", "status"),
+    [
+        ("2026-12-08T11:30:00Z", 3600, 60, "in_progress"),
+        ("2026-12-08T22:10:00Z", 539, 8, "waiting"),
+    ],
+)
+def test_dedicated_broker_window_clamp_exhaustion_names_blocking_deploy_run_url(
+    tmp_path: Path, now_iso: str, expected_wait: int, expected_sleeps: int, status: str
+) -> None:
+    run_url = "https://github.com/ajoe734/pantheon/actions/runs/48039381445"
+
+    def responder(_req_index: int, _rec: dict[str, Any]) -> tuple[int, dict[str, str], str]:
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"workflow_runs": [{"id": 48039381445, "status": status, "html_url": run_url}]}),
+        )
+
+    details: dict[str, Any] = {}
+    proc, acquires = _run_lease_step(
+        tmp_path,
+        "broker_window",
+        now_iso,
+        deploy_responder=responder,
+        record_details=details,
+    )
+    assert proc.returncode == 75
+    assert acquires == []
+    assert len(details["sleeps"]) == expected_sleeps
+    assert all(s == 60.0 for s in details["sleeps"])
+    assert sum(details["sleeps"]) <= expected_wait
+    assert len(details["deploy_requests"]) == expected_sleeps + 1
+    summary = (tmp_path / "step_summary.md").read_text(encoding="utf-8")
+    assert run_url in summary
+    assert f"({status})" in summary
+    assert f"waited up to {expected_wait}s" in summary
+    assert "exit 75" in summary
+    assert "durable cursor" in summary
+
+
+@pytest.mark.parametrize(
+    ("case_name", "status_code", "headers", "body", "extra_env", "expected_fragment"),
+    [
+        ("http_500", 500, {"Content-Type": "application/json"}, '{"message":"Internal Server Error"}', {}, "HTTP 500"),
+        (
+            "rate_limit_403",
+            403,
+            {"Content-Type": "application/json", "X-RateLimit-Remaining": "0", "Retry-After": "90"},
+            '{"message":"API rate limit exceeded"}',
+            {},
+            "HTTP 403 rate limit",
+        ),
+        (
+            "rate_limit_429",
+            429,
+            {"Content-Type": "application/json", "Retry-After": "60"},
+            '{"message":"secondary rate limit"}',
+            {},
+            "HTTP 429 rate limit",
+        ),
+        ("malformed_json", 200, {"Content-Type": "application/json"}, "{truncated", {}, "malformed JSON"),
+        ("missing_workflow_runs", 200, {"Content-Type": "application/json"}, '{"total_count": 0}', {}, "missing workflow_runs"),
+        ("missing_token", 200, {"Content-Type": "application/json"}, '{"workflow_runs": []}', {"GITHUB_TOKEN": ""}, "missing GITHUB_TOKEN"),
+    ],
+)
+def test_dedicated_broker_window_deploy_run_state_read_failures_fail_closed_exit_75(
+    tmp_path: Path,
+    case_name: str,
+    status_code: int,
+    headers: dict[str, str],
+    body: str,
+    extra_env: dict[str, str],
+    expected_fragment: str,
+) -> None:
+    case_dir = tmp_path / case_name
+    details: dict[str, Any] = {}
+    proc, acquires = _run_lease_step(
+        case_dir,
+        "broker_window",
+        "2026-12-08T11:30:00Z",
+        extra_env=extra_env,
+        deploy_responder=lambda _i, _r: (status_code, headers, body),
+        record_details=details,
+    )
+    assert proc.returncode == 75
+    assert acquires == [], f"Must never acquire lease on deploy run-state read failure ({case_name})"
+    assert details["sleeps"] == []
+    summary = (case_dir / "step_summary.md").read_text(encoding="utf-8")
+    assert "exit 75" in summary
+    assert "deploy run-state read failed" in summary
+    assert expected_fragment in summary
+    assert "durable cursor" in summary
+
+
+@pytest.mark.parametrize(
+    ("schedule", "now_iso", "force"),
+    [
+        ("", "2026-12-08T06:40:00Z", "false"),
+        ("", "2026-12-08T07:40:00Z", "true"),
+        ("", "2026-12-08T10:50:00Z", "true"),
+        ("", "2026-12-07T23:30:00Z", "true"),
+        ("", "2026-12-08T00:25:00Z", "true"),
+        ("0 7 * * 1-5", "2026-12-08T07:00:00Z", "false"),
+        ("0 8 * * 1-5", "2026-12-08T08:00:00Z", "false"),
+        ("30 10 * * 1-5", "2026-12-08T10:30:00Z", "false"),
+        ("30 12 * * 1-5", "2026-12-08T12:30:00Z", "false"),
+    ],
+)
+def test_ordinary_slots_and_force_never_read_deploy_run_state_and_keep_zero_wait(
+    tmp_path: Path, schedule: str, now_iso: str, force: str
+) -> None:
+    details: dict[str, Any] = {}
+    proc, acquires = _run_lease_step(
+        tmp_path,
+        schedule,
+        now_iso,
+        extra_env={"GITHUB_TOKEN": "", "FORCE_REFRESH": force},
+        deploy_responder=lambda _i, _r: (500, {"Content-Type": "application/json"}, '{"message":"must not be called"}'),
+        record_details=details,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert details["deploy_requests"] == [], "Ordinary slots must never read deploy run state"
+    assert details["sleeps"] == []
+    assert len(acquires) == 1
+    argv = json.loads(acquires[0])
+    assert argv[0] == "acquire"
+    assert argv[argv.index("--wait-seconds") + 1] == "0"
+    assert argv[argv.index("--poll-seconds") + 1] == "5"
+
+
+def test_lease_step_uses_job_token_no_new_secret_and_isolates_token_from_pinned_lease_cli(tmp_path: Path) -> None:
+    wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    steps = {s.get("id"): s for s in _steps() if s.get("id")}
+    lease_step = steps["lease"]
+    assert lease_step["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+    assert lease_step["env"]["PANTHEON_ENVIRONMENT_LEASE_TOKEN"] == "${{ secrets.COORDINATION_REPO_TOKEN }}"
+    # Confirm no new secrets were added to the workflow.
+    secrets_used = set(re.findall(r"secrets\.([A-Z0-9_]+)", wf_text))
+    assert secrets_used == {
+        "DEV_DEPLOY_SSH_PRIVATE_KEY",
+        "COORDINATION_REPO_TOKEN",
+        "FINMIND_API_TOKEN",
+        "PANTHEON_COLLECTOR_BUNDLE_TOKEN",
+    }
+    # Confirm pinned lease controller commit and SHA256 verification remain untouched.
+    assert "09955f592202d0896ccc982fd76862184ee16859" in lease_step["run"]
+    assert "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1" in lease_step["run"]
+    assert "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9" in lease_step["run"]
+    # Confirm GITHUB_TOKEN is stripped from the pinned lease CLI subprocess environment.
+    details: dict[str, Any] = {}
+    proc, acquires = _run_lease_step(tmp_path, "broker_window", "2026-12-08T11:30:00Z", record_details=details)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(acquires) == 1
+    assert details["acquire_envs"] == [{"has_github_token": False, "has_lease_token": True}]
+
+
+def test_kbar_1m_step_is_non_blocking_post_close_and_reuses_the_bounded_lane():
+    steps = _load_workflow()["jobs"]["refresh"]["steps"]
+    ids = [s.get("id") for s in steps]
+    step = next(s for s in steps if s.get("id") == "finmind_kbar_1m_refresh")
+    assert step["continue-on-error"] is True
+    env = step["env"]
+    # connector id / dataset come from --connector-id / --dataset (deploy script exports them); the
+    # fixed-env contract only allows a closed set of SOURCE_INGEST_BOUNDED_CONNECTOR_ID values.
+    assert "SOURCE_INGEST_BOUNDED_CONNECTOR_ID" not in env
+    assert env["PANTHEON_COLLECTOR_HOST"] == "${{ vars.PANTHEON_COLLECTOR_HOST }}"
+    assert env["PANTHEON_COLLECTOR_BUNDLE_TOKEN"] == "${{ secrets.PANTHEON_COLLECTOR_BUNDLE_TOKEN }}"
+    assert env["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "api.finmindtrade.com"
+    assert env["FINMIND_API_TOKEN"] == "${{ secrets.FINMIND_API_TOKEN }}"
+    run = step["run"]
+    assert "--non-blocking" in run and "--connector-id tw-finmind-kbar-1m" in run
+    assert "--allowed-hosts api.finmindtrade.com --dataset tw_price_1m" in run
+    assert "missing_credential" in run and run.rstrip().endswith("exit 0")
+    assert 'echo "${FINMIND_API_TOKEN}"' not in run
+    # post-close slots only: never the 07:00Z / 08:00Z morning crons or the dedicated broker window
+    cond = step["if"]
+    for slot in ("'0 7 * * 1-5'", "'0 8 * * 1-5'", "'broker_window'"):
+        assert f"env.REFRESH_SLOT != {slot}" in cond
+    # layout: after the official refresh and the fundamentals step, before re-arm and the steady restore
+    assert ids.index("refresh") < ids.index("taifex_refresh") < ids.index("finmind_kbar_1m_refresh")
+    assert ids.index("finmind_kbar_1m_refresh") < ids.index("finmind_refresh") < ids.index("finmind_fundamentals_refresh")
+    assert ids.index("finmind_kbar_1m_refresh") < ids.index("steady_check")
+    # 0 new cron schedules, 0 new jobs
+    wf = _load_workflow()
+    assert len(wf[True]["schedule"]) == 4 and list(wf["jobs"]) == ["refresh"]
+    # the official close refresh and the lease release do not depend on the KBar outcome
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "steps.finmind_kbar_1m_refresh.outcome" not in text
+    assert "tw-finmind-kbar-1m-refresh-outcome.json" in text
+
+
+def test_kbar_1m_step_distinguishes_skip_reasons_and_writes_summary_line():
+    wf = yaml.safe_load((ROOT / ".github/workflows/dev-tw-market-refresh.yml").read_text())
+    step = next(st for st in next(iter(wf["jobs"].values()))["steps"] if st.get("id") == "finmind_kbar_1m_refresh")
+    run = step["run"]
+    assert "run_plan_has_no_finmind" in run and "missing_credential" in run
+    assert run.index('skip_reason="missing_credential"') < run.index('skip_reason="run_plan_has_no_finmind"')
+    assert run.count("GITHUB_STEP_SUMMARY") >= 2 and "FinMind KBar 1m (non-blocking)" in run
+    assert step["continue-on-error"] is True and run.rstrip().endswith("exit 0")
+
+
+def test_kbar_1m_step_pre_ssh_clock_skip_and_rc_file_lease_isolation():
+    wf = _load_workflow()
+    step = next(st for st in wf["jobs"]["refresh"]["steps"] if st.get("id") == "finmind_kbar_1m_refresh")
+    run = step["run"]
+    guard = run.index(".lease-controller/scripts/run_with_dev_environment_lease.sh")
+    # cheap local Taipei clock skip happens before any SSH/lease work
+    clock = run.index("TZ=Asia/Taipei date +%H%M")
+    assert clock < guard and 'skip_reason="not_yet_published_before_1550_taipei"' in run
+    assert run.index('skip_reason="not_yet_published_before_1550_taipei"') < guard
+    # RC_FILE pattern: the guarded bash -c always exits 0 so a KBar failure never quarantines the lease
+    assert 'export RC_FILE="${rc_file}"' in run
+    inner = run[guard:]
+    assert 'echo "${rc}" > "${RC_FILE}"' in inner
+    assert inner.index('echo "${rc}" > "${RC_FILE}"') < inner.index("exit 0\n  '")
+    assert "|| rc=$?" in inner and '< "${rc_file}"' in run
+
+
+def test_kbar_1m_runs_before_the_broker_window_imminent_guard():
+    import subprocess
+    # routine 10:50Z dispatch: preflight starts ~10:56Z after taifex_refresh -> proceeds; 11:09Z -> skip
+    py = (ROOT / "scripts/finmind_kbar_1m_preflight.py").read_text(encoding="utf-8")
+    assert "broker_window_imminent" in py
+    def verdict(now):
+        env = {**os.environ, "PANTHEON_REFRESH_PREFLIGHT_NOW": now, "PYTHONPATH": str(ROOT)}
+        out = subprocess.run([sys.executable, "-c", py], env=env, capture_output=True, text=True, cwd=ROOT).stdout
+        return json.loads(out.strip().splitlines()[-1])
+    assert verdict("2026-12-09T10:56:00Z")["status"] == "proceed"
+    late = verdict("2026-12-09T11:09:00Z")
+    assert (late["status"], late["reason"]) == ("skipped", "broker_window_imminent")

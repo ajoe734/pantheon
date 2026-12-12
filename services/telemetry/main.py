@@ -371,13 +371,24 @@ class _RuntimeBindingAdapter:
                 binding_id,
             )
             return None
+
         except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "runtime-manager lookup failed for binding %s: %s — treating as unknown",
-                binding_id,
-                exc,
-            )
+            log.warning("runtime-manager lookup failed for binding %s: %s", binding_id, exc)
             return None
+
+    def list_by_pool(self, pool_id: str) -> list[dict[str, Any]]:
+        from urllib.parse import urlencode
+        req = urllib.request.Request(
+            f"{self._base_url}/api/runtime-bindings?{urlencode({'pool_id': pool_id})}",
+            headers={"Accept": "application/json", **self._auth.headers()}, method="GET")
+        with urllib.request.urlopen(req, timeout=self._timeout) as response:
+            raw = response.read(32 * 1024 * 1024 + 1)
+        if len(raw) > 32 * 1024 * 1024:
+            raise ValueError('paper_account_binding_catalog_limit')
+        data = json.loads(raw)
+        if not isinstance(data.get('bindings'), list):
+            raise ValueError('paper_account_binding_catalog_unreadable')
+        return data['bindings']
 
 
 # ---------------------------------------------------------------------------
@@ -678,6 +689,10 @@ def _build_service(lineage_write_store: LineageReadService | None = None) -> Tel
         dlq_retention_seconds=dlq_retention_seconds,
         event_reader=event_reader,
     )
+    ingest_svc._paper_account_history_reader = CanonicalFillHistoryReader(
+        trade_episode_projection_store, binding_events)
+    runtime_summary_store.set_paper_account_history_source(
+        binding_store, ingest_svc._paper_account_history_reader)
     if lineage_write_store is not None and getattr(lineage_write_store, "_binding_store", None) is None:
         lineage_write_store._binding_store = binding_store
     return ingest_svc
@@ -1313,6 +1328,27 @@ def runtime_summary(runtime_id: str):
             }
         }), 404
     return jsonify(summary), 200
+
+
+@app.route("/api/telemetry/paper-accounts/<runtime_id>/history", methods=["GET"])
+@require_telemetry_authority(("service", "operator", "reviewer", "admin"))
+def paper_account_history(runtime_id: str):
+    """Read a complete durable account snapshot, or a typed refusal with no rows."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_identity
+    svc, tenant = _get_service(), request_tenant_id()
+    try:
+        binding = svc._binding_store.get_binding(request.args.get('binding_id', ''))
+        binding = binding if isinstance(binding, dict) else vars(binding) if binding else None
+        if binding is None:
+            return jsonify({'complete': False, 'reason': 'paper_account_binding_not_found'}), 404
+        identity = paper_account_identity(binding)
+        if identity['tenant_id'] != tenant or identity['runtime_id'] != runtime_id:
+            return jsonify({'complete': False, 'reason': 'paper_account_binding_not_found'}), 404
+        catalog = svc._binding_store.list_by_pool(identity['capital_pool_id'])
+        result = svc._paper_account_history_reader.complete_paper_account_history(binding, catalog)
+    except Exception:
+        result = {'complete': False, 'reason': 'paper_account_history_owner_unavailable'}
+    return jsonify(result), 200 if result.get('complete') is True else 503
 
 
 @app.route("/api/telemetry/events/<event_id>", methods=["GET"])

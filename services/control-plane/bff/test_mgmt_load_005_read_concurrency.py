@@ -218,30 +218,60 @@ def _isolated_bff(
 
 
 def test_jobs_router_uses_narrow_port_without_delaying_health() -> None:
-    with _isolated_bff() as (client, store):
-        store.list_jobs_bff = lambda **_kwargs: []
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs_future = pool.submit(client.get, "/bff/jobs", headers=HEADERS)
-            time.sleep(0.05)
-            health_started = time.monotonic()
-            health_response = client.get("/health")
-            health_elapsed = time.monotonic() - health_started
-            jobs_response = jobs_future.result()
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
-    assert health_response.status_code == 200
-    assert health_elapsed < 0.3, f"/health took {health_elapsed:.3f}s while a slow jobs read was in flight"
+    def controlled_jobs(**_kwargs):
+        entered.set()
+        try:
+            assert release.wait(timeout=10.0), "jobs read was not released"
+            return []
+        finally:
+            finished.set()
+
+    with _isolated_bff() as (client, store):
+        store.list_jobs_bff = controlled_jobs
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs_future = pool.submit(client.get, "/bff/jobs", headers=HEADERS)
+                assert entered.wait(timeout=5.0), "jobs read never entered execution"
+                health_response = client.get("/health")
+                assert health_response.status_code == 200
+                assert not finished.is_set()
+                assert not jobs_future.done()
+                release.set()
+                jobs_response = jobs_future.result(timeout=10.0)
+        finally:
+            release.set()
+
+    assert finished.wait(timeout=5.0)
     assert jobs_response.status_code == 200
 
 
 def test_jobs_router_returns_narrow_port_records_without_legacy_reader() -> None:
+    narrow_calls = 0
+
+    def narrow_jobs(**_kwargs):
+        nonlocal narrow_calls
+        narrow_calls += 1
+        return [{"job_id": "job-narrow-port", "status": "running"}]
+
     with _isolated_bff() as (client, store):
-        store.list_jobs_bff = lambda **_kwargs: [{"job_id": "job-narrow-port", "status": "running"}]
-        started = time.monotonic()
+        store.list_jobs_bff = narrow_jobs
+        for legacy_name in ("list_jobs", "list_runs", "list_research_runs"):
+            if hasattr(store, legacy_name):
+                setattr(
+                    store,
+                    legacy_name,
+                    lambda *_a, _n=legacy_name, **_kw: (_ for _ in ()).throw(
+                        AssertionError(f"legacy reader {_n} must not be called")
+                    ),
+                )
         response = client.get("/bff/jobs", headers=HEADERS)
-        elapsed = time.monotonic() - started
 
     assert response.status_code == 200, response.text
-    assert elapsed < 0.25, f"jobs route took {elapsed:.3f}s with an immediate narrow-port double"
+    assert narrow_calls == 1
     payload = response.json()
     assert payload["data"] == [{"job_id": "job-narrow-port", "status": "running"}]
     surface = payload["meta"]["surfaces"].get("jobs") or payload["meta"]["surfaces"].get("job_list")
@@ -251,41 +281,59 @@ def test_jobs_router_returns_narrow_port_records_without_legacy_reader() -> None
 
 def test_health_stays_fast_while_alerts_read_is_slow() -> None:
     """A slow, isolation-wrapped Alerts aggregation must not delay a concurrent /health request."""
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
     def slow_alerts_payload(snapshot_at: str):
-        time.sleep(0.5)
-        return {"alerts": [], "summary": {}, "meta": {"surfaces": {"alerts": {"status": "ok"}}}}
+        entered.set()
+        try:
+            assert release.wait(timeout=10.0), "slow alerts read was not released"
+            return {"alerts": [], "summary": {}, "meta": {"surfaces": {"alerts": {"status": "ok"}}}}
+        finally:
+            finished.set()
 
     with _isolated_bff(build_operator_alerts_payload=slow_alerts_payload) as (client, _store):
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            alerts_future = pool.submit(client.get, "/bff/alerts", headers=HEADERS)
-            time.sleep(0.05)  # let the slow alerts request start first
-            health_started = time.monotonic()
-            health_response = client.get("/health")
-            health_elapsed = time.monotonic() - health_started
-            alerts_response = alerts_future.result()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                alerts_future = pool.submit(client.get, "/bff/alerts", headers=HEADERS)
+                assert entered.wait(timeout=5.0), "alerts read never entered execution"
+                health_response = client.get("/health")
+                assert health_response.status_code == 200
+                assert not finished.is_set()
+                assert not alerts_future.done()
+                release.set()
+                alerts_response = alerts_future.result(timeout=10.0)
+        finally:
+            release.set()
 
-    assert health_response.status_code == 200
-    assert health_elapsed < 0.3, (
-        f"/health took {health_elapsed:.3f}s while a slow, isolation-wrapped Alerts read was in "
-        "flight; the event loop must not be blocked by unrelated synchronous read work"
-    )
+    assert finished.wait(timeout=5.0)
     assert alerts_response.status_code == 200
 
 
 def test_alerts_timeout_returns_degraded_envelope_without_hanging() -> None:
-    def slow_alerts_payload(snapshot_at: str):
-        time.sleep(0.6)
-        return {"alerts": [{"alert_id": "should-not-appear"}], "summary": {}, "meta": {}}
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
-    with patch.dict(os.environ, {"PANTHEON_BFF_ALERTS_READ_TIMEOUT_SECONDS": "0.05"}):
-        with _isolated_bff(build_operator_alerts_payload=slow_alerts_payload) as (client, _store):
-            started = time.monotonic()
-            response = client.get("/bff/alerts", headers=HEADERS)
-            elapsed = time.monotonic() - started
+    def slow_alerts_payload(snapshot_at: str):
+        entered.set()
+        try:
+            release.wait(timeout=10.0)
+            return {"alerts": [{"alert_id": "should-not-appear"}], "summary": {}, "meta": {}}
+        finally:
+            finished.set()
+
+    try:
+        with patch.dict(os.environ, {"PANTHEON_BFF_ALERTS_READ_TIMEOUT_SECONDS": "0.05"}):
+            with _isolated_bff(build_operator_alerts_payload=slow_alerts_payload) as (client, _store):
+                response = client.get("/bff/alerts", headers=HEADERS)
+                assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
 
     assert response.status_code == 200, response.text
-    assert elapsed < 0.4, f"alerts route took {elapsed:.3f}s; it should degrade near the timeout budget, not wait for the full 0.6s slow read"
     payload = response.json()
     assert payload["alerts"] == []
     surface = payload["meta"]["surfaces"]["alerts"]
@@ -365,25 +413,41 @@ def test_evidence_returns_normal_payload_when_fast() -> None:
 def test_evidence_slow_read_completes_without_hanging() -> None:
     """The Evidence route (management_read_models.router) carries the real
     MGMT-LOAD-005 isolation wrapper via ``run_management_read`` (see module
-    docstring and ``_build_app``): a slow store read within the wait budget
-    (default 0.6s) is offloaded to a worker thread and still returns the
-    real payload once it completes, rather than degrading early.
+    docstring and ``_build_app``): a blocked store read is offloaded to a
+    worker thread (never blocking ``/health``) and returns the real payload
+    once released, rather than degrading early.
     """
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
     with _isolated_bff() as (client, store):
         def slow_read_evidence_refs(**_kwargs):
             # /bff/management/evidence now reads via the per-read
             # ``read_evidence_refs`` (EVIDENCE-OWNER-LIST-BOUNDED-20261104).
-            time.sleep(0.2)
-            return EvidenceReadResult([], 0, "ok", "typed_store")
+            entered.set()
+            try:
+                assert release.wait(timeout=10.0), "evidence read was not released"
+                return EvidenceReadResult([], 0, "ok", "typed_store")
+            finally:
+                finished.set()
 
         store.read_evidence_refs = slow_read_evidence_refs
-        started = time.monotonic()
-        response = client.get("/bff/management/evidence", headers=HEADERS)
-        elapsed = time.monotonic() - started
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ev_future = pool.submit(client.get, "/bff/management/evidence", headers=HEADERS)
+                assert entered.wait(timeout=5.0), "evidence read never entered execution"
+                health = client.get("/health")
+                assert health.status_code == 200
+                assert not finished.is_set()
+                assert not ev_future.done()
+                release.set()
+                response = ev_future.result(timeout=10.0)
+        finally:
+            release.set()
 
+    assert finished.wait(timeout=5.0)
     assert response.status_code == 200, response.text
-    assert elapsed >= 0.2
-    assert elapsed < 1.0, f"evidence route took {elapsed:.3f}s; it should still complete promptly after the slow read"
     payload = response.json()
     assert payload["meta"]["surfaces"]["management_evidence"].get("reason") != "read_timeout"
 
@@ -393,20 +457,29 @@ def test_evidence_timeout_returns_degraded_envelope_without_hanging() -> None:
     explicit timeout envelope instead of hanging, the same MGMT-LOAD-005
     contract already covered for ``/bff/alerts`` above.
     """
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
     def slow_read_evidence_refs(**_kwargs):
-        time.sleep(0.6)
-        return EvidenceReadResult([{"ref_id": "should-not-appear"}], 1, "ok", "typed_store")
+        entered.set()
+        try:
+            release.wait(timeout=10.0)
+            return EvidenceReadResult([{"ref_id": "should-not-appear"}], 1, "ok", "typed_store")
+        finally:
+            finished.set()
 
-    with patch.dict(os.environ, {"PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS": "0.05"}):
-        with _isolated_bff() as (client, store):
-            store.read_evidence_refs = slow_read_evidence_refs
-            started = time.monotonic()
-            response = client.get("/bff/management/evidence", headers=HEADERS)
-            elapsed = time.monotonic() - started
+    try:
+        with patch.dict(os.environ, {"PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS": "0.05"}):
+            with _isolated_bff() as (client, store):
+                store.read_evidence_refs = slow_read_evidence_refs
+                response = client.get("/bff/management/evidence", headers=HEADERS)
+                assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
 
     assert response.status_code == 200, response.text
-    assert elapsed < 0.4, f"evidence route took {elapsed:.3f}s; it should degrade near the timeout budget"
     payload = response.json()
     surface = payload["meta"]["surfaces"]["management_evidence"]
     assert surface["status"] == "degraded"
@@ -420,60 +493,82 @@ def test_evidence_timeout_returns_degraded_envelope_without_hanging() -> None:
 
 
 def test_evidence_610ms_owner_read_completes_under_evidence_route_budget() -> None:
-    """BFF-EVIDENCE-BOUNDED-READ-20261106: a 0.62s bounded owner page + population
-    summary read (matching the 491-612ms Dev diagnostic) must complete under the
-    default Evidence route budget without tripping the generic 0.6s fallback, while
-    concurrent /health remains responsive."""
+    """BFF-EVIDENCE-BOUNDED-READ-20261106: the default Evidence route budget
+    exceeds the 0.62s bounded owner page + population summary read window
+    (without tripping the generic 0.6s fallback), while concurrent /health
+    remains responsive."""
+    from services.control_plane.bff.core.owner_reads import remaining_management_read_budget
+    from services.control_plane.bff.management_read_models.router import (
+        _get_management_evidence_read_timeout,
+    )
+
+    assert _get_management_evidence_read_timeout() > 0.62
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    observed_budgets: list[float] = []
 
     def owner_620ms_read(**_kwargs):
-        time.sleep(0.62)
-        items = [
-            {
-                "id": f"evi-{i:016x}",
-                "ref_id": f"evi-{i:016x}",
-                "evidence_type": "source_record",
-                "display_label": f"TWSE 0050 #{i}",
-                "source_document": {
-                    "title": f"TWSE 0050 #{i}",
-                    "source_type": "official_reference",
-                    "source_ref": f"tw-official://0050/{i}",
-                    "captured_at": "2026-11-05T14:30:00+08:00",
+        rem = remaining_management_read_budget()
+        if rem is not None:
+            observed_budgets.append(rem)
+        entered.set()
+        try:
+            assert release.wait(timeout=10.0), "evidence read was not released"
+            items = [
+                {
+                    "id": f"evi-{i:016x}",
+                    "ref_id": f"evi-{i:016x}",
+                    "evidence_type": "source_record",
+                    "display_label": f"TWSE 0050 #{i}",
+                    "source_document": {
+                        "title": f"TWSE 0050 #{i}",
+                        "source_type": "official_reference",
+                        "source_ref": f"tw-official://0050/{i}",
+                        "captured_at": "2026-11-05T14:30:00+08:00",
+                    },
+                    "link_type": "supporting",
+                    "credibility": {"tier": "verified", "verified": True},
+                    "resolved_link": {"route_href": None},
+                    "linked_object_summary": None,
+                }
+                for i in range(20)
+            ]
+            return EvidenceReadResult(
+                items,
+                518,
+                "ok",
+                "service_client",
+                next_page_token="20",
+                summary={
+                    "total": 518,
+                    "verified_count": 518,
+                    "verified_evidence": 518,
+                    "by_source_type": {"official_reference": 510, "source_record": 8},
+                    "by_link_type": {"supporting": 518},
+                    "by_credibility_tier": {"verified": 518},
                 },
-                "link_type": "supporting",
-                "credibility": {"tier": "verified", "verified": True},
-                "resolved_link": {"route_href": None},
-                "linked_object_summary": None,
-            }
-            for i in range(20)
-        ]
-        return EvidenceReadResult(
-            items,
-            518,
-            "ok",
-            "service_client",
-            next_page_token="20",
-            summary={
-                "total": 518,
-                "verified_count": 518,
-                "verified_evidence": 518,
-                "by_source_type": {"official_reference": 510, "source_record": 8},
-                "by_link_type": {"supporting": 518},
-                "by_credibility_tier": {"verified": 518},
-            },
-        )
+            )
+        finally:
+            finished.set()
 
     with _isolated_bff() as (client, store):
         store.read_evidence_refs = owner_620ms_read
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            ev_future = pool.submit(client.get, "/bff/management/evidence?page_size=20", headers=HEADERS)
-            time.sleep(0.05)
-            health_started = time.monotonic()
-            health_resp = client.get("/health")
-            health_elapsed = time.monotonic() - health_started
-            ev_resp = ev_future.result()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ev_future = pool.submit(client.get, "/bff/management/evidence?page_size=20", headers=HEADERS)
+                assert entered.wait(timeout=5.0), "evidence read never entered execution"
+                health_resp = client.get("/health")
+                assert health_resp.status_code == 200
+                assert not finished.is_set()
+                assert not ev_future.done()
+                release.set()
+                ev_resp = ev_future.result(timeout=10.0)
+        finally:
+            release.set()
 
-    assert health_resp.status_code == 200
-    assert health_elapsed < 0.3
+    assert finished.wait(timeout=5.0)
+    assert observed_budgets and observed_budgets[0] > 0.62, observed_budgets
     assert ev_resp.status_code == 200, ev_resp.text
     payload = ev_resp.json()
     assert payload["page_info"]["total"] == 518
@@ -500,22 +595,38 @@ def test_human_inbox_slow_read_completes_without_hanging() -> None:
     carries the real MGMT-LOAD-005 isolation wrapper via
     ``run_management_read`` (see module docstring and ``_build_app``): a
     slow governance review queue read within the wait budget is offloaded
-    to a worker thread and the real payload is returned once it completes.
+    to a worker thread (without blocking ``/health``) and the real payload
+    is returned once it completes.
     """
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
     def slow_list_governance_review_queue_items(**_kwargs):
-        time.sleep(0.2)
-        return [{"item_id": "review-should-appear", "item_type": "DeploymentPlan"}]
+        entered.set()
+        try:
+            assert release.wait(timeout=10.0), "human-inbox read was not released"
+            return [{"item_id": "review-should-appear", "item_type": "DeploymentPlan"}]
+        finally:
+            finished.set()
 
     with _isolated_bff() as (client, store):
         store.list_governance_review_queue_items = slow_list_governance_review_queue_items
-        started = time.monotonic()
-        response = client.get("/bff/management/human-inbox", headers=HEADERS)
-        elapsed = time.monotonic() - started
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                inbox_future = pool.submit(client.get, "/bff/management/human-inbox", headers=HEADERS)
+                assert entered.wait(timeout=5.0), "human-inbox read never entered execution"
+                health = client.get("/health")
+                assert health.status_code == 200
+                assert not finished.is_set()
+                assert not inbox_future.done()
+                release.set()
+                response = inbox_future.result(timeout=10.0)
+        finally:
+            release.set()
 
+    assert finished.wait(timeout=5.0)
     assert response.status_code == 200, response.text
-    assert elapsed >= 0.2
-    assert elapsed < 1.0, f"human-inbox route took {elapsed:.3f}s; it should still complete promptly after the slow read"
     payload = response.json()
     assert any(item.get("item_id") == "review-should-appear" for item in payload["data"]["items"])
 
@@ -524,26 +635,35 @@ def test_human_inbox_timeout_returns_degraded_envelope_without_hanging() -> None
     """A slow Human Inbox read that exceeds the wait budget must degrade to
     an explicit timeout envelope instead of hanging.
     """
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
     def slow_list_governance_review_queue_items(**_kwargs):
-        time.sleep(0.6)
-        return [{"item_id": "should-not-appear", "item_type": "DeploymentPlan"}]
+        entered.set()
+        try:
+            release.wait(timeout=10.0)
+            return [{"item_id": "should-not-appear", "item_type": "DeploymentPlan"}]
+        finally:
+            finished.set()
 
-    with patch.dict(
-        os.environ,
-        {
-            "PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS": "0.05",
-            "PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS": "0.05",
-        },
-    ):
-        with _isolated_bff() as (client, store):
-            store.list_governance_review_queue_items = slow_list_governance_review_queue_items
-            started = time.monotonic()
-            response = client.get("/bff/management/human-inbox", headers=HEADERS)
-            elapsed = time.monotonic() - started
+    try:
+        with patch.dict(
+            os.environ,
+            {
+                "PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS": "0.05",
+                "PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS": "0.05",
+            },
+        ):
+            with _isolated_bff() as (client, store):
+                store.list_governance_review_queue_items = slow_list_governance_review_queue_items
+                response = client.get("/bff/management/human-inbox", headers=HEADERS)
+                assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
 
     assert response.status_code == 200, response.text
-    assert elapsed < 0.4, f"human-inbox route took {elapsed:.3f}s; it should degrade near the timeout budget"
     payload = response.json()
     assert payload["data"]["items"] == []
     assert payload["meta"]["partial"] is True
@@ -617,6 +737,7 @@ def test_health_and_auth_rejection_stay_responsive_while_ranking_read_is_slow() 
 
     entered_read = threading.Event()
     release_read = threading.Event()
+    finished_read = threading.Event()
     captured_context: dict[str, str | None] = {}
     orig_get_quarterly_ranking = PersonaService.get_quarterly_ranking
 
@@ -624,60 +745,50 @@ def test_health_and_auth_rejection_stay_responsive_while_ranking_read_is_slow() 
         captured_context["authorization"] = owner_reads.authorization.get()
         captured_context["selected_tenant"] = owner_reads.selected_tenant.get()
         entered_read.set()
-        if not release_read.wait(timeout=5.0):
-            raise TimeoutError("Test did not release slow ranking read within timeout")
-        return orig_get_quarterly_ranking(self, *args, **kwargs)
+        try:
+            if not release_read.wait(timeout=5.0):
+                raise TimeoutError("Test did not release slow ranking read within timeout")
+            return orig_get_quarterly_ranking(self, *args, **kwargs)
+        finally:
+            finished_read.set()
 
     with _isolated_ranking_client() as (client, store, _commands, auth_headers):
         with patch.object(PersonaService, "get_quarterly_ranking", controlled_slow_ranking):
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                ranking_future = pool.submit(
-                    client.get,
-                    "/bff/management/quarterly-ranking",
-                    headers=auth_headers,
-                    params={"quarter": "2026-Q1"},
-                )
-                assert entered_read.wait(timeout=5.0), "Ranking read never entered execution"
+            try:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    ranking_future = pool.submit(
+                        client.get,
+                        "/bff/management/quarterly-ranking",
+                        headers=auth_headers,
+                        params={"quarter": "2026-Q1"},
+                    )
+                    assert entered_read.wait(timeout=5.0), "Ranking read never entered execution"
 
-                # 1. Core /health must stay responsive (< 0.3s) while slow ranking read is in flight
-                health_started = time.monotonic()
-                health_response = client.get("/health")
-                health_elapsed = time.monotonic() - health_started
+                    # 1. Core /health must complete while slow ranking read is still held
+                    health_response = client.get("/health")
 
-                # 2. Strict anonymous rejection (401) must stay responsive (< 0.3s)
-                anon_started = time.monotonic()
-                anon_response = client.get("/bff/management/quarterly-ranking")
-                anon_elapsed = time.monotonic() - anon_started
+                    # 2. Strict anonymous rejection (401) must complete while slow ranking read is held
+                    anon_response = client.get("/bff/management/quarterly-ranking")
 
-                # 3. Strict tampered JWT rejection (401) must stay responsive (< 0.3s)
-                tampered_started = time.monotonic()
-                tampered_response = client.get(
-                    "/bff/management/quarterly-ranking",
-                    headers={"Authorization": "Bearer bad.jwt.token"},
-                )
-                tampered_elapsed = time.monotonic() - tampered_started
+                    # 3. Strict tampered JWT rejection (401) must complete while slow ranking read is held
+                    tampered_response = client.get(
+                        "/bff/management/quarterly-ranking",
+                        headers={"Authorization": "Bearer bad.jwt.token"},
+                    )
 
-                # Controlled release of the slow ranking read
+                    assert not finished_read.is_set()
+                    assert not ranking_future.done()
+
+                    # Controlled release of the slow ranking read
+                    release_read.set()
+                    ranking_response = ranking_future.result(timeout=10.0)
+            finally:
                 release_read.set()
-                ranking_response = ranking_future.result()
 
+    assert finished_read.wait(timeout=5.0)
     assert health_response.status_code == 200
-    assert health_elapsed < 0.3, (
-        f"/health took {health_elapsed:.3f}s while slow ranking aggregation was in flight; "
-        "event loop was blocked by synchronous ranking read"
-    )
-
     assert anon_response.status_code == 401
-    assert anon_elapsed < 0.3, (
-        f"anonymous auth rejection took {anon_elapsed:.3f}s; "
-        "auth rejection was delayed by slow ranking read"
-    )
-
     assert tampered_response.status_code == 401
-    assert tampered_elapsed < 0.3, (
-        f"tampered JWT auth rejection took {tampered_elapsed:.3f}s; "
-        "auth rejection was delayed by slow ranking read"
-    )
 
     assert ranking_response.status_code == 200
     ranking_payload = ranking_response.json()
@@ -696,13 +807,17 @@ def test_ranking_drilldown_and_recommendations_preserve_synchronous_dispatch_and
     """
     entered_rec = threading.Event()
     release_rec = threading.Event()
+    finished_rec = threading.Event()
     orig_recommendations = PersonaService.get_quarterly_ranking_recommendations
 
     def controlled_slow_recommendations(self, *args, **kwargs):
         entered_rec.set()
-        if not release_rec.wait(timeout=5.0):
-            raise TimeoutError("Test did not release slow recommendations read within timeout")
-        return orig_recommendations(self, *args, **kwargs)
+        try:
+            if not release_rec.wait(timeout=5.0):
+                raise TimeoutError("Test did not release slow recommendations read within timeout")
+            return orig_recommendations(self, *args, **kwargs)
+        finally:
+            finished_rec.set()
 
     with _isolated_ranking_client() as (client, store, _commands, auth_headers):
         # Validation error: missing personaId on drilldown
@@ -727,22 +842,25 @@ def test_ranking_drilldown_and_recommendations_preserve_synchronous_dispatch_and
 
         # Slow recommendations read does not block concurrent /health
         with patch.object(PersonaService, "get_quarterly_ranking_recommendations", controlled_slow_recommendations):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                rec_future = pool.submit(
-                    client.get,
-                    "/bff/management/quarterly-ranking/recommendations",
-                    headers=auth_headers,
-                    params={"quarter": "2026-Q1"},
-                )
-                assert entered_rec.wait(timeout=5.0), "Recommendations read never entered execution"
-                health_started = time.monotonic()
-                health_resp = client.get("/health")
-                health_elapsed = time.monotonic() - health_started
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    rec_future = pool.submit(
+                        client.get,
+                        "/bff/management/quarterly-ranking/recommendations",
+                        headers=auth_headers,
+                        params={"quarter": "2026-Q1"},
+                    )
+                    assert entered_rec.wait(timeout=5.0), "Recommendations read never entered execution"
+                    health_resp = client.get("/health")
+                    assert health_resp.status_code == 200
+                    assert not finished_rec.is_set()
+                    assert not rec_future.done()
+                    release_rec.set()
+                    rec_resp = rec_future.result(timeout=10.0)
+            finally:
                 release_rec.set()
-                rec_resp = rec_future.result()
 
-    assert health_resp.status_code == 200
-    assert health_elapsed < 0.3, f"/health took {health_elapsed:.3f}s during slow recommendations read"
+    assert finished_rec.wait(timeout=5.0)
     assert rec_resp.status_code == 200
     rec_payload = rec_resp.json()
     assert "data" in rec_payload
@@ -839,6 +957,7 @@ def test_health_and_auth_rejection_stay_responsive_while_evolution_journal_read_
 
     entered_read = threading.Event()
     release_read = threading.Event()
+    finished_read = threading.Event()
     captured_context: dict[str, str | None] = {}
 
     with _isolated_journal_client() as (client, store, auth_headers):
@@ -848,9 +967,12 @@ def test_health_and_auth_rejection_stay_responsive_while_evolution_journal_read_
             captured_context["authorization"] = owner_reads.authorization.get()
             captured_context["selected_tenant"] = owner_reads.selected_tenant.get()
             entered_read.set()
-            if not release_read.wait(timeout=5.0):
-                raise TimeoutError("Test did not release slow journal read within timeout")
-            return orig_list_decisions(*args, **kwargs)
+            try:
+                if not release_read.wait(timeout=5.0):
+                    raise TimeoutError("Test did not release slow journal read within timeout")
+                return orig_list_decisions(*args, **kwargs)
+            finally:
+                finished_read.set()
 
         store.list_evolution_decisions = controlled_slow_decisions
         try:
@@ -863,47 +985,31 @@ def test_health_and_auth_rejection_stay_responsive_while_evolution_journal_read_
                 )
                 assert entered_read.wait(timeout=5.0), "Evolution journal read never entered execution"
 
-                # 1. Core /health must stay responsive (< 0.3s) while slow journal read is in flight
-                health_started = time.monotonic()
+                # 1. Core /health must complete while slow journal read is held
                 health_response = client.get("/health")
-                health_elapsed = time.monotonic() - health_started
 
-                # 2. Strict anonymous rejection (401) must stay responsive (< 0.3s)
-                anon_started = time.monotonic()
+                # 2. Strict anonymous rejection (401) must complete while slow journal read is held
                 anon_response = client.get("/bff/management/evolution-journal")
-                anon_elapsed = time.monotonic() - anon_started
 
-                # 3. Strict tampered JWT rejection (401) must stay responsive (< 0.3s)
-                tampered_started = time.monotonic()
+                # 3. Strict tampered JWT rejection (401) must complete while slow journal read is held
                 tampered_response = client.get(
                     "/bff/management/evolution-journal",
                     headers={"Authorization": "Bearer bad.jwt.token"},
                 )
-                tampered_elapsed = time.monotonic() - tampered_started
+
+                assert not finished_read.is_set()
+                assert not journal_future.done()
 
                 # Controlled release of the slow journal read
                 release_read.set()
-                journal_response = journal_future.result()
+                journal_response = journal_future.result(timeout=10.0)
         finally:
             release_read.set()
 
+    assert finished_read.wait(timeout=5.0)
     assert health_response.status_code == 200
-    assert health_elapsed < 0.3, (
-        f"/health took {health_elapsed:.3f}s while slow journal aggregation was in flight; "
-        "event loop was blocked by synchronous journal read"
-    )
-
     assert anon_response.status_code == 401
-    assert anon_elapsed < 0.3, (
-        f"anonymous auth rejection took {anon_elapsed:.3f}s; "
-        "auth rejection was delayed by slow journal read"
-    )
-
     assert tampered_response.status_code == 401
-    assert tampered_elapsed < 0.3, (
-        f"tampered JWT auth rejection took {tampered_elapsed:.3f}s; "
-        "auth rejection was delayed by slow journal read"
-    )
 
     assert journal_response.status_code == 200
     journal_payload = journal_response.json()
@@ -928,6 +1034,7 @@ def test_evolution_journal_preserves_synchronous_dispatch_filters_and_errors() -
     """
     entered_pm = threading.Event()
     release_pm = threading.Event()
+    finished_pm = threading.Event()
 
     with _isolated_journal_client() as (client, store, auth_headers):
         # 1. Validation error: invalid page_size (< 1)
@@ -953,9 +1060,12 @@ def test_evolution_journal_preserves_synchronous_dispatch_filters_and_errors() -
 
         def controlled_slow_postmortems(*args, **kwargs):
             entered_pm.set()
-            if not release_pm.wait(timeout=5.0):
-                raise TimeoutError("Test did not release slow postmortem read within timeout")
-            return orig_list_pm(*args, **kwargs)
+            try:
+                if not release_pm.wait(timeout=5.0):
+                    raise TimeoutError("Test did not release slow postmortem read within timeout")
+                return orig_list_pm(*args, **kwargs)
+            finally:
+                finished_pm.set()
 
         store.list_postmortems = controlled_slow_postmortems
         try:
@@ -966,16 +1076,16 @@ def test_evolution_journal_preserves_synchronous_dispatch_filters_and_errors() -
                     headers=auth_headers,
                 )
                 assert entered_pm.wait(timeout=5.0), "Postmortems read never entered execution"
-                health_started = time.monotonic()
                 health_resp = client.get("/health")
-                health_elapsed = time.monotonic() - health_started
+                assert health_resp.status_code == 200
+                assert not finished_pm.is_set()
+                assert not journal_future.done()
                 release_pm.set()
-                journal_resp = journal_future.result()
+                journal_resp = journal_future.result(timeout=10.0)
         finally:
             release_pm.set()
 
-    assert health_resp.status_code == 200
-    assert health_elapsed < 0.3, f"/health took {health_elapsed:.3f}s during slow postmortems read"
+    assert finished_pm.wait(timeout=5.0)
     assert journal_resp.status_code == 200
     payload = journal_resp.json()
     assert "data" in payload

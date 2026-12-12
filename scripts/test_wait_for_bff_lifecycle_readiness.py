@@ -795,7 +795,7 @@ def test_operator_bff_compose_health_is_liveness_not_projector_readiness() -> No
 
 def test_bff_only_readiness_also_uses_exact_waiter() -> None:
     script = Path("scripts/deploy_nonprod_vm.sh").read_text()
-    bff = _component_block(script, "bff", "exec")
+    bff = _component_block(script, "bff", "refresh-only")
     compose_up = (
         'with_dev_bff_runtime_env "${PANTHEON_DEPLOY_SHA}" '
         '"${PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED}" \\\n'
@@ -825,13 +825,12 @@ def test_bff_only_readiness_also_uses_exact_waiter() -> None:
 
 def test_non_bff_components_do_not_use_lifecycle_waiter() -> None:
     script = Path("scripts/deploy_nonprod_vm.sh").read_text()
-    exec_block = _component_block(script, "exec", "control")
-    control_block = script.split("\n  control)", 1)[1].split(
+    refresh_block = script.split("\n  refresh-only)", 1)[1].split(
         "\n  *)",
         1,
     )[0]
-    assert "wait_for_exact_bff_lifecycle_readiness" not in exec_block
-    assert "wait_for_exact_bff_lifecycle_readiness" not in control_block
+    assert "\n  exec)" not in script and "\n  control)" not in script
+    assert "wait_for_exact_bff_lifecycle_readiness" not in refresh_block
 
 
 def test_agora_restart_persistence_uses_exact_waiter_before_verify() -> None:

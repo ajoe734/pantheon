@@ -266,6 +266,11 @@ Capture a post-deploy telemetry baseline, emit one normal paper lifecycle using
 the existing producer/reconciliation path, then run the read-only hosted proof.
 The projector container automatically selects its relational DSN.
 
+> `scripts/run_loop_prod_tel_002_hosted_probe.sh` was deleted on 2026-12-09 with
+> the never-run `run_loop_prod_tel_002_probe` dispatch input of `nonprod-deploy.yml`
+> (DEV-PIPELINE-NEVER-RUN-DELETION-20261209). Restore it from git history for this
+> manual proof or open a task for a supported replacement.
+
 ```bash
 bash scripts/run_loop_prod_tel_002_hosted_probe.sh \
   --expected-sha "${MERGED_SHA}" \

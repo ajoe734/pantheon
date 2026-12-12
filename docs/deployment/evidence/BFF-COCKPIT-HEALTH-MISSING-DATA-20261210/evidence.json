@@ -1,0 +1,42 @@
+{
+  "task": "BFF-COCKPIT-HEALTH-MISSING-DATA-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "kind": "functional evidence (no hosted, VM or SSH access; hosted verification is the cockpit coordinator's after release)",
+  "change": {
+    "file": "services/control-plane/bff/management_read_models/service.py",
+    "function": "ManagementService.compose_management_cockpit_sections (no helper module, no job, emitter or writer)",
+    "system_health": "status is unavailable unless the runtime group status is ok or degraded; degraded when the group is degraded or a kill switch is active; ok otherwise. A missing runtime group or a group without status is unavailable; degraded and unavailable groups keep their previous mapping.",
+    "health_card": "after the attention dedup step, when runtime_health has no groups the operator_home health card gets status unavailable and summary 'System health read unavailable.' (also when attention is missing). With groups the card is built exactly as before."
+  },
+  "acceptance": {
+    "1": "test_system_health_status_needs_a_runtime_group_that_was_read (9 cases on the health payload the owner builds for the calibrated 175-persona rows: ok, ok+kill switch, degraded, unavailable, no status, missing group, each with and without kill switch)",
+    "2": "test_building_answer_never_reports_system_health_ok and test_health_read_failing_on_first_build_never_reports_system_health_ok, both through GET /bff/management/cockpit?view=overview on calibrated_control_room_client. Red on 7aac1e894 (status ok with summary 'System status unavailable.'), green with the fix: status unavailable and trading_runtimes_running/total/paused and session_state null.",
+    "3": "test_default_view_health_card_is_unavailable_when_health_was_not_read (GET /bff/management/cockpit, health owner raises on its first read, operator_home re-reads) and test_health_card_is_unavailable_when_attention_did_not_finish_either; both red before the fix (card status ok / summary 'System healthy.' or degraded) and green after",
+    "4": "test_cockpit_directory_timeout_roster.py (frozen sha256 incl. system_health adfd762a...), test_control_room_cpu_inventory.py, test_cockpit_trading_overview.py, test_control_room_slim_views.py, test_bff_management_cockpit.py pass unmodified",
+    "5": "acceptance/probes/cockpit-roster-under-concurrent-reads: the cold (building) branch of check() adds system_health_ok_while_building when system_health.status is ok. test_building_answer_must_not_report_system_health_ok covers ok (exit 1 through run()) and unavailable (exit 0). Request, login, wall-time limits and exit codes unchanged. acceptance/README.md states the rule.",
+    "6": "BFF_API_CONTRACT.md: new 'system_health.status' bullet states ok, degraded and unavailable and the health card rule."
+  },
+  "changed_assertions": [
+    {
+      "file": "acceptance/test_cockpit_roster_under_concurrent_reads.py",
+      "what": "building_overview_body fixture system_health.status ok -> unavailable (the shape the BFF now answers); test_building_round_1_reported_as_cold_while_round_2_fails bad_r1 sets status ok together with trading_runtimes_total 0 so it still exercises the same roster rule.",
+      "why": "The old fixture reproduced the defect and would now fail the new rule; the assertions themselves are unchanged."
+    }
+  ],
+  "verification": {
+    "runner": "python3.12 venv with requirements.txt + pytest, run from the task worktree",
+    "commands": [
+      "pytest acceptance/test_cockpit_roster_under_concurrent_reads.py: 74 passed",
+      "pytest test_cockpit_tenant_read_model.py test_cockpit_directory_timeout_roster.py test_cockpit_trading_overview.py test_bff_management_cockpit.py: 79 passed",
+      "pytest test_control_room_slim_views.py test_cockpit_data_sources_exclude_test_connectors.py test_cockpit_section_start_order.py test_bff_test_architecture.py (with tenant read model): 92 passed, 1 skipped",
+      "pytest test_cockpit_hosted_scale_routes.py: 9 passed",
+      "pytest test_cockpit_idle_and_routes_cpu.py test_cockpit_fanout_cpu.py test_control_room_cpu_inventory.py: 24 passed, 1 skipped, 1 flaky failure (see residual 2)"
+    ]
+  },
+  "residual_findings": [
+    "1. test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[inbox_short_deadline_only] is flaky on unchanged dev 7aac1e894 (KeyError: 'summary' at line 732; failed 1 of 2 runs on a clean archive of that commit, and once with this change).",
+    "2. test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds failed once in a long batch (cockpit health group_counts differed between the paired reads) and passed 6 of 6 alone on this branch and on base; a load-dependent difference between two health reads, not caused by this change.",
+    "3. When the health read fails and operator_home re-reads health itself, the unavailable health card keeps that second read's details (headline, group_counts). Only status and summary are overridden, as scoped."
+  ]
+}

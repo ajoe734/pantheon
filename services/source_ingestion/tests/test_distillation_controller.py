@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import copy
 from dataclasses import replace
@@ -1509,10 +1509,12 @@ def test_card_binding_resolves_the_governed_boundary_once_per_day_and_fails_clos
 
     from services.research.tests.test_governed_market_dataset import row
     from services.source_ingestion import distillation_controller as controller
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
     from services.source_ingestion.daily_bars_store import DailyBarsStore
 
     as_of = datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc)
     store = DailyBarsStore(tmp_path / "store")
+    persist_verified_actions(tmp_path / "store", [])
     days, day = [], date(2026, 11, 24)
     while len(days) < 70:
         if day.weekday() < 5:
@@ -2292,3 +2294,648 @@ def test_answer_shape_hosted_probe_counts_outcomes_and_fails_duplicate(tmp_path,
     assert result["accepted"] is not duplicate
     assert result["retry_outcomes"] == {"card:needs_data": 2 if duplicate else 1}
     assert bool(result["rows_retried_twice"]) is duplicate
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_controller_confirms_admission_cache_only_after_catch_up(tmp_path, monkeypatch, partial):
+    from services.source_ingestion import distillation_controller as ctl
+    from services.source_ingestion.distillation_worker import RegistrySyncResult
+
+    config = DistillationControllerConfig(
+        database_url="postgresql://unused/test", registry_url="http://unused", interval_seconds=60,
+        max_ticks=1, state_path=tmp_path / "state.json", alive_path=tmp_path / "alive",
+        job_queue_path=tmp_path / "queue.sqlite3", seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused", source_dirs=[],
+    )
+    source = _normalized_source("new-source", tenant_id="test")
+    reads = []
+
+    def read(**kwargs):
+        cache = kwargs["admission_cache"]
+        assert cache is config.source_admission_cache
+        reads.append(dict(cache.checked))
+        kwargs["summary"].update(source_read_partial=partial, eligible_source_count=1234)
+        if cache.checked:
+            return []
+        cache.pending = {7: "fingerprint"}
+        return [source]
+
+    monkeypatch.setattr(ctl, "read_source_records_for_tenant", read)
+    monkeypatch.setattr(ctl, "_make_registry_sync", lambda _: lambda request: RegistrySyncResult(
+        registry_id=f"reg-{request.source.source_id}", status="synced"))
+    factory = ctl.make_distillation_worker
+    fail = True
+
+    def make_worker(**kwargs):
+        nonlocal fail
+        if fail:
+            fail = False
+
+            class FailedWorker:
+                def catch_up(self, *_args, **_kwargs):
+                    raise RuntimeError("admission failed before commit")
+
+            return FailedWorker()
+        return factory(**kwargs)
+
+    monkeypatch.setattr(ctl, "make_distillation_worker", make_worker)
+    state = ControllerState(controller_id="test-controller", controller_name="distillation",
+                            environment="test", tenant_id="test", deployment={"git_sha": "test"})
+    queue = DistillationJobQueue(config.job_queue_path)
+
+    def tick():
+        return run_controller_tick(config=config, state=state, store=ControllerStateStore(config.state_path),
+                                   writer=DummyLoopWriter(), queue=queue)
+
+    with pytest.raises(DistillationControllerError, match="admission failed before commit"):
+        tick()
+    assert config.source_admission_cache.checked == {}
+    result = tick()
+    assert result["status"] == "success"
+    assert result["desired"]["source_read_partial"] is partial
+    assert result["desired"]["eligible_source_count"] == 1234
+    assert config.source_admission_cache.checked == {7: "fingerprint"}
+    assert tick()["status"] == "success"
+    assert reads == [{}, {}, {7: "fingerprint"}]
+    # A separately constructed controller config (process restart) starts cold.
+    assert ctl.config_from_env().source_admission_cache.checked == {}
+
+
+@pytest.mark.parametrize("as_of", [
+    datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc),
+    datetime(2026, 11, 25, 23, 59, tzinfo=timezone.utc),
+    datetime(2026, 11, 26, 0, 30, tzinfo=timezone.utc),
+    datetime(2026, 11, 26, 8, 0, tzinfo=timezone(timedelta(hours=9))),
+])
+def test_card_binding_end_day_is_the_shared_settled_rule(tmp_path, as_of) -> None:
+    """TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203: the card binding resolves the same end day as before
+    (UTC date of as_of minus one day), now from governed_market_dataset.settled_end_day."""
+    pytest.importorskip("pyarrow")
+    from datetime import date
+
+    from services.research import governed_market_dataset as governed
+    from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion import distillation_controller as controller
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    before = (as_of.astimezone(timezone.utc).date() - timedelta(days=1)).isoformat()
+    assert governed.settled_end_day(as_of) == before
+    store = DailyBarsStore(tmp_path / "store")
+    days, day = [], date(2026, 11, 26)
+    while len(days) < 70:
+        if day.weekday() < 5:
+            days.append(day.isoformat())
+        day -= timedelta(days=1)
+    for i, d in enumerate(sorted(days)):
+        store.write_day(d, [row(s, d, 100.0 + i) for s in ("2330.TW", "2317.TW")], ingest_run_id=f"r-{d}")
+    persist_verified_actions(tmp_path / "store", [])
+    env = {"PANTHEON_L2_CARD_DATASET_ID": "governed-market:tw-daily",
+           "GOVERNED_MARKET_STORE_ROOT": str(tmp_path / "store")}
+    controller._BINDING_CACHE.clear()
+    binding = controller.resolve_card_dataset_binding(as_of=as_of, env=env)
+    assert binding["status"] == "bound"
+    assert binding["market_boundary"]["window_end"] == max(d for d in days if d <= before)
+    assert binding["dataset_id"].startswith("gmd-" + binding["market_boundary"]["window_end"] + "-")
+    controller._BINDING_CACHE.clear()
+
+
+def test_card_binding_records_price_adjustment_refreshes_on_new_action_and_fails_closed(tmp_path) -> None:
+    pytest.importorskip("pyarrow")
+    from services.research.tests.test_governed_market_dataset import NOW, build_store
+    from services.source_ingestion import distillation_controller as controller
+    from services.source_ingestion.corporate_action_reader import action_id, persist_verified_actions
+    from services.source_ingestion.price_adjustment import PRICE_ADJUSTMENT_MODE
+
+    store_dir = tmp_path / "store"
+    ds = build_store(store_dir, days=70, symbols=("0050.TW", "2330.TW"), seed_corporate_actions=False)
+    env = {"PANTHEON_L2_CARD_DATASET_ID": "governed-market:tw-daily", "GOVERNED_MARKET_STORE_ROOT": str(store_dir)}
+    controller._BINDING_CACHE.clear()
+    # Missing corporate-action index fails closed.
+    unavailable = controller.resolve_card_dataset_binding(as_of=NOW, env=env)
+    assert unavailable["status"] == "unavailable"
+    assert "corporate_action_reader_unavailable" in unavailable["reason"]
+
+    # Seed empty index -> bound with empty applied_actions.
+    persist_verified_actions(store_dir, [])
+    controller._BINDING_CACHE.clear()
+    first = controller.resolve_card_dataset_binding(as_of=NOW, env=env)
+    assert first["status"] == "bound"
+    assert first["price_adjustment"]["mode"] == PRICE_ADJUSTMENT_MODE
+    assert first["price_adjustment"]["applied_actions"] == []
+
+    # New action lands the same day -> binding cache refreshes automatically without manual clear.
+    act = {
+        "dataset": "tw_corporate_action",
+        "action_id": action_id("TWSE", "0050", "split", ds[-5]),
+        "venue": "TWSE", "symbol": "0050", "action_type": "split", "effective_date": ds[-5],
+        "price_factor": 0.25, "quantity_factor": 4.0, "adjustment_eligible": True,
+        "available_time": f"{ds[-6]}T12:00:00Z",
+    }
+    persist_verified_actions(store_dir, [act])
+    refreshed = controller.resolve_card_dataset_binding(as_of=NOW, env=env)
+    assert refreshed["status"] == "bound"
+    assert [a["action_id"] for a in refreshed["price_adjustment"]["applied_actions"]] == [act["action_id"]]
+    assert refreshed["price_adjustment"]["digest"] != first["price_adjustment"]["digest"]
+
+
+def test_controller_cold_tick_221s_read_plus_282s_rest_stays_within_300s_health_window(
+    tmp_path, monkeypatch
+) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: reproduce Root 47239745390's exact 504.2195 s
+    unbounded cold tick (221.5272 s cold change-xid read of 66,452 rows + 282.6923 s downstream
+    reconcile across 100 jobs) through normal production source/queue/controller entry points.
+    Every cold slice and the subsequent warm tick stay well inside the existing 300 s health window."""
+    import sys
+    from types import SimpleNamespace
+    from services.source_ingestion import distillation_controller as ctl
+    from services.source_ingestion.distillation_worker import RegistrySyncResult
+    from services.source_ingestion.hypothesis_card import ExtractionOutcome
+
+    # Observed Root 47239745390 counts:
+    # 66,452 total source rows = 56,942 already admitted + 36 new eligible + 9,474 ineligible.
+    total_rows = 66_452
+    already_admitted_end = 56_942
+    new_eligible_end = 56_978  # 36 new eligible rows (56,943..56,978)
+    per_batch_seconds = 221.5272 / 665.0
+    clock_state = {"now": 10_000.0}
+
+    def clock() -> float:
+        return clock_state["now"]
+
+    class _FakeCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return list(self._rows)
+
+    def make_payload(append_id: int) -> dict[str, Any]:
+        if append_id <= already_admitted_end:
+            return {
+                "source_id": f"src-old-{append_id}",
+                "connector_id": "conn",
+                "source_type": "news",
+                "title": "Existing",
+                "content_ref": f"ref://old-{append_id}",
+                "status": "normalized",
+                "metadata": {"tenant_id": "test"},
+            }
+        if append_id <= new_eligible_end:
+            return {
+                "source_id": f"src-new-{append_id - already_admitted_end:02d}",
+                "connector_id": "conn",
+                "source_type": "news",
+                "title": "Fresh",
+                "content_ref": f"ref://new-{append_id}",
+                "status": "normalized",
+                "metadata": {"tenant_id": "test"},
+            }
+        return {
+            "source_id": f"src-market-{append_id}",
+            "connector_id": "conn",
+            "source_type": "market",
+            "title": "Market Bundle",
+            "content_ref": f"ref://mkt-{append_id}",
+            "status": "normalized",
+            "metadata": {"tenant_id": "test", "collector_market_bundle": True},
+        }
+
+    class _HostedColdPgConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            if sql.startswith("SET"):
+                return _FakeCursor([])
+            if sql.startswith("SELECT pg_snapshot_xmin"):
+                clock_state["now"] += 0.001
+                return _FakeCursor([("500",)])
+            if sql.startswith("WITH batch"):
+                after, page_size, tenant = params
+                assert tenant == "test"
+                clock_state["now"] += 0.02
+                start = max(1, int(after) + 1)
+                end = min(total_rows, start + int(page_size) - 1)
+                return _FakeCursor([(i, "1", True) for i in range(start, end + 1)])
+            if sql.startswith("SELECT append_id, change_xid::text"):
+                clock_state["now"] += 0.002
+                return _FakeCursor([])
+            if sql.startswith("SELECT append_id FROM"):
+                clock_state["now"] += 0.002
+                return _FakeCursor([(i,) for i in params[1] if 1 <= i <= total_rows])
+            if sql.startswith("SELECT payload"):
+                ids = list(params[1])
+                clock_state["now"] += per_batch_seconds * (len(ids) / 100.0)
+                return _FakeCursor([(make_payload(i), i, f"fp-{i}", "1") for i in ids])
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda *_a, **_kw: _HostedColdPgConn()))
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "postgres")
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_DSN", "postgresql://unused/test")
+
+    state_path = tmp_path / "controller_state.json"
+    alive_path = tmp_path / "distill_controller_alive"
+    config = DistillationControllerConfig(
+        database_url="postgresql://unused/test",
+        registry_url="http://mock-registry:8087",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=state_path,
+        alive_path=alive_path,
+        job_queue_path=tmp_path / "job_queue.sqlite3",
+        seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[tmp_path],
+        health_max_age_seconds=300,
+    )
+    ctl._NORMAL_WORK_SEEN.clear()
+    ctl._HARD_FAILURES.clear()
+    queue = DistillationJobQueue(config.job_queue_path)
+    # Seed 64 already-pending news jobs (together with 36 newly admitted -> 100 jobs total).
+    for idx in range(64):
+        queue.enqueue_source_record(
+            _normalized_source(f"pre-pending-{idx:02d}", source_type="news", tenant_id="test"),
+        )
+    # Fast receipt check for the 56,942 historically admitted rows without writing 56k SQLite rows.
+    orig_queue_get = queue.get
+
+    def fast_queue_get(source_id: str, source_digest: str | None = None):
+        if source_id.startswith("src-old-"):
+            return SimpleNamespace(source_id=source_id, source_digest=source_digest)
+        return orig_queue_get(source_id, source_digest)
+
+    monkeypatch.setattr(queue, "get", fast_queue_get)
+
+    # Unbounded downstream workload matching Root 47239745390's 282.6923 s rest:
+    # 2 x 90s extraction retries + 2 x 45s skips + 96 x 0.132211458s defer churn = 282.6923 s.
+    extractor_calls: list[str] = []
+    extractor_mode = {"warm": False}
+
+    class _Root57Extractor:
+        call_deadline_seconds = 90.0
+
+        class ledger:  # noqa: N801
+            @staticmethod
+            def summary() -> dict[str, Any]:
+                return {}
+
+        def extract(self, source, *, digest="", reuse_answers=True):
+            extractor_calls.append(source.source_id)
+            if extractor_mode["warm"]:
+                clock_state["now"] += 1.0
+                return ExtractionOutcome("no_hypothesis", detail="warm_abstained")
+            # First two calls are slow timeouts (90s each); next two are slow skips (45s each).
+            if len(extractor_calls) % 2 == 1:
+                clock_state["now"] += 90.0
+                return ExtractionOutcome("unavailable", detail="timeout: OPENCLAW_RESPONSES_TIMEOUT")
+            clock_state["now"] += 45.0
+            return ExtractionOutcome("no_hypothesis", detail="slow_abstained")
+
+    orig_make_worker = ctl.make_distillation_worker
+
+    def make_worker(**kwargs):
+        kwargs["hypothesis_extractor"] = _Root57Extractor()
+        kwargs["registry_sync"] = lambda req: RegistrySyncResult(
+            registry_id=f"reg-{req.source.source_id}", status="synced"
+        )
+        return orig_make_worker(**kwargs)
+
+    monkeypatch.setattr(ctl, "make_distillation_worker", make_worker)
+
+    state = ControllerState(
+        controller_id="c-cold", controller_name="strategy-distillation-controller",
+        environment="dev", tenant_id="test", deployment={"git_sha": "test-sha"},
+    )
+    store = ControllerStateStore(state_path)
+    store.save(state)
+    writer = DummyLoopWriter()
+
+    cold_results = []
+    for _ in range(8):
+        res = run_controller_tick(
+            config=config, state=state, store=store, writer=writer, queue=queue, monotonic=clock,
+        )
+        cold_results.append(res)
+        # Every cold tick stays strictly inside the 210s whole-tick budget and 300s health window.
+        assert res["status"] == "success"
+        assert res["tick_wall_seconds"] < 210.0
+        assert res["tick_wall_seconds"] + config.interval_seconds < config.health_max_age_seconds
+        assert alive_path.exists()
+        assert queue.metrics()["leased"] == 0
+        # Simulate normal scheduler sleep between ticks.
+        clock_state["now"] += float(config.interval_seconds)
+        if res["desired"]["source_eligibility_complete"]:
+            break
+
+    # Tick 1 bounded cold read (~60s) + bounded downstream (1 call, 90s -> ~150s vs 504.22s!).
+    tick1 = cold_results[0]
+    assert tick1["desired"]["source_read_partial"] is True
+    assert tick1["desired"]["source_read_deadline_reached"] is True
+    assert tick1["desired"]["source_read_seconds"] < 62.0
+    assert tick1["desired"]["source_payloads_decoded"] > 15_000
+    assert tick1["desired"]["source_pending_reads"] > 40_000
+    assert tick1["reconcile"]["tick_deadline_reached"] is True
+    assert tick1["reconcile"]["extraction_retried"] == 1
+    assert tick1["reconcile"]["deferred"] == 1  # Not 96!
+
+    # Cold baseline finishes across ticks with exact hosted-shape counts and all 36 new rows admitted.
+    last_cold = cold_results[-1]
+    assert last_cold["desired"]["source_eligibility_complete"] is True
+    assert last_cold["desired"]["source_pending_reads"] == 0
+    assert last_cold["desired"]["eligible_source_count"] == 56_978
+    assert sum(r["reconcile"]["enqueued"] for r in cold_results) == 36
+
+    # Warm tick after cold catch-up: 0 decoded payloads, fast source read, normal warm reconcile.
+    extractor_mode["warm"] = True
+    warm = run_controller_tick(
+        config=config, state=state, store=store, writer=writer, queue=queue, monotonic=clock,
+    )
+    assert warm["status"] == "success"
+    assert warm["desired"]["source_payloads_decoded"] == 0
+    assert warm["desired"]["source_read_partial"] is False
+    assert warm["desired"]["source_read_deadline_reached"] is False
+    assert warm["desired"]["source_read_seconds"] < 0.5
+    assert warm["reconcile"]["skipped"] > 0
+    assert warm["tick_wall_seconds"] < 210.0
+
+
+def test_controller_tick_defense_in_depth_on_source_overrun_and_real_health_transitions(
+    tmp_path, monkeypatch
+) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: even if a source reader overruns to 221.5272 s,
+    downstream work and optional maintenance defer cleanly instead of stacking 282.6923 s;
+    genuine hard failures still stop refreshing the alive marker after max_consecutive_failed_ticks."""
+    from services.source_ingestion import distillation_controller as ctl
+    from services.source_ingestion.distillation_worker import RegistrySyncResult
+
+    state_path = tmp_path / "state.json"
+    alive_path = tmp_path / "alive"
+    config = DistillationControllerConfig(
+        database_url="postgresql://unused/test",
+        registry_url="http://mock-registry:8087",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=state_path,
+        alive_path=alive_path,
+        job_queue_path=tmp_path / "queue.sqlite3",
+        seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[tmp_path],
+        max_consecutive_failed_ticks=2,
+        health_max_age_seconds=300,
+    )
+    ctl._NORMAL_WORK_SEEN.clear()
+    ctl._HARD_FAILURES.clear()
+    queue = DistillationJobQueue(config.job_queue_path)
+    queue.enqueue_source_record(_normalized_source("existing-1", tenant_id="test"))
+    clock_state = {"now": 500.0}
+    new_source = _normalized_source("overrun-batch-1", tenant_id="test")
+    sync_calls: list[str] = []
+    mode = {"behavior": "overrun"}
+
+    def fake_read(**kwargs):
+        cache = kwargs["admission_cache"]
+        if mode["behavior"] == "overrun":
+            clock_state["now"] += 221.5272
+            cache.pending = {1: "fp-1"}
+            kwargs["summary"].update(
+                source_read_partial=True,
+                source_read_seconds=221.5272,
+                eligible_source_count=1,
+            )
+            return [new_source]
+        if mode["behavior"] == "fail":
+            raise RuntimeError("postgres unreachable")
+        kwargs["summary"].update(source_read_partial=False, source_read_seconds=0.05, eligible_source_count=1)
+        return []
+
+    monkeypatch.setattr(ctl, "read_source_records_for_tenant", fake_read)
+    monkeypatch.setattr(
+        ctl,
+        "_make_registry_sync",
+        lambda _: lambda req: (
+            sync_calls.append(req.source.source_id)
+            or RegistrySyncResult(registry_id=f"reg-{req.source.source_id}", status="synced")
+        ),
+    )
+
+    prune_calls = 0
+    orig_prune = queue.prune
+
+    def tracked_prune(**kwargs):
+        nonlocal prune_calls
+        prune_calls += 1
+        return orig_prune(**kwargs)
+
+    monkeypatch.setattr(queue, "prune", tracked_prune)
+
+    state = ControllerState(
+        controller_id="c-def", controller_name="distillation",
+        environment="dev", tenant_id="test", deployment={"git_sha": "sha"},
+    )
+    store = ControllerStateStore(state_path)
+    store.save(state)
+    writer = DummyLoopWriter()
+
+    # Defense-in-depth: 221.5272s read overrun still admits returned batch and confirms cache,
+    # defers downstream processing + prune, and finishes at 221.5272s (< 300s).
+    res = run_controller_tick(
+        config=config, state=state, store=store, writer=writer, queue=queue,
+        monotonic=lambda: clock_state["now"],
+    )
+    assert res["status"] == "success"
+    assert res["tick_wall_seconds"] == pytest.approx(221.5272)
+    assert res["reconcile"]["enqueued"] == 1
+    assert res["reconcile"]["processed"] == 0
+    assert res["reconcile"]["tick_deadline_reached"] is True
+    assert res["reconcile"]["maintenance_deferred"] is True
+    assert sync_calls == []
+    assert prune_calls == 0
+    assert config.source_admission_cache.checked == {1: "fp-1"}
+    assert queue.metrics()["pending"] == 2
+    assert queue.metrics()["leased"] == 0
+    assert alive_path.exists()
+
+    # Real health transitions: consecutive hard failures stop refreshing the alive marker.
+    mode["behavior"] = "fail"
+    alive_path.write_text("stale-before-failures\nworking\n", encoding="utf-8")
+    with pytest.raises(DistillationControllerError) as err1:
+        run_controller_tick(
+            config=config, state=state, store=store, writer=writer, queue=queue,
+            monotonic=lambda: clock_state["now"],
+        )
+    assert err1.value.stage == "desired_read"
+    assert "not_working" in alive_path.read_text(encoding="utf-8")  # 1st failure < max(2)
+
+    alive_path.write_text("marker-frozen-on-2nd-failure\nnot_working\n", encoding="utf-8")
+    with pytest.raises(DistillationControllerError) as err2:
+        run_controller_tick(
+            config=config, state=state, store=store, writer=writer, queue=queue,
+            monotonic=lambda: clock_state["now"],
+        )
+    assert err2.value.stage == "desired_read"
+    # 2nd consecutive hard failure reaches max_consecutive_failed_ticks=2 -> marker NOT refreshed.
+    assert alive_path.read_text(encoding="utf-8").startswith("marker-frozen-on-2nd-failure")
+
+    # Genuine recovery tick processes the 2 queued jobs, runs prune, and refreshes alive marker.
+    mode["behavior"] = "ok"
+    recovered = run_controller_tick(
+        config=config, state=state, store=store, writer=writer, queue=queue,
+        monotonic=lambda: clock_state["now"],
+    )
+    assert recovered["status"] == "success"
+    assert recovered["reconcile"]["registry_synced"] == 2
+    assert prune_calls == 1
+    assert "working" in alive_path.read_text(encoding="utf-8")
+    assert not alive_path.read_text(encoding="utf-8").startswith("marker-frozen-on-2nd-failure")
+
+
+def test_tick_budgets_continuous_across_supported_intervals_and_health_windows(tmp_path) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: _tick_budgets must taper smoothly across
+    supported intervals (including 240 -> 241 at health=300) without any upward jump."""
+    from services.source_ingestion.distillation_controller import _tick_budgets
+
+    def make_cfg(health: int, interval: int) -> DistillationControllerConfig:
+        return DistillationControllerConfig(
+            database_url="postgresql://unused/test",
+            registry_url="http://mock-registry:8087",
+            interval_seconds=interval,
+            max_ticks=1,
+            state_path=tmp_path / "state.json",
+            alive_path=tmp_path / "alive",
+            job_queue_path=tmp_path / "queue.sqlite3",
+            seed_store_path=tmp_path / "seeds.jsonl",
+            evidence_store_path=tmp_path / "unused.jsonl",
+            source_dirs=[tmp_path],
+            health_max_age_seconds=health,
+        )
+
+    # Exact default budget and exact 240 -> 241 boundary with health=300.
+    assert _tick_budgets(make_cfg(300, 60)) == (210.0, 60.0)
+    w240, s240 = _tick_budgets(make_cfg(300, 240))
+    w241, s241 = _tick_budgets(make_cfg(300, 241))
+    assert (w240, s240) == (30.0, 10.5)
+    assert (w241, s241) == (29.0, pytest.approx(10.15))
+    assert w241 <= w240 and s241 <= s240
+    assert 241 + w241 <= 300.0
+
+    # Sweep across supported and over-window intervals for multiple health windows.
+    for health in (10, 30, 60, 120, 300, 600):
+        prev_whole = float("inf")
+        prev_source = float("inf")
+        for interval in range(1, health + 61):
+            whole, source = _tick_budgets(make_cfg(health, interval))
+            assert 1.0 <= source <= whole
+            assert whole <= prev_whole, f"discontinuity at health={health}, interval={interval}: {prev_whole} -> {whole}"
+            assert source <= prev_source, f"source jump at health={health}, interval={interval}: {prev_source} -> {source}"
+            if interval < health:
+                assert interval + whole <= health, f"interval+whole exceeded health at health={health}, interval={interval}"
+            prev_whole, prev_source = whole, source
+
+
+def test_controller_warm_tick_slow_downstream_319s_stays_within_health_window(
+    tmp_path, monkeypatch
+) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: reproduce Root 57 restored worker aa8311b5587a's
+    warm tick (0.105 s source read + 319.3 s unbounded downstream across 100 pending jobs)
+    and verify the shared whole-tick deadline keeps warm ticks inside the 300 s health window."""
+    from services.source_ingestion import distillation_controller as ctl
+    from services.source_ingestion.distillation_worker import RegistrySyncResult
+    from services.source_ingestion.hypothesis_card import ExtractionOutcome
+
+    clock_state = {"now": 20_000.0}
+
+    def clock() -> float:
+        return clock_state["now"]
+
+    config = DistillationControllerConfig(
+        database_url="postgresql://unused/test",
+        registry_url="http://mock-registry:8087",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "state.json",
+        alive_path=tmp_path / "alive",
+        job_queue_path=tmp_path / "queue.sqlite3",
+        seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[tmp_path],
+        health_max_age_seconds=300,
+    )
+    ctl._NORMAL_WORK_SEEN.clear()
+    ctl._HARD_FAILURES.clear()
+    queue = DistillationJobQueue(config.job_queue_path)
+    for idx in range(100):
+        queue.enqueue_source_record(
+            _normalized_source(f"warm-src-{idx:03d}", source_type="news", tenant_id="test"),
+        )
+
+    def warm_read(**kwargs):
+        clock_state["now"] += 0.105
+        kwargs["summary"].update(
+            source_read_partial=False,
+            source_read_deadline_reached=False,
+            source_scan_complete=True,
+            source_payloads_decoded=0,
+            source_read_seconds=0.105,
+            eligible_source_count=56_984,
+        )
+        return []
+
+    monkeypatch.setattr(ctl, "read_source_records_for_tenant", warm_read)
+
+    # Simulate aa8311b5587a tick 4: 7 abstentions (~10s each = 70s) + 90s timeout (= 160s),
+    # then a 2nd 90s timeout would overshoot 210s whole-tick budget (+ 91-job defer churn = 319s).
+    calls = {"n": 0}
+
+    class _WarmSlowExtractor:
+        call_deadline_seconds = 90.0
+
+        class ledger:  # noqa: N801
+            @staticmethod
+            def summary() -> dict[str, Any]:
+                return {}
+
+        def extract(self, source, *, digest="", reuse_answers=True):
+            calls["n"] += 1
+            if calls["n"] <= 7:
+                clock_state["now"] += 10.0
+                return ExtractionOutcome("no_hypothesis", detail="warm_abstained")
+            clock_state["now"] += 90.0
+            return ExtractionOutcome("unavailable", detail="timeout: OPENCLAW_RESPONSES_TIMEOUT")
+
+    orig_make_worker = ctl.make_distillation_worker
+
+    def make_worker(**kwargs):
+        kwargs["hypothesis_extractor"] = _WarmSlowExtractor()
+        kwargs["registry_sync"] = lambda req: RegistrySyncResult(
+            registry_id=f"reg-{req.source.source_id}", status="synced"
+        )
+        return orig_make_worker(**kwargs)
+
+    monkeypatch.setattr(ctl, "make_distillation_worker", make_worker)
+
+    state = ControllerState(
+        controller_id="c-warm", controller_name="strategy-distillation-controller",
+        environment="dev", tenant_id="test", deployment={"git_sha": "sha"},
+    )
+    store = ControllerStateStore(config.state_path)
+    store.save(state)
+    writer = DummyLoopWriter()
+
+    res = run_controller_tick(
+        config=config, state=state, store=store, writer=writer, queue=queue, monotonic=clock,
+    )
+    assert res["status"] == "success"
+    assert res["desired"]["source_read_seconds"] < 0.308
+    assert res["tick_wall_seconds"] < 210.0
+    assert res["tick_wall_seconds"] + config.interval_seconds < config.health_max_age_seconds
+    assert res["reconcile"]["skipped"] == 7
+    assert res["reconcile"]["extraction_retried"] == 1
+    assert res["reconcile"]["deferred"] == 1
+    assert res["reconcile"]["processed"] == 9  # Stopped immediately instead of 91-job defer churn
+    assert queue.metrics()["leased"] == 0
+    assert config.alive_path.exists()

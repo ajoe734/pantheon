@@ -820,3 +820,33 @@ def test_kill_during_the_upgrade_keeps_the_previous_partition_and_the_rerun_fini
     assert _read(tmp_path, "2330", "2026-11-13")[0]["traded_value"] is None  # previous complete partition
     done = bf.backfill(tmp_path, _state(), today=TODAY, apply=True)
     assert done["mismatches"] == [] and _read(tmp_path, "2330", "2026-11-13")[0]["traded_value"] == 15.0
+
+
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210: retained capture-stamped run files do not undo the restamp.
+def test_backfill_after_restamp_keeps_publication_times(tmp_path):
+    from scripts import restamp_daily_bars_available_time as rs
+    from scripts.test_restamp_daily_bars_available_time import (
+        collector_line, legacy_store, snapshot, stored, utc, write_run_file)
+
+    day = "2025-01-02"
+    old = collector_line("2330", day, 100.0)
+    store = legacy_store(tmp_path, [old])
+    write_run_file(tmp_path, [old])
+    write_run_file(tmp_path, [collector_line("2330", day, 100.0, capture="2026-11-20T01:00:00Z")], name="run-b",
+                   write_date="2026-11-20")
+    assert rs.restamp(tmp_path, date_from=day, date_to=day, apply=True)["rows_changed"] == 1
+    before = snapshot(tmp_path / "daily_bars")
+    report = bf.backfill(tmp_path, _state(), today=TODAY, apply=True)
+    assert report["days"][day]["written"] is False and report["days"][day]["capture_time_without_publication"] == 0
+    assert snapshot(tmp_path / "daily_bars") == before
+    assert stored(store, day)["2330.TWSE"]["available_time"] == utc(f"{day}T06:30:00Z")
+
+
+def test_backfill_counts_copies_without_a_publication_time(tmp_path):
+    from scripts.test_restamp_daily_bars_available_time import CAPTURE, collector_line, stored, utc, write_run_file
+
+    day = "2025-01-02"
+    write_run_file(tmp_path, [collector_line("2330", day, 100.0, publication=None)])
+    report = bf.backfill(tmp_path, _state(), today=TODAY, apply=True)
+    assert report["days"][day]["capture_time_without_publication"] == 1
+    assert stored(DailyBarsStore(tmp_path), day)["2330.TWSE"]["available_time"] == utc(CAPTURE)

@@ -117,20 +117,26 @@ def test_keyword_fallback_is_explicit_with_reason(client, query, reason):
 
 
 def test_slow_recall_returns_keyword_fallback_within_deadline(monkeypatch):
-    import time
-    monkeypatch.setenv("PANTHEON_MEMORY_HINDSIGHT_RECALL_TIMEOUT_SECONDS", "0.3")
+    import threading
+
+    monkeypatch.setenv("PANTHEON_MEMORY_HINDSIGHT_RECALL_TIMEOUT_SECONDS", "0.05")
     store = InstitutionalMemoryStore()
     store.create(inst(mid("a")))
+    release, recall_finished = threading.Event(), threading.Event()
 
     class Slow:
         def recall(self, bank, body):
-            time.sleep(2.0)
+            release.wait(10)  # hang guard only; the deadline must fire while this is still unset
+            recall_finished.set()
             return {"results": []}
 
     diagnostics = {}
-    started = time.monotonic()
-    retrieve_institutional(store, client=Slow(), query="q", tenant_id="default", diagnostics=diagnostics)
-    assert time.monotonic() - started < 0.3 + 1.0
+    try:
+        retrieve_institutional(store, client=Slow(), query="q", tenant_id="default", diagnostics=diagnostics)
+        # Event proof: the fallback was returned while the slow recall was still blocked.
+        assert not recall_finished.is_set()
+    finally:
+        release.set()
     assert diagnostics["retrieval_mode"] == "keyword_fallback"
     assert diagnostics["fallback_reason"] == "hindsight_recall_timeout"
 

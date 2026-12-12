@@ -265,7 +265,7 @@ def screened_member_history(artifact, market, decision_time):
     No aggregate position or mutable process cache enters a screen's exit rules.
     The final bar uses exactly the standalone candidate snapshot evaluator.
     """
-    from .candidate_pool import _market, evaluate_screened_views
+    from .candidate_pool import _market, replay_screened_views
     from .factor_rule import _parse_timestamp_utc
 
     _, symbols = _market(market)
@@ -276,12 +276,13 @@ def screened_member_history(artifact, market, decision_time):
     days = sorted(set(days) | {final_day})
     positions = {}
     views = {}
-    for day in days:
+
+    def roll_holdings(_day):
         for position in positions.values():
             if position.get("current_direction") in {"LONG", "SHORT"}:
                 position["holding_bars"] += 1
-        raw = evaluate_screened_views(
-            artifact, market, decision_time if day == final_day else day, positions=positions)
+
+    def record(_day, raw):
         for symbol, view in raw.items():
             prior = positions.get(symbol, {})
             target = _target_view(view)
@@ -293,6 +294,10 @@ def screened_member_history(artifact, market, decision_time):
                 "holding_bars": view.get("holding_bars", 0),
                 "strength": target["strength"],
             }
+
+    replay_screened_views(artifact, market,
+                          [decision_time if day == final_day else day for day in days],
+                          positions, before_day=roll_holdings, after_day=record)
     return views
 
 

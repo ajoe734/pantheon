@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import http.client
 import re
 import urllib.error
 from pathlib import Path
@@ -82,7 +83,9 @@ class FakeClient:
         self.timeout_workflow = timeout_workflow
         self.controller_sha = controller_sha
 
-    def list_runs(self, workflow: str, *, branch: str = "dev") -> list[dict[str, Any]]:
+    def list_runs(
+        self, workflow: str, *, branch: str = "dev", created: str | None = None,
+    ) -> list[dict[str, Any]]:
         dispatched = [item for item in self.dispatches if item[0] == workflow]
         if not dispatched:
             return []
@@ -115,8 +118,8 @@ class FakeClient:
         self.dispatch_refs.append((workflow, ref))
 
     def failed_job_names(self, run_id: int) -> list[str]:
-        assert run_id == 101
-        return ["Gate 1 - npm run test"]
+        assert run_id in {101, 202}
+        return ["Gate 1 - npm run test"] if run_id == 101 else ["strict health harness"]
 
     def get_ref(self, ref: str) -> str:
         assert ref == "heads/dev" or ref in {"dev", "task/candidate"}
@@ -731,6 +734,12 @@ def test_compensation_step_provides_every_var_the_script_requires() -> None:
     ]
     required_vars = re.findall(r"^\s*([A-Z][A-Z0-9_]*)\s*\\?\s*$", required_block, re.MULTILINE)
     assert "GCP_DEPLOY_PROJECT_ID" in required_vars
+    for lease_var in (
+        "PANTHEON_LEASE_CONTROLLER_SHA",
+        "PANTHEON_LEASE_CLI_SHA256",
+        "PANTHEON_LEASE_WRAPPER_SHA256",
+    ):
+        assert lease_var in required_vars
 
     # These are populated by the Actions runner itself for every step; a
     # workflow author never declares them explicitly.
@@ -1220,266 +1229,6 @@ def test_execution_path_cli_main_stale_pair_rejected(tmp_path: Path, monkeypatch
     ])
 
     assert exit_code == 1
-
-
-def test_validate_bootstrap_identity_accepts_valid_40_hex() -> None:
-    from scripts.cross_repo_release_controller import validate_bootstrap_identity
-
-    bff, fe = validate_bootstrap_identity(BACKEND_SHA, FRONTEND_SHA)
-    assert bff == BACKEND_SHA
-    assert fe == FRONTEND_SHA
-
-
-def test_validate_bootstrap_identity_rejects_malformed() -> None:
-    from scripts.cross_repo_release_controller import ControllerError, validate_bootstrap_identity
-
-    with pytest.raises(ControllerError, match="bootstrap predecessor backend SHA"):
-        validate_bootstrap_identity("not-a-sha", FRONTEND_SHA)
-
-    with pytest.raises(ControllerError, match="bootstrap predecessor frontend SHA"):
-        validate_bootstrap_identity(BACKEND_SHA, "short")
-
-
-def test_check_ancestor_commits_accepts_ancestors() -> None:
-    from scripts.cross_repo_release_controller import check_ancestor_commits
-
-    check_ancestor_commits(
-        BACKEND_SHA,
-        FRONTEND_SHA,
-        git_checker=lambda sha, ref, git_dir: True,
-    )
-
-
-def test_check_ancestor_commits_rejects_non_ancestor() -> None:
-    from scripts.cross_repo_release_controller import ControllerError, check_ancestor_commits
-
-    with pytest.raises(ControllerError, match="not an ancestor of refs/remotes/origin/dev"):
-        check_ancestor_commits(
-            BACKEND_SHA,
-            FRONTEND_SHA,
-            git_checker=lambda sha, ref, git_dir: sha != BACKEND_SHA,
-        )
-
-    with pytest.raises(ControllerError, match="not an ancestor of refs/remotes/origin/dev"):
-        check_ancestor_commits(
-            BACKEND_SHA,
-            FRONTEND_SHA,
-            git_checker=lambda sha, ref, git_dir: sha != FRONTEND_SHA,
-        )
-
-
-def test_check_empty_host_prerequisite_accepts_empty_host() -> None:
-    from scripts.cross_repo_release_controller import check_empty_host_prerequisite
-
-    check_empty_host_prerequisite(
-        "https://app.dev.mvl-cap.tw",
-        fetch_fn=lambda url: (_ for _ in ()).throw(
-            urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-        ),
-    )
-
-
-def test_check_empty_host_prerequisite_rejects_existing_manifest() -> None:
-    from scripts.cross_repo_release_controller import ControllerError, check_empty_host_prerequisite
-
-    with pytest.raises(ControllerError, match="repeated bootstrap is rejected"):
-        check_empty_host_prerequisite(
-            "https://app.dev.mvl-cap.tw",
-            fetch_fn=lambda url: {"schemaVersion": 1, "commit": FRONTEND_SHA},
-        )
-
-
-@pytest.mark.parametrize("status", [401, 403, 500, 502, 503])
-def test_check_empty_host_prerequisite_rejects_non_404_http_status(status: int) -> None:
-    from scripts.cross_repo_release_controller import check_empty_host_prerequisite
-
-    def fail(url: str) -> dict[str, Any]:
-        raise urllib.error.HTTPError(url, status, "failure", {}, None)
-
-    with pytest.raises(ControllerError, match=f"returned HTTP {status}"):
-        check_empty_host_prerequisite("https://app.dev.mvl-cap.tw", fetch_fn=fail)
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [TimeoutError("timed out"), ValueError("malformed JSON"), OSError("TLS failure")],
-)
-def test_check_empty_host_prerequisite_rejects_transport_or_parse_failure(
-    failure: Exception,
-) -> None:
-    from scripts.cross_repo_release_controller import check_empty_host_prerequisite
-
-    with pytest.raises(ControllerError, match="failed closed"):
-        check_empty_host_prerequisite(
-            "https://app.dev.mvl-cap.tw",
-            fetch_fn=lambda url: (_ for _ in ()).throw(failure),
-        )
-
-
-def test_check_empty_host_prerequisite_rejects_malformed_json() -> None:
-    from scripts.cross_repo_release_controller import check_empty_host_prerequisite
-
-    with pytest.raises(ControllerError, match="could not be verified"):
-        check_empty_host_prerequisite(
-            "https://app.dev.mvl-cap.tw",
-            fetch_fn=lambda url: json.loads("not valid json"),
-        )
-
-
-def test_check_empty_host_prerequisite_rejects_ssl_and_network_failures() -> None:
-    import ssl
-    from scripts.cross_repo_release_controller import check_empty_host_prerequisite
-
-    for err in [
-        ssl.SSLError("certificate verify failed"),
-        urllib.error.URLError("Connection refused"),
-        TimeoutError("connection timed out"),
-    ]:
-        with pytest.raises(ControllerError, match="could not be verified"):
-            check_empty_host_prerequisite(
-                "https://app.dev.mvl-cap.tw",
-                fetch_fn=lambda url, e=err: (_ for _ in ()).throw(e),
-            )
-
-
-@pytest.mark.parametrize(
-    "bad_url",
-    ["", "ftp://app.dev.example.test", "not-a-url", "file:///tmp/deployment.json"],
-)
-def test_check_empty_host_prerequisite_rejects_invalid_url(bad_url: str) -> None:
-    from scripts.cross_repo_release_controller import check_empty_host_prerequisite
-
-    with pytest.raises(ControllerError, match="invalid fe_base_url"):
-        check_empty_host_prerequisite(bad_url)
-
-
-def test_check_empty_host_prerequisite_rejects_non_dict_manifest() -> None:
-    from scripts.cross_repo_release_controller import check_empty_host_prerequisite
-
-    for non_dict in [None, [], "raw string"]:
-        with pytest.raises(ControllerError, match="repeated bootstrap is rejected"):
-            check_empty_host_prerequisite(
-                "https://app.dev.mvl-cap.tw",
-                fetch_fn=lambda url, val=non_dict: val,  # type: ignore[return-value]
-            )
-
-
-def test_verify_bootstrap_served_identity_accepts_valid_pair() -> None:
-    from scripts.cross_repo_release_controller import verify_bootstrap_served_identity
-
-    def fake_fetch(url: str) -> dict[str, Any]:
-        if url.endswith("/bff/version"):
-            return {"source_commit_sha": BACKEND_SHA}
-        if url.endswith("/deployment.json"):
-            return {
-                "schemaVersion": 1,
-                "frontendSha": FRONTEND_SHA,
-                "bffCommit": BACKEND_SHA,
-                "profile": "read-only",
-                "buildMode": {
-                    "VITE_BFF_MODE": "live",
-                    "VITE_BFF_FALLBACK": "strict",
-                    "VITE_BFF_REAL_WRITES": False,
-                    "VITE_BFF_ALLOW_DEV_STUB_WRITES": False,
-                },
-            }
-        return {}
-
-    result = verify_bootstrap_served_identity(
-        bff_base_url="https://pantheon-dev-deploy-bff.test",
-        fe_base_url="https://pantheon-dev-deploy-fe.test",
-        expected_backend_sha=BACKEND_SHA,
-        expected_frontend_sha=FRONTEND_SHA,
-        fetch_fn=fake_fetch,
-    )
-    assert result["status"] == "verified"
-    assert result["observed_bff_sha"] == BACKEND_SHA
-    assert result["observed_fe_sha"] == FRONTEND_SHA
-
-
-def test_verify_bootstrap_served_identity_rejects_mismatched_bff() -> None:
-    from scripts.cross_repo_release_controller import ControllerError, verify_bootstrap_served_identity
-
-    def fake_fetch(url: str) -> dict[str, Any]:
-        if url.endswith("/bff/version"):
-            return {"source_commit_sha": "1" * 40}
-        return {"frontendSha": FRONTEND_SHA, "profile": "read-only"}
-
-    with pytest.raises(ControllerError, match="bootstrap served identity mismatch fails closed: BFF served"):
-        verify_bootstrap_served_identity(
-            bff_base_url="https://pantheon-dev-deploy-bff.test",
-            fe_base_url="https://pantheon-dev-deploy-fe.test",
-            expected_backend_sha=BACKEND_SHA,
-            expected_frontend_sha=FRONTEND_SHA,
-            fetch_fn=fake_fetch,
-        )
-
-
-def test_verify_bootstrap_served_identity_rejects_mismatched_fe() -> None:
-    from scripts.cross_repo_release_controller import ControllerError, verify_bootstrap_served_identity
-
-    def fake_fetch(url: str) -> dict[str, Any]:
-        if url.endswith("/bff/version"):
-            return {"source_commit_sha": BACKEND_SHA}
-        if url.endswith("/deployment.json"):
-            return {
-                "frontendSha": "2" * 40,
-                "bffCommit": BACKEND_SHA,
-                "profile": "read-only",
-            }
-        return {}
-
-    with pytest.raises(ControllerError, match="bootstrap served identity mismatch fails closed: FE served"):
-        verify_bootstrap_served_identity(
-            bff_base_url="https://pantheon-dev-deploy-bff.test",
-            fe_base_url="https://pantheon-dev-deploy-fe.test",
-            expected_backend_sha=BACKEND_SHA,
-            expected_frontend_sha=FRONTEND_SHA,
-            fetch_fn=fake_fetch,
-        )
-
-
-def test_verify_bootstrap_served_identity_rejects_non_read_only_profile() -> None:
-    from scripts.cross_repo_release_controller import ControllerError, verify_bootstrap_served_identity
-
-    def fake_fetch(url: str) -> dict[str, Any]:
-        if url.endswith("/bff/version"):
-            return {"source_commit_sha": BACKEND_SHA}
-        if url.endswith("/deployment.json"):
-            return {
-                "frontendSha": FRONTEND_SHA,
-                "bffCommit": BACKEND_SHA,
-                "profile": "operator-live",
-            }
-        return {}
-
-    with pytest.raises(ControllerError, match="must be in read-only profile"):
-        verify_bootstrap_served_identity(
-            bff_base_url="https://pantheon-dev-deploy-bff.test",
-            fe_base_url="https://pantheon-dev-deploy-fe.test",
-            expected_backend_sha=BACKEND_SHA,
-            expected_frontend_sha=FRONTEND_SHA,
-            fetch_fn=fake_fetch,
-        )
-
-
-def test_admit_bootstrap_predecessor_success() -> None:
-    from scripts.cross_repo_release_controller import admit_bootstrap_predecessor
-
-    res = admit_bootstrap_predecessor(
-        backend_sha=BACKEND_SHA,
-        frontend_sha=FRONTEND_SHA,
-        fe_base_url="https://app.dev.mvl-cap.tw",
-        fetch_fn=lambda url: (_ for _ in ()).throw(
-            urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-        ),
-        git_checker=lambda sha, ref, git_dir: True,
-        compat_checker=lambda bff, fe: True,
-    )
-    assert res["bootstrap_admission_status"] == "admitted"
-    assert res["predecessor_backend_sha"] == BACKEND_SHA
-    assert res["predecessor_frontend_sha"] == FRONTEND_SHA
-    assert res["candidate"]["profile"] == "read-only"
 
 
 def test_coordinate_release_with_predecessor_fe_sha_exact_readback() -> None:
@@ -2014,6 +1763,150 @@ class _R:
         return False
 
 
+def _incident_run() -> dict[str, Any]:
+    evidence = ROOT / "docs/deployment/evidence/DEV-RELEASE-CTRL-INCOMPLETE-READ-20261202/evidence.json"
+    return json.loads(evidence.read_text())["fixture"]["run"]
+
+
+@pytest.mark.parametrize("error_type", [http.client.IncompleteRead, http.client.BadStatusLine])
+def test_response_read_transient_get_recovers(monkeypatch, error_type) -> None:
+    row = _incident_run()
+    sleeps: list[float] = []
+    calls: list[Any] = []
+    closed: list[Any] = []
+
+    class Response(_R):
+        def read(self):
+            if len(calls) == 1:
+                raise error_type(b"truncated GitHub response")
+            return json.dumps({"workflow_runs": [row]}).encode()
+
+        def __exit__(self, *args):
+            closed.append(args[0])
+            return False
+
+    def transport(request, timeout):
+        calls.append(request)
+        return Response(b"")
+
+    monkeypatch.setattr(_ctl.urllib.request, "urlopen", transport)
+    path = f"/repos/ajoe734/execute-plans/actions/workflows/{GATE_WORKFLOW}/runs"
+    assert _gh(sleeps).request("GET", path) == {"workflow_runs": [row]}
+    assert len(calls) == len(closed) == 2
+    assert closed == [error_type, None]
+    assert sleeps == [0.5]
+
+
+@pytest.mark.parametrize("method,attempts,delays", [
+    ("GET", 4, [0.5, 1.0, 2.0]), ("POST", 1, []),
+])
+def test_response_read_incomplete_exhaustion(monkeypatch, method, attempts, delays) -> None:
+    sleeps: list[float] = []
+    calls: list[Any] = []
+
+    class Response(_R):
+        def read(self):
+            raise http.client.IncompleteRead(b"x" * 65536, 1168521)
+
+    def transport(request, timeout):
+        calls.append(request)
+        return Response(b"")
+
+    monkeypatch.setattr(_ctl.urllib.request, "urlopen", transport)
+    suffix = "runs" if method == "GET" else "dispatches"
+    path = f"/repos/ajoe734/execute-plans/actions/workflows/{GATE_WORKFLOW}/{suffix}"
+    with pytest.raises(ControllerError) as caught:
+        _gh(sleeps).request(method, path, {"ref": "dev"} if method == "POST" else None)
+    assert f"{method} {path}" in str(caught.value)
+    assert "IncompleteRead" in str(caught.value)
+    assert isinstance(caught.value.__cause__, http.client.IncompleteRead)
+    assert len(calls) == attempts == (_ctl.GET_RETRY_MAX_ATTEMPTS if method == "GET" else 1)
+    assert sleeps == delays
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_bounded_dispatch_listing_matches_real_incident_row(monkeypatch, capsys, duplicate) -> None:
+    row = _incident_run()
+    other = {**row, "id": row["id"] + 1, "display_title": "Release candidate " + "f" * 64}
+    old = {**row, "id": row["id"] - 1}
+    duplicate_row = {**row, "id": row["id"] + 2}
+    dispatched: list[Any] = []
+    queries: list[Any] = []
+    sleeps: list[float] = []
+    gets: list[int] = []
+    before = _ctl.datetime.now(_ctl.UTC)
+
+    def transport(request, timeout):
+        url = _ctl.urllib.parse.urlsplit(request.full_url)
+        if request.get_method() == "POST":
+            assert url.path.endswith(f"/{GATE_WORKFLOW}/dispatches")
+            dispatched.append(json.loads(request.data))
+            return _R(b"")
+        if url.path.endswith(f"/{GATE_WORKFLOW}/runs"):
+            queries.append(_ctl.urllib.parse.parse_qs(url.query))
+            rows = [old]
+            if dispatched:
+                # Both new rows have the real incident's same created_at minute;
+                # title and the baseline ID set must still select the exact run.
+                rows += [other, row]
+                if duplicate:
+                    rows.append(duplicate_row)
+            return _R(json.dumps({"total_count": len(rows), "workflow_runs": rows}).encode())
+        assert url.path.endswith(f"/actions/runs/{row['id']}")
+        gets.append(row["id"])
+        return _R(json.dumps({**row, "status": "completed", "conclusion": "success"}).encode())
+
+    monkeypatch.setattr(_ctl.urllib.request, "urlopen", transport)
+    client = _ctl.GitHubClient(
+        api_url="https://api.test", token="t", repository="ajoe734/execute-plans",
+        sleep=sleeps.append,
+    )
+    expected = _ctl.ExpectedRun(GATE_WORKFLOW, row["display_title"], row["head_sha"])
+    inputs = {"fe_sha": row["head_sha"], "release_candidate_id": row["display_title"].split()[-1]}
+    kwargs = dict(expected=expected, inputs=inputs, timeout_seconds=60, poll_seconds=0)
+    if duplicate:
+        with pytest.raises(ControllerError, match="multiple candidate runs"):
+            _ctl.dispatch_and_wait(client, **kwargs)
+        assert gets == []
+    else:
+        result = _ctl.dispatch_and_wait(client, **kwargs)
+        assert result["id"] == row["id"]
+        assert gets == [row["id"]]
+    assert dispatched == [{"ref": "dev", "inputs": inputs}]
+    assert len(queries) == 2 and queries[0] == queries[1]
+    assert queries[0]["branch"] == ["dev"]
+    assert queries[0]["event"] == ["workflow_dispatch"]
+    assert queries[0]["per_page"] == ["100"]
+    bound = queries[0]["created"][0]
+    assert bound.startswith(">=")
+    lower = _ctl.datetime.fromisoformat(bound[2:].replace("Z", "+00:00"))
+    # iso_z rounds to whole seconds; allow that rounding without loosening
+    # the controller's fixed two-minute lookback.
+    assert 119 <= (before - lower).total_seconds() <= 121
+    assert "created=%3E%3D" in capsys.readouterr().err
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("error_type", [http.client.IncompleteRead, http.client.BadStatusLine])
+def test_fetch_response_read_uses_shared_transient_errors(monkeypatch, error_type) -> None:
+    calls: list[Any] = []
+    sleeps: list[float] = []
+
+    class Response(_R):
+        def read(self):
+            if len(calls) == 1:
+                raise error_type(b"truncated")
+            return b'{"ok": true}'
+
+    def transport(request, timeout):
+        calls.append(request)
+        return Response(b"")
+
+    monkeypatch.setattr(_ctl.urllib.request, "urlopen", transport)
+    assert _ctl.fetch_url_json("https://host.test/identity", sleep=sleeps.append) == {"ok": True}
+    assert len(calls) == 2 and sleeps == [1.0]
+
+
 def _urlopen(monkeypatch, outcomes):
     calls: list[Any] = []
 
@@ -2251,6 +2144,142 @@ def test_staging_target_unchanged_frontend_gate_failure_rejects(tmp_path: Path) 
         )
 
     assert [workflow for workflow, _ in client.dispatches] == [GATE_WORKFLOW]
+
+
+# --- Dev: operator-live profile and a pre-switch frontend deploy failure keep the backend
+
+
+def _profile_fetch(profile: str, *, served_fe: str = FRONTEND_SHA, pair: str = PREV_PAIR_ID,
+                   backend: str = BACKEND_SHA):
+    def fetch(url: str) -> dict[str, Any]:
+        if "version" in url:
+            return {"source_commit_sha": backend}
+        return {"frontendSha": served_fe, "bffCommit": PREV_BFF_SHA, "pairId": pair, "profile": profile}
+
+    return fetch
+
+
+@pytest.mark.parametrize("profile", ["read-only", "operator-live"])
+def test_unchanged_frontend_gate_failure_keeps_backend_under_either_profile(
+    tmp_path: Path, profile: str
+) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = FakeClient(gate_conclusion="failure")
+    evidence = _coordinate(
+        client,
+        fetch_fn=_profile_fetch(profile),
+        predecessor_fe_sha=FRONTEND_SHA,
+        predecessor_bff_sha=PREV_BFF_SHA,
+        candidate_profile=profile,
+        compatibility_manifest_path=path,
+        compatibility_manifest_sha256=digest,
+    )
+    assert evidence["outcome"] == "deployed_not_accepted"
+    assert [w for w, _ in client.dispatches] == [GATE_WORKFLOW]
+
+
+def test_replay_root_47410287609_operator_live_predeploy_failure_keeps_backend(tmp_path: Path) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = FakeClient(deploy_conclusion="failure")
+    evidence = _coordinate(
+        client,
+        fetch_fn=_profile_fetch("operator-live"),
+        predecessor_fe_sha=FRONTEND_SHA,
+        predecessor_bff_sha=PREV_BFF_SHA,
+        candidate_profile="operator-live",
+        compatibility_manifest_path=path,
+        compatibility_manifest_sha256=digest,
+    )
+    assert evidence["outcome"] == "deployed_not_accepted"
+    assert [w for w, _ in client.dispatches] == [GATE_WORKFLOW, DEPLOY_WORKFLOW]
+    acceptance = evidence["acceptance"]
+    assert acceptance["accepted"] is False and acceptance["deployed"] is True
+    assert acceptance["frontend_deploy_run_id"] == "202"
+    assert acceptance["failed_frontend_deploy_jobs"] == ["strict health harness"]
+    assert evidence["frontend_deploy"]["conclusion"] == "failure"
+    assert evidence["served_verification"]["observed_fe_sha"] == FRONTEND_SHA
+
+
+def test_profile_change_is_still_rejected(tmp_path: Path) -> None:
+    path, digest = _manifest_file(tmp_path)
+    for failing in ({"gate_conclusion": "failure"}, {"deploy_conclusion": "failure"}):
+        client = FakeClient(**failing)
+        with pytest.raises(ControllerError, match="not tolerated: served frontend profile"):
+            _coordinate(
+                client,
+                fetch_fn=_profile_fetch("read-only"),
+                predecessor_fe_sha=FRONTEND_SHA,
+                predecessor_bff_sha=PREV_BFF_SHA,
+                candidate_profile="operator-live",
+                compatibility_manifest_path=path,
+                compatibility_manifest_sha256=digest,
+            )
+
+
+@pytest.mark.parametrize("case", ["fe_moved", "pair_moved", "backend_not_candidate"])
+def test_failed_deploy_with_moved_served_state_is_rejected(tmp_path: Path, case: str) -> None:
+    path, digest = _manifest_file(tmp_path)
+    state = {"deployed": False}
+    base = _profile_fetch("operator-live")
+
+    def fetch(url: str) -> dict[str, Any]:
+        if not state["deployed"]:
+            return base(url)
+        if case == "fe_moved":
+            return _profile_fetch("operator-live", served_fe="3" * 40)(url)
+        if case == "pair_moved":
+            return _profile_fetch("operator-live", pair="other-pair-identity-99999")(url)
+        return _profile_fetch("operator-live", backend="4" * 40)(url)
+
+    client = FakeClient(deploy_conclusion="failure")
+    orig = client.dispatch
+
+    def dispatch(workflow: str, inputs: dict[str, str], *, ref: str = "dev") -> None:
+        orig(workflow, inputs, ref=ref)
+        if workflow == DEPLOY_WORKFLOW:
+            state["deployed"] = True
+
+    client.dispatch = dispatch  # type: ignore[method-assign]
+    with pytest.raises(ControllerError, match="concluded failure"):
+        _coordinate(
+            client,
+            fetch_fn=fetch,
+            predecessor_fe_sha=FRONTEND_SHA,
+            predecessor_bff_sha=PREV_BFF_SHA,
+            candidate_profile="operator-live",
+            compatibility_manifest_path=path,
+            compatibility_manifest_sha256=digest,
+        )
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_non_dev_failed_frontend_deploy_still_rejects(tmp_path: Path, environment: str) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = FakeClient(deploy_conclusion="failure")
+    with pytest.raises(ControllerError, match="concluded failure"):
+        _coordinate(
+            client,
+            fetch_fn=_profile_fetch("read-only"),
+            predecessor_fe_sha=FRONTEND_SHA,
+            predecessor_bff_sha=PREV_BFF_SHA,
+            environment=environment,
+            compatibility_manifest_path=path,
+            compatibility_manifest_sha256=digest,
+        )
+
+
+def test_changed_frontend_failed_deploy_still_rejects(tmp_path: Path) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = FakeClient(deploy_conclusion="failure")
+    with pytest.raises(ControllerError, match="concluded failure"):
+        _coordinate(
+            client,
+            fetch_fn=_profile_fetch("read-only", served_fe=PREV_FRONTEND_SHA),
+            predecessor_fe_sha=PREV_FRONTEND_SHA,
+            predecessor_bff_sha=PREV_BFF_SHA,
+            compatibility_manifest_path=path,
+            compatibility_manifest_sha256=digest,
+        )
 
 
 def test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe() -> None:

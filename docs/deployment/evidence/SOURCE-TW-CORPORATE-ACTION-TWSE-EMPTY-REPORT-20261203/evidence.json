@@ -1,0 +1,110 @@
+{
+  "task_id": "SOURCE-TW-CORPORATE-ACTION-TWSE-EMPTY-REPORT-20261203",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "recorded_at": "2026-12-03T13:10:07.848652+00:00",
+  "scope": "Collector-only source repair; no collector-host or hosted access, installation, activation or deployment.",
+  "root_cause": "TWTAUU returns the official stat-only no-matching-data answer for an empty window; corporate_action_table previously required stat=OK. Deterministic history run IDs also overwrote an existing partial bundle on retry.",
+  "official_capture": {
+    "path": "twse-reduction-empty-20260214-20260516.json",
+    "url": "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU?response=json&startDate=20260214&endDate=20260516",
+    "status": 200,
+    "sha256": "2bc084ac1baf83d0dcbfd05912fa194882fa4364bf03d32dfbf56a0bcd3f9098",
+    "fetched_at": "2026-12-03T13:04:22.998395+00:00"
+  },
+  "official_capture_bytes": 51,
+  "implementation": [
+    "Move existing _payload_confirms_no_data unchanged to real_parsers and import it in spiders; corporate-action parsing restricts it to the exact recorded TWSE stat.",
+    "Accept the stat-only answer as no rows. When a table is present, validate shape, columns, count and absence of contradictory rows/nested tables; reject all other non-OK statuses. TPEx remains unchanged.",
+    "Apply common table handling to four TWSE corporate-action reports, current previews and par-announcement search. Missing par letters still fail closed when an unresolved event needs them.",
+    "If a window run ID exists under any run date, use a unique -resume- suffix for the new bundle. Keep the earlier partial bytes; no retry loop or resume ledger."
+  ],
+  "acceptance": [
+    {
+      "requirement": 1,
+      "proof": "Official unmodified 51-byte capture pinned in provenance; stat-only parser tests plus window-six integration preserve response hash and complete without TWSE reduction actions."
+    },
+    {
+      "requirement": 2,
+      "proof": "Parameterized rejection tests cover unrelated/near-match statuses, contradictory rows, malformed data, changed columns, nonzero count, nested data, and unknown stat-only shape."
+    },
+    {
+      "requirement": 3,
+      "proof": "Parameterized parser test covers etf/par/reduction/dividend; announcement search accepts no-data and still rejects rows/changed columns. Daily test covers preview no-data. Existing TPEx tests pass."
+    },
+    {
+      "requirement": 4,
+      "proof": "Actual daily default date range 2026-11-20..2026-11-26, mixed TWSE empty answers and empty TPEx tables: complete, no reason, 11 captures with raw bytes/hash, zero actions."
+    },
+    {
+      "requirement": 5,
+      "proof": "Real CollectorRunner first writes parse_failed window 2026-02-14..2026-05-16, then resumes on same day and next day (parameterized); new bundle complete and all original files compared byte-for-byte unchanged."
+    },
+    {
+      "requirement": 6,
+      "proof": "No extra request or writer; budget and cleanup below and README."
+    },
+    {
+      "requirement": 7,
+      "proof": "Attached to existing raw governed daily prices register row. cb4f6795 must obtain operator approval before reinstall, then resume at 2026-02-14; daily timer remains disabled until history completes."
+    }
+  ],
+  "validation": [
+    {
+      "command": "PYTHONPATH=deploy/collector timeout 180s /tmp/source-twse-empty-venv/bin/python -m pytest -q deploy/collector/tests",
+      "exit_code": 0,
+      "result": "424 passed, 6 skipped in 43.87s",
+      "network": "collector autouse socket guard forbids network"
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector timeout 120s /tmp/source-twse-empty-venv/bin/python -m pytest -q deploy/collector/tests/test_tw_corporate_action_reports.py",
+      "exit_code": 0,
+      "result": "61 passed in 9.55s"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "offline_metrics": {
+    "empty_daily": {
+      "requests": 11,
+      "response_bytes": 4786,
+      "captures": 11,
+      "actions": 0
+    },
+    "window_six": {
+      "requests": 43,
+      "response_bytes": 893739,
+      "captures": 43,
+      "actions": 468,
+      "range": [
+        "2026-02-14",
+        "2026-05-16"
+      ],
+      "note": "Recorded tables sliced to window; official no-data reduction body unchanged; existing synthetic offline detail/archive fixtures, not hosted evidence."
+    }
+  },
+  "runtime_budget": {
+    "cadence": "Existing proposed daily timer: once/day at 10:45 UTC / 18:45 Asia/Taipei, seven-day lookback; remains disabled pending history completion. No timer change.",
+    "requests": "11 base requests plus existing conditional detail/archive fetches; previous measured non-stat-only seven-day windows: 11–31 requests (median 13, p95 22), 7141–110904 response bytes (median 16835, p95 80617). This explicit-empty scenario: 11 requests / 4786 B. No additional requests.",
+    "caps": "1024 requests, 64 MiB response bytes, 8 MiB/response, 12000 action rows, 400 ETF archive pages; one connection and >=5 s venue spacing unchanged.",
+    "size_count_growth": "One daily collector bundle/day, <=90 daily bundles retained; existing hosted SQLite estimate ~33 KiB/day and JSONL ~0.94 MiB/day before pruning. Manual resumed window adds one bounded bundle per explicitly authorized attempt, no automatic retry.",
+    "cleanup": "Existing collector 90-day pruner; hosted raw cache 128 MiB / 120 bundles / 90 days; hosted JSONL 128 MiB / 4096 files / 90 days; SQLite 128 MiB / 100000 revisions unchanged.",
+    "registration": "Existing docs/operations/storage-manifest.json entries: Official Taiwan corporate-action collector bundles; Corporate-action hosted raw cache and JSONL run files. No new writer."
+  },
+  "environment_notes": [
+    "System python lacks pytest; used isolated /tmp/source-twse-empty-venv. Initial complete suite had 423 passed / 6 skipped / 1 failure because jsonschema was absent in that new environment; installed jsonschema and the complete suite passed. Runtime httpx==0.28.1 and lxml==5.3.0 pins used for final run."
+  ],
+  "residual_findings": [
+    {
+      "class": "RC3 existing collector bundle/index aggregate-cap residual",
+      "disposition": "Already recorded in existing storage-manifest entry and owning storage work package; unchanged by this repair. No new aggregate bundle/index byte cap is claimed."
+    }
+  ],
+  "handoff": {
+    "review": "Claude independent exact-head review required before supervisor integration; no owner approval or done transition performed.",
+    "operations": "cb4f6795 asks operator again before reinstall; resume history from window 6; retain original partial bundle; daily timer stays disabled until history completes.",
+    "delivery_claim": "Source and offline validation only; no deployed or accepted claim."
+  }
+}

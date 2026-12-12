@@ -1,0 +1,64 @@
+{
+  "task_id": "PAPER-SUMMARY-POSITIONS-FROM-LEDGER-20261211",
+  "kind": "functional (no hosted access; hosted acceptance is the operator task)",
+  "status": "implemented_not_hosted_verified",
+  "design": {
+    "positions": "runtime_summary._rebuild_positions takes quantity, average_price (average_entry_price), costs, gross_realized_pnl (row realized_pnl), realized_pnl (row realized_pnl - costs), symbol, instrument_id, kind, multiplier, contract_month from ledger_book.account_facts.positions; marks, decision_id, reason_code, currency, broker_id, stock-future margin_reserved are joined by the same key as before (symbol for cash share, instrument_id for stock future). Row keys and order unchanged.",
+    "ownership": "A stored book is used. Step 1 (_store_ledger_book / binding replacement) already drops a book that is not proven the same account, so a kept book stays in use between a replacement and the first book of the new binding.",
+    "superseded": "A stored book is not used when another summary of the same tenant stores a book whose binding_lineage contains this book binding_id and has a higher revision or later event_time (_book_supersedes). That summary falls back to the no-book recompute path and its recompute lineage; it is rebuilt (and persisted) when the newer book is stored (_rebuild_superseded_books).",
+    "unavailable": "Only a refusal newer than the book (reason = refusal code) or account_facts.positions null (reason = account_facts.unavailable_reason). Book age never withholds.",
+    "lineage": "paper_account_lineage_binding_ids = book binding_lineage when not null; not removed by a failed history read; superseded/no-book summaries keep the recompute lineage.",
+    "unchanged": "_positions_by_symbol, _cost_by_symbol and the recovery/retry run unchanged for trading_performance._extract_fill_ledger_realized_pnl and pool_risk_snapshot. No new key, module, job, writer, table or file."
+  },
+  "tests": {
+    "services/telemetry/test_runtime_summary_positions_from_ledger.py": "16 tests: row mapping with the hosted 2330.TW row and joins; stock future row; closed-segment row 2317 ledger 112.5 vs recompute -531.0 shows 112.5; history failure / other history code / corporate-action order error / fill_event_gap each leave the book (and are still withheld without a book); recompute keys untouched; refusal / null positions / same-revision book / age; kept book between replacement and first book; replacement with lineage proof; superseded book A (binding rb) in rt-old and book B (rb, rb2) in rt-new, both arrival orders, only rt-new shows B; other tenant / other account do not supersede; lineage kept after a failed history read; no-book summary as today; 60 re-sends leave positions (same object), position_count, status, lineage unchanged; expression_inputs._book_from_summary returns book quantities after a history read failure.",
+    "acceptance/test_paper_ledger_published_positions.py": "20 pass: probe judges gross_realized_pnl, realized_pnl, positions_status, lineage; realized_pnl_reported_not_judged removed; summary rows now built by the real store instead of a hand-written row.",
+    "regression_runs": "services/telemetry (excluding test_lineage_write_path, which needs a fastapi full-stack fixture not present in this worker): 770 passed, 3 skipped; lean_runtime test_expression_inputs and test_paper_ledger_published_book: 44 passed, 1 skipped."
+  },
+  "changed_existing_assertions": [
+    {
+      "test": "test_runtime_summary_ledger_book.StoreRules.test_book_is_stored_while_the_paper_account_recovery_error_is_set_and_survives_restart",
+      "was": "positions_status == unavailable while _paper_account_recovery_error is set",
+      "now": "positions available from the book (quantity 10.0), no positions_status",
+      "why": "Acceptance 4: a history read failure no longer withholds a current book. That assertion documented step 1 ('nothing reads the book yet')."
+    },
+    {
+      "test": "test_runtime_summary_ledger_book.NothingReadsTheBookYet (renamed OnlyBookSourcedKeysDependOnTheBook)",
+      "was": "whole summary equal with and without the published book",
+      "now": "every key outside positions, position_count, positions_by_underlying, positions_status, positions_unavailable_*, paper_account_lineage_binding_ids is equal; positions equal the book quantity",
+      "why": "Acceptance 1/9: only the book-sourced keys may change."
+    },
+    {
+      "test": "acceptance/test_paper_ledger_published_positions: test_realized_pnl_is_reported_and_never_judged",
+      "was": "a wrong realized_pnl still exits 0",
+      "now": "replaced by test_realized_pnl_is_judged_per_row_against_the_book (wrong value exits 1, 5e-7 is within tolerance)",
+      "why": "Acceptance 12."
+    }
+  ],
+  "bff_readers_lineage": {
+    "method": "trading_performance.record_lineage_binding_ids and personas._pm12_record_lineage_binding_ids / _pm12_lineage_normalized_records run on records shaped like hosted accounts",
+    "one_id_lineage (rt-persona-paper-9a93b9d77c9fb6cbafb8, never recovered)": "today: key absent -> empty set, normalization keeps record binding_id. now: {rb} -> both readers return {rb}; _pm12_lineage_normalized_records drops the record binding_id so order facts of the lineage count (a one-id lineage admits only that binding, so facts of the record binding give the same result); trading_performance observation filter admits observations of the record binding as before.",
+    "three_and_four_id_lineages": "identical to today (book lineage equals summary lineage on hosted 2026-12-11 for the 3 persona accounts)."
+  },
+  "cost": {
+    "supersede_check_per_event_at_169_summaries": "one pass over self._summaries, one _book_supersedes comparison per other summary (168 at 169 summaries, no nested scan); asserted structurally by test_supersede_check_cost_at_169_summaries (no wall-clock assertion). Earlier measured about 35 microseconds per check. Run only when a position rebuild runs; the cross-summary rebuild runs only when a book revision or refusal changes.",
+    "rebuild": "12 microseconds per summary rebuild.",
+    "summary_bytes": "hosted-shaped persona summary 3365 bytes with the step-1 ledger_book (727 bytes, already stored); positions payload 431 bytes from the book vs 423 from the recompute (+8 bytes per open row); the unrecovered account gains a one-id lineage list (about 30 bytes). No other key.",
+    "writes_per_day": "unchanged: a re-sent book with the same revision still changes only the keys every heartbeat changes today (projection_updated_at, last_event_at, ledger_book.event_time) and positions stay the same object, so no extra journal fields. A rebuild happens only when the stored revision/refusal/binding changes, when marks change as today, or on the existing triggers.",
+    "no_new": "job, writer, table or file",
+    "runtime_summaries_json_bytes_169_summary_sample": {
+      "sample": "169 summaries: 4 persona summaries with a 3-id lineage book + 165 old summaries without a book, each with one position",
+      "before_bytes": 38072,
+      "after_bytes": 38292,
+      "delta_bytes": 220,
+      "note": "delta is the paper_account_lineage_binding_ids list the 4 book summaries now carry (55 bytes each); the 165 summaries without a book are byte-identical"
+    }
+  },
+  "hosted_acceptance": "Not performed. The extended probe acceptance/probes/paper-ledger-published-positions must exit 0 on hosted dev after a release containing this task (operator acceptance task). Until then this task is merged/deployed only.",
+  "round2_fixes": [
+    "_book_view unavailable returns now carry lineage (failed history read / refusal / null positions keep paper_account_lineage_binding_ids); test_unavailable_book_keeps_its_lineage_and_a_failed_history_read_does_not_drop_it",
+    "Acceptance 11: ClosedSegmentReplay replays hosted_closed_segment_fixtures through the real recovery, then a book with different ledger realized_pnl; summary rows show the ledger value, recompute _cost_by_symbol unchanged",
+    "Acceptance 10: the expression_inputs test also asserts the book average price (2140.0) on the summary row",
+    "Test inventory guard: wall-clock assertion replaced by a structural comparison count; scripts/check_test_wall_clock.py check: ok"
+  ]
+}

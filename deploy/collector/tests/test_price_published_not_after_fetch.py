@@ -123,7 +123,13 @@ def test_new_bundles_are_admitted_by_hosted_readers(price_source, tmp_path, revi
             # Reader validation runs inside pull; also assert exact PIT mapping.
             row = next(item for key, item in expected.items() if f":{key}:" in record.source_id)
             assert record.metadata["event_time"] == row.published_at
-            assert record.metadata["available_time"] == row.fetched_at
+            if revision == "current":
+                # Official daily prices are available from their publication time;
+                # the capture time is kept in collector_capture_time.
+                assert record.metadata["available_time"] == row.published_at
+                assert record.metadata["collector_capture_time"] == row.fetched_at
+            else:
+                assert record.metadata["available_time"] == row.fetched_at
             assert record.metadata["trade_date"] == row.extra_fields["trade_date"]
         assert len(list((tmp_path / "consumer").rglob("*.json"))) >= 4
     finally:

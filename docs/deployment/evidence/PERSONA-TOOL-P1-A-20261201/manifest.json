@@ -1,0 +1,265 @@
+{
+  "task_id": "PERSONA-TOOL-P1-A-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Antigravity2",
+  "review_independence_note": "Corrected truthfully under PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208 (problem-register R5): canonical task archive (ai-task-archive/tasks/PERSONA-TOOL-P1-A-20261201.json, PR #8523, head 1106ca4620b710ff77a643e5fcf8834256f8392a) was reviewed and approved by Antigravity2 (same model family as owner Antigravity, recorded under R5 / RC4 WP4.3). Prior manifest text naming Claude was inaccurate; subsequent independent cross-family re-review was completed by Claude on 2026-12-07 (~/claude-evidence/persona-tool-rereview-20261207/findings-summary.md).",
+  "base_branch": "dev",
+  "base_dev_sha": "79b7a75de729a4292ddc68922cd449e128d52466",
+  "source_head": "c7c5533ae55a8b0a0107336587aad4f7f2b0a962",
+  "manifest_note": "source_head records the verified code+test+probe+storage-manifest commit immediately preceding this evidence-manifest commit; PR handoff binds the exact PR head containing this manifest.",
+  "design_prs": [8196, 8268],
+  "requirements": ["REQ-004", "REQ-013", "REQ-014", "G01", "G02", "V05", "P1-01", "SEC-01", "CLEAN-01"],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "changed_files_and_symbols": {
+    "integrations/openclaw/persona_ooda_runtime.py": [
+      "CycleProposal.kind (+tool_capability_request)",
+      "build_brokered_cycle_prompt (v2 seven-category ToolCapabilityRequest guidance and HarnessPatch boundary)"
+    ],
+    "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts": [
+      "proposalParameters.properties.kind.enum (+tool_capability_request)",
+      "SINGLE_TOOL_DENIAL_REASONS (+snapshot_binding_mismatch)"
+    ],
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": [
+      "PersonaToolBroker._proposal (daily_cycle purpose gate, typed v2 parameter validation, forbidden payload/spoofing scan, snapshot_id binding check, applied=False)"
+    ],
+    "services/persona/tool_capability_requests.py": [
+      "CAPABILITY_GAP_TYPES (7 v2 categories)",
+      "ToolCapabilityProposalParameters",
+      "CreateToolCapabilityRequestBody",
+      "validate_tool_capability_proposal_parameters",
+      "scan_forbidden_capability_payload",
+      "intake_enabled",
+      "http_tool_capability_governance_sender (GET-first + idempotent POST + 409 readback)",
+      "PersistentToolCapabilityRequestOwner (submit/get/list_for_persona, 201/200/409/403/404/422/429/503, bounded cap + 90d terminal prune)",
+      "build_tool_capability_request_owner",
+      "register_tool_capability_request_routes (POST/GET /api/personas/{persona_id}/tool-capability-requests)"
+    ],
+    "services/persona/write_owner.py": [
+      "create_app (wires active_tool_capability_owner and registers ToolCapabilityRequest routes; automatically mounted by services/control-plane/persona/main.py)"
+    ],
+    "services/persona/persona_cycle_controller.py": [
+      "PersonaCycleController._brokered_turn (captures host-bound snapshot_id, profile_revision, capability_snapshot_ids on tool_use)",
+      "PersonaCycleController._execute_tool_capability_request (trusted host/controller binding, owner submission, receipt writeback replacing generic requires_owner_gate)",
+      "CycleOwners.submit_tool_capability_request (HTTP POST with Idempotency-Key or wired owner port)"
+    ],
+    "services/persona/harness.py": [
+      "PATCH_FIELDS (removed guardrails from behavior and tool_profile)",
+      "APPROVED_LEARNING_NESTED_KEYS",
+      "validate_harness_learning_change (deep recursive nested key & schema allowlist)",
+      "precheck (forbids all guardrails mutations, redirects tool permission changes with use_tool_capability_request)"
+    ],
+    "services/persona/lesson_rule_proposals.py": [
+      "HarnessPatchSpec._validate_approved_learning_fields (enforces nested learning-field allowlist at type boundary)"
+    ],
+    "services/persona/harness_cycle.py": [
+      "HarnessLoop._stage (rejects tool-permission harness patches immediately with use_tool_capability_request)"
+    ],
+    "services/governance/approval_targets.py": [
+      "SUBJECT_FIELDS['tool_capability_request']",
+      "TOOL_CAPABILITY_GAP_TYPES",
+      "subject_errors (7-category gap type, daily_cycle purpose, SHA-256 content_digest)"
+    ],
+    "services/governance/models.py": [
+      "TargetType.TOOL_CAPABILITY_REQUEST"
+    ],
+    "services/control-plane/governance/approval_decision.py": [
+      "TargetType.TOOL_CAPABILITY_REQUEST",
+      "ApprovalDecision.validate (tool_capability_request persona/risk/subject/digest invariants)"
+    ],
+    "services/control-plane/governance/approval_decision.schema.json": [
+      "properties.target_type.enum (+tool_capability_request)"
+    ],
+    "services/governance/main.py": [
+      "TOOL_CAPABILITY_REQUEST_TARGET",
+      "tool_capability_request_proposal_errors",
+      "_approval_command (validates tool_capability_request proposals; keeps automated_gate and propose-only decide blocked)"
+    ],
+    "docs/operations/storage-manifest.json": [
+      "schema_table:persona.tool_capability_requests (bounded entry with cap, cleanup, growth_per_day, bound_proof)"
+    ],
+    "acceptance/probes/persona-tool-capability-request-readback": [
+      "Executable read-only hosted acceptance probe (HTTP GET Persona owner + independent HTTP GET Governance owner readback; exits 77 skipped with missing_env names when hosted probe env vars are absent)"
+    ],
+    "scripts/test_dev_acceptance_stage.py": [
+      "test_replay_root_44247825979_daily_probe_failure_does_not_fail_release (registers probe:persona-tool-capability-request-readback in discovered probes, verifies owner=PERSONA-TOOL-P1-A-20261201, exit_code=77 skipped without hosted probe env, and passed stage verdict)"
+    ]
+  },
+  "existing_implementation_inventory_and_reuse_matrix": {
+    "baseline_sha": "79b7a75de729a4292ddc68922cd449e128d52466",
+    "search_scope": [
+      "services/persona/",
+      "services/openclaw-gateway-adapter/",
+      "services/governance/",
+      "services/control-plane/governance/",
+      "services/control-plane/persona/",
+      "services/persona-evaluator-agent/",
+      "integrations/openclaw/",
+      "docs/contracts/"
+    ],
+    "matrix": [
+      {
+        "surface": "integrations/openclaw/persona_ooda_runtime.py::CycleProposal + build_brokered_cycle_prompt",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "integrations/openclaw/persona_ooda_runtime.py",
+        "notes": "Extended existing CycleProposal.kind with tool_capability_request and added v2 seven-category guidance."
+      },
+      {
+        "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py::PersonaToolBroker._proposal",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaToolBroker",
+        "notes": "Reused existing persona_proposal_submit broker flow, own-memory recall gate, case-file citation check, and SQLite per-run record."
+      },
+      {
+        "surface": "services/persona/persona_cycle_controller.py::PersonaCycleController.consume_run",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaCycleController",
+        "notes": "Added typed dispatch branch for tool_capability_request alongside meeting_action; writes genuine owner receipt instead of generic requires_owner_gate."
+      },
+      {
+        "surface": "services/persona/write_owner.py::create_app + services/foundation/reliable_delivery.py::build_record_store",
+        "disposition": "reuse_existing_owner_and_store_factory",
+        "single_writer": "persona-svc (PersistentToolCapabilityRequestOwner)",
+        "notes": "Added new P1-A routes inside existing Persona owner app; zero duplicate ToolCapabilityRequest endpoints or stores existed prior to this PR."
+      },
+      {
+        "surface": "services/governance/main.py::propose_approval + get_approval + approval_targets.py",
+        "disposition": "reuse_existing_governance_authority",
+        "single_writer": "governance-svc",
+        "notes": "Extended existing TargetType enum and subject validation for tool_capability_request; no parallel approval queue or dispatcher created."
+      },
+      {
+        "surface": "services/persona/harness.py::PATCH_FIELDS['behavior'] and PATCH_FIELDS['tool_profile'] allowing guardrails",
+        "disposition": "refactor_and_delete_legacy_permission_branch",
+        "single_writer": "PersistentHarnessOwner (learning fields only)",
+        "notes": "Removed 'guardrails' from PATCH_FIELDS['behavior'] and PATCH_FIELDS['tool_profile'] so HarnessPatch can never mutate allowed_tools or forbidden_solo_actions; retained tool_guidance for existing consumer services/persona-evaluator-agent/persona_evaluator_agent.py (which modifies only tool_guidance within already-allowed tools)."
+      }
+    ]
+  },
+  "legacy_removal_report": {
+    "deleted_or_replaced_legacy_paths": [
+      "Removed 'guardrails' from PATCH_FIELDS['behavior'] and PATCH_FIELDS['tool_profile'] in services/persona/harness.py so HarnessPatch cannot alter allowed_tools or guardrails.",
+      "Replaced untyped dict pass-through in services/persona/lesson_rule_proposals.py::HarnessPatchSpec with strict nested approved-learning-field validation.",
+      "Replaced generic requires_owner_gate fallthrough for tool_capability_request in services/persona/persona_cycle_controller.py with genuine Persona owner submission and receipt writeback."
+    ],
+    "retained_consumers_with_retirement_conditions": [
+      {
+        "surface": "services/persona/harness.py::PATCH_FIELDS['tool_profile'] = {'tool_guidance'}",
+        "named_consumers": [
+          "services/persona-evaluator-agent/persona_evaluator_agent.py::route_paper_advice (verified: patches only tool_guidance over existing allowed_tools, never guardrails/allowed_tools)",
+          "docs/contracts/persona_harness_patch.v1.schema.json (wire schema enum keeps patch_type='tool_profile' for backward-compatible reading of historical patch records)"
+        ],
+        "owner": "Persona service owner",
+        "retirement_condition": "Keep tool_guidance learning-only boundary indefinitely (or migrate evaluator to a dedicated guidance patch type in a future schema v2 after all v1 historical patch records are retired); guardrails/allowed_tools mutation is permanently blocked."
+      }
+    ],
+    "duplicate_intake_audit": "Full repository grep across services/, integrations/, and docs/contracts/ confirmed zero pre-existing ToolCapabilityRequest routes, tables, or parallel dispatchers."
+  },
+  "verification": {
+    "service_integration_and_e2e_tests": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py services/persona/test_tool_capability_requests.py",
+        "result": "93 passed, 0 failed (78 in test_dev_acceptance_stage.py + 15 in test_tool_capability_requests.py)",
+        "proves": "Real OODA -> real PersonaToolBroker (SQLite) -> real PersonaCycleController -> real Persona FastAPI HTTP (create_app) -> real Governance FastAPI HTTP (services/governance/main.py) -> independent Governance HTTP GET readback; all 7 v2 capability_gap_types; 201/200 replay/409 conflict/restart durability; Governance outage retry & GET-first/409 readback; rollback intake disable; denied tenants (403/404 hiding), roles, purposes, and forbidden payloads; storage cap pruning + 429 fail-closed; deployed control-plane mount (services/control-plane/persona/main.py); read-only acceptance probe verification + exit-77 skip contract + dev acceptance stage discovery/replay passing; before/after profile_revision & effective_tools unchanged."
+      }
+    ],
+    "unit_and_contract_regression_suites": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_cycle.py services/persona/test_harness_shadow_eval.py services/persona/test_lesson_rule_proposals.py services/governance/test_lesson_rule_targets.py",
+        "result": "183 passed, 0 failed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+        "result": "55 passed, 4 skipped, 0 failed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_persona_owner_read_roles.py",
+        "result": "152 passed, 0 failed"
+      },
+      {
+        "command": "PYTHONPATH=services/control-plane/governance .venv-pantheon/bin/python3 -m pytest -q services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey'",
+        "result": "92 passed, 4 deselected (PG-DSN-only tests verified in CI Service suites (postgres) run 47677064784), 0 failed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona-evaluator-agent/test_persona_evaluator_agent.py",
+        "result": "102 passed, 1 skipped, 0 failed"
+      },
+      {
+        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm test",
+        "result": "32 passed, 0 failed (tsc build + node --test)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+        "result": "passed=true, failures=[], bounded=40 (includes schema_table:persona.tool_capability_requests)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+        "result": "passed (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_hosted_lifecycle_probe.py scripts/test_backfill_hosted_chain_persona_scope.py",
+        "result": "139 passed, 1 skipped, 0 failed"
+      },
+      {
+        "command": "Branch CI Gate run 47677064784 (prior head 48bcd19a1)",
+        "result": "Commit trailers, Runtime mirror guard, Classify docs-only change, Test inventory guard, Persona provisioning owner contracts, Service suites (postgres/heavy installs/runtime/misc), and Test sweep (shard 0) all passed; sole failure in Test sweep (shard 1) / Service suites was scripts/test_dev_acceptance_stage.py missing probe:persona-tool-capability-request-readback, fixed in c7c5533ae."
+      }
+    ]
+  },
+  "negative_samples": [
+    "Unauthenticated GET -> 401; viewer or operator role on POST -> 403; X-Tenant-Id != JWT tenant_id -> 403.",
+    "Cross-tenant valid token (tenant-b) POST/GET/LIST on tenant-a persona/request -> 404 (hides cross-tenant existence).",
+    "Denied purposes (consultation, panel_interpretation, research_readonly, research_child) and consultable persona -> 403 purpose_not_allowed at both broker and Persona owner.",
+    "Missing Idempotency-Key -> 422; same key + different payload -> 409 idempotency_key_conflict.",
+    "Forbidden payloads: unknown capability_gap_type, shell/install commands (pip install, curl -s), arbitrary URLs (https://evil.example), raw secrets/Bearer tokens, trading/order/capital/RuntimeBinding operations, profile_patch/allowed_tools, live_write, spoofed body tenant_id, untrusted identity keys in broker params -> 422 with zero Governance or profile writes.",
+    "Broker snapshot_id mismatch -> 422 snapshot_binding_mismatch.",
+    "Governance propose-only principal calling /decide -> 403; automated_gate calling /decide on high-risk tool_capability_request -> 400/403; low risk / unknown gap type / consultation run_purpose / digest mismatch -> refused by tool_capability_request_proposal_errors and ApprovalDecision.validate.",
+    "HarnessPatch attempting guardrails mutation (even shrinking/unchanged allowed_tools), tool_guidance for ungranted tools, or nested allowed_tools/sandbox/credential/tenant_id/tenant_scope/governance_decision keys across harness.py, HarnessPatchSpec, and HarnessLoop._stage -> 422 with use_tool_capability_request / forbidden_nested_harness_field.",
+    "Active requests exceeding MAX_REQUESTS_PER_PERSONA -> 429 tool_capability_request_persona_cap_reached."
+  ],
+  "rollback_and_readback": {
+    "mechanism": "Set PANTHEON_TOOL_CAPABILITY_REQUEST_INTAKE_ENABLED=false on persona-svc to halt brand-new ToolCapabilityRequest intake (returns HTTP 503 capability_request_intake_disabled) while preserving GET readbacks and idempotent replays/Governance delivery retries of already-persisted requests.",
+    "verified_by": "services/persona/test_tool_capability_requests.py::test_replay_conflict_restart_and_governance_recovery",
+    "data_safety": "Zero effective tool or profile_revision mutations occur in P1-A; rolling back software or disabling intake cannot grant or widen any tool permission."
+  },
+  "runtime_budget_and_storage": {
+    "new_recurring_jobs": 0,
+    "new_storage_entries": [
+      {
+        "name": "persona.tool_capability_requests",
+        "kind": "schema_table",
+        "owner": "schema:persona",
+        "bound_status": "bounded",
+        "cadence": "event-driven on ordinary Persona daily_cycle capability gaps (<= 1 daily cycle/persona/day; 0 recurring jobs)",
+        "hosted_scale_estimate": "3 enrolled dev personas -> <= 6 rows/day (~12-18 KB/day typical, <= 96 KB/day worst-case)",
+        "cap": "MAX_REQUESTS_PER_PERSONA=200, MAX_TOTAL_REQUESTS=2000, MAX_REQUEST_BYTES=16384 (~32 MB absolute worst-case ceiling)",
+        "cleanup": "PersistentToolCapabilityRequestOwner._prune_terminal_if_needed prunes terminal rows (declined/expired/revoked/rejected) older than TERMINAL_RETENTION_DAYS=90 on write when approaching cap; _enforce_cap refuses fail-closed (HTTP 429) if active rows stay at cap.",
+        "registered_in_storage_manifest": true
+      }
+    ]
+  },
+  "resolved_findings": [
+    {
+      "id": "RES-P1A-001",
+      "category": "review_independence",
+      "resolution": "Corrected truthfully under PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208 (R5): PR #8523 merged with same-family reviewer Antigravity2 (owner=Antigravity, reviewer=Antigravity2), not Claude as previously misstated here. Independent cross-family re-review was performed by Claude on 2026-12-07 and tracked in docs/operations/problem-register.md (R5)."
+    },
+    {
+      "id": "RES-P1A-003",
+      "category": "governance_postgres_test_env",
+      "resolution": "Verified green in CI Service suites (postgres) on Branch CI Gate run 47677064784."
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "RES-P1A-002",
+      "category": "hosted_deployment_and_acceptance",
+      "severity": "delivery_state",
+      "summary": "This PR delivers source code, service-bound local HTTP E2E tests, storage-manifest registration, and the executable read-only probe acceptance/probes/persona-tool-capability-request-readback. Live hosted dev deployment (persona-svc, governance-svc, openclaw-gateway-adapter, openclaw-gateway plugin) and live hosted readback execution with hosted release SHA/digest follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages execute.",
+      "recommended_owner": "Deployment coordinator / Persona & Governance owners"
+    }
+  ]
+}

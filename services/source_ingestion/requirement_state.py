@@ -535,8 +535,22 @@ class MarketSnapshotPoint:
     # Official session open of the same bar, carried only when the official row states it.
     # The paper daily settlement fills at the next session's open; it never substitutes a close.
     open: float | None = None
+    # Session open relayed by the collector with its close: provisional, never an official open.
+    # It is published as provisional_opens, never in opens, so paper settlement is unchanged.
+    provisional_open: float | None = None
 
     def __post_init__(self) -> None:
+        if self.provisional_open is not None:
+            if (
+                isinstance(self.provisional_open, bool)
+                or not isinstance(self.provisional_open, (int, float))
+                or not math.isfinite(float(self.provisional_open))
+                or float(self.provisional_open) <= 0
+                or self.collector_close is None
+            ):
+                object.__setattr__(self, "provisional_open", None)
+            else:
+                object.__setattr__(self, "provisional_open", float(self.provisional_open))
         if self.open is not None:
             if (
                 isinstance(self.open, bool)
@@ -598,6 +612,8 @@ class MarketSnapshotPoint:
             data["collector_close"] = dict(self.collector_close)
         if self.open is not None:
             data["open"] = self.open
+        if self.provisional_open is not None:
+            data["provisional_open"] = self.provisional_open
         return data
 
     @property
@@ -616,7 +632,7 @@ class MarketSnapshotPoint:
             "content_ref",
             "ingest_run_id",
         }
-        if not required_keys.issubset(value) or not set(value).issubset(required_keys | {"market", "collector_close", "open"}):
+        if not required_keys.issubset(value) or not set(value).issubset(required_keys | {"market", "collector_close", "open", "provisional_open"}):
             raise MarketSnapshotStateError("market snapshot point schema is invalid")
         if "collector_close" in value and not isinstance(value["collector_close"], Mapping):
             raise MarketSnapshotStateError("collector close lineage schema is invalid")
@@ -630,6 +646,7 @@ class MarketSnapshotPoint:
             market=value.get("market"),
             collector_close=value.get("collector_close"),
             open=value.get("open"),
+            provisional_open=value.get("provisional_open"),
         )
 
 
@@ -802,6 +819,17 @@ class LatestMarketSnapshot:
         ]
         if opens:
             public["opens"] = opens
+        provisional_opens = [
+            {
+                "event_time": point.event_time,
+                "open": point.provisional_open,
+                "source_id": point.collector_close["collector_source_id"],
+            }
+            for point in self.points
+            if point.provisional_open is not None and point.collector_close is not None
+        ]
+        if provisional_opens:
+            public["provisional_opens"] = provisional_opens
         if self.calendar_evidence is not None:
             public["calendar_evidence"] = _market_snapshot_calendar_evidence(self.calendar_evidence)
         if self.market is not None:
@@ -844,7 +872,8 @@ class LatestMarketSnapshot:
                 intern("runs", point.ingest_run_id),
                 None if point.market is None else intern("markets", point.market),
                 collector,
-                point.open,
+                # Collector points never carry an official open, so the slot holds the provisional one.
+                point.provisional_open if point.collector_close is not None else point.open,
             ]
             while row[-1] is None:
                 row.pop()
@@ -929,7 +958,8 @@ class LatestMarketSnapshot:
                     ingest_run_id=lookup("runs", run),
                     market=None if market is None else lookup("markets", market),
                     collector_close=collector_close,
-                    open=open_,
+                    open=None if collector_close is not None else open_,
+                    provisional_open=open_ if collector_close is not None else None,
                 )
             )
         if "close_reconciliation" in value and (
@@ -2124,6 +2154,7 @@ class LatestMarketSnapshotStore:
                     market=point.market,
                     collector_close=collector_lineage,
                     open=None,
+                    provisional_open=row.get("open"),
                 )
             calendar_evidence = _market_snapshot_calendar_evidence(
                 row.get("calendar_evidence")
@@ -2167,6 +2198,8 @@ class LatestMarketSnapshotStore:
                         collector_close=existing.close,
                         official_close=point.close,
                         lineage=existing.collector_close,
+                        collector_open=existing.provisional_open,
+                        official_open=point.open,
                     )
                 )
                 del by_time[t]

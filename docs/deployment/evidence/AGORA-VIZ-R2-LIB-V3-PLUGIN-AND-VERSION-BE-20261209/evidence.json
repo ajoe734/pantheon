@@ -1,0 +1,43 @@
+{
+  "task": "AGORA-VIZ-R2-LIB-V3-PLUGIN-AND-VERSION-BE-20261209",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "status": "source_delivered_not_hosted_verified",
+  "hosted_acceptance_claimed": false,
+  "registry": {
+    "v1_sha256": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+    "v2_sha256": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "v3_sha256": "54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f",
+    "v1_v2_v3_unchanged": true,
+    "v4_sha256": "6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc",
+    "v4_entries": 43,
+    "v4_changed_entries_vs_v3": ["candidate_funnel"],
+    "default_for_new_records": "widget_registry.v2 (unchanged)",
+    "bundle": "bundle_index.v1_17.json extends v1_16 (unchanged); agora_schema_bundle.py --verify rc=0"
+  },
+  "delivered": [
+    "widget_registry.v4.json + v3_1/widget_registry_v4.schema.json: v3 plus candidate_funnel renderer=plugin, allowed_renderer_adapters [echarts, plugin], plugin descriptor candidate-funnel-bars (top-level 1.1.0, approved_versions 1.0.0 and 1.1.0, host_api_version 1.0.0, digests from widget-plugin-catalog.v1.json)",
+    "widget_registry.release.json + widget_registry.py REGISTRY_RELEASE_FILES / REGISTRY_SCHEMA_KEY_BY_VERSION register v4 active; validate_widget_spec_v21 now checks plugin pins through plugin_pin_errors (approved_versions aware); validate_chart_spec_v2 accepts ChartSpec 2.1",
+    "routes/common.py: _WIDGET_ALLOWED_FIELDS admits rendererAdapter/renderer_adapter, renderMode, dependency_pins/dependencyPins/runtimePins, plugin, registryVersion/registry_version, registryChecksum/registry_checksum, specVersion; _validate_widget honours the widget's own pin (else caller pin, else v4 for vega_lite/plugin, else v2) and fails closed on checksum mismatch, conflicting pins, unapproved plugin id/version/digest/host API/config, disallowed adapter, unpinned vega",
+    "library_service.py: _validate_payload/_build_lock resolve one registry release per asset; vega pins must be exact SemVer at create and publish; plugin pins only for plugin widgets; install stamps the release pin on unpinned widgets",
+    "core/app_factory.py: GET /bff/version adds registry_release (latest active version) and registry_release_sha256 from widget_registry.release.json; null when the manifest is unreadable or drifted",
+    "tests: test_library_entitlement.py (route + unit), tests/contracts/test_agora_registry_v3_bundle.py"
+  ],
+  "verification": {
+    "commands": [
+      "pytest services/control-plane/bff/agora/trading_room/test_library_entitlement.py tests/contracts/test_agora_registry_v3_bundle.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/tests/test_main_composition_seam_extraction_004.py services/control-plane/bff/agora/test_widget_runtime_status.py -> 117 passed, 1 skipped",
+      "pytest services/control-plane/bff/agora/trading_room -> 179 passed, 33 skipped (before the install test was added)",
+      "pytest bff/tests (widget contracts, seam extraction, servant boundary wp6), trading_data/test_p0_wiring.py, tests/contracts, scripts/test_run_agora_viz_v23_hosted_proof.py, scripts/test_verify_agora_viz_v22_hosted_acceptance.py -> only test_bff_rebalance_proposals.py failed (10); the same 10 fail identically on the base commit bc2f3e02a (command executor has no CreateConfirmToken owner), so they are unrelated",
+      "python3 scripts/agora_schema_bundle.py --verify -> rc=0",
+      "after merging dev 81af54f28 (merge commit 5673f693a): the first command above rerun -> 117 passed, 1 skipped; agora_schema_bundle.py --verify -> rc=0; v1/v2/v3/v4 sha256 match the registry block"
+    ]
+  },
+  "residuals": [
+    "No hosted run. Journey 5 and identity parity still need a deployed BFF carrying this change plus the matching frontend; the verifier also reads pluginArtifacts / plugin_artifacts, which /bff/version does not publish (out of this task's scope).",
+    "The plugin artifact_digest values are the frontend catalog's module-source sha256 (as the brief requires), not PluginArtifactManifestV1 digests per SD_FREEZE_PLUGIN_RUNTIME 2.1; a later registry release must replace them once the emitted-graph manifest exists.",
+    "widget_runtime_status.py (not in scope) compares only the top-level descriptor, so a 1.0.0 plugin pin is admitted by Library but reports REGISTRY_MISMATCH there; 1.1.0 is consistent end to end.",
+    "The frontend registry.release.json has no widget_registry.v4 yet; the frontend must add it before it renders v4 pins.",
+    "The brief's REGISTRY_FILES / REGISTRY_ALIAS_MAP names do not exist; the real structure is REGISTRY_RELEASE_FILES (plus REGISTRY_SCHEMA_KEY_BY_VERSION), which is what was extended.",
+    "scripts/agora_schema_bundle.py now lets a later bundle supersede the pin on widget_registry.release.json (the one republished member); v1_16 bytes are untouched. This file, bundle_index.v1_17.json, the v4 schema and the bundle contract test are required by the immutable-successor and bundle-verification rules; Human/Ops added them to the task artifact contract on 2026-12-10."
+  ]
+}

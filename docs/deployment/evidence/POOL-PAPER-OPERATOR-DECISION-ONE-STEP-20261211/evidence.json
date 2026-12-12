@@ -1,0 +1,108 @@
+{
+  "task_id": "POOL-PAPER-OPERATOR-DECISION-ONE-STEP-20261211",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "delivery_state": "code complete on branch; not merged, not deployed, not accepted",
+  "operator_decision_date": "2026-12-11",
+  "summary": "One-step paper-only operator decision exception for persona-svc flag_for_review proposals (pool_envelope_publication and trial_admission): operator or approver approves or rejects from proposed or reviewed in one step with a non-empty memo and no governance approval_decision_id; live and all other decisions keep existing governance gates unchanged.",
+  "scope": {
+    "action_type": "flag_for_review",
+    "created_by_id": "persona-svc",
+    "created_by_role": "evolution_controller",
+    "target_stage": "unset or paper (never live/canary/frozen)",
+    "metadata_operator_required": true,
+    "metadata_paper_only": true,
+    "metadata_decision_kind": [
+      "pool_envelope_publication",
+      "trial_admission"
+    ],
+    "allowed_states": [
+      "proposed",
+      "reviewed"
+    ],
+    "allowed_actor_roles": [
+      "operator",
+      "approver"
+    ]
+  },
+  "changes": {
+    "services/control-plane/governance/evolution_decision.py": [
+      "Added PAPER_OPERATOR_DECISION_KINDS, PAPER_OPERATOR_DECISION_ROLES, PAPER_OPERATOR_DECISION_MARKER ('paper_operator_decision_without_governance_approval'), is_paper_operator_decision_scope, PaperOperatorScopeError, and PaperOperatorConflictError.",
+      "Extended ReviewStep with optional decision_mode (omitted from to_dict when None to preserve existing serialization) and from_dict round-trip.",
+      "Added EvolutionDecision.is_paper_operator_decision() and EvolutionDecision.decide_paper_operator() transitioning proposed or reviewed to approved or rejected with one review_chain step preserving actor_id, actor_role, memo, and decision_mode without inventing approval_decision_id.",
+      "Updated EvolutionDecision.validate() so only in-scope paper operator decisions in approved/rejected state with a valid paper-operator review_chain step may omit approval_decision_id and a prior reviewed step; executed state and all out-of-scope records keep full governance invariants."
+    ],
+    "services/evolution/main.py": [
+      "Added POST /api/evolution/proposals/{decision_id}/paper-operator-decision (PaperOperatorDecisionRequest) persisting the one-step transition in one store.put CAS transaction with zero dispatch_outbox writes.",
+      "Returns 403 for out-of-scope records, unauthorized roles, or cross-tenant callers; 409 for already-decided records or concurrent CAS collisions; 422 for empty memo, empty actor_id, or invalid action; 404 for unknown decision_id."
+    ],
+    "services/control-plane/bff/command_adapters/preconditions.py": [
+      "Added _read_evolution_decision_for_paper_operator (reads GET /api/evolution/proposals/{id} from the Evolution owner via owner_reads.read_evolution_object when authenticated + PANTHEON_EVOLUTION_API_URL configured, failing closed on any error), _record_matches_paper_operator_decision_scope, _paper_operator_memo, and _is_paper_operator_evolution_decision.",
+      "In require_final_command_preconditions: granted the 2026-12-11 no-approval-id exception strictly for in-scope ApproveEvolutionDecision (approve|reject) when the caller holds operator or approver role (403 otherwise) and supplies a non-empty memo (422 otherwise); every other command and out-of-scope target still gets 409 HUMAN_GATE_PENDING / APPROVAL_EVIDENCE_MISSING.",
+      "In _validate_approve_evolution_decision: allowed operator-role callers strictly when the target decision read from Evolution owner matches the in-scope paper operator predicate without an approval id; all other ApproveEvolutionDecision calls keep reviewer/approver/admin role check unchanged.",
+      "In canonicalize_validated_precondition_evidence: strips any client-supplied paper_operator_decision fields before recording the validated server-side flag and memo."
+    ],
+    "services/control-plane/bff/command_executor.py": [
+      "Added _paper_operator_actor_context binding authenticated actor_id and held operator/approver role (stripping admission-derived generic actor_role and rejecting forged actor_id or unheld roles with 403).",
+      "Updated _execute_approve_evolution_decision to dispatch validated paper-operator decisions to POST /api/evolution/proposals/{decision_id}/paper-operator-decision via _post_evolution_owner while keeping normal ApproveEvolutionDecision calls unchanged."
+    ],
+    "services/evolution/tests/test_paper_operator_decision_one_step.py": [
+      "Added 38 owner and governance tests covering approve/reject from proposed and reviewed, GET and persona pool_publish_port.read_operator_decision readback, 409 on second decision and concurrent CAS, 403 on all out-of-scope dimensions/roles/cross-tenant, 422 validation, and zero outbox writes."
+    ],
+    "services/control-plane/bff/tests/test_paper_operator_decision_one_step.py": [
+      "Added 67 BFF unit and end-to-end tests covering preconditions (in-scope accept, missing memo refused, role enforcement, out-of-scope 409 APPROVAL_EVIDENCE_MISSING, owner read failure fail-closed, target mismatch fail-closed, forged flag stripped, catalog unchanged) and mounted POST /bff/v1/commands -> command_executor -> real Evolution owner -> read_operator_decision readback."
+    ]
+  },
+  "runtime_budget": {
+    "new_jobs_or_stores": "none",
+    "writers": "no new writer beyond one review_chain step appended to the existing EvolutionDecision record per operator action; zero dispatch_outbox writes",
+    "extra_reads": "one GET /api/evolution/proposals/{id} per approval-less ApproveEvolutionDecision admission (request-scoped cached via owner_reads.read_evolution_object)"
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/evolution/tests/test_paper_operator_decision_one_step.py services/control-plane/bff/tests/test_paper_operator_decision_one_step.py",
+      "result": "105 passed in 9.64s"
+    },
+    {
+      "command": "TMPDIR=$TMP EVOLUTION_DATA_DIR=$TMP/evo INCIDENT_DATA_DIR=$TMP/inc .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/evolution",
+      "result": "696 passed, 3 skipped, 18 subtests passed in 96.72s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/governance/test_evolution_decision.py services/control-plane/governance/test_evolution_controller.py services/control-plane/governance/test_evolution_dispatcher_invariants.py services/evolution/test_evolution_service.py services/evolution/tests/",
+      "result": "356 passed in 46.65s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_command_executor.py services/control-plane/bff/tests/test_runtime_resume_operator_pause.py services/control-plane/bff/tests/test_evolution_actor_role_binding.py services/control-plane/bff/tests/test_evolution_decision_approval_binding.py services/control-plane/bff/tests/test_evolution_owner_write_service_auth.py services/control-plane/bff/tests/test_evolution_freeze_execute_e2e.py services/control-plane/bff/smoke_test.py services/control-plane/bff/tests/test_command_replay_conflict.py",
+      "result": "124 passed in 26.89s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b5_humangate_commands.py services/control-plane/bff/tests/test_command_adapters_router.py services/control-plane/bff/tests/test_command_admission_single_owner.py services/control-plane/bff/tests/test_command_audit_scope.py services/control-plane/bff/tests/test_command_target_binding_entry_points.py services/control-plane/bff/tests/test_evolution_cancel_command.py services/control-plane/bff/tests/test_evolution_cancel_command_real_owner.py",
+      "result": "569 passed, 1 skipped in 112.26s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "result": "179 passed, 1 skipped in 95.36s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_pool_publish_port.py",
+      "result": "8 passed in 0.44s"
+    }
+  ],
+  "residual_findings": [
+    {
+      "location": "services/persona/pool_autonomy_cycle.py:1071",
+      "finding": "HttpPoolCyclePorts.queue_operator_decision (trial admission escalation) currently sets metadata.operator_required=True and metadata.paper_only=True but omits metadata.decision_kind='trial_admission'. Because services/persona is explicitly out of scope for this task (Acceptance #7), it was not edited here. Until a persona-loop follow-up adds decision_kind='trial_admission' to queue_operator_decision, newly queued trial-admission proposals will fail closed on the decision_kind scope check while pool_envelope_publication proposals already set decision_kind='pool_envelope_publication'.",
+      "recommended_action": "Attach to the persona-loop / RC2 register class and open a small follow-up in services/persona/pool_autonomy_cycle.py to set metadata.decision_kind='trial_admission'."
+    },
+    {
+      "location": "services/control-plane/bff/test_governance_command_submission.py",
+      "finding": "Pre-existing 4 failures in ApproveMutation/RejectMutation/ReviewMutation/ExecuteMutation tests (404 Mutation review decision not found because the test harness overrides store.get_evolution_decision rather than get_evolution_decision_by_id); unrelated to ApproveEvolutionDecision or this PR.",
+      "recommended_action": "Track in BFF test hygiene / register class if not already owned."
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending_deploy",
+    "owner": "coordinator_with_operator",
+    "plan": "After a release containing this task is deployed to hosted dev, the operator approves 青禾 or 澄川 pool-publication-op decision in 演化日誌; verify Evolution owner GET shows decision_state='approved' with operator actor/memo and no invented approval_decision_id; verify the next 10:00Z cycle reports the publication published. Until then report merged or deployed only."
+  }
+}

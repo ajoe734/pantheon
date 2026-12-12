@@ -1,0 +1,17 @@
+{
+  "task": "CONSULT-PUBLISH-HISTORY-READ-WIRING-20261209",
+  "status": "merged_pending_deploy",
+  "delivery": {"merged": false, "deployed": false, "accepted": false},
+  "change": {
+    "compose": "consultation-svc: PANTHEON_BFF_URL (default http://operator-bff:8001) and CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN_FILE",
+    "principal": {"variable": "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN", "subject": "pantheon-dev-consultation-case-file-publish-history-reader", "roles": ["viewer"], "consumer": "consultation-svc"}
+  },
+  "local_tests": {
+    "scripts/test_issue_dev_paper_principals.py": "115 passed (python 3.12)",
+    "services/consultation/tests/test_panel_case_file.py": "33 passed"
+  },
+  "hosted_check": {
+    "status": "not_run",
+    "reason": "requires a Root to serve this change; check (presence + HTTP status only, never the token) must be recorded after that Root: both variables present in pantheon-consultation-svc-1, and GET /bff/personas/{青禾,澄川,衡岳}/strategy-pool/publish-history answers 200"
+  }
+}

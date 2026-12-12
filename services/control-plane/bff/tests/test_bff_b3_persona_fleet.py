@@ -806,6 +806,220 @@ def test_persona_fleet_mutation_evolution_contract() -> None:
         assert unavailable["evolution_href"] is None
 
 
+def _seed_paper_trading_binding_and_ledger(
+    store: _PersonaFleetTestStore,
+    *,
+    persona_id: str,
+    tenant_id: str = B3_ADMITTED_FIXTURE_TENANT_ID,
+) -> None:
+    """Seed an authoritative tenant/persona paper binding and ledger telemetry for a test persona."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    quarter_number = ((now.month - 1) // 3) + 1
+    start_month = ((quarter_number - 1) * 3) + 1
+    q_start = datetime(now.year, start_month, 1, tzinfo=timezone.utc)
+    q_end = (
+        datetime(now.year + 1, 1, 1, tzinfo=timezone.utc)
+        if quarter_number == 4
+        else datetime(now.year, start_month + 3, 1, tzinfo=timezone.utc)
+    )
+    sample_1_at = (q_start + timedelta(days=1)).strftime("%Y-%m-%dT05:30:00Z")
+    sample_2_at = (q_start + timedelta(days=2)).strftime("%Y-%m-%dT05:30:00Z")
+    fill_at = (q_start + timedelta(days=1, hours=2)).strftime("%Y-%m-%dT02:00:05Z")
+    order_at = (q_start + timedelta(days=1, hours=2)).strftime("%Y-%m-%dT02:00:00Z")
+    q_start_iso = q_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+    q_end_iso = q_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    binding_id = f"rb-{persona_id}"
+    runtime_id = f"rt-{persona_id}"
+    capital_binding_id = f"cb-{persona_id}"
+    pool_id = f"pool-{persona_id}"
+    paper_ledger_id = f"paper-ledger-{persona_id}"
+
+    bindings = store.data.setdefault("bindings", {})
+    if isinstance(bindings, dict):
+        bindings[capital_binding_id] = {
+            "id": capital_binding_id,
+            "binding_id": capital_binding_id,
+            "persona_id": persona_id,
+            "capital_pool_id": pool_id,
+            "role": "paper_owner",
+            "status": "active",
+            "validity": "active",
+            "allowed_deployment_scope": "paper",
+        }
+    elif isinstance(bindings, list):
+        bindings.append(
+            {
+                "id": capital_binding_id,
+                "binding_id": capital_binding_id,
+                "persona_id": persona_id,
+                "capital_pool_id": pool_id,
+                "role": "paper_owner",
+                "status": "active",
+                "validity": "active",
+                "allowed_deployment_scope": "paper",
+            }
+        )
+
+    runtime_binding = {
+        "id": binding_id,
+        "binding_id": binding_id,
+        "runtime_binding_id": binding_id,
+        "runtime_id": runtime_id,
+        "persona_id": persona_id,
+        "persona_capital_binding_id": capital_binding_id,
+        "capital_pool_id": pool_id,
+        "tenant_id": tenant_id,
+        "deployment_stage": "paper",
+        "deployment_mode": "paper",
+        "status": "active",
+        "state": "active",
+        "activated_at": q_start_iso,
+        "created_at": q_start_iso,
+        "metadata": {
+            "tenant_id": tenant_id,
+            "paper_ledger_id": paper_ledger_id,
+        },
+    }
+    runtime_bindings = store.data.setdefault("runtime_bindings", {})
+    if isinstance(runtime_bindings, dict):
+        runtime_bindings[binding_id] = runtime_binding
+    elif isinstance(runtime_bindings, list):
+        runtime_bindings.append(runtime_binding)
+
+    telemetry_summary = {
+        "runtime_id": runtime_id,
+        "binding_id": binding_id,
+        "runtime_binding_id": binding_id,
+        "tenant_id": tenant_id,
+        "deployment_stage": "paper",
+        "collected_at": sample_2_at,
+        "last_event_at": sample_2_at,
+        "pnl": 500.0,
+        "pnl_at": sample_2_at,
+        "pnl_binding_id": binding_id,
+        "pnl_period_start_at": q_start_iso,
+        "pnl_currency": "TWD",
+        "pnl_definition": "fill_cash_ledger_mark_to_market",
+        "initial_cash": 100000.0,
+        "portfolio_value": 100500.0,
+        "ledger_cash": 80000.0,
+        "ledger_cash_fill_count": 2,
+        "ledger_fill_count": 2,
+        "executed_trade_count": 2,
+        "total_trades": 2,
+        "drawdown": 0.0,
+        "drawdown_at": sample_2_at,
+        "avg_slippage_bps": 0.0,
+        "avg_slippage_bps_at": sample_2_at,
+        "quarter_equity_observations": [
+            {
+                "schema_version": "quarter_equity.v1",
+                "status": "known",
+                "reason": None,
+                "runtime_id": runtime_id,
+                "binding_id": binding_id,
+                "event_id": f"ev-{runtime_id}-1",
+                "as_of": sample_1_at,
+                "period_start_at": q_start_iso,
+                "pnl": 250.0,
+                "equity": 100250.0,
+                "initial_cash": 100000.0,
+                "cash": 80000.0,
+                "currency": "TWD",
+                "fill_count": 1,
+                "valuation_method": "fill_cash_ledger_mark_to_market",
+            },
+            {
+                "schema_version": "quarter_equity.v1",
+                "status": "known",
+                "reason": None,
+                "runtime_id": runtime_id,
+                "binding_id": binding_id,
+                "event_id": f"ev-{runtime_id}-2",
+                "as_of": sample_2_at,
+                "period_start_at": q_start_iso,
+                "pnl": 500.0,
+                "equity": 100500.0,
+                "initial_cash": 100000.0,
+                "cash": 80000.0,
+                "currency": "TWD",
+                "fill_count": 2,
+                "valuation_method": "fill_cash_ledger_mark_to_market",
+            },
+        ],
+        "order_execution_observations": [
+            {
+                "kind": "submission",
+                "runtime_id": runtime_id,
+                "binding_id": binding_id,
+                "order_id": f"ord-{runtime_id}-1",
+                "event_id": f"ev-ord-{runtime_id}-1",
+                "as_of": order_at,
+                "quantity": 10.0,
+            },
+            {
+                "kind": "fill",
+                "fill_id": f"fill-{runtime_id}-1",
+                "runtime_id": runtime_id,
+                "binding_id": binding_id,
+                "order_id": f"ord-{runtime_id}-1",
+                "event_id": f"ev-fill-{runtime_id}-1",
+                "as_of": fill_at,
+                "quantity": 10.0,
+            },
+        ],
+        "fill_rate_details": {
+            "status": "known",
+            "numerator": 10.0,
+            "denominator": 10.0,
+            "basis": "filled_over_submitted_quantity",
+            "unit": "shares",
+            "window": {
+                "start_at": q_start_iso,
+                "end_exclusive_at": q_end_iso,
+                "as_of": fill_at,
+            },
+        },
+        "fill_rate": 1.0,
+        "position_count": 1,
+        "positions": [
+            {
+                "symbol": "0050.TWSE",
+                "quantity": 10,
+                "average_price": 2000.0,
+                "realized_pnl": 0.0,
+                "currency": "TWD",
+            }
+        ],
+        "last_fill": {
+            "symbol": "0050.TWSE",
+            "currency": "TWD",
+            "occurred_at": fill_at,
+        },
+    }
+    summaries = store.data.setdefault("telemetry_summaries", {})
+    if isinstance(summaries, dict):
+        summaries[runtime_id] = telemetry_summary
+    elif isinstance(summaries, list):
+        summaries.append(telemetry_summary)
+
+    def _list_telemetry_summaries(**_kwargs: Any) -> list[dict[str, Any]]:
+        val = store.data.get("telemetry_summaries") or {}
+        return list(val.values()) if isinstance(val, dict) else list(val)
+
+    def _get_telemetry_summary(target_runtime_id: str, **_kwargs: Any) -> Optional[dict[str, Any]]:
+        val = store.data.get("telemetry_summaries") or {}
+        if isinstance(val, dict) and target_runtime_id in val:
+            return val[target_runtime_id]
+        return store.ports.get_telemetry_summary(target_runtime_id)
+
+    store.list_telemetry_summaries = _list_telemetry_summaries
+    store.get_telemetry_summary = _get_telemetry_summary
+
+
 def test_paper_persona_fleet_rank_matches_quarterly_ranking_target() -> None:
     with tempfile.TemporaryDirectory() as td:
         client = _fresh_client(td)
@@ -821,6 +1035,11 @@ def test_paper_persona_fleet_rank_matches_quarterly_ranking_target() -> None:
                 "deployment_stage": "paper",
                 "capital_mode": "paper",
             },
+        )
+        _seed_paper_trading_binding_and_ledger(
+            client.app.state.store,
+            persona_id=persona_id,
+            tenant_id="pantheon-dev",
         )
 
         fleet_resp = client.get(
@@ -843,6 +1062,8 @@ def test_paper_persona_fleet_rank_matches_quarterly_ranking_target() -> None:
             if item["persona_id"] == persona_id
         )
         assert fleet_row["capital_mode"] == "paper"
+        assert ranking_row["rank"] == 1
+        assert ranking_row["score"] is not None
         assert fleet_row["league_rank"] == ranking_row["rank"]
         assert fleet_row["league_score"] == ranking_row["score"]
         assert fleet_row["rank"]["basis"] == "quarterly_ranking"
@@ -865,6 +1086,11 @@ def test_paper_rank_snapshot_is_captured_before_broader_fleet_reads() -> None:
                 "capital_mode": "paper",
             },
         )
+        _seed_paper_trading_binding_and_ledger(
+            client.app.state.store,
+            persona_id=persona_id,
+            tenant_id="pantheon-dev",
+        )
         expected_resp = client.get(
             "/bff/management/quarterly-ranking?page_size=200",
             headers=OPERATOR_HEADERS,
@@ -874,6 +1100,8 @@ def test_paper_rank_snapshot_is_captured_before_broader_fleet_reads() -> None:
             item for item in expected_resp.json()["data"]["items"]
             if item["persona_id"] == persona_id
         )
+        assert expected["rank"] == 1
+        assert expected["score"] is not None
 
         list_personas = client.app.state.store.list_personas
         broader_fleet_read_seen = False

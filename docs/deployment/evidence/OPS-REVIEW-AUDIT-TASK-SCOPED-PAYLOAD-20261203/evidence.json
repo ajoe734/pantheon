@@ -1,0 +1,143 @@
+{
+  "schema_version": "pantheon.review-evidence.v1",
+  "task_id": "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203",
+  "title": "Scope approval audit replay payloads to one task",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "target_repo": "pantheon",
+  "delivery_state": "source_ready_for_independent_review",
+  "prerequisites": [
+    "OPS-REVIEW-AUDIT-EVENT-ORDER-PREREQUISITE-001"
+  ],
+  "problem_register_class": {
+    "root_cause": "RC3",
+    "work_package": "WP3.1",
+    "register_path": "docs/operations/problem-register.md",
+    "incident_summary": "On 2026-12-03 UTC, native Human/Ops resume_integration for already-merged PR #8292 failed at SQLite commit with disk full in load_approval_record -> stream_logical_activity. The source scan covered 6,176 files and ~2,148 MiB logical activity; one dedicated-temp run reached a 2,601 MiB scratch sample. Local root was observed at 581 MiB free after failure and recovered to ~5.2 GiB as temporary activity cleared; the existing supervisor finished that owner's closeout."
+  },
+  "scope": {
+    "owned": [
+      ".orchestrator/common.py: optional canonical task_id parameter on _build_logical_activity_snapshot_unlocked and stream_logical_activity to spool only the requested task's payloads into logical_entries while keeping all-event validation metadata intact",
+      ".orchestrator/test_common.py: unit tests for task-scoped spool omission, full-history parity, unrelated-task fail-closed validation, 1000-line legacy overlap, before-first-yield validation, and non-canonical task_id rejection",
+      "scripts/git/task_review_merge_gate.py: load_approval_record passes task_id=task_id to stream_logical_activity when not_before is None",
+      "scripts/git/test_task_review_merge_gate.py: rotation parity tests (approved, rejected, do-not-merge note, blocker+resume, unresumed blocker, re-approved), malformed unrelated data fail-closed tests, and SQLite spool payload omission tests",
+      "docs/operations/problem-register.md: RC3 WP3.1 incident attachment, bounded-fixture measurements, and temporary file runtime budget",
+      "docs/deployment/evidence/OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203/evidence.json"
+    ],
+    "not_changing": [
+      "Full-history stream_logical_activity(log_path) behavior for existing callers (e.g. .orchestrator/rewrite/verify_activity_integrity.py)",
+      "All-event validation tables (seen_events, source_events, file_digests, collapse_events) and archive/lineage/overlap/source-stability invariants",
+      "recent_logical_activity(log_path, not_before=...) path used by PR commit-bounded merge-gate lookups",
+      "Canonical audit writers, exact-head review authority, and SQLite unlink-on-create cleanup semantics"
+    ],
+    "composes_with": [
+      "OPS-REVIEW-AUDIT-EVENT-ORDER-PREREQUISITE-001 (#5591) canonical activity chronology contract",
+      "scripts/ai_status.py command_resume_integration -> task_review_merge_gate.load_approval_record",
+      "scripts/git/canonical_review_check.py issue_attestation -> task_review_merge_gate.load_approval_record",
+      "scripts/git/auto_integrator.py ReviewGate -> task_review_merge_gate.gate_for_task"
+    ]
+  },
+  "implementation": {
+    "summary": "Reuses _build_logical_activity_snapshot_unlocked and stream_logical_activity with an optional canonical keyword argument task_id. When task_id is supplied, every source file and event still executes the full validation pipeline (canonical archive ordering, strict UTF-8 and duplicate-key-rejecting JSON decoding, 1000-line overlap checks, non-adjacent tail digest checks, within-source source_events and cross-source seen_events canonical SHA-256 duplicate/conflict checks, and final raw-SHA256 source stability verification) before any row is yielded. Only rows matching str(entry.get('task_id') or '').strip() == task_id are inserted into SQLite logical_entries, with no recent-event cap so approvals and revocations across all history are preserved.",
+    "invariants_preserved": [
+      "Archive chronology follows _ordered_activity_sources_unlocked (legacy order + rotation lineage + active tail)",
+      "Zero rows or collapse callbacks are yielded before _assert_activity_sources_stable_unlocked passes",
+      "Malformed JSON, duplicate JSON keys, invalid UTF-8, invalid legacy overlaps, and duplicate/conflicting event_ids on unrelated tasks fail closed and return scan_error from load_approval_record",
+      "No recent-event cap is applied to task-scoped replay; approvals, reopens, do-not-merge notes, blockers, and Human/Ops integration resumes across arbitrary rotation depth are preserved",
+      "Unscoped stream_logical_activity(log_path) remains identical for existing callers"
+    ]
+  },
+  "bounded_fixture_measurement": {
+    "fixture": {
+      "source_file_count": 41,
+      "rotated_archive_count": 40,
+      "active_log_count": 1,
+      "total_events": 5010,
+      "target_task_events": 9,
+      "unrelated_events": 5001,
+      "logical_activity_bytes": 9777457,
+      "compressed_and_active_source_bytes": 96591,
+      "max_single_source_snapshot_bytes": 2895
+    },
+    "before_full_replay": {
+      "logical_entries_rows": 5010,
+      "logical_entries_payload_bytes": 9777457,
+      "seen_events_rows": 5010,
+      "source_events_rows": 5010,
+      "sqlite_page_count": 5205,
+      "sqlite_page_size": 4096,
+      "sqlite_db_bytes": 21319680,
+      "elapsed_seconds": 0.5037,
+      "remaining_tmp_files": []
+    },
+    "after_task_scoped_lookup": {
+      "logical_entries_rows": 9,
+      "logical_entries_payload_bytes": 1800,
+      "seen_events_rows": 5010,
+      "source_events_rows": 5010,
+      "sqlite_page_count": 193,
+      "sqlite_page_size": 4096,
+      "sqlite_db_bytes": 790528,
+      "elapsed_seconds": 0.3787,
+      "remaining_tmp_files": []
+    },
+    "delta": {
+      "sqlite_db_bytes_saved": 20529152,
+      "sqlite_db_reduction_pct": 96.29,
+      "logical_entries_payload_reduction_pct": 99.98,
+      "approval_records_equal": true
+    }
+  },
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "temporary_files": [
+      {
+        "pattern": "pantheon-activity-snapshot-*.db",
+        "owner": ".orchestrator/common.py::_open_ephemeral_activity_snapshot_database (invoking CLI/tooling process)",
+        "location": "$TMPDIR (system temporary directory)",
+        "cadence": "On-demand per full-history load_approval_record(task_id, not_before=None) call (resume_integration, canonical_review_check, or gate_for_task without PR commit timestamp); bounded PR merge-gate checks with commit timestamp continue using recent_logical_activity with no SQLite spool",
+        "size_and_growth": "Scales with all-event identity/digest index metadata (seen_events, source_events, file_digests, collapse_events) plus only the single requested task's payloads in logical_entries (omits unrelated full-history payloads; -96.29% DB bytes and -99.98% stored payload bytes on the 5,010-event fixture). PRAGMA journal_mode = MEMORY creates no -journal/-wal/-shm sidecar files.",
+        "cap": "Bounded to one ephemeral unlinked snapshot per active full-history validation call; 0 persistent growth per day",
+        "cleanup": "Unlinked immediately after sqlite3.connect(db_path) so only the live file descriptor retains disk allocation; closed in except BaseException during build and in finally during replay, releasing disk blocks immediately on completion, error, generator close, SIGTERM, or SIGKILL"
+      },
+      {
+        "pattern": "pantheon-activity-source-*.raw",
+        "owner": ".orchestrator/common.py::_snapshot_activity_source_descriptor (invoking CLI/tooling process)",
+        "location": "$TMPDIR (system temporary directory)",
+        "cadence": "One temporary file per source archive/active file scanned, strictly sequential (at most 1 open at a time)",
+        "size_and_growth": "Sized to the single currently scanned raw source file (compressed .gz archive or active .jsonl tail)",
+        "cap": "At most 1 open source snapshot per active scan; 0 persistent growth per day",
+        "cleanup": "Created via tempfile.TemporaryFile(mode='w+b') (unlinked on creation) and closed in finally before opening the next source"
+      }
+    ]
+  },
+  "verification": {
+    "status": "passed",
+    "commands": [
+      ".venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_common.py scripts/git/test_task_review_merge_gate.py scripts/git/test_canonical_review_check.py",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k \"resume_integration\"",
+      ".venv-pantheon/bin/python3 -m py_compile .orchestrator/common.py .orchestrator/test_common.py scripts/git/task_review_merge_gate.py scripts/git/test_task_review_merge_gate.py",
+      "git diff --check"
+    ],
+    "results": [
+      "322 passed, 137 subtests passed in 37.27s (.orchestrator/test_common.py, scripts/git/test_task_review_merge_gate.py, scripts/git/test_canonical_review_check.py)",
+      "5 passed, 6 subtests passed in 1.77s (scripts/test_ai_status.py -k resume_integration)",
+      "All modified Python modules compiled cleanly with py_compile",
+      "git diff --check returned 0 with no whitespace errors",
+      "Bounded-fixture before/after scratch measurement verified 21,319,680 B -> 790,528 B (-96.29% SQLite spool bytes, -99.98% logical_entries payload bytes), identical seen_events/source_events (5,010), identical ApprovalRecord, and 0 remaining temp files"
+    ]
+  },
+  "residual_findings": [],
+  "review_handoff": {
+    "status": "ready_for_independent_review",
+    "required_checks": [
+      "Confirm _build_logical_activity_snapshot_unlocked and stream_logical_activity store only the requested task's payloads in logical_entries while keeping seen_events, source_events, file_digests, and collapse_events across all events",
+      "Confirm unscoped stream_logical_activity(log_path) remains unchanged for existing callers",
+      "Confirm malformed JSON, duplicate JSON keys, invalid overlaps, and conflicting event_ids on unrelated tasks still fail closed with zero yielded rows",
+      "Confirm approvals and revocations across rotations agree with full replay with no recent-event cap",
+      "Confirm RC3 WP3.1 problem-register entry and bounded-fixture scratch measurements / temporary file cadence, ownership, and cleanup are accurate"
+    ]
+  }
+}

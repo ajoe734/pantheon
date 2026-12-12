@@ -1,0 +1,198 @@
+"""The evidence question: built in one place from the company, code and strategy mechanism (not ids)."""
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+import jsonschema
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from services.knowledge import case_file as cf  # noqa: E402
+
+SCHEMA = json.loads((Path(__file__).with_name("case_file.schema.json")).read_text())
+OWNERS = cf.Owners(*(cf.OwnerEndpoint("http://x") for _ in range(6)))
+CALLER = cf.Caller("persona-cycle", ("persona_session",), "sess-1", persona_id="persona-2448c7053e33ea48da47")
+NOW = lambda: datetime(2026, 12, 10, tzinfo=timezone.utc)  # noqa: E731
+TENANT = "tenant-a"
+MEMBER = "artifact-persona-paper-a81b4fd15944698341aa"
+FAMILY = "daily_learning_paper_momentum"
+
+# Hosted registry entry shape (strategy_logic kind close_to_close_momentum, parameters.symbols [0050.TWSE]).
+ENTRY = {
+    "registry_id": MEMBER, "strategy_id": "strategy-persona-039ad01f8bcd2b4aa466", "artifact_type": "strategy_artifact",
+    "artifact_state": "approved",
+    "metadata": {"strategy_artifact": {
+        "strategy_id": "strategy-persona-039ad01f8bcd2b4aa466",
+        "strategy_logic": {"kind": "close_to_close_momentum"},
+        "parameters": {"symbols": ["0050.TWSE"], "lookback": 20}}},
+}
+INTERNAL_SCAN = (
+    "persona-2448c7053e33ea48da47", "strategy-persona-039ad01f8bcd2b4aa466", MEMBER, "e181450a", "2026-W50", "MT-1",
+    "MT-2", FAMILY, "weight_change", "trial_admission", "missing_dataset", "close_to_close_momentum",
+)
+
+
+class Run:
+    """Composes one case file with the owner calls stubbed; records what was sent."""
+
+    def __init__(self, subject, *, pool_members=(), instruments=("2330.TWSE",), instruments_down=False, search_down=False, registry_down=False):
+        self.search, self.instrument_reads, self.paths = [], 0, []
+        members = [{"artifact_ref": m, "stage": "active"} for m in pool_members]
+
+        def call(endpoint, path, *, tenant_id, method="GET", body=None, params=None, timeout=10.0):
+            self.paths.append(path)
+            if path.endswith("/instruments"):
+                self.instrument_reads += 1
+                if instruments_down:
+                    raise cf.OwnerUnavailable("http_404")
+                return {"persona_id": "p", "instruments": list(instruments)}
+            if path.startswith("/api/registry/entries/"):
+                if registry_down:
+                    raise cf.OwnerUnavailable("http_404")
+                return ENTRY
+            if path.endswith("/strategy-pool"):
+                return {"pool_version": 1, "members": members}
+            if path.endswith("/versions"):
+                return {"versions": [], "refusals": []}
+            if path.startswith("/api/telemetry"):
+                return {"summaries": []}
+            if path.startswith("/api/memory/retrieve"):
+                return {"hits": []}
+            if path == "/api/search/v2/query":
+                self.search.append(body)
+                if search_down:
+                    raise cf.OwnerUnavailable("timeout")
+                return {"retrieval_mode": "hybrid", "results": [{
+                    "result_id": "r1", "relevance_score": 0.5, "citations": ["doc:1"],
+                    "matched_items": [{"object_id": "o1", "excerpt": "x", "source_dedupe_key": "page-1"}]}]}
+            return [] if "/entries" in path else {}
+
+        with mock.patch.object(cf, "http_json", call):
+            self.out = cf.compose_case_file(subject, CALLER, OWNERS, now=NOW, record_search_request=True)
+        jsonschema.validate(self.out, SCHEMA)
+        self.evidence = self.out["groups"]["evidence"]
+
+
+def subj(decision_type, family, **kw):
+    base = dict(decision_type=decision_type, persona_id="persona-2448c7053e33ea48da47", tenant_id=TENANT,
+                strategy_family=family)
+    base.update(kw)
+    return cf.Subject(**base)
+
+
+def hosted_runs():
+    return {
+        "empty_pool_instrument": Run(subj("weight_change", FAMILY, member_artifact_refs=("artifact-removed",)),
+                                   registry_down=True),
+        "active_member_0050": Run(subj("weight_change", FAMILY, member_artifact_refs=(MEMBER,)),
+                                  pool_members=(MEMBER,)),
+        "weekly_pool_meeting": Run(subj("consult", "MT-1", question=""), pool_members=(MEMBER,)),
+        "research_demand": Run(subj("research_demand", FAMILY, strategy_families=(FAMILY,),
+                                    missing_datasets=("daily_bars_volume",))),
+        "evolution_proposal": Run(subj("evolution_proposal", FAMILY, member_artifact_refs=(MEMBER,),
+                                       strategy_families=("strategy-persona-039ad01f8bcd2b4aa466",))),
+    }
+
+
+class EvidenceQuestionTests(unittest.TestCase):
+    def test_real_subjects_send_no_internal_id_in_query_or_terms(self):
+        runs = hosted_runs()
+        self.assertEqual(len(runs["empty_pool_instrument"].search), 1)
+        for name, run in runs.items():
+            self.assertEqual(len(run.search), 1, name)
+            body = run.search[0]
+            text = " ".join([body["query"], *body["keyword_terms"]])
+            for needle in INTERNAL_SCAN:
+                self.assertNotIn(needle, text, (name, needle))
+            self.assertFalse(cf.contains_internal_id(text), (name, text))
+            self.assertEqual(run.evidence["question"]["version"], cf.QUESTION_VERSION)
+
+    def test_empty_pool_uses_persona_record_instrument_once(self):
+        run = Run(subj("research_demand", FAMILY, strategy_families=(FAMILY,)), pool_members=())
+        self.assertEqual(run.instrument_reads, 1)
+        body = run.search[0]
+        self.assertEqual(body["keyword_terms"], ["台積電", "2330"])
+        self.assertIn("台積電 (2330)", body["query"])
+        self.assertEqual(run.evidence["question"]["underlying_source"], "persona_record")
+
+    def test_active_member_0050_from_registry_with_mechanism_and_no_persona_read(self):
+        run = Run(subj("weight_change", FAMILY, member_artifact_refs=(MEMBER,)), pool_members=(MEMBER,))
+        body = run.search[0]
+        self.assertEqual(run.instrument_reads, 0)
+        self.assertEqual(body["keyword_terms"], ["0050"])  # no name for 0050 in the vocabulary: the code as it is
+        self.assertIn("close to close momentum", body["query"])
+        self.assertIn("0050", body["query"])
+        self.assertEqual(run.evidence["question"]["mechanism_terms"], ["momentum"])
+        self.assertEqual(run.evidence["question"]["underlying_source"], "registry")
+        self.assertEqual(run.out["subject"]["underlyings"], [])  # the facts subject is not rewritten
+
+    def test_subject_underlyings_come_first_and_skip_persona_read(self):
+        run = Run(subj("trial_admission", FAMILY, underlyings=("2317.TWSE",), member_artifact_refs=(MEMBER,)))
+        self.assertEqual(run.instrument_reads, 0)
+        self.assertEqual(run.search[0]["keyword_terms"][:2], ["鴻海", "2317"])
+        self.assertEqual(run.evidence["question"]["underlying_source"], "subject")
+
+    def test_persona_read_is_at_most_one_even_with_no_answer(self):
+        run = Run(subj("research_demand", FAMILY, strategy_families=(FAMILY,)), instruments=(), instruments_down=True)
+        self.assertEqual(run.instrument_reads, 1)
+
+    def test_nothing_known_sends_no_search_and_records_no_question(self):
+        run = Run(subj("research_demand", FAMILY, strategy_families=(FAMILY,)), instruments=())
+        self.assertEqual(run.search, [])
+        ev = run.evidence
+        self.assertEqual((ev["status"], ev["reason"], ev["items"], ev["unavailable"]), ("empty", "no_question", [], []))
+        self.assertEqual(ev["question"]["missing"], ["underlying", "mechanism"])
+        self.assertNotIn("search_query", ev["question"])
+
+    def test_search_failure_is_still_unavailable_not_no_question(self):
+        run = Run(subj("weight_change", FAMILY, member_artifact_refs=(MEMBER,)), pool_members=(MEMBER,), search_down=True)
+        self.assertEqual(run.evidence["status"], "unavailable")
+        self.assertEqual(run.evidence["unavailable"], [{"owner": "search_gateway", "reason": "timeout"}])
+
+    def test_typed_topic_joins_sentence_without_ids_and_generated_topic_does_not(self):
+        typed = Run(subj("consult", "MT-2", member_artifact_refs=(), underlyings=("2330",),
+                         question="Should we cut persona-2448c7053e33ea48da47 exposure in 2026-W50 for MT-1?"))
+        q = typed.search[0]["query"]
+        self.assertIn("Should we cut", q)
+        self.assertIn("台積電 (2330)", q)
+        self.assertFalse(cf.contains_internal_id(q), q)
+        title = "Pool evolution review for persona-2448c7053e33ea48da47 (2026-W50)"
+        generated = Run(subj("consult", "MT-1", underlyings=("2330",), question=""))
+        self.assertNotIn("Pool evolution", generated.search[0]["query"])
+        self.assertNotIn(title, generated.search[0]["query"])
+
+    def test_keyword_terms_cap_and_unknown_code_used_as_is(self):
+        q = cf.build_evidence_question(subj("consult", "x", underlyings=("2330", "9999", "2317", "2454", "2308", "2382")))
+        self.assertEqual(q["keyword_terms"], ["台積電", "2330", "9999", "鴻海", "2317", "聯發科", "2454"])  # first four codes only
+        self.assertEqual(len(q["underlyings"]), 4)
+
+    def test_vocabulary_unreadable_degrades_to_codes(self):
+        cf._security_names_by_code.cache_clear()
+        try:
+            with mock.patch.object(cf, "_SECURITY_VOCABULARY", Path("/nonexistent/vocab.json")):
+                q = cf.build_evidence_question(subj("consult", "x", underlyings=("2330",)))
+            self.assertEqual(q["keyword_terms"], ["2330"])
+        finally:
+            cf._security_names_by_code.cache_clear()
+
+    def test_memory_query_tags_and_other_groups_unchanged(self):
+        sub = subj("weight_change", FAMILY, underlyings=("2330",), member_artifact_refs=(MEMBER,),
+                   missing_datasets=("daily_bars_volume",))
+        self.assertEqual(cf.lesson_query(sub), (
+            f"{FAMILY} 2330 daily_bars_volume weight change",
+            [f"family:{FAMILY}", "decision:weight_change", "dataset:daily_bars_volume", "underlying:2330"]))
+        with_q, without = Run(sub, pool_members=(MEMBER,)), Run(sub, pool_members=(MEMBER,))
+        a, b = with_q.out, without.out
+        for g in ("facts", "similar_history", "lessons"):
+            self.assertEqual(a["groups"][g], b["groups"][g])
+        self.assertEqual(a["lesson_query"], b["lesson_query"])
+        self.assertEqual(a["lesson_query"]["query"], cf.lesson_query(sub)[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

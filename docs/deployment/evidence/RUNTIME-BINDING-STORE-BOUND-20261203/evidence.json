@@ -1,0 +1,163 @@
+{
+  "task_id": "RUNTIME-BINDING-STORE-BOUND-20261203",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "result": "implemented_pending_review_and_hosted_acceptance",
+  "source_commit": "df0979e818b1a1419100b98bddc0d6a046467847",
+  "register_class": "RC3 WP3.1 remaining writers: runtime_bindings.json",
+  "scope": "Implementation + unit/integration evidence; hosted acceptance (AC9) pending release.",
+  "reader_inventory": {
+    "complete": true,
+    "readers": [
+      {
+        "service": "paper signal producer",
+        "call": "GET /api/runtime-fleet/desired-state?stage=paper&include_excluded=true, then GET /api/runtime-bindings/{id}",
+        "maximum_age": "Recent retired discovery is strictly less than 45 days; forward successor hydration also requires reachable lineage.",
+        "references": [
+          "services/execution/lean_runtime/intraday_settlement.py:63",
+          "services/execution/lean_runtime/paper_signal_producer.py:2070",
+          "services/execution/lean_runtime/paper_signal_producer.py:3414",
+          "services/execution/lean_runtime/paper_signal_producer.py:3497"
+        ]
+      },
+      {
+        "service": "paper account ledger carry",
+        "call": "_bind_performance_ledger calls list_by_pool, then verified_paper_account_lineage; BindPerformanceAccount verifies the complete lineage again.",
+        "maximum_age": "No elapsed-age bound. Requires the account's entire forward ancestry. The 4096-node safety guard is not an age or fleet storage retention contract.",
+        "failure_if_truncated": "paper_account_forward_lineage_unverified, paper_account_disconnected_binding, or paper_account_ledger_lineage_mismatch; adoption fails closed.",
+        "references": [
+          "services/execution/lean_runtime/paper_runtime.py:140",
+          "services/execution/lean_runtime/paper_runtime.py:5876",
+          "services/execution/lean_runtime/paper_runtime.py:8423",
+          "services/telemetry/main.py:379",
+          "services/runtime-manager/main.py:691"
+        ]
+      },
+      {
+        "service": "paper fleet reconciler",
+        "call": "GET desired-state with include_excluded=true; _cleanup_retired_state_files consumes excluded retired bindings.",
+        "maximum_age": "No elapsed-age bound. Pending fill/performance publications, pending lifecycle outbox rows, or unreadable files defer cleanup. Legacy account adoption must be proven before unlinking its per-binding ledger.",
+        "failure_if_truncated": "Once an old retirement disappears from excluded, this cleanup loop no longer discovers its retained files; a finite hot window alone is insufficient.",
+        "references": [
+          "services/paper_fleet_reconciler/paper_fleet_reconciler.py:1322",
+          "services/paper_fleet_reconciler/paper_fleet_reconciler.py:2041"
+        ]
+      },
+      {
+        "service": "telemetry Evidence E-4",
+        "call": "_RuntimeBindingAdapter.get_binding uses GET /api/runtime-bindings/{id}; ingest verifies event.created_at lies between effective_at and retired_at.",
+        "maximum_age": "The binding lookup and E-4 check impose no wall-clock age limit on historical binding reads. E-4 compares event time with the binding interval, not retirement time with now.",
+        "failure_if_evicted": "404 becomes an unknown binding and evidence validation fails closed.",
+        "references": [
+          "services/telemetry/main.py:329",
+          "services/telemetry/main.py:351",
+          "services/telemetry/ingest_svc.py:1865"
+        ]
+      },
+      {
+        "service": "BFF persona and runtime read surfaces",
+        "call": "RuntimePort reads GET /api/runtime-bindings; persona detail reads list_runtime_bindings; runtime API exposes list and detail.",
+        "maximum_age": "No explicit history-age parameter or retention limit at these call sites; exact historical UI requirements remain to be established.",
+        "references": [
+          "services/control-plane/bff/core/owner_reads.py:836",
+          "services/control-plane/bff/personas/routes/detail.py:284",
+          "services/control-plane/bff/runtime/router.py:574",
+          "services/control-plane/bff/runtime/router.py:661"
+        ]
+      },
+      {
+        "service": "persona provisioning receipts and retirement",
+        "call": "_runtime_bindings_for_case unions list_by_plan and list_by_pool; _retire_runtime_bindings observes terminal status by binding id.",
+        "maximum_age": "No elapsed-age bound on the case reader or terminal observation.",
+        "references": [
+          "services/control-plane/bff/personas/service.py:1415",
+          "services/control-plane/bff/persona_provisioning_coordinator.py:1209"
+        ]
+      },
+      {
+        "service": "trade journey (BFF projections and hosted lifecycle probe)",
+        "call": "services/control-plane/bff/trade_journeys.py only extracts binding_id from journey projection snapshots and matches open incidents; it issues no runtime-manager binding read. services/trade_journey/hosted_lifecycle_probe.py compares runtime_binding_id/capital_pool_id/plan_id/persona_capital_binding_id of the case provisioning receipt's authoritative_readback runtime_binding against the case row; the binding is read through the persona provisioning receipt (list_by_plan/list_by_pool), which includes archived lineage.",
+        "maximum_age": "No elapsed-age bound; served from the archive by pool_id/plan_id list and detail reads.",
+        "references": [
+          "services/control-plane/bff/trade_journeys.py:1460",
+          "services/trade_journey/hosted_lifecycle_probe.py:789",
+          "services/trade_journey/hosted_lifecycle_probe.py:805"
+        ]
+      }
+    ],
+    "direct_file_readers_checked": [
+      {
+        "reference": "services/source_ingestion/provider_adapters.py:1238",
+        "behavior": "Only active paper bindings and market-input-paused paper bindings contribute held symbols; retaining all nonterminal bindings covers this reader."
+      },
+      {
+        "reference": "services/deployment/service.py:1287",
+        "behavior": "Reads the canonical JSON file and filters by _ACTIVE_RUNTIME_STATUSES; this investigation does not propose changing this reader."
+      }
+    ],
+    "retention_rule": "Hot file keeps every non-terminal binding plus terminal bindings retired <45 days (the only reader with a hard window: paper producer recent-retired discovery and desired-state include_excluded). Every reader with no age bound (ledger lineage, E-4, BFF, provisioning, trade journey) is served from the archive via detail and pool/plan list reads; reconciler retired-state cleanup discovery beyond 45 days is the accepted Option A tradeoff."
+  },
+  "hosted_baseline": {
+    "source": "Supervisor-generated task brief; not independently remeasured by this worker.",
+    "canonical_bytes": 1856026,
+    "canonical_records": 175,
+    "active": 4,
+    "retired": 168,
+    "failed": 3,
+    "record_bytes_min": 5193,
+    "record_bytes_median": 9241,
+    "record_bytes_max": 11970,
+    "old_copies": [
+      "runtime_bindings.json.bak.pre-null-lineage-retire-20261002T161440Z",
+      "runtime_bindings.json.pre-null-lineage-retire-20261002T161440Z"
+    ],
+    "old_copies_disposition": "Untouched. Shipped cleanup or a named release dry-run is still required; no hosted file operation was performed."
+  },
+  "runtime_budget": {
+    "new_runtime_writers": 1,
+    "new_recurring_jobs": 0,
+    "hot_file_expected": "4 live + bindings retired <45d instead of 175 (1.86 MB); each save rewrites far less, twice",
+    "archive_expected": "168 older-than-window records upper bound ~100 KB"
+  },
+  "validation": {
+    "functional_tests_run": true,
+    "commands": [
+      "pytest services/runtime_manager services/runtime-manager: 348 passed (includes 16 store-bound tests)",
+      "pytest services/paper_fleet_reconciler: 117 passed, 2 skipped",
+      "scripts/check_storage_manifest.py passed",
+      "Previously: telemetry/dispatch adapter 155 passed; paper_signal_producer + paper_runtime 509 passed, 1 env-only failure (asyncpg missing, identical on dev)"
+    ],
+    "hosted_verification_run": false,
+    "existing_tests_changed": false,
+    "hosted_acceptance_pending": "AC9 requires a release; read-only counts and archived detail GET after deploy"
+  },
+  "resolution": {
+    "operator_approval": "Option A two-tier (hot working set + compact immutable archive), 2026-12-08",
+    "blocker": "resolved by approval; no downstream reader edited"
+  },
+  "implementation": {
+    "hot_file": "runtime_bindings.json keeps all non-terminal and terminal bindings retired within HOT_TERMINAL_WINDOW_DAYS=45",
+    "archive": "runtime_bindings_archive.jsonl, one compact record per line (required ids, status, effective_at, retired_at, rollback fields, metadata keys tenant_id/persona_id/runtime_id/capital_pool_id/deployment_mode/replacement_kind/replacement_parent_binding_id/replacement_binding_id)",
+    "reads": "GET detail serves archive via store.get; GET list by pool_id/plan_id includes archived lineage; desired-state and unfiltered list read hot only",
+    "atomicity": "save order archive -> .bak -> canonical; crash leaves record in both files, load keeps hot copy and drops archive duplicate; no window in neither. Failed canonical write leaves in-memory state unchanged (tested)",
+    "cap_cleanup": "ARCHIVE_MAX_RECORDS=5000, ARCHIVE_MAX_BYTES=4MiB; oldest-first eviction only for pools with no hot binding; never rejects lifecycle writes",
+    "record_size_estimate": "~0.6 KB compact vs 5-12 KB full (median 9.2 KB); ~1 record/day growth at hosted baseline",
+    "legacy_copies": "RuntimeBindingStore.cleanup_legacy_copies(dry_run) runs on startup (apply) once canonical loaded; report in store.legacy_cleanup_report; dry-run tested; not manual",
+    "new_recurring_jobs": 0
+  },
+  "accepted_tradeoff": "Per Option A, terminal bindings older than 45 days leave desired-state include_excluded; reconciler cleanup discovery for retired state older than 45 days is the accepted window.",
+  "review_round_fixes": {
+    "startup_rotation": "RuntimeBindingStore.__init__ rotates pre-existing terminal bindings older than 45d at load (hosted 175 records shrink at first start, no later write needed). Test: test_startup_load_rotates_preexisting_old_terminal",
+    "eviction_moved_ids": "_plan_eviction hot_pools now excludes bindings moved in the same save. Test: test_eviction_does_not_protect_pools_rotated_in_same_save",
+    "bak_resurrection": "_save always refreshes .bak, including an empty hot set, so _load cannot resurrect rotated records. Test: test_empty_hot_set_does_not_resurrect_stale_bak",
+    "patch_metadata": "Archived bindings are immutable: patch_metadata raises RuntimeBindingError and never touches _bindings. Test: test_patch_metadata_rejects_archived_binding",
+    "ac7_tests": "Real verified_paper_account_lineage across an archived predecessor (and fail-closed without it); service.replace + idempotent replay across rotation; true mid-move failure (archive already written, canonical write raises, canonical still holds the record, reload recovers)."
+  },
+  "existing_tests_changed": false,
+  "ci_red_fix": {
+    "failure": "Service suites (runtime): 4 telemetry retirement-ack tests (services/telemetry/test_runtime_summary_projection.py TestRetirementEventDeliveryThroughRealAuth) — ack write hit 'archived and immutable' and sweep ignored archived bindings.",
+    "fix": "Rotation holds back a terminal binding whose retirement telemetry is unacked while any retirement emitter is attached; patch_metadata allows only retirement_telemetry_* keys on archived records (archive rewritten with .bak); compaction preserves ack keys; service.py gives the emitter a hot+archive store view so the sweep acks archived retirements.",
+    "tradeoff": "If telemetry is down, unacked retirements stay in the canonical file until acked (bounded by retired count; no data loss).",
+    "tests_changed": "none weakened; added test_unacked_retirement_stays_hot_and_ack_lands_in_archive; test_service_replace_and_replay_across_rotation now acks the retired source first (rotation intentionally waits for ack when an emitter is attached)."
+  }
+}

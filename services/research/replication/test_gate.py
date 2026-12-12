@@ -590,6 +590,143 @@ class TestReplicationGate(unittest.TestCase):
         self.assertTrue(response.passed)
         self.assertEqual(response.admission_status, CandidateAdmissionStatus.ADMITTED)
 
+    def test_nonfinite_sharpe_20261207_shape_fails_closed_with_json_safe_details(self):
+        """12/7 #23 shape (IS/OOS inf, deflated inf, 0 round trips): fails sharpe_values_finite and all 3 OOS Sharpe checks."""
+        import json
+
+        request = self._build_request()
+        request.backtest_evaluation["backtest_run_id"] = "bt-test-nonfinite-20261207-23"
+        request.backtest_evaluation["in_sample"]["sharpe_ratio"] = float("inf")
+        request.backtest_evaluation["in_sample"]["sharpe_undefined_reason"] = "no_trading_activity"
+        request.backtest_evaluation["in_sample"]["sharpe_instruments_defined"] = 0
+        request.backtest_evaluation["in_sample"]["sharpe_instruments_excluded"] = {
+            "no_trading_activity": 2
+        }
+        request.backtest_evaluation["out_of_sample"]["sharpe_ratio"] = float("inf")
+        request.backtest_evaluation["out_of_sample"]["round_trips"] = 0
+        request.backtest_evaluation["out_of_sample"]["sharpe_undefined_reason"] = "no_trading_activity"
+        request.backtest_evaluation["out_of_sample"]["sharpe_instruments_defined"] = 0
+        request.backtest_evaluation["out_of_sample"]["sharpe_instruments_excluded"] = {
+            "no_trading_activity": 2
+        }
+        _bind_run(request, self.gate)
+
+        response = self.gate.evaluate_candidate(request)
+        self.assertFalse(response.passed)
+        bt_result = next(r for r in response.results if r.criterion_id == "real_backtest_validation")
+        self.assertFalse(bt_result.passed)
+
+        checks = bt_result.details["checks"]
+        self.assertFalse(checks["sharpe_values_finite"])
+        self.assertFalse(checks["oos_sharpe_positive_after_costs"])
+        self.assertFalse(checks["oos_sharpe_exceeds_deflated_threshold"])
+        self.assertFalse(checks["oos_sharpe_beats_buy_and_hold"])
+        self.assertFalse(checks["oos_minimum_round_trips_met"])
+        self.assertIn("sharpe_values_finite", bt_result.details["failed_checks"])
+
+        self.assertIsNone(bt_result.details["in_sample_sharpe_ratio"])
+        self.assertIsNone(bt_result.details["out_of_sample_sharpe_ratio"])
+        self.assertIsNone(bt_result.details["deflated_sharpe_ratio"])
+        self.assertEqual(
+            bt_result.details["undefined_sharpe"],
+            {"in_sample": "no_trading_activity", "out_of_sample": "no_trading_activity"},
+        )
+        self.assertEqual(
+            bt_result.details["sharpe_instruments"]["out_of_sample"],
+            {"defined": 0, "excluded": {"no_trading_activity": 2}},
+        )
+        self.assertIn("IS Sharpe=undefined", bt_result.evidence)
+        self.assertIn("OOS Sharpe=undefined", bt_result.evidence)
+        self.assertNotIn("inf", bt_result.evidence.lower())
+        serialized = json.dumps(bt_result.details, allow_nan=False)
+        self.assertIn('"out_of_sample_sharpe_ratio": null', serialized)
+
+    def test_in_sample_undefined_only_fails_sharpe_values_finite(self):
+        import json
+
+        request = self._build_request()
+        request.backtest_evaluation["backtest_run_id"] = "bt-test-nonfinite-is-only"
+        request.backtest_evaluation["in_sample"]["sharpe_ratio"] = float("nan")
+        request.backtest_evaluation["in_sample"]["sharpe_undefined_reason"] = "zero_return_variance"
+        _bind_run(request, self.gate)
+
+        response = self.gate.evaluate_candidate(request)
+        self.assertFalse(response.passed)
+        bt_result = next(r for r in response.results if r.criterion_id == "real_backtest_validation")
+        self.assertFalse(bt_result.passed)
+        self.assertFalse(bt_result.details["checks"]["sharpe_values_finite"])
+        self.assertEqual(bt_result.details["failed_checks"], ["sharpe_values_finite"])
+        self.assertIsNone(bt_result.details["in_sample_sharpe_ratio"])
+        self.assertIsNotNone(bt_result.details["out_of_sample_sharpe_ratio"])
+        self.assertEqual(
+            bt_result.details["undefined_sharpe"],
+            {"in_sample": "zero_return_variance"},
+        )
+        self.assertIn("IS Sharpe=undefined", bt_result.evidence)
+        json.dumps(bt_result.details, allow_nan=False)
+
+    def test_walk_forward_fold_inf_fails_walk_forward_and_sharpe_finite(self):
+        import json
+
+        request = self._build_request()
+        request.backtest_evaluation["backtest_run_id"] = "bt-test-nonfinite-wf-fold"
+        request.backtest_evaluation["walk_forward"]["folds"][1]["sharpe_ratio"] = float("inf")
+        request.backtest_evaluation["walk_forward"]["folds"][1]["sharpe_undefined_reason"] = (
+            "no_trading_activity"
+        )
+        _bind_run(request, self.gate)
+
+        response = self.gate.evaluate_candidate(request)
+        self.assertFalse(response.passed)
+        bt_result = next(r for r in response.results if r.criterion_id == "real_backtest_validation")
+        self.assertFalse(bt_result.passed)
+        self.assertFalse(bt_result.details["checks"]["sharpe_values_finite"])
+        self.assertFalse(bt_result.details["checks"]["walk_forward_consistent_across_folds"])
+        self.assertIsNone(bt_result.details["walk_forward_fold_sharpes"][1])
+        self.assertEqual(
+            bt_result.details["undefined_sharpe"],
+            {"walk_forward_fold_2": "no_trading_activity"},
+        )
+        json.dumps(bt_result.details, allow_nan=False)
+
+    def test_benchmark_nonfinite_sharpe_fails_sharpe_finite_and_beats_buy_and_hold(self):
+        import json
+
+        request = self._build_request()
+        request.backtest_evaluation["backtest_run_id"] = "bt-test-nonfinite-benchmarks"
+        request.backtest_evaluation["benchmarks"]["buy_and_hold_same_symbols"]["sharpe_ratio"] = float("nan")
+        request.backtest_evaluation["benchmarks"]["tw_0050"]["sharpe_ratio"] = float("inf")
+        _bind_run(request, self.gate)
+
+        response = self.gate.evaluate_candidate(request)
+        self.assertFalse(response.passed)
+        bt_result = next(r for r in response.results if r.criterion_id == "real_backtest_validation")
+        self.assertFalse(bt_result.passed)
+        self.assertFalse(bt_result.details["checks"]["sharpe_values_finite"])
+        self.assertFalse(bt_result.details["checks"]["oos_sharpe_beats_buy_and_hold"])
+        self.assertIsNone(bt_result.details["buy_and_hold_sharpe_ratio"])
+        self.assertIsNone(bt_result.details["tw_0050_sharpe_ratio"])
+        self.assertEqual(
+            bt_result.details["undefined_sharpe"],
+            {"buy_and_hold": "unexplained_non_finite", "tw_0050": "unexplained_non_finite"},
+        )
+        json.dumps(bt_result.details, allow_nan=False)
+
+    def test_fully_finite_candidate_passes_unchanged_and_serializes_cleanly(self):
+        import json
+
+        request = self._create_valid_request()
+        response = self.gate.evaluate_candidate(request)
+        self.assertTrue(response.passed)
+        bt_result = next(r for r in response.results if r.criterion_id == "real_backtest_validation")
+        self.assertTrue(bt_result.passed)
+        self.assertTrue(bt_result.details["checks"]["sharpe_values_finite"])
+        self.assertEqual(bt_result.details["undefined_sharpe"], {})
+        self.assertIn("in_sample", bt_result.details["sharpe_instruments"])
+        self.assertIn("out_of_sample", bt_result.details["sharpe_instruments"])
+        self.assertIn("walk_forward_folds", bt_result.details["sharpe_instruments"])
+        json.dumps(bt_result.details, allow_nan=False)
+
 
 class TestPromotionRequest(unittest.TestCase):
     """Tests for promotion request creation."""

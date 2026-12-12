@@ -81,6 +81,13 @@ RATE_LIMIT_FALLBACK_WAIT_SECONDS = 60.0
 RATE_LIMIT_RESET_SLACK_SECONDS = 1.0
 FETCH_MAX_ATTEMPTS = 3
 FETCH_BACKOFF_SECONDS = 1.0
+TRANSIENT_TRANSPORT_ERRORS = (
+    http.client.HTTPException,
+    ConnectionError,
+    TimeoutError,
+    urllib.error.URLError,
+)
+RUN_DISCOVERY_LOOKBACK_SECONDS = 120
 
 
 def rate_limit_wait_seconds(
@@ -324,12 +331,7 @@ def fetch_url_json(
             if exc.code < 500:
                 raise
             last = exc
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            ConnectionError,
-            http.client.HTTPException,
-        ) as exc:
+        except TRANSIENT_TRANSPORT_ERRORS as exc:
             last = exc
         else:
             return json.loads(raw.decode("utf-8"))
@@ -478,216 +480,6 @@ def restore_read_only_profile(
     return restored
 
 
-def validate_bootstrap_identity(
-    backend_sha: str,
-    frontend_sha: str,
-) -> tuple[str, str]:
-    """Validate that bootstrap predecessor backend and frontend SHAs are exact 40-character lowercase hex commits."""
-    norm_bff = exact_sha(backend_sha, "bootstrap predecessor backend SHA")
-    norm_fe = exact_sha(frontend_sha, "bootstrap predecessor frontend SHA")
-    return norm_bff, norm_fe
-
-
-def check_ancestor_commits(
-    backend_sha: str,
-    frontend_sha: str,
-    *,
-    backend_dev_ref: str = "refs/remotes/origin/dev",
-    frontend_dev_ref: str = "refs/remotes/origin/dev",
-    backend_git_dir: str | Path | None = None,
-    frontend_git_dir: str | Path | None = None,
-    git_checker: Callable[[str, str, str | Path | None], bool] | None = None,
-) -> None:
-    """Verify that bootstrap predecessor SHAs are ancestors of their protected dev branch tips."""
-    def _default_git_is_ancestor(commit: str, ref: str, git_dir: str | Path | None) -> bool:
-        cmd = ["git"]
-        if git_dir:
-            cmd.extend(["-C", str(git_dir)])
-        cmd.extend(["merge-base", "--is-ancestor", commit, ref])
-        res = subprocess.run(cmd, capture_output=True)
-        return res.returncode == 0
-
-    checker = git_checker or _default_git_is_ancestor
-    if not checker(backend_sha, backend_dev_ref, backend_git_dir):
-        raise ControllerError(
-            f"bootstrap predecessor backend commit {backend_sha} is not an ancestor of {backend_dev_ref}"
-        )
-    if not checker(frontend_sha, frontend_dev_ref, frontend_git_dir):
-        raise ControllerError(
-            f"bootstrap predecessor frontend commit {frontend_sha} is not an ancestor of {frontend_dev_ref}"
-        )
-
-
-def check_empty_host_prerequisite(
-    fe_base_url: str,
-    *,
-    fetch_fn: Callable[[str], dict[str, Any]] | None = None,
-) -> None:
-    """Admit only an explicit HTTP 404 as the empty-host sentinel.
-
-    Authentication failures, server errors, malformed JSON, TLS failures and
-    timeouts are not evidence that a host is empty and therefore fail closed.
-    """
-    if not fe_base_url or not (fe_base_url.startswith("https://") or fe_base_url.startswith("http://")):
-        raise ControllerError(
-            f"empty-host bootstrap prerequisite failed closed: invalid fe_base_url: {fe_base_url!r}"
-        )
-    fetcher = fetch_fn or fetch_url_json
-    fe_deployment_url = f"{fe_base_url.rstrip('/')}/deployment.json"
-    try:
-        fetcher(fe_deployment_url)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return
-        raise ControllerError(
-            f"empty-host bootstrap prerequisite failed closed: deployment.json returned HTTP {exc.code}"
-        ) from exc
-    except Exception as exc:
-        raise ControllerError(
-            f"empty-host bootstrap prerequisite failed closed: deployment.json could not be verified: {exc}"
-        ) from exc
-    raise ControllerError(
-        "repeated bootstrap is rejected: host already serves deployment.json"
-    )
-
-
-def verify_bootstrap_served_identity(
-    *,
-    bff_base_url: str,
-    fe_base_url: str,
-    expected_backend_sha: str,
-    expected_frontend_sha: str,
-    fetch_fn: Callable[[str], dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Verify that the bootstrapped predecessor pair has exact served BFF and FE identity readback in strict live read-only mode."""
-    fetcher = fetch_fn or fetch_url_json
-    # 1. Verify BFF version
-    bff_version_url = f"{bff_base_url.rstrip('/')}/bff/version"
-    try:
-        bff_data = fetcher(bff_version_url)
-    except Exception as exc:
-        raise ControllerError(f"bootstrap served identity verification failed reaching BFF: {exc}") from exc
-
-    observed_bff_sha = exact_sha(
-        bff_data.get("source_commit_sha") or bff_data.get("commit") or "",
-        "served BFF commit SHA",
-    )
-    if observed_bff_sha != expected_backend_sha:
-        raise ControllerError(
-            f"bootstrap served identity mismatch fails closed: BFF served {observed_bff_sha} != expected {expected_backend_sha}"
-        )
-
-    # 2. Verify FE deployment.json
-    fe_deployment_url = f"{fe_base_url.rstrip('/')}/deployment.json"
-    try:
-        fe_data = fetcher(fe_deployment_url)
-    except Exception as exc:
-        raise ControllerError(f"bootstrap served identity verification failed reaching frontend: {exc}") from exc
-
-    observed_fe_sha = exact_sha(
-        fe_data.get("frontendSha") or fe_data.get("commit") or (fe_data.get("frontend") or {}).get("commitSha") or "",
-        "served frontend commit SHA",
-    )
-    if observed_fe_sha != expected_frontend_sha:
-        raise ControllerError(
-            f"bootstrap served identity mismatch fails closed: FE served {observed_fe_sha} != expected {expected_frontend_sha}"
-        )
-
-    manifest_bff_sha_raw = (
-        fe_data.get("bffCommit")
-        or fe_data.get("bffSourceCommitSha")
-        or (fe_data.get("bff") or {}).get("sourceCommitSha")
-    )
-    if manifest_bff_sha_raw:
-        observed_manifest_bff_sha = exact_sha(manifest_bff_sha_raw, "served frontend manifest BFF commit SHA")
-        if observed_manifest_bff_sha != expected_backend_sha:
-            raise ControllerError(
-                f"bootstrap served identity mismatch fails closed: FE manifest BFF {observed_manifest_bff_sha} != expected {expected_backend_sha}"
-            )
-
-    # Must be read-only profile
-    profile = fe_data.get("profile") or fe_data.get("deploymentProfile")
-    if profile != "read-only":
-        raise ControllerError(
-            f"bootstrap served identity must be in read-only profile, got {profile!r}"
-        )
-
-    # Must be strict live read-only buildMode if present
-    build_mode = fe_data.get("buildMode")
-    if isinstance(build_mode, dict):
-        if (
-            build_mode.get("VITE_BFF_MODE") != "live"
-            or build_mode.get("VITE_BFF_FALLBACK") != "strict"
-            or str(build_mode.get("VITE_BFF_REAL_WRITES", "")).lower() != "false"
-            or str(build_mode.get("VITE_BFF_ALLOW_DEV_STUB_WRITES", "")).lower() != "false"
-        ):
-            raise ControllerError("bootstrap frontend must be deployed in strict live read-only mode")
-
-    return {
-        "status": "verified",
-        "observed_bff_sha": observed_bff_sha,
-        "observed_fe_sha": observed_fe_sha,
-        "profile": "read-only",
-        "verified_at": utc_now(),
-        "manifest": fe_data,
-    }
-
-
-def admit_bootstrap_predecessor(
-    *,
-    backend_sha: str,
-    frontend_sha: str,
-    fe_base_url: str | None = None,
-    backend_dev_ref: str = "refs/remotes/origin/dev",
-    frontend_dev_ref: str = "refs/remotes/origin/dev",
-    backend_git_dir: str | Path | None = None,
-    frontend_git_dir: str | Path | None = None,
-    fetch_fn: Callable[[str], dict[str, Any]] | None = None,
-    git_checker: Callable[[str, str, str | Path | None], bool] | None = None,
-    compat_checker: Callable[[str, str], bool] | None = None,
-) -> dict[str, Any]:
-    """Execute governed one-time bootstrap admission for an empty dev host."""
-    # 1. Repeated bootstrap check: if host already has deployment.json, fail closed
-    if fe_base_url:
-        check_empty_host_prerequisite(fe_base_url, fetch_fn=fetch_fn)
-
-    # 2. Malformed identity check
-    norm_bff, norm_fe = validate_bootstrap_identity(backend_sha, frontend_sha)
-
-    # 3. Ancestor commits check
-    check_ancestor_commits(
-        norm_bff,
-        norm_fe,
-        backend_dev_ref=backend_dev_ref,
-        frontend_dev_ref=frontend_dev_ref,
-        backend_git_dir=backend_git_dir,
-        frontend_git_dir=frontend_git_dir,
-        git_checker=git_checker,
-    )
-
-    # 4. Compatibility check
-    if compat_checker and not compat_checker(norm_bff, norm_fe):
-        raise ControllerError(
-            f"bootstrap predecessor pair {norm_bff}+{norm_fe} failed compatibility admission"
-        )
-
-    # Generate bootstrap candidate record
-    candidate = create_candidate_record(
-        pantheon_sha=norm_bff,
-        execute_plans_sha=norm_fe,
-        profile="read-only",
-    )
-
-    return {
-        "schema_version": "pantheon.dev-release-bootstrap-admission.v1",
-        "bootstrap_admission_status": "admitted",
-        "predecessor_backend_sha": norm_bff,
-        "predecessor_frontend_sha": norm_fe,
-        "candidate": candidate,
-        "admitted_at": utc_now(),
-    }
-
-
 class ProofStateMachine:
     def __init__(self, initial_state: str = "CREATED") -> None:
         if initial_state not in PROOF_STATES:
@@ -733,12 +525,6 @@ class ExpectedRun:
 
 
 TRANSIENT_HTTP_STATUS_CODES = frozenset({502, 503, 504})
-TRANSIENT_TRANSPORT_ERRORS = (
-    http.client.RemoteDisconnected,
-    ConnectionResetError,
-    TimeoutError,
-    urllib.error.URLError,
-)
 GET_RETRY_MAX_ATTEMPTS = 4
 GET_RETRY_BASE_DELAY_SECONDS = 0.5
 
@@ -869,10 +655,17 @@ class GitHubClient:
                 f"GitHub API {method} {path} returned invalid JSON"
             ) from exc
 
-    def list_runs(self, workflow: str, *, branch: str = FRONTEND_BRANCH) -> list[dict[str, Any]]:
-        query = urllib.parse.urlencode(
-            {"branch": branch, "event": "workflow_dispatch", "per_page": 100}
-        )
+    def list_runs(
+        self, workflow: str, *, branch: str = FRONTEND_BRANCH,
+        created: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "branch": branch, "event": "workflow_dispatch", "per_page": 100,
+        }
+        if created is not None:
+            params["created"] = created
+        query = urllib.parse.urlencode(params)
+        print(f"GitHub workflow run listing: {workflow}?{query}", file=sys.stderr)
         payload = self.request(
             "GET",
             f"/repos/{self.repository}/actions/workflows/{workflow}/runs?{query}",
@@ -964,9 +757,15 @@ def dispatch_and_wait(
     poll_seconds: float,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
+    # Fix the lower bound before the baseline read so it covers both existing
+    # runs and the dispatch, including a small allowance for clock skew. Keep
+    # the page capacity to preserve detection of simultaneous matching runs.
+    created = ">=" + (
+        datetime.now(UTC) - timedelta(seconds=RUN_DISCOVERY_LOOKBACK_SECONDS)
+    ).isoformat(timespec="seconds").replace("+00:00", "Z")
     existing_ids = {
         run.get("id")
-        for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH)
+        for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH, created=created)
         if run.get("id")
     }
     # Workflow definitions are dispatched from the trusted execute-plans/dev
@@ -979,7 +778,7 @@ def dispatch_and_wait(
     while time.monotonic() < deadline:
         matches = [
             run
-            for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH)
+            for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH, created=created)
             if run.get("id") not in existing_ids
             and str(run.get("display_title") or "") == expected.title
         ]
@@ -1059,6 +858,49 @@ def served_frontend_compatible(
     if issues:
         return False, "; ".join(issues)
     return True, "manifest states the served frontend is compatible with the candidate backend"
+
+
+def tolerate_unchanged_frontend_failure(
+    exc: "GateFailure",
+    *,
+    environment: str,
+    candidate_profile: str,
+    predecessor_fe_sha: str | None,
+    frontend_sha: str,
+    backend_sha: str,
+    served_manifest: dict[str, Any] | None,
+    compatibility_manifest_path: str | Path | None,
+    compatibility_manifest_sha256: str,
+) -> str:
+    """Return the compatibility reason when a dev failure may keep the backend.
+
+    Dev only: the frontend equals the one already served, the served frontend
+    deployment profile equals the candidate profile (a profile change is never
+    tolerated, so read-only and operator-live are treated alike) and the
+    compatibility manifest states the pair is compatible.  Otherwise raise the
+    original failure (or a not-tolerated error naming the reason).
+    """
+
+    if not (
+        environment == "dev"
+        and predecessor_fe_sha is not None
+        and predecessor_fe_sha == frontend_sha
+    ):
+        raise exc
+    served_profile = str((served_manifest or {}).get("profile") or "read-only")
+    if served_profile != candidate_profile:
+        raise ControllerError(
+            f"{exc}; not tolerated: served frontend profile {served_profile} != candidate profile {candidate_profile}"
+        ) from exc
+    compatible, reason = served_frontend_compatible(
+        compatibility_manifest_path,
+        manifest_sha256=compatibility_manifest_sha256,
+        backend_sha=backend_sha,
+        frontend_sha=frontend_sha,
+    )
+    if not compatible:
+        raise ControllerError(f"{exc}; not tolerated: {reason}") from exc
+    return reason
 
 
 def coordinate_release(
@@ -1191,22 +1033,17 @@ def coordinate_release(
             # the one the hosted stack already serves and the compatibility
             # manifest states it is compatible with this backend, a failure
             # is not evidence against the backend.  Anything else is rejected.
-            unchanged = (
-                environment == "dev"
-                and candidate_profile == "read-only"
-                and predecessor_fe_sha is not None
-                and predecessor_fe_sha == frontend_sha
-            )
-            if not unchanged:
-                raise
-            compatible, reason = served_frontend_compatible(
-                compatibility_manifest_path,
-                manifest_sha256=compatibility_manifest_sha256,
-                backend_sha=backend_sha,
+            reason = tolerate_unchanged_frontend_failure(
+                exc,
+                environment=environment,
+                candidate_profile=candidate_profile,
+                predecessor_fe_sha=predecessor_fe_sha,
                 frontend_sha=frontend_sha,
+                backend_sha=backend_sha,
+                served_manifest=(pre_dispatch_verification or {}).get("served_manifest"),
+                compatibility_manifest_path=compatibility_manifest_path,
+                compatibility_manifest_sha256=compatibility_manifest_sha256,
             )
-            if not compatible:
-                raise ControllerError(f"{exc}; not tolerated: {reason}") from exc
             try:
                 failed_names = client.failed_job_names(int(exc.run["id"]))
             except Exception:
@@ -1251,33 +1088,73 @@ def coordinate_release(
                 "rollback_drill": "false",
                 "override_reason": "",
             }
-            # Empty-host bootstrap is deliberately an explicit read-only exception:
-            # the parent deploy job owns the transaction while its normal
-            # coordinator job is not yet schedulable. Keep ordinary deployments'
-            # exact input contract unchanged.
-            if os.environ.get("PANTHEON_DEV_BOOTSTRAP_PREDECESSOR", "").strip().lower() == "true":
-                deploy_inputs["bootstrap_predecessor"] = "true"
-
             # Workflow code may advance while the gate runs; the admitted payload
             # and authenticated gate artifact remain pinned to the original pair.
             controller_sha = client.get_ref("heads/dev")
-            deploy = dispatch_and_wait(
-                client,
-                expected=ExpectedRun(
-                    workflow=DEPLOY_WORKFLOW,
-                    title=deploy_title,
-                    head_sha=controller_sha,
-                    head_branch=FRONTEND_BRANCH,
-                ),
-                inputs=deploy_inputs,
-                timeout_seconds=deploy_timeout_seconds,
-                poll_seconds=poll_seconds,
-                sleep=sleep,
-            )
+            deploy_failed: GateFailure | None = None
+            try:
+                deploy = dispatch_and_wait(
+                    client,
+                    expected=ExpectedRun(
+                        workflow=DEPLOY_WORKFLOW,
+                        title=deploy_title,
+                        head_sha=controller_sha,
+                        head_branch=FRONTEND_BRANCH,
+                    ),
+                    inputs=deploy_inputs,
+                    timeout_seconds=deploy_timeout_seconds,
+                    poll_seconds=poll_seconds,
+                    sleep=sleep,
+                )
+            except GateFailure as exc:
+                # Dev, unchanged frontend: a failed frontend deploy that never
+                # reached its switch leaves the served pair untouched, so the
+                # healthy candidate backend is kept.  Failure during/after the
+                # switch (served pair moved) or any other case is rejected.
+                if not fe_base_url:
+                    raise
+                reason = tolerate_unchanged_frontend_failure(
+                    exc,
+                    environment=environment,
+                    candidate_profile=candidate_profile,
+                    predecessor_fe_sha=predecessor_fe_sha,
+                    frontend_sha=frontend_sha,
+                    backend_sha=backend_sha,
+                    served_manifest=(pre_dispatch_verification or {}).get("served_manifest"),
+                    compatibility_manifest_path=compatibility_manifest_path,
+                    compatibility_manifest_sha256=compatibility_manifest_sha256,
+                )
+                try:
+                    post_switch_verification = verify_served_identity(
+                        bff_base_url=bff_base_url,
+                        expected_candidate=candidate,
+                        fe_base_url=fe_base_url,
+                        fetch_fn=fetch_fn,
+                        expected_fe_sha=predecessor_fe_sha,
+                        expected_bff_manifest_sha=predecessor_bff_sha,
+                        require_pair_id=False,
+                    )
+                except ControllerError as verify_exc:
+                    raise exc from verify_exc
+                before_pair = (pre_dispatch_verification or {}).get("observed_pair_id")
+                if before_pair != post_switch_verification.get("observed_pair_id"):
+                    raise exc
+                try:
+                    failed_names = client.failed_job_names(int(exc.run["id"]))
+                except Exception:
+                    failed_names = []
+                gate_failure = {
+                    "failed_gates": failed_names or ["unknown"],
+                    "compatibility": reason,
+                }
+                deploy_failed = exc
+                deploy = exc.run
             deploy_run = deploy
+            if deploy_failed is not None:
+                gate_failure["frontend_deploy_run_id"] = str(deploy["id"])
 
             # 2. Post-switch verification: verify served FE, BFF, and pair identity after atomic deploy switch
-            if fe_base_url:
+            if fe_base_url and deploy_failed is None:
                 post_switch_verification = verify_served_identity(
                     bff_base_url=bff_base_url,
                     expected_candidate=candidate,
@@ -1344,6 +1221,14 @@ def coordinate_release(
                     "failed_gates": gate_failure["failed_gates"],
                     "gate_run_id": str(gate_run["id"]),
                     "compatibility": gate_failure["compatibility"],
+                    **(
+                        {
+                            "frontend_deploy_run_id": gate_failure["frontend_deploy_run_id"],
+                            "failed_frontend_deploy_jobs": gate_failure["failed_gates"],
+                        }
+                        if "frontend_deploy_run_id" in gate_failure
+                        else {}
+                    ),
                 }
             }
             if gate_failure is not None

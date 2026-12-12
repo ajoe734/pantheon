@@ -396,7 +396,8 @@ def test_research_dag_fan_in_progression(client: TestClient, monkeypatch: pytest
     def wait_until(predicate: Any) -> None:
         deadline = time.monotonic() + 5.0
         while not predicate():
-            assert time.monotonic() < deadline, "condition not reached"
+            if time.monotonic() >= deadline:
+                pytest.fail("condition not reached")
             time.sleep(0.01)
 
     # Dispatch s1 only -> s3 should NOT run
@@ -742,10 +743,14 @@ def test_retry_run_executes_backend_and_produces_artifacts(client: TestClient) -
         repaired_run["parameters"]["stage"]["dataset"] = ds
     research_main.store.put_run(repaired_run)
 
-    d_retry = client.post(f"/api/research-orchestrator/runs/{fail_run_id}/retry", json={
-        "actor_id": "operator",
-        "idempotency_key": f"idemp-retry-success-{task_id}",
-    })
+    d_retry = client.post(
+        f"/api/research-orchestrator/runs/{fail_run_id}/retry",
+        json={
+            "reason": "Retry with repaired valid dataset",
+            "idempotency_key": f"idemp-retry-success-{task_id}",
+        },
+        headers={"Authorization": "Bearer operator:operator", "X-Tenant-Id": "tenant-dev"},
+    )
     assert d_retry.status_code == 201
     retried_data = d_retry.json()
     assert retried_data["attempt_number"] == 2
@@ -847,7 +852,11 @@ def test_cancelled_run_retry_does_not_remain_permanently_queued(monkeypatch: pyt
     client = TestClient(research_main.app)
     cancelled = client.post("/api/research-orchestrator/runs/r1/cancel")
     assert cancelled.status_code == 200
-    response = client.post("/api/research-orchestrator/runs/r1/retry", json={"actor_id": "operator", "idempotency_key": "retry-r1"})
+    response = client.post(
+        "/api/research-orchestrator/runs/r1/retry",
+        json={"reason": "Retry canceled stage run", "idempotency_key": "retry-r1"},
+        headers={"Authorization": "Bearer operator:operator", "X-Tenant-Id": "tenant-dev"},
+    )
     assert response.status_code == 201
     retried_id = response.json()["run_id"]
     deadline = time.monotonic() + 3

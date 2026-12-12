@@ -21,13 +21,14 @@ from services.control_plane.bff.personas.service import (
 HEADERS = {"Authorization": "Bearer ptj-operator:operator"}
 
 
-def _make_app() -> FastAPI:
+def _make_app(*, ensure_persona_readable=None) -> FastAPI:
     app = FastAPI()
     app.include_router(
         trade_journal.create_trade_journal_router(
             extract_identity=_extract_identity,
             require_read_role=_require_read_role,
             require_operator_role=_require_operator_role,
+            ensure_persona_readable=ensure_persona_readable,
         )
     )
     return app
@@ -106,8 +107,25 @@ def test_commands_delegate_to_durable_owner_and_replay(monkeypatch) -> None:
         assert len(owner.records) == 3
         assert owner.calls[0]["action"] == "reflection.retry"
         decide_call = next(c for c in owner.calls if c["action"] == "lesson.decide")
+        # The legacy command owner has its own vocabulary; normalization is direct-only.
+        assert decide_call["decision"] == "endorsed"
         assert decide_call["variance_attribution"] == "alpha_decay"
         assert first.json()["meta"]["audit"]["durable"] is True
+
+
+def test_legacy_decision_receipt_is_forwarded_without_reconstruction(monkeypatch):
+    monkeypatch.setenv("PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL", "http://legacy-owner")
+    receipt = {"status": "accepted", "receipt_id": "historic-command", "commandId": "historic-command",
+               "resource_id": "original", "review_state": "quarantined", "legacy_evidence": {"sequence": 7}}
+    monkeypatch.setattr(trade_journal, "_http_call", lambda *args, **kwargs: (202, {
+        "data": receipt, "audit": {"record_ref": "legacy:7"}, "idempotent_replay": True,
+    }))
+    response = _client("").post("/bff/personas/p1/trade-lessons/original:decide",
+                              headers={**HEADERS, "Idempotency-Key": "legacy-7"},
+                              json={"reason": "existing decision", "decision": "quarantined"})
+    assert response.status_code == 202
+    assert response.json()["data"] == receipt
+    assert response.json()["meta"]["idempotent_replay"] is True
 
 
 def test_commands_fail_closed_when_owner_is_unconfigured(monkeypatch) -> None:
@@ -175,7 +193,7 @@ def test_concurrent_same_key_is_atomically_owned_downstream(monkeypatch) -> None
         assert len(owner.records) == 1
 
 
-def test_default_mounted_bff_path_with_real_isolated_owners_and_durable_stores(monkeypatch) -> None:
+def test_router_path_with_real_isolated_owners_and_durable_stores(monkeypatch) -> None:
     import io, time, subprocess, sys
     from concurrent.futures import ThreadPoolExecutor
     from services.runtime_auth_inbound import encode_jwt_hs256
@@ -227,6 +245,7 @@ def test_default_mounted_bff_path_with_real_isolated_owners_and_durable_stores(m
         monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory:8086")
         monkeypatch.setenv("PANTHEON_TELEMETRY_API_URL", "http://telemetry:8083")
         monkeypatch.setenv("PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL", "http://openclaw-gateway-adapter:8104")
+        monkeypatch.setenv("PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN", "test-adapter-token")
         monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
         monkeypatch.delenv("PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL", raising=False)
         monkeypatch.delenv("PANTHEON_BFF_TRADE_REFLECTIONS_STORE", raising=False)
@@ -297,7 +316,9 @@ def test_default_mounted_bff_path_with_real_isolated_owners_and_durable_stores(m
         token_beta = encode_jwt_hs256({"sub": "op2", "operator_id": "op2", "roles": ["operator", "reviewer"], "tenant_id": "tenant-beta", "persona_ids": ["p1"], "exp": now + 3600}, secret=secret)
         token_viewer = encode_jwt_hs256({"sub": "v1", "operator_id": "v1", "roles": ["viewer"], "tenant_id": "tenant-alpha", "persona_ids": ["p1"], "exp": now + 3600}, secret=secret)
 
-        client = _client(td)
+        # This is a router-only app: inject its real owner existence lookup.
+        # Mounted composition and private visibility checks live in owner_reads.
+        client = TestClient(_make_app(ensure_persona_readable=lambda who, pid: owner.get(pid)))
         monkeypatch.delenv("PANTHEON_BFF_TRADE_REFLECTIONS_STORE", raising=False)
 
         # 1. Missing owner fails closed

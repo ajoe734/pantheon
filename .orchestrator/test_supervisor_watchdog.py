@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1604,7 +1605,6 @@ class SupervisorWatchdogTests(unittest.TestCase):
     def test_lock_contention_timeout_decouples_and_returns_fallback(self) -> None:
         """Verify that when operations in the contention path hang/timeout,
         run_watchdog returns lock_contention_timeout fallback without blocking indefinitely."""
-        import time
         from common import LockContentionError
 
         # Set a short timeout deadline in configuration
@@ -1620,18 +1620,38 @@ class SupervisorWatchdogTests(unittest.TestCase):
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.addCleanup(lock_handle.close)
 
-        # Mock supervisor_lock_held to block/sleep longer than the deadline
+        # supervisor_lock_held stays blocked on an event until the test releases it,
+        # so returning at all proves the watchdog decoupled from the held dependency.
+        release_lock_held = threading.Event()
+        self.addCleanup(release_lock_held.set)
+
         def slow_lock_held(*args, **kwargs):
-            time.sleep(0.5)
+            release_lock_held.wait(timeout=10)
             return True
 
-        with mock.patch.object(supervisor_watchdog, "supervisor_lock_held", slow_lock_held):
-            start = time.monotonic()
-            result = supervisor_watchdog.run_watchdog(config, restart=True)
-            elapsed = time.monotonic() - start
+        # The abandoned worker thread writes a metric after it is released; wait for
+        # that so it cannot race the temp-dir cleanup.
+        metric_written = threading.Event()
+        real_metric = supervisor_watchdog.append_watchdog_contention_metric
 
-        # Check that it timed out and returned within a reasonable window (less than 0.4s, since timeout is 0.1)
-        self.assertLess(elapsed, 0.4)
+        def recording_metric(*args, **kwargs):
+            try:
+                return real_metric(*args, **kwargs)
+            finally:
+                metric_written.set()
+
+        with (
+            mock.patch.object(supervisor_watchdog, "supervisor_lock_held", slow_lock_held),
+            mock.patch.object(
+                supervisor_watchdog, "append_watchdog_contention_metric", recording_metric
+            ),
+        ):
+            result = supervisor_watchdog.run_watchdog(config, restart=True)
+            still_held = not release_lock_held.is_set()
+            release_lock_held.set()
+            metric_written.wait(timeout=10)
+
+        self.assertTrue(still_held, "run_watchdog returned only after the held dependency was released")
         self.assertEqual(result["decision"], "skip")
         self.assertEqual(result["reason"], "lock_contention_timeout")
         self.assertEqual(result["resource"]["active_worker_count_source"], "skipped_due_to_timeout")

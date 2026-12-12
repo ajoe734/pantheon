@@ -83,7 +83,7 @@ def test_strategy_workspace_lookup_by_strategy_and_version(app_and_stores):
     strategy_version = "v1"
 
     # Initially no workspace exists -> 404
-    resp_404 = client.get(f"/bff/agora/trading-room/strategies/{strategy_id}/workspace?version={strategy_version}")
+    resp_404 = client.get(f"/bff/agora/strategies/{strategy_id}/trading-room/workspace?version={strategy_version}")
     assert resp_404.status_code == 404
     assert "No workspace found" in resp_404.json()["detail"]["message"]
 
@@ -107,17 +107,17 @@ def test_strategy_workspace_lookup_by_strategy_and_version(app_and_stores):
     tr_store.upsert_workspace(workspace_data, tenant_id=tenant_id, user_id=user_id)
 
     # Now get workspace by strategy
-    resp = client.get(f"/bff/agora/trading-room/strategies/{strategy_id}/workspace?version={strategy_version}")
+    resp = client.get(f"/bff/agora/strategies/{strategy_id}/trading-room/workspace?version={strategy_version}")
     assert resp.status_code == 200
     body = resp.json()
     assert body["data"]["id"] == "ws-winner-001"
     assert body["data"]["strategyId"] == strategy_id
     assert body["meta"]["strategy_id"] == strategy_id
 
-    # Test alias route /bff/agora/strategies/{strategy_id}/trading-room/workspace
-    alias_resp = client.get(f"/bff/agora/strategies/{strategy_id}/trading-room/workspace?version={strategy_version}")
-    assert alias_resp.status_code == 200
-    assert alias_resp.json()["data"]["id"] == "ws-winner-001"
+    # Alias A (/trading-room/strategies/{id}/workspace) is retired (TEMP_COMPAT closure): route no longer exists.
+    retired = client.get(f"/bff/agora/trading-room/strategies/{strategy_id}/workspace?version={strategy_version}")
+    assert retired.status_code == 404
+    assert "No workspace found" not in str(retired.json())
 
     # Test lookup endpoint
     lookup_resp = client.get(f"/bff/agora/trading-room/workspaces/lookup?strategy_id={strategy_id}&strategy_version={strategy_version}")

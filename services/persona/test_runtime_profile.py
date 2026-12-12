@@ -160,3 +160,15 @@ def test_fallbacks_follow_chain_only_and_exclude_cli_runtime_models() -> None:
     assert routing["primary_model"] == CHAIN[0]
     assert routing["fallback_models"] == [CHAIN[1]]  # CLI ref skipped, unlisted pool ref not added
     assert CLI_REF not in routing["fallback_models"]
+
+
+def test_anthropic_messages_catalog_fields_pinned_gateway() -> None:
+    from services.persona.runtime_profile import api_route_provider_value
+    for provider in ("anthropic-api", "anthropic-api-2"):
+        value = api_route_provider_value("X", ["claude-opus-5-5"], provider=provider, environ={})
+        assert value["api"] == "anthropic-messages"
+        assert value["models"] == [{
+            "id": "claude-opus-5-5", "name": "claude-opus-5-5", "input": ["text", "image"],
+            "reasoning": False, "contextWindow": 1000000, "maxTokens": 64000}]
+    oa = api_route_provider_value("X", ["gpt-6.2-sol"], provider="openai-api", environ={})
+    assert oa["models"][0]["reasoning"] is True and "maxTokens" not in oa["models"][0]

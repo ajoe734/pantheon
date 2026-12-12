@@ -374,3 +374,75 @@ def test_card_uses_shared_owner_read_for_exact_sessions_and_configured_root(tmp_
     assert calls == [(Path(env['GOVERNED_MARKET_STORE_ROOT']), market['trading_sessions'])]
     assert market['includes_delisted'] is market['includes_suspended'] is flag
     assert market['survivorship_attestation'] == _owner_window(calls[0][1], flag=flag)
+
+
+def test_pinned_binding_reapplies_pinned_action_version_and_legacy_binding_uses_snapshot_cutoff(tmp_path):
+    """Acceptance 3: pinned binding reproduces exact pinned action versions, fails closed if a pinned
+    version disappears, never silently re-adjusts with newer actions; a legacy binding without
+    price_adjustment resolves with actions available at its snapshot's cutoff and records that it did."""
+    import copy
+    import math
+    import sqlite3
+    from datetime import datetime, timezone
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import NOW, build_store
+    from services.source_ingestion import corporate_action_reader as ca_reader
+    from services.source_ingestion import distillation_controller as controller
+    from services.source_ingestion.corporate_action_reader import action_id, persist_verified_actions
+
+    store_dir = tmp_path / "market_data_store"
+    ds = build_store(store_dir, days=70, symbols=("0050.TW", "2330.TW"))
+    split_day = ds[-10]
+    v1 = {
+        "dataset": "tw_corporate_action",
+        "action_id": action_id("TWSE", "0050", "split", split_day),
+        "venue": "TWSE", "symbol": "0050", "action_type": "split", "effective_date": split_day,
+        "price_factor": 0.25, "quantity_factor": 4.0, "adjustment_eligible": True,
+        "available_time": f"{ds[-11]}T12:00:00Z",
+    }
+    persist_verified_actions(store_dir, [v1])
+    env = {**_env(tmp_path), "PANTHEON_L2_CARD_DATASET_ID": "governed-market:tw-daily"}
+    controller._BINDING_CACHE.clear()
+    binding = controller.card_dataset_binding_from_env(env, as_of=NOW)
+    assert binding is not None and binding["price_adjustment"]["applied_actions"][0]["version"] == 1
+
+    # Later correction (v2) + a brand-new action on 2330 arrive after the binding was pinned.
+    v2 = copy.deepcopy(v1)
+    v2.update(available_time="2026-11-26T12:00:00Z", price_factor=0.30)
+    new_2330 = {
+        "dataset": "tw_corporate_action",
+        "action_id": action_id("TWSE", "2330", "split", ds[-5]),
+        "venue": "TWSE", "symbol": "2330", "action_type": "split", "effective_date": ds[-5],
+        "price_factor": 0.5, "quantity_factor": 2.0, "adjustment_eligible": True,
+        "available_time": "2026-11-26T12:00:00Z",
+    }
+    persist_verified_actions(store_dir, [v2, new_2330])
+
+    # Re-resolving pinned binding on a later day re-applies v1 ONLY (never v2 or new_2330).
+    later = datetime(2026, 11, 28, 0, 0, tzinfo=timezone.utc)
+    resolve = build_dataset_resolver(env, now=lambda: later)
+    resolved = resolve({**binding, "binding": "governed_reference"})
+    assert resolved["price_adjustment"]["resolution"] == "pinned"
+    assert [a["action_id"] for a in resolved["price_adjustment"]["applied_actions"]] == [v1["action_id"]]
+    assert resolved["price_adjustment"]["applied_actions"][0]["version"] == 1
+    assert resolved["price_adjustment"]["digest"] == binding["price_adjustment"]["digest"]
+    pre_0050 = next(r for r in resolved["records"] if r["instrument"] == "0050.TW" and r["date"] == ds[0])
+    assert math.isclose(pre_0050["close"], 100.0 * 0.25, rel_tol=1e-12)
+    pre_2330 = next(r for r in resolved["records"] if r["instrument"] == "2330.TW" and r["date"] == ds[0])
+    assert math.isclose(pre_2330["close"], 100.0, rel_tol=1e-12)  # new_2330 NOT applied
+
+    # Legacy binding (no price_adjustment block) resolves with actions available at snapshot cutoff (ds[-1]),
+    # so it gets v1 (available before snapshot end) and NOT v2/new_2330 (available 2026-11-26), and records it!
+    legacy_binding = {k: v for k, v in binding.items() if k != "price_adjustment"}
+    legacy_binding["binding"] = "governed_reference"
+    legacy_resolved = resolve(legacy_binding)
+    assert legacy_resolved["price_adjustment"]["resolution"] == "legacy_binding_snapshot_cutoff"
+    assert [a["action_id"] for a in legacy_resolved["price_adjustment"]["applied_actions"]] == [v1["action_id"]]
+    assert legacy_resolved["price_adjustment"]["applied_actions"][0]["version"] == 1
+
+    # If the pinned action version can no longer be read, re-resolution fails closed with a named reason.
+    with sqlite3.connect(ca_reader._path(store_dir)) as conn:
+        conn.execute("DELETE FROM revisions WHERE seq = 1")
+    with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
+        resolve({**binding, "binding": "governed_reference"})
+    assert exc.value.code == "pinned_price_adjustment_unavailable"

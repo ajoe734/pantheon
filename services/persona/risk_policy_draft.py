@@ -83,7 +83,9 @@ UNIT_TEXT = (
     "are multiples of the pool's equity (1.0 = 100% of equity, 2.0 = 200%); max_single_name_weight, "
     "min_cash_reserve_pct and max_sector_exposure are fractions of equity (0.20 = 20%); liquidity_constraints uses "
     "max_order_pct_adv as a fraction of recent 20-day average daily volume in (0,1] and/or min_avg_daily_volume as "
-    "a positive 20-day average daily volume floor. The pool budget and currency are context for sizing only and must "
+    "a positive 20-day average daily volume floor; drawdown_actions.warn and drawdown_actions.risk_off are FRACTIONS "
+    "of the pool's peak equity (0.05 = a 5% drawdown from peak; 5 is wrong), warn < risk_off: at warn the pool's "
+    "usable gross exposure and leverage are halved, at risk_off the pool may only reduce positions. The pool budget and currency are context for sizing only and must "
     "never appear as a limit value (a gross_limit of 10000 is wrong)."
 )
 
@@ -102,6 +104,8 @@ def _bounds_text(inputs: DraftInputs) -> str:
         kind = "at least" if name in ("min_cash_reserve_pct", "min_avg_daily_volume") else "at most"
         if name in ("gross_limit", "max_leverage", "turnover_limit"):
             unit = "x equity"
+        elif name in ("drawdown_warn", "drawdown_risk_off"):
+            unit = "of peak equity (fraction; 0.05 = 5%)"
         elif name == "max_order_pct_adv":
             unit = "of 20d ADV"
         elif name == "min_avg_daily_volume":
@@ -124,6 +128,7 @@ def build_prompt(inputs: DraftInputs, refusal: str = "") -> str:
         "\"max_sector_exposure\": number in (0,1] or {\"<sector>\": number in (0,1]} or null, "
         "\"turnover_limit\": number>0 or null, "
         "\"liquidity_constraints\": {\"max_order_pct_adv\": number in (0,1], \"min_avg_daily_volume\": number>0} or null, "
+        "\"drawdown_actions\": {\"warn\": number in (0,1) as a fraction of peak equity, \"risk_off\": number in (0,1) as a fraction of peak equity, greater than warn} (required, never null), "
         "\"omitted_limits\": {\"<limit_name>\": \"<non-empty reason whenever max_sector_exposure, turnover_limit or liquidity_constraints is null>\"}, "
         "\"rationale\": \"<short text that cites the profile, budget/currency, instruments and evidence you used>\"}."
         "\nInputs:\n" + json.dumps(inputs.as_prompt_data(), ensure_ascii=False, allow_nan=False, default=str)
@@ -200,6 +205,15 @@ def _evaluate(inputs: DraftInputs, turn: Any, base_prov: dict[str, Any], now: Ca
         value = data.get(name)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
             return _fail(f"risk_officer_draft_missing_or_non_numeric:{name}", **turn_prov)
+    raw_dd = data.get("drawdown_actions")
+    if not isinstance(raw_dd, Mapping) or not raw_dd:
+        return _fail("risk_officer_draft_missing_limit:drawdown_actions", **turn_prov)
+    drawdown_actions: dict[str, float] = {}
+    for dd_name in ("warn", "risk_off"):
+        dd_val = raw_dd.get(dd_name)
+        if isinstance(dd_val, bool) or not isinstance(dd_val, (int, float)) or not math.isfinite(float(dd_val)):
+            return _fail(f"risk_officer_draft_missing_or_non_numeric:drawdown_actions.{dd_name}", **turn_prov)
+        drawdown_actions[dd_name] = float(dd_val)
     raw_omitted = data.get("omitted_limits")
     if raw_omitted is not None and not isinstance(raw_omitted, Mapping):
         return _fail("risk_officer_draft_invalid_omitted_limits", **turn_prov)
@@ -274,6 +288,7 @@ def _evaluate(inputs: DraftInputs, turn: Any, base_prov: dict[str, Any], now: Ca
         "allowed_asset_classes": ["equity", "future"],
         **{name: float(data[name]) for name in DRAFT_REQUIRED_LIMITS},
         **blueprint_fields,
+        "drawdown_actions": drawdown_actions,
         "metadata": {
             "risk_officer_draft": draft_meta,
         },

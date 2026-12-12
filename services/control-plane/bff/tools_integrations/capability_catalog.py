@@ -11,6 +11,7 @@ from typing import Any, Iterable, Mapping
 from integrations.openclaw.persona_agent_sync import (
     PERSONA_AGENT_TOOL_PROFILE,
     PERSONA_BROKERED_TOOLS,
+    PERSONA_CAPABILITY_SNAPSHOT_TOOL,
     PERSONA_MEMORY_RECALL_TOOL,
     PERSONA_MENTAL_MODEL_READ_TOOL,
     PERSONA_PROPOSAL_TOOL,
@@ -73,6 +74,9 @@ def tool_records(store: Any = None, *, stored_records: Iterable[dict] = ()) -> l
         "read": "Read files available within the persona gateway workspace.",
         PERSONA_MEMORY_RECALL_TOOL: "Recall the persona's permitted memory through the adapter.",
         PERSONA_MENTAL_MODEL_READ_TOOL: "Read the persona's standing questions and mental model.",
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL: (
+            "Read the session-bound capability snapshot (effective, requestable, unknown/degraded)."
+        ),
         PERSONA_PROPOSAL_TOOL: "Record a proposal for owner review; never apply it or place an order.",
     }
     rows = []

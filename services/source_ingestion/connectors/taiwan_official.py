@@ -214,6 +214,85 @@ _TWSE_2026_EMERGENCY_CLOSURE_CALENDAR_PAYLOAD: Mapping[str, Any] = {
     "version": TWSE_2026_EMERGENCY_CLOSURE_CALENDAR_VERSION,
 }
 
+# Year-2027 coverage (TW-GOVERNED-CALENDAR-2027-COVERAGE-20261210).  The three
+# 2026 versions above stay pinned and unchanged.  twse-2027-schedule-v1 is the
+# official ROC 116 schedule with every 2027 weekday explicit (19 closures, 242
+# sessions).  Evidence is stored on a price row for its own trade date, so a
+# bar of the last 2026 sessions would otherwise stop at 2026-12-31 and be
+# unverifiable at the 2027-01-04 open; the bounded year-boundary payload below
+# supersedes twse-2026-schedule-v1 for trade dates 2026-12-28..2026-12-31 only.
+TWSE_2027_SCHEDULE_CALENDAR_VERSION = "twse-2027-schedule-v1"
+TWSE_2027_SCHEDULE_CALENDAR_SHA256 = "fb91e9f52b8ae5998e2f39dd254ef93170bcee7cb050cc0a047fe3cec7b8715e"
+TWSE_2027_SCHEDULE_CALENDAR_FETCHED_AT = "2026-12-10T01:00:00Z"
+_TWSE_2027_SCHEDULE_CALENDAR_PAYLOAD: Mapping[str, Any] = {
+    "authority": "Taiwan Stock Exchange 116 年市場開休市日期",
+    "coverage_end": "2027-12-31",
+    "coverage_start": "2027-01-01",
+    "holidays": {
+        "2027-01-01": {"name": "中華民國開國紀念日"},
+        "2027-02-02": {"name": "市場無交易，僅辦理結算交割作業。"},
+        "2027-02-03": {"name": "市場無交易，僅辦理結算交割作業。"},
+        "2027-02-04": {"name": "農曆除夕及春節"},
+        "2027-02-05": {"name": "農曆除夕及春節"},
+        "2027-02-08": {"name": "農曆除夕及春節"},
+        "2027-02-09": {"name": "農曆除夕及春節"},
+        "2027-02-10": {"name": "農曆除夕及春節"},
+        "2027-03-01": {"name": "和平紀念日"},
+        "2027-04-05": {"name": "兒童節及民族掃墓節"},
+        "2027-04-06": {"name": "兒童節及民族掃墓節"},
+        "2027-04-30": {"name": "勞動節"},
+        "2027-06-09": {"name": "端午節"},
+        "2027-09-15": {"name": "中秋節"},
+        "2027-09-28": {"name": "孔子誕辰紀念日/ 教師節"},
+        "2027-10-11": {"name": "國慶日"},
+        "2027-10-25": {"name": "臺灣光復暨金門古寧頭大捷紀念日"},
+        "2027-12-24": {"name": "行憲紀念日"},
+        "2027-12-31": {"name": "117年中華民國開國紀念日"},
+    },
+    "market": "TW",
+    "source_url": "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+    "timezone": "Asia/Taipei",
+    "trading_days": [
+        "2027-01-04", "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08", "2027-01-11", "2027-01-12", "2027-01-13", "2027-01-14", "2027-01-15", "2027-01-18", "2027-01-19", "2027-01-20", "2027-01-21", "2027-01-22", "2027-01-25", "2027-01-26", "2027-01-27", "2027-01-28", "2027-01-29",
+        "2027-02-01", "2027-02-11", "2027-02-12", "2027-02-15", "2027-02-16", "2027-02-17", "2027-02-18", "2027-02-19", "2027-02-22", "2027-02-23", "2027-02-24", "2027-02-25", "2027-02-26",
+        "2027-03-02", "2027-03-03", "2027-03-04", "2027-03-05", "2027-03-08", "2027-03-09", "2027-03-10", "2027-03-11", "2027-03-12", "2027-03-15", "2027-03-16", "2027-03-17", "2027-03-18", "2027-03-19", "2027-03-22", "2027-03-23", "2027-03-24", "2027-03-25", "2027-03-26", "2027-03-29", "2027-03-30", "2027-03-31",
+        "2027-04-01", "2027-04-02", "2027-04-07", "2027-04-08", "2027-04-09", "2027-04-12", "2027-04-13", "2027-04-14", "2027-04-15", "2027-04-16", "2027-04-19", "2027-04-20", "2027-04-21", "2027-04-22", "2027-04-23", "2027-04-26", "2027-04-27", "2027-04-28", "2027-04-29",
+        "2027-05-03", "2027-05-04", "2027-05-05", "2027-05-06", "2027-05-07", "2027-05-10", "2027-05-11", "2027-05-12", "2027-05-13", "2027-05-14", "2027-05-17", "2027-05-18", "2027-05-19", "2027-05-20", "2027-05-21", "2027-05-24", "2027-05-25", "2027-05-26", "2027-05-27", "2027-05-28", "2027-05-31",
+        "2027-06-01", "2027-06-02", "2027-06-03", "2027-06-04", "2027-06-07", "2027-06-08", "2027-06-10", "2027-06-11", "2027-06-14", "2027-06-15", "2027-06-16", "2027-06-17", "2027-06-18", "2027-06-21", "2027-06-22", "2027-06-23", "2027-06-24", "2027-06-25", "2027-06-28", "2027-06-29", "2027-06-30",
+        "2027-07-01", "2027-07-02", "2027-07-05", "2027-07-06", "2027-07-07", "2027-07-08", "2027-07-09", "2027-07-12", "2027-07-13", "2027-07-14", "2027-07-15", "2027-07-16", "2027-07-19", "2027-07-20", "2027-07-21", "2027-07-22", "2027-07-23", "2027-07-26", "2027-07-27", "2027-07-28", "2027-07-29", "2027-07-30",
+        "2027-08-02", "2027-08-03", "2027-08-04", "2027-08-05", "2027-08-06", "2027-08-09", "2027-08-10", "2027-08-11", "2027-08-12", "2027-08-13", "2027-08-16", "2027-08-17", "2027-08-18", "2027-08-19", "2027-08-20", "2027-08-23", "2027-08-24", "2027-08-25", "2027-08-26", "2027-08-27", "2027-08-30", "2027-08-31",
+        "2027-09-01", "2027-09-02", "2027-09-03", "2027-09-06", "2027-09-07", "2027-09-08", "2027-09-09", "2027-09-10", "2027-09-13", "2027-09-14", "2027-09-16", "2027-09-17", "2027-09-20", "2027-09-21", "2027-09-22", "2027-09-23", "2027-09-24", "2027-09-27", "2027-09-29", "2027-09-30",
+        "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07", "2027-10-08", "2027-10-12", "2027-10-13", "2027-10-14", "2027-10-15", "2027-10-18", "2027-10-19", "2027-10-20", "2027-10-21", "2027-10-22", "2027-10-26", "2027-10-27", "2027-10-28", "2027-10-29",
+        "2027-11-01", "2027-11-02", "2027-11-03", "2027-11-04", "2027-11-05", "2027-11-08", "2027-11-09", "2027-11-10", "2027-11-11", "2027-11-12", "2027-11-15", "2027-11-16", "2027-11-17", "2027-11-18", "2027-11-19", "2027-11-22", "2027-11-23", "2027-11-24", "2027-11-25", "2027-11-26", "2027-11-29", "2027-11-30",
+        "2027-12-01", "2027-12-02", "2027-12-03", "2027-12-06", "2027-12-07", "2027-12-08", "2027-12-09", "2027-12-10", "2027-12-13", "2027-12-14", "2027-12-15", "2027-12-16", "2027-12-17", "2027-12-20", "2027-12-21", "2027-12-22", "2027-12-23", "2027-12-27", "2027-12-28", "2027-12-29", "2027-12-30",
+    ],
+    "venue": "TWSE",
+    "version": TWSE_2027_SCHEDULE_CALENDAR_VERSION,
+}
+
+TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_VERSION = "twse-2026-2027-year-boundary-v1"
+TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_SHA256 = "1febf0b6732beba8c309ca11b1ed516345bc34a40acf9c30ed47d30aed29bc7b"
+TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_FETCHED_AT = "2026-12-10T01:00:00Z"
+# Selected for trade dates in this window only; coverage reaches past the 2027-01-04 open.
+TWSE_2026_2027_YEAR_BOUNDARY_TRADE_DATES = ("2026-12-28", "2026-12-31")
+_TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_PAYLOAD: Mapping[str, Any] = {
+    "authority": "Taiwan Stock Exchange 115/116 年市場開休市日期 (年度交界)",
+    "coverage_end": "2027-01-08",
+    "coverage_start": "2026-12-28",
+    "holidays": {
+        "2027-01-01": {"name": "中華民國開國紀念日"},
+    },
+    "market": "TW",
+    "source_url": "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+    "timezone": "Asia/Taipei",
+    "trading_days": [
+        "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31",
+        "2027-01-04", "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08",
+    ],
+    "venue": "TWSE",
+    "version": TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_VERSION,
+}
+
 _DATASET_SCHEMA_HASHES = {
     "tw_price_daily": TW_PRICE_DAILY_SCHEMA_HASH,
     "tw_institutional_flow": TW_INSTITUTIONAL_FLOW_SCHEMA_HASH,
@@ -541,6 +620,21 @@ def _stable_hash(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(body).hexdigest()[:16]
 
 
+def governed_taiwan_calendar_last_date() -> str:
+    """Last date any governed TWSE calendar payload covers (ISO date)."""
+
+    return max(
+        str(payload["coverage_end"])
+        for payload in (
+            _TWSE_2026_LNY_CALENDAR_PAYLOAD,
+            _TWSE_2026_SCHEDULE_CALENDAR_PAYLOAD,
+            _TWSE_2026_EMERGENCY_CLOSURE_CALENDAR_PAYLOAD,
+            _TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_PAYLOAD,
+            _TWSE_2027_SCHEDULE_CALENDAR_PAYLOAD,
+        )
+    )
+
+
 def governed_taiwan_calendar_evidence(
     *,
     venue: str,
@@ -564,6 +658,22 @@ def governed_taiwan_calendar_evidence(
     fetched_at: str | None = None
 
     if (
+        TWSE_2026_2027_YEAR_BOUNDARY_TRADE_DATES[0]
+        <= normalized_trade_date
+        <= TWSE_2026_2027_YEAR_BOUNDARY_TRADE_DATES[1]
+    ):
+        matched_payload = _TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_PAYLOAD
+        expected_digest = TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_SHA256
+        fetched_at = TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_FETCHED_AT
+    elif (
+        _TWSE_2027_SCHEDULE_CALENDAR_PAYLOAD["coverage_start"]
+        <= normalized_trade_date
+        <= _TWSE_2027_SCHEDULE_CALENDAR_PAYLOAD["coverage_end"]
+    ):
+        matched_payload = _TWSE_2027_SCHEDULE_CALENDAR_PAYLOAD
+        expected_digest = TWSE_2027_SCHEDULE_CALENDAR_SHA256
+        fetched_at = TWSE_2027_SCHEDULE_CALENDAR_FETCHED_AT
+    elif (
         _TWSE_2026_EMERGENCY_CLOSURE_CALENDAR_PAYLOAD["coverage_start"]
         <= normalized_trade_date
         <= _TWSE_2026_EMERGENCY_CLOSURE_CALENDAR_PAYLOAD["coverage_end"]
@@ -911,7 +1021,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         from ..connector_definitions import TW_CHIP_REFRESH_PROFILES
 
         profile = TW_CHIP_REFRESH_PROFILES.get(self.connector_id) or {}
-        budget = int(profile.get("max_records") or 0) if profile.get("full_market") else 0
+        budget = int(profile.get("max_records") or 0) if (profile.get("full_market") or profile.get("whole_market")) else 0
         if budget and self.max_records < budget:
             object.__setattr__(self, "max_records", budget)
 
@@ -1574,6 +1684,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             available_time=available_time,
         )
         full_market = self._is_full_market_chip(dataset)
+        whole_market_profile = self._is_company_profile(dataset)
         provider_listed_count = 0
         if full_market:
             normalized_rows = self._stamp_full_market_sessions(dataset, normalized_rows, fetch_time)
@@ -1582,12 +1693,17 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             normalized_rows,
             _priority_symbols_for_venue(priority_symbols, venue),
         )
-        if full_market:
+        if whole_market_profile:
+            # Every company of the response with a valid two-digit code is stored; rows without one are counted.
+            provider_row_count = len(_rows_from_payload(payload))
+            provider_listed_count = len(normalized_rows)
+            invalid_code_count = provider_row_count - provider_listed_count
+        if full_market or whole_market_profile:
             limit = max_records if max_records is not None else self.max_records
             if limit and len(normalized_rows) > limit:
                 raise SourceEvidenceError(
                     f"{self.connector_id} {dataset} {venue} returned {len(normalized_rows)} rows which exceed "
-                    f"max_records {limit}; refusing to truncate a full-market chip dataset"
+                    f"max_records {limit}; refusing to truncate a whole-market dataset"
                 )
         records = self._records_from_normalized_rows(
             dataset=dataset,
@@ -1600,11 +1716,21 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             max_records=max_records,
             trace_id=trace_id,
         )
-        if full_market:
+        if full_market or whole_market_profile:
             # The readback compares the stored count of the run with this provider listed count (partial/complete).
             for record in records:
                 record.metadata["provider_listed_count"] = provider_listed_count
+                if whole_market_profile:
+                    record.metadata["provider_row_count"] = provider_row_count
+                    record.metadata["rejected_invalid_industry_code_count"] = invalid_code_count
         return records
+
+    def _is_company_profile(self, dataset: str) -> bool:
+        if dataset != "tw_industry_classification":
+            return False
+        from ..chip_publication_schedule import is_company_profile_connector
+
+        return is_company_profile_connector(self.connector_id)
 
     def _is_full_market_chip(self, dataset: str) -> bool:
         if dataset not in _GOVERNED_DAILY_FLOW_DATASETS:
@@ -1749,11 +1875,20 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 row = {**row, "ingest_time": normalized_row["ingest_time"], "availability_lag_days": lag}
             else:
                 row_available_time = row.get("available_time") or available_time or _utc_now()
-            row_hash = _stable_hash(
-                {"dataset": dataset, "venue": normalized_row["venue"], "row": normalized_row}
-            )
+            if dataset == "tw_industry_classification":
+                # Identity = the classification itself. The report date and the observation time change every day
+                # while the code rarely does; an unchanged company must stay the same source record.
+                row_hash = _stable_hash({"dataset": dataset, "venue": normalized_row["venue"],
+                                         "symbol": normalized_row.get("symbol"),
+                                         "industry_code_raw": normalized_row.get("industry_code_raw")})
+            else:
+                row_hash = _stable_hash(
+                    {"dataset": dataset, "venue": normalized_row["venue"], "row": normalized_row}
+                )
             symbol = _text(normalized_row.get("symbol"), "market")
             as_of_date = _text(normalized_row.get("date"), row_hash)
+            if dataset == "tw_industry_classification":
+                as_of_date = "profile"  # the observation day is not part of a company profile's identity
             content_ref = f"tw-official://{dataset}/{row['venue']}/{symbol}/{as_of_date}/{row_hash}"
             records.append(
                 SourceRecord(
@@ -1797,7 +1932,9 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                             if row.get("history_window")
                             else {}
                         ),
-                        "body": json.dumps(normalized_row, ensure_ascii=False, sort_keys=True),
+                        **({} if dataset == "tw_industry_classification" else
+                           {"body": json.dumps(normalized_row, ensure_ascii=False, sort_keys=True)}),
+                        **({"raw_storage_policy": {"compression": "gzip"}} if dataset == "tw_industry_classification" else {}),
                         "access_scope": ["public", "research"],
                         "license_scope": "official_reference",
                         "schema_hash": _DATASET_SCHEMA_HASHES[dataset],
@@ -3863,6 +4000,10 @@ def normalize_industry_classification_rows(
         )
         item.update(industry_code=int(code), industry_code_raw=code, observed_at=observed,
                     source_report_date=_roc_date_to_iso(_first(row, "出表日期", "Date")))
+        # Only what the readers need plus provenance: the provider row carries 32-33 company fields (~1.2 KB) of which
+        # none but the code, the name and the report date is read; storing them in every copy (raw, normalized,
+        # record, body) would be the whole disk cost of this dataset.
+        item.pop("raw_row", None)  # code, name, report date and provenance are already fields of the row
         out.append(item)
     return tuple(out)
 
