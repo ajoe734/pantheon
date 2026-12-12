@@ -6,9 +6,9 @@
   "root_cause_class": "RC4 WP4.3 lost-lease recovery and cross-family review (problem-register.md, #7681, #7697, #7965)",
   "source_base": "577e522d3c28f55b2ab4881905ac3d3b0c65c619",
   "scope": {
-    "production": ".orchestrator/supervisor.py::worker_recovery_assignment_pair",
+    "production": ".orchestrator/supervisor.py, lost-lease owner planning and unavailable assignment reconciliation including reassignment CAS",
     "tests": ".orchestrator/test_shared_quota_config.py",
-    "isolation": "No changes to #8859 files, configuration, alpha source, deployed runtimes or live queue. Temporary TaskStore and local Git remote only."
+    "isolation": "Preserved #8859. Only supervisor.py, test_shared_quota_config.py and this manifest changed. Isolated TaskStore, temporary Git repositories and synthetic endpoint probes. No runtime promotion or live queue changes."
   },
   "delivery": "Source for independent review. Approval, integration, controlled runtime promotion and observation of live recovery remain separate.",
   "live_instance": {
@@ -21,7 +21,10 @@
   "implementation": [
     "After ordinary ready pairs and incumbent retry, a terminal owner of in_progress source work may be replaced without live reviewer health. Explicit recovery holds, execution resources and hosted tracks exclude this fallback.",
     "The existing planner intersects configured reviewer choices with deliverable endpoints, nonzero account limits and known different families. Owner health and capacity admission remain mandatory. No new exception or review authority.",
-    "The same fenced receipt, reassignment audit and dispatch queue carry the replacement to review. No additional dispatcher or persistence."
+    "The same fenced receipt, reassignment audit and dispatch queue carry the replacement to review. No additional dispatcher or persistence.",
+    "For a terminal quota or auth failure without an active receipt, exhaust ordinary pairs before considering the rejecting reviewer as the source owner. Require a pending generation and actor matched requeue, rejected PR evidence and an unchanged local task head. Recheck task and holds at the existing assignment transaction. Only the exact rejection handoff may accompany this fallback.",
+    "Check the whole Git range including merges. Exclude authors, prefer ready independent reviewers, account for earlier assignments and reserve nothing outside the normal planner. Reassignment retires the old intent and advances one generation. Reviewer replacement on later-generation PRs checks frozen Git authorship before switching.",
+    "Fail closed when the task branch has moved from the rejected head, history is shallow or task author trailers are missing, ambiguous or unknown. A fresh handoff must bind the changed head. No automatic approval."
   ],
   "verification": {
     "red": {
@@ -33,27 +36,27 @@
     },
     "green": {
       "source_blobs": {
-        ".orchestrator/supervisor.py": "2deca5dc073cc79c56e3989f8b8083182f59446c",
-        ".orchestrator/test_shared_quota_config.py": "6be3ec8672bd12f8f036e56319c917cb2dd27d47"
+        ".orchestrator/supervisor.py": "6bdbd02b3f3eef4fed16d2c77fa1cbe0138833e4",
+        ".orchestrator/test_shared_quota_config.py": "2c47304e5e9736ed2e8447b380659d72a394f7f4"
       },
       "batches": [
         {
-          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_supervisor.py .orchestrator/test_shared_quota_config.py -k 'DurableWorkerRecoveryTests or AccountHealthAndRecoveryContractTests or ManualReviewerRecoveryExceptionTests or ReviewIndependenceExceptionEvidenceTests or ShippedReviewerFallbackPolicyTests or SharedQuotaConfigTests or DurableQueueContractTests or SharedPlannerContractTests or ReviewOnlyAgentTests or ClaudeQuotaResetEnvelopeTests or ReviewDecisionIntentLeaseRecoveryTests or CanonicalReassignmentGovernanceTests or LostLeaseWorktreeRecoveryEligibilityTests or ExecutionResourceAdmissionTests'",
+          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 360 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_supervisor.py .orchestrator/test_shared_quota_config.py",
           "exit": 0,
-          "passed": 207,
-          "subtests_passed": 112
+          "passed": 485,
+          "subtests_passed": 239
         },
         {
-          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short scripts/test_ai_status.py -k 'handoff and trailer or prior_owner or reviewer_reassignment or reassignment_before_commit'",
+          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short scripts/test_ai_status.py -k 'handoff and trailer or prior_owner or reviewer_reassignment or reassignment_before_commit or review_requeue or reviewer_reopen'",
           "exit": 0,
-          "passed": 29,
+          "passed": 39,
           "subtests_passed": 5
         },
         {
-          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_supervisor.py -k 'ReassignmentLaunchAdmissionRaceTests or test_two_process_ordering or test_boot_reconciliation_routes_explicit_hold or test_exact_head_and_worker_lease_recovery_regression or test_zero_fleet_assignment_refresh_targets_covers_pending_recovery_fallback or test_crash_retry_window_outbox or test_real_runner_queue_receipt_restart_and_dispatch_flow'",
+          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/rewrite/test_worker_recovery.py .orchestrator/rewrite/test_dispatch_admission.py .orchestrator/rewrite/test_task_contract.py",
           "exit": 0,
-          "passed": 15,
-          "subtests_passed": 0
+          "passed": 57,
+          "subtests_passed": 114
         }
       ]
     },
@@ -61,15 +64,45 @@
       "Generation 1 fenced at 2, one assignment and queue event at 3, replacement materialized on reconciliation. No review exception.",
       "Local Git pushes exercise old and changed heads. Former owner handoff, obsolete reviewer trailer and missing prior-owner audit were rejected. The new owner and reviewer trailers with the real reassignment event passed. External PR preflight and activity I/O were simulated.",
       "Review remained unapproved. Quota and elapsed reset without a probe yielded no dispatch. A fresh synthetic live probe allowed one review request for the changed head through process_queue with worker launch mocked.",
-      "Negative coverage includes unavailable or saturated owners, stale health, explicit holds, Human/Ops review, missing, disabled and same-family choices. Later ready pairs win. Existing reviewer-only, audited exception, exact approval, queue and race tests passed."
-    ]
+      "Negative coverage includes unavailable or saturated owners, stale health, explicit holds, Human/Ops review, missing, disabled and same-family choices. Later ready pairs win. Existing reviewer-only, audited exception, exact approval, queue and race tests passed.",
+      "The reviewer reopen case rejected stale generation, actor and nonce shape, concurrent intent replacement, approval evidence, unresolved dependencies, holds, active recovery, reservation conflicts and unavailable capacity. Two candidates sharing a one-slot account produced one assignment with no further retries while queued. A later recovered prior author was excluded, and an independent eligible alternate could take review."
+    ],
+    "red_reopen": {
+      "base": "7955ab336",
+      "test_anchor": "f21b32b83",
+      "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py -k 'reopened_owner or lost_owner'",
+      "exit": 1,
+      "result": "reconcile_unavailable_assignments returned false. Three lost-owner tests passed. Subsequent negative controls on 5596a1476 exposed stale requeue intent falling through after reviewer drift and prior-author selection when quota recovered during review."
+    }
   },
   "runtime_budget": {
     "added_jobs": 0,
     "added_writers": 0,
     "added_bytes_per_day": 0,
-    "cleanup": "Existing receipt and queue retention unchanged."
+    "cleanup": "No added cadence, persistent files or growth. Existing planner, reassignment limit, receipt and queue retention apply. Local Git history checks are read-only on eligible recovery attempts."
   },
   "residual_findings": [],
-  "follow_up": "RC4 WP4.3 requires controlled promotion after merge and a separate live dispatch receipt. No direct handoff defect remained in the isolated changed-head case."
+  "follow_up": "RC4 WP4.3 requires controlled promotion after merge and a separate live dispatch receipt. No direct handoff defect remained in the isolated changed-head case.",
+  "reopened_source_replay": {
+    "class": "RC4 WP4.3 unavailable assignment after a reviewer rejection",
+    "redacted_replay_sha256": "ce3f81c32a6a95fa8fc134424aeb1822b87364870d5feeb9f352018a3044b9b2",
+    "original_head": "7955ab336f961c63d48930b67ab5c638ae72fbc9",
+    "method": "In a temporary local Git repository, pin origin/dev to the source base and both task refs to their recorded rejected heads, reading existing Git objects only. Populate the isolated TaskStore with the redacted identities, generations, intent and materialized pointer using the test's synthetic bridge and health data. Reconcile once, plan and reserve twice across a serialized runtime restart. The first fixture setup was refused for dropping the seed task. The corrected fixture retained it on a hold.",
+    "results": [
+      {
+        "pr": 8850,
+        "rejected_head": "b80d3a8349044009964144e7dae2b008bfd36fed",
+        "old_generation": 3,
+        "new_generation": 4
+      },
+      {
+        "pr": 8849,
+        "rejected_head": "35e89eda5fba57a3606e1c65ab6c7a34e209c769",
+        "old_generation": 7,
+        "new_generation": 8
+      }
+    ],
+    "observed": "Both histories yielded Antigravity2 and Claude2. Codex took source work with Claude assigned to independent review. Exactly two owner events occupied distinct slots after replay. No live task state queried or mutated for either PR.",
+    "exit": 0
+  }
 }
