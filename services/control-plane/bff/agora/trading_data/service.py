@@ -98,6 +98,7 @@ class TradingDataService:
         scope_tenant_id: str,
         scope_user_id: str,
         utc_now: Optional[str] = None,
+        cancel_token: Optional[Any] = None,
     ) -> WidgetDataQueryResponse:
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
@@ -136,6 +137,7 @@ class TradingDataService:
             request,
             is_live_profile=self.is_live_profile,
             utc_now=now_str,
+            cancel_token=cancel_token,
         ))
 
     def query_widget_data_v2(
@@ -144,6 +146,7 @@ class TradingDataService:
         scope_tenant_id: str,
         scope_user_id: str,
         utc_now: Optional[str] = None,
+        cancel_token: Optional[Any] = None,
     ) -> WidgetDataQueryResponse:
         """Dispatch a canonical Data V2 command by ``data_source_id`` + typed ``query``.
 
@@ -193,6 +196,7 @@ class TradingDataService:
         )
         return _mark_denied(self.registry.query(
             internal, is_live_profile=self.is_live_profile, utc_now=now_str,
+            cancel_token=cancel_token,
         ))
 
     def list_allowlist(self) -> List[Dict[str, str]]:
