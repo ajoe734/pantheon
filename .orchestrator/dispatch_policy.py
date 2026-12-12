@@ -379,6 +379,13 @@ def ready_dispatch_settings(config: dict[str, Any]) -> dict[str, Any]:
     return settings
 
 
+def host_storage_dispatch_blocked(state: Mapping[str, Any]) -> bool:
+    """The supervisor's last free-space reading is below the dispatch floor."""
+
+    record = state.get("host_storage")
+    return bool(isinstance(record, Mapping) and record.get("low") is True)
+
+
 def build_delivery_admission_snapshot(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -466,6 +473,7 @@ def build_delivery_admission_snapshot(
         reserved_endpoint_ids=frozenset(reserved_endpoints),
         leased_task_ids=frozenset(active_task_ids),
         pending_task_ids=frozenset(pending_task_ids),
+        host_storage_low=host_storage_dispatch_blocked(state),
     )
 
 

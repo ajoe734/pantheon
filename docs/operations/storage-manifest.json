@@ -8156,6 +8156,76 @@
     "services/source_ingestion/runtime.py"
    ],
    "bound_status": "unbounded"
+  },
+  {
+   "name": "Worker worktree disposal archives (worker_worktree_cleanup.archive_root, /tmp/pantheon-worker-worktree-archive on the development host)",
+   "kind": "development_host_archive_dir",
+   "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
+   "task": "OPS-DEV-HOST-DISK-BOUND-20261212",
+   "register_class": "RC3",
+   "writer": "_archive_dirty_worktree, called by _cleanup_registered_worker_worktrees before a dirty worker worktree is removed (lifecycle cleanup every supervisor cycle, orphan prune every 600 s) and by recovery quarantine",
+   "bound_status": "bounded",
+   "cadence": "Event-driven: one archive per dirty worker worktree that is removed. A failed attempt deletes its partial copy and is not repeated while the worktree's git status is unchanged (retry after archive_failure_retry_seconds = 21600 s); before 2026-12-12 a failed attempt was kept and repeated every tick (98 copies of 358 MB on 2026-12-10)",
+   "count_at_hosted_scale": "Development host only (0 hosted product files); 3 archives (1.9 MB) on 2026-12-12 15:1x Taipei; a few per day",
+   "size": "Usually under 10 MB per archive; at most archive_max_total_bytes = 1 GiB per archive, refused before anything is copied",
+   "growth_driver": "Dirty worker worktrees removed by lifecycle or orphan cleanup",
+   "growth_per_day": "About 1 to 20 MB/day measured; at most a few GiB/day in the worst case, 0 B net once retention is reached",
+   "cap": "archive_retention_days = 14 and archive_max_total_gb = 20 for disposal archives, oldest first, archives younger than 1 hour kept; recovery quarantine archives (reason recovery_uncommitted_wip_quarantine) back a canonical recovery receipt and are not expired",
+   "cleanup": "sweep_host_storage -> host_storage.sweep_worktree_archives in prune_orphan_worktrees (host Supervisor maintenance, every orphan_prune_interval_seconds = 600 s, at most 2000 removals per pass); /tmp is also cleared on host reboot",
+   "readers": [
+    ".orchestrator/rewrite/worker_workspace.py (_quarantine_recovery_worktree replays recovery archives)",
+    "operators inspecting removed worker WIP"
+   ],
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/host_storage.py",
+    "contains": "def sweep_worktree_archives("
+   }
+  },
+  {
+   "name": "Worker temp root entries that are not per-run dirs (worker_worktree_cleanup.worker_temp_root, /tmp/pantheon-worker-temp/<name> on the development host)",
+   "kind": "development_host_temp_dir",
+   "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
+   "task": "OPS-DEV-HOST-DISK-BOUND-20261212",
+   "register_class": "RC3",
+   "writer": "Worker task commands that write directly under the shared worker temp root (venvs, pgdata, npm caches, git index files); per-run <pid>-<run_id> dirs are removed by prune_orphan_worker_temp when their runner exits",
+   "bound_status": "bounded",
+   "cadence": "Event-driven by worker task commands",
+   "count_at_hosted_scale": "Development host only; about 7 GB before the 2026-12-11 reboot, 2.7 MB on 2026-12-12",
+   "size": "From a few KB (git index files) to about 1 GB (a venv or pgdata copy)",
+   "growth_driver": "Worker task commands",
+   "growth_per_day": "Up to about 1 GB/day observed before the cap; 0 B net after 72 idle hours",
+   "cap": "worker_temp_idle_hours = 72: an entry with nothing changed under it for 72 hours and not referenced by any live process (cwd, argv, environment, open file) is removed; symlinks are unlinked, never followed",
+   "cleanup": "sweep_host_storage -> host_storage.sweep_idle_entries every 600 s (at most 2000 removals per pass); /tmp is also cleared on host reboot",
+   "readers": [
+    "worker task commands"
+   ],
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/host_storage.py",
+    "contains": "def sweep_idle_entries("
+   }
+  },
+  {
+   "name": "Antigravity CLI history of each configured Antigravity provider home (<home>/.gemini/antigravity-cli/{conversations,brain,annotations,log})",
+   "kind": "development_host_cli_history",
+   "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
+   "task": "OPS-DEV-HOST-DISK-BOUND-20261212",
+   "register_class": "RC3",
+   "writer": "The agy CLI run one-shot (agy --prompt) by Antigravity workers; Pantheon never resumes a conversation. The antigravity provider home is the login home, so its history may also hold an operator's interactive conversations",
+   "bound_status": "bounded",
+   "cadence": "One conversation, brain dir and log per Antigravity worker run",
+   "count_at_hosted_scale": "Development host only; 2026-12-12: ~/.gemini-agy2 1,832 conversations (15 GB), ~/.gemini 1,150 conversations (3.7 GB) plus brain dirs (5.5 GB) and 72k log files (1.7 GB)",
+   "size": "About 3 to 8 MB per conversation database",
+   "growth_driver": "Antigravity worker runs",
+   "growth_per_day": "About 0.7 GB/day in December 2026; 0 B net after 14 days (steady state about 10 GB at that rate)",
+   "cap": "antigravity_cli_retention_days = 14: history entries with nothing changed for 14 days and not open by a live process are removed; credentials, settings, the CLI install and conversation_summaries.db are untouched",
+   "cleanup": "sweep_host_storage -> host_storage.sweep_antigravity_cli_history every 600 s (at most 2000 removals per pass)",
+   "readers": [
+    "the agy CLI"
+   ],
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/host_storage.py",
+    "contains": "ANTIGRAVITY_HISTORY_DIRS = (\"conversations\", \"brain\", \"annotations\", \"log\")"
+   }
   }
  ]
 }
