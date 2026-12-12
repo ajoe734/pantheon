@@ -5,24 +5,24 @@
   "register_class": "RC3: Unbounded data reaches the model; December 11 root 48744141443 instance",
   "merge_target": "dev",
   "base_sha": "8795433fdc84697dd6b24d63337e264bc23dc250",
-  "source_status": "Local source validation passed; ready for assigned independent exact-head review. No merge, deployment or hosted acceptance claimed.",
+  "source_status": "Revising the existing PR #8815 after independent growth rejection; full focused suite running. No merge, deployment or hosted acceptance claimed.",
   "independent_review": {
     "status": "pending",
     "authority": "Assigned Claude2 exact-head canonical review; owner does not approve or merge."
   },
   "root_cause": [
-    "Existing projection only compares selected Observe meeting fields and telemetry copies, leaving repeated payloads in all full CaseFile groups, including JSON virtual-book excerpts with cumulative fills.",
-    "At zero preview bytes those payloads still exceed the 65536-byte budget, so the original fitter correctly refuses the turn before model registration.",
-    "On revision, expanding individual case_file_ref anchors before sharing full snapshots hides identical groups and can create a second unnecessary floor."
+    "Growing cumulative fills in JSON-wrapped owner book snapshots survive Observe bounds and repeat in all CaseFile groups. A zero-preview floor still exceeds the 65536-byte turn budget.",
+    "The previous generic JSON-pointer/columns_rows encoder retained all historical values. The independent 125/252-fill replay correctly rejected that candidate; encoding alone does not bound history.",
+    "Initial and revised entry points need the same prompt-only typed history projection, current state and named obligations, with stored source identities kept separately."
   ],
   "implementation": [
-    "Keep both original under-budget entry points byte-exact, including the inclusive 65536 UTF-8 byte boundary.",
-    "After existing projections and preview fitting fail, share exact structural values across Observe, CaseFile and ProposalCaseFiles with earlier-value JSON Pointers, preserving citation item metadata.",
-    "Encode homogeneous fills/ledger_fills as columns and rows, retaining every value. Decode object/array JSON excerpts only when keys are unambiguous; record the original text SHA-256 and leave original persisted text unchanged.",
-    "Keep mandate, ticket obligations, original review reasons, identities, revisions/checksums, scope, source differences and proposal-specific evidence. Do not add a source, tool, research choice or meeting trigger.",
-    "Use the existing Research note/artifact segment read with ticket revision and checksum; telemetry and meeting_case_item are explicitly not valid inputs to that tool. A prompt_ref is an in-prompt value, not a callable endpoint.",
-    "Packed Observe bypasses the generic packet list bound on re-render so encoded fill rows are not silently elided. Existing packet persistence and bound_observe behavior are unchanged.",
-    "Unrepresentable required content still returns an over-budget prompt and the unchanged broker gate refuses before registration."
+    "Preserve the original initial/revised rendering byte-exact when it fits, including exactly 65536 UTF-8 bytes.",
+    "Replace the generic JSON-pointer, columns/rows and JSON-excerpt decoder fallback with one shared builder and one preview-fitting pass.",
+    "Only over-budget prompts project owner books/runtime summaries and identifiable member_virtual_book JSON excerpts. Optional fills, ledger_fills, dates and return histories retain their last five source-order rows; *_elided keeps original count, digest, source ref, omitted/kept count and time range when supplied. Current metrics, basis, positions, unresolved fill_gaps and source scope/identity remain.",
+    "Repeated byte-identical owner snapshot excerpts across CaseFile groups reuse the existing case_file_ref anchor; each item retains its own citation ID, owner, source ID, subject revision and checksum. Different snapshot revisions remain separate. Arbitrary JSON research/review prose and ambiguous duplicate-key JSON remain unchanged.",
+    "Projected JSON excerpts remain ordinary JSON text with explicit excerpt_history_elided and original UTF-8 SHA-256. Persisted originals and case digests remain unchanged. No agent decoder or new serialization protocol is required.",
+    "Keep full named meeting obligations, original review reasons, ticket revision and evidence identities. Existing Observe/case anchors and Research note/artifact continuation reads remain available; never advertise a telemetry/full-ledger read.",
+    "Unrepresentable required content still exceeds the budget and the unchanged broker gate refuses before registration. No scheduling, research choice, meeting trigger or product write changes."
   ],
   "historical_measurements": {
     "origin": "Provided December 11 summary only; these are not reconstructed output sizes and no historical evidence was edited.",
@@ -121,57 +121,51 @@
       {
         "fills": 8,
         "raw_initial": 99640,
-        "old_zero_preview_floor": 73595,
-        "packed_zero_initial": 48104,
-        "packed_zero_revision": 48798,
-        "initial": 60890,
-        "revision": 61584
+        "initial": 65536,
+        "revision": 65536
       },
       {
         "fills": 23,
         "raw_initial": 124490,
-        "old_zero_preview_floor": 98445,
-        "packed_zero_initial": 50209,
-        "packed_zero_revision": 50903,
-        "initial": 62995,
-        "revision": 63689
+        "initial": 65526,
+        "revision": 65532
       },
       {
         "fills": 60,
         "raw_initial": 185815,
-        "old_zero_preview_floor": 159770,
-        "packed_zero_initial": 55407,
-        "packed_zero_revision": 56101,
-        "initial": 65529,
-        "revision": 65531
+        "initial": 65536,
+        "revision": 65536
       },
       {
         "fills": 90,
         "raw_initial": 208796,
-        "old_zero_preview_floor": 185126,
-        "packed_zero_initial": 63410,
-        "packed_zero_revision": 64104,
-        "initial": 65530,
-        "revision": 65528
+        "initial": 65536,
+        "revision": 65536
+      },
+      {
+        "fills": 125,
+        "raw_initial": 256433,
+        "initial": 65528,
+        "revision": 65534
+      },
+      {
+        "fills": 252,
+        "raw_initial": 429405,
+        "initial": 65526,
+        "revision": 65532
       }
     ],
     "exact_boundary": "Both initial and revised builders preserve the original at exactly 65536 UTF-8 bytes; genuinely irreducible required content stays over budget.",
-    "ordinary_path": "Existing controller/registrar/HTTP broker fixtures execute initial and revised runs, persist original case files and validate citations; source contracts only, not hosted model or trading evidence."
+    "ordinary_path": "Existing controller/registrar/HTTP broker fixtures exercise both ordinary initial and revised entry points with 23, 90, 125 and 252 fills, validate citations and persist original CaseFiles. Isolated source regressions, not hosted model/trading records."
   },
   "validation": {
-    "status": "passed",
-    "command": "python3 scripts/dev/provision_python_distribution.py && timeout 420 .venv-pantheon/bin/python3 -m pytest services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py integrations/openclaw/test_persona_ooda_runtime.py -q --disable-warnings --maxfail=2",
-    "terminal_output": "........................................................................ [ 21%]\n........................................................................ [ 43%]\n........................................................................ [ 64%]\n.............................s.......................................... [ 86%]\n..............................................                           [100%]\n333 passed, 1 skipped, 5 warnings in 322.53s (0:05:22)",
-    "exit_code": 0,
-    "passed": 333,
-    "skipped": 1,
-    "warnings": 5,
-    "elapsed_seconds": 322.53,
-    "dependency_python": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3"
+    "status": "running",
+    "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py integrations/openclaw/test_persona_ooda_runtime.py -q --disable-warnings --maxfail=3",
+    "terminal_log": "/tmp/persona-prompt-budget-final-pytest.log"
   },
   "validation_notes": [
-    "An intermediate combined run had 1 fixture failure (327 passed, 5 skipped): the fake gateway assumed every test prompt contained Observe. Fixed it to parse structured Observe while retaining raw transport-test prompts; the two focused registration tests then passed.",
-    "A 90-fill reconstruction caught the revised-path group-sharing order defect and was fixed; all nine focused source regressions passed before the final batch."
+    "15 focused controller regressions passed before the final full batch. Intermediate fixture assertions were updated for existing case anchors and the module-scoped memory fixture now uses distinct seed IDs for each fill-count replay.",
+    "Disposable validation container: python3 scripts/disposable_container.py persona-prompt-budget-validation 2 --rm python:3.12-slim python -V; exit 0, Python 3.12.16. Container removed by --rm."
   ],
   "hosted_acceptance": {
     "status": "pending",
@@ -180,7 +174,7 @@
     "source_and_hosted_are_separate": true,
     "probe": "Existing read-only acceptance/persona_day.py and the parent task ordinary-cycle readback; do not trigger a cycle.",
     "required": "After this exact source is deployed in the hosted FE/backend pair, read the next genuine ordinary daily packet for each of Qinghe, Chengchuan and Hengyue and record exact release identities, byte counts, tool/research outcome and original source bindings in the existing parent.",
-    "this_session": "No deployment, trading, manual cycle trigger or hosted mutation. Direct SSH to current configured dev timed out; gcloud token refresh required interactive reauthentication. Source delivery proceeds independently as allowed by the brief."
+    "this_session": "No deployment, trading, manual cycle trigger or hosted mutation. This is source-only delivery for independent review; natural-cycle proof remains with the existing acceptance parent."
   },
   "runtime_budget": {
     "new_services": 0,
@@ -190,7 +184,7 @@
     "added_storage_bytes_per_day": 0,
     "cadence": "Existing ordinary daily turns only; no trigger/scheduling change. Three hosted trading personas, at most one initial and one existing revision turn each per daily cycle.",
     "size_and_count": "Accepted input remains <=65536 UTF-8 bytes per turn; required overages fail before broker registration. One static task evidence file, no accumulating records or new source snapshots.",
-    "cap_and_cleanup": "Existing stored originals and retention unchanged. Compression dictionaries exist only while building a prompt and are released on return. Validation disposable container uses scripts/disposable_container.py, two-hour expiry and --rm; no container remains. No storage-manifest writer to register."
+    "cap_and_cleanup": "Stored originals and retention unchanged. Prompt projection copies and snapshot sharing maps live only during prompt construction and are released on return. Optional histories retain five rows plus constant-size count/hash/window summaries. No new storage-manifest writer. Disposable validation container used the governed wrapper with two-hour expiry and --rm; terminal exit 0."
   },
   "residual_findings": [
     {
@@ -204,21 +198,21 @@
     },
     {
       "class": "RC3",
-      "finding": "Required unique data can eventually exceed the fixed budget despite lossless sharing. No new telemetry-reader tool is advertised and no source IDs, review reasons or tasks are silently discarded to force success; the existing fail-closed broker gate remains authoritative."
+      "finding": "Required unique obligations or current state may still exceed the fixed budget; that must fail explicitly before broker registration. Historical rows omitted from prompt projections are labelled with counts and original digests, never treated as read or as newly available evidence."
     }
   ],
   "scoped_artifacts": [
     {
       "path": "services/persona/persona_cycle_controller.py",
-      "sha256": "055d9b20e86d85b91e693e4d60119b6489f36e2fa7652f1b919c909d3f9aa605"
+      "sha256": "4c04b8e1c0c354a90eb152b89455a26ecae85e3847c4b012c3b26ca103328083"
     },
     {
       "path": "services/persona/test_persona_cycle_controller.py",
-      "sha256": "5339318760543b6bef67059a19056108d383f20ecf31680b6d9d22b426caa52a"
+      "sha256": "fadabe5c9774ab93bd5f9f1410c1f98f3bfa72fe629d2bfbe1f9a3999f00ee4f"
     },
     {
       "path": "services/persona/test_meeting_action_execution.py",
-      "sha256": "7651f4969bdac1ffcc0fc7aa372850b2a9bdf3fe6f5c3ae0c0ac43590e06ea85"
+      "sha256": "9ca1c60f0a60674789ae6ef040d6bfc0b70e352563b8fac6469938fb117181ee"
     },
     {
       "path": "integrations/openclaw/persona_ooda_runtime.py",
@@ -226,7 +220,24 @@
     },
     {
       "path": "integrations/openclaw/test_persona_ooda_runtime.py",
-      "sha256": "c8f1c73d76e59c081f4095660fa2d6050024c9a4cac4bd545a028241257b61e4"
+      "sha256": "1eaf6fcc6e7cac03eee68572c32a3f455888802dfd08e753159c40650ed46798"
     }
-  ]
+  ],
+  "previous_candidate_review": {
+    "head": "36abca8cb9938d6d50ce5aeb0d19754926ac43c9",
+    "source": "/tmp/pantheon-case-growth-review.wAsxPkNB/pr8815-review-growth.json",
+    "scope": "Independent isolated growth replay, not hosted data",
+    "results": [
+      {
+        "fills": 125,
+        "initial": 81513,
+        "revision": 82207
+      },
+      {
+        "fills": 252,
+        "initial": 101007,
+        "revision": 101701
+      }
+    ]
+  }
 }

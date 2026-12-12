@@ -2550,7 +2550,7 @@ def test_revision_prompt_deduplicates_proposal_case_files_and_fits_budget():
         {"persona_id": pid, "mandate": "m"}, observe, cycle_case, draft, {0: proposal_case})
     assert len(revision_prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
     proposal_cases_json = json.loads(revision_prompt.split("ProposalCaseFiles: ", 1)[1])
-    cycle_json = json.loads(revision_prompt.split("\nPrompt projection:", 1)[0].rsplit("\n", 1)[1])
+    cycle_json = json.loads(revision_prompt.split("\nRevision:", 1)[0].rsplit("\n", 1)[1])
     for item in proposal_cases_json["0"]["groups"]["facts"]["items"]:
         if "case_file_ref" in item:
             item = next(i for i in cycle_json["groups"]["facts"]["items"] if i["item_id"] == item["item_id"])
@@ -4760,7 +4760,7 @@ def test_growing_full_case_files_fit_initial_and_revision_with_exact_sources(fil
         assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
         assert "Prompt projection:" in prompt
         obs = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
-        cf = json.loads(prompt.split("\nPrompt projection:", 1)[0].rsplit("\n", 1)[1])
+        cf = json.loads(prompt.split("\nRevision:", 1)[0].rsplit("\n", 1)[1])
         roots = {"Observe": obs, "CaseFile": cf}
         if "ProposalCaseFiles: " in prompt:
             roots["ProposalCaseFiles"] = json.loads(prompt.split("ProposalCaseFiles: ", 1)[1])
@@ -4846,7 +4846,7 @@ def test_ordinary_controller_initial_revision_and_later_history_keep_persisted_s
         prompts.append(prompt)
         assert len(prompt.encode("utf-8")) <= 65536
         obs = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
-        cf = json.loads(prompt.split("\nPrompt projection:", 1)[0].split("\nRevision:", 1)[0].rsplit("\n", 1)[1])
+        cf = json.loads(prompt.split("\nRevision:", 1)[0].rsplit("\n", 1)[1])
         roots = {"Observe": obs, "CaseFile": cf}
         revised = "ProposalCaseFiles: " in prompt
         if revised:
