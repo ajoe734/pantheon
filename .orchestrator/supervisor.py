@@ -11972,31 +11972,31 @@ def _source_owner_pair(
     )
 
 
-def _rejected_source_authors(
-    config: dict[str, Any], task: dict[str, Any],
+def _task_source_authors(
+    config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any],
 ) -> set[str] | None:
-    """Prove every task author at the rejected head, including merge commits."""
-    bridge = task.get("github_review_bridge")
+    """Prove every task author at the bound head, including merge commits."""
     task_id = task["id"]
     branch = worker_task_branch(config, task_id)
-    if (
-        not isinstance(bridge, Mapping)
-        or bridge.get("decision") != "reopen"
-        or bridge.get("actor") != task["reviewer"]
-        or bridge.get("head_branch") != branch
-        or not re.fullmatch(r"[0-9a-f]{40}", str(bridge.get("head_sha") or ""))
-    ):
+    head = str(binding.get("head_sha") or "")
+    if binding.get("head_branch") != branch or not re.fullmatch(r"[0-9a-f]{40}", head):
         return None
-    head = bridge["head_sha"]
     try:
         repository = validate_task_repository_scope(config, task)
         source = worker_worktree_source_root(config, repository_id=repository)
         base = worker_repository_base_ref(config, repository)
-        if base != f"origin/{bridge.get('base')}":
+        if base != f"origin/{binding.get('base')}":
             return None
-        local, _ = _git_resolve_commit(source, f"refs/heads/{branch}")
-        if local != head:
-            return None
+        if binding.get("kind") == "pull_request":
+            base = str(binding.get("base_sha") or "")
+            if not re.fullmatch(r"[0-9a-f]{40}", base):
+                return None
+        else:
+            # A reopen clears delivery_binding. Never infer authorship from
+            # a newer local branch, or from the head trailer alone.
+            local, _ = _git_resolve_commit(source, f"refs/heads/{branch}")
+            if local != head:
+                return None
         history = subprocess.run(
             ["git", "log", "-z", "--format=%B", f"{base}..{head}", "--"],
             cwd=source, capture_output=True, text=True, timeout=10, check=True,
@@ -12021,8 +12021,14 @@ def _rejected_source_authors(
 def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
     intent = task_review_requeue_intent(task)
     recovery = task.get(WORKER_RECOVERY_TASK_KEY)
+    bridge = task.get("github_review_bridge")
     if (
         not intent
+        or not isinstance(bridge, Mapping)
+        or bridge.get("decision") != "reopen"
+        or bridge.get("actor") != task["reviewer"]
+        or not bridge.get("pr")
+        or not bridge.get("github_review_id")
         or task.get("status") != "in_progress"
         or intent["reopened_by"] != task["reviewer"]
         or not re.fullmatch(r"review-requeue-[0-9a-f]{64}", str(intent["intent_id"]))
@@ -12236,6 +12242,18 @@ def reconcile_unavailable_assignments(
                 roots=[reviewer],
                 exclude={owner, reviewer},
             )
+            # After a change of owner, a recovered quota must not make a
+            # previous author the reviewer of their own commits.
+            binding = task.get("delivery_binding")
+            if (
+                task_generation(task) > 1 and isinstance(binding, Mapping)
+                and binding.get("kind") == "pull_request"
+                and any(agent_can_take_task(config, name, task, state=state) for name in candidates)
+            ):
+                authors = _task_source_authors(config, task, binding)
+                if not authors:
+                    continue
+                candidates = [name for name in candidates if name not in authors]
             pair = plan_task_assignment_pair(
                 config,
                 task,
@@ -12247,6 +12265,9 @@ def reconcile_unavailable_assignments(
                 require_owner_ready=False,
             )
         else:
+            if task.get(REVIEW_REQUEUE_INTENT_KEY) is not None and not task_review_requeue_record(task):
+                # Never erase a stale reopen by treating it as ordinary work.
+                continue
             candidates = (
                 load_balance_owner_candidates
                 if is_load_balance
@@ -12278,7 +12299,7 @@ def reconcile_unavailable_assignments(
             )
             and agent_can_take_task(config, reviewer, task, state=state)
         ):
-            authors = _rejected_source_authors(config, task)
+            authors = _task_source_authors(config, task, task["github_review_bridge"])
             if not authors:
                 continue
             pair = _source_owner_pair(config, state, task, reviewer, excluded_reviewers=authors)

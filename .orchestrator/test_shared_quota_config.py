@@ -491,7 +491,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         supervisor.write_status(self.config, status, source="test-two-reopens")
         account = supervisor.agent_account_id(self.config, "codex")
         self.config["ready_dispatcher"]["max_concurrent_per_account"][account] = 1
-        with mock.patch.object(supervisor, "_rejected_source_authors", return_value={"Claude2"}):
+        with mock.patch.object(supervisor, "_task_source_authors", return_value={"Claude2"}):
             self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
             latest = supervisor.load_status(self.config)
             self.assertEqual(latest["tasks"][1], second)
