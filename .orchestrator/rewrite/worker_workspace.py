@@ -61,6 +61,7 @@ from multi_repo_registry import (
     resolve_repository,
     validate_task_repository_scope,
 )
+from rewrite import host_storage
 from rewrite.task_identity import task_generation
 from rewrite.worker_recovery import (
     _canonical_worker_recovery_receipt,
@@ -117,6 +118,13 @@ def worktree_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
         "force_remove_archived_dirty": bool(settings.get("force_remove_archived_dirty", True)),
         "archive_root": str(settings.get("archive_root") or "/tmp/pantheon-worker-worktree-archive"),
         "archive_max_file_bytes": int(settings.get("archive_max_file_bytes", 20 * 1024 * 1024) or 0),
+        # Bounds one disposal archive before anything is copied; 0 disables.
+        "archive_max_total_bytes": int(settings.get("archive_max_total_bytes", 1024 ** 3) or 0),
+        # A worktree whose archive failed is not archived again while its git
+        # status is unchanged, until this many seconds have passed.
+        "archive_failure_retry_seconds": int(
+            settings.get("archive_failure_retry_seconds", 6 * 3600) or 0
+        ),
         "max_removals_per_tick": int(settings.get("max_removals_per_tick", 25) or 0),
         "orphan_prune_interval_seconds": int(
             settings.get("orphan_prune_interval_seconds", 600) or 0
@@ -1978,14 +1986,82 @@ def active_worker_workspace_roots(config: dict[str, Any], state: dict[str, Any])
     return roots
 
 
+def _dirty_entry_planned_bytes(source: Path) -> int:
+    """Bytes archiving one dirty entry would copy; links are never followed."""
+    return host_storage.tree_bytes(source)
+
+
+def _tree_signature(source: Path, max_file_bytes: int) -> tuple[tuple[int, int, int, int], str | None]:
+    """(files, bytes, links, newest mtime_ns) of a nested tree, or why it cannot be archived."""
+    files = size = links = newest = 0
+    problem: str | None = None
+    for current, dirs, names in os.walk(source, followlinks=False):
+        for name in (*names, *dirs):
+            path = os.path.join(current, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                problem = problem or "changed_during_archive"
+                continue
+            newest = max(newest, info.st_mtime_ns)
+            if stat.S_ISLNK(info.st_mode):
+                links += 1
+            elif stat.S_ISREG(info.st_mode):
+                files += 1
+                size += info.st_size
+                if max_file_bytes > 0 and info.st_size > max_file_bytes:
+                    problem = problem or f"too_large:{info.st_size}"
+            elif not stat.S_ISDIR(info.st_mode):
+                problem = problem or "unsupported_file"
+    return (files, size, links, newest), problem
+
+
+def _copy_regular_file(source: str, destination: str) -> str:
+    if not stat.S_ISREG(os.lstat(source).st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", source)
+    return shutil.copy2(source, destination, follow_symlinks=False)
+
+
+def _fsync_tree(root: Path) -> None:
+    for current, _dirs, files in os.walk(root, followlinks=False):
+        for name in files:
+            path = os.path.join(current, name)
+            if os.path.islink(path):
+                continue
+            descriptor = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        _fsync_directory(Path(current))
+
+
 def _archive_dirty_worktree(
     worktree_path: Path,
     archive_root: Path,
     *,
     reason: str,
     max_file_bytes: int,
+    allow_links_and_trees: bool = False,
+    max_total_bytes: int = 0,
+    failure: dict[str, Any] | None = None,
 ) -> Path | None:
-    """Snapshot source WIP; an incomplete archive never authorizes disposal."""
+    """Snapshot source WIP; an incomplete archive never authorizes disposal.
+
+    An incomplete attempt is deleted again: the caller leaves the source
+    worktree untouched, so the partial copy preserves nothing the worktree
+    does not already hold, and keeping it let one unarchivable worktree fill
+    the host disk with a new copy every cleanup tick (2026-12-10).  Why the
+    attempt failed is reported through ``failure``.
+
+    Recovery quarantine restores and deletes files from the archive, so it
+    accepts regular files only.  Disposal cleanup passes
+    ``allow_links_and_trees``: an untracked symlink is archived as the link
+    itself (never followed) and a nested repository or other untracked tree
+    is copied whole, links preserved.  ``max_total_bytes`` bounds one attempt
+    before anything is copied.
+    """
+    report = failure if failure is not None else {}
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", worktree_path.name).strip("-") or "worktree"
     archive_dir = archive_root / f"{slug}-{timestamp}-{os.getpid()}"
@@ -2000,9 +2076,29 @@ def _archive_dirty_worktree(
             capture_output=True, text=not raw, check=False,
         )
 
+    def safe_relative(rel_path: str) -> bool:
+        parts = Path(rel_path).parts
+        return bool(parts) and not Path(rel_path).is_absolute() and ".." not in parts
+
+    def discard_partial(reason_code: str, **details: Any) -> None:
+        report.update(reason=reason_code, **details)
+        shutil.rmtree(archive_dir, ignore_errors=True)
+
+    created = False
     try:
         if first_symlink_component(archive_dir) is not None:
+            report.update(reason="archive_root_symlink")
             return None
+        entries = _git_dirty_entries(worktree_path)
+        if max_total_bytes > 0:
+            planned = sum(
+                _dirty_entry_planned_bytes(worktree_path / entry["path"].rstrip("/"))
+                for entry in entries
+                if safe_relative(entry["path"].rstrip("/"))
+            )
+            if planned > max_total_bytes:
+                report.update(reason="total_too_large", planned_bytes=planned)
+                return None
         # Durable file replacement fsyncs its immediate parent; newly created
         # ancestor directories must also be published before disposal is safe.
         directories_to_sync: set[Path] = set()
@@ -2011,6 +2107,7 @@ def _archive_dirty_worktree(
             directories_to_sync.add(directory.parent)
             directory = directory.parent
         archive_dir.mkdir(parents=True)
+        created = True
         status_proc = run_git(["status", "--porcelain", "--untracked-files=all"])
         # Text-mode pipes normalize CRLF, losing distinct staged bytes even
         # when the working-tree copy is preserved separately.
@@ -2039,18 +2136,45 @@ def _archive_dirty_worktree(
         deleted: list[str] = []
         checksums: dict[str, str] = {}
         file_modes: dict[str, int] = {}
-        entries = _git_dirty_entries(worktree_path)
+        symlinks: dict[str, str] = {}
+        trees: dict[str, dict[str, int]] = {}
         complete = all(result.returncode == 0 for result in commands.values())
         if status_proc.stdout.strip() and not entries:
             complete = False
         files_root = archive_dir / "files"
+
+        def publish_parents(destination: Path) -> None:
+            parent = destination.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            while parent != archive_dir:
+                directories_to_sync.add(parent.parent)
+                parent = parent.parent
+
         for entry in entries:
             rel_path = entry["path"]
-            source = worktree_path / rel_path
+            rel_clean = rel_path.rstrip("/")
+            if not safe_relative(rel_clean):
+                skipped.append(f"{rel_path}\tunsupported_path")
+                continue
+            source = worktree_path / rel_clean
+            link_component = first_symlink_component(source)
+            if allow_links_and_trees and link_component == source:
+                try:
+                    target = os.readlink(source)
+                    destination = files_root / rel_clean
+                    publish_parents(destination)
+                    os.symlink(target, destination)
+                    if os.readlink(source) != target:
+                        skipped.append(f"{rel_path}\tchanged_during_archive")
+                        continue
+                except OSError:
+                    skipped.append(rel_path)
+                    continue
+                symlinks[rel_path] = target
+                copied.append(rel_path)
+                continue
             if (
-                Path(rel_path).is_absolute()
-                or ".." in Path(rel_path).parts
-                or first_symlink_component(source) is not None
+                link_component is not None
                 or not source.resolve().is_relative_to(worktree_path.resolve())
             ):
                 skipped.append(f"{rel_path}\tunsupported_path")
@@ -2059,6 +2183,24 @@ def _archive_dirty_worktree(
                 deleted.append(rel_path)
                 continue
             try:
+                if allow_links_and_trees and source.is_dir():
+                    before, problem = _tree_signature(source, max_file_bytes)
+                    if problem is not None:
+                        skipped.append(f"{rel_path}\t{problem}")
+                        continue
+                    destination = files_root / rel_clean
+                    publish_parents(destination)
+                    shutil.copytree(
+                        source, destination, symlinks=True, copy_function=_copy_regular_file,
+                    )
+                    _fsync_tree(destination)
+                    after, problem = _tree_signature(source, max_file_bytes)
+                    if problem is not None or after != before:
+                        skipped.append(f"{rel_path}\tchanged_during_archive")
+                        continue
+                    trees[rel_path] = {"files": before[0], "bytes": before[1], "symlinks": before[2]}
+                    copied.append(rel_path)
+                    continue
                 if not source.is_file():
                     skipped.append(f"{rel_path}\tunsupported_file")
                     continue
@@ -2084,10 +2226,19 @@ def _archive_dirty_worktree(
                 checksums[rel_path] = hashlib.sha256(archived_bytes).hexdigest()
                 file_modes[rel_path] = mode
                 copied.append(rel_path)
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError, shutil.Error):
                 skipped.append(rel_path)
 
-        complete = complete and not skipped and set(untracked_paths).issubset(checksums)
+        archived_untracked = set(checksums) | set(symlinks) | set(trees)
+        complete = complete and not skipped and set(untracked_paths).issubset(archived_untracked)
+        if not complete:
+            discard_partial(
+                "incomplete",
+                skipped=skipped[:20],
+                skipped_count=len(skipped),
+                command_returncodes={name: result.returncode for name, result in commands.items()},
+            )
+            return None
         durable_write_bytes(archive_dir / "copied-files.txt", "\n".join(copied).encode("utf-8"))
         durable_write_bytes(archive_dir / "skipped-files.txt", "\n".join(skipped).encode("utf-8"))
         manifest = {
@@ -2105,16 +2256,24 @@ def _archive_dirty_worktree(
             "archive_checksums": archive_checksums,
             "untracked_paths": untracked_paths,
         }
+        if symlinks:
+            manifest["symlinks"] = symlinks
+        if trees:
+            manifest["trees"] = trees
         durable_write_bytes(
             archive_dir / "manifest.json",
             (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         )
         for directory in sorted(directories_to_sync, key=lambda path: len(path.parts), reverse=True):
             _fsync_directory(directory)
-        return archive_dir if complete else None
-    except (OSError, ValueError, RuntimeError):
-        # Preserve any partial archive for inspection; the caller must leave
-        # the source untouched when no completed archive is returned.
+        return archive_dir
+    except (OSError, ValueError, RuntimeError) as exc:
+        # The caller leaves the source untouched when no completed archive is
+        # returned, so a partial copy is redundant; remove it.
+        if created:
+            discard_partial("error", error=type(exc).__name__)
+        else:
+            report.update(reason="error", error=type(exc).__name__)
         return None
 
 
@@ -2210,6 +2369,16 @@ def _cleanup_registered_worker_worktrees(
     archive_root = Path(os.path.expanduser(str(settings["archive_root"])))
     if not archive_root.is_absolute():
         archive_root = status_root / archive_root
+    retry_seconds = max(0, int(settings["archive_failure_retry_seconds"]))
+    cleanup_bucket = state.setdefault("worker_worktree_cleanup", {})
+    archive_failures = cleanup_bucket.get("archive_failures")
+    if not isinstance(archive_failures, dict):
+        archive_failures = {}
+    pruned_failures = {key for key in archive_failures if not Path(key).exists()}
+    for key in pruned_failures:
+        archive_failures.pop(key, None)
+    if archive_failures or "archive_failures" in cleanup_bucket:
+        cleanup_bucket["archive_failures"] = archive_failures
 
     repository_sources: dict[Path, tuple[str, str]] = {}
 
@@ -2339,7 +2508,7 @@ def _cleanup_registered_worker_worktrees(
             for path in missing_lease_paths
         ],
     }
-    changed = bool(missing_lease_paths)
+    changed = bool(missing_lease_paths) or bool(pruned_failures)
     removed_paths: list[str] = []
     for workspace_id, _lease, wt_path, branch, repository_root in candidates:
         if summary["removed"] >= max_removals and wt_path.exists():
@@ -2387,16 +2556,63 @@ def _cleanup_registered_worker_worktrees(
             if not settings["archive_dirty_worktrees"]:
                 summary["skipped"] += 1
                 continue
+            memo_key = str(wt_path)
+            status_sha = hashlib.sha256(status_proc.stdout.encode("utf-8")).hexdigest()
+            prior = archive_failures.get(memo_key)
+            prior = prior if isinstance(prior, dict) and prior.get("status_sha256") == status_sha else None
+            if prior is not None:
+                last_failed = _parse_iso_utc(str(prior.get("failed_at") or ""))
+                if last_failed is not None and (
+                    datetime.now(timezone.utc) - last_failed
+                ).total_seconds() < retry_seconds:
+                    summary["skipped"] += 1
+                    summary["details"].append(
+                        {"path": memo_key, "disposition": "archive_failed_unchanged"}
+                    )
+                    continue
+            failure: dict[str, Any] = {}
             archive_dir = _archive_dirty_worktree(
                 wt_path,
                 archive_root,
                 reason=source,
                 max_file_bytes=int(settings["archive_max_file_bytes"]),
+                allow_links_and_trees=True,
+                max_total_bytes=int(settings["archive_max_total_bytes"]),
+                failure=failure,
             )
             if archive_dir is None:
+                attempts = int(prior.get("attempts") or 0) + 1 if prior is not None else 1
+                archive_failures[memo_key] = {
+                    "status_sha256": status_sha,
+                    "failed_at": utc_now(),
+                    "attempts": attempts,
+                    "source": source,
+                    **{key: failure[key] for key in ("reason", "planned_bytes", "skipped", "skipped_count", "error") if key in failure},
+                }
+                cleanup_bucket["archive_failures"] = archive_failures
+                changed = True
                 summary["failed"] += 1
-                summary["details"].append({"path": str(wt_path), "error": "archive_failed"})
+                summary["details"].append(
+                    {"path": memo_key, "error": "archive_failed", "reason": failure.get("reason")}
+                )
+                if attempts == 1:
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "worktree_archive_failed",
+                            "message": (
+                                f"Worker worktree {memo_key} has uncommitted changes that could not "
+                                f"be archived ({failure.get('reason') or 'unknown'}); it is kept and "
+                                "not archived again until its git status changes."
+                            ),
+                            "source": source,
+                            "path": memo_key,
+                            "failure": archive_failures[memo_key],
+                        },
+                    )
                 continue
+            if archive_failures.pop(memo_key, None) is not None:
+                changed = True
             force_remove = bool(settings["force_remove_archived_dirty"])
             summary["archived"] += 1
             summary["details"].append({"path": str(wt_path), "archive": str(archive_dir)})
@@ -3552,6 +3768,163 @@ def reclaim_codex_worker_catalogs(
     return summary
 
 
+def _worktree_archive_root(config: dict[str, Any]) -> Path:
+    archive_root = Path(os.path.expanduser(str(worktree_cleanup_settings(config)["archive_root"])))
+    if not archive_root.is_absolute():
+        archive_root = config_path(config, "status_file").parents[0] / archive_root
+    return archive_root
+
+
+def antigravity_cli_roots(config: Mapping[str, Any]) -> list[Path]:
+    """CLI state directories of every configured Antigravity provider home."""
+
+    from adapters.antigravity import antigravity_cli_root
+
+    roots: list[Path] = []
+    providers = config.get("providers")
+    for provider_id, provider in (providers.items() if isinstance(providers, Mapping) else []):
+        if not isinstance(provider, Mapping) or provider.get("delivery_mode") != "antigravity":
+            continue
+        root = antigravity_cli_root(dict(config), str(provider_id))
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
+def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Apply the host directory caps; host Supervisor maintenance only.
+
+    Runs at the orphan-prune cadence.  Covers the dirty-worktree archive root,
+    worker temp entries that are not per-run dirs (those belong to
+    ``prune_orphan_worker_temp``), and Antigravity CLI history.
+    """
+
+    settings = host_storage.host_storage_settings(config)
+    if not any(
+        settings[key] > 0
+        for key in (
+            "archive_retention_days",
+            "archive_max_total_gb",
+            "worker_temp_idle_hours",
+            "antigravity_cli_retention_days",
+        )
+    ):
+        return {}
+    limit = max(0, int(settings["max_deletions_per_pass"]))
+    now = time.time()
+    temp_root = worker_temp_root(config)
+    cli_roots = (
+        antigravity_cli_roots(config) if settings["antigravity_cli_retention_days"] > 0 else []
+    )
+    references = host_storage.live_path_references([temp_root, *cli_roots])
+    archives = host_storage.sweep_worktree_archives(
+        _worktree_archive_root(config),
+        retention_seconds=settings["archive_retention_days"] * 86400,
+        max_total_bytes=int(settings["archive_max_total_gb"] * host_storage.GIB),
+        now=now,
+        max_deletions=limit,
+    )
+    temp = host_storage.sweep_idle_entries(
+        temp_root,
+        idle_seconds=settings["worker_temp_idle_hours"] * 3600,
+        references=references,
+        now=now,
+        skip_name=lambda name: bool(_WORKER_TEMP_NAME_RE.match(name)),
+        max_deletions=limit,
+    )
+    antigravity = {"removed": 0, "freed_bytes": 0}
+    for cli_root in cli_roots:
+        result = host_storage.sweep_antigravity_cli_history(
+            cli_root,
+            retention_seconds=settings["antigravity_cli_retention_days"] * 86400,
+            references=references,
+            now=now,
+            max_deletions=limit,
+        )
+        antigravity["removed"] += result["removed"]
+        antigravity["freed_bytes"] += result["freed_bytes"]
+    summary = {
+        "at": utc_now(),
+        "archives_removed": len(archives["removed"]),
+        "archives_kept_bytes": archives["kept_bytes"],
+        "worker_temp_removed": temp["removed"][:50],
+        "antigravity_history_removed": antigravity["removed"],
+        "freed_bytes": archives["freed_bytes"] + temp["freed_bytes"] + antigravity["freed_bytes"],
+    }
+    state.setdefault("worker_worktree_cleanup", {})["host_storage_sweep"] = summary
+    if summary["freed_bytes"] or archives["removed"] or temp["removed"] or antigravity["removed"]:
+        write_activity_log(
+            config,
+            {
+                "type": "host_storage_swept",
+                "message": (
+                    f"Host storage caps freed {summary['freed_bytes'] / host_storage.GIB:.2f} GiB: "
+                    f"{summary['archives_removed']} worktree archive(s), "
+                    f"{len(temp['removed'])} idle worker temp entr(ies), "
+                    f"{antigravity['removed']} Antigravity history entr(ies)."
+                ),
+                **summary,
+            },
+        )
+    return summary
+
+
+def refresh_host_storage(config: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Record whether free disk is below ``ready_dispatcher.min_host_disk_free_gb``.
+
+    The dispatcher reads ``state["host_storage"]["low"]`` and starts no new
+    worker while it is set; running workers continue and the cleanup sweeps
+    keep running.  State changes only on a transition, which is also written
+    to the activity log as the operator notice.
+    """
+
+    settings = host_storage.host_storage_settings(config)
+    record = state.get("host_storage") if isinstance(state.get("host_storage"), dict) else {}
+    was_low = bool(record.get("low"))
+    min_free_gb = float(settings["min_free_gb"])
+    if min_free_gb <= 0:
+        if not was_low and record.get("min_free_gb") in (None, 0, 0.0):
+            return False
+        state["host_storage"] = {"low": False, "min_free_gb": 0.0, "changed_at": utc_now()}
+        return True
+    measured = host_storage.free_bytes(
+        [
+            _worker_worktree_base_root(config, worker_worktree_settings(config)),
+            config_path(config, "status_file").parents[0],
+            _worktree_archive_root(config),
+            worker_temp_root(config),
+        ]
+    )
+    if measured is None:
+        return False
+    free, path = measured
+    low = host_storage.next_low_state(was_low=was_low, free=free, min_free_gb=min_free_gb)
+    if record and low == was_low and record.get("min_free_gb") == min_free_gb:
+        return False
+    state["host_storage"] = {
+        "low": low,
+        "free_gb": round(free / host_storage.GIB, 1),
+        "min_free_gb": min_free_gb,
+        "path": path,
+        "changed_at": utc_now(),
+    }
+    if low != was_low:
+        write_activity_log(
+            config,
+            {
+                "type": "host_storage_low" if low else "host_storage_recovered",
+                "message": (
+                    f"Host disk free {free / host_storage.GIB:.1f} GiB at {path} is below "
+                    f"{min_free_gb:g} GiB: new worker dispatch is paused until space is freed."
+                    if low
+                    else f"Host disk free {free / host_storage.GIB:.1f} GiB at {path}: worker dispatch resumed."
+                ),
+                **state["host_storage"],
+            },
+        )
+    return True
+
+
 def prune_orphan_worktrees(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -3581,6 +3954,10 @@ def prune_orphan_worktrees(
         try:
             prune_orphan_worker_temp(worker_temp_root(config))
         except Exception:  # temp cleanup must never block worktree pruning
+            pass
+        try:
+            sweep_host_storage(config, state)
+        except Exception:  # storage caps must never block worktree pruning
             pass
     if reclaim_codex_catalog:
         try:

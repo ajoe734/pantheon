@@ -117,6 +117,13 @@
     "force_remove_archived_dirty": true,
     "archive_root": "/tmp/pantheon-worker-worktree-archive",
     "archive_max_file_bytes": 20971520,
+    "archive_max_total_bytes": 1073741824,
+    "archive_failure_retry_seconds": 21600,
+    "archive_retention_days": 14,
+    "archive_max_total_gb": 20,
+    "worker_temp_idle_hours": 72,
+    "antigravity_cli_retention_days": 14,
+    "host_storage_max_deletions_per_pass": 2000,
     "max_removals_per_tick": 25,
     "orphan_prune_interval_seconds": 600,
     "orphan_unmerged_max_age_days": 14
@@ -827,7 +834,8 @@
       "lupinchen": 1,
       "copilot": 0
     },
-    "max_concurrent_workers": 18
+    "max_concurrent_workers": 18,
+    "min_host_disk_free_gb": 30
   },
   "branch_workflow": {
     "enabled": true,
