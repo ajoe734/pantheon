@@ -12,9 +12,11 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from services.capital import main as capital
 from services.memory import main as memory
 from services.governance import main as governance
 from services.memory.test_main import JWT_SECRET, _make_jwt, _persona_auth_payload
+from services.persona import learning_feedback_bridge as bridge_mod
 from services.persona.learning_feedback_bridge import run_learning_feedback_bridge
 from services.research import main as research
 from services.research.memory_writeback_worker import MemoryWritebackWorker
@@ -37,11 +39,49 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", _make_jwt(roles=["memory-writer"]))
     monkeypatch.setenv("EVOLUTION_AUTH_TOKEN", "test-evolution-service-credential")
     monkeypatch.setenv("EVOLUTION_DEFAULT_TENANT_ID", "tenant-alpha")
+    monkeypatch.setenv("CAPITAL_AUTH_DISABLED", "false")
+    monkeypatch.setenv("CAPITAL_AUTH_MODE", "strict")
+    monkeypatch.setenv("CAPITAL_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("CAPITAL_ALLOWED_READER_SERVICES", "control-plane-bff,runtime-manager")
+    monkeypatch.setenv("CAPITAL_API_URL", "http://capital:8092")
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN", _make_jwt(sub="runtime-manager", roles=["capital-reader"]))
+    for key in (
+        "PANTHEON_CAPITAL_AUTH_TOKEN_FILE",
+        "DEPLOYMENT_CAPITAL_SERVICE_TOKEN",
+        "DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE",
+        "AUTO_CONSUMER_CAPITAL_TOKEN",
+        "AUTO_CONSUMER_CAPITAL_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    capital_dir = tmp_path / "capital"
+    capital_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(capital, "binding_store", capital.PersonaCapitalBindingStore(path=capital_dir / "bindings.json"))
     monkeypatch.setattr(research, "store", build_research_orchestrator_store(tmp_path / "research"))
     reset_outbox_store()
-    mc, gc, rc = TestClient(memory.app), TestClient(governance.app), TestClient(research.app)
+    mc, gc, rc, cc = TestClient(memory.app), TestClient(governance.app), TestClient(research.app), TestClient(capital.app)
     requests = []
-    source = {"decisions": [], "postmortems": [], "lose_response": False}
+
+    def seed_binding(
+        binding_id: str,
+        *,
+        persona_id: str,
+        capital_pool_id: str,
+        tenant_id: str = "tenant-alpha",
+        status: str = "active",
+    ) -> None:
+        binding = capital.PersonaCapitalBinding(
+            binding_id=binding_id,
+            persona_id=persona_id,
+            capital_pool_id=capital_pool_id,
+            role="paper_owner",
+            allowed_deployment_scope="paper",
+            status=status,
+            created_at="2026-11-08T18:00:00Z",
+            metadata={"tenant_id": tenant_id},
+        )
+        capital.binding_store.create(binding)
+
+    source = {"decisions": [], "postmortems": [], "lose_response": False, "seed_binding": seed_binding}
 
     def http(request, timeout=10):
         requests.append(request)
@@ -52,6 +92,12 @@ def runtime(tmp_path, monkeypatch):
             return io.BytesIO(json.dumps(source["decisions"]).encode())
         if url.startswith("http://postmortems:8091"):
             return io.BytesIO(json.dumps(source["postmortems"]).encode())
+        if url.startswith("http://capital:8092"):
+            path = url[len("http://capital:8092"):]
+            response = cc.get(path, headers=dict(request.header_items()))
+            if response.status_code >= 400:
+                raise urllib.error.HTTPError(url, response.status_code, response.text, {}, io.BytesIO(response.content))
+            return io.BytesIO(response.content)
         data = json.loads(request.data)
         if url.startswith("http://governance:8082"):
             response = gc.post("/api/governance/authz/check", json=data)
@@ -73,22 +119,290 @@ def runtime(tmp_path, monkeypatch):
 
 def test_learning_worker_real_http_entry_replay_and_failure(runtime):
     _, _, requests, source = runtime
+    source["seed_binding"](
+        "pcb-persona-alpha-paper",
+        persona_id="persona-alpha",
+        capital_pool_id="pool-alpha",
+        tenant_id="tenant-alpha",
+    )
     source["decisions"] = [{
         "decision_id": "evo-1", "decision_state": "executed", "persona_id": "persona-alpha",
         "tenant_id": "tenant-alpha", "execution_result": {"status": "succeeded", "outcome_summary": "Paper mutation verified"},
     }]
     source["postmortems"] = [{
         "postmortem_id": "pm-1", "status": "published", "tenant_id": "tenant-alpha",
+        "capital_pool_id": "pool-alpha",
         "persona_capital_binding_id": "pcb-persona-alpha-paper", "root_cause": "Observed paper slippage",
     }]
     source["lose_response"] = True
-    first = run_learning_feedback_bridge(evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091", memory_api_url="http://memory:8086", skip_openclaw_sync=True)
+    first = run_learning_feedback_bridge(evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091", capital_api_url="http://capital:8092", memory_api_url="http://memory:8086", skip_openclaw_sync=True)
     assert first["errors"]
-    second = run_learning_feedback_bridge(evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091", memory_api_url="http://memory:8086", skip_openclaw_sync=True)
+    second = run_learning_feedback_bridge(evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091", capital_api_url="http://capital:8092", memory_api_url="http://memory:8086", skip_openclaw_sync=True)
     assert second["errors"] == []
     assert len(memory._store().list()) == len(memory._persona_store().list()) == 2
     assert {e.source_event_id for e in memory._persona_store().list()} == {"evo-1", "pm-1"}
     assert len([r for r in requests if r.get_method() == "POST"]) == 4
+
+
+def test_postmortem_bridge_resolves_real_binding_owner_never_strips_pcb(runtime, monkeypatch, tmp_path):
+    """Exact-source regression for pm-inc-drift-81c0a1940304 / pcb-persona-paper-a81b4fd15944698341aa.
+
+    Drives real run_learning_feedback_bridge, real Capital GET /api/bindings/{id},
+    real Memory learn-feedback/retrieve, and real Governance authz with only
+    urllib.request.urlopen substituted.
+    """
+    mc, _, requests, source = runtime
+    assert not hasattr(bridge_mod, "parse_persona_id_from_pcb")
+
+    # Match hosted tenant-dev credentials: least-privilege memory writer (evolution-svc/incident-svc)
+    # and rotating read-only capital reader file (sub=runtime-manager, roles=[capital-reader]).
+    monkeypatch.setenv("EVOLUTION_DEFAULT_TENANT_ID", "tenant-dev")
+    monkeypatch.setenv(
+        "PANTHEON_MEMORY_AUTH_TOKEN",
+        _make_jwt(
+            sub="pantheon-dev-learning-feedback-bridge-memory-writer",
+            roles=["evolution-svc", "incident-svc"],
+            tenant_id="tenant-dev",
+        ),
+    )
+    monkeypatch.delenv("PANTHEON_CAPITAL_AUTH_TOKEN", raising=False)
+    cap_token_file = tmp_path / "DEPLOYMENT_CAPITAL_SERVICE_TOKEN"
+    cap_token_file.write_text(
+        _make_jwt(sub="runtime-manager", roles=["capital-reader"], tenant_id="tenant-dev"),
+        encoding="utf-8",
+    )
+    cap_token_file.chmod(0o600)
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN_FILE", str(cap_token_file))
+
+    source["seed_binding"](
+        "pcb-persona-paper-a81b4fd15944698341aa",
+        persona_id="persona-ee7112a829d38b9135ac",
+        capital_pool_id="pool-persona-paper-a81b4fd15944698341aa",
+        tenant_id="tenant-dev",
+        status="active",
+    )
+    # Historical incident postmortems on suspended/revoked bindings still belong to their real Persona owner.
+    source["seed_binding"](
+        "pcb-persona-paper-historical-retired",
+        persona_id="persona-real-historical-owner",
+        capital_pool_id="pool-persona-paper-historical",
+        tenant_id="tenant-dev",
+        status="suspended",
+    )
+    # Real 23-key postmortem shape carries no persona_id and no tenant_id.
+    source["postmortems"] = [
+        {
+            "postmortem_id": "pm-inc-drift-81c0a1940304",
+            "incident_id": "inc-drift-81c0a1940304",
+            "status": "published",
+            "runtime_id": "rt-3b65a843",
+            "binding_id": "rb-3516fc86e6f84649a499fc89f3c562b3",
+            "capital_pool_id": "pool-persona-paper-a81b4fd15944698341aa",
+            "persona_capital_binding_id": "pcb-persona-paper-a81b4fd15944698341aa",
+            "root_cause": "Observed drift during paper runtime session.",
+        },
+        {
+            "postmortem_id": "pm-inc-historical-suspended",
+            "incident_id": "inc-historical-suspended",
+            "status": "published",
+            "runtime_id": "rt-historical",
+            "capital_pool_id": "pool-persona-paper-historical",
+            "persona_capital_binding_id": "pcb-persona-paper-historical-retired",
+            "root_cause": "Historical postmortem published after binding suspension.",
+        },
+    ]
+
+    # Bypass evolution tenant-alpha header assertion in fixture by pointing evolution at empty response via tenant-dev.
+    monkeypatch.setenv("EVOLUTION_DEFAULT_TENANT_ID", "tenant-dev")
+    orig_urlopen = urllib.request.urlopen
+
+    def tenant_dev_http(req, timeout=10):
+        if req.full_url.startswith("http://evolution:8093"):
+            assert req.get_header("X-tenant-id") == "tenant-dev"
+            return io.BytesIO(b"[]")
+        return orig_urlopen(req, timeout=timeout)
+
+    monkeypatch.setattr(urllib.request, "urlopen", tenant_dev_http)
+
+    source["lose_response"] = True
+    first = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert len(first["errors"]) == 1
+    assert "pm-inc-drift-81c0a1940304" in first["errors"][0]
+
+    # Retry tick must replay idempotently with zero duplicates and zero errors.
+    second = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert second["errors"] == []
+    assert second["processed_postmortems"] == 2
+    assert second["written_postmortems"] == []
+
+    persona_entries = {e.source_event_id: e for e in memory._persona_store().list()}
+    inst_entries = {e.source_event_id: e for e in memory._store().list()}
+    assert set(persona_entries) == {"pm-inc-drift-81c0a1940304", "pm-inc-historical-suspended"}
+    assert set(inst_entries) == {"pm-inc-drift-81c0a1940304", "pm-inc-historical-suspended"}
+
+    drift_p = persona_entries["pm-inc-drift-81c0a1940304"]
+    drift_i = inst_entries["pm-inc-drift-81c0a1940304"]
+    assert drift_p.persona_id == "persona-ee7112a829d38b9135ac"
+    assert drift_p.persona_id != "persona-paper-a81b4fd15944698341aa"
+    assert drift_p.tenant_id == "tenant-dev"
+    assert drift_p.write_authority == "incident-svc"
+    assert drift_i.tenant_id == "tenant-dev"
+    assert drift_i.write_authority == "incident-svc"
+    assert drift_i.contributing_persona_ids == ["persona-ee7112a829d38b9135ac"]
+    assert persona_entries["pm-inc-historical-suspended"].persona_id == "persona-real-historical-owner"
+
+    # Authorized operator retrieval finds the entry under the real Persona owner, never the stripped PCB string.
+    op_headers = {"Authorization": f"Bearer {_make_jwt(tenant_id='tenant-dev')}"}
+    real_resp = mc.get(
+        "/api/memory/retrieve",
+        params={
+            "scope": "persona",
+            "persona_id": "persona-ee7112a829d38b9135ac",
+            "query": "",
+            "actor_id": "memory-operator-1",
+            "actor_roles": "operator",
+            "session_id": "op-dev-1",
+        },
+        headers=op_headers,
+    )
+    assert real_resp.status_code == 200, real_resp.text
+    assert real_resp.json()["count"] == 1
+    assert real_resp.json()["hits"][0]["entry"]["source_event_id"] == "pm-inc-drift-81c0a1940304"
+
+    fake_resp = mc.get(
+        "/api/memory/retrieve",
+        params={
+            "scope": "persona",
+            "persona_id": "persona-paper-a81b4fd15944698341aa",
+            "query": "",
+            "actor_id": "memory-operator-1",
+            "actor_roles": "operator",
+            "session_id": "op-dev-2",
+        },
+        headers=op_headers,
+    )
+    assert fake_resp.status_code == 200, fake_resp.text
+    assert fake_resp.json()["count"] == 0
+
+
+def test_postmortem_bridge_fails_closed_without_stripping_pcb(runtime, monkeypatch, tmp_path):
+    """Missing credentials, unsafe token files, missing/cross-tenant/mismatched bindings all fail closed."""
+    _, _, requests, source = runtime
+
+    # Seed bindings for negative tests
+    source["seed_binding"](
+        "pcb-persona-other-tenant-paper",
+        persona_id="persona-beta-real",
+        capital_pool_id="pool-beta",
+        tenant_id="tenant-beta",
+    )
+    source["seed_binding"](
+        "pcb-persona-pool-check-paper",
+        persona_id="persona-alpha-real",
+        capital_pool_id="pool-real",
+        tenant_id="tenant-alpha",
+    )
+
+    # 1. Missing Capital credential -> fails closed before calling Capital or Memory.
+    monkeypatch.delenv("PANTHEON_CAPITAL_AUTH_TOKEN", raising=False)
+    source["postmortems"] = [{
+        "postmortem_id": "pm-no-cred",
+        "status": "published",
+        "tenant_id": "tenant-alpha",
+        "capital_pool_id": "pool-real",
+        "persona_capital_binding_id": "pcb-persona-pool-check-paper",
+        "root_cause": "Missing credential must fail closed.",
+    }]
+    r_no_cred = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert len(r_no_cred["errors"]) == 1
+    assert "credential unavailable" in r_no_cred["errors"][0]
+    assert not any(r.full_url.startswith("http://capital:8092") for r in requests)
+    assert memory._persona_store().list() == []
+
+    # 2. World-readable token file -> fails closed even if env token is present.
+    unsafe_file = tmp_path / "unsafe-capital-token"
+    unsafe_file.write_text(_make_jwt(sub="runtime-manager", roles=["capital-reader"]), encoding="utf-8")
+    unsafe_file.chmod(0o644)
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN", _make_jwt(sub="runtime-manager", roles=["capital-reader"]))
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN_FILE", str(unsafe_file))
+    r_unsafe = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert len(r_unsafe["errors"]) == 1
+    assert "credential unavailable" in r_unsafe["errors"][0]
+    assert memory._persona_store().list() == []
+    monkeypatch.delenv("PANTHEON_CAPITAL_AUTH_TOKEN_FILE", raising=False)
+
+    # 3. Unknown binding (404), cross-tenant binding (404), pool mismatch, and claimed persona mismatch.
+    source["postmortems"] = [
+        {
+            "postmortem_id": "pm-unknown-pcb",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-real",
+            "persona_capital_binding_id": "pcb-persona-unknown-paper",
+            "root_cause": "Unknown binding must not strip pcb-.",
+        },
+        {
+            "postmortem_id": "pm-cross-tenant",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-beta",
+            "persona_capital_binding_id": "pcb-persona-other-tenant-paper",
+            "root_cause": "Cross-tenant binding must fail closed.",
+        },
+        {
+            "postmortem_id": "pm-pool-mismatch",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-wrong",
+            "persona_capital_binding_id": "pcb-persona-pool-check-paper",
+            "root_cause": "Pool mismatch must fail closed.",
+        },
+        {
+            "postmortem_id": "pm-persona-mismatch",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-real",
+            "persona_capital_binding_id": "pcb-persona-pool-check-paper",
+            "persona_id": "persona-wrong-claim",
+            "root_cause": "Conflicting persona claim must fail closed.",
+        },
+    ]
+    r_neg = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert len(r_neg["errors"]) == 4
+    assert r_neg["processed_postmortems"] == 0
+    assert r_neg["written_postmortems"] == []
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
 
 
 @pytest.mark.parametrize("event,authority", [
@@ -165,6 +479,12 @@ def test_compose_activates_both_workers():
     bridge = compose["services"]["learning-feedback-bridge"]
     assert "--poll" in bridge["command"]
     assert bridge["environment"]["MEMORY_API_URL"] == "http://memory:8086"
+    assert bridge["environment"]["CAPITAL_API_URL"] == "http://capital:8092"
+    assert bridge["environment"]["PANTHEON_CAPITAL_AUTH_TOKEN_FILE"].endswith(
+        "/run/pantheon-capital-read/DEPLOYMENT_CAPITAL_SERVICE_TOKEN}"
+    )
+    assert "dev-paper-capital-reader-tokens:/run/pantheon-capital-read:ro" in bridge["volumes"]
+    assert bridge["depends_on"]["capital"]["condition"] == "service_healthy"
     research_env = compose["services"]["research-orchestrator-svc"]["environment"]
     assert research_env["RESEARCH_MEMORY_WORKER_ENABLED"] == "true"
     assert research_env["MEMORY_SVC_URL"] == "http://memory:8086"

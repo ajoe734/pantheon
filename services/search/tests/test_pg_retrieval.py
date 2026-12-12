@@ -838,5 +838,43 @@ class TestOneRowPerPageHelpers(unittest.TestCase):
         )
 
 
+class TestRetireMarketRowsContract(unittest.TestCase):
+    """Database-free contract tests for Phase D retiring market rows alongside duplicate pages."""
+
+    def test_retire_superseded_duplicates_shares_bounded_limit_with_market_retirement(self):
+        from services.search.pg_retrieval import _RETIRE_MARKET_SQL, _RETIRE_SQL
+
+        executed: list[tuple[str, object]] = []
+        fetch_results = iter([
+            {"retired": 12, "total_duplicates": 12},
+            {"retired": 38, "total_market": 100},
+        ])
+
+        cur = MagicMock()
+        cur.__enter__.return_value = cur
+        cur.__exit__.return_value = False
+        cur.execute.side_effect = lambda sql, params=None: executed.append((sql, params))
+        cur.fetchone.side_effect = lambda: next(fetch_results)
+
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        conn.cursor.return_value = cur
+
+        engine = MagicMock(dimension=1024)
+        backend = PostgresRetrievalBackend(dsn="postgresql://unused", embedding_engine=engine)
+        with patch.object(backend, "_get_connection", return_value=conn):
+            result = backend.retire_superseded_duplicates("default", 50)
+
+        self.assertEqual(result, {"retired": 50, "remaining": 62})
+        sqls = [(sql, params) for sql, params in executed if isinstance(params, dict)]
+        self.assertEqual(len(sqls), 2)
+        self.assertEqual(sqls[0], (_RETIRE_SQL, {"tenant_id": "default", "limit": 50}))
+        self.assertEqual(sqls[1], (_RETIRE_MARKET_SQL, {"tenant_id": "default", "limit": 38}))
+        self.assertIn("source_type = 'market'", _RETIRE_MARKET_SQL)
+        self.assertIn("is_active = FALSE, embedding = NULL, superseded_by = NULL", _RETIRE_MARKET_SQL)
+        conn.commit.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

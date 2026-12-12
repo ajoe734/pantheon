@@ -125,9 +125,45 @@ Write-back is the process by which platform lifecycle events cause new memory en
 `learning-feedback-bridge` polls the Evolution and Postmortem owner APIs every
 30 seconds. Evolution reads carry the existing service bearer and tenant header.
 Only terminal executed decisions with an outcome and published postmortems are
-written. Source or attribution failures are reported, never replaced with invented
+written. When a published postmortem (or decision) carries a
+`persona_capital_binding_id`, the bridge resolves the real Persona owner through
+the existing Capital binding owner route (`GET /api/bindings/{binding_id}`)
+using the existing read-only Capital reader credential
+(`PANTHEON_CAPITAL_AUTH_TOKEN` / `_FILE`, `DEPLOYMENT_CAPITAL_SERVICE_TOKEN` /
+`_FILE`, or `AUTO_CONSUMER_CAPITAL_TOKEN` / `_FILE`) and tenant header; it never
+derives a persona ID by stripping `pcb-` and fails closed on missing credentials,
+lookup failures, or mismatched binding, tenant, capital pool, or claimed persona.
+Source or attribution failures are reported, never replaced with invented
 events. Local-file fallback is available only when explicitly supplied by a caller;
 the deployed worker reads owner APIs and does not sync OpenClaw workspaces.
+
+**Runtime budget (`learning-feedback-bridge` Capital binding resolution).**
+The worker retains its existing 30 s poll cadence (`<= 2,880` ticks/day) with zero
+new scheduled jobs, volumes, or persistent writers. Within a single tick, a
+function-local `binding_cache` keyed by `(tenant_id, binding_id)` deduplicates
+successful validated Capital lookups (`~698 B` JSON / `~2.9 KiB` Python heap per
+entry) and is discarded on tick return (0 bytes retained across ticks). For `D`
+distinct valid `(tenant_id, binding_id)` pairs referenced by active executed
+decisions and published postmortems, Capital receives `D` read-only GETs per tick
+(`<= D * 2,880` GETs/day: e.g., `D = 4` active hosted paper bindings -> `<= 11,520`
+GETs/day, `~11.6 KiB` per-tick cache; `D = 20` historical-accumulation assumption
+-> `<= 57,600` GETs/day, `~58.0 KiB` cache). Missing/unreadable credentials fail
+locally (`0` HTTP GETs); failed Capital HTTP/validation lookups are not cached
+and retry on every record and every 30 s tick (`K` GETs/tick for `K` failing
+records, 5 s timeout). Incremental persistent storage is `0 bytes/day` (Capital
+`GET /api/bindings/{binding_id}` is read-only; token volume is mounted `:ro` with
+`<= 16,384 B` file validation; Memory writeback idempotency writes `0` rows on
+replay). Container RAM is capped by `DEV_MEM_LIMIT_LEARNING_FEEDBACK_BRIDGE`
+(`256m`; measured peak `25 MiB`) and `DEV_MEM_LIMIT_CAPITAL` (`256m`; peak
+`66 MiB`), with no hard numeric entry cap in code on `binding_cache` or upstream
+list length. Diagnostic output adds `0` bridge log lines when healthy, `1`
+`WARNING` (~240 B) per failing record per tick on resolution errors (unthrottled),
+and `1` Capital uvicorn access log line (~105 B) per GET. Neither container
+declares Docker `logging:` rotation caps in Compose and upstream stores
+(`evolution.decisions`, `incident.postmortems`, `capital.persona_capital_bindings`,
+`memory.*`) have no verified row/age cap; those existing unbounded sinks remain
+tracked under RC3 (`docs/operations/storage-manifest.json`,
+`docs/operations/problem-register.md`).
 
 Research enqueues findings after its existing eligibility/replication gates.
 The sponsor comes from the demand/member attribution carried by the task or run;
