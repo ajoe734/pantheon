@@ -290,6 +290,57 @@ class Ownership(Base):
         self.assertEqual(self.summary("rt-old")["position_count"], 1)
 
 
+class PositionsSource(Base):
+    """One short key names where the positions came from, so readers never repeat the rule."""
+
+    LEGACY = {"initial_cash": 1.0, "cash": 1.0, "fill_count": 1}
+
+    def test_used_book_is_ledger_book_and_a_resent_book_keeps_it(self):
+        self.assertEqual(self.send(facts(5))["positions_source"], "ledger_book")
+        for _ in range(3):
+            self.assertEqual(self.send(facts(5))["positions_source"], "ledger_book")
+
+    def test_refused_and_null_positions_books_are_unavailable(self):
+        self.send(facts(5))
+        self.assertEqual(self.send(REFUSED)["positions_source"], "ledger_book_unavailable")
+        self.assertEqual(self.send(facts(6))["positions_source"], "ledger_book")
+        out = self.send(facts(7, rows=None, reason="paper_ledger_rows_unreadable"))
+        self.assertEqual(out["positions_source"], "ledger_book_unavailable")
+
+    def test_no_book_is_recompute_even_when_the_recompute_withholds(self):
+        self.send(self.LEGACY)
+        self.recompute_state()
+        self.assertEqual(self.send(self.LEGACY)["positions_source"], "recompute")
+        self.summary()["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
+        out = self.send(self.LEGACY)
+        self.assertEqual((out["positions_status"], out["positions_source"]), ("unavailable", "recompute"))
+
+    def test_superseded_book_is_recompute(self):
+        self.send(facts(5), runtime="rt-old")
+        self.send(facts(6, binding_lineage=("rb", "rb2")), runtime="rt-new", binding="rb2")
+        self.assertEqual(self.summary("rt-old")["positions_source"], "recompute")
+        self.assertEqual(self.summary("rt-new")["positions_source"], "ledger_book")
+        served = self.store._apply_staleness(self.summary("rt-old"), now=rs._parse_rfc3339("2026-12-04T02:00:00Z"))
+        self.assertEqual(served["positions_source"], "recompute")
+
+    def test_flat_summary_stored_before_this_key_gets_it_from_the_next_resent_book(self):
+        self.send(facts(5, rows=()))
+        self.summary().pop("positions_source")
+        self.assertEqual(self.send(facts(5, rows=()))["positions_source"], "ledger_book")
+
+    def test_replacement_that_drops_the_book_does_not_keep_its_source(self):
+        self.send(facts(5))
+        event = heartbeat(None, n=50, at=at(50), binding="rb2")
+        event["rollback_parent"], event["metadata"] = "rb", {}
+        self.store.project_event(event)
+        out = self.summary()
+        self.assertNotIn("ledger_book", out)
+        self.assertNotEqual(out.get("positions_source"), "ledger_book")
+
+    def test_no_summary_level_realized_pnl_key_is_written(self):
+        self.assertNotIn("realized_pnl", self.send(facts(5)))
+
+
 class Lineage(Base):
     def test_lineage_comes_from_the_book_and_a_failed_history_read_does_not_remove_it(self):
         self.send(facts(5, binding_lineage=("a", "b", "rb")))
