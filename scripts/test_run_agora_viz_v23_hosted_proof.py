@@ -1731,6 +1731,50 @@ def test_main_agreeing_release_and_plugin_aliases_pass(tmp_path, monkeypatch):
         assert rc == 0, evidence["observed_identity"]
 
 
+def _bff(**fields):
+    return lambda url, doc: doc.update(fields) if url.endswith("/bff/version") else None
+
+
+BFF_CLAIMS = {"commit": BE, "source_commit_known": True, "registry_release": "reg-1", "registry_release_sha256": "f" * 64}
+BFF_FAILURES = {
+    "commit": {"commit": "9" * 40}, "unknown_source": {"source_commit_known": False},
+    "registry_unreadable": {"registry_release": None, "registry_release_sha256": None},
+    "registry_digest_missing": {"registry_release_sha256": None},
+}
+
+
+def _bff_docs(**fields):
+    url = f"{BFF_URL}/bff/version"
+    return {**DOCS, url: {**DOCS[url], **BFF_CLAIMS, **fields}}
+
+
+@pytest.mark.parametrize("read", [None, 1, 2, 3])  # None: the contradiction persists across every read
+@pytest.mark.parametrize("kind", sorted(BFF_FAILURES))
+def test_runner_cli_rejects_a_failed_bff_claim(tmp_path, monkeypatch, read, kind):
+    docs = _bff_docs(**BFF_FAILURES[kind]) if read is None else _bff_docs()
+    rc, evidence = _run_main(tmp_path, monkeypatch, read=read, change=_bff(**BFF_FAILURES[kind]), docs=docs)
+    assert rc == 1
+    assert any("/bff/version" in m for m in evidence["observed_identity"]["identity_conflicts"])
+    assert evidence["areas"]["delivery_truth"]["checks"]["complete"] is False
+
+
+@pytest.mark.parametrize("kind", sorted(BFF_FAILURES))
+def test_verifier_cli_rejects_a_failed_bff_claim(tmp_path, monkeypatch, capsys, kind):
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_bff_docs())
+    assert rc == 0
+    capsys.readouterr()
+    assert _verifier_cli(tmp_path, evidence, _bff_docs(**BFF_FAILURES[kind])) == 1
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "no"
+
+
+def test_both_cli_paths_accept_agreeing_bff_claims(tmp_path, monkeypatch, capsys):
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_bff_docs())
+    assert rc == 0, evidence["observed_identity"]
+    capsys.readouterr()
+    assert _verifier_cli(tmp_path, evidence, _bff_docs()) == 0
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
+
+
 def _manifest_docs(*artifacts):
     served = {url: {k: v for k, v in doc.items() if k not in ("pluginArtifacts", "plugin_artifacts")}
               for url, doc in DOCS.items()}

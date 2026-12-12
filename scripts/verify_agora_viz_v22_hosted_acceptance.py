@@ -272,6 +272,13 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
     m_rel, v_rel = manifest.get("registryRelease"), version.get("registry_release")
     if m_rel and v_rel and m_rel != v_rel:
         conflicts.append(f"FE manifest registryRelease {m_rel!r} contradicts /bff/version registry_release {v_rel!r}")
+    # The BFF publishes explicit nulls for an unreadable or checksum-mismatched Registry; FE cannot stand in for it.
+    registry_failed = any(k in version and not version[k] for k in ("registry_release", "registry_release_sha256"))
+    if registry_failed:
+        conflicts.append("/bff/version reports no verified Registry release (unreadable or checksum mismatch)")
+    one_claim(conflicts, "/bff/version source commit", version.get("source_commit_sha"), version.get("commit"))
+    if version.get("source_commit_known", True) is not True:
+        conflicts.append("/bff/version reports its source commit as unknown (source_commit_known is not true)")
     m_plug = plugin_identities(manifest.get("pluginArtifacts"), conflicts)
     v_plug = plugin_identities(version.get("plugin_artifacts"), conflicts)
     if m_plug and v_plug and sorted(map(repr, map(sorted_items, m_plug))) != sorted(map(repr, map(sorted_items, v_plug))):
@@ -295,7 +302,7 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
         "backend_sha": manifest.get("bffCommit"),
         "bff_version_sha": version.get("source_commit_sha"),
         "deployment_state": manifest.get("deploymentState"),
-        "registry_release": m_rel or v_rel,
+        "registry_release": None if registry_failed else m_rel or v_rel,
         "plugin_artifacts": plugins,
         "pair_id": pair_id,
         "profile": profile,
