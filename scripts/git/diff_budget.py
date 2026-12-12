@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -98,6 +99,10 @@ def git_numstat(base: str, head: str, cwd: Path | None = None) -> list[dict[str,
         capture_output=True,
         cwd=cwd,
     ).stdout.decode("utf-8", "surrogateescape")
+    return parse_numstat(out)
+
+
+def parse_numstat(out: str) -> list[dict[str, Any]]:
     files = []
     for record in out.split("\0"):
         if not record:
@@ -107,6 +112,41 @@ def git_numstat(base: str, head: str, cwd: Path | None = None) -> list[dict[str,
             continue
         files.append({"filename": path, "additions": int(added), "deletions": int(deleted)})
     return files
+
+
+def promote_snapshot(head: str) -> str | None:
+    """Resolve the immutable publish parent from the checked-out Actions SHA."""
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    if (
+        event == "pull_request"
+        and os.environ.get("GITHUB_BASE_REF") == "master"
+        and os.environ.get("GITHUB_HEAD_REF", "").startswith("promote/")
+    ):
+        # GitHub's test merge wraps publish_promote.py's (master, publish) merge.
+        return f"{head}^2^2"
+    if event == "workflow_dispatch" and os.environ.get("GITHUB_REF_NAME", "").startswith("promote/"):
+        # Branch CI validates this exact promote head and uses head~1 as base.
+        return f"{head}^2"
+    return None
+
+
+def promote_violations(base: str, snapshot: str, config: Mapping[str, Any]) -> list[str]:
+    # Walk dev only, but exclude everything reachable from master (all parents).
+    # Ask Git for each change against its first parent in a single invocation.
+    out = subprocess.run(
+        ["git", "log", "--first-parent", "--diff-merges=first-parent",
+         "--numstat", "-z", "--no-renames", "--format=%x00%H %s", f"{base}..{snapshot}"],
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout.decode("utf-8", "surrogateescape")
+    problems = []
+    # With -z, the extra NUL before each header makes a double-NUL boundary.
+    # Paths can contain tabs and newlines, so never split the log by lines.
+    for change in out.removeprefix("\0").split("\0\0"):
+        label, _, stats = change.partition("\0")
+        files = parse_numstat(stats.removeprefix("\n"))
+        problems.extend(violations(summarize(files), config, label=label))
+    return problems
 
 
 def render(summary: Mapping[str, Any]) -> str:
@@ -131,7 +171,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as handle:
             handle.write("### Diff budget\n\n" + table + "\n")
-    problems = violations(summary, config, label=f"{args.base[:12]}..{args.head[:12]}")
+    snapshot = promote_snapshot(args.head)
+    if snapshot:
+        problems = promote_violations(args.base, snapshot, config)
+    else:
+        problems = violations(summary, config, label=f"{args.base[:12]}..{args.head[:12]}")
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0
