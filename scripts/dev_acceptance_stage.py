@@ -929,7 +929,8 @@ def read_served_identity(*, fe_url: str, bff_url: str, fetch=_fetch_json) -> dic
             "manifest_backend_sha": str(manifest.get("bffCommit") or "")}
 
 
-PROBE_SOURCE_PATHS = ("acceptance", "scripts/acceptance")
+# scripts/ whole: existing callers import same-revision helpers (e.g. verify_agora_viz_v22_hosted_acceptance)
+PROBE_SOURCE_PATHS = ("acceptance", "scripts")
 PROBE_SOURCE_BASE_REF = "dev"
 PROBE_SOURCE_FETCH_DEPTH = 1000
 
@@ -955,7 +956,7 @@ def materialize_probe_source(sha: str, *, repo: Path, dest: Path, runner=_run) -
     code, head = _git(repo, ["rev-parse", "HEAD"], runner=runner)
     head = head.strip()
     if code == 0 and head == sha:
-        return {"probes_dirs": [repo / d / "probes" if d == "acceptance" else repo / d for d in PROBE_SOURCE_PATHS],
+        return {"probes_dirs": [repo / "acceptance" / "probes", repo / "scripts" / "acceptance"],
                 "state_probes": repo / STATE_PROBES_PATH, "source": "checkout"}
     code, _ = _git(repo, ["cat-file", "-e", f"{sha}^{{commit}}"], runner=runner)
     base = f"refs/remotes/origin/{PROBE_SOURCE_BASE_REF}"

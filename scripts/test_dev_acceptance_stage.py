@@ -2877,3 +2877,30 @@ def test_pinned_state_identity_change_stays_pending_with_probe_revision(tmp_path
                                                             runner=_offline_runner(repo)))
     assert outcome["status"] == "pending" and outcome["reason"] == "identity_changed"
     assert outcome["probeRevision"] == served
+
+
+def test_pinned_state_materializes_same_revision_scripts_helper_for_existing_caller(tmp_path):
+    """A scripts/acceptance caller importing a scripts/ helper runs against the served revision's helper."""
+    repo, served, git, _ = _git_repo(tmp_path, "exit 0\n")
+    (repo / "scripts" / "acceptance").mkdir(parents=True)
+    (repo / "scripts" / "helper_mod.py").write_text("VALUE = 'served'\n")
+    caller = repo / "scripts" / "acceptance" / "caller"
+    caller.write_text("#!/usr/bin/env python3\n# acceptance-owner: OWN-CALLER\nimport sys\nfrom pathlib import Path\n"
+                      "REPO = Path(__file__).resolve().parents[2]\nsys.path.insert(0, str(REPO / 'scripts'))\n"
+                      "import helper_mod\nsys.exit(0 if helper_mod.VALUE == 'served' else 9)\n")
+    caller.chmod(0o755)
+    manifest = repo / "acceptance" / "state_probes.json"
+    manifest.write_text(json.dumps({"schemaVersion": stage.STATE_PROBES_SCHEMA, "probes": [
+        {"id": "st", "owner": "OWN-ST", "reason": "r"}, {"id": "caller", "owner": "OWN-CALLER", "reason": "r"}]}))
+    git("add", "-A")
+    git("commit", "-q", "-m", "served with caller")
+    served = git("rev-parse", "HEAD")
+    (repo / "scripts" / "helper_mod.py").write_text("VALUE = 'newer'\n")
+    git("commit", "-aq", "-m", "newer helper")
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ),
+        fetch=_served(backend=served),
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path / "w",
+                                                            runner=_offline_runner(repo)))
+    assert outcome["status"] == "passed", outcome
+    assert any(r["id"] == "probe:caller" and r["status"] == "passed" for r in outcome["results"])
