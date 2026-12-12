@@ -26,6 +26,10 @@
 | [TOOL-DEV-B](tasks/TOOL_DELIVERY_AND_RESEARCH_ACCEPTANCE.md) | 可重用 wrapper/adapter 交付與原 Persona 驗收 |
 | [OSS-A](tasks/OSS_UPGRADE_COMPATIBILITY.md) | OSS 版本與相容性週期檢查 |
 
+## 跨系統最新進度
+
+請先參閱 [Pantheon 全系統進度與下一階段驗收基準（2026-12-12）](../PANTHEON_SYSTEM_WIDE_PROGRESS_AND_ACCEPTANCE_2026-12-12.md)，核對最新 FE/BFF hosted pair、Persona／OpenClaw 的 merged/deployed/accepted 狀態與下一階段整合驗收。此快照不取代本文件的 SA／SD、TaskStore 或 task-owned evidence。
+
 ## 關鍵狀態
 
 - P0-A/B 有 evidence，但普通 Persona Tool Search/subagent 與 P0-B positive path 尚未全部 accepted。
