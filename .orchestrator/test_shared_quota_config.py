@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -327,29 +328,46 @@ class SharedQuotaConfigTests(unittest.TestCase):
 
         return source, push
 
-    def _refresh_dev(self, binding, *, extra_change=False):
+    def _refresh_dev(self, binding, *, extra_change=False, conflict_trailers=None):
         git = fixtures.LostLeaseWorkspaceRecoveryTests._git
         source = self.source
         git(source, "checkout", "dev")
-        (source / "upstream").write_text("from dev")
-        git(source, "add", "upstream")
+        path = "source.txt" if conflict_trailers is not None else "upstream"
+        (source / path).write_text("from dev")
+        git(source, "add", path)
         git(source, "commit", "-m", "advance dev")
         git(source, "push", "origin", "dev")
         git(source, "checkout", "task/TASK-1")
-        git(source, "merge", "--no-ff", "--no-commit", "dev")
+        if conflict_trailers is None:
+            git(source, "merge", "--no-ff", "--no-commit", "dev")
+        else:
+            with self.assertRaises(subprocess.CalledProcessError):
+                git(source, "merge", "--no-ff", "--no-commit", "dev")
+            self.assertEqual(git(source, "diff", "--name-only", "--diff-filter=U"), path)
+            (source / path).write_text("resolved against dev")
+            git(source, "add", path)
         if extra_change:
             # Even reverting a cleanly merged file to one parent's version
             # is a source change, invisible to a combined diff.
             git(source, "rm", "-f", "upstream")
-        git(source, "commit", "-m", "Merge dev")
+        git(source, "commit", "-m", "Merge dev", "-m", conflict_trailers or "")
         git(source, "push", "origin", "HEAD")
         binding.update(base_sha=git(source, "rev-parse", "origin/dev"),
                        head_sha=git(source, "rev-parse", "HEAD"))
 
     def test_reviewer_only_after_dev_refresh(self):
+        self._assert_reviewer_replaced_after_refresh("Codex")
+
+    def test_reviewer_only_after_trailered_conflict_resolution(self):
+        # Codex authored only the resolution. Skipping the merge would
+        # also lose the owner from the frozen head's author set.
+        self._assert_reviewer_replaced_after_refresh(
+            "Claude2", "LLM-Agent: Codex\nTask-ID: TASK-1\nReviewer: Claude")
+
+    def _assert_reviewer_replaced_after_refresh(self, first_author, conflict_trailers=None):
         harness, state, task = self._lost_owner_replay()
-        binding = self.push("Codex", "Claude")
-        self._refresh_dev(binding)
+        binding = self.push(first_author, "Claude")
+        self._refresh_dev(binding, conflict_trailers=conflict_trailers)
         task.update(owner="Codex", reviewer="Claude", generation=2, status="review",
                     delivery_binding=binding)
         supervisor.write_status(self.config, {"tasks": [task]}, source="test-review-refresh")
@@ -362,6 +380,14 @@ class SharedQuotaConfigTests(unittest.TestCase):
         latest = supervisor.load_status(self.config)["tasks"][0]
         self.assertEqual((latest["owner"], latest["reviewer"]), ("Codex", "Antigravity"))
         self.assertEqual(latest["delivery_binding"], binding)
+        self.assertEqual(supervisor._task_source_authors(self.config, latest, binding),
+                         {first_author, "Codex"})
+
+    def test_conflict_resolution_with_mismatched_task_is_rejected(self):
+        _, _, task = self._lost_owner_replay()
+        binding = self.push("Claude2", "Codex")
+        self._refresh_dev(binding, conflict_trailers="LLM-Agent: Codex\nTask-ID: OTHER")
+        self.assertIsNone(supervisor._task_source_authors(self.config, task, binding))
 
     def test_lost_owner_excludes_pushed_authors(self):
         _, state, task = self._lost_owner_replay()
