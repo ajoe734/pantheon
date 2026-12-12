@@ -13232,6 +13232,56 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             commit(message)
         return repo, base, git("rev-parse", "HEAD")
 
+    def test_reviewer_authored_head_local_assign_uses_registered_source_and_exact_task(self):
+        task_id = "AGORA-VIZ-R2-ACCEPTANCE-IDENTITY-BE-20261212"
+        repo, base, head = self._owner_trailer_repo(str(self._test_root), [
+            f"{task_id}: change\n\nTask-ID: {task_id}\nLLM-Agent: claude2\nReviewer: Codex",
+            "OTHER: change\n\nTask-ID: OTHER\nLLM-Agent: Antigravity\nReviewer: Codex",
+            f"{task_id}: finish\n\nTask-ID: {task_id}\nLLM-Agent: Codex\nReviewer: Claude2",
+        ])
+        sha = ai_status.run_git_command(["rev-parse", "HEAD~2"], cwd=repo)
+        binding = {
+            "kind": "pull_request", "pr": 8849, "base": "dev", "base_sha": base,
+            "head_sha": head, "head_branch": f"task/{task_id}", "required_merge_method": "MERGE",
+            "evidence_manifest": {
+                "path": f"docs/deployment/evidence/{task_id}/evidence.json", "blob_sha": "a" * 40,
+            },
+        }
+        task = {
+            "id": task_id, "generation": 52, "owner": "Codex", "reviewer": "Claude2",
+            "status": "review", "delivery_binding": binding, "waiting_for": "Human/Ops",
+            "next": f"reviewer_authored_head: Claude2 authored {sha} on head {head}",
+        }
+        state = {"tasks": [task], "agents": [], "blockers": [], "handoffs": []}
+        before = deepcopy(state)
+        Path(os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"]).write_text(json.dumps({
+            "coordination": {"repositories": {"pantheon": {"local_path": str(repo)}}},
+        }))
+        ai_status.ORCHESTRATOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ai_status.ORCHESTRATOR_STATE_FILE.write_text(json.dumps({
+            "version": 2, "workers": {}, "queue": {"events": {}},
+        }))
+        with (
+            mock.patch.dict(os.environ, {"PANTHEON_LOCAL_HUMAN_OPS": "1", "ORCH_RUN_ID": ""}),
+            mock.patch.object(ai_status, "append_log") as audit,
+        ):
+            with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Claude2 authored {sha}"):
+                ai_status.command_assign(state, [task_id, "Codex", "Claude2"])
+            self.assertEqual(state, before)
+            audit.assert_not_called()
+            ai_status.command_assign(state, [task_id, "Codex", "Antigravity"])
+            self.assertEqual(audit.call_args.args[0]["new_reviewer"], "Antigravity")
+            self.assertEqual(task["status"], "review")
+            self.assertEqual(task["generation"], 53)
+            self.assertNotIn("waiting_for", task)
+            self.assertEqual(task["delivery_binding"], before["tasks"][0]["delivery_binding"])
+
+            # A different operator hold is independent of authorship.
+            task.update(waiting_for="Human/Ops", next="operator policy decision")
+            task["delivery_binding"]["head_sha"] = "f" * 40
+            ai_status.command_assign(state, [task_id, "Codex", "Claude2"])
+            self.assertEqual(task["waiting_for"], "Human/Ops")
+
     def test_handoff_rejects_owner_trailer_replay_taifex_shape(self) -> None:
         # Real shape: PR 7554, author Claude2, `LLM-Agent: Claude`, owner never changed
         # away from Claude2 and no task_reassigned event exists.

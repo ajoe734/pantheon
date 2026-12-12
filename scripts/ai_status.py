@@ -3255,6 +3255,14 @@ def _validate_delivery_workspace_repository(
         )
 
 
+def _live_supervisor_config_path() -> Path:
+    raw = str(os.environ.get("PANTHEON_LIVE_SUPERVISOR_CONFIG") or "").strip()
+    if raw:
+        return Path(raw)
+    deploy = Path(os.environ.get("PANTHEON_DEPLOY_ROOT") or Path.home() / "pantheon-ci-deploy")
+    return deploy.expanduser() / "runtime" / "live-supervisor-mainroot-config.json"
+
+
 def _done_delivery_repository_root(
     config: dict[str, Any],
     task: dict[str, Any],
@@ -3296,17 +3304,7 @@ def _done_delivery_repository_root(
             raise SystemExit(f"Cannot {action} task: {exc}.") from exc
     else:
         if action == "handoff":
-            raw = str(os.environ.get("PANTHEON_LIVE_SUPERVISOR_CONFIG") or "").strip()
-            live_path = (
-                Path(raw)
-                if raw
-                else Path(
-                    os.environ.get("PANTHEON_DEPLOY_ROOT")
-                    or Path.home() / "pantheon-ci-deploy"
-                ).expanduser()
-                / "runtime"
-                / "live-supervisor-mainroot-config.json"
-            )
+            live_path = _live_supervisor_config_path()
             try:
                 live_config = json.loads(live_path.read_text(encoding="utf-8"))
                 if not isinstance(live_config, dict):
@@ -6693,11 +6691,13 @@ def _task_commit_agents(
     # One local read per binding, including the timestamps needed by the
     # handoff audit. Git separates records with NUL, never a message newline.
     try:
-        history = run_git_command(
-            ["log", "-z", "--format=%H%n%cI%n%b", *revisions, "--"],
-            cwd=repository_root or Path.cwd(), required=False,
-        )
-    except (OSError, UnicodeError):
+        history = subprocess.run(
+            ["git", "log", "--no-notes", "-z", "--format=%H%n%cI%n%b", *revisions, "--"],
+            cwd=repository_root or Path.cwd(), capture_output=True, text=True,
+            check=True, timeout=10 if repository_root else None,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        ).stdout
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         return []
     checker = _commit_trailer_checker()
     result = []
@@ -6734,9 +6734,15 @@ def reviewer_authored_head_message(
     binding = task[DELIVERY_BINDING_KEY]
     if binding["kind"] != "pull_request":
         return ""
-    if config is None:
-        config = load_config()
     try:
+        if config is None:
+            config = load_config()
+            # Human/Ops runs in the command checkout. Its template can point
+            # at a state-only root instead of the supervisor's Git database.
+            if local_human_ops_requested():
+                live = json.loads(_live_supervisor_config_path().read_text(encoding="utf-8"))
+                if isinstance(live, dict) and live.get("coordination"):
+                    config = live
         source = repository_local_path(config, validate_task_repository_scope(config, task))
     except (OSError, ValueError, RuntimeError):
         return ""
