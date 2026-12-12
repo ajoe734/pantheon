@@ -339,6 +339,8 @@ REQUIRED_SERVICE_SUITE_LEGS = (
     "service-suites-misc",
     "test-inventory-guard",
     "test-sweep",
+    "packaging",
+    "research-suite",
 )
 
 
@@ -450,16 +452,29 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
     def test_real_workflows_satisfy_required_checks_and_moved_job_coverage_contract(self) -> None:
         _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci)
 
-    def test_non_required_branch_ci_jobs_skip_dev_pr_but_run_on_dev_push_and_non_dev_pr(self) -> None:
+    def test_packaging_and_research_run_on_dev_pr_like_on_dev_push(self) -> None:
         for job_id in ("packaging", "research-suite"):
             job = self.branch_ci["jobs"][job_id]
             cond = job.get("if")
             with self.subTest(job_id=job_id):
-                self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="dev"))
-                self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master", docs_only="true"))
+                for base_ref in ("dev", "master"):
+                    self.assertTrue(_evaluate_job_event_if(cond, event_name="pull_request", base_ref=base_ref, docs_only="false"))
+                    self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref=base_ref, docs_only="true"))
                 self.assertTrue(_evaluate_job_event_if(cond, event_name="push", base_ref="", docs_only=""))
-                self.assertTrue(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master", docs_only="false"))
                 self.assertTrue(_evaluate_job_event_if(cond, event_name="workflow_dispatch", base_ref="", docs_only=""))
+
+    def test_contract_fails_when_packaging_or_research_leaves_service_suites(self) -> None:
+        for job_id in ("packaging", "research-suite"):
+            with self.subTest(job_id=job_id):
+                mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+                mutated["jobs"]["service-suites"]["needs"].remove(job_id)
+                with self.assertRaisesRegex(AssertionError, f"missing required leg: {job_id}"):
+                    _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
+
+                mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+                mutated["jobs"][job_id]["if"] = "${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}"
+                with self.assertRaisesRegex(AssertionError, f"{job_id}.*stopped running on dev pull requests"):
+                    _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
 
     def test_dev_push_trigger_and_cancel_policy_remain_unchanged(self) -> None:
         triggers = _workflow_on(self.branch_ci)
@@ -486,7 +501,7 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
 
     def test_contract_fails_when_moved_job_has_no_dev_push_or_schedule(self) -> None:
         mutated_branch = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-        mutated_branch["jobs"]["research-suite"]["if"] = "${{ github.event_name == 'workflow_dispatch' }}"
+        mutated_branch["jobs"]["docs-only"]["if"] = "${{ github.event_name == 'workflow_dispatch' }}"
         with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
             _assert_dev_pr_and_moved_job_contract(mutated_branch, self.stage0_ci)
 

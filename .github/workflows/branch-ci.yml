@@ -17,6 +17,10 @@ name: Branch CI Gate
 # request). Every other test job and Smoke step is skipped, and "Service
 # suites" passes with skipped legs. Pushes, including every dev merge, always
 # run everything.
+#
+# A dev pull request runs the same Branch CI job set as a dev push apart from
+# that docs-only skip. "Python packaging provision" and "Research suite" are
+# legs of "Service suites", so their failure blocks the merge.
 
 on:
   push:
@@ -230,15 +234,14 @@ jobs:
           python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
             --github-output "$GITHUB_OUTPUT"
 
-  # Not required on dev branch protection; still runs unconditionally on every
-  # dev push (visible on the dev commit and gating dev-pair deploy), non-dev
-  # non-docs-only PRs, hotfix/publish/master pushes, and workflow_dispatch.
+  # A leg of the required "Service suites" check. Runs on every push, every
+  # non-docs-only pull request and workflow_dispatch.
   packaging:
     name: Python packaging provision
     runs-on: ubuntu-24.04
     needs:
       - docs-only
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'dev') && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -1094,6 +1097,8 @@ jobs:
       - service-suites-misc
       - test-inventory-guard
       - test-sweep
+      - packaging
+      - research-suite
       - docs-only
     steps:
       # A leg may be skipped only when the docs-only classifier said so.
@@ -1103,6 +1108,7 @@ jobs:
             ${{ needs.service-suites-postgres.result }} ${{ needs.service-suites-heavy.result }}
             ${{ needs.service-suites-runtime.result }} ${{ needs.service-suites-misc.result }}
             ${{ needs.test-inventory-guard.result }} ${{ needs.test-sweep.result }}
+            ${{ needs.packaging.result }} ${{ needs.research-suite.result }}
           DOCS_ONLY: ${{ needs.docs-only.outputs.docs_only }}
         run: |
           echo "leg results: $LEG_RESULTS (docs_only=${DOCS_ONLY:-false})"
@@ -1115,9 +1121,10 @@ jobs:
   # Own job (and venv) so the research dependency set (QuantLib, mlflow,
   # vectorbt, each pinned by its own requirements file) never shares an
   # interpreter with another suite. No known-failures list, deselect or skip.
-  # Not required on dev branch protection; runs unconditionally on every dev
-  # push (visible on the dev commit and gating dev-pair deploy), non-dev PRs,
-  # hotfix/publish/master pushes, and workflow_dispatch.
+  # A dev pull request runs the same Branch CI job set as a dev push apart from
+  # the docs-only skip: this job is a leg of the required "Service suites"
+  # check and runs on every push, every non-docs-only pull request and
+  # workflow_dispatch.
   research-suite:
     name: Research suite
     runs-on: ubuntu-24.04
@@ -1126,7 +1133,7 @@ jobs:
       - trailers
       - generated-files
       - docs-only
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'dev') && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
