@@ -326,10 +326,12 @@ class SharedQuotaConfigTests(unittest.TestCase):
 
         return source, push
 
-    def _reopened_owner_replay(self):
+    def _reopened_owner_replay(self, previous=None):
         harness, state, task = self._lost_owner_replay()
         state["workers"].clear()
         source, push = self._source_branch(harness)
+        if previous:
+            push(previous, "Codex")
         original = push("Claude2", "Codex")
         task.update(status="review", generation=3, delivery_binding=original,
                     worker_recovery={"receipt_id": "old", "status": "materialized",
@@ -382,6 +384,151 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertNotIn("review_requeue_intent_id", event)
         state["queue"]["events"][event["event_id"]]["status"] = "completed"
         self._verify_changed_head_review(state, latest, source, push, original, audit)
+
+    def test_reopened_owner_requires_current_unapproved_rejection(self):
+        state, status, _, _, _, audit = self._reopened_owner_replay()
+        task = status["tasks"][0]
+        intent = task["review_requeue_intent"]
+        bridge = task["github_review_bridge"]
+        cases = [
+            {"review_requeue_intent": None}, {"status": "review_approved"},
+            {"delivery_binding": bridge}, {"review_binding": bridge},
+            {"operator_acceptance": bridge}, {"review_decision_intent": {"nonce": "busy"}},
+            {"github_review_bridge": None}, {"waiting_for": "Human/Ops"},
+            {"owner": "Human/Ops"}, {"reviewer": "Human/Ops"},
+            {"depends_on": ["UNFINISHED"]}, {"execution_resources": ["pantheon-dev"]},
+            {"acceptance": ["Claude2 must own this change"]},
+            {"completion_tracks": {"hosted": {"status": "pending"}}},
+            {"worker_recovery": {"status": "pending", "fence_generation": 3}},
+            {"worker_recovery": {"status": "reassigned", "replacement_generation": 3}},
+        ]
+        for changes in ({"task_generation": 2}, {"task_id": "OTHER"}, {"owner": "Claude"},
+                        {"reviewer": "Claude"}, {"reopened_by": "Claude2"},
+                        {"reopened_by": "Human/Ops"}, {"intent_id": "review-requeue-invalid"},
+                        {"status": "materialized", "event_key": "old",
+                         "queue_event_id": "old", "materialized_at": intent["reopened_at"]}):
+            cases.append({"review_requeue_intent": {**intent, **changes}})
+        for changes in ({"decision": "approve"}, {"actor": "Claude"}, {"head_sha": "f" * 40},
+                        {"head_branch": "task/OTHER"}):
+            cases.append({"github_review_bridge": {**bridge, **changes}})
+        for changes in cases:
+            with self.subTest(changes=changes):
+                seeded = {**status, "tasks": [{**task, **changes}]}
+                supervisor.write_status(self.config, seeded, source="test-reopen-negative")
+                self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+                self.assertEqual(supervisor.load_status(self.config), seeded)
+        self.assertEqual(audit, [])
+
+    def test_reopened_owner_holds_dispatch_and_policy_fences(self):
+        state, status, _, _, _, audit = self._reopened_owner_replay()
+        task = status["tasks"][0]
+
+        def held(snapshot=state):
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, snapshot))
+            self.assertEqual(audit, [])
+
+        for key in ("handoffs", "blockers"):
+            extra = {"task_id": task["id"], "status": "pending", "from": "Human/Ops"}
+            supervisor.write_status(self.config, {**status, key: status[key] + [extra]},
+                                    source="test-extra-hold")
+            held()
+        supervisor.write_status(self.config, status, source="test-clear-hold")
+        live = copy.deepcopy(state)
+        live["workers"]["active"] = {"task_id": task["id"], "agent_id": "claude2", "status": "running"}
+        held(live)
+        queued = copy.deepcopy(state)
+        event = supervisor.build_dispatch_event(
+            task, "Claude2", supervisor.REASON_OWNED_IN_PROGRESS, {task["id"]: task})
+        event.update(event_id="current", event_key=event["key"], target_agent="claude2",
+                     target_display_name="Claude2")
+        fixtures.with_queue_intents(queued, event)
+        held(queued)
+        unavailable = copy.deepcopy(state)
+        self.fail_quota(unavailable, supervisor.delivery_lane_for_agent(self.config, "codex"))
+        held(unavailable)
+        policy = self.config["worker_reassignment"]
+        with mock.patch.dict(policy, owner_fallbacks={"Claude2": ["Claude"]}):
+            held()
+        with mock.patch.dict(policy, reviewer_fallbacks={"Codex": ["Claude2", "Codex2", "Unknown"]}):
+            held()
+        account = supervisor.agent_account_id(self.config, "codex")
+        with mock.patch.dict(self.config["ready_dispatcher"]["max_concurrent_per_account"], {account: 0}):
+            held()
+
+    def test_reopened_owner_ready_pair_wins(self):
+        state, _, _, _, _, _ = self._reopened_owner_replay()
+        fresh = self.healthy(("antigravity",))["delivery_health"]
+        for bucket in ("accounts", "endpoints"):
+            state["delivery_health"][bucket].update(fresh[bucket])
+        self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        task = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual((task["owner"], task["reviewer"]), ("Antigravity", "Codex"))
+
+    def test_reopened_owner_excludes_all_authors_and_unknown_history(self):
+        state, status, source, push, _, audit = self._reopened_owner_replay()
+        task = status["tasks"][0]
+        git = fixtures.LostLeaseWorkspaceRecoveryTests._git
+        git(source, "commit", "--allow-empty", "-m", "unattributed")
+        task["github_review_bridge"]["head_sha"] = git(source, "rev-parse", "HEAD")
+        supervisor.write_status(self.config, status, source="test-unknown-history")
+        self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        self.assertEqual(audit, [])
+
+    def test_reopened_owner_prior_author_cannot_review(self):
+        state, status, _, _, _, audit = self._reopened_owner_replay(previous="Claude")
+        self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        self.assertEqual(audit, [])
+        self.assertEqual(supervisor.load_status(self.config), status)
+
+    def test_reopened_owner_same_cycle_capacity_and_retry(self):
+        state, status, _, _, _, audit = self._reopened_owner_replay()
+        second = copy.deepcopy(status["tasks"][0])
+        second["id"] = second["review_requeue_intent"]["task_id"] = "TASK-2"
+        second["review_requeue_intent"]["intent_id"] = "review-requeue-" + "f" * 64
+        second["github_review_bridge"]["head_branch"] = "task/TASK-2"
+        status["tasks"].append(second)
+        status["handoffs"].append({**status["handoffs"][0], "task_id": "TASK-2"})
+        supervisor.write_status(self.config, status, source="test-two-reopens")
+        account = supervisor.agent_account_id(self.config, "codex")
+        self.config["ready_dispatcher"]["max_concurrent_per_account"][account] = 1
+        with mock.patch.object(supervisor, "_rejected_source_authors", return_value={"Claude2"}):
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            latest = supervisor.load_status(self.config)
+            self.assertEqual(latest["tasks"][1], second)
+            plan = supervisor.build_dispatch_plan(self.config, state, latest, [], live_total=0)
+            self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, plan))
+            for _ in range(2):
+                self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+            self.assertEqual(supervisor.load_status(self.config), latest)
+            self.assertEqual(len(audit), 1)
+
+    def test_reopened_owner_cas_refuses_concurrent_reopen(self):
+        state, status, _, _, _, audit = self._reopened_owner_replay()
+        persist = supervisor.persist_task_reassignment
+
+        def replace_intent(config, **kwargs):
+            status["tasks"][0]["review_requeue_intent"]["intent_id"] = "review-requeue-" + "a" * 64
+            supervisor.write_status(config, status, source="test-concurrent-reopen")
+            return persist(config, **kwargs)
+
+        with mock.patch.object(supervisor, "persist_task_reassignment", side_effect=replace_intent):
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        self.assertEqual(supervisor.load_status(self.config), status)
+        self.assertEqual(audit, [])
+
+    def test_reopened_owner_prior_author_stays_excluded_at_review(self):
+        state, status, _, push, _, audit = self._reopened_owner_replay()
+        self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        latest = supervisor.load_status(self.config)
+        task = latest["tasks"][0]
+        task.update(status="review", delivery_binding=push("Codex", "Claude"))
+        task.pop("github_review_bridge")
+        supervisor.write_status(self.config, latest, source="test-new-review")
+        fresh = self.healthy(("claude2",))["delivery_health"]
+        for bucket in ("accounts", "endpoints"):
+            state["delivery_health"][bucket].update(fresh[bucket])
+        self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        self.assertEqual(len(audit), 1)
 
     def test_lost_owner_resumes_once_before_independent_review(self):
         harness, state, task = self._lost_owner_replay()
