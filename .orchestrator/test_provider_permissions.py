@@ -14,7 +14,7 @@ import common
 import permission_broker
 import provider_permissions
 from provider_permissions import ROOT, _verified_claude_hooks
-from rewrite import task_state_store
+from rewrite import provider_health, task_state_store
 
 
 class ProviderPermissionsTest(unittest.TestCase):
@@ -1634,6 +1634,59 @@ EOF
         self.assertEqual(probe["method"], "claude_prompt")
         self.assertEqual(probe["status"], "ready")
         run_cmd.assert_called_once()
+
+    def _capacity_probe(self, events, *, code=1, stderr="", legacy=""):
+        def run(command, **kwargs):
+            output = legacy
+            if command[command.index("--output-format") + 1] == "stream-json":
+                output = "\n".join(json.dumps(event) for event in events)
+            return subprocess.CompletedProcess(command, code, output, stderr)
+
+        with (
+            mock.patch.object(provider_permissions, "_claude_auth_status_payload", return_value={}),
+            mock.patch.object(provider_permissions, "claude_auth_ready", return_value=True),
+            mock.patch.object(provider_permissions, "run_command", side_effect=run) as prompt,
+        ):
+            probe = provider_permissions._claude_auth_probe(
+                {}, "claude", "synthetic-cli", {"HOME": "/synthetic"}, check_capacity=True,
+            )
+        prompt.assert_called_once()
+        command = prompt.call_args.args[0]
+        self.assertEqual(command.count("-p"), 1)
+        self.assertIn("--no-session-persistence", command)
+        if "stream-json" in command:
+            self.assertIn("--verbose", command)
+        self.assertNotIn("private-marker", json.dumps(probe))
+        return probe
+
+    def test_capacity_rejection_survives_generic_result_and_apply_probe(self):
+        observed = datetime(2026, 12, 12, 18, 15, 26, tzinfo=timezone.utc)
+        legacy = "You've hit your weekly limit · resets Dec 14, 12pm (UTC)"
+        self.assertIsNone(provider_permissions.parse_quota_reset_at(legacy))
+        for window, epoch, expected in (
+            ("seven_day", 1797249600, "2026-12-14T12:00:00Z"),
+            ("five_hour", 1797106200, "2026-12-12T20:10:00Z"),
+        ):
+            with self.subTest(window=window):
+                probe = self._capacity_probe([
+                    {"type": "rate_limit_event", "rate_limit_info": {
+                        "status": "allowed_warning", "resetsAt": 1797100000}},
+                    {"type": "rate_limit_event", "rate_limit_info": {
+                        "status": "rejected", "rateLimitType": window,
+                        "window": {"status": "allowed", "resetsAt": 1797200000},
+                        "resetsAt": epoch}},
+                    {"type": "result", "is_error": True, "result": "private-marker"},
+                ], legacy=legacy)
+                self.assertFalse(probe["ready"])
+                self.assertEqual(probe["status"], "quota_reached")
+                health = provider_health.apply_probe(
+                    {}, endpoint_id="claude", account_id="shared", probe=probe, observed_at=observed,
+                )
+                account = health["accounts"]["shared"]
+                self.assertEqual(account["retry_at"], expected)
+                self.assertEqual(account["quota_reset_at"], expected)
+                self.assertEqual(account["reason_kind"], "quota_terminal")
+                self.assertEqual(health["endpoints"]["claude"]["state"], "healthy")
 
     def test_claude_probe_ready_classifications(self) -> None:
         # 1. Quota reached

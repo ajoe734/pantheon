@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import common
 import runtime_state
+import supervisor
 
 
 class RuntimeStateUpdateLockTests(unittest.TestCase):
@@ -215,6 +216,56 @@ class LoadRuntimeStateTests(unittest.TestCase):
     def _write_json(self, path: Path, payload: object) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def test_refresh_authority_is_bounded_and_normalized(self):
+        state = runtime_state.default_state()
+        key = "delivery_health_refresh_authority"
+        expected = {"topology_fingerprint": "a" * 64,
+                    "human_ops_refresh_requested_at": "2026-12-12T18:15:26Z"}
+        state["supervisor"][key] = {**expected, "extra": {"untrusted": True}}
+        normalized = runtime_state.normalize_v2_runtime_cache(state)
+        self.assertEqual(normalized["supervisor"][key], expected)
+        for invalid in (
+            "bad", [], None,
+            {"topology_fingerprint": "f" * 65, "human_ops_refresh_requested_at": "x" * 1000},
+            {"topology_fingerprint": "g" * 64, "human_ops_refresh_requested_at": "2026-02-30T00:00:00Z"},
+            {"topology_fingerprint": {}, "human_ops_refresh_requested_at": [1]},
+        ):
+            with self.subTest(invalid=invalid):
+                state["supervisor"][key] = invalid
+                self.assertEqual(runtime_state.normalize_v2_runtime_cache(state)["supervisor"][key], {})
+
+    def test_refresh_authority_survives_real_cache_cycles(self):
+        config = self.config
+        config["agents"] = {"claude": {"provider": "claude", "max_parallel": 1}}
+        config["providers"] = {"claude": {"delivery_mode": "claude_cli", "account": "shared"}}
+        state = runtime_state.default_state()
+        state["delivery_health"]["accounts"]["shared"] = {
+            "state": "retry_after", "retry_at": "2999-01-01T00:00:00Z", "reason_kind": "quota_terminal",
+        }
+        targets = [{"scope": "endpoint", "id": "claude"}]
+
+        def round_trip():
+            runtime_state.save_runtime_state(config, state)
+            return runtime_state.load_runtime_state(config)
+
+        for trigger in ("startup", "request", "topology"):
+            with self.subTest(trigger=trigger):
+                if trigger == "request":
+                    supervisor.request_delivery_health_refresh(state)
+                    state = round_trip()
+                    self.assertTrue(state["supervisor"]["delivery_health_refresh_authority"]
+                                    ["human_ops_refresh_requested_at"])
+                elif trigger == "topology":
+                    config["agents"]["other"] = {"provider": "other", "max_parallel": 1}
+                    config["providers"]["other"] = {"delivery_mode": "claude_cli", "account": "shared"}
+                    targets.append({"scope": "endpoint", "id": "other"})
+                self.assertEqual(supervisor.authorized_delivery_health_refresh_targets(config, state), targets)
+                self.assertTrue(supervisor.record_delivery_health_refresh_authority_consumed(config, state))
+                state = round_trip()
+                self.assertEqual(supervisor.authorized_delivery_health_refresh_targets(config, state), [])
+                self.assertFalse(supervisor.record_delivery_health_refresh_authority_consumed(config, state))
+                self.assertEqual(supervisor.idle_delivery_health_refresh_targets(config, state), [])
 
     def test_load_runtime_state_drops_suspended_worker_without_queue_event(self) -> None:
         self._write_json(
