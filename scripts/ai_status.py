@@ -4939,6 +4939,9 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             raise SystemExit(
                 f"Cannot reassign task {task_id}: task is already terminal/archived"
             )
+        conflict = reviewer_authored_head_message(task, reviewer)
+        if conflict:
+            raise SystemExit(f"Cannot reassign task {task_id}: {conflict}")
         if task_has_active_worker_recovery(task):
             raise SystemExit(
                 f"Task {task_id} has active supervisor worker recovery; wait for "
@@ -4980,6 +4983,10 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
         validate_reassignment_runtime_admission(task_id)
         review_exception = _coordinator_review_independence_exception(owner, reviewer, task)
         old_generation = task_assignment_generation(task)
+        if reviewer_authored_head_hold(task):
+            if reviewer == old_reviewer:
+                raise SystemExit(f"Cannot reassign task {task_id}: {task['next']}")
+            task.pop("waiting_for")
         task["owner"] = assignment.new_owner
         task["reviewer"] = assignment.new_reviewer
         task["generation"] = old_generation + 1
@@ -6671,6 +6678,85 @@ def reject_stale_reviewer_trailer_at_handoff(
     )
 
 
+def _task_commit_agents(
+    task_id: str, binding: Mapping[str, Any], *, repository_root: Path | None = None,
+) -> list[tuple[str, str, str]]:
+    """Read (commit, LLM-Agent, committer time) for this exact task delivery."""
+    head = str(binding.get("head_sha") or "").strip().lower()
+    if not APPROVAL_HEAD_SHA_RE.fullmatch(head) or not task_id:
+        return []
+    base = str(binding.get("base_sha") or "").strip().lower()
+    revisions = (
+        ["--no-merges", f"{base}..{head}"]
+        if APPROVAL_HEAD_SHA_RE.fullmatch(base) else ["-1", head]
+    )
+    # One local read per binding, including the timestamps needed by the
+    # handoff audit. Git separates records with NUL, never a message newline.
+    try:
+        history = run_git_command(
+            ["log", "-z", "--format=%H%n%cI%n%b", *revisions, "--"],
+            cwd=repository_root or Path.cwd(), required=False,
+        )
+    except (OSError, UnicodeError):
+        return []
+    checker = _commit_trailer_checker()
+    result = []
+    for record in history.split("\0"):
+        if not record:
+            continue
+        sha, commit_ts, body = record.split("\n", 2)
+        trailers = checker.parse_trailers(body.strip())
+        if str(trailers.get("Task-ID") or "").strip() != task_id:
+            continue
+        found = str(trailers.get("LLM-Agent") or "").strip()
+        if found:
+            result.append((sha, found, commit_ts))
+    return result
+
+
+REVIEWER_AUTHORED_HEAD = "reviewer_authored_head"
+
+
+def reviewer_authored_head_hold(task: Mapping[str, Any]) -> bool:
+    return (
+        task.get("status") == "review"
+        and task.get("waiting_for") == "Human/Ops"
+        and str(task.get("next") or "").startswith(REVIEWER_AUTHORED_HEAD + ":")
+    )
+
+
+def reviewer_authored_head_message(
+    task: Mapping[str, Any], reviewer: str, *, config: dict[str, Any] | None = None,
+) -> str:
+    """Use the registered source checkout, independent of the command runtime."""
+    if task.get("status") != "review" or not task_machine.delivery_binding_is_current(task):
+        return ""
+    binding = task[DELIVERY_BINDING_KEY]
+    if binding["kind"] != "pull_request":
+        return ""
+    if config is None:
+        config = load_config()
+    try:
+        source = repository_local_path(config, validate_task_repository_scope(config, task))
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    if source is None:
+        return ""
+    reviewer = canonical_agent_name(reviewer)
+    commits = [
+        sha for sha, agent, _ in _task_commit_agents(
+            str(task["id"]), binding, repository_root=source
+        )
+        if canonical_agent_name(agent) == reviewer
+    ]
+    if not commits:
+        return ""
+    return (
+        f"{REVIEWER_AUTHORED_HEAD}: {reviewer} authored {', '.join(commits)} "
+        f"on head {binding['head_sha']}. Human/Ops must assign another reviewer."
+    )
+
+
 def reject_owner_trailer_mismatch_at_handoff(
     task: Mapping[str, Any], binding: Mapping[str, Any]
 ) -> None:
@@ -6684,50 +6770,14 @@ def reject_owner_trailer_mismatch_at_handoff(
     effort on unavailable git data; done-time verification stays unchanged.
     """
 
-    head = str(binding.get("head_sha") or "").strip().lower()
     owner = canonical_agent_name(task.get("owner"))
     task_id = str(task.get("id") or "").strip()
-    if not APPROVAL_HEAD_SHA_RE.fullmatch(head) or not owner or not task_id:
-        return
-    base = str(binding.get("base_sha") or "").strip().lower()
-    checker = _commit_trailer_checker()
-    try:
-        repository_root = Path.cwd()
-        if APPROVAL_HEAD_SHA_RE.fullmatch(base):
-            listing = run_git_command(
-                ["rev-list", "--no-merges", f"{base}..{head}"],
-                cwd=repository_root,
-                required=False,
-            )
-            commits = listing.split()
-        else:
-            commits = [head]
-        commit_messages = [
-            (
-                sha,
-                run_git_command(
-                    ["show", "-s", "--format=%b", sha],
-                    cwd=repository_root,
-                    required=False,
-                ),
-                run_git_command(
-                    ["show", "-s", "--format=%cI", sha],
-                    cwd=repository_root,
-                    required=False,
-                ).strip(),
-            )
-            for sha in commits
-        ]
-    except OSError:
+    if not owner:
         return
     # The handoff holds the task lock. Reuse this task's audit for each commit.
     audit_cache: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
-    for sha, body, commit_ts in commit_messages:
-        trailers = checker.parse_trailers(body)
-        if str(trailers.get("Task-ID") or "").strip() != task_id:
-            continue
-        found = str(trailers.get("LLM-Agent") or "").strip()
-        if not found or canonical_agent_name(found) == owner:
+    for sha, found, commit_ts in _task_commit_agents(task_id, binding):
+        if canonical_agent_name(found) == owner:
             continue
         try:
             _verified_done_owner_reassignment(
