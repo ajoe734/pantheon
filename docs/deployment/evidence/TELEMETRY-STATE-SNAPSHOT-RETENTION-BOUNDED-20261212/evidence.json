@@ -9,7 +9,15 @@
   "delivery_state": "source_ready_for_review",
   "independent_review": {
     "status": "pending",
-    "authority": "Canonical exact-head handoff and assigned Antigravity2 review; this owner manifest is not approval."
+    "authority": "Canonical exact-head handoff and assigned Antigravity2 review; this owner manifest is not approval.",
+    "history": "Antigravity2 reviewed PR #8822 head 6c03d8925b10d3a7739908b82c9c8be450f5e45d. That review and its checks apply to that head only, not to the head carrying this refresh."
+  },
+  "baseline_refresh": {
+    "date": "2026-12-12",
+    "merged_dev": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 (PR #8818), merged once",
+    "task_files": "heartbeat_retention.py, test_heartbeat_retention.py, problem-register.md changes and storage-manifest.json changes of this task are unaltered by the merge",
+    "inherited_replay_test_blob": "0d199faff8c767c402a068df1c34c6e13f58b6f3",
+    "verification": "pytest services/telemetry/test_heartbeat_retention.py services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py: 34 passed, 0 skipped; scripts/check_storage_manifest.py: passed. Local results, not CI or hosted acceptance."
   },
   "lineage": {
     "original_instance": "PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118 (PR #7559, merge 5d4935abdddaa8aa9042addf446a0ab051f9836a), terminal; not reopened",
