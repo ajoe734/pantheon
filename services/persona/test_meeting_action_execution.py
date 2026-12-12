@@ -2508,12 +2508,16 @@ def test_long_research_note_preserves_2161_bytes_and_marks_truncation_with_conti
     # read, including the original revision/checksum, never a synthetic endpoint.
     from services.persona.persona_cycle_controller import _action_case_file, _project_case_file_for_prompt
     action_row = {"ticket_id": t_long["ticket_id"], "revision": 2, "state": "returned",
+                  "deliverable": "Read the attached diagnostic note",
                   "reviewer_sources": {"meeting_id": "review-meeting"}, "evidence_refs": [first_slice]}
     original_observe = {"meeting_actions": {"runnable": [action_row]}}
-    original_case = _action_case_file({"groups": {"facts": {"items": []}}}, original_observe)
+    original_case = _action_case_file({"groups": {"facts": {"items": []}}, "budgets": {}}, original_observe)
     projected_case = _project_case_file_for_prompt(original_case, original_observe)
-    assert projected_case["groups"]["facts"]["items"][0]["subject_fields"] == {
-        "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={t_long['ticket_id']}]"}
+    projected_item = projected_case["groups"]["facts"]["items"][0]
+    assert projected_item["subject_fields"]["ticket_id"] == t_long["ticket_id"]
+    assert projected_item["subject_fields"]["revision"] == 2
+    assert projected_item["evidence_refs"] == [
+        {k: first_slice[k] for k in ("kind", "artifact_id", "checksum")}]
     source_row = original_observe["meeting_actions"]["runnable"][0]
     assert source_row == action_row
 

@@ -5,7 +5,7 @@
   "register_class": "RC3: Unbounded data reaches the model; December 11 root 48744141443 instance",
   "merge_target": "dev",
   "base_sha": "8795433fdc84697dd6b24d63337e264bc23dc250",
-  "source_status": "Revising the existing PR #8815 after independent growth rejection; full focused suite running. No merge, deployment or hosted acceptance claimed.",
+  "source_status": "Local source checks passed after correcting and rerunning the full meeting suite; ready for Claude2 independent exact-head review on existing PR #8815. Not merged, deployed or hosted-accepted.",
   "independent_review": {
     "status": "pending",
     "authority": "Assigned Claude2 exact-head canonical review; owner does not approve or merge."
@@ -159,13 +159,38 @@
     "ordinary_path": "Existing controller/registrar/HTTP broker fixtures exercise both ordinary initial and revised entry points with 23, 90, 125 and 252 fills, validate citations and persist original CaseFiles. Isolated source regressions, not hosted model/trading records."
   },
   "validation": {
-    "status": "running",
-    "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py integrations/openclaw/test_persona_ooda_runtime.py -q --disable-warnings --maxfail=3",
-    "terminal_log": "/tmp/persona-prompt-budget-final-pytest.log"
+    "status": "passed_after_corrected_suite_rerun",
+    "coverage_accounting": "338 unique tests passed, 1 skipped: all 203 controller/OpenClaw tests passed in the combined batch; the corrected complete meeting suite passed 135 with 1 skipped. Product source was unchanged between these batches. The combined batch itself exited 1 and is not counted as a passed batch.",
+    "batches": [
+      {
+        "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py integrations/openclaw/test_persona_ooda_runtime.py -q --disable-warnings --maxfail=3",
+        "exit_code": 1,
+        "result": "1 failed, 337 passed, 1 skipped, 5 warnings in 294.59s",
+        "terminal_log": "/tmp/persona-prompt-budget-final-pytest.log",
+        "failure": "The newly adapted meeting fixture omitted deliverable (and budgets). Its corrected entire suite is the next batch. No controller or OpenClaw test failed."
+      },
+      {
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/persona/test_meeting_action_execution.py -q --disable-warnings --maxfail=2",
+        "exit_code": 0,
+        "result": "135 passed, 1 skipped, 1 warning in 129.81s",
+        "terminal_log": "/tmp/persona-prompt-budget-meeting-final.log"
+      }
+    ],
+    "focused_regressions": {
+      "result": "19 passed, 134 deselected in 10.82s",
+      "exit_code": 0,
+      "scope": "Existing return-page and both measured telemetry shapes, typed history/source integrity, 8/23/60/90/125/252-fill prompt entry points, exact UTF-8 boundary, four ordinary controller initial/revision runs and persisted originals."
+    },
+    "whitespace_check": {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
   },
   "validation_notes": [
     "15 focused controller regressions passed before the final full batch. Intermediate fixture assertions were updated for existing case anchors and the module-scoped memory fixture now uses distinct seed IDs for each fill-count replay.",
-    "Disposable validation container: python3 scripts/disposable_container.py persona-prompt-budget-validation 2 --rm python:3.12-slim python -V; exit 0, Python 3.12.16. Container removed by --rm."
+    "Disposable validation container: python3 scripts/disposable_container.py persona-prompt-budget-validation 2 --rm python:3.12-slim python -V; exit 0, Python 3.12.16. Container removed by --rm.",
+    "An intermediate full batch failed three parser assertions (126 tests passed) because projection guidance followed CaseFile JSON. Moved the guidance before the JSON to retain the existing final-line format; all 19 related regressions then passed.",
+    "The meeting continuation fixture now supplies the existing action-case builder required deliverable/budgets and checks the retained ticket revision and source reference, followed by exact continuation read and revision mismatch refusal. Corrected full meeting suite exited 0; no product source changes were made during that correction."
   ],
   "hosted_acceptance": {
     "status": "pending",
@@ -204,15 +229,15 @@
   "scoped_artifacts": [
     {
       "path": "services/persona/persona_cycle_controller.py",
-      "sha256": "4c04b8e1c0c354a90eb152b89455a26ecae85e3847c4b012c3b26ca103328083"
+      "sha256": "37674e7996ceb998c1f17c9429087b58a25b02235ce993976bbe72f3ae7e40c6"
     },
     {
       "path": "services/persona/test_persona_cycle_controller.py",
-      "sha256": "fadabe5c9774ab93bd5f9f1410c1f98f3bfa72fe629d2bfbe1f9a3999f00ee4f"
+      "sha256": "8bb7c7bed02c04e11c59fe7ef01e3f85851b9dcc5f3f9a9fcaf556c17d9d210d"
     },
     {
       "path": "services/persona/test_meeting_action_execution.py",
-      "sha256": "9ca1c60f0a60674789ae6ef040d6bfc0b70e352563b8fac6469938fb117181ee"
+      "sha256": "c82c835a588cc8de57f0bf5ee37f99eccdff6b92c086b2c875923e25dcd4c0de"
     },
     {
       "path": "integrations/openclaw/persona_ooda_runtime.py",
