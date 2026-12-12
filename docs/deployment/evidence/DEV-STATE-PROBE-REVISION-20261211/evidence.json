@@ -5,6 +5,17 @@
   "servedBff": "c0c5ccba",
   "change": "state mode --pin-served-source: probe manifest, probes and acceptance imports come from the served backend revision",
   "review1Fix": "materialization archives whole scripts/ so existing callers (agora-viz-v22 hosted acceptance) import their same-revision helper; real-entrypoint regression test_pinned_state_materializes_same_revision_scripts_helper_for_existing_caller",
-  "tests": ["scripts/test_dev_acceptance_stage.py::test_pinned_state_*", "scripts/test_acceptance_workflows_truthful.py::test_persona_day_state_job_pins_probes_to_served_revision"],
-  "hostedProof": "pending: separate tracking (scheduled state workflow after merge)"
+  "tests": [
+    "scripts/test_dev_acceptance_stage.py::test_pinned_state_*",
+    "scripts/test_acceptance_workflows_truthful.py::test_persona_day_state_job_pins_probes_to_served_revision"
+  ],
+  "hostedProof": "pending: separate tracking (scheduled state workflow after merge)",
+  "baselineRefresh": {
+    "mergedDevCommit": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+    "mergeCommit": "e41b781c4",
+    "previousHead": "05c80a05aa9492eb459b5e2687c3217ba1dcf135",
+    "previousHeadSmokeFailure": "test_partial_unicode_receipt_is_deferred_until_newline[True] (CI job 150418322088); fixed on the merged baseline by replay test blob 0d199faff8c767c402a068df1c34c6e13f58b6f3 (retention_days=0)",
+    "focusedRegression": "pytest scripts/test_dev_acceptance_stage.py scripts/test_acceptance_workflows_truthful.py services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py: 147 passed",
+    "readerInventoryAdvisory": "local guard scan reports 38 unaudited sites; one is added by this task (scripts/dev_acceptance_stage.py:937, the AGORA-VIZ-R2 evidence path in PROBE_CONTEXT_PATHS). The inventory file is outside this task's artifacts; the Branch CI step is continue-on-error"
+  }
 }
