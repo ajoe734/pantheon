@@ -1190,8 +1190,8 @@ def build_evidence(ledger: Ledger, observed: Mapping[str, Any], *, static: Mappi
     evidence: dict[str, Any] = {
         "schema_version": verifier.EVIDENCE_SCHEMA, "generated_by": TASK_ID, "generated_at": now,
         "exact_pair": pair, "observed_identity": {k: observed.get(k) for k in (
-            "frontend_sha", "backend_sha", "bff_version_sha", "registry_release", "plugin_artifacts", "pair_id", "profile",
-            "deployment_state", "identity_conflicts", "drift")},
+            "frontend_sha", "backend_sha", "bff_version_sha", "registry_release", "plugin_artifacts",
+            *verifier.OBSERVED_PROVENANCE, "deployment_state", "identity_conflicts", "drift")},
         "areas": areas, "unproven_keys": sorted(unproven),
         "storage_manifest": {"registered": registered, "manifest_sha256": manifest_sha, "commit": head_sha},
         "writer_budget": {k: v for k, v in writer_budget.items() if v is not None},
@@ -1258,7 +1258,7 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
             continue
         drift = list(parity["problems"]) + [
             f"{key} changed between reads: {observed.get(key)!r} -> {seen.get(key)!r}"
-            for key in ("pair_id", "profile") if seen.get(key) != observed.get(key)]
+            for key in verifier.OBSERVED_PROVENANCE if seen.get(key) != observed.get(key)]
         if drift:
             record["identity_conflicts"] = [*record.get("identity_conflicts", []), *drift]
             record["drift"] = [*record.get("drift", []), seen]

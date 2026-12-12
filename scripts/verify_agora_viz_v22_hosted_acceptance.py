@@ -189,9 +189,15 @@ class Report:
 
 # --------------------------------------------------------------------------- identity / delivery states
 
-def one_claim(conflicts: list[str], label: str, *values: Any) -> Any:
-    """First supplied value of one fact published under several names; disagreement is recorded, never dropped."""
-    supplied = [x for x in values if x not in (None, "")]
+# Published provenance must stay stable across runner reads and verifier replay.
+OBSERVED_PROVENANCE = ("pair_id", "profile", "registry_release_sha256", "bff_base_url", "bff_commit_evidence")
+
+
+def one_claim(conflicts: list[str], label: str, *fields: tuple[Mapping[str, Any], str]) -> Any:
+    """Only absent aliases may be ignored. Explicit nulls and blank claims invalidate the observation."""
+    supplied = [doc[key] for doc, key in fields if key in doc]
+    if any(not isinstance(x, str) or not x.strip() for x in supplied):
+        conflicts.append(f"invalid {label} claim (expected a nonblank string)")
     distinct = sorted({str(x) for x in supplied})
     if len(distinct) > 1:
         conflicts.append(f"served documents publish contradictory {label} values {distinct!r}")
@@ -210,7 +216,7 @@ def plugin_identities(raw: Any, conflicts: list[str] | None = None) -> list[dict
         conflicts.append("published plugin artifact list is not a list")
     for p in raw if isinstance(raw, list) else []:
         m = p if isinstance(p, Mapping) else {}
-        row = {key: one_claim(conflicts, f"{key}/{alias}", m.get(key), m.get(alias)) for key, alias in (
+        row = {key: one_claim(conflicts, f"{key}/{alias}", (m, key), (m, alias)) for key, alias in (
             ("plugin_id", "pluginId"), ("plugin_version", "pluginVersion"), ("artifact_digest", "artifactDigest"))}
         rows.append(row)
         plugin_id, version, digest = row.values()
@@ -269,28 +275,41 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
     manifest = manifest if manifest is not None else fetch(f"{fe_url.rstrip('/')}/deployment.json")
     version = version if version is not None else fetch(f"{bff_url.rstrip('/')}/bff/version")
     conflicts: list[str] = []
-    m_rel, v_rel = manifest.get("registryRelease"), version.get("registry_release")
-    if m_rel and v_rel and m_rel != v_rel:
-        conflicts.append(f"FE manifest registryRelease {m_rel!r} contradicts /bff/version registry_release {v_rel!r}")
+    release = one_claim(conflicts, "Registry release", (manifest, "registryRelease"), (version, "registry_release"))
     # The BFF publishes explicit nulls for an unreadable or checksum-mismatched Registry; FE cannot stand in for it.
-    registry_failed = any(k in version and not version[k] for k in ("registry_release", "registry_release_sha256"))
+    checksum = version.get("registry_release_sha256")
+    registry_failed = ("registry_release" in version and not version["registry_release"]) or (
+        "registry_release_sha256" in version and
+        (not isinstance(checksum, str) or not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", checksum)))
     if registry_failed:
         conflicts.append("/bff/version reports no verified Registry release (unreadable or checksum mismatch)")
-    one_claim(conflicts, "/bff/version source commit", version.get("source_commit_sha"), version.get("commit"))
+    one_claim(conflicts, "/bff/version source commit", (version, "source_commit_sha"), (version, "commit"))
     if version.get("source_commit_known", True) is not True:
         conflicts.append("/bff/version reports its source commit as unknown (source_commit_known is not true)")
     m_plug = plugin_identities(manifest.get("pluginArtifacts"), conflicts)
     v_plug = plugin_identities(version.get("plugin_artifacts"), conflicts)
     if m_plug and v_plug and sorted(map(repr, map(sorted_items, m_plug))) != sorted(map(repr, map(sorted_items, v_plug))):
         conflicts.append("FE manifest pluginArtifacts contradict /bff/version plugin_artifacts")
-    fe_block, bff_block = (manifest.get(k) if isinstance(manifest.get(k), Mapping) else {} for k in ("frontend", "bff"))
-    # The release claim sets the nonprod deploy workflow requires to agree; the observed SHA stays the primary field.
-    one_claim(conflicts, "FE release SHA", manifest.get("frontendSha"), manifest.get("commit"), fe_block.get("commitSha"))
-    one_claim(conflicts, "BFF release SHA", manifest.get("bffCommit"), manifest.get("bffSourceCommitSha"),
-              bff_block.get("sourceCommitSha"))
-    pair_id = one_claim(conflicts, "pair_id", manifest.get("pairId"), version.get("pair_id"))
-    profile = one_claim(conflicts, "profile", manifest.get("profile"), manifest.get("deploymentProfile"),
-                        version.get("profile"))
+    for section, nested, primary, alias in (("frontend", "commitSha", "frontendSha", "commit"),
+                                             ("bff", "sourceCommitSha", "bffCommit", "bffSourceCommitSha")):
+        block = manifest.get(section, {})
+        if not isinstance(block, Mapping) or (section in manifest and nested not in block):
+            conflicts.append(f"invalid deployment.json {section}.{nested} release identity")
+            block = {}
+        one_claim(conflicts, f"{section} release SHA", (manifest, primary), (manifest, alias), (block, nested))
+    if manifest.get("bffCommitEvidence", True) is not True:
+        conflicts.append("deployment.json bffCommitEvidence is not true")
+    bff = manifest.get("bff")
+    endpoint = None
+    if "bffCommitEvidence" in manifest or (isinstance(bff, Mapping) and "baseUrl" in bff):
+        declared = bff.get("baseUrl") if isinstance(bff, Mapping) else None
+        if isinstance(declared, str) and declared.rstrip("/") == bff_url.rstrip("/"):
+            endpoint = declared.rstrip("/")
+        else:
+            conflicts.append("deployment.json bff.baseUrl does not match the observed BFF endpoint")
+    pair_id = one_claim(conflicts, "pair_id", (manifest, "pairId"), (version, "pair_id"))
+    profile = one_claim(conflicts, "profile", (manifest, "profile"), (manifest, "deploymentProfile"),
+                        (version, "profile"))
     plugins = m_plug or v_plug
     if not plugins:  # no inline identities: the served FE build manifest is the remaining existing source
         try:
@@ -302,7 +321,10 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
         "backend_sha": manifest.get("bffCommit"),
         "bff_version_sha": version.get("source_commit_sha"),
         "deployment_state": manifest.get("deploymentState"),
-        "registry_release": None if registry_failed else m_rel or v_rel,
+        "registry_release": None if registry_failed else release,
+        "registry_release_sha256": checksum,
+        "bff_base_url": endpoint,
+        "bff_commit_evidence": manifest.get("bffCommitEvidence"),
         "plugin_artifacts": plugins,
         "pair_id": pair_id,
         "profile": profile,
@@ -388,7 +410,7 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
         for row in rows:
             for problem in identity_problems(pair, row, ancestry) if isinstance(row, Mapping) else ["malformed drift entry"]:
                 rep.fail("delivery_truth", f"recorded drift: {problem}")
-    for key in ("pair_id", "profile"):
+    for key in OBSERVED_PROVENANCE:
         if record.get(key) != observed.get(key):
             rep.fail("delivery_truth", f"recorded observation {key} {record.get(key)!r} "
                                        f"differs from served {observed.get(key)!r}")
