@@ -1,0 +1,56 @@
+{
+  "task_id": "OPS-CODEX-63-ASTRA-20261212",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "recorded_at": "2026-12-12",
+  "base_sha": "5fe2304e49f79daad5445c470c052ba32372ae14",
+  "changes": {
+    "model": {
+      "file": ".orchestrator/config.json",
+      "from": "gpt-6.1-sol",
+      "to": "gpt-6.3-astra",
+      "fields": [
+        "providers.codex.codex.model",
+        "providers.codex2.codex.model",
+        "providers.codex1-1.codex.model",
+        "providers.codex1-2.codex.model",
+        "providers.codex1-3.codex.model",
+        "providers.codex1-4.codex.model",
+        "providers.codex2-1.codex.model",
+        "providers.codex2-2.codex.model",
+        "providers.codex2-3.codex.model",
+        "providers.codex2-4.codex.model"
+      ],
+      "structural_diff": "Parsed JSON comparison against base shows exactly these 10 values changed; reasoning effort, accounts, auth, approval, sandbox, slots and other providers are unchanged."
+    },
+    "cli_flag": {
+      "reason": "codex-cli 0.177.3 rejects '-c ask_for_approval' as an unknown configuration field.",
+      "fix": "Delivery (.orchestrator/adapters/codex.py) and live auth probe (.orchestrator/provider_permissions.py) now pass '-c approval_policy=...' with the same value. The orchestrator's own 'ask_for_approval' config key is unchanged.",
+      "regression": [
+        ".orchestrator/test_adapter_delivery_policy.py::test_codex_forwards_configured_model_and_reasoning_effort",
+        ".orchestrator/test_provider_permissions.py::test_codex_auth_probe_runs_exec_with_provider_home"
+      ]
+    }
+  },
+  "verification": {
+    "json_parse": "python3 -m json.tool .orchestrator/config.json: ok",
+    "focused_tests": "cd .orchestrator && python3 -m unittest test_adapter_delivery_policy test_provider_permissions: 165 tests, OK",
+    "config_loading_tests": {
+      "command": "cd .orchestrator && python3 -m unittest over the 10 test_*.py modules that reference config.json",
+      "result": "980 tests, 2 errors",
+      "errors": [
+        "test_ignored_build_artifacts_do_not_dirty_worktree: relative '.gitignore' lookup from the .orchestrator cwd; passes when rerun from the repo root.",
+        "test_drain_assistant_dev_packet_inbox_surfaces_sanitized_tool_gap_receipt: AttributeError on development_bridge.dev_bridge_inbox when run alone; reproduces identically on an unmodified export of the base commit."
+      ]
+    },
+    "cli_parser": {
+      "method": "codex exec with an empty CODEX_HOME and an unreachable loopback model provider, so no account or model call; runs stop on a bounded timeout after printing the session header.",
+      "codex_0_177_3": "ask_for_approval: rejected (exit 1). approval_policy: header shows model gpt-6.3-astra, approval never, reasoning effort high; sandbox read-only, or danger-full-access with the bypass flag.",
+      "codex_0_164_0": "approval_policy accepted (read-only case): header shows approval never, sandbox read-only."
+    }
+  },
+  "not_verified": [
+    "No successful model turn or worker run on gpt-6.3-astra is claimed by this task.",
+    "Live config, supervisor reload and CLI activation are owned by the coordinator and were not touched."
+  ]
+}
