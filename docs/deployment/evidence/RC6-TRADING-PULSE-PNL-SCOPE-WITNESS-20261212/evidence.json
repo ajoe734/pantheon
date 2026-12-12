@@ -8,7 +8,7 @@
     "work_package": "WP6.5"
   },
   "stage": "source_tested_ready_for_independent_review",
-  "decision": "The v2 distinct-identity receipt resolves authorized predecessor membership. The independent caller omitted valid quarter-equity PnL when top-level PnL/scope were absent. Recover only an unambiguous latest authorized reconciled valuation, retaining economic time, currency validation, raw provenance and all original browser assertions. No BFF defect is established by these receipts.",
+  "decision": "The v2 distinct-identity receipt resolves authorized predecessor membership. The independent caller omitted valid quarter-equity PnL when top-level PnL/scope were absent. Recover only an unambiguous latest authorized reconciled valuation, retaining economic time, currency validation, raw provenance and all original browser assertions. No BFF defect is established by these receipts. The officially declared existing operator probe now projects the same independent raw-ledger facts before its consistency gate; metrics, groups, coverage and ranking timestamp/value checks use those facts without removing any assertion.",
   "lineage": {
     "predecessor": "RC6-TRADING-PULSE-PNL-SCOPE-READONLY-20261212",
     "predecessor_outcome": "superseded, not completed",
@@ -204,7 +204,8 @@
       "freshness": "Explicit stale heartbeat or valuation failure prevents missing-scalar recovery. Valid collection time cannot precede valuation. The existing top-level after-close last-valued-sample handling is unchanged.",
       "representation": "Recovered cash PnL is independently computed/reconciled then rounded to six decimals, matching the existing ledger-performance wire representation. Original observations and raw digest retain full precision; this is not a tolerance change.",
       "scope": "Retain selected observation start and as_of as economic boundaries; distinct starts stay distinct groups; no collection-time substitution.",
-      "provenance": "Digest the untouched raw telemetry map; keep projected facts separately in memory for rows/groups. No product selector imports or Pulse reads."
+      "provenance": "Digest the untouched raw telemetry map; keep projected facts separately in memory for rows/groups. No product selector imports or Pulse reads.",
+      "operator_probe": "Project ledger_pnl_facts for each independent raw summary before the bounded consistency loop compares latest_report_at and pnl_at. Reuse this unchanged evidence-bearing projection for scalar metrics, PnL groups, metric coverage, ranking scope/eligibility, ranking pnl_at and return/cash values. Original identity, freshness, timestamp equality, retries, unchanged-source failure and ranking-change unverifiable checks remain. No Pulse value supplies expected cash or time; no product selector imported. Projection leaves original source dict untouched and retains original observations, ledger and collection fields for comparisons."
     }
   },
   "verification": [
@@ -257,6 +258,36 @@
       "command": "git diff --check",
       "exit_code": 0,
       "result": "passed"
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q acceptance/test_trading_pulse_operator.py -k retained_valuation_passes",
+      "exit_code": 1,
+      "result": "Before probe change: new legitimate retained-valuation regression failed with ranking_sample_changed_during_read against original 4f47 probe. This expected red regression is not a passed acceptance check."
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q acceptance/test_trading_pulse_operator.py -k retained_valuation --tb=short",
+      "exit_code": 0,
+      "result": "17 passed, 146 deselected in 0.59s. Legitimate retained sample passes consistency, scalar metrics, groups, coverage and return rankings with untouched raw provenance. Invalid lineage/runtime/tenant/binding/currency/status/later failure/ambiguity/staleness/equity cannot validate; changed economic start fails group comparison; changed valuation/ranking timestamps, continuously moving source and unchanged-source stale pulse remain detected."
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py --tb=short",
+      "exit_code": 0,
+      "result": "290 passed in 12.96s: 273 previous tests unchanged plus 17 probe regressions."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Provisioned checkout-scoped .venv-pantheon from supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd import verification passed. No shared interpreter modified."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py --tb=short",
+      "exit_code": 0,
+      "result": "290 passed in 14.99s in the provisioned checkout interpreter; all 273 previous tests plus 17 new probe regressions."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed for the continuation diff; only the officially declared probe, its existing test file and the task evidence manifest changed after reviewed 4f47."
     }
   ],
   "residual_findings": [
@@ -268,20 +299,20 @@
     {
       "class": "RC6 / WP6.5 independent release witness",
       "finding": "The separate existing acceptance/probes/trading-pulse-operator still directly compares top-level raw PnL/pnl_at before shared fact helpers; missing-scalar observation recovery in the browser caller does not make that separate probe recover absent scalars. This pre-existing source limitation was found by code inspection, not a new hosted failure.",
-      "disposition": "Coordinator must attach this residual to RC6 WP6.5 before chain closure; this task does not edit the undeclared probe or claim its hosted behavior repaired. Existing 233 baseline tests remain required."
+      "disposition": "Resolved in source in this same task after official one-path artifact-contract addition. The existing operator probe uses shared independent ledger facts before its consistency and ranking checks. 17 focused regressions include observed retained-valuation shape and invalid/changed-source negatives. New exact-head Claude2 review, merge, unique Dev deployment and hosted proof remain pending."
     }
   ],
   "delivery": {
     "source_repaired": true,
-    "source_tests": "273 passed in 12.64s; 40 new regressions plus 233 unchanged baseline",
+    "source_tests": "290 passed in 14.99s in provisioned checkout interpreter; 273 previous tests unchanged plus 17 operator-probe regressions.",
     "new_observed_shape_regression": true,
-    "independent_review": "handoff prepared for assigned independent Claude2 reviewer on PR 8828; no approval claimed",
+    "independent_review": "New exact-head handoff to assigned independent Claude2 on existing PR 8828 pending; historical 4f47 approval is not reused.",
     "merged": false,
     "deployed": false,
     "hosted_accepted": false,
     "business_writes_attempted": 0,
     "runtime_writers_added": 0,
-    "runtime_budget": "Existing supplementary release QA cadence, at most 200 runtimes, one in-memory projection per runtime, bounded by the existing telemetry payload. No new recurring job/emitter/runtime writer. Existing per-run evidence cap: one sanitized summary and at most two masked screenshots, total <=5 MiB; temporary browser/caller data cleaned by existing finally/close; existing release retention, daily retained growth 0. One static task evidence.json; no accumulating task runtime storage."
+    "runtime_budget": "Existing supplementary release QA cadence, at most 200 runtimes, one in-memory projection per runtime, bounded by the existing telemetry payload. No new recurring job/emitter/runtime writer. Existing per-run evidence cap: one sanitized summary and at most two masked screenshots, total <=5 MiB; temporary browser/caller data cleaned by existing finally/close; existing release retention, daily retained growth 0. One static task evidence.json; no accumulating task runtime storage. Operator probe retains existing cadence (one read-only stage check), <=200 runtimes, <=5 MiB/response, 30s/request, <=6 read attempts within 240s; adds <=200 in-memory fact projections per attempt, zero new requests/files/queues/caches/jobs. No recurring storage growth or cleanup obligation added; existing stdout receipt retention remains stage-owned."
   },
   "investigation_anchor": "1cb7205f3ca31e41078c49527ceafe440c6f1c95",
   "repair_anchor": "beac68f08",
@@ -323,5 +354,13 @@
       ],
       "resolution": "Preserve exact assertions and apply established six-decimal representation to independently recovered cash amounts."
     }
+  },
+  "prior_source_review": {
+    "head": "4f47bf75687fe6f77abe87b893df963716c7a2b4",
+    "reviewer": "Claude2",
+    "scope": "Historical approval of the original five artifacts; not approval of this continuation head.",
+    "probe_contract_added_by": "Human/Ops",
+    "probe_contract_added_at": "2026-12-12T08:43:01Z",
+    "probe_anchor": "886d3f6e2"
   }
 }
