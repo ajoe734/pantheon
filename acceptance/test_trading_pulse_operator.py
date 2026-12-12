@@ -13,6 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from acceptance.trading_pulse_facts import ledger_pnl_facts, capital_return, pnl_groups, pnl_scope
+
 PATH = Path(__file__).parent / "probes/trading-pulse-operator"
 SPEC = importlib.util.spec_from_loader("trading_pulse_probe", SourceFileLoader("trading_pulse_probe", str(PATH)))
 probe = importlib.util.module_from_spec(SPEC)
@@ -20,6 +22,146 @@ SPEC.loader.exec_module(probe)
 
 AT = "2026-11-22T12:00:00Z"
 START = "2026-11-01T00:00:00Z"
+
+
+def lineage_ledger_fixture():
+    """Narrow raw-owner shape from 07:36 amounts + 08:02 v2 identity receipt.
+
+    The field-selected receipts omit raw currency maps. Supply an explicit
+    synthetic ledger currency fact here; independent triad currency was TWD.
+    Unknown/mixed currency is tested separately, never inferred from Pulse.
+    """
+    predecessor = "id_87c85ad9b5ea0920"
+    lineage = ["id_a3df8cf03609e037", "id_364087cabf6712c2", predecessor, "binding_3"]
+    times = ["00:00:00", "00:00:00", "01:39:41", "03:44:31", "03:48:22", "06:58:11",
+             "08:16:40", "08:19:54", "12:29:30", "13:45:13", "14:24:36", "15:02:38",
+             "15:02:53", "17:22:56", "19:56:56", "23:31:53", "23:35:28", "23:36:20"]
+    observations = []
+    for i, time in enumerate(times):
+        obs = {"runtime_id": "runtime_3", "binding_id": predecessor, "as_of": f"2026-12-03T{time}Z",
+               "status": "unknown", "reason": "invalid_ledger" if i < 9 else "marks_unavailable"}
+        if i in (0, 1, 17):
+            pnl = 16455.28419624998 if i == 17 else 16957.409708749983
+            obs.update(status="known", reason=None, initial_cash=100000.0, equity=100000.0 + pnl,
+                       pnl=pnl, currency=None, fill_count=8 if i == 17 else 7,
+                       period_start_at="2026-11-10T07:01:46Z", valuation_method="fill_cash_ledger_mark_to_market")
+        observations.append(obs)
+    return {"runtime_id": "runtime_3", "binding_id": "binding_3", "tenant_id": "tenant_1",
+            "paper_account_lineage_binding_ids": lineage, "initial_cash": 100000.0,
+            "collected_at": "2026-12-12T08:02:31Z", "window": "latest", "ledger_fill_count": 8,
+            "_currency_by_symbol": {"0050.TWSE": "TWD"}, "quarter_equity_observations": observations,
+            "ledger_book": {"binding_id": "binding_3", "account_facts": {
+                "binding_lineage": lineage, "cash": 116455.28419624998, "positions": [],
+                "realized_pnl": 16614.850000000002, "total_costs": 159.56580375}}}
+
+
+def test_missing_scalar_is_recovered_from_authorized_latest_raw_valuation():
+    raw = lineage_ledger_fixture()
+    original = copy.deepcopy(raw)
+    facts = ledger_pnl_facts(raw, "binding_3")
+    account = raw["ledger_book"]["account_facts"]
+    expected = account["realized_pnl"] - account["total_costs"]
+    assert facts["pnl"] == pytest.approx(expected, abs=1e-6)
+    assert facts["pnl"] == pytest.approx(account["cash"] - raw["initial_cash"], abs=1e-6)
+    assert capital_return(facts, "paper", "binding_3") == pytest.approx(expected / 100000.0)
+    assert pnl_scope(facts, "paper", "binding_3") == (
+        "paper", "TWD", "2026-11-10T07:01:46Z", "2026-12-03T23:36:20Z", "fill_cash_ledger_mark_to_market")
+    assert raw == original and "pnl" not in raw
+    # Observation order and the fresh December 12 heartbeat do not change the
+    # December 3 economic end. An explicit fresh heartbeat is also legitimate.
+    raw["quarter_equity_observations"].reverse()
+    raw["staleness"] = {"is_stale": False, "age_seconds": 4, "threshold_seconds": 300}
+    assert ledger_pnl_facts(raw, "binding_3")["pnl_at"] == facts["pnl_at"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "no_lineage", "book_lineage_only", "foreign_binding", "wrong_runtime", "missing_runtime", "wrong_binding",
+    "unknown_latest", "invalid_latest", "later_invalid", "later_marks", "undated", "bad_start", "future_sample",
+    "no_currency", "mixed_currency", "wrong_currency", "bad_capital", "conflicting_capital", "bad_equity",
+    "bad_pnl", "bad_method", "conflicting_start", "conflicting_end", "conflicting_method", "newer_fills",
+    "simultaneous_conflict", "stale", "age_stale", "failure",
+])
+def test_unverified_observation_fallback_never_manufactures_pnl_or_scope(mutation):
+    raw = lineage_ledger_fixture()
+    obs = raw["quarter_equity_observations"][-1]
+    if mutation in {"no_lineage", "book_lineage_only"}:
+        raw.pop("paper_account_lineage_binding_ids")
+        if mutation == "no_lineage":
+            raw.pop("ledger_book")
+    elif mutation == "foreign_binding":
+        obs["binding_id"] = "foreign"
+    elif mutation == "wrong_runtime":
+        obs["runtime_id"] = "foreign"
+    elif mutation == "missing_runtime":
+        raw.pop("runtime_id")
+    elif mutation == "wrong_binding":
+        raw["binding_id"] = "foreign"
+    elif mutation == "unknown_latest":
+        obs.update(status="unknown", reason="marks_unavailable")
+    elif mutation == "invalid_latest":
+        obs.update(reason="invalid_ledger")
+    elif mutation in {"later_invalid", "later_marks"}:
+        raw["quarter_equity_observations"].append({**obs, "as_of": "2026-12-04T00:00:00Z",
+            "status": "unknown", "reason": "invalid_ledger" if mutation == "later_invalid" else "marks_unavailable"})
+    elif mutation == "undated":
+        obs["as_of"] = "unknown"
+    elif mutation == "bad_start":
+        obs["period_start_at"] = "2026-12-04T00:00:00Z"
+    elif mutation == "future_sample":
+        obs["as_of"] = "2026-12-13T00:00:00Z"
+    elif mutation == "no_currency":
+        raw.pop("_currency_by_symbol")
+    elif mutation == "mixed_currency":
+        raw["_currency_by_symbol"]["AAPL"] = "USD"
+    elif mutation == "wrong_currency":
+        obs["currency"] = "USD"
+    elif mutation == "bad_capital":
+        obs["initial_cash"] = 0
+    elif mutation == "conflicting_capital":
+        raw["initial_cash"] = 200000
+    elif mutation == "bad_equity":
+        obs["equity"] = 1
+    elif mutation == "bad_pnl":
+        obs["pnl"] = float("nan")
+    elif mutation == "bad_method":
+        obs["valuation_method"] = "net_ledger_pnl"
+    elif mutation == "conflicting_start":
+        raw["pnl_period_start_at"] = "2026-11-11T00:00:00Z"
+    elif mutation == "conflicting_end":
+        raw["pnl_at"] = "2026-12-01T00:00:00Z"
+    elif mutation == "conflicting_method":
+        raw["pnl_definition"] = "net_ledger_pnl"
+    elif mutation == "newer_fills":
+        raw["ledger_fill_count"] = 9
+    elif mutation == "simultaneous_conflict":
+        raw["quarter_equity_observations"].append({**obs, "pnl": 0, "equity": 100000})
+    elif mutation == "stale":
+        raw["staleness"] = {"is_stale": True}
+    elif mutation == "age_stale":
+        raw["staleness"] = {"age_seconds": 301, "threshold_seconds": 300}
+    elif mutation == "failure":
+        raw["_valuation_failure"] = {"code": "invalid_ledger", "at": "2026-12-04T00:00:00Z"}
+    facts = ledger_pnl_facts(raw, "binding_3")
+    assert facts.get("pnl") is None
+    assert capital_return(facts, "paper", "binding_3") is None
+    assert pnl_groups([{"raw": facts, "stage": "paper", "binding_id": "binding_3", "persona_id": "p3"}]) == []
+
+
+def test_recovered_economic_starts_remain_separate_groups_and_zero_is_not_missing():
+    raw = lineage_ledger_fixture()
+    one = ledger_pnl_facts(raw, "binding_3")
+    raw["quarter_equity_observations"][-1]["period_start_at"] = "2026-11-11T00:00:00Z"
+    two = ledger_pnl_facts(raw, "binding_3")
+    groups = pnl_groups([{"raw": r, "stage": "paper", "binding_id": "binding_3", "persona_id": p}
+                         for p, r in (("p1", one), ("p2", two))])
+    assert len(groups) == 2
+    assert all(g["covered_persona_count"] == 1 and g["eligible_persona_count"] == 2 for g in groups)
+    raw["pnl"] = 0
+    assert ledger_pnl_facts(raw, "binding_3") is raw
+    raw.pop("pnl")
+    raw["quarter_equity_observations"][-1].update(pnl=0.0, equity=100000.0)
+    zero = ledger_pnl_facts(raw, "binding_3")
+    assert zero["pnl"] == 0.0 and capital_return(zero, "paper", "binding_3") == 0.0
 
 
 def fixture():

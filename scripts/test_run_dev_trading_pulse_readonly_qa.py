@@ -319,6 +319,29 @@ def witness(tmp_path, raw):
     return json.loads(cli.calls[-1][1])["sources"]
 
 
+def test_browser_witness_recovers_missing_pnl_from_raw_lineage_and_keeps_raw_digest(tmp_path):
+    # Shared observed-shape fixture contains raw ledger facts, never Pulse DTOs.
+    from acceptance.test_trading_pulse_operator import lineage_ledger_fixture
+    raw = lineage_ledger_fixture()
+    raw.update(runtime_id="rt-1", binding_id="rb-1", tenant_id=T)
+    raw["paper_account_lineage_binding_ids"][-1] = "rb-1"
+    for obs in raw["quarter_equity_observations"]:
+        obs["runtime_id"] = "rt-1"
+    original = copy.deepcopy(raw)
+    src = witness(tmp_path, raw)
+    row = src["rows"][0]
+    expected = raw["ledger_book"]["account_facts"]["realized_pnl"] - raw["ledger_book"]["account_facts"]["total_costs"]
+    assert row["pnl"] == pytest.approx(expected, abs=1e-6)
+    assert row["return_on_capital"] == pytest.approx(expected / 100000.0)
+    assert row["pnl_currency"] == "TWD" and row["source_status"] == "available"
+    assert row["pnl_period"] == row["pnl_period_start_at"] == "2026-11-10T07:01:46Z"
+    assert row["pnl_period_end_at"] == "2026-12-03T23:36:20Z"
+    assert len(src["pnl_groups"]) == 1 and src["pnl_groups"][0]["value"] == pytest.approx(expected)
+    ledger_digest = next(p["sha256"] for p in src["provenance"] if p["source"].startswith("ledger:"))
+    assert ledger_digest == qa._digest({"rt-1": original})
+    assert raw == original and "pnl" not in raw
+
+
 @pytest.mark.parametrize("patch,state", [
     ({}, "known"),  # verified 0/452 is a measured zero
     ({"staleness": {"is_stale": True}}, "stale"),

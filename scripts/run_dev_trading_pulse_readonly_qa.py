@@ -46,7 +46,7 @@ from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance.trading_pulse_facts import (  # noqa: E402
-    capital_return, fill_rate_facts, ledger_currency, pnl_definition, pnl_groups, source_stale,
+    capital_return, fill_rate_facts, ledger_currency, ledger_pnl_facts, pnl_definition, pnl_groups, source_stale,
 )
 
 CLI_RELATIVE = "scripts/accept-persona-strategy-hosted-readonly.mjs"
@@ -320,6 +320,7 @@ class Caller:
         rows: list[dict] = []
         excluded: list[dict] = []
         ledger: dict[str, Any] = {}
+        pnl_ledger: dict[str, Any] = {}
         spec_cache: dict[str, Any] = {}
         for b, pid, stage in scoped:
             person = directory[pid]
@@ -336,6 +337,8 @@ class Caller:
                     raw.get("pnl_binding_id") not in (None, "") and raw.get("pnl_binding_id") != bid):
                 raise Unproven("telemetry_scope", "ledger telemetry is not scoped to the tested binding")
             ledger[runtime] = raw
+            raw = ledger_pnl_facts(raw, bid)
+            pnl_ledger[runtime] = raw
             meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
             symbol, missing = self._strategy_symbol(bff, b, meta, spec_cache)
             fills = raw.get("ledger_fill_count", raw.get("total_trades"))
@@ -366,7 +369,7 @@ class Caller:
         people_after, bindings_after = self._roster(bff)
         if people_after != people or bindings_after != bindings:
             raise Unproven("roster_changed_during_read", "registry roster changed while the witness was read")
-        groups = pnl_groups([{**r, "raw": ledger[r["runtime_id"]]} for r in rows])
+        groups = pnl_groups([{**r, "raw": pnl_ledger[r["runtime_id"]]} for r in rows])
         return {
             "tenant_id": tenant, "captured_at": self.now().isoformat(),
             "provenance": [
