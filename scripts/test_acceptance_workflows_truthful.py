@@ -104,3 +104,11 @@ def test_persona_day_state_probe_job_is_read_only_same_stage_state_mode():
     upload = next(s for s in job["steps"] if "upload-artifact" in str(s.get("uses")))
     assert upload["with"]["retention-days"] == 30
     assert "--lease-held" not in text and "persist-credentials" not in text
+
+
+def test_persona_day_state_job_pins_probes_to_served_revision():
+    import yaml
+    job = yaml.safe_load((WORKFLOWS / "persona-day-acceptance.yml").read_text())["jobs"]["state-probes"]
+    run = next(s for s in job["steps"] if s.get("id") == "state")
+    assert '--pin-served-source "${GITHUB_WORKSPACE}"' in run["run"]
+    assert job["timeout-minutes"] <= 60  # no new job, same budget
