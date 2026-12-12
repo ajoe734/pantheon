@@ -993,3 +993,25 @@ def test_normal_client_reads_and_verifies_the_replayed_contribution(tmp_path, mo
     assert source["idempotency_key"] == key and len(source["response_sha256"]) == 64
     with pytest.raises(ContributionBlocked):
         provider.read_completed(tenant_id="tenant-dev", request_id="mtg-missing", participant_scope="persona-chair:synthesis")
+
+
+def test_round_2_chair_prompt_requires_real_source_refs_for_new_research(tmp_path: Path) -> None:
+    prompts = {}
+    for rnd in (2, 3):
+        double = _ProviderDouble()
+        resp = _post_turn(
+            double, tmp_path, idem_key=f"src-{rnd}",
+            meeting={
+                "meeting_id": "mtg-1", "meeting_type": "MT-1", "round": rnd,
+                "prior_round_positions": [{
+                    "label": "role:chair|style:momentum#1", "role": "chair",
+                    "style": "momentum", "stance": "approve", "confidence": 0.8,
+                    "citations": ["facts:item:1"],
+                }],
+            },
+        )
+        assert resp.status_code in (200, 502), resp.text
+        prompts[rnd] = double.prompts[0] if double.prompts else ""
+    assert "source_refs" in prompts[2] and "never invent a reference" in prompts[2]
+    assert "original ticket_id and create nothing new" in prompts[2]
+    assert "never invent a reference" not in prompts[3]
