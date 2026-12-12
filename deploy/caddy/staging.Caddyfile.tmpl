@@ -6,10 +6,11 @@
 #
 # Upstream is the operator-bff service on the staging-control VM.
 __BFF_HOST__ {
-	# Edge HSTS + drop the upstream Server banner. The BFF app sets
-	# X-Content-Type-Options / X-Frame-Options / Referrer-Policy itself.
+	# Edge HSTS + strict API CSP + drop the upstream Server banner. The BFF app
+	# sets X-Content-Type-Options / X-Frame-Options / Referrer-Policy itself.
 	header {
 		Strict-Transport-Security "max-age=31536000"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
 		-Server
 	}
 	# DoS backstop: JSON-only operator API; 10MB is far above any legit body.

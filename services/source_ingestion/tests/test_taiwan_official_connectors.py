@@ -322,13 +322,13 @@ def test_taiwan_official_adapter_binds_exact_governed_twse_calendar_evidence() -
         "TPEx",
         [{"Date": "1150211", "SecuritiesCompanyCode": "3105", "Close": "118.50"}],
     )
-    future_2027 = adapter.records_from_payload(
+    future_2028 = adapter.records_from_payload(
         "tw_price_daily",
         "TWSE",
-        [{"Date": "1160105", "Code": "2330", "ClosingPrice": "970.00"}],
+        [{"Date": "1170105", "Code": "2330", "ClosingPrice": "970.00"}],
     )
     assert "calendar_evidence" not in tpex[0].metadata
-    assert "calendar_evidence" not in future_2027[0].metadata
+    assert "calendar_evidence" not in future_2028[0].metadata
 
 
 def test_taiwan_official_history_fetch_is_bounded_and_uses_prior_month(
@@ -1042,11 +1042,11 @@ def test_tdcc_and_taifex_evidence_and_search_canary_readback(tmp_path, monkeypat
     refresh_resp = search_client.post("/api/search/index/refresh", json={"triggered_by": "canary_test"})
     assert refresh_resp.status_code == 200
 
-    # Query TDCC
-    tdcc_query = search_client.post(
+    # Query TDCC (denied without entitlement, permitted with Source-defined official_reference right)
+    tdcc_denied = search_client.post(
         "/api/search/query",
         json={
-            "request_id": "req-tdcc-canary",
+            "request_id": "req-tdcc-canary-denied",
             "query": "TDCC shareholding top shareholders",
             "persona_id": "operator-workbench",
             "workspace_id": "research-workbench",
@@ -1061,13 +1061,58 @@ def test_tdcc_and_taifex_evidence_and_search_canary_readback(tmp_path, monkeypat
             "top_k": 5,
         },
     )
+    assert tdcc_denied.status_code == 200
+    assert tdcc_denied.json()["results"] == []
+    assert tdcc_denied.json()["rejected_by_reason"].get("entitlement", 0) >= 1
+
+    tdcc_query = search_client.post(
+        "/api/search/query",
+        json={
+            "request_id": "req-tdcc-canary",
+            "query": "TDCC shareholding top shareholders",
+            "persona_id": "operator-workbench",
+            "workspace_id": "research-workbench",
+            "source_types": ["market"],
+            "access_context": {
+                "persona_id": "operator-workbench",
+                "workspace_id": "research-workbench",
+                "environment": "paper",
+                "access_scopes": ["research"],
+                "license_scopes": ["official_reference"],
+                "entitlements": ["official_reference"],
+            },
+            "top_k": 5,
+        },
+    )
     assert tdcc_query.status_code == 200
     tdcc_res = tdcc_query.json()
     assert tdcc_res["index_adapter"]["adapter_state"] == "durable"
     assert len(tdcc_res["results"]) >= 1
     assert any("2330" in str(r.get("citations", [])) or "TDCC" in str(r.get("citations", [])) for r in tdcc_res["results"])
 
-    # Query TAIFEX
+    # Query TAIFEX (denied without entitlement, permitted with Source-defined official_reference right)
+    taifex_denied = search_client.post(
+        "/api/search/query",
+        json={
+            "request_id": "req-taifex-canary-denied",
+            "query": "TAIFEX foreign investors open interest",
+            "persona_id": "operator-workbench",
+            "workspace_id": "research-workbench",
+            "source_types": ["market"],
+            "access_context": {
+                "persona_id": "operator-workbench",
+                "workspace_id": "research-workbench",
+                "environment": "paper",
+                "access_scopes": ["research"],
+                "license_scopes": ["official_reference"],
+            },
+            "top_k": 5,
+        },
+    )
+    assert taifex_denied.status_code == 200
+    assert taifex_denied.json()["results"] == []
+    assert taifex_denied.json()["rejected_by_reason"].get("entitlement", 0) >= 1
+
     taifex_query = search_client.post(
         "/api/search/query",
         json={
@@ -1082,6 +1127,7 @@ def test_tdcc_and_taifex_evidence_and_search_canary_readback(tmp_path, monkeypat
                 "environment": "paper",
                 "access_scopes": ["research"],
                 "license_scopes": ["official_reference"],
+                "entitlements": ["official_reference"],
             },
             "top_k": 5,
         },
@@ -1417,6 +1463,182 @@ def test_bounded_official_refresh_fails_before_fetch_when_budget_cannot_hold_pri
     assert "2330.TWSE,2317.TWSE,0050.TWSE" in message
     assert "required=6" in message
     assert "allowed=5" in message
+
+
+def _two_venue_cash_request(venues, *, tpex_codes=("3105",), max_records=100):
+    request = _incident_20261102_request(max_records)
+    request["venues"] = list(venues)
+    request["payloads"]["TPEx"] = [
+        {**TPEX_PRICE_PAYLOAD[0], "Date": "1150623", "SecuritiesCompanyCode": code}
+        for code in tpex_codes
+    ]
+    return request
+
+
+def _execute_cash_request(request):
+    return execute_provider_owned_adapter(
+        connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+        fetch={
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": request,
+            "max_records": request["max_records"],
+        },
+        trace_id="trace-two-venue-cash",
+    )
+
+
+@pytest.fixture
+def cash_priorities(monkeypatch):
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,2317.TWSE,0050.TWSE")
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+
+    def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("cash replay must use supplied payloads only")
+
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_payload", forbidden_fetch)
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_price_history_records", forbidden_fetch)
+
+
+@pytest.mark.parametrize("venues", [("TWSE", "TPEx"), ("TPEx", "TWSE")])
+@pytest.mark.parametrize("history_days", [40, 32])
+def test_bounded_cash_preserves_scarce_second_venue_and_priority_history(cash_priorities, venues, history_days):
+    request = _two_venue_cash_request(venues)
+    request["history_trading_days"] = history_days
+    records = _execute_cash_request(request)
+    assert len(records) == 100
+    assert {r.metadata["venue"] for r in records} == {"TWSE", "TPEx"}
+    assert sum(r.metadata["symbol_canonical"] == "3105.TPEX" for r in records) == 1
+    for symbol in ("2330.TWSE", "2317.TWSE", "0050.TWSE"):
+        times = [r.metadata["event_time"] for r in records if r.metadata["symbol_canonical"] == symbol]
+        assert len(times) == min(history_days, 33)
+        assert times == sorted(set(times))
+        assert times[-1] == "2026-06-23"
+    for record in records:
+        row = record.metadata["normalized_row"]
+        assert record.source_id.startswith(f"tw-official:tw_price_daily:{row['venue']}:")
+        assert row["date"] == record.metadata["event_time"]
+
+
+@pytest.mark.parametrize("venues", [("TWSE", "TPEx"), ("TPEx", "TWSE")])
+def test_bounded_cash_exact_requested_rows_reconcile_provisional_closes(cash_priorities, tmp_path, venues):
+    from services.source_ingestion.tests.test_tw_close_reconcile import (
+        DAILY_QUOTES_URL, MI_INDEX_URL, _collector_records, _row,
+    )
+
+    # The three TPEx symbols are the original hosted pending readback, behind
+    # >100 unrelated daily rows. They must survive both the per-venue and shared
+    # limits; selecting an arbitrary TPEx ticker would not reconcile them.
+    desired = ("4563.TPEX", "6488.TPEX", "8069.TPEX")
+    tracked = ("2330.TWSE", "2317.TWSE", "0050.TWSE", *desired)
+    request = _two_venue_cash_request(venues, tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"))
+    request["symbols"] = ["4563.TWO", "6488.TPEX", "8069.TWO"]
+    store = LatestMarketSnapshotStore(tmp_path / "latest-market-snapshots.jsonl")
+    for symbol in tracked:
+        venue = symbol.rsplit(".", 1)[1]
+        provisional = _collector_records(
+            tmp_path,
+            [{**_row("2026-06-23", 999.0, url=MI_INDEX_URL if venue == "TWSE" else DAILY_QUOTES_URL),
+              "symbol": symbol.rsplit(".", 1)[0], "exchange": venue}],
+            source_id=f"collector-tw-{'twse' if venue == 'TWSE' else 'tpex'}-price-history",
+        )
+        store.append_normalized_records(provisional, ingest_run_id=f"collector-{symbol}", observed_at="2026-06-23T07:00:00Z")
+        assert store.get(symbol).closes[-1] == 999.0
+        assert store.get(symbol).lineage["collector_close"]
+
+    records = _execute_cash_request(request)
+    assert len(records) == 100
+    assert set(desired) <= {r.metadata["symbol_canonical"] for r in records}
+    for symbol in tracked[:3]:
+        times = [r.metadata["event_time"] for r in records if r.metadata["symbol_canonical"] == symbol]
+        assert len(times) == 32 and times[-1] == "2026-06-23"
+        assert times == sorted(set(times))
+    store.append_normalized_records(records, ingest_run_id="next-morning-official", observed_at="2026-06-24T01:00:00Z")
+    # Reopen the actual snapshot journal owner, including the retained comparison.
+    reloaded = LatestMarketSnapshotStore(store.path)
+    for symbol in tracked:
+        snap = reloaded.get(symbol)
+        assert snap.closes[-1] == (118.5 if symbol in desired else 11.23)
+        assert not snap.lineage.get("collector_close")
+        comparison = snap.to_public_dict()["close_reconciliation"]
+        assert comparison["compared"] == comparison["mismatched"] == 1
+        mismatch = comparison["mismatches"][0]
+        assert mismatch["trade_date"] == "2026-06-23" and mismatch["kept"] == "official"
+        assert mismatch["collector_source_id"] == f"collector-tw-{'tpex' if symbol in desired else 'twse'}-price-history"
+        assert len(mismatch["bundle_sha256"]) == 64
+
+
+def test_bounded_cash_missing_venue_does_not_reconcile_or_claim_coverage(cash_priorities, tmp_path):
+    from services.source_ingestion.tests.test_tw_close_reconcile import DAILY_QUOTES_URL, _collector_records, _row
+
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=())
+    store = LatestMarketSnapshotStore(tmp_path / "latest-market-snapshots.jsonl")
+    provisional = _collector_records(
+        tmp_path, [{**_row("2026-06-23", 999.0, url=DAILY_QUOTES_URL), "symbol": "6488", "exchange": "TPEX"}],
+        source_id="collector-tw-tpex-price-history",
+    )
+    store.append_normalized_records(provisional, ingest_run_id="collector", observed_at="2026-06-23T07:00:00Z")
+    records = _execute_cash_request(request)
+    assert len(records) == 100 and {r.metadata["venue"] for r in records} == {"TWSE"}
+    store.append_normalized_records(records, ingest_run_id="official", observed_at="2026-06-24T01:00:00Z")
+    snap = LatestMarketSnapshotStore(store.path).get("6488.TPEX")
+    assert snap.closes[-1] == 999.0 and snap.lineage["collector_close"]
+    assert not snap.close_reconciliation
+    request["symbols"] = ["6488.TPEX"]
+    with pytest.raises(SourceEvidenceError, match="requested Taiwan daily symbols: 6488.TPEX"):
+        _execute_cash_request(request)
+
+
+@pytest.mark.parametrize("cap,desired", [(6, []), (8, ["4563.TPEX", "6488.TPEX", "8069.TPEX"])])
+def test_bounded_cash_insufficient_budget_is_explicit(cash_priorities, cap, desired):
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=("4563", "6488", "8069"), max_records=cap)
+    request["symbols"] = desired
+    with pytest.raises(SourceEvidenceError, match="cannot hold priority history and daily venue coverage"):
+        _execute_cash_request(request)
+
+
+def test_bounded_cash_requested_row_must_pass_existing_listing_filter(cash_priorities):
+    from services.source_ingestion.security_listing import ListingFilter
+
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=("4563", "6488"))
+    request["listing_filter"] = ListingFilter(listed=frozenset({"2330", "2317", "0050", "4563"}), listing_date="2026-06-23")
+    request["symbols"] = ["6488.TPEX"]
+    with pytest.raises(SourceEvidenceError, match="requested Taiwan daily symbols: 6488.TPEX"):
+        _execute_cash_request(request)
+
+
+def test_bounded_cash_no_priorities_still_preserves_two_venues(monkeypatch):
+    monkeypatch.delenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", raising=False)
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+    for venues in (("TWSE", "TPEx"), ("TPEx", "TWSE")):
+        records = _execute_cash_request(_two_venue_cash_request(venues, max_records=2))
+        assert len(records) == 2 and {r.metadata["venue"] for r in records} == {"TWSE", "TPEx"}
+        with pytest.raises(SourceEvidenceError, match="daily venue coverage"):
+            _execute_cash_request(_two_venue_cash_request(venues, max_records=1))
+
+
+@pytest.mark.parametrize("venues", [("TWSE", "TPEx"), ("TPEx", "TWSE")])
+def test_bounded_cash_under_cap_keeps_existing_history_and_daily_order(cash_priorities, venues):
+    request = _two_venue_cash_request(venues, max_records=500)
+    records = _execute_cash_request(request)
+    # Existing adapter limit: 100 daily rows per venue, including three priorities;
+    # 40 closes per priority replace those three daily rows without any truncation.
+    assert len(records) == 218
+    for index, symbol in enumerate(("2330.TWSE", "2317.TWSE", "0050.TWSE")):
+        history = records[index * 40:(index + 1) * 40]
+        assert {r.metadata["symbol_canonical"] for r in history} == {symbol}
+        times = [r.metadata["event_time"] for r in history]
+        assert times == sorted(set(times)) and times[-1] == "2026-06-23"
+    residual = records[120:]
+    assert residual[0].metadata["venue"] == venues[0]
+    assert residual[-1].metadata["venue"] == venues[-1]
+
+
+def test_bounded_cash_missing_active_symbol_stays_explicit(cash_priorities):
+    request = _two_venue_cash_request(("TWSE", "TPEx"))
+    request["payloads"]["TWSE"] = request["payloads"]["TWSE"][1:]
+    with pytest.raises(SourceEvidenceError, match="active Taiwan paper symbols: 2330.TWSE"):
+        _execute_cash_request(request)
 
 
 def test_taiwan_official_adapter_binds_emergency_closure_v2_for_oct22_price() -> None:
@@ -2393,7 +2615,7 @@ def test_recorded_chip_profiles_dispatch_existing_adapters_and_store_raw_values(
     monkeypatch.delenv('SOURCE_INGEST_TW_HISTORY_SYMBOLS', raising=False)
     writer = MarketDataStorageWriter(tmp_path / 'market')
     # FinMind fundamentals are symbol-keyed and covered by test_finmind_fundamentals.py.
-    chip_profiles = {k: v for k, v in TW_CHIP_REFRESH_PROFILES.items() if v['base'] != 'tw-finmind-fundamentals'}
+    chip_profiles = {k: v for k, v in TW_CHIP_REFRESH_PROFILES.items() if v['base'] != 'tw-finmind-fundamentals' and not v.get('company_profile')}
     for index, (cid, profile) in enumerate(chip_profiles.items()):
         adapter = chip_profile_provider(cid)
         fetch = dict(adapter.fetch_config())
@@ -2553,3 +2775,474 @@ def test_adapter_listing_filter_skips_unlisted_and_counts_and_rollback_restores(
     assert len(off.records_from_payload("tw_price_daily", "TWSE", payload, trace_id="t")) == 3
     # other datasets are never filtered by the price listing rule
     assert TaiwanOfficialMarketDatasetAdapter(max_records=10).records_from_payload("tw_price_daily", "TWSE", payload, trace_id="t")
+
+
+def test_bounded_cash_job_parameters_preserve_row_dates_and_leave_older_row_pending(
+    cash_priorities, tmp_path
+) -> None:
+    """TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204: run_date in job_parameters never stamps as_of_date."""
+    from services.source_ingestion.market_data_storage import _date_for_record
+    from services.source_ingestion.tests.test_tw_close_reconcile import DAILY_QUOTES_URL, _collector_records, _row
+
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"))
+    # Simulate 8069.TPEX returning only an older official session (2026-06-22) while 4563 & 6488 return 2026-06-23.
+    for row in request["payloads"]["TPEx"]:
+        if row["SecuritiesCompanyCode"] == "8069":
+            row["Date"] = "1150622"
+
+    job_parameters = {
+        "schema_version": "active_universe_ingest_job.v1",
+        "connector_id": "tw-twse-tpex-official-market",
+        "dataset": "tw_price_daily",
+        "run_date": "2026-06-23",
+        "symbols": ["4563.TPEX", "6488.TPEX", "8069.TPEX"],
+    }
+    records = execute_provider_owned_adapter(
+        connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+        fetch={
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": request,
+            "max_records": 100,
+        },
+        job_parameters=job_parameters,
+        trace_id="trace-pending-cash-job-params",
+    )
+    assert len(records) == 100
+    for rec in records:
+        row_date = str(rec.metadata["normalized_row"]["date"])
+        assert "as_of_date" not in rec.metadata
+        assert _date_for_record(rec) == row_date
+        assert rec.metadata["ingest_job"]["run_date"] == "2026-06-23"
+
+    older_8069 = next(r for r in records if r.metadata["symbol_canonical"] == "8069.TPEX")
+    assert older_8069.metadata["normalized_row"]["date"] == "2026-06-22"
+    assert older_8069.metadata["event_time"] == "2026-06-22"
+
+    # Persist into snapshot store holding provisional 2026-06-23 closes for all 3 TPEx symbols:
+    # 4563 & 6488 reconcile to official; 8069 keeps its 2026-06-23 collector close truthfully pending.
+    store = LatestMarketSnapshotStore(tmp_path / "snapshots.jsonl")
+    for sym in ("4563.TPEX", "6488.TPEX", "8069.TPEX"):
+        code = sym.rsplit(".", 1)[0]
+        store.append_normalized_records(
+            _collector_records(
+                tmp_path,
+                [{**_row("2026-06-23", 999.0, url=DAILY_QUOTES_URL), "symbol": code, "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id=f"collector-{code}",
+            observed_at="2026-06-23T07:00:00Z",
+        )
+    store.append_normalized_records(records, ingest_run_id="official-bound", observed_at="2026-06-24T01:00:00Z")
+    reloaded = LatestMarketSnapshotStore(store.path)
+    for reconciled_sym in ("4563.TPEX", "6488.TPEX"):
+        snap = reloaded.get(reconciled_sym)
+        assert snap.closes[-1] == 118.5
+        assert not snap.lineage.get("collector_close")
+        comp = snap.to_public_dict()["close_reconciliation"]
+        assert comp["compared"] == 1 and comp["mismatched"] == 1 and comp["mismatches"][0]["kept"] == "official"
+    pending_snap = reloaded.get("8069.TPEX")
+    assert any(entry.get("trade_date") == "2026-06-23" for entry in (pending_snap.lineage.get("collector_close") or []))
+    assert pending_snap.closes[-1] == 999.0
+
+
+def test_bounded_cash_job_parameters_suspended_pending_symbol_raises_typed_error(cash_priorities) -> None:
+    """A suspended/unavailable requested pending symbol fails with typed SourceEvidenceError."""
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"))
+    for row in request["payloads"]["TPEx"]:
+        if row["SecuritiesCompanyCode"] == "8069":
+            row["Close"] = "---"
+
+    with pytest.raises(SourceEvidenceError, match="requested Taiwan daily symbols: 8069.TPEX"):
+        execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch={
+                "adapter": "TaiwanOfficialMarketDatasetAdapter",
+                "adapter_config": {"max_records": 100},
+                "request": request,
+                "max_records": 100,
+            },
+            job_parameters={
+                "connector_id": "tw-twse-tpex-official-market",
+                "dataset": "tw_price_daily",
+                "run_date": "2026-06-23",
+                "symbols": ["4563.TPEX", "6488.TPEX", "8069.TPEX"],
+            },
+            trace_id="trace-suspended-pending",
+        )
+
+
+def test_governed_calendar_2027_is_twse_only_and_tpex_is_not_relabelled() -> None:
+    from services.source_ingestion.connectors.taiwan_official import (
+        governed_taiwan_calendar_evidence,
+        governed_taiwan_calendar_last_date,
+    )
+
+    assert governed_taiwan_calendar_last_date() == "2027-12-31"
+    for venue in ("TPEx", "TPEX"):
+        assert governed_taiwan_calendar_evidence(venue=venue, trade_date="2026-12-31") is None
+        assert governed_taiwan_calendar_evidence(venue=venue, trade_date="2027-06-09") is None
+    boundary = governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-12-31")
+    assert boundary["coverage_end"] >= "2027-01-04" and "2027-01-01" in boundary["holidays"]
+    assert "2027-01-04" in boundary["trading_days"]
+    assert "2027-06-09" in governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2027-06-09")["holidays"]
+
+
+import json
+from datetime import date, timezone
+from pathlib import Path
+
+
+# --- TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210 ------------------------------------------------------------
+_IND_TWSE = "tw-official-twse-industry-classification"
+_IND_TPEX = "tw-official-tpex-industry-classification"
+
+
+def _industry_payload(venue, count, *, report="1151209", code_for=lambda i: f"{(i % 31) + 1:02d}", extra=()):
+    """Hosted-shaped provider response: TWSE 33 fields / TPEx 32 fields per company, ~1.2 KB each."""
+    rows = []
+    for i in range(count):
+        if venue == "TWSE":
+            row = {"出表日期": report, "公司代號": f"{1101 + i}" if i else "2330", "公司名稱": f"公司{i}",
+                   "公司簡稱": f"S{i}", "產業別": code_for(i)}
+            row.update({f"欄位{n}": "x" * 30 for n in range(28)})
+        else:
+            row = {"Date": report, "SecuritiesCompanyCode": f"{3000 + i}" if i else "6488", "CompanyName": f"櫃買{i}",
+                   "CompanyAbbreviation": f"T{i}", "SecuritiesIndustryCode": code_for(i)}
+            row.update({f"Field{n}": "x" * 30 for n in range(27)})
+        rows.append(row)
+    for n, bad in enumerate(extra):
+        key = ("公司代號", "產業別") if venue == "TWSE" else ("SecuritiesCompanyCode", "SecuritiesIndustryCode")
+        rows.append({"出表日期" if venue == "TWSE" else "Date": report, key[0]: f"9{n:03d}", key[1]: bad})
+    return rows
+
+
+class _Clock:
+    """Fixed observation clock for normalize_industry_classification_rows (it reads tw.datetime.now)."""
+
+    def __init__(self, tw, monkeypatch):
+        from datetime import datetime
+        self.value = datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc)
+        clock = self
+
+        class Fixed(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.value.astimezone(tz) if tz else clock.value
+
+        monkeypatch.setattr(tw, "datetime", Fixed)
+        monkeypatch.setattr(tw, "_utc_now", lambda: clock.value.isoformat().replace("+00:00", "Z"))
+
+
+def _industry_run(cid, payload, writer, run_id, *, max_records=None):
+    from types import SimpleNamespace
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
+
+    adapter = chip_profile_provider(cid)
+    fetch = dict(adapter.fetch_config())
+    fetch["request"] = {**fetch["request"], "dataset": "tw_industry_classification",
+                        "venues": TW_CHIP_REFRESH_PROFILES[cid]["venues"], "payload": payload}
+    records = execute_provider_owned_adapter(connector=adapter.connector(), fetch=fetch, trace_id=run_id)
+    manifest = writer.write_run(result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=run_id)),
+                                connector=adapter.connector())
+    return records, manifest
+
+
+def _tree(root):
+    return sorted(p for p in Path(root).rglob("*") if p.is_file())
+
+
+def test_industry_profiles_are_whole_market_company_profiles_in_the_existing_chip_path():
+    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES, get_connector_definition
+    from services.source_ingestion.chip_publication_schedule import (
+        CHIP_PUBLICATION_SCHEDULES, COMPANY_PROFILE_CONNECTORS, FULL_MARKET_CHIP_CONNECTORS)
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+
+    assert COMPANY_PROFILE_CONNECTORS == {_IND_TWSE, _IND_TPEX}
+    assert not COMPANY_PROFILE_CONNECTORS & set(CHIP_PUBLICATION_SCHEDULES)       # no publication schedule
+    assert not COMPANY_PROFILE_CONNECTORS & FULL_MARKET_CHIP_CONNECTORS           # not a trading session
+    for cid, venue in ((_IND_TWSE, "TWSE"), (_IND_TPEX, "TPEx")):
+        profile = TW_CHIP_REFRESH_PROFILES[cid]
+        assert (profile["base"], profile["dataset"], profile["venues"]) == (
+            "tw-twse-tpex-official-market", "tw_industry_classification", [venue])
+        assert profile["max_records"] == 3000
+        assert get_connector_definition(cid).default_limits["max_records"] == 3000
+        assert chip_profile_provider(cid).fetch_config()["max_records"] == 3000
+
+
+@pytest.mark.parametrize("cid,venue,count", [(_IND_TWSE, "TWSE", 1098), (_IND_TPEX, "TPEx", 900)])
+def test_whole_market_is_stored_in_one_run_and_invalid_codes_are_counted_not_stored(tmp_path, monkeypatch, cid, venue, count):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    _Clock(tw, monkeypatch)
+    payload = _industry_payload(venue, count, extra=("", "00", "A1", "123"))
+    records, manifest = _industry_run(cid, payload, MarketDataStorageWriter(tmp_path), "run-1")
+    assert len(records) == count                                    # every valid company, none cut at 500
+    assert {r.metadata["provider_row_count"] for r in records} == {count + 4}
+    assert {r.metadata["rejected_invalid_industry_code_count"] for r in records} == {4}
+    assert {r.metadata["provider_listed_count"] for r in records} == {count}
+    assert manifest.to_dict()["summary"]["normalized_row_count"] == count
+    stored = [json.loads(l) for ref in manifest.normalized_refs for l in Path(ref["uri"]).read_text().splitlines()]
+    assert len(stored) == count and not any(s["metadata"]["symbol"].startswith("9") for s in stored)
+    # only what the readers need plus provenance is kept (33 provider fields are not stored)
+    row = stored[0]["metadata"]["normalized_row"]
+    assert "raw_row" not in row and not any(k.startswith(("欄位", "Field")) for k in json.dumps(stored[0], ensure_ascii=False).split('"'))
+    assert row["source_dataset"] and row["api_endpoint"] and row["observed_at"]
+
+
+def test_response_larger_than_the_profile_budget_fails_instead_of_being_cut(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    _Clock(tw, monkeypatch)
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        _industry_run(_IND_TWSE, _industry_payload("TWSE", 3001), MarketDataStorageWriter(tmp_path), "run-big")
+    assert not _tree(tmp_path)                                       # nothing stored from a failed run
+    records, _ = _industry_run(_IND_TWSE, _industry_payload("TWSE", 3000), MarketDataStorageWriter(tmp_path), "run-3000")
+    assert len(records) == 3000
+
+
+def test_unchanged_classification_writes_no_new_file_and_a_change_stores_the_complete_list(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    _, first = _industry_run(_IND_TWSE, _industry_payload("TWSE", 1098), writer, "d1")
+    files_after_first = _tree(tmp_path)
+    assert len(files_after_first) == 2 and first.normalized_refs[0]["date"] == "2026-12-10"   # raw + normalized
+    # next days: the report date and the observation time change, the codes do not -> no new data file
+    for day in range(11, 25):
+        clock.value = clock.value.replace(day=day)
+        _, manifest = _industry_run(_IND_TWSE, _industry_payload("TWSE", 1098, report=f"11512{day:02d}"), writer, f"d{day}")
+        assert manifest.normalized_refs == () and manifest.raw_refs == ()
+        assert manifest.to_dict()["summary"]["unchanged_company_profile_venues"] == ["TWSE"]
+    assert _tree(tmp_path) == files_after_first
+    # one company changes -> the whole TWSE list is stored under the new observation time
+    clock.value = clock.value.replace(day=25)
+    changed = _industry_payload("TWSE", 1098, report="1151225", code_for=lambda i: "17" if i == 5 else f"{(i % 31) + 1:02d}")
+    _, manifest = _industry_run(_IND_TWSE, changed, writer, "d25")
+    assert manifest.normalized_refs[0]["date"] == "2026-12-25" and manifest.normalized_refs[0]["row_count"] == 1098
+    # a different venue is judged independently: TPEx has nothing stored yet -> stored
+    _, tpex = _industry_run(_IND_TPEX, _industry_payload("TPEx", 900), writer, "t1")
+    assert tpex.normalized_refs[0]["row_count"] == 900
+
+
+def test_point_in_time_and_readers_on_a_hosted_shaped_store_after_30_days(tmp_path, monkeypatch):
+    """Criteria 5 and 6: nothing before the first observation, the old code before a change, 2330=24 and a TPEx
+    company from the stored form through both readers, unchanged after 30 days without any change."""
+    from services.execution.lean_runtime.instrument_candidates import read_industry_classifications
+    from services.registry.sector_features import classification_at
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.feature_catalogue import observations_from_row
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter, normalized_dataset_base
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    for cid, venue, count in ((_IND_TWSE, "TWSE", 1098), (_IND_TPEX, "TPEx", 900)):
+        _industry_run(cid, _industry_payload(venue, count, code_for=lambda i: "24" if i == 0 else f"{(i % 20) + 1:02d}"),
+                      writer, f"first-{venue}")
+    first_observed = "2026-12-10T02:00:00Z"
+    for day in range(11, 41):                                         # 30 days, no change
+        clock.value = clock.value.replace(month=12 if day <= 31 else 1, day=day if day <= 31 else day - 31,
+                                          year=2026 if day <= 31 else 2027)
+        for cid, venue, count in ((_IND_TWSE, "TWSE", 1098), (_IND_TPEX, "TPEx", 900)):
+            _industry_run(cid, _industry_payload(venue, count, code_for=lambda i: "24" if i == 0 else f"{(i % 20) + 1:02d}"),
+                          writer, f"d{day}-{venue}")
+    assert len(_tree(tmp_path)) == 4                                  # 2 venues x (raw + normalized), once
+    got = read_industry_classifications(tmp_path)
+    assert got["2330"] == "24" and got["6488"] == "24" and len(got) == 1098 + 900
+    assert read_industry_classifications(tmp_path, underlying="2330") == {"2330": "24"}
+    assert read_industry_classifications(tmp_path, as_of_trading_day="2026-12-09") is None   # nothing before the first observation
+    assert normalized_dataset_base(tmp_path, "tw_industry_classification").is_dir()
+    observations = []
+    for path in normalized_dataset_base(tmp_path, "tw_industry_classification").rglob("*.jsonl"):
+        for line in path.read_text().splitlines():
+            observations.extend(observations_from_row("tw_industry_classification", json.loads(line)["metadata"]["normalized_row"]))
+    classified = classification_at(observations, decision_time="2027-01-10")
+    assert classified["2330.TWSE"]["value"] == 24 and classified["6488.TPEX"]["value"] == 24
+    assert not classification_at(observations, decision_time="2026-12-09")
+    assert not classification_at(observations, decision_time="2026-12-10T01:59:59Z")
+    assert first_observed  # observation time is the fetch time, not a backfill
+
+
+def test_point_in_time_read_before_a_change_still_returns_the_old_code(tmp_path, monkeypatch):
+    from services.execution.lean_runtime.instrument_candidates import read_industry_classifications
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    _industry_run(_IND_TWSE, _industry_payload("TWSE", 50, code_for=lambda i: "24" if i == 0 else "01"), writer, "a")
+    clock.value = clock.value.replace(day=20)
+    _industry_run(_IND_TWSE, _industry_payload("TWSE", 50, code_for=lambda i: "25" if i == 0 else "01"), writer, "b")
+    assert read_industry_classifications(tmp_path, underlying="2330") == {"2330": "25"}
+    assert read_industry_classifications(tmp_path, underlying="2330", as_of_trading_day="2026-12-19") == {"2330": "24"}
+    assert read_industry_classifications(tmp_path, underlying="2330", as_of_trading_day="2026-12-20") == {"2330": "25"}
+
+
+def test_stored_history_is_capped_per_venue_and_cleaned_with_its_raw_file(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import INDUSTRY_RETAINED_LISTS_PER_VENUE, MarketDataStorageWriter
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    changes = INDUSTRY_RETAINED_LISTS_PER_VENUE + 3
+    for n in range(changes):                                          # one change per day, every day
+        clock.value = clock.value.replace(year=2026 + (n // 300), month=1 + (n % 300) // 28, day=1 + (n % 28))
+        _industry_run(_IND_TWSE, _industry_payload("TWSE", 20, code_for=lambda i, n=n: f"{(n % 90) + 1:02d}" if i == 3 else "01"),
+                      writer, f"r{n}")
+    normalized = [p for p in _tree(tmp_path) if "normalized" in p.parts]
+    raw = [p for p in _tree(tmp_path) if "raw" in p.parts]
+    assert len(normalized) == len(raw) == INDUSTRY_RETAINED_LISTS_PER_VENUE
+    assert all(f"r{n}.jsonl" not in {p.name for p in normalized} for n in range(3))   # the oldest three are gone
+
+
+# --- PAPER-RISK-INDUSTRY-LATEST-LIST-20261210: the reader takes the newest stored list of EACH venue -------------------
+_SHAPE = {"TWSE": (_IND_TWSE, 1098, "2330"), "TPEx": (_IND_TPEX, 900, "6488")}
+
+
+def _code(venue, n=0):
+    """Code of one company for change number ``n`` (0 = the first list): 2330 and 6488 are 24, one other company moves."""
+    return lambda i: "24" if i == 0 else (f"{n + 10:02d}" if i == 5 and n else f"{(i % 20) + 1:02d}")
+
+
+def _store(writer, clock, venue, *, n=0, at=None, drop=()):
+    cid, count, _ = _SHAPE[venue]
+    if at is not None:
+        clock.value = at
+    payload = _industry_payload(venue, count, code_for=_code(venue, n))
+    key = "公司代號" if venue == "TWSE" else "SecuritiesCompanyCode"
+    payload = [row for row in payload if row[key] not in drop]
+    return _industry_run(cid, payload, writer, f"{venue}-{n}-{clock.value.isoformat()}")[1]
+
+
+def _both_stored_on_the_first_day(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    _store(writer, clock, "TWSE")
+    _store(writer, clock, "TPEx")
+    return clock, writer
+
+
+@pytest.mark.parametrize("changing,steady,steady_symbol", [("TPEx", "TWSE", "2330"), ("TWSE", "TPEx", "6488")])
+def test_a_venue_that_did_not_change_is_still_read_after_the_other_changed_on_ten_later_days(
+    tmp_path, monkeypatch, changing, steady, steady_symbol
+):
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    for n in range(1, 11):                                   # ten more days, each a new complete list of one venue
+        _store(writer, clock, changing, n=n, at=clock.value.replace(day=10 + n))
+    got = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
+    assert got[steady_symbol] == "24" and got["2330"] == "24" and got["6488"] == "24"
+    assert len(got) == 1098 + 900
+    # 90 days without any write: nothing about the lists changes, the newest list of each venue is still the answer
+    assert read_industry_classifications(tmp_path, underlying=steady_symbol, as_of_trading_day="2027-03-20") == {steady_symbol: "24"}
+    assert len(read_industry_classifications(tmp_path, as_of_trading_day="2027-03-20")) == 1098 + 900
+
+
+def test_after_90_days_without_a_write_both_venues_are_read(tmp_path, monkeypatch):
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+
+    clear_market_fact_cache()
+    _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    got = read_industry_classifications(tmp_path, as_of_trading_day="2027-03-10")
+    assert (got["2330"], got["6488"], len(got)) == ("24", "24", 1098 + 900)
+
+
+def test_a_reclassification_is_seen_from_its_day_and_a_removed_company_is_gone(tmp_path, monkeypatch):
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    _store(writer, clock, "TWSE", n=1, at=clock.value.replace(day=20), drop=("1110",))   # 1106 moves, 1110 delisted
+    before = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-19")
+    after = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
+    assert "1110" in before and "1110" not in after
+    old = _industry_payload("TWSE", 1098, code_for=_code("TWSE", 0))[5]["公司代號"]
+    assert (before[old], after[old]) == ("06", "11")
+    assert before["6488"] == after["6488"] == "24" and len(after) == len(before) - 1
+
+
+def test_a_list_observed_late_utc_belongs_to_the_next_taipei_day(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)          # observed 2026-12-10T02:00Z
+    late = datetime(2026, 12, 10, 22, 30, tzinfo=timezone.utc)                    # 2026-12-11 06:30 in Taipei
+    _store(writer, clock, "TWSE", n=1, at=late)
+    stored = sorted(p.parent.name for p in Path(tmp_path).rglob("*.jsonl") if "normalized" in p.parts)
+    assert stored.count("date=2026-12-10") == 3                                   # partition = UTC date of the observation
+    old = _industry_payload("TWSE", 1098)[5]["公司代號"]
+    assert read_industry_classifications(tmp_path, underlying=old, as_of_trading_day="2026-12-10") == {old: "06"}
+    assert read_industry_classifications(tmp_path, underlying=old, as_of_trading_day="2026-12-11") == {old: "11"}
+
+
+def test_one_venue_missing_still_returns_the_other_and_warns_once_neither_is_none(tmp_path, monkeypatch, caplog):
+    import logging
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+    from services.source_ingestion.connectors import taiwan_official as tw
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    clear_market_fact_cache()
+    assert read_industry_classifications(tmp_path, as_of_trading_day="2026-12-10") is None
+    clock = _Clock(tw, monkeypatch)
+    writer = MarketDataStorageWriter(tmp_path)
+    _store(writer, clock, "TWSE")
+    with caplog.at_level(logging.WARNING):
+        got = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-10")
+    assert len(got) == 1098 and got["2330"] == "24"
+    warned = [r.getMessage() for r in caplog.records if "no readable industry classification list" in r.getMessage()]
+    assert len(warned) == 1 and "TPEx" in warned[0] and "TWSE" not in warned[0]
+    assert read_industry_classifications(tmp_path, as_of_trading_day="2026-12-09") is None   # before the first observation
+
+
+def test_an_unreadable_file_is_logged_with_its_error_class_and_the_result_is_not_cached(tmp_path, monkeypatch, caplog):
+    import logging
+    from services.execution.lean_runtime.instrument_candidates import (
+        clear_market_fact_cache, market_fact_cache_stats, read_industry_classifications)
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    _store(writer, clock, "TWSE", n=1, at=clock.value.replace(day=12))
+    newest = max((p for p in Path(tmp_path).rglob("*.jsonl") if "normalized" in p.parts), key=lambda p: p.parent.name)
+    newest.write_text('{"metadata": {"normalized_row": {"venue": "TWSE"\n', encoding="utf-8")   # cut in the middle of a row
+    with caplog.at_level(logging.WARNING):
+        got = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
+    assert got["2330"] == "24" and got["6488"] == "24"            # the older complete TWSE list answers
+    assert any("JSONDecodeError" in r.getMessage() and newest.name in r.getMessage() for r in caplog.records)
+    assert market_fact_cache_stats()["entries"] == 0               # not kept: the next call reads again
+    newest.unlink()
+    assert len(read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")) == 1098 + 900
+    assert market_fact_cache_stats()["entries"] == 1
+
+
+def test_the_stored_two_digit_text_is_returned_and_the_newest_list_is_the_only_file_opened(tmp_path, monkeypatch):
+    from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache, read_industry_classifications
+    from services.source_ingestion.market_data_storage import latest_stored_industry_codes
+
+    clear_market_fact_cache()
+    clock, writer = _both_stored_on_the_first_day(tmp_path, monkeypatch)
+    for n in range(1, 6):
+        _store(writer, clock, "TWSE", n=n, at=clock.value.replace(day=10 + n))
+    first = _industry_payload("TWSE", 1098)[1]["公司代號"]                          # code_for(1) == "02"; i = 0 is 2330
+    assert latest_stored_industry_codes(tmp_path, "TWSE")[first] == "02"
+    opened = []
+    real_open = Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self.name), real_open(self, *a, **k))[1])
+    assert latest_stored_industry_codes(tmp_path, "TWSE") == latest_stored_industry_codes(tmp_path, "twse")
+    assert len(opened) == 2                                                            # one file per call, 6 are stored
+    opened.clear()
+    assert latest_stored_industry_codes(tmp_path, "TWSE", as_of=date(2026, 12, 12))["2330"] == "24"
+    assert len(opened) == 1
+    codes = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
+    assert codes[first] == "02" and codes["2330"] == "24"
+    assert all(len(v) == 2 and v.isdigit() for v in codes.values())

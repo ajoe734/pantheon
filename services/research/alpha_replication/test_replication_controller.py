@@ -608,7 +608,8 @@ def test_tick_publishes_the_card_path_reason_on_the_health_file_and_card_outage_
     result = run_controller_tick(config=config, state=state, store=state_store, writer=None)
     assert result["reconcile"]["card_path"] == {
         "enabled": False, "reason": "card_path_disabled:unconfigured:PERSONA_API_URL",
-        "missing": ["PERSONA_API_URL"], "error": None}
+        "missing": ["PERSONA_API_URL"], "error": None,
+        "held_drafts": 0, "held_by_missing_dataset": {}}
     assert state_store.load().reconcile["card_path"]["reason"].startswith("card_path_disabled")
 
     # Enabled wiring whose research owner is down: recorded on the health file, the tick still succeeds.

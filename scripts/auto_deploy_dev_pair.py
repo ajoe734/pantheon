@@ -38,6 +38,17 @@ CLOSEOUT_REPORT_PATHS = frozenset({
     "docs/deployment/evidence/DEV-SIX-AREA-HOSTED-CLOSEOUT-20261002/evidence.json",
     "docs/deployment/evidence/DEV-SIX-AREA-HOSTED-CLOSEOUT-20261002/source-delivery-ledger.json",
 })
+# CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202: the build-input reader guard step runs
+# advisory (continue-on-error: true) in Smoke acceptance. GitHub Actions reports a
+# continue-on-error step's conclusion as "success" in /actions/runs/{id}/jobs even when
+# it exits non-zero; the real outcome is carried by the Smoke acceptance check-run
+# annotations (annotation_level == "failure"). GitHub caps job annotations at 50, so a
+# response at or above that cap may be truncated and fails open (no skip).
+READER_GUARD_JOB = "Smoke acceptance"
+READER_GUARD_STEP = "Build-input reader inventory guard"
+MAX_CHECK_RUN_ANNOTATIONS = 50
+SKIP_BASIS_AUDIT_FREE = "audit_free_tooling_or_operations_markdown"
+SKIP_BASIS_AUDIT_MATCHED = "reader_audit_matched"
 
 
 # The one rule for "this path is not a release build input". Conservative on purpose:
@@ -97,7 +108,28 @@ def is_non_build_input(path):
     return False
 
 
+def is_audit_free_input(path):
+    """Non-build input whose skip does not need the reader audit: ignored tooling state
+    (.dockerignore) or operations/reviews Markdown referenced only as strings. Root
+    Markdown, docs/deployment and the retained inputs never qualify."""
+    if not is_non_build_input(path):
+        return False
+    if path.startswith(NON_BUILD_INPUT_PREFIXES):
+        return True
+    return path.endswith(".md") and path.startswith(NON_BUILD_INPUT_MARKDOWN_PREFIXES)
+
+
 def non_runtime_change_count(backend, base_sha, head_sha):
+    summary = non_runtime_change_summary(backend, base_sha, head_sha)
+    return None if summary is None else summary[0]
+
+
+def non_runtime_change_summary(backend, base_sha, head_sha):
+    """(changed file count, every path audit-free) or None; see non_runtime_change_count."""
+    return _non_runtime_change_summary(backend, base_sha, head_sha)
+
+
+def _non_runtime_change_summary(backend, base_sha, head_sha):
     """Number of changed files when every one is outside the release build inputs, else None
     (fail open: any doubt returns None so the release is dispatched as before)."""
     if not base_sha or not head_sha or base_sha == head_sha:
@@ -123,6 +155,7 @@ def non_runtime_change_count(backend, base_sha, head_sha):
         return None
     if comparison.get("total_files") not in (None, len(files)):
         return None
+    audit_free = True
     for item in files:
         if not isinstance(item, dict) or item.get("truncated"):
             return None
@@ -137,7 +170,9 @@ def non_runtime_change_count(backend, base_sha, head_sha):
             return None
         if previous is not None and not is_non_build_input(previous):
             return None
-    return len(files)
+        if not is_audit_free_input(filename) or (previous is not None and not is_audit_free_input(previous)):
+            audit_free = False
+    return len(files), audit_free
 
 
 def closeout_reports_only(backend, base_sha, head_sha):
@@ -152,9 +187,10 @@ def closeout_reports_only(backend, base_sha, head_sha):
 # (DEV-DEPLOY-QUIET-WINDOW-HOLD-COVERS-ROOT-SPAN-20261127). On 11/27 containers were recreated
 # 42-62 min after dispatch (runner queue up to 21 min) and Admit/acceptance ran until about
 # 2h45m, so the old 17-minute switch lead only covered the start. Those steps sit in all three
-# Root jobs (deploy-dev, coordinate-dev-release, dev-acceptance-stage: its qualification lease
-# is the last possible mutation), so a completed Root's created_at -> updated_at (queue time
-# included) bounds the span from above; see the task evidence for the step list.
+# Root jobs (deploy-dev, coordinate-dev-release, dev-acceptance-stage: it holds no lease and
+# writes nothing on the dev VM, so it adds no mutation of its own), so a completed Root's
+# created_at -> updated_at (queue time included) bounds the span from above; see the task
+# evidence for the step list.
 BACKEND_SWITCH_LEAD_MINUTES = 17  # legacy default lead for direct quiet_window_hold() callers
 ROOT_SPAN_RECORDS = 10  # N: slowest of the last N completed dev Roots
 # No record: 2h45m observed on 11/27 rounded up to 3h; the job timeouts (6h + 6h + 2h) would
@@ -447,6 +483,147 @@ def lost_lease_race(backend, run_id):
                for job in jobs for step in job.get("steps") or [])
 
 
+def candidate_reader_audit(backend, sha):
+    """Verify the build-input reader guard matched on `sha`'s dev push Branch CI run.
+
+    Fail open: returns {"matched": True, ...} only when the exact candidate's newest
+    dev push Branch CI run is completed/success, its Smoke acceptance job ran on that
+    exact head_sha with the guard step completed/success, and the job's check-run
+    annotations contain no failure annotation (GitHub reports continue-on-error step
+    conclusions as "success", while failure annotations carry the real outcome).
+    Any missing, failed, ambiguous, truncated, or unreadable result returns
+    {"matched": False, ...} so the selector does not skip the release.
+    """
+    record = {
+        "matched": False,
+        "reason": "unknown",
+        "commit_sha": sha,
+        "run_id": None,
+        "job_id": None,
+        "detail": None,
+    }
+    if not isinstance(sha, str) or not sha:
+        return {**record, "reason": "invalid_commit_sha"}
+    try:
+        listed = runs(backend, "branch-ci.yml", event="push", head_sha=sha)
+    except Exception as exc:
+        return {**record, "reason": "unreadable_runs", "detail": str(exc)}
+    if not isinstance(listed, list):
+        return {**record, "reason": "unreadable_runs", "detail": "workflow_runs is not a list"}
+    matching = [
+        run for run in listed
+        if isinstance(run, dict)
+        and run.get("head_branch") == "dev"
+        and run.get("event") == "push"
+        and run.get("head_sha") == sha
+        and type(run.get("id")) is int
+    ]
+    if not matching:
+        return {**record, "reason": "branch_ci_run_missing"}
+    latest = max(matching, key=lambda item: item["id"])
+    record["run_id"] = latest["id"]
+    if not _green(latest, sha):
+        return {
+            **record,
+            "reason": "branch_ci_run_not_green",
+            "detail": f"{latest.get('status')}/{latest.get('conclusion')}",
+        }
+    try:
+        jobs_payload = backend.request(
+            "GET", f"/repos/{backend.repository}/actions/runs/{latest['id']}/jobs?per_page=100"
+        )
+    except Exception as exc:
+        return {**record, "reason": "unreadable_jobs", "detail": str(exc)}
+    if not isinstance(jobs_payload, dict) or not isinstance(jobs_payload.get("jobs"), list):
+        return {**record, "reason": "unreadable_jobs", "detail": "jobs response malformed"}
+    jobs = jobs_payload["jobs"]
+    total_count = jobs_payload.get("total_count")
+    if (type(total_count) is int and total_count > len(jobs)) or len(jobs) >= 100:
+        return {**record, "reason": "jobs_list_truncated", "detail": f"returned {len(jobs)} of {total_count}"}
+    smoke_jobs = [job for job in jobs if isinstance(job, dict) and job.get("name") == READER_GUARD_JOB]
+    if len(smoke_jobs) != 1:
+        return {
+            **record,
+            "reason": "smoke_job_missing" if not smoke_jobs else "multiple_smoke_jobs",
+            "detail": f"found {len(smoke_jobs)} {READER_GUARD_JOB!r} job(s)",
+        }
+    smoke = smoke_jobs[0]
+    job_id = smoke.get("id")
+    if type(job_id) is not int:
+        return {**record, "reason": "smoke_job_missing_id"}
+    record["job_id"] = job_id
+    if smoke.get("head_sha") != sha:
+        return {
+            **record,
+            "reason": "smoke_job_commit_mismatch",
+            "detail": f"job head_sha={smoke.get('head_sha')!r} != {sha!r}",
+        }
+    if smoke.get("run_id") not in (None, latest["id"]):
+        return {
+            **record,
+            "reason": "smoke_job_run_mismatch",
+            "detail": f"job run_id={smoke.get('run_id')!r} != {latest['id']!r}",
+        }
+    if smoke.get("head_branch") not in (None, "dev"):
+        return {
+            **record,
+            "reason": "smoke_job_branch_mismatch",
+            "detail": f"job head_branch={smoke.get('head_branch')!r}",
+        }
+    if smoke.get("status") != "completed" or smoke.get("conclusion") != "success":
+        return {
+            **record,
+            "reason": "smoke_job_not_success",
+            "detail": f"{smoke.get('status')}/{smoke.get('conclusion')}",
+        }
+    steps = smoke.get("steps")
+    if not isinstance(steps, list):
+        return {**record, "reason": "smoke_job_steps_missing"}
+    guard_steps = [step for step in steps if isinstance(step, dict) and step.get("name") == READER_GUARD_STEP]
+    if len(guard_steps) != 1:
+        return {
+            **record,
+            "reason": "guard_step_missing" if not guard_steps else "multiple_guard_steps",
+            "detail": f"found {len(guard_steps)} {READER_GUARD_STEP!r} step(s)",
+        }
+    guard = guard_steps[0]
+    if guard.get("status") != "completed" or guard.get("conclusion") != "success":
+        return {
+            **record,
+            "reason": "guard_step_not_success",
+            "detail": f"{guard.get('status')}/{guard.get('conclusion')}",
+        }
+    try:
+        annotations = backend.request(
+            "GET", f"/repos/{backend.repository}/check-runs/{job_id}/annotations?per_page=100"
+        )
+    except Exception as exc:
+        return {**record, "reason": "unreadable_annotations", "detail": str(exc)}
+    if not isinstance(annotations, list):
+        return {**record, "reason": "unreadable_annotations", "detail": "annotations response is not a list"}
+    if len(annotations) >= MAX_CHECK_RUN_ANNOTATIONS:
+        return {
+            **record,
+            "reason": "annotations_possibly_truncated",
+            "detail": f"returned {len(annotations)} annotations (cap {MAX_CHECK_RUN_ANNOTATIONS})",
+        }
+    for ann in annotations:
+        if not isinstance(ann, dict):
+            return {**record, "reason": "unreadable_annotations", "detail": "malformed annotation entry"}
+        if ann.get("annotation_level") == "failure":
+            title = str(ann.get("title") or "")
+            message = str(ann.get("message") or "")
+            if title == READER_GUARD_STEP or READER_GUARD_STEP in message:
+                return {**record, "reason": "guard_failed", "detail": message or title}
+    for ann in annotations:
+        if ann.get("annotation_level") == "failure":
+            title = str(ann.get("title") or "")
+            message = str(ann.get("message") or "")
+            detail = f"{title}: {message}" if title and message else (message or title or "failure annotation")
+            return {**record, "reason": "smoke_job_failure_annotation", "detail": detail}
+    return {**record, "matched": True, "reason": "matched"}
+
+
 def failed_pair_run(backend, backend_sha, frontend_sha):
     attempts = [run for run in runs(backend, DEPLOY, event="workflow_dispatch")
                 if run.get("display_title") == pair_title(backend_sha, frontend_sha)
@@ -524,13 +701,27 @@ def inspect_pair(backend, frontend, *, fe_url, bff_url, fetch=fetch_url_json):
                 (backend, candidate_backend, backend_sha), (frontend, candidate_frontend, frontend_sha))
             if cand != tip]}
     if (coherent_served and served_frontend == candidate_frontend
-            and (skipped := non_runtime_change_count(backend, served_backend, candidate_backend)) is not None):
-        return {
-            **result,
-            "served_backend_sha": served_backend,
-            "changed_file_count": skipped,
-            "state": "report_only_no_deploy",
-        }
+            and (summary := non_runtime_change_summary(backend, served_backend, candidate_backend)) is not None):
+        skipped, audit_free = summary
+        if audit_free:
+            return {
+                **result,
+                "served_backend_sha": served_backend,
+                "changed_file_count": skipped,
+                "skip_basis": SKIP_BASIS_AUDIT_FREE,
+                "state": "report_only_no_deploy",
+            }
+        audit = candidate_reader_audit(backend, candidate_backend)
+        result["reader_audit"] = audit
+        if audit["matched"]:
+            return {
+                **result,
+                "served_backend_sha": served_backend,
+                "changed_file_count": skipped,
+                "skip_basis": SKIP_BASIS_AUDIT_MATCHED,
+                "state": "report_only_no_deploy",
+            }
+        result["non_build_input_changed_file_count"] = skipped
     failed_url = failed_pair_run(backend, candidate_backend, candidate_frontend)
     if failed_url:
         return {**result, "state": "failed_pair_not_retried", "run_url": failed_url}
@@ -624,7 +815,25 @@ def summary_lines(result):
     """Deployed and acceptance are reported separately; acceptance is the verdict of the run's
     dev-acceptance-stage job, and a release is 'accepted' only when that verdict is 'passed'.
     Frontend commits skipped for their integration gate are listed first, whatever the state."""
-    return frontend_gate_skip_lines(result) + _state_lines(result)
+    return frontend_gate_skip_lines(result) + reader_audit_lines(result) + _state_lines(result)
+
+
+def reader_audit_lines(result):
+    audit = result.get("reader_audit")
+    if not isinstance(audit, dict) or audit.get("matched") is True:
+        return ""
+    where = []
+    if audit.get("run_id") is not None:
+        where.append(f"Branch CI run {audit['run_id']}")
+    if audit.get("job_id") is not None:
+        where.append(f"job {audit['job_id']}")
+    location = f", {' '.join(where)}" if where else ""
+    detail = f": {audit['detail']}" if audit.get("detail") else ""
+    count = result.get("non_build_input_changed_file_count")
+    files = f", {count} non-build-input file(s)" if count is not None else ""
+    return (f"- reader audit did not match for backend {audit.get('commit_sha')} "
+            f"({audit.get('reason')}{location}{detail}); "
+            f"non-build-input skip disabled (fail open{files})\n")
 
 
 def frontend_gate_skip_lines(result):
@@ -651,8 +860,22 @@ def frontend_gate_skip_lines(result):
 
 def _state_lines(result):
     if result.get("state") == "report_only_no_deploy":
+        audit = result.get("reader_audit")
+        if isinstance(audit, dict) and audit.get("matched") is True:
+            where = []
+            if audit.get("run_id") is not None:
+                where.append(f"Branch CI run {audit['run_id']}")
+            if audit.get("job_id") is not None:
+                where.append(f"job {audit['job_id']}")
+            audit_note = f"; reader audit matched ({' '.join(where)})" if where else "; reader audit matched"
+        else:
+            audit_note = ""
+        if result.get("skip_basis") == SKIP_BASIS_AUDIT_FREE:
+            audit_note = f"; basis {SKIP_BASIS_AUDIT_FREE} (reader audit not consulted)"
+        elif result.get("skip_basis"):
+            audit_note += f"; basis {result['skip_basis']}"
         return (f"- skipped: no release build input changed ({result.get('changed_file_count')} file(s) between "
-                f"served {result.get('served_backend_sha')} and {result.get('backend_sha')}); "
+                f"served {result.get('served_backend_sha')} and {result.get('backend_sha')}{audit_note}); "
                 "the commits stay merged and ride the next release that changes a build input\n")
     if result.get("state") == "held_quiet_window" and result.get("reason") == "root_span_unavailable":
         return (f"- held: Root span unknown ({result.get('root_span_source')}); no release dispatched (fail closed); "

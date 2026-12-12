@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-STRUCTURED-PR-RESULT-PRECEDENCE-20261204",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "root_cause_class": "RC4 WP4.3 / SUP-PROVIDER-POOL-PROBE-GATE-001 (#4271)",
+  "source_base": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+  "scope": [
+    ".orchestrator/supervisor.py",
+    ".orchestrator/test_supervisor.py",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/SUP-STRUCTURED-PR-RESULT-PRECEDENCE-20261204/evidence.json"
+  ],
+  "delivery": {
+    "source_state": "ready for independent Codex review; not merged, not deployed, not runtime-promoted",
+    "live_runtime_state": "unchanged; command runtime remains 5295302070e14599e8bd99c94aed03503884ded9 (supervisor.py SHA-256 6e9e62df58d09f5619bc86c516910c21f727d8c7feab2492851a4c22c53e3f52); zero live state mutations performed; source and offline verification only",
+    "runtime_promoted": false
+  },
+  "observed_instance": {
+    "observed_run": "antigravity2-20261204T154926Z-72d2ca73",
+    "pr_actual": "https://github.com/ajoe734/pantheon/pull/8437",
+    "pr_scraped_hint": "https://github.com/ajoe734/pantheon/pull/8444.\\n\\nPrior",
+    "command_runtime": "5295302070e14599e8bd99c94aed03503884ded9",
+    "base_supervisor_sha256": "6e9e62df58d09f5619bc86c516910c21f727d8c7feab2492851a4c22c53e3f52",
+    "patched_supervisor_sha256": "41ab361976d61327a6c4aa49961b4dfbcb536a5b9b20c13e151ad727f50e8e85",
+    "replay_ref": "/tmp/pantheon-delivery-audit-20261201/root61-actual-delivery.dLRQy41P/supervisor-pr-hint-overrides-result-replay-1559.json",
+    "replay_sha256": "d7c03cc59cf0ea555ed51161da38c6a44bc40e89e7df772e48846336f3177da1",
+    "before_fix_reproduction": {
+      "structured_only": {
+        "pr_url": "https://github.com/ajoe734/pantheon/pull/8437",
+        "source": "result_payload",
+        "prepared_for_handoff": true
+      },
+      "two_pass_pass1_scraped_hint": {
+        "pr_url": "https://github.com/ajoe734/pantheon/pull/8444.\\n\\nPrior",
+        "source": "log_scrape",
+        "prepared_for_handoff": false
+      },
+      "two_pass_pass2_with_structured_result": {
+        "pr_url": "https://github.com/ajoe734/pantheon/pull/8444.\\n\\nPrior",
+        "source": "log_scrape",
+        "prepared_for_handoff": false
+      },
+      "rejected_structured_url_plus_prose_poisoning": {
+        "pr_url": "https://github.com/ajoe734/pantheon/pull/8444\"}}",
+        "source": "log_scrape",
+        "prepared_review_head_flag": true,
+        "prepared_for_handoff": true
+      }
+    },
+    "after_fix_verification": {
+      "two_pass_pass1_scraped_hint": {
+        "pr_url": "https://github.com/ajoe734/pantheon/pull/8444.\\n\\nPrior",
+        "source": "log_scrape",
+        "prepared_review_head_flag": null,
+        "prepared_for_handoff": false
+      },
+      "two_pass_pass2_with_structured_result": {
+        "pr_url": "https://github.com/ajoe734/pantheon/pull/8437",
+        "source": "result_payload",
+        "prepared_review_head_flag": true,
+        "prepared_for_handoff": true
+      },
+      "two_pass_pass3_reread_with_trailing_prose": {
+        "pr_url": "https://github.com/ajoe734/pantheon/pull/8437",
+        "source": "result_payload",
+        "prepared_review_head_flag": true,
+        "prepared_for_handoff": true
+      },
+      "rejected_structured_url_plus_prose": {
+        "pr_url": "https://github.com/ajoe734/pantheon/pull/8444.\\n\\nPrior",
+        "source": "log_scrape",
+        "prepared_review_head_flag": null,
+        "prepared_for_handoff": false
+      }
+    }
+  },
+  "implementation": {
+    "normalize_pr_url": "In .orchestrator/supervisor.py, normalize_pr_url now rejects non-string and whitespace-only values before applying the existing pantheon repository_slug check (no new URL authority).",
+    "update_from_log": "In .orchestrator/supervisor.py, structured result payloads validate raw pr_url via normalize_pr_url first and supersede any prior non-result_payload (e.g. log_scrape) hint while preserving already-recorded authoritative result_payload evidence across rereads and trailing prose. Rejected structured URLs leave pr_url, pr_url_source, prepared_review_head, and canonical task state untouched. Log-scrape fallback skips rejected URLs without setting pr_url_source, and final normalization clears stale pr_url_source/prepared_review_head whenever pr_url normalizes to None.",
+    "worker_prepared_review_head": "Explicitly returns False whenever pr_url_source == 'log_scrape' while preserving structured result_payload, explicit prepared_review_head flag, owner-dispatch scope (owned_ready_dispatch / owned_in_progress_dispatch), and finalize/reviewer exclusions.",
+    "preserved_boundaries": [
+      "No new URL authority, provider, receipt type, writer, recurring job, supervisor instance, or live runtime promotion.",
+      "Canonical review/merge binding, owner handoff, and owner-finalization boundaries remain unchanged; prose references never mutate canonical task status.",
+      "Existing queue, writer, retry, and scheduling behavior is retained."
+    ]
+  },
+  "runtime_budget": {
+    "added_scheduled_jobs": 0,
+    "added_persistent_writers": 0,
+    "added_emitters_or_files": 0,
+    "existing_writer_impact": "Zero schema or storage growth; updates existing in-memory/state worker metadata fields (pr_url, pr_url_source, prepared_review_head) in place."
+  },
+  "verification": [
+    {
+      "name": "Focused StructuredPrResultPrecedenceTests unittest suite",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 60 .venv-pantheon/bin/python3 -m unittest test_supervisor.StructuredPrResultPrecedenceTests -v",
+      "exit_code": 0,
+      "tests_passed": 5,
+      "subtests_included": 9,
+      "duration_seconds": 0.111,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-pr-precedence-focused.log",
+      "log_sha256": "6ab95addf58bf36d658f658f49a2880154c05a4d31f2daf8faa7b8cf2b425e17"
+    },
+    {
+      "name": "Focused worker-log and missing-handoff pytest selection",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"missing_handoff or StructuredPrResultPrecedence or antigravity_stream_json\"",
+      "exit_code": 0,
+      "tests_passed": 14,
+      "subtests_passed": 9,
+      "duration_seconds": 2.08,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-pr-precedence-pytest-focused.log",
+      "log_sha256": "65d024b94b171e1998c736ba745501350cc26e1a346ad83e4c72173255899579"
+    },
+    {
+      "name": "Full native supervisor unittest suite",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 300 .venv-pantheon/bin/python3 -m unittest discover -s .orchestrator -p test_supervisor.py -q",
+      "exit_code": 0,
+      "tests_passed": 458,
+      "duration_seconds": 65.955,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-pr-precedence-supervisor-full.log",
+      "log_sha256": "8426b9bffd62c84e950e9333e5e41297a436a3c3bb1c2cc25f633e418387c8bf"
+    },
+    {
+      "name": "Orchestrator contract and import boundary suites",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_recovery_contract_boundaries.py .orchestrator/test_supervisor_import_boundary.py",
+      "exit_code": 0,
+      "tests_passed": 32,
+      "duration_seconds": 5.97,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-pr-precedence-boundaries.log",
+      "log_sha256": "5c75db79a463f9fef9357f3b01ba43c7183822714d3a9f4d72b66edf5fd5ee88"
+    },
+    {
+      "name": "Canonical handoff boundary tests",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 120 .venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k \"handoff\"",
+      "exit_code": 0,
+      "tests_passed": 50,
+      "subtests_passed": 6,
+      "duration_seconds": 4.13,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-pr-precedence-ai-status-handoff.log",
+      "log_sha256": "d9290600e015b3606dc1a2a5d9e1c127d347d6b8e0be01d01634a8384b85d943"
+    }
+  ],
+  "residual_findings": []
+}

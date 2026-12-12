@@ -335,16 +335,92 @@ def build_dataset_resolver(env: Mapping[str, str],
             raise governed.GovernedMarketDatasetError(
                 "dataset_id_not_governed_market", f"{dataset_id!r} is neither a gmd- snapshot nor {LOGICAL_DATASET_IDS}")
         symbols = binding.get("symbols")
+        whole_market = _whole_market_binding(binding)
+        boundary_meta = binding.get("market_boundary") if isinstance(binding.get("market_boundary"), Mapping) else {}
+        pinned_adjustment = binding.get("price_adjustment")
+        if pinned_adjustment is None and isinstance(boundary_meta, Mapping):
+            pinned_adjustment = boundary_meta.get("price_adjustment")
+        adjustment_as_of: datetime | str | None = None
+        adjustment_resolution = "live_cutoff"
+        if pinned_adjustment is None and pinned:
+            # Legacy binding written before price_adjustment existed: resolve with actions
+            # available at its snapshot's cutoff and record that it did.
+            explicit_as_of = binding.get("as_of") or boundary_meta.get("as_of")
+            if explicit_as_of:
+                adjustment_as_of = str(explicit_as_of)
+            else:
+                parts = pinned.split("-")
+                if len(parts) == 5 and parts[0] == "gmd":
+                    end_day = "-".join(parts[1:4])
+                    snap_cutoff = datetime.fromisoformat(f"{end_day}T23:59:59.999999+00:00")
+                    current_now = now() if callable(now) else datetime.now(timezone.utc)
+                    if current_now.tzinfo is None:
+                        current_now = current_now.replace(tzinfo=timezone.utc)
+                    adjustment_as_of = min(current_now.astimezone(timezone.utc), snap_cutoff)
+            adjustment_resolution = "legacy_binding_snapshot_cutoff"
         dataset = governed.resolve_governed_dataset(
-            symbols=list(symbols) if symbols else None, snapshot_id=pinned, strategy_id=dataset_id,
-            now=now, env=env)
+            symbols=None if whole_market else (list(symbols) if symbols else None),
+            snapshot_id=pinned, strategy_id=dataset_id,
+            now=now, env=env,
+            pinned_adjustment=pinned_adjustment,
+            adjustment_as_of=adjustment_as_of,
+            adjustment_resolution=adjustment_resolution)
         snapshot = dataset["dataset_id"]
         resolved = {**dataset, "dataset_id": dataset_id, "snapshot_id": snapshot,
                     "source_dataset_refs": [f"daily_bars:{snapshot}"]}
-        if _whole_market_binding(binding):
+        if whole_market:
             from services.research.template_demand_search import market_from_dataset
 
+            if symbols and set(symbols) != {r["instrument"] for r in resolved["records"]}:
+                resolved["replaced_binding_symbols"] = list(symbols)
             resolved["candidate_pool_market"] = market_from_dataset(resolved, root=governed.store_root(env))
+        return resolved
+
+    return resolve
+
+
+def build_gate_dataset_resolver(env: Mapping[str, str],
+                                now: Callable[[], datetime] | None = None) -> Callable[[Mapping[str, Any]], Mapping[str, Any] | None]:
+    """The dataset a hypothesis card is evaluated on at gate time (CARD-GATE-EVALUATION-READY-20261210).
+
+    A whole-market card binding is evaluated on the governed dataset template search would read at that moment,
+    through the one shared loader (``governed_market_dataset.load_settled_market_dataset``): the settled end day, the
+    480-bar and 730-day history policy, up to 60 symbols, and the screen's ``candidate_pool_market`` built from the
+    same stored bars by the template search's own ``market_from_dataset`` (no copy). The snapshot pinned when the card
+    was compiled is provenance (``compiled_dataset_ref``) and is not required to re-derive; ``dataset_id`` and
+    ``snapshot_id`` name the snapshot actually read, so every record the gate writes names the data it evaluated.
+    A screened artifact trades the symbols of ``candidate_pool_market``, never ``parameters.symbols``.
+    Any other binding keeps ``build_dataset_resolver``'s exact pinned reproduction. Unavailable data raises a readable
+    ``GovernedMarketDatasetError`` reason; nothing is filled in."""
+    from services.research import governed_market_dataset as governed
+
+    legacy = build_dataset_resolver(env, now)
+
+    def resolve(binding: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        if not _whole_market_binding(binding):
+            return legacy(binding)
+        dataset_id = str(binding.get("dataset_id") or "")
+        if not dataset_id.startswith("gmd-") and dataset_id not in LOGICAL_DATASET_IDS:
+            raise governed.GovernedMarketDatasetError(
+                "dataset_id_not_governed_market", f"{dataset_id!r} is neither a gmd- snapshot nor {LOGICAL_DATASET_IDS}")
+        from services.research.template_demand_search import market_from_dataset
+
+        as_of = now() if callable(now) else datetime.now(timezone.utc)
+        current = governed.load_settled_market_dataset(strategy_id=dataset_id, as_of=as_of, env=env)
+        snapshot = current["dataset_id"]
+        resolved = {**current, "dataset_id": snapshot, "snapshot_id": snapshot,
+                    "compiled_dataset_ref": dataset_id, "source_dataset_refs": [f"daily_bars:{snapshot}"]}
+        symbols = binding.get("symbols")
+        if symbols and set(symbols) != {r["instrument"] for r in resolved["records"]}:
+            resolved["replaced_binding_symbols"] = list(symbols)
+        market = market_from_dataset(resolved, root=governed.store_root(env))
+        from services.registry.candidate_pool import market_survivorship_attested
+        from services.research.template_demand_search import _survivorship_refusal
+
+        if not market_survivorship_attested(market):
+            # Same rule template search applies: unattested data is unavailable, not evidence. Named, nothing spent.
+            raise governed.GovernedMarketDatasetError("survivorship_unattested", _survivorship_refusal(market))
+        resolved["candidate_pool_market"] = market
         return resolved
 
     return resolve
@@ -376,6 +452,6 @@ def build_card_wiring(*, data_dir: Path, admission_store: Any, queue_store: Any 
             return CardWiring(reason="card_path_disabled:proposer_and_gate_principals_must_differ")
         return CardWiring(
             registrar=registrar, matcher=build_matcher(source), demands_provider=build_demands_provider(source),
-            dataset_resolver=build_dataset_resolver(source))
+            dataset_resolver=build_gate_dataset_resolver(source))
     except Exception as exc:  # noqa: BLE001 - a wiring error disables the path with its reason
         return CardWiring(reason=f"card_path_disabled:wiring_error:{type(exc).__name__}:{str(exc)[:160]}")

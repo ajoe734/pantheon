@@ -1,0 +1,197 @@
+{
+  "task_id": "BFF-COCKPIT-DIRECTORY-TIMEOUT-NOT-EMPTY-ROSTER-20261203",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "root_cause_before_runtime_changes": {
+    "path": [
+      "ReadSurfacePorts.list_personas -> PersonaCapitalRuntimeDomainPort.list_personas -> PersonaFleetPort.list_personas",
+      "PersonaFleetPort._get_raw_records -> _cached_port_records -> _cached_port_records_with_error: source exception retained as (unavailable, [], exc) under pcr_personas request key",
+      "_cached_port_records discards exception; PersonaFleetPort.list_personas discards source and returns []",
+      "shared_persona_directory_list -> cached_owner_call: retains this [] as a successful persona_directory_list_shared result, shared by concurrent sections",
+      "_pulse_operator_scope only rejects exceptions/non-lists; [] becomes partial binding_identity_unverified",
+      "_build_cockpit_today_section derives no persona rows and leaves cycle surface ok",
+      "get_operator_health_status sets has_persona_runtime_scope False when [] and uses every runtime binding"
+    ],
+    "budget_path": "cached_owner_call enforces management_read_deadline on lock and source admission; _cached_port_records also catches those TimeoutErrors as unavailable/[]; shared request cache shares the value/failure. No budget or scheduling changes planned.",
+    "scope_guard_caveat": "_pulse_operator_scope prechecks narrow port state only for an unpatched canonical facade. Empty-success owner responses and injected/wrapped list methods bypass that protection; the reproduction explicitly uses the real narrow port through an injected facade, and establishes the unsafe downstream empty-list contract. Hosted incident provenance is supplied by the task; no hosted calls made by worker."
+  },
+  "validation": [
+    {
+      "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+      "exit_code": 0,
+      "result": "71 passed in 31.75s"
+    },
+    {
+      "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "39 passed in 45.84s"
+    },
+    {
+      "command": "timeout 90 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py acceptance/test_cockpit_roster_under_concurrent_reads.py",
+      "exit_code": 0,
+      "result": "25 passed in 1.79s after adding a two-section event barrier; no wall-clock assertions"
+    },
+    {
+      "command": "python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "test inventory ok"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "command": "git fetch --no-tags origin dev && git rebase origin/dev",
+      "exit_code": 0,
+      "result": "up to date with dev 54e829e323fc662a79f5e9fab3ed66d98a81e946"
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "cockpit chain coordinator fce0cde2",
+    "required": "After deploy: ten concurrent six-GET rounds 20 seconds apart plus browser ranking or explicit unavailable state. No VM/SSH access by worker.",
+    "probe_note": "Run two five-round invocations with a 20-second gap between the last round start of the first and the first round start of the second (or coordinator equivalent ten-round GET-only harness). Capture per-round scope/today/system and browser. Hosted evidence must identify a release containing the fix."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "growth_bytes_per_day": 0,
+    "cadence": "Manual release probe only; no new recurring cadence.",
+    "hosted_count_and_size": "Zero retained records/files/cache entries from this change; at most 32 HTTP requests per invocation (login + me + 5*6 GETs), six concurrent; 5 MiB transient response cap each.",
+    "cap": "Five in-memory round reports; no persistent store. Existing CI stdout retention applies.",
+    "cleanup": "ThreadPoolExecutor joins all reads each round; response handles close; transient request/report memory is released on process exit."
+  },
+  "residual_findings": [],
+  "baseline": {
+    "runtime_head": "54e829e323fc662a79f5e9fab3ed66d98a81e946",
+    "command": "COCKPIT_EXPECT_DIRECTORY_BUG=1 timeout 90 /tmp/pulse-roc-venv/bin/python -m pytest -q -s -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+    "exit_code": 0,
+    "result": "4 passed; empty, TimeoutError and RuntimeError each produced partial/verified_runtime_count 0, today ok/persona_count 0, runtime ok/total_runtimes 175, system_health ok. Genuine empty tenant also ok. No runtime changes made before this run."
+  },
+  "implementation": {
+    "scope": "RC6 cockpit row residual R1",
+    "behavior": [
+      "Empty directory with persona-referencing runtime bindings is unavailable/persona_directory_unavailable in pulse scope.",
+      "Today inherits unavailable/partial pulse roster availability instead of reporting healthy zero.",
+      "Runtime health declares degraded/persona_directory_unavailable with null counts; never substitutes the all-population binding count.",
+      "Successful directory keeps pulse/today/runtime-health/system-health byte-identical at fixed snapshot; true empty tenant with no persona bindings remains ok/0."
+    ],
+    "unchanged": [
+      "core/owner_reads.py, source retention and management deadline budget",
+      "cockpit section start order/executors",
+      "ranking metric formulas and return-on-capital units",
+      "routes, auth, jobs, persistent storage"
+    ],
+    "anchors": [
+      "e501fc167 (pre-change source trace and baseline reproduction)",
+      "c4720b54d (runtime availability and read-only probe)"
+    ]
+  },
+  "probe": {
+    "path": "acceptance/probes/cockpit-roster-under-concurrent-reads",
+    "authentication": "Existing ACCEPTANCE_BFF_URL, ACCEPTANCE_VIEWER_CLIENT_ID, ACCEPTANCE_VIEWER_CLIENT_SECRET; single client-credential login then viewer /bff/me check. No new credentials or permissions.",
+    "page_gets": [
+      "/bff/management/quarterly-ranking/formula",
+      "/bff/management/portfolio-book",
+      "/bff/management/cockpit",
+      "/bff/management/shell-summary",
+      "/bff/management/data-sources/summary?page_size=200",
+      "/bff/management/quarterly-ranking"
+    ],
+    "bounds": "Default five rounds; ACCEPTANCE_COCKPIT_ROUNDS only accepts 1..5. Six concurrent GETs per round, starts at least 20 seconds apart; 30 seconds and 5 MiB per response. All futures collected before next round/exit.",
+    "verdicts": {
+      "0": "Every round has a verified nonempty consistent pulse roster, or explicitly unavailable/partial/degraded affected sections. Healthy today and runtime/system counts must match verified pulse rows.",
+      "1": "Any section falsely healthy, missing explicit availability, or mismatching/zero roster; a transport issue cannot mask a collected cockpit defect.",
+      "77": "Missing/invalid stage credentials/configuration or transport unverifiable, without an observed cockpit defect."
+    },
+    "stdout": "One bounded JSON summary per round: pulse scope/reason, verified roster counts, today availability/count, runtime and system availability/total. No raw private records/tokens."
+  },
+  "review": {
+    "status": "pending independent exact-head review",
+    "assigned_reviewer": "Claude",
+    "model_family_independence": "Codex2 owner; Claude reviewer, distinct configured family."
+  },
+  "delivery": {
+    "status": "source review pending; not merged, deployed or accepted",
+    "merge_authority": "canonical supervisor integrator after independent approval",
+    "hosted_authority": "cockpit chain coordinator fce0cde2; task owner makes no hosted calls, VM/SSH access, or secret reads"
+  },
+  "ci_source_return": {
+    "pr": 8355,
+    "failed_head": "52850655a57eefbb2210caabc60f44a2621f51d8",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/47125340771/job/144328233957",
+    "cause": "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release has an exact release-probe list; the newly discovered cockpit probe was absent from that expected list. This is the sole failed test file in shard 1 (427 passed, 1 failed); Service suites failed as its aggregate.",
+    "local_reproduction": {
+      "command": "timeout 60 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+      "exit_code": 1,
+      "result": "1 failed in 4.30s; same missing cockpit probe at index 1 as CI"
+    },
+    "repair": "Add the cockpit probe to the exact expected list and explicitly assert skipped/exit 77 without credentials alongside existing release probes. No assertions removed, runtime or deployment workflow changes.",
+    "integration_contact": "scripts/test_dev_acceptance_stage.py is the release-stage discovery test for acceptance/probes/cockpit-roster-under-concurrent-reads; changed only to compose the task-owned new probe with that existing inventory.",
+    "validation": [
+      {
+        "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+        "exit_code": 0,
+        "result": "127 passed, 11 warnings in 35.56s"
+      },
+      {
+        "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "166 passed, 11 warnings in 77.64s on merge head 03d66041ae9ea59c5edf2a078d267613231d127e, containing dev 3a96e8abd"
+      },
+      {
+        "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && git diff --check",
+        "exit_code": 0,
+        "result": "test inventory ok; all task commits have required trailers; whitespace check passed"
+      }
+    ],
+    "integration": {
+      "anchor_commit": "890e00b2a736bb1e9a4d2f85a667e110059b4c7c",
+      "dev_base": "3a96e8abd",
+      "method": "normal merge origin/dev without rewriting published task history; fresh exact-head independent review required"
+    }
+  },
+  "latest_dev_refresh": {
+    "instruction": "DEC03_PR8355_SYNC_LATEST_DEV_AND_REVIEW",
+    "pr": 8355,
+    "prior_published_head": "dc3c04b3fbf593dd9a7eadbf5f184e811f6e6e35",
+    "dev_base": "1843d902d1a58fca8754b7ff9639670196c76e34",
+    "validated_source_head": "5ea0a81ff4b3c7e784279f8c4b7e89a827f8169b",
+    "method": "Normal non-force merge of origin/dev preserves published PR history. No code conflicts. Only this evidence manifest changes after the validated source head.",
+    "source_blobs": {
+      "acceptance/probes/cockpit-roster-under-concurrent-reads": "d6b9f99a7f698fcc89e614a2cb2ceeffe0711630",
+      "acceptance/test_cockpit_roster_under_concurrent_reads.py": "dfa31fe171912ba47ff7c7bdfa856c1dd73903ec",
+      "scripts/test_dev_acceptance_stage.py": "e89bef0221351261ebd94d598969ec5b5a5beefa",
+      "services/control-plane/bff/management_read_models/service.py": "104889a4aef1dd1782af55b3a949ecd06f140a4b",
+      "services/control-plane/bff/tests/bff_test_architecture_inventory.json": "116a31d239135104749805b9555c88144184c916",
+      "services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py": "e1b4f110dfeb34cf12470003aa4b2496c1214926",
+      "services/control-plane/bff/core/owner_reads.py": "0802c59af33b5c9819cadd38a9f99a39e7358649",
+      "services/control-plane/bff/ports/persona_capital_runtime.py": "d6292e84f5484f648b2097d3188d6247fed95235"
+    },
+    "source_trace_rechecked": "PersonaFleetPort._get_raw_records uses pcr_personas; _cached_port_records_with_error retains failures as unavailable/[]/exc; _cached_port_records and list_personas discard error/source; shared_persona_directory_list retains [] under persona_directory_list_shared. Deadline and concurrency implementations unchanged. Existing pre-change baseline evidence retained above.",
+    "validation": [
+      {
+        "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+        "exit_code": 124,
+        "result": "Combined expanded batch hit its 150-second watchdog; incomplete and NOT counted as passed. Replaced by the following two bounded batches, both collected to terminal status."
+      },
+      {
+        "command": "timeout 180 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "166 passed, 11 deprecation warnings in 96.60s"
+      },
+      {
+        "command": "timeout 180 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+        "exit_code": 0,
+        "result": "10 passed, 3 deprecation warnings in 61.99s"
+      },
+      {
+        "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && git diff --check",
+        "exit_code": 0,
+        "result": "test inventory ok; task commit trailers valid; whitespace check passed"
+      }
+    ],
+    "review_and_hosted": "Fresh exact-head handoff to Claude required. Hosted ten-round/browser acceptance stays with cockpit coordinator fce0cde2; no hosted calls made by worker."
+  }
+}

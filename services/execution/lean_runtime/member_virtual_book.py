@@ -6,6 +6,7 @@ import json
 import math
 import os
 import statistics
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -108,6 +109,78 @@ GATE_INIT_CASH = 100_000.0  # vectorbt adapter BacktestConfig.init_cash default
 GATE_PERIODS_PER_YEAR = 365
 
 
+def _ordered_book_corporate_actions(book):
+    raw = book.get("corporate_actions")
+    if isinstance(raw, dict):
+        items = list(raw.values())
+    elif isinstance(raw, list):
+        items = list(raw)
+    else:
+        return []
+    return sorted(
+        [dict(item) for item in items if isinstance(item, dict) and item.get("effective_date")],
+        key=lambda item: (str(item.get("effective_date") or ""), str(item.get("action_id") or "")),
+    )
+
+
+def _adjusted_book_marks(rows, actions):
+    """Apply official corporate-action ``price_factor`` to pre-ex-date marks.
+
+    Pre-ex-date marks (``session < effective_date``) are multiplied by the
+    product of ``price_factor`` of all corporate actions effective after that
+    session and on/before the latest observation session, while preserving
+    raw stored observations for ``_same_mark`` and ``complete_official_opens``.
+    """
+    if not rows:
+        return [], 1.0
+    last_session = mark_session(rows[-1]["event_time"])
+    active = [a for a in actions if str(a.get("effective_date") or "") <= last_session]
+    if not active:
+        return [
+            {
+                "exposure": r["exposure"],
+                "open": r.get("open"),
+                "close": r["price"],
+                "date": r["event_time"],
+            }
+            for r in rows
+        ], 1.0
+    from decimal import Decimal
+    from fractions import Fraction
+    from services.execution.lean_runtime.paper_runtime import validate_corporate_action_row
+
+    marks = []
+    first_session = mark_session(rows[0]["event_time"])
+    total_units_frac = Fraction(1, 1)
+    for act in active:
+        if first_session < str(act["effective_date"]):
+            norm_act, _err = validate_corporate_action_row(act)
+            if norm_act is not None:
+                total_units_frac *= Fraction(
+                    int(norm_act["quantity_factor_numerator"]),
+                    int(norm_act["quantity_factor_denominator"]),
+                )
+            else:
+                total_units_frac *= Fraction(Decimal(str(float(act["quantity_factor"]))))
+    total_units_factor = float(total_units_frac)
+    for row in rows:
+        session = mark_session(row["event_time"])
+        pf = 1.0
+        for act in active:
+            if session < str(act["effective_date"]):
+                pf *= float(act["price_factor"])
+        opened = usable_open(row.get("open"))
+        marks.append(
+            {
+                "exposure": row["exposure"],
+                "open": (opened * pf) if opened is not None else None,
+                "close": float(row["price"]) * pf,
+                "date": row["event_time"],
+            }
+        )
+    return marks, total_units_factor
+
+
 def gate_basis_metrics(books, order_quantity, *, periods_per_year=GATE_PERIODS_PER_YEAR):
     """Replay the gate's share-sized cash portfolio from the recorded directions.
 
@@ -121,15 +194,32 @@ def gate_basis_metrics(books, order_quantity, *, periods_per_year=GATE_PERIODS_P
     if isinstance(order_quantity, bool) or not isinstance(order_quantity, (int, float)) \
             or not math.isfinite(order_quantity) or order_quantity <= 0:
         return None, "order_quantity_unavailable"
+    from services.execution.lean_runtime.paper_runtime import (
+        compute_corporate_action_adjustment,
+        validate_corporate_action_row,
+    )
+
     sharpes, drawdowns, counts = [], [], []
     for book in books:
         rows = book["observations"]
         if any("direction" not in row for row in rows):
             return None, "direction_not_recorded"
+        actions = _ordered_book_corporate_actions(book)
         tax = _ETF_TAX_RATE if str(book["symbol"]).split(".")[0].startswith("00") else _EQUITY_TAX_RATE
         cash, shares, previous, peak, drawdown = GATE_INIT_CASH, 0.0, GATE_INIT_CASH, None, 0.0
         returns = []
         for index, row in enumerate(rows):
+            if index and actions and abs(shares) > 1e-12:
+                prev_session = mark_session(rows[index - 1]["event_time"])
+                cur_session = mark_session(row["event_time"])
+                for act in actions:
+                    eff = str(act.get("effective_date") or "")
+                    if prev_session < eff <= cur_session:
+                        norm_act, _err = validate_corporate_action_row(act)
+                        eff_act = norm_act if norm_act is not None else act
+                        calc = compute_corporate_action_adjustment(shares, 1.0, 1.0, eff_act)
+                        cash += calc["cash_delta"]
+                        shares = calc["quantity_after"]
             # The BUY/SELL decided at the previous close fills at this session's open.
             fill_price = usable_open(row.get("open"))
             price = row["price"]
@@ -202,6 +292,10 @@ def _since_inception(book):
 def _since_inception_reason(book):
     """``None`` when the book's history starts at admission, else why it does not."""
     joined, rows = book.get("admitted_at"), book.get("observations")
+    unmoved = (book.get("session_correction") or {}).get("unmoved")
+    if unmoved:
+        # A settlement row that could not be moved to its decision session: the history is dated wrong.
+        return UNCORRECTED_ROWS + ":" + ",".join(sorted(set(unmoved.values())))
     if not joined:
         return "admission_time_unknown"
     if not rows:
@@ -453,18 +547,354 @@ def _default_trading_day(day):
     return is_trading_day(day)
 
 
+# One row per trading session, dated on the session whose close decided it
+# (MEMBER-BOOK-DECISION-SESSION-MARKS-20261210).  A daily decision is parked and reaches the book only
+# when it settles, one session later or more; it is observed with its DECISION bar (session D), never with
+# the settlement price and time, so ``next_open_fills`` fills it at the open of D+1 like the paper order.
+# Every governed trading session after the first row has a row: a session whose decision has not settled
+# (or never will: expired, superseded, stopped by a pause) is a ``carried`` row priced from the governed
+# daily bar, keeping the exposure decided before it with ``direction: 0`` (no order).  When that session's
+# decision settles it is attached to the carried row once; the row keeps its governed prices.  A session
+# whose bar is not stored yet gets no row and is retried; a stored bar without a close (not traded) gets
+# no row and its reason is kept in ``session_marks.unmarked``.
+#
+# Rows written before this rule hold the settlement of session T: dated at T's 09:00 open with T's open as
+# the price, and the decision of the session before T.  Each is moved once to that session with its
+# governed open and close (or dropped when that session already holds the same exposure); the originals
+# stay in ``session_correction``.  A row at the session open that cannot be proven to be such a settlement,
+# or whose bars are not stored, is left as recorded, listed in ``session_correction.unmoved`` (retried on
+# later passes) and makes the book ``since_inception: false``.
+SESSION_OPEN_TIME = "09:00:00"
+SESSION_CLOSE_TIME = "13:30:00"
+SESSION_PASS_INTERVAL_SECONDS = 900
+CORRECTION_REASON = "settlement_observation_was_dated_on_the_settlement_session"
+UNCORRECTED_ROWS = "settlement_rows_not_corrected"
+
+# Official open completion (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201; pre-feed boundary
+# MEMBER-BOOK-PRE-OFFICIAL-FEED-OPEN-R1-20261208).  A mark observed with its decision bar carries the
+# collector same-day close; source ingest drops that bar's open (only an official open counts), so such a
+# mark is recorded with ``open: null`` and the decision of the previous mark does not fill.  Once the official
+# daily bar of the mark's session is in the governed daily bars store, the null open is completed -- once --
+# with that bar's official session open.  From ``OFFICIAL_FEED_START`` onward only rows of the tw-official
+# lineage are read; a relay or collector open is never used.  For sessions strictly before
+# ``OFFICIAL_FEED_START`` (which the latest-day OpenAPI feed can never retroactively supply), a stored
+# tw-official row is used when present; otherwise the governed exchange-published daily bar that the
+# admission fill already reads (``PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES``) completes a null open when
+# traded with a usable open (or gives the existing named ``no_official_open`` reason when ``not_traded``).
+# Completion never changes close, exposure, direction, source_ref or event_time: its only row write is
+# ``open: null -> completed open``.  A recorded open that differs from the governed bar is left as recorded
+# and reported (``open_mismatch``); a session the store does not have yet stays null and is retried on a
+# later pass; a session with no usable open (not traded / suspended) stays ``no_open_price`` with its named
+# reason.  The book-level ``official_open`` record names the source of every completion and the reason of
+# every session without an official open.
+OFFICIAL_OPEN_LINEAGE_PREFIX = "tw-official:"
+# Fixed official-feed start session: first trading day delivered by the scheduled connector
+# tw-twse-tpex-official-market, from read-only hosted daily_bars scan 2026-12-08T11:34Z (5724fc3b,
+# official-first-1134.txt). 2026-11-20 (gen 79) holds 96 tw-official rows from first scheduled run
+# ingest-141a211ba11c (openapi STOCK_DAY_ALL serves only the latest day, so earlier sessions can never
+# arrive through it). 2026-10-27..2026-11-13 and 2026-11-17..2026-11-19 hold 0 tw-official rows;
+# 2026-11-16 (gen 13) holds 88 tw-official rows written by the one-off capture repair run
+# repair-available-time-2026-11-16 (not the scheduled feed), so those repair rows do not move this start.
+OFFICIAL_FEED_START = "2026-11-20"
+PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES = (
+    "collector:collector-tw-twse-price-history:",
+    "collector:collector-tw-tpex-price-history:",
+)
+_OFFICIAL_WATERMARK_LOOKBACK = 8
+NO_OFFICIAL_OPEN = "no_official_open"
+_TAIPEI_OFFSET_HOURS = 8
+_OFFICIAL_OPEN_KEYS = ("completed", "no_official_open", "open_mismatch")
+
+
+def mark_session(event_time):
+    """Asia/Taipei session date (ISO) of a mark's event time."""
+    from datetime import timedelta, timezone
+    at = datetime.fromisoformat(str(event_time).replace("Z", "+00:00"))
+    if at.tzinfo is None:
+        raise ValueError("virtual book mark requires timezone")
+    return at.astimezone(timezone(timedelta(hours=_TAIPEI_OFFSET_HOURS))).date().isoformat()
+
+
+def _positive(row, name):
+    """``{name: float}`` when the stored row has a usable positive value, else ``{}``."""
+    value = usable_open(row.get(name))
+    return {} if value is None else {name: value}
+
+
+def governed_official_open_source(*, root=None, env=None):
+    """Official session opens and closes from the governed daily bars store (``DailyBarsReader``, read only).
+
+    This is the store the member book admission fill already reads on hosted (MEMBER-BOOK-FILL-HOSTED-
+    READER-20261127).  ``source(symbol, sessions)`` returns ``{"latest_official_bar": <newest stored trade
+    date with a tw-official row, or None>, "sessions": {session: result}}`` where ``result`` is ``{"open": float, "source_ref":
+    "daily_bars:<date>:<source_id>"}`` or ``{"no_official_open": reason, "source_ref": ...}``, each with
+    ``"close"`` when the same row has a usable close.
+    Sessions on or after ``OFFICIAL_FEED_START`` read only ``tw-official:`` rows; a session not stored yet
+    or holding only another lineage is left out (retried later).  Sessions before ``OFFICIAL_FEED_START``
+    prefer a stored ``tw-official:`` row when present, otherwise use the governed exchange-published daily
+    bar (``PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES``) when traded with a usable open (or record
+    ``not_traded`` as ``no_official_open``).  ``latest_official_bar`` always reflects only ``tw-official:``
+    rows.  One bounded read per requested session; any store fault raises and the caller leaves the rows
+    unchanged.
+    """
+    def source(symbol, sessions):
+        from services.research.governed_market_dataset import _reader, store_root
+
+        reader = _reader(Path(root) if root is not None else store_root(env))
+        try:
+            stored = set(reader.trade_dates())
+            out = {}
+            checked = {}
+
+            def day_rows(day):
+                if day not in checked:
+                    rows = reader.read_range(
+                        symbol, day, day, any_form=True,
+                        columns=["symbol", "trade_date", "open", "close", "source_id", "trading_status"])
+                    checked[day] = [r for r in rows if str(r.get("trade_date"))[:10] == day]
+                return checked[day]
+
+            def official_rows(day):
+                return [r for r in day_rows(day)
+                        if str(r.get("source_id") or "").startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)]
+
+            for day in sorted(set(sessions)):
+                if day not in stored:
+                    continue
+                official = official_rows(day)
+                if official:
+                    row = official[0]
+                    ref = f"daily_bars:{day}:{row['source_id']}"
+                    if row.get("trading_status") == "not_traded":
+                        out[day] = {"no_official_open": "not_traded", "source_ref": ref}
+                    elif usable_open(row.get("open")) is None:
+                        out[day] = {"no_official_open": "official_open_missing", "source_ref": ref}
+                    else:
+                        out[day] = {"open": float(row["open"]), "source_ref": ref}
+                    out[day].update(_positive(row, "close"))
+                    continue
+                if day >= OFFICIAL_FEED_START:
+                    continue
+                exchange = [
+                    r for r in day_rows(day)
+                    if str(r.get("source_id") or "").startswith(PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES)
+                ]
+                if not exchange:
+                    continue
+                traded = [
+                    r for r in exchange
+                    if r.get("trading_status") in (None, "traded") and usable_open(r.get("open")) is not None
+                ]
+                if traded:
+                    row = traded[0]
+                    out[day] = {"open": float(row["open"]), "source_ref": f"daily_bars:{day}:{row['source_id']}",
+                                **_positive(row, "close")}
+                    continue
+                not_traded = [r for r in exchange if r.get("trading_status") == "not_traded"]
+                if not_traded:
+                    row = not_traded[0]
+                    out[day] = {"no_official_open": "not_traded", "source_ref": f"daily_bars:{day}:{row['source_id']}",
+                                **_positive(row, "close")}
+            # the watermark is the newest stored date with a verified tw-official row, never a raw manifest
+            # date (collector-only days do not count); the walk back is bounded
+            latest = None
+            for day in sorted(stored, reverse=True)[:_OFFICIAL_WATERMARK_LOOKBACK]:
+                if official_rows(day):
+                    latest = day
+                    break
+            return {"latest_official_bar": latest, "sessions": out}
+        finally:
+            pool = getattr(reader, "_pool", None)
+            if pool is not None:
+                pool.shutdown(wait=False)
+
+    # Session marking and the settlement-row correction need closes; a source that only serves opens
+    # is only asked to complete them.
+    source.serves_closes = True
+    return source
+
+
+def governed_corporate_action_source(*, root=None, env=None, reader=None):
+    """Read-only official Taiwan corporate actions for member virtual book adjustments."""
+    def source(symbol, start_session, end_session):
+        from services.execution.lean_runtime.paper_runtime import (
+            read_governed_corporate_actions,
+            resolve_corporate_action_store_root,
+        )
+        from services.source_ingestion.corporate_action_reader import (
+            CorporateActionUnavailable,
+            _path as _ca_db_path,
+        )
+
+        if reader is None:
+            store_root = resolve_corporate_action_store_root(root, env=env)
+            if not _ca_db_path(store_root).is_file():
+                return []
+        try:
+            res = read_governed_corporate_actions(
+                [symbol],
+                start_session,
+                end_session,
+                root=root,
+                reader=reader,
+            )
+        except CorporateActionUnavailable:
+            return []
+        return list(res.get("actions") or [])
+
+    return source
+
+
+def _official_open_summary(books):
+    """Member-level view of the books' official open records (empty when none was ever completed).
+
+    ``unresolved`` lists every observation of every underlying -- the first one included, which no fill
+    covers -- whose open is still null without a named no-official-open reason; ``observations`` gives each
+    underlying's observation count and first session, so a reader can tell the coverage is complete."""
+    completed, no_official, mismatch, latest, unresolved, coverage = 0, [], [], [], [], []
+    for book in books:
+        record = book.get("official_open") or {}
+        named = record.get("no_official_open") or {}
+        completed += len(record.get("completed") or {})
+        no_official += [{"symbol": book["symbol"], "event_time": t, **v} for t, v in sorted(named.items())]
+        mismatch += [{"symbol": book["symbol"], "event_time": t, **v}
+                     for t, v in sorted((record.get("open_mismatch") or {}).items())]
+        latest.append(record.get("latest_official_bar"))
+        rows = book.get("observations") or []
+        unresolved += [{"symbol": book["symbol"], "event_time": r["event_time"],
+                        "session": mark_session(r["event_time"])}
+                       for r in rows if usable_open(r.get("open")) is None and r["event_time"] not in named]
+        coverage.append({"symbol": book["symbol"], "count": len(rows),
+                         "first_session": mark_session(rows[0]["event_time"]) if rows else None})
+    if not (completed or no_official or mismatch or any(latest)):
+        return {}
+    return {"official_open": {"completed": completed, "no_official_open": no_official,
+                              "latest_official_bar": min(latest) if all(latest) else None,
+                              "unresolved": unresolved, "observations": coverage},
+            "open_mismatch": mismatch}
+
+
+def _official_ref(source_ref, session):
+    """True only for a governed daily bars row of ``session`` with tw-official lineage."""
+    parts = str(source_ref or "").split(":", 2)
+    return len(parts) == 3 and parts[0] == "daily_bars" and parts[1] == session \
+        and parts[2].startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)
+
+
+def _completion_ref(source_ref, session):
+    """True for a governed daily bars row eligible to complete ``session``'s open.
+
+    Sessions on or after ``OFFICIAL_FEED_START`` accept only ``tw-official:`` rows; sessions strictly
+    before ``OFFICIAL_FEED_START`` also accept the governed exchange-published daily bar lineages
+    (``PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES``).
+    """
+    if _official_ref(source_ref, session):
+        return True
+    if not isinstance(session, str) or len(session) != 10 or session >= OFFICIAL_FEED_START:
+        return False
+    parts = str(source_ref or "").split(":", 2)
+    return len(parts) == 3 and parts[0] == "daily_bars" and parts[1] == session \
+        and parts[2].startswith(PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES)
+
+
+def _book_identity(book):
+    """Immutable identity of one member book: the comparison state of recorded opens is keyed by it."""
+    return (book.get("binding_id"), book.get("envelope_checksum"), book.get("member_id"), book.get("symbol"))
+
+
+def _taipei(event_time):
+    from datetime import timedelta, timezone
+    at = datetime.fromisoformat(str(event_time).replace("Z", "+00:00"))
+    return at.astimezone(timezone(timedelta(hours=_TAIPEI_OFFSET_HOURS)))
+
+
+def _row_at(row):
+    return datetime.fromisoformat(row["event_time"].replace("Z", "+00:00"))
+
+
+def _session_close_time(session):
+    return f"{session}T{SESSION_CLOSE_TIME}+08:00"
+
+
+def _is_session_open_time(event_time):
+    return _taipei(event_time).time().isoformat() == SESSION_OPEN_TIME
+
+
+def _is_settlement_row(row):
+    """A recorded mark dated at a session open: the shape a settlement observation had.  Replayed
+    admission rows copy that time of day and are decision rows; moved and carried rows never match."""
+    return not row.get("carried") and "moved_from" not in row \
+        and not str(row.get("source_ref") or "").startswith(ADMISSION_REPLAY_SOURCE_PREFIX) \
+        and _is_session_open_time(row["event_time"])
+
+
+def _same_exposure(left, right):
+    return math.isclose(left["exposure"], right["exposure"], rel_tol=0.0, abs_tol=1e-9)
+
+
+def _last_decision_at(book):
+    """Time of the newest row that holds a decision (carried session marks are not observations)."""
+    return max((_row_at(r) for r in book["observations"] if not r.get("carried")), default=None)
+
+
+def _carry_exposures(rows):
+    """Carried rows hold whatever was decided before them."""
+    for previous, row in zip(rows, rows[1:]):
+        if row.get("carried"):
+            row["exposure"] = previous["exposure"]
+
+
+def _attach_decision(row, decision, *, event_time, price, opened):
+    """Put a session's settled decision on its carried row; the governed prices stay."""
+    row.pop("carried")
+    row.update(exposure=decision["exposure"], source_ref=decision["source_ref"],
+               attached={"event_time": event_time, "price": price, "open": opened})
+    if "direction" in decision:
+        row["direction"] = decision["direction"]
+
+
+def _same_mark(prior, observation, book):
+    """A re-observation of a recorded bar is the same mark.  The one tolerated difference: the runtime
+    re-observes with the decision bar's null open after that open was completed from the official bar."""
+    if prior == observation:
+        return True
+    completed = (book.get("official_open") or {}).get("completed") or {}
+    if observation.get("open") is None and prior.get("open") is not None and prior["event_time"] in completed:
+        return {k: v for k, v in prior.items() if k != "open"} == \
+            {k: v for k, v in observation.items() if k != "open"}
+    return False
+
+
 class MemberVirtualBooks:
-    def __init__(self, path=None, *, legacy_paths=(), history_source=None, trading_day=None):
+    def __init__(self, path=None, *, legacy_paths=(), history_source=None, trading_day=None,
+                 official_open_source=None, corporate_action_source=None):
         """``legacy_paths``: earlier per-binding book files of this persona, read once to carry a member's
         recorded marks into this store.  ``history_source(member_id, member, symbol, sessions)`` returns
         ``{"source_ref", "rows": {session: {"exposure", "direction", "open", "close"}}, "gaps": {session:
-        reason}}`` for the admission fill (or raises with the reason); without one no session is filled."""
+        reason}}`` for the admission fill (or raises with the reason); without one no session is filled.
+        ``official_open_source(symbol, sessions)`` (see ``governed_official_open_source``) completes null
+        opens; without one no open is completed.  ``corporate_action_source(symbol, start_session,
+        end_session)`` returns governed ``tw_corporate_action`` rows for unit and mark adjustment."""
         self.path = Path(path) if path else None
         self.legacy_paths = [Path(p) for p in legacy_paths]
         self.history_source = history_source
         self.trading_day = trading_day or _default_trading_day
+        self.official_open_source = official_open_source
+        self.corporate_action_source = corporate_action_source
         self._legacy_books = None
         self._fill_attempted = set()
+        # (book identity, event_time) of recorded (non-null) opens already compared with the official open
+        # in this process: each book's row is compared at most once per process, never once per pass.  The
+        # official source reads are shared per pass (``cache``); the comparison state is per book, so two
+        # members holding the same symbol and session are each compared and reported.  A pass collects
+        # its comparisons in a pending set that joins this one only after the pass's candidate was
+        # validated and persisted: a rejected observation or failed write leaves the rows to be compared
+        # (and any mismatch reported) again.
+        self._open_checked = set()
+        # Sessions are marked on every observe and by ``snapshot`` at most once per interval, so a
+        # runtime with no settling decision (paused, nothing parked) still marks each session.
+        self._in_pass = False
+        self._last_pass = time.monotonic()
         if self.path:
             sweep_stale_temp_siblings(self.path)
         self.books = {}
@@ -476,18 +906,22 @@ class MemberVirtualBooks:
             self.snapshot()  # reject corrupt metrics before accepting new observations
 
     def observe(self, **observation):
-        if self.path is None:
-            return self._observe(**observation)
-        import fcntl
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with Path(str(self.path) + ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                if self.path.exists():
-                    self.books = MemberVirtualBooks(self.path).books
+        was_in_pass, self._in_pass = self._in_pass, True
+        try:
+            if self.path is None:
                 return self._observe(**observation)
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+            import fcntl
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with Path(str(self.path) + ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    if self.path.exists():
+                        self.books = MemberVirtualBooks(self.path).books
+                    return self._observe(**observation)
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+        finally:
+            self._in_pass = was_in_pass
 
     def _observe(self, *, binding_id, envelope_checksum, symbol, event_time,
                 price, source_ref, members, bar_frequency, open_price=None):
@@ -503,6 +937,9 @@ class MemberVirtualBooks:
             raise ValueError("virtual book annualisation requires daily bar cadence")
         candidate = copy.deepcopy(self.books)
         current_keys = set()
+        official_cache = {}
+        ca_cache = {}
+        open_checked = set()
         for member_id, member in members.items():
             key = json.dumps([binding_id, envelope_checksum, member_id, symbol])
             if key not in candidate:
@@ -514,9 +951,8 @@ class MemberVirtualBooks:
                          and b["version"] == member["version"] and b["symbol"] == symbol
                          and b["underlying_count"] == member.get("underlying_count", 1)]
                 if prior:
-                    latest = max(prior, key=lambda b: b["observations"][-1]["event_time"])
-                    latest_at = datetime.fromisoformat(latest["observations"][-1]["event_time"].replace("Z", "+00:00"))
-                    if at <= latest_at:
+                    latest = max(prior, key=_last_decision_at)
+                    if at <= _last_decision_at(latest):
                         # Duplicate/noop observation of a retired envelope must not
                         # move the current book back to its obsolete scope.
                         key = json.dumps([latest["binding_id"], latest["envelope_checksum"], member_id, symbol])
@@ -530,7 +966,7 @@ class MemberVirtualBooks:
                     # discarded scope and delete that member's newer current book.
                     newer = [b for b in candidate.values() if b["member_id"] == member_id
                              and b["symbol"] == symbol and b["observations"]
-                             and at <= datetime.fromisoformat(b["observations"][-1]["event_time"].replace("Z", "+00:00"))]
+                             and at <= _last_decision_at(b)]
                     if newer:
                         current_keys.update(json.dumps([b["binding_id"], b["envelope_checksum"], member_id, symbol])
                                             for b in newer)
@@ -551,6 +987,10 @@ class MemberVirtualBooks:
                 # A book created (or carried) before its views carried the admission time records
                 # the first one exactly once; a recorded admitted_at is never rewritten.
                 book["admitted_at"] = member["joined_at"]
+            # Rows recorded on their settlement session move first, and recorded null opens whose
+            # official bar has landed are completed, before this mark is compared or appended.
+            self._correct_settlement_rows(book, official_cache)
+            self._complete_books([book], official_cache, open_checked)
             view = member["view"]
             strength = 1.0 if view["strength"] is None else view["strength"]
             if not isinstance(strength, (int, float)) or not math.isfinite(strength) or not 0 <= strength <= 1:
@@ -559,18 +999,16 @@ class MemberVirtualBooks:
             observation = {"event_time": event_time, "price": price, "open": usable_open(open_price),
                            "source_ref": source_ref, "exposure": exposure,
                            "direction": {"LONG": 1, "SHORT": -1, "FLAT": 0}[view["direction"]]}
-            rows = book["observations"]
-            if rows:
-                previous_at = datetime.fromisoformat(rows[-1]["event_time"].replace("Z", "+00:00"))
-                if at <= previous_at:
-                    prior = next((row for row in rows if row["event_time"] == event_time), None)
-                    if prior is not None:
-                        if prior != observation:
-                            raise ValueError("conflicting virtual mark for the same bar")
-                        continue
-                    raise ValueError("out-of-order virtual mark")
-            rows.append(observation)
+            if not self._record_decision(book, observation):
+                continue
+            self._correct_settlement_rows(book, official_cache)
             self._fill_admission(key, book, member_id, member, symbol)
+            # The sessions up to the newest stored bar (the settlement session included) are marked.
+            self._mark_sessions(book, official_cache, open_checked)
+            # A mark observed after its official bar was stored (a late or replayed decision) is
+            # completed in the same pass; otherwise it is retried on a later one.
+            self._complete_books([book], official_cache, open_checked)
+            self._sync_corporate_actions([book], ca_cache)
         # This is a persona store: publication moves the current member/symbol book,
         # rather than retaining a second envelope-scoped copy in unfiltered reads.
         candidate = {key: book for key, book in candidate.items()
@@ -580,7 +1018,237 @@ class MemberVirtualBooks:
             atomic_write_text(self.path, json.dumps(
                 {"schema_version": "member_virtual_books.v1", "books": candidate}, allow_nan=False))
         self.books = candidate
+        self._open_checked |= open_checked
         return self.snapshot(binding_id=binding_id, envelope_checksum=envelope_checksum)
+
+    def _record_decision(self, book, observation):
+        """Put one observed decision on its session's row; ``False`` when it is already recorded."""
+        rows = book["observations"]
+        event_time = observation["event_time"]
+        at, session = _row_at(observation), mark_session(event_time)
+        exact = next((r for r in rows if r["event_time"] == event_time and not r.get("carried")), None)
+        if exact is not None and "moved_from" not in exact and "attached" not in exact:
+            if not _same_mark(exact, observation, book):
+                raise ValueError("conflicting virtual mark for the same bar")
+            return False
+        # A settlement-dated observation (released before this rule) is not its session's decision:
+        # it is recorded as it came and moved by the correction.
+        settlement = self._bar_source and _is_settlement_row(observation)
+        if settlement:
+            moved = next((o["row"] for o in (book.get("session_correction") or {}).get("original_rows", [])
+                          if o["row"]["event_time"] == event_time), None)
+            if moved is not None:
+                if not _same_exposure(moved, observation):
+                    raise ValueError("conflicting virtual mark for the same bar")
+                return False
+        else:
+            same_session = [r for r in rows if mark_session(r["event_time"]) == session]
+            held = next((r for r in same_session if not r.get("carried")
+                         and not (self._bar_source and _is_settlement_row(r))), None)
+            if held is not None:
+                if not _same_exposure(held, observation):
+                    raise ValueError("conflicting virtual mark for the same bar")
+                return False
+            carried = next((r for r in same_session if r.get("carried")), None)
+            if carried is not None:
+                _attach_decision(carried, observation, event_time=event_time,
+                                 price=observation["price"], opened=observation["open"])
+                _carry_exposures(rows)
+                return True
+        if not settlement and any(_row_at(r) >= at and not r.get("carried")
+                                  and not (self._bar_source and _is_settlement_row(r)) for r in rows):
+            raise ValueError("out-of-order virtual mark")
+        rows.append(observation)
+        rows.sort(key=_row_at)
+        _carry_exposures(rows)
+        return True
+
+    @property
+    def _bar_source(self):
+        """True when the official source serves session closes too."""
+        return bool(getattr(self.official_open_source, "serves_closes", False))
+
+    def _read_sessions(self, symbol, days, cache):
+        """Governed bars of ``days``, one source read per symbol and day in a pass; ``None`` on a fault."""
+        cached = cache.get(symbol)
+        missing = [day for day in days if cached is None or day not in cached["asked"]]
+        if missing:
+            try:
+                result = self.official_open_source(symbol, sorted(missing))
+            except Exception as exc:  # noqa: BLE001 - an unreadable store leaves the rows as recorded
+                import logging
+                logging.getLogger(__name__).warning(
+                    "official open source unavailable for %s: %s", symbol, type(exc).__name__)
+                return None
+            cached = cache.setdefault(symbol, {"asked": set(), "sessions": {}, "latest_official_bar": None})
+            cached["asked"].update(missing)
+            cached["sessions"].update((result or {}).get("sessions") or {})
+            cached["latest_official_bar"] = (result or {}).get("latest_official_bar") \
+                or cached["latest_official_bar"]
+        return cached
+
+    def _previous_trading_day(self, session):
+        from datetime import date as _date, timedelta
+        day = _date.fromisoformat(session)
+        for _ in range(30):
+            day -= timedelta(days=1)
+            if self.trading_day(day):
+                return day.isoformat()
+        raise ValueError("no_previous_trading_session")
+
+    def _correct_settlement_rows(self, book, cache):
+        """Move rows recorded on their settlement session to the decision session (see module notes)."""
+        if not self._bar_source:
+            return
+        rows = book["observations"]
+        pending = [r for r in rows if _is_settlement_row(r)]
+        record = copy.deepcopy(book.get("session_correction") or {})
+        if not pending and not record.get("unmoved"):
+            return
+        unmoved, previous = {}, {}
+        for row in pending:
+            try:
+                previous[row["event_time"]] = self._previous_trading_day(mark_session(row["event_time"]))
+            except Exception:  # noqa: BLE001 - a calendar that cannot answer proves nothing
+                unmoved[row["event_time"]] = "trading_calendar_unavailable"
+        days = set(previous.values()) | {mark_session(t) for t in previous}
+        cached = self._read_sessions(book["symbol"], days, cache) if days else None
+        originals = record.setdefault("original_rows", [])
+        from datetime import timezone
+        now = datetime.now(timezone.utc).isoformat()
+        for row in pending:
+            event_time = row["event_time"]
+            if event_time not in previous:
+                continue
+            if cached is None:
+                unmoved[event_time] = "governed_bars_unavailable"
+                continue
+            own_day, day = mark_session(event_time), previous[event_time]
+            own, bar = cached["sessions"].get(own_day), cached["sessions"].get(day)
+            if not own or not _completion_ref(own.get("source_ref"), own_day):
+                unmoved[event_time] = "settlement_session_bar_missing"
+                continue
+            opened = usable_open(own.get("open"))
+            if opened is None or not math.isclose(row["price"], opened, rel_tol=0.0, abs_tol=1e-9) \
+                    or (row.get("open") is not None
+                        and not math.isclose(row["open"], row["price"], rel_tol=0.0, abs_tol=1e-9)):
+                unmoved[event_time] = "price_is_not_the_session_open"
+                continue
+            if not bar or not _completion_ref(bar.get("source_ref"), day) or usable_open(bar.get("close")) is None \
+                    or (usable_open(bar.get("open")) is None and not bar.get("no_official_open")):
+                unmoved[event_time] = "decision_session_bar_missing"
+                continue
+            holder = next((r for r in rows if r is not row and mark_session(r["event_time"]) == day), None)
+            original = copy.deepcopy(row)
+            if holder is None:
+                action, target = "moved", {
+                    "event_time": _session_close_time(day), "price": float(bar["close"]),
+                    "open": usable_open(bar.get("open")), "source_ref": row["source_ref"],
+                    "exposure": row["exposure"], "moved_from": event_time,
+                    **({"direction": row["direction"]} if "direction" in row else {})}
+                rows[rows.index(row)] = target
+            elif holder.get("carried"):
+                action, target = "attached", holder
+                _attach_decision(holder, row, event_time=event_time, price=row["price"], opened=row.get("open"))
+                rows.remove(row)
+            elif _is_settlement_row(holder):
+                unmoved[event_time] = "decision_session_holds_an_unmoved_row"
+                continue
+            elif _same_exposure(holder, row):
+                action, target = "dropped_repeat", None
+                rows.remove(row)
+            else:
+                unmoved[event_time] = "decision_session_holds_a_different_exposure"
+                continue
+            originals.append({"row": original, "action": action, "decision_session": day, "corrected_at": now})
+            self._move_open_record(book, event_time, target if action == "moved" else None, bar)
+        rows.sort(key=_row_at)
+        _carry_exposures(rows)
+        record.pop("unmoved", None)
+        if unmoved:
+            record["unmoved"] = unmoved
+        if not originals:
+            record.pop("original_rows")
+        if record:
+            record["reason"] = CORRECTION_REASON
+        if record != (book.get("session_correction") or {}):
+            if record:
+                book["session_correction"] = record
+            else:
+                book.pop("session_correction", None)
+
+    @staticmethod
+    def _move_open_record(book, old_time, target, bar):
+        """The ``official_open`` entries of a corrected row follow it; a removed row keeps none."""
+        record = copy.deepcopy(book.get("official_open") or {})
+        for name in _OFFICIAL_OPEN_KEYS:
+            (record.get(name) or {}).pop(old_time, None)
+        if target is not None:
+            if target["open"] is not None:
+                record.setdefault("completed", {})[target["event_time"]] = bar["source_ref"]
+            else:
+                record.setdefault("no_official_open", {})[target["event_time"]] = {
+                    "reason": str(bar["no_official_open"]), "source_ref": bar["source_ref"]}
+        record = {k: v for k, v in record.items() if v}
+        if record:
+            book["official_open"] = record
+        else:
+            book.pop("official_open", None)
+
+    def _mark_sessions(self, book, cache, open_checked):
+        """Give every trading session after the first row a row from its governed bar."""
+        rows = book.get("observations") or []
+        if not self._bar_source or not rows:
+            return
+        from datetime import date as _date, timedelta, timezone
+        today = datetime.now(timezone(timedelta(hours=_TAIPEI_OFFSET_HOURS))).date()
+        have = {mark_session(r["event_time"]) for r in rows}
+        unmarked = (book.get("session_marks") or {}).get("unmarked") or {}
+        wanted, day = [], _date.fromisoformat(mark_session(rows[0]["event_time"])) + timedelta(days=1)
+        try:
+            while day <= today:
+                if day.isoformat() not in have and day.isoformat() not in unmarked and self.trading_day(day):
+                    wanted.append(day.isoformat())
+                day += timedelta(days=1)
+        except Exception as exc:  # noqa: BLE001 - no calendar, no marks
+            import logging
+            logging.getLogger(__name__).warning("trading calendar unavailable: %s", type(exc).__name__)
+        cached = self._read_sessions(book["symbol"], wanted, cache) if wanted else None
+        if cached is None:
+            return
+        added, skipped = [], {}
+        for session in wanted:
+            bar = cached["sessions"].get(session)
+            if not isinstance(bar, dict) or not _completion_ref(bar.get("source_ref"), session):
+                continue  # not stored yet: retried on a later pass
+            close, opened = usable_open(bar.get("close")), usable_open(bar.get("open"))
+            if close is None:
+                if bar.get("no_official_open"):
+                    skipped[session] = {"reason": str(bar["no_official_open"]), "source_ref": bar["source_ref"]}
+                continue
+            if opened is None and not bar.get("no_official_open"):
+                continue
+            row = {"event_time": _session_close_time(session), "price": close, "open": opened,
+                   "source_ref": bar["source_ref"], "exposure": 0.0, "direction": 0, "carried": True}
+            added.append(row)
+            if opened is None:
+                record = copy.deepcopy(book.get("official_open") or {})
+                record.setdefault("no_official_open", {})[row["event_time"]] = {
+                    "reason": str(bar["no_official_open"]), "source_ref": bar["source_ref"]}
+                book["official_open"] = record
+            else:
+                open_checked.add((_book_identity(book), row["event_time"]))
+        if skipped:
+            book["session_marks"] = {"unmarked": {**unmarked, **skipped}}
+        if added:
+            rows.extend(added)
+            rows.sort(key=_row_at)
+            _carry_exposures(rows)
+            record = copy.deepcopy(book.get("official_open") or {})
+            latest = cached.get("latest_official_bar")
+            if latest and (record.get("latest_official_bar") or "") < latest:
+                record["latest_official_bar"] = latest
+                book["official_open"] = record
 
     def _carry_legacy(self, member_id, member, symbol):
         """The member's recorded marks from earlier per-binding book files, merged by event time, or ``None``.
@@ -611,14 +1279,227 @@ class MemberVirtualBooks:
         if not matches:
             return None
         rows = {}
+        corrected = {o["row"]["event_time"] for _, book in matches
+                     for o in (book.get("session_correction") or {}).get("original_rows", [])}
         for _, book in matches:
             for row in book["observations"]:
-                rows.setdefault(row["event_time"], copy.deepcopy(row))
+                if row["event_time"] not in corrected:
+                    rows.setdefault(row["event_time"], copy.deepcopy(row))
         ordered = sorted(rows.values(), key=lambda r: datetime.fromisoformat(r["event_time"].replace("Z", "+00:00")))
         carried = copy.deepcopy(matches[0][1])
         carried.pop("admission_fill", None)
         carried.update(observations=ordered, carried_from=sorted({name for name, _ in matches}))
         return carried
+
+    def complete_official_opens(self):
+        """One pass over every book of the store: settlement-dated rows are corrected, missing sessions
+        are marked and null opens are completed (see the module notes).
+
+        Runs under the store's file lock, re-reads the store, writes it atomically only when a book
+        changed, and returns the number of completed opens.  Without an ``official_open_source`` nothing
+        is read or written."""
+        if self.official_open_source is None:
+            return 0
+        was_in_pass, self._in_pass = self._in_pass, True
+        try:
+            return self._run_pass()
+        finally:
+            self._in_pass = was_in_pass
+            self._last_pass = time.monotonic()
+
+    def _pass_over(self, books, open_checked):
+        cache, ca_cache, completed = {}, {}, 0
+        for book in books:
+            self._correct_settlement_rows(book, cache)
+            self._mark_sessions(book, cache, open_checked)
+            completed += self._complete_books([book], cache, open_checked)
+            self._sync_corporate_actions([book], ca_cache)
+        return completed
+
+    def _run_pass(self):
+        if self.path is None:
+            candidate = copy.deepcopy(self.books)
+            open_checked = set()
+            completed = self._pass_over(candidate.values(), open_checked)
+            self.books = candidate
+            self._open_checked |= open_checked
+            return completed
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with Path(str(self.path) + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if self.path.exists():
+                    self.books = MemberVirtualBooks(self.path).books
+                candidate = copy.deepcopy(self.books)
+                open_checked = set()
+                completed = self._pass_over(candidate.values(), open_checked)
+                if candidate != self.books:
+                    atomic_write_text(self.path, json.dumps(
+                        {"schema_version": "member_virtual_books.v1", "books": candidate}, allow_nan=False))
+                    self.books = candidate
+                self._open_checked |= open_checked
+                return completed
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _complete_books(self, books, cache, open_checked):
+        """Complete null opens of ``books`` in place; ``cache`` holds one source result per symbol per pass.
+
+        Recorded opens compared in this pass are added to ``open_checked``; the caller joins them to
+        ``self._open_checked`` only once the pass's candidate is persisted.  Returns the number of rows whose open was completed.  A source fault leaves every row unchanged."""
+        if self.official_open_source is None:
+            return 0
+        completed = 0
+        for book in books:
+            symbol = book.get("symbol")
+            rows = book.get("observations") or []
+            record = book.get("official_open") or {}
+            settled = set(record.get("completed", {})) | set(record.get("open_mismatch", {})) \
+                | set(record.get("no_official_open", {}))
+            wanted = {}
+            for row in rows:
+                event_time = row["event_time"]
+                if event_time in settled:
+                    continue
+                compared = (_book_identity(book), event_time)
+                if row.get("open") is None or (compared not in self._open_checked and compared not in open_checked):
+                    wanted[mark_session(event_time)] = True
+            if not wanted:
+                continue
+            cached = self._read_sessions(symbol, wanted, cache)
+            if cached is None:
+                continue
+            completed += self._apply_official_opens(book, cached, open_checked)
+        return completed
+
+    def _apply_official_opens(self, book, cached, open_checked):
+        rows = book["observations"]
+        record = copy.deepcopy(book.get("official_open") or {})
+        for name in _OFFICIAL_OPEN_KEYS:
+            record.setdefault(name, {})
+        completed = 0
+        for row in rows:
+            event_time = row["event_time"]
+            if event_time in record["completed"] or event_time in record["open_mismatch"] \
+                    or event_time in record["no_official_open"]:
+                continue
+            day = mark_session(event_time)
+            got = cached["sessions"].get(day)
+            if not isinstance(got, dict) or not _completion_ref(got.get("source_ref"), day):
+                continue  # not stored yet, or not an eligible governed lineage for this session: retried later
+            official = usable_open(got.get("open"))
+            if row.get("open") is None:
+                if official is not None:
+                    row["open"] = official  # the only row write: null -> official open
+                    record["completed"][event_time] = got["source_ref"]
+                    completed += 1
+                elif got.get("no_official_open"):
+                    record["no_official_open"][event_time] = {"reason": str(got["no_official_open"]),
+                                                              "source_ref": got["source_ref"]}
+                continue
+            open_checked.add((_book_identity(book), event_time))
+            if official is not None and not math.isclose(row["open"], official, rel_tol=0.0, abs_tol=1e-9):
+                # A recorded open is never overwritten; the difference is reported with both values.
+                record["open_mismatch"][event_time] = {"recorded_open": row["open"], "official_open": official,
+                                                       "source_ref": got["source_ref"]}
+        latest = cached.get("latest_official_bar")
+        if latest and (record.get("latest_official_bar") or "") < latest:
+            record["latest_official_bar"] = latest
+        record = {k: v for k, v in record.items() if v}
+        if record != (book.get("official_open") or {}):
+            book["official_open"] = record
+        return completed
+
+    def apply_corporate_actions(self, actions=None):
+        """Record validated corporate actions on matching member books idempotently.
+
+        When ``actions`` is omitted, queries ``self.corporate_action_source`` once
+        per held symbol across its observed session span.  Returns the number of
+        newly applied (book, action_id) records.
+        """
+        if actions is None and self.corporate_action_source is None:
+            return 0
+        if self.path is None:
+            candidate = copy.deepcopy(self.books)
+            applied = self._sync_corporate_actions(candidate.values(), {}, explicit_actions=actions)
+            self.books = candidate
+            return applied
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with Path(str(self.path) + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if self.path.exists():
+                    self.books = MemberVirtualBooks(self.path).books
+                candidate = copy.deepcopy(self.books)
+                applied = self._sync_corporate_actions(candidate.values(), {}, explicit_actions=actions)
+                if candidate != self.books:
+                    atomic_write_text(self.path, json.dumps(
+                        {"schema_version": "member_virtual_books.v1", "books": candidate}, allow_nan=False))
+                    self.books = candidate
+                return applied
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _sync_corporate_actions(self, books, cache, *, explicit_actions=None):
+        if explicit_actions is None and self.corporate_action_source is None:
+            return 0
+        from services.execution.lean_runtime.paper_runtime import (
+            symbol_matches_corporate_action,
+            validate_corporate_action_row,
+        )
+        from services.source_ingestion.corporate_action_reader import MAX_SPAN_DAYS
+        from datetime import date as _date, timedelta
+
+        applied = 0
+        for book in books:
+            rows = book.get("observations") or []
+            if not rows:
+                continue
+            symbol = book.get("symbol")
+            first_day = mark_session(rows[0]["event_time"])
+            last_day = mark_session(rows[-1]["event_time"])
+            if explicit_actions is not None:
+                raw_actions = list(explicit_actions)
+            else:
+                start_d = _date.fromisoformat(first_day)
+                end_d = _date.fromisoformat(last_day)
+                if (end_d - start_d).days > MAX_SPAN_DAYS:
+                    start_d = end_d - timedelta(days=MAX_SPAN_DAYS)
+                cache_key = (symbol, start_d.isoformat(), end_d.isoformat())
+                if cache_key not in cache:
+                    try:
+                        cache[cache_key] = list(
+                            self.corporate_action_source(symbol, start_d.isoformat(), end_d.isoformat()) or []
+                        )
+                    except Exception as exc:  # noqa: BLE001 - unreadable source leaves book unchanged
+                        import logging
+                        logging.getLogger(__name__).warning(
+                            "corporate action source unavailable for %s: %s", symbol, type(exc).__name__
+                        )
+                        cache[cache_key] = []
+                raw_actions = cache[cache_key]
+            if not raw_actions:
+                continue
+            recorded = dict(book.get("corporate_actions") or {})
+            for action in raw_actions:
+                if not isinstance(action, dict) or not symbol_matches_corporate_action(symbol, action):
+                    continue
+                validated, err = validate_corporate_action_row(action)
+                if validated is None:
+                    continue
+                if validated["action_id"] in recorded:
+                    continue
+                # Only record actions that occur strictly after the first mark (or on/after first mark
+                # if applied explicitly before the ex-date bar arrives).
+                if explicit_actions is None and not (first_day < validated["effective_date"] <= last_day):
+                    continue
+                recorded[validated["action_id"]] = validated
+                applied += 1
+            if recorded and recorded != (book.get("corporate_actions") or {}):
+                book["corporate_actions"] = recorded
+        return applied
 
     def _fill_admission(self, key, book, member_id, member, symbol):
         """Complete the book from admission to its first live mark once (see the module notes above)."""
@@ -684,28 +1565,43 @@ class MemberVirtualBooks:
 
     def snapshot(self, *, binding_id=None, envelope_checksum=None, baseline_resolver=None):
         """``baseline_resolver(artifact_id, checksum, symbols)`` returns the member's own baseline."""
-        groups = {}
+        if self._bar_source and not self._in_pass \
+                and time.monotonic() - self._last_pass >= SESSION_PASS_INTERVAL_SECONDS:
+            try:
+                self.complete_official_opens()
+            except Exception as exc:  # noqa: BLE001 - reading the books never fails on the pass
+                import logging
+                logging.getLogger(__name__).warning("member book session pass deferred: %s", type(exc).__name__)
+        groups, span_ends = {}, {}
         for book in self.books.values():
             if binding_id and book["binding_id"] != binding_id:
                 continue
             if envelope_checksum and book["envelope_checksum"] != envelope_checksum:
                 continue
             rows = book["observations"]
-            marks = [{"exposure": r["exposure"], "open": r.get("open"), "close": r["price"],
-                      "date": r["event_time"]} for r in rows]
+            actions = _ordered_book_corporate_actions(book)
+            marks, units_factor = _adjusted_book_marks(rows, actions)
             # Decisions of mark D are filled at the open of mark D+1 (shared convention); a mark
             # without a recorded open gives no fill and is listed in ``fill_gaps``.
             gross_series, fills = next_open_net_returns(book["symbol"], marks, with_costs=False)
             net_series, _ = next_open_net_returns(book["symbol"], marks)
-            spans = [(previous["event_time"], row["event_time"]) for previous, row in zip(rows, rows[1:])]
+            # Intervals are keyed by session: underlyings may spell the same session's time differently.
+            sessions = [mark_session(row["event_time"]) for row in rows]
+            spans = list(zip(sessions, sessions[1:]))
+            ends = {span: row["event_time"] for span, row in zip(spans, rows[1:])}
             returns = dict(zip(spans, gross_series))
             net = dict(zip(spans, net_series))
+            no_official = (book.get("official_open") or {}).get("no_official_open") or {}
             book_fills = [{"symbol": book["symbol"], "decision_time": rows[f["decision_index"]]["event_time"],
                            "fill_time": rows[f["index"]]["event_time"], **{k: f[k] for k in (
                                "price", "filled", "reason", "decided_exposure", "exposure_after")}}
                           for f in fills]
+            for fill in book_fills:
+                if not fill["filled"] and fill["fill_time"] in no_official:
+                    fill["no_official_open_reason"] = no_official[fill["fill_time"]]["reason"]
             key = (book["binding_id"], book["envelope_checksum"], book["member_id"])
-            groups.setdefault(key, []).append((book, returns, net, book_fills))
+            groups.setdefault(key, []).append((book, returns, net, book_fills, actions, units_factor))
+            span_ends.update(ends)
         result = []
         for group in groups.values():
             book = group[0][0]
@@ -713,33 +1609,50 @@ class MemberVirtualBooks:
             if isinstance(count, bool) or not isinstance(count, int) or count < 1:
                 raise ValueError("invalid virtual book underlying count")
             all_underlyings = len(group) == count
-            complete = all_underlyings and len({b["observations"][-1]["event_time"] for b, _, _, _ in group}) == 1
+            complete = all_underlyings and len({mark_session(b["observations"][-1]["event_time"])
+                                                for b, *_ in group}) == 1
             # Only common, observed return intervals enter member metrics. A
             # missing underlying mark never becomes a fabricated zero return.
-            dates = set.intersection(*(set(returns) for _, returns, _, _ in group)) if all_underlyings else set()
+            dates = set.intersection(*(set(returns) for _, returns, *_ in group)) if all_underlyings else set()
             dates = sorted(dates)
-            returns = [math.fsum(series[day] for _, series, _, _ in group) / count for day in dates]
-            net_returns = [math.fsum(series[day] for _, _, series, _ in group) / count for day in dates]
-            underlyings = [{"symbol": subbook["symbol"], **virtual_book_metrics(list(series.values())),
-                            "as_of": subbook["observations"][-1]["event_time"]}
-                           for subbook, series, _, _ in group]
+            returns = [math.fsum(series[day] for _, series, *_ in group) / count for day in dates]
+            net_returns = [math.fsum(series[day] for _, _, series, *_ in group) / count for day in dates]
+            underlyings = [
+                {
+                    "symbol": subbook["symbol"],
+                    **virtual_book_metrics(list(series.values())),
+                    "as_of": subbook["observations"][-1]["event_time"],
+                    **(
+                        {"units_factor": u_factor, "corporate_actions": list(sub_actions)}
+                        if sub_actions
+                        else {}
+                    ),
+                }
+                for subbook, series, _, _, sub_actions, u_factor in group
+            ]
+            all_actions = [a for *_, sub_actions, _ in group for a in sub_actions]
             result.append({**{k: v for k, v in book.items()
-                              if k not in {"observations", "symbol", "underlying_count"}},
+                              if k not in {"observations", "symbol", "underlying_count", "official_open", "corporate_actions",
+                                           "session_correction", "session_marks"}},
+                           **_official_open_summary(b for b, *_ in group),
+                           **({"corporate_actions": all_actions} if all_actions else {}),
                            **virtual_book_metrics(returns), "underlyings": underlyings,
-                           "since_inception": all(_since_inception(b) for b, _, _, _ in group),
+                           "since_inception": all(_since_inception(b) for b, *_ in group),
                            "since_inception_reason": next((r for r in (_since_inception_reason(b)
-                                                                        for b, _, _, _ in group) if r), None),
-                           "dates": [end[:10] for _, end in dates],
+                                                                        for b, *_ in group) if r), None),
+                           "dates": [end for _, end in dates],
                            "returns": returns,
-                           "source_ref": sorted({r["source_ref"] for b, _, _, _ in group for r in b["observations"]}),
+                           # decision sources only: a carried session names its bar on its own row
+                           "source_ref": sorted({r["source_ref"] for b, *_ in group for r in b["observations"]
+                                                 if not r.get("carried")}),
                            "net_of_costs": {**virtual_book_metrics(net_returns, basis=NET_BASIS),
                                "returns": net_returns},
                            "aggregation": "equal_notional_per_underlying",
                            "fill_convention": FILL_CONVENTION,
-                           "fills": [f for *_, group_fills in group for f in group_fills],
-                           "fill_gaps": [f for *_, group_fills in group for f in group_fills if not f["filled"]],
+                           "fills": [f for _, _, _, group_fills, _, _ in group for f in group_fills],
+                           "fill_gaps": [f for _, _, _, group_fills, _, _ in group for f in group_fills if not f["filled"]],
                            "marks_complete": complete,
-                           "as_of": dates[-1][1] if dates else None})
+                           "as_of": span_ends[dates[-1]] if dates else None})
             if baseline_resolver is not None:
                 from services.evolution.approved_baselines import compare_member_book
                 member = result[-1]
@@ -749,14 +1662,14 @@ class MemberVirtualBooks:
                 if isinstance(baseline, dict) and baseline.get("status") == "approved":
                     # The gate scores one common window; replay only when every
                     # underlying is observed and all share the same bar times.
-                    times = {tuple(row["event_time"] for row in b["observations"]) for b, _, _, _ in group}
+                    times = {tuple(mark_session(row["event_time"]) for row in b["observations"]) for b, *_ in group}
                     if not all_underlyings:
                         gate_book, reason = None, "underlying_marks_missing"
                     elif not complete or len(times) != 1:
                         gate_book, reason = None, "histories_not_aligned_to_common_window"
                     else:
                         gate_book, reason = gate_basis_metrics(
-                            [b for b, _, _, _ in group], baseline.get("order_quantity"))
+                            [b for b, *_ in group], baseline.get("order_quantity"))
                     member["gate_basis"] = gate_book if gate_book else {"unavailable_reason": reason}
                 member["baseline_comparison"] = compare_member_book(baseline, member)
         return result

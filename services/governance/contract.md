@@ -76,13 +76,31 @@ service applies an approved decision through its own route. Propose-time rules (
 route `POST /api/personas/{persona_id}/lesson-rule-proposals` is the only producer; harness patches
 from the same route go through the existing harness pipeline instead.
 
+**Trade-lesson candidate endorsement approvals (TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203)**:
+`target_type` may be `trade_lesson_candidate` for a human-initiated endorsement review of a
+qualifying sensitive or canary/live trade lesson candidate (never mislabeled as an already endorsed
+rule proposal or strategy asset). It is a pending decision record only: proposing or approving one
+never endorses, merges, or deploys anything by itself; Memory re-reads and validates the exact
+decided approval before endorsing or merging the candidate. Propose-time rules (`422` otherwise):
+`persona_id` is set, `risk_level` is `medium`, `high`, or `critical` (so an `automated_gate` cannot
+decide), and any `subject` fields supplied (`purpose=trade_lesson_endorsement`,
+`lesson_candidate_id`, `reflection_version`, `persona_id`) must match `target_id`, `target_version`,
+and `persona_id`. Operators (`operator`) or `approval_proposer` may propose and read back within
+their tenant; authorized human reviewers decide through `/review` and `/decide` under the existing
+write-authority matrix.
+
 ---
 
 ### `GET /api/governance/approvals`
-List decisions.  Supports filters: `target_type`, `target_id`,
-`decision_state`, `risk_level`.  Returns most-recent first.
-Returns every decision of the target, including expired, rejected, revoked and
-superseded ones (history is never deleted).  Consumers that bound a candidate
+List decisions.  Supports filters: `target_type`, `target_id` (single, comma-separated,
+or repeated, up to 256), `target_version` (single, comma-separated, or repeated, up to 256),
+`target_ref` (repeated `<target_id>@<target_version>` exact pair filter, up to 256),
+`persona_id`, `decision_state`, `decision_id`, `risk_level`, and optional bounded row cap
+`limit` (`1..500`).  Returns most-recent first.  When `limit` is supplied, the owner enforces
+the cap in SQL and sets `X-Pantheon-Approvals-Limit` and `X-Pantheon-Approvals-Truncated`
+(`true` or `false`) so bounded readers never mistake truncation for absence of decisions.
+Without `limit`, returns every matching decision of the target, including expired, rejected,
+revoked and superseded ones (history is never deleted).  Consumers that bound a candidate
 read count only current decisions; see `approval_authority.bound_candidate_history`.
 
 ---

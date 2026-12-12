@@ -17,51 +17,56 @@ import pytest
 from services.control_plane.bff.personas import service as persona_service_module
 from services.control_plane.bff.tests import test_persona_archived_lifecycle as lifecycle
 
-_DELAY = 0.4
 
-
-def _slow(ports: Any, name: str, log: List[str], delay: float = _DELAY) -> None:
+def _record_calls(
+    ports: Any,
+    name: str,
+    log: List[str],
+    *,
+    defaults_barrier: threading.Barrier | None = None,
+    barrier_passed: List[bool] | None = None,
+) -> None:
     original = getattr(ports, name)
 
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
-        log.append(f"{name}:{bool(kwargs.get('include_market_persona_defaults'))}")
-        time.sleep(delay)
+        is_defaults = bool(kwargs.get("include_market_persona_defaults"))
+        log.append(f"{name}:{is_defaults}")
+        if is_defaults and defaults_barrier is not None:
+            if defaults_barrier.wait() == 0 and barrier_passed is not None:
+                barrier_passed.append(True)
         return original(*args, **kwargs)
 
     setattr(ports, name, _wrapped)
 
 
-def _timed_items(ports: Any):
-    started = time.perf_counter()
-    items = lifecycle._run_with_persona_service(ports, lifecycle._fleet_items)
-    return items, time.perf_counter() - started
-
-
 def test_delayed_defaults_league_and_pools_overlap_instead_of_serializing() -> None:
     ports = lifecycle._archived_ports()
     log: List[str] = []
-    _slow(ports, "list_persona_league", log)
-    _slow(ports, "list_capital_pools", log)
-    _slow(ports, "list_personas", log)
+    # records -> league -> (directory | defaults league | pools):
+    # All three post-rank include_market_persona_defaults=True reads must reach
+    # the 3-party barrier concurrently; serializing any of them breaks the barrier.
+    overlap_barrier = threading.Barrier(3, timeout=5.0)
+    barrier_passed: List[bool] = []
+    _record_calls(ports, "list_persona_league", log, defaults_barrier=overlap_barrier, barrier_passed=barrier_passed)
+    _record_calls(ports, "list_capital_pools", log, defaults_barrier=overlap_barrier, barrier_passed=barrier_passed)
+    _record_calls(ports, "list_personas", log, defaults_barrier=overlap_barrier, barrier_passed=barrier_passed)
 
-    _, elapsed = _timed_items(ports)
+    items = lifecycle._run_with_persona_service(ports, lifecycle._fleet_items)
 
-    # records -> league -> (directory | defaults league | pools) is three owner
-    # waits; the previous serial order paid five (records, league, directory,
-    # defaults league, pools). The post-rank reads start only after the rank
-    # snapshot's league read, so ordering is deterministic.
-    assert elapsed < _DELAY * 4, elapsed
+    assert items
+    assert barrier_passed == [True]
     assert log.count("list_persona_league:True") == 1
     assert log.count("list_capital_pools:True") == 1
+    assert log.count("list_personas:True") == 1
 
 
 def test_defaults_reads_are_issued_once_per_request_and_after_rank_snapshot() -> None:
     ports = lifecycle._archived_ports()
     log: List[str] = []
-    _slow(ports, "list_persona_league", log, delay=0.0)
-    _slow(ports, "list_capital_pools", log, delay=0.0)
+    _record_calls(ports, "list_persona_league", log)
+    _record_calls(ports, "list_capital_pools", log)
 
-    rows, _ = _timed_items(ports)
+    rows = lifecycle._run_with_persona_service(ports, lifecycle._fleet_items)
 
     assert rows
     assert log.index("list_persona_league:False") < log.index("list_persona_league:True")

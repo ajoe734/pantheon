@@ -6,7 +6,9 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -104,6 +106,31 @@ def _only_record(path: Path) -> dict:
     return next(iter(payload.values()))
 
 
+class _FakeCapitalBindingOwner(BaseHTTPRequestHandler):
+    """Fake external Capital GET owner for the one binding the chain uses."""
+
+    def do_GET(self):  # noqa: N802
+        if self.path != "/api/bindings/pcb-evochain-http":
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = json.dumps({
+            "binding_id": "pcb-evochain-http",
+            "tenant_id": self.headers.get("X-Tenant-Id"),
+            "capital_pool_id": "pool-evochain-http",
+            "persona_id": "persona-evochain-http",
+            "status": "active",
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
 def test_real_http_resolve_publish_and_replay_chain(tmp_path):
     """Exercise three independent service processes over their HTTP routes."""
 
@@ -139,12 +166,16 @@ def test_real_http_resolve_publish_and_replay_chain(tmp_path):
         _free_port(),
         _free_port(),
     )
+    capital = ThreadingHTTPServer(("127.0.0.1", 0), _FakeCapitalBindingOwner)
+    threading.Thread(target=capital.serve_forever, daemon=True).start()
     env = os.environ.copy()
     env.pop("PYTEST_CURRENT_TEST", None)
     env.update(
         {
             "PYTHONPATH": str(REPO_ROOT),
             "PANTHEON_PERSISTENCE_POSTURE": "dev",
+            "AUTO_CONSUMER_CAPITAL_URL": f"http://127.0.0.1:{capital.server_address[1]}",
+            "AUTO_CONSUMER_CAPITAL_TOKEN": "synthetic-capital-reader",
             "INCIDENT_STORE_BACKEND": "json",
             "POSTMORTEM_STORE_BACKEND": "json",
             "INCIDENTS_DATA_DIR": str(incident_dir),
@@ -243,3 +274,5 @@ def test_real_http_resolve_publish_and_replay_chain(tmp_path):
     finally:
         client.close()
         _stop_services(processes)
+        capital.shutdown()
+        capital.server_close()

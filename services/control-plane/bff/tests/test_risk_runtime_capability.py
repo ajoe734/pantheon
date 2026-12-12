@@ -13,7 +13,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from integrations.openclaw.persona_agent_sync import PERSONA_AGENT_TOOL_PROFILE, PERSONA_BROKERED_TOOLS
+from integrations.openclaw.persona_agent_sync import (
+    NATIVE_PERSONA_GOVERNED_TOOLS,
+    PERSONA_AGENT_TOOL_PROFILE,
+    PERSONA_BROKERED_TOOLS,
+    PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+    PERSONA_PLUGIN_BROKERED_TOOLS,
+)
 from services.control_plane.bff.auth.policy import extract_identity_stub, require_read_role
 from services.control_plane.bff.personas import PersonaService, create_personas_router
 from services.control_plane.bff.ports import create_in_memory_read_surface_ports
@@ -56,9 +62,11 @@ def test_capability_catalog_import_order_in_fresh_process(entrypoint):
         [sys.executable, "-c", (
             f"import services.control_plane.bff.{entrypoint}; "
             "from services.control_plane.bff.tools_integrations import capability_catalog; "
+            "from integrations.openclaw.persona_agent_sync import PERSONA_AGENT_TOOL_PROFILE; "
             "assert capability_catalog.uses_persona_agent_profile("
             "{'persona_class': 'trading', 'lifecycle_state': 'paper_owner'}); "
-            "assert len(capability_catalog.tool_records()) == 4"
+            "records = capability_catalog.tool_records(); "
+            "assert [r['id'] for r in records] == list(PERSONA_AGENT_TOOL_PROFILE['allow'])"
         )],
         cwd=ROOT, capture_output=True, text=True, timeout=30,
     )
@@ -179,8 +187,13 @@ def test_code_catalog_profile_policy_usage_and_detail_records():
 
 def test_gateway_plugin_tools_cannot_drift_from_profile():
     plugin = json.loads((ROOT / "integrations/openclaw/plugins/pantheon-persona-tools/openclaw.plugin.json").read_text())
-    assert plugin["contracts"]["tools"] == list(PERSONA_BROKERED_TOOLS)
+    assert plugin["contracts"]["tools"] == list(PERSONA_PLUGIN_BROKERED_TOOLS)
     assert set(PERSONA_AGENT_TOOL_PROFILE["allow"]) == {"read", *PERSONA_BROKERED_TOOLS}
+    assert set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]) == {
+        "read",
+        *PERSONA_PLUGIN_BROKERED_TOOLS,
+        *NATIVE_PERSONA_GOVERNED_TOOLS,
+    }
 
 
 def test_agora_packages_and_production_callers_cannot_drift():

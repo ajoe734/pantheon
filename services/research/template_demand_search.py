@@ -24,37 +24,53 @@ from pathlib import Path
 from queue import Queue
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, Sequence
 
 from services.execution.shioaji_adapter import normalize_taiwan_symbol
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
 from services.registry.candidate_pool import market_survivorship_attested, missing_survivorship_attestations
 from services.registry.strategy_artifact import validate_strategy_artifact
+from services.source_ingestion.candidate_pool_market_feed import _PRICE_LIKE as _DAILY_PRICE_LIKE_DATASETS
 from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
 from services.source_ingestion.survivorship_attestation import attest_daily_bars_window
 
 FAMILY_TRIAL_BUDGET = 500
 RUN_BUDGET = 50
-# Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125):
-# 1. Memory guard: peak RSS of evaluate_template_candidate is not driven by symbols x days alone. Measured in a
-#    standalone Python 3.12 process on the dev VM over recorded TWSE series (KMID): the interpreter baseline before
-#    evaluation is 118 MiB (123,731,968 B), 2x680 peaked at 364 MiB (381,681,664 B, +246 MiB) and 10x520 peaked at
-#    316 MiB (+198 MiB). One evaluation therefore adds up to 246 MiB (257,949,696 B) over the process baseline.
+# Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125, re-derived by
+# TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
+# 1. Memory guard: peak RSS of evaluate_template_candidate includes cold library/JIT import overhead (vectorbt/numba/
+#    pandas) on the first evaluation plus working-set growth with symbols x days. Measured in fresh Python 3.12
+#    processes on the dev VM over the recorded two-year TWSE export (qlib_alpha158:KMID / KLEN compiled by
+#    compile_template with whole_governed_tw_boundary.v1 and real SharedReplicationGate), excluding only the four
+#    symbols with official non-traded sessions in the window (0050, 00631L, 2317, 3665 -> 58x487 = 28,246 symbol-days):
+#    - Post-compile scaling (3 complete runs each at 20x487, 40x487, 50x487, 58x487, load1 3.69-6.41, zero protocol
+#      errors): OLS slope +2.65 KiB/symbol-day (+4.69 MiB to hosted 60x501 = 30,060; +7.64 MiB to 60x520 = 31,200);
+#      back-to-back screened + entry-only control diagnostic at 58x487 added +10.27 MiB (+10,764,288 B) over screened.
+#    - Cold-service full-gate runs loading services/research/main.py (consecutive_eval.py --mode service at 58x487):
+#      Eval 1 cold-import peak minus idle was +417.46..+421.39 MiB (437.7-441.9 MB); Eval 2 reused retained arenas
+#      (+24.28 MiB above Eval 1 resting, +433.54 MiB total over idle). Adding the OLS delta to 60x520 (+7.64 MiB) and
+#      screened+control delta (+10.27 MiB) onto the 421.39 MiB cold-service Eval 1 delta gives 439.30 MiB (Eval 2 total
+#      over idle at 60x520: 441.18 MiB); rounding up with margin gives 448 MiB (469,762,048 B).
 #    Before evaluating, we read process RSS (/proc/self/statm) and the container memory limit (/sys/fs/cgroup/memory.max,
-#    falling back to RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the 1024 MiB compose limit of research-orchestrator-svc)
-#    and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 246 MiB exceeds 90% of the limit
-#    (or when RSS or the limit is unreadable).
-# 2. Symbol-day guard (second bound): the registry replays the screen once per trading day over the whole market
-#    (43.6 s for 2x520, 161.6 s for 5x520, 286.6 s for 10x520 at ~90 MiB). 10x520 = 5200 symbol-days remains the second
-#    bound; a boundary above either guard is refused before compiling or spending a family trial, never truncated.
-# Service cap measured with the governed dataset loaded and one 60x485 real backtest; see task evidence.
+#    which is 1536 MiB in Dev docker-compose.yml and 1024 MiB in docker-compose.staging-full.yml; falling back to
+#    RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the conservative 1024 MiB non-Dev default when cgroup is unreadable
+#    or unbounded) and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 448 MiB exceeds
+#    90% of the limit (or when RSS or the limit is unreadable).
+# 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
+#    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
+#    45.2-46.7 s at 50x487, and 52.6-54.1 s at 58x487 (OLS 3.28 s + 1.757 ms/symbol-day -> 56.10 s at hosted 60x501
+#    and 58.10 s at 60x520; screened+control diagnostic 157.6 s at 58x487 under load 5.9-9.6), well within the 287 s at
+#    which the former 10x520 bound (5,200 symbol-days) was measured. MAX_EVALUATION_SYMBOL_DAYS is set to 31,200
+#    (60x520, +10.5% above measured 58x487), admitting hosted 60x500 and observed 60x501 (30,060) plus 2-year calendar
+#    variance; any boundary above either guard is refused before compiling or spending a trial, never truncated.
+# Service cap evidence: docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json.
 # The source-attestation preflight runs before either resource guard.
-EVALUATION_MEMORY_INCREMENT_BYTES = 246 * 1024 * 1024
+EVALUATION_MEMORY_INCREMENT_BYTES = 448 * 1024 * 1024
 DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
-MAX_EVALUATION_SYMBOL_DAYS = 5200
+MAX_EVALUATION_SYMBOL_DAYS = 31200
 _UNSET = object()
 # Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
 # hosted combined cold read took 64.399 s; allow 25.601 s margin (39.8%). No
@@ -115,15 +131,19 @@ def _validated_survivorship(owner: Mapping, sessions: list[str], memo: dict) -> 
     return result
 
 
-def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) -> tuple[dict, dict]:
+def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float, *,
+                      symbols: list[str] | None = None) -> tuple[dict, dict]:
     started = time.monotonic()
     output: Queue = Queue(maxsize=1)
     abandoned = threading.Event()
+    slot_busy = False
 
     def read():
         try:
             try:
-                result = _validated_survivorship(attest_daily_bars_window(root, sessions), sessions, _SURVIVORSHIP_MEMO)
+                result = _validated_survivorship(
+                    attest_daily_bars_window(root, sessions, **({"symbols": symbols} if symbols is not None else {})),
+                    sessions, _SURVIVORSHIP_MEMO)
             except Exception as exc:
                 result = _survivorship_failure(sessions, "survivorship_read_error:" + type(exc).__name__)
             if not abandoned.is_set():
@@ -145,13 +165,16 @@ def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) 
         else:
             result = output.get_nowait()
     else:
-        result = _survivorship_failure(sessions, "survivorship_read_timeout")
+        # An earlier abandoned read still holds the slot: name it separately
+        # from a real timeout of this read. No retry; the read is unchanged.
+        slot_busy = True
+        result = _survivorship_failure(sessions, "survivorship_read_busy")
     try:
         memory_peak = int(Path("/sys/fs/cgroup/memory.peak").read_text().strip())
     except (OSError, ValueError):
         memory_peak = None
     return result, {"elapsed_seconds": time.monotonic() - started, "timeout_seconds": timeout_seconds,
-                    "cgroup_memory_peak_bytes": memory_peak}
+                    "slot_busy": slot_busy, "cgroup_memory_peak_bytes": memory_peak}
 
 
 def _survivorship_refusal(market: Mapping) -> str:
@@ -225,13 +248,115 @@ def _symbols(universe):
                    for code, venue in map(normalize_taiwan_symbol, universe)})
 
 
+# The status of the corporate-action store is one local indexed read; a slow or unreadable one is an unknown status.
+CORPORATE_ACTION_READ_TIMEOUT_SECONDS = 10.0
+_VENUE_OF_KEY = {"TW": "TWSE", "TWO": "TPEx"}
+
+
+def _non_traded_sessions(attestation: Mapping) -> dict:
+    """Per-session non-traded map from the owner's attestation, keyed by ``candidate_pool_market`` symbols.
+
+    Additive and execution-only: screen eligibility, factors and selection never read it. A missing or
+    malformed owner block is an unknown status (empty map, every venue unknown), never "traded".
+    """
+    from services.registry.candidate_pool import canonical_symbol
+
+    block = (attestation.get("suspended") or {}).get("non_traded") if isinstance(attestation, Mapping) else None
+    if not isinstance(block, Mapping) or not isinstance(block.get("sessions"), Mapping):
+        return {"schema_version": "non_traded_sessions.v1", "status": "unknown", "sessions": {},
+                "status_unknown": {}, "reason": "attestation carries no non-traded status"}
+    sessions: dict[str, dict] = {}
+    for session, venues in block["sessions"].items():
+        for venue, item in (venues or {}).items():
+            for name in ("no_close_row", "suspension_record"):
+                for symbol in item.get(name) or ():
+                    try:
+                        key = canonical_symbol(symbol)
+                    except ValueError:  # not a screenable equity: no screen decision can name it
+                        continue
+                    sessions.setdefault(session, {}).setdefault(key, {
+                        "inputs": [], "ref": str(item.get("ref") or "")})["inputs"].append(name)
+    unknown = {}
+    for venue, days in (block.get("status_unknown") or {}).items():
+        unknown["TW" if venue == "TWSE" else "TWO"] = list(days)
+    return {"schema_version": "non_traded_sessions.v1", "status": "known", "sessions": sessions,
+            "status_unknown": unknown}
+
+
+def _corporate_action_halts(root: Path, symbols: list[str], sessions: list[str],
+                            timeout_seconds: float = CORPORATE_ACTION_READ_TIMEOUT_SECONDS) -> dict:
+    """Official half-open halt windows of the corporate-action reader; a failure or timeout is unknown."""
+    from datetime import date, timedelta
+    from services.source_ingestion.corporate_action_reader import MAX_SPAN_DAYS, read_corporate_actions
+
+    result: dict = {}
+
+    def read() -> None:
+        try:
+            qualified = sorted({f"{key.split('.')[0]}.{_VENUE_OF_KEY[key.split('.')[1]]}" for key in symbols})
+            first, last, windows, seen = date.fromisoformat(sessions[0]), date.fromisoformat(sessions[-1]), [], set()
+            while first <= last:
+                stop = min(last, first + timedelta(days=MAX_SPAN_DAYS))
+                got = read_corporate_actions(root, qualified, first.isoformat(), stop.isoformat())
+                by_id = {a["action_id"]: a for a in got["actions"]}
+                for w in got["halt_windows"]:
+                    if w["action_id"] in seen:
+                        continue
+                    seen.add(w["action_id"])
+                    action = by_id.get(w["action_id"]) or {}
+                    code = w["symbol"]
+                    windows.append({"symbol": f"{code}.{'TW' if w['venue'] == 'TWSE' else 'TWO'}",
+                                    "halt_start": w["halt_start"], "resume_date": w["resume_date"],
+                                    "action_id": w["action_id"],
+                                    "ref": f"tw_corporate_action/{w['action_id']}#rev{action.get('revision_id')}"})
+                first = stop + timedelta(days=1)
+            result["value"] = {"schema_version": "corporate_action_halts.v1", "status": "known",
+                               "windows": sorted(windows, key=lambda w: (w["symbol"], w["halt_start"]))}
+        except Exception as exc:
+            result["value"] = {"schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+                               "reason": "corporate_action_read_error:" + type(exc).__name__}
+
+    worker = threading.Thread(target=read, name="discovery-corporate-action-read", daemon=True)
+    worker.start()
+    worker.join(timeout_seconds)
+    if worker.is_alive() or "value" not in result:
+        return {"schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+                "reason": "corporate_action_read_timeout"}
+    return result["value"]
+
+
+# Single definition of the datasets carried by ``market_from_dataset`` (the gate market).
+# Reuses candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS);
+# no second hand-written dataset list. Add a dataset here only when ``market_from_dataset`` attaches it.
+GATE_MARKET_SERVED_DATASETS: frozenset[str] = _DAILY_PRICE_LIKE_DATASETS
+
+
+def unserved_gate_market_datasets(
+    inputs: Sequence[Mapping[str, Any]] | None,
+    *,
+    served: Collection[str] | None = None,
+) -> tuple[str, ...]:
+    """Sorted unique dataset names in ``strategy_logic.inputs`` not carried by ``market_from_dataset``."""
+    available = GATE_MARKET_SERVED_DATASETS if served is None else served
+    missing = {
+        str(item.get("dataset") or "").strip()
+        for item in (inputs or ())
+        if isinstance(item, Mapping)
+    }
+    missing.discard("")
+    return tuple(sorted(ds for ds in missing if ds not in available))
+
+
 def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
-                        timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS) -> dict:
+                        timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS,
+                        project_non_traded: bool = False) -> dict:
     """``candidate_pool_market.v1`` of the governed boundary, from the dataset's own stored bars only.
 
     The source owner attests the exact sessions carried by this payload once,
     before any template is evaluated. Errors and mismatched windows fail closed.
     A bar without a stored ``available_time`` is left out; nothing is invented or imputed.
+    Template search opts into non-traded code projection; other shared callers
+    retain the full owner response by default.
     """
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("invalid_survivorship_read_timeout")
@@ -259,13 +384,19 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     from services.research.governed_market_dataset import store_root
 
     attestation, measurement = _read_survivorship(
-        Path(root) if root is not None else store_root(), ordered, timeout_seconds)
+        Path(root) if root is not None else store_root(), ordered, timeout_seconds,
+        symbols=sorted(symbols) if project_non_traded else None)
     return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
             "source_refs": list(dataset["source_dataset_refs"]), "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,
+            "non_traded_sessions": _non_traded_sessions(attestation),
+            "corporate_action_halts": _corporate_action_halts(
+                Path(root) if root is not None else store_root(), sorted(symbols), ordered),
             "includes_delisted": attestation["includes_delisted"],
             "includes_suspended": attestation["includes_suspended"],
-            "survivorship_attestation": attestation, "survivorship_read": measurement}
+            "survivorship_attestation": attestation, "survivorship_read": measurement,
+            **({"price_adjustment": copy.deepcopy(dataset["price_adjustment"])}
+               if isinstance(dataset.get("price_adjustment"), Mapping) else {})}
 
 
 def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
@@ -386,6 +517,11 @@ def inputs_available(template: Mapping, universe: list[str], dataset: Mapping) -
     return bool(usable_symbols(template, universe, dataset)[0])
 
 
+
+def _registration_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}:{str(exc)[:200]}"
+
+
 class TemplateDemandSearch:
     """One bounded search, using the same durable gate counters as replication."""
 
@@ -459,7 +595,7 @@ class TemplateDemandSearch:
             # A market supplied by the dataset owner is retained. Otherwise read
             # its exact-window attestation once before any template or trial.
             gate_dataset = {**dataset, "candidate_pool_market": dataset.get("candidate_pool_market")
-                            or market_from_dataset(dataset)}
+                            or market_from_dataset(dataset, project_non_traded=True)}
             market = gate_dataset["candidate_pool_market"]
             record["survivorship"] = {
                 "window": (market.get("survivorship_attestation") or {}).get("window"),
@@ -489,10 +625,15 @@ class TemplateDemandSearch:
                                if tpl_entry is not None
                                else {"template_id": tid, "inputs": prev_receipt["artifact"]["strategy_logic"]["inputs"]})
                         updated = copy.deepcopy(dict(prev_receipt))
-                        reg = self.registrar.register_passed_attempt(
-                            demand=demand, template=tpl, artifact=updated["artifact"], receipt=updated)
-                        updated.update(registration=reg, registry_id=reg["registry_id"],
-                                       baseline_ref=reg["approval_decision_id"])
+                        try:
+                            reg = self.registrar.register_passed_attempt(
+                                demand=demand, template=tpl, artifact=updated["artifact"], receipt=updated)
+                        except Exception as exc:  # a failed retry never stops the search
+                            updated["registration_error"] = _registration_error(exc)
+                        else:
+                            updated.pop("registration_error", None)
+                            updated.update(registration=reg, registry_id=reg["registry_id"],
+                                           baseline_ref=reg["approval_decision_id"])
                         record["attempts"][prev_aid] = updated
                         persist()
             for view in sorted(entries, key=lambda v: v["entry"]["registry_id"]):
@@ -572,11 +713,15 @@ class TemplateDemandSearch:
                     tried.add(family)
                 persist()
                 if response.passed and self.registrar is not None:
-                    reg = self.registrar.register_passed_attempt(
-                        demand=demand, template=template, artifact=artifact, receipt=receipt,
-                        backtest_evaluation=capturing_gate.last_evaluation)
-                    receipt.update(registration=reg, registry_id=reg["registry_id"],
-                                   baseline_ref=reg["approval_decision_id"])
+                    try:
+                        reg = self.registrar.register_passed_attempt(
+                            demand=demand, template=template, artifact=artifact, receipt=receipt,
+                            backtest_evaluation=capturing_gate.last_evaluation)
+                    except Exception as exc:  # attempt stays admitted; retried first on the next run
+                        receipt["registration_error"] = _registration_error(exc)
+                    else:
+                        receipt.update(registration=reg, registry_id=reg["registry_id"],
+                                       baseline_ref=reg["approval_decision_id"])
                     persist()
             integrity_excluded = sum(item["reason"] in (
                 "template_checksum_mismatch", "template_tenant_mismatch"

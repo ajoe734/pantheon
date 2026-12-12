@@ -1,0 +1,169 @@
+{
+  "task_id": "TEST-COCKPIT-EIGHT-REQUESTS-DETERMINISTIC-20261210",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "register_class": "RC1 required check that fails under CI load (class-level wall-clock row; a form the assertion guard cannot see)",
+  "failed_ci_jobs": [
+    {
+      "kind": "dev_push",
+      "run_id": 48605192220,
+      "job_id": 149369340419
+    },
+    {
+      "kind": "pr",
+      "run_id": 48604108535,
+      "job_id": 149362099306
+    },
+    {
+      "kind": "pr",
+      "run_id": 48600441712,
+      "job_id": 149346377726
+    }
+  ],
+  "starting_patch_reference": {
+    "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/cockpit-inventory-20261209/ci-48605192220/flaky-test-fix.patch",
+    "sha256": "5361ba405527eb375607099d0b239b54cf4fe6c8c455a1fb53859edb5cc49575",
+    "verified_match": true
+  },
+  "root_cause_in_test": [
+    "Pool starvation: test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait held all owner reads behind release_all until all 8 requests entered, while _HEALTH_OWNER_READ_EXECUTOR was patched to max_workers=16; under slow-runner scheduling the first requests saturated all 16 threads before all 8 entered.",
+    "Order-dependent gate signal: in inbox_short_deadline_only, per_caller_inbox_done[caller] was only set inside runtime_owner under the short deadline, which is not guaranteed to run if human_inbox returns or fails earlier.",
+    "Frozen logical clock feeding real timeouts: clock[0] stayed at 0.0 while product waits derived from remaining_management_read_budget() (core/owner_reads.py:254 event.wait, core/owner_reads.py:542 lock.acquire, management_read_models/service.py _futures_wait and future.result) treated the 1.0s and 3.0s deadlines as real wall-clock timeouts shorter than the test's own 15s wait bounds."
+  ],
+  "changes": [
+    {
+      "path": "services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
+      "summary": "Scoped solely to test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait and its two named deadline constants (EIGHT_REQUEST_INBOX_DEADLINE_SECONDS = 20.0, EIGHT_REQUEST_COCKPIT_DEADLINE_SECONDS = 60.0): raised leaf pool to leaf_workers = 8 * 8 (64) with derivation comment; moved per_caller_inbox_done[caller].set() into a finally wrapper around svc.get_human_inbox; replaced 1.0s/3.0s deadline literals and quoted error/assertion messages inside this test with the named constants; kept INBOX_DEADLINE_SECONDS and COCKPIT_DEADLINE_SECONDS unchanged for all other tests in the file; kept every response-body and self-wait assertion at full strength with no retry, rerun marker, or skip."
+    },
+    {
+      "path": "docs/operations/test-wall-clock-baseline/README.md",
+      "summary": "Added one concise entry stating that a test freezing a module clock must also ensure real waits derived from that clock and the thread pools it blocks cannot run out on a slow runner, and that the static assertion guard does not detect this form."
+    },
+    {
+      "path": "docs/deployment/evidence/TEST-COCKPIT-EIGHT-REQUESTS-DETERMINISTIC-20261210/evidence.json",
+      "summary": "Task evidence manifest recording baseline failure under load, fixed 10/10 pass under load, full-file pass without load, negative control, and guard checks."
+    }
+  ],
+  "scope_compliance": {
+    "product_files_changed": false,
+    "workflow_files_changed": false,
+    "other_test_files_changed": false,
+    "assertions_weakened": false,
+    "retries_or_skips_added": false
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "notes": "Test-only and documentation-only change plus this single static evidence JSON file; zero runtime growth, cadence, or cleanup obligations."
+  },
+  "baseline_reproduction_unchanged_under_load": {
+    "base_commit": "fbe686ea16bb1f5a323fe45ef34596d89c78f710",
+    "load_profile": "taskset -c 0 (single CPU core) shared with 4 Python busy loops (`python3 -c 'while True: pass'`)",
+    "command": "taskset -c 0 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py -k test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait (3 iterations under 4 busy loops pinned to core 0)",
+    "passed": 0,
+    "failed": 3,
+    "total": 3,
+    "runs": [
+      {
+        "run": 1,
+        "outcome": "FAIL",
+        "duration_seconds": 15.51,
+        "summary": "2 failed, 1 passed: inbox_short_deadline_only (KeyError: 'summary') and persona_directory_timeout (KeyError: 'summary')"
+      },
+      {
+        "run": 2,
+        "outcome": "FAIL",
+        "duration_seconds": 10.35,
+        "summary": "1 failed, 2 passed: persona_directory_timeout (AssertionError: assert 'runtime_bindings_unavailable' == 'persona_directory_unavailable')"
+      },
+      {
+        "run": 3,
+        "outcome": "FAIL",
+        "duration_seconds": 9.86,
+        "summary": "1 failed, 2 passed: persona_directory_timeout (AssertionError: assert 'runtime_bindings_unavailable' == 'persona_directory_unavailable')"
+      }
+    ]
+  },
+  "verification_after_fix": {
+    "pr_base_commit": "a5580e71fc85d8bfd54fa79b80eb4366518a2726",
+    "base_delta_note": "Branch was fast-forwarded from fbe686ea1 to origin/dev a5580e71f, whose only changes were to docs/operations/problem-register.md; test_cockpit_shared_read_deadline.py, README.md, and all Python code are byte-identical between the 10/10 loaded runs and the fast-forwarded PR head.",
+    "full_file_without_load": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
+      "exit_code": 0,
+      "result": "11 passed, 3 warnings in 1.94s (also verified -v on pre-ff head: 11 passed in 1.85s)"
+    },
+    "eight_request_under_one_core_load": {
+      "load_profile": "taskset -c 0 (single CPU core) shared with 4 Python busy loops (`python3 -c 'while True: pass'`)",
+      "command": "taskset -c 0 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py -k test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait (10 consecutive iterations under 4 busy loops pinned to core 0)",
+      "exit_code": 0,
+      "passed": 10,
+      "failed": 0,
+      "total": 10,
+      "runs": [
+        "RUN 1: PASS (3 passed, 8 deselected, 3 warnings in 13.64s)",
+        "RUN 2: PASS (3 passed, 8 deselected, 3 warnings in 12.82s)",
+        "RUN 3: PASS (3 passed, 8 deselected, 3 warnings in 6.93s)",
+        "RUN 4: PASS (3 passed, 8 deselected, 3 warnings in 7.39s)",
+        "RUN 5: PASS (3 passed, 8 deselected, 3 warnings in 7.58s)",
+        "RUN 6: PASS (3 passed, 8 deselected, 3 warnings in 6.66s)",
+        "RUN 7: PASS (3 passed, 8 deselected, 3 warnings in 7.84s)",
+        "RUN 8: PASS (3 passed, 8 deselected, 3 warnings in 7.02s)",
+        "RUN 9: PASS (3 passed, 8 deselected, 3 warnings in 7.41s)",
+        "RUN 10: PASS (3 passed, 8 deselected, 3 warnings in 8.11s)"
+      ]
+    },
+    "negative_control": {
+      "description": "Temporarily forced _is_shorter_deadline in services/control-plane/bff/core/owner_reads.py to unconditionally return False, ran inbox_short_deadline_only, then restored core/owner_reads.py via git checkout and verified git diff is empty.",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short \"services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[inbox_short_deadline_only]\"",
+      "exit_code": 1,
+      "result": "1 failed, 3 warnings in 1.12s: AssertionError at line 778 (`assert scope['status'] == 'verified'`, got `'unavailable'`)",
+      "product_edit_committed": false,
+      "product_file_restored_verified": "git status -sb and git diff on services/control-plane/bff/core/owner_reads.py are clean"
+    },
+    "additional_checks": [
+      {
+        "command": "python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "result": "test wall-clock check: ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_test_wall_clock.py",
+        "exit_code": 0,
+        "result": "24 passed in 1.49s"
+      },
+      {
+        "command": "python3 scripts/ci_test_inventory.py check",
+        "exit_code": 0,
+        "result": "test inventory ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "39 passed, 3 warnings in 41.44s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+        "exit_code": 0,
+        "result": "all passed (10 + 34 + 4 + 11 + 9 = 68 passed across neighboring cockpit suites)"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0,
+        "result": "passed"
+      }
+    ]
+  },
+  "review": {
+    "status": "pending independent exact-head review",
+    "assigned_reviewer": "Claude2",
+    "model_family_independence": "Antigravity2 owner; Claude2 reviewer (distinct model family)"
+  },
+  "delivery": {
+    "state": "review_pending",
+    "merged_when": "PR into dev merges via canonical supervisor integrator after independent review approval",
+    "accepted_when": "first completed dev push Branch CI run containing the merge commit passes Test sweep shard 0",
+    "nothing_to_deploy": true
+  },
+  "residual_findings": []
+}

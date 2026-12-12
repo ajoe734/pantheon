@@ -16,6 +16,7 @@ capital, or approval authority.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import importlib
 import json
@@ -395,12 +396,78 @@ def _request_type_to_gate(request_type: str) -> str:
     raise WorkflowBlocked(f"unknown request_type={request_type!r}")
 
 
+# Liveness refresh of the executor health file. run_tick installs the callback for
+# the duration of one tick; it is only ever called from the executor thread (the
+# waiting thread), never from a background thread, so a stuck executor stops
+# refreshing and the compose health check turns unhealthy.
+_PROGRESS: Callable[[], None] | None = None
+_PROGRESS_MIN_INTERVAL_SECONDS = 5.0
+_progress_last = [float("-inf")]
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _touch_progress(force: bool = False) -> None:
+    callback = _PROGRESS
+    if callback is None:
+        return
+    now = _monotonic()
+    if not force and now - _progress_last[0] < _PROGRESS_MIN_INTERVAL_SECONDS:
+        return
+    _progress_last[0] = now
+    try:
+        callback()
+    except Exception as exc:  # a failed refresh must never fail the work
+        print(f"Warning: liveness refresh failed: {exc}", file=sys.stderr)
+
+
 def _renew(
     state: WorkflowStateStore,
     claim: WorkflowClaim,
     config: ExecutorConfig,
 ) -> WorkflowClaim:
-    return state.renew(claim, lease_seconds=config.lease_seconds)
+    renewed = state.renew(claim, lease_seconds=config.lease_seconds)
+    _touch_progress()
+    return renewed
+
+
+def _await_with_lease(
+    config: ExecutorConfig,
+    renew: Callable[[], Any] | None,
+    call: Callable[..., Any],
+    *args: Any,
+    _budget_seconds: float | None = -1.0,
+    **kwargs: Any,
+) -> Any:
+    """The one wait for every provider call in this file.
+
+    Renews the lease at most every lease_seconds / 3 while the call runs (a stale
+    renewal raises and stops the claim) and always joins the call before returning
+    or raising. Without a lease (dead-letter probes) only the liveness file is refreshed.
+
+    A call is bounded by its own HTTP timeouts (a provider call makes at most two
+    requests, replay read and POST). If it is still running past that budget it is
+    stuck: renewing and refreshing stop (the lease lapses, the health file ages out)
+    while the call is still joined. ``_budget_seconds=None`` means no budget.
+    """
+    budget = 2 * config.timeout_seconds if _budget_seconds == -1.0 else _budget_seconds
+    started = _monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(call, *args, **kwargs)
+        while True:
+            try:
+                return future.result(timeout=max(0.05, config.lease_seconds / 3))
+            except FutureTimeout:
+                if future.done():
+                    return future.result()
+                if budget is not None and _monotonic() - started > budget:
+                    return future.result()  # stuck: join without keeping anything alive
+                if renew is not None:
+                    renew()
+                else:
+                    _touch_progress()
 
 
 def _phase_hook(
@@ -417,6 +484,7 @@ def _qualified_contribution(
     request: Mapping[str, Any],
     config: ExecutorConfig,
     provider: HttpContributionProvider,
+    renew: Callable[[], Any] | None = None,
 ) -> QualifiedContribution:
     if claim.contribution is not None:
         return QualifiedContribution.from_payload(
@@ -424,7 +492,9 @@ def _qualified_contribution(
             expected_tenant_id=config.tenant_id,
             expected_request_id=claim.request_id,
         )
-    return provider.obtain(tenant_id=config.tenant_id, request=request)
+    return _await_with_lease(
+        config, renew, provider.obtain, tenant_id=config.tenant_id, request=request
+    )
 
 
 def _existing_acknowledged_handoff(
@@ -566,6 +636,7 @@ def execute_claim(
         request=request,
         config=config,
         provider=provider,
+        renew=lambda: _renew(state, claim, config),
     )
     contribution_data = contribution.to_dict()
     state.save_progress(
@@ -829,6 +900,57 @@ CASE_FILE_RESEARCH_TOKEN_ENV = "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN"
 CASE_FILE_TOKEN_KEYS = {"research": CASE_FILE_RESEARCH_TOKEN_ENV}
 
 
+PUBLISH_HISTORY_URL_ENV = "PANTHEON_BFF_URL"
+CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV = "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN"
+
+
+def _removed_running_member_refs(
+    owners: Any, config: ExecutorConfig, persona: str, pool: Mapping[str, Any]
+) -> list[str]:
+    """Subject of an empty-pool envelope publication: the removed members it takes off the runtime.
+
+    Only owner reads: the persona pool owner's removed members, intersected with the pins of the
+    newest confirmed publication (the publish-history owner read). A member removed earlier and
+    no longer pinned by the running envelope is not included; nothing comes from the caller.
+    """
+    removed = [str(m["artifact_ref"]) for m in pool.get("members", [])
+               if m.get("stage") == "removed" and m.get("artifact_ref")]
+    if not removed:
+        return []
+    url = os.getenv(PUBLISH_HISTORY_URL_ENV, "").strip().rstrip("/")
+    if not url:
+        raise WorkflowBlocked(
+            f"panel_case_file: publish history owner unconfigured: {PUBLISH_HISTORY_URL_ENV} "
+            "is not set for consultation-svc, so the running envelope's members are unknown")
+    try:
+        token = decision_case.configured_service_token(CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV)
+    except RuntimeError:
+        token = ""
+    history = _owner_read(
+        decision_case.OwnerEndpoint(url, token), "publication", CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV,
+        f"/bff/personas/{urllib.parse.quote(persona, safe='')}/strategy-pool/publish-history",
+        tenant_id=config.tenant_id)
+    history = history.get("data", history) if isinstance(history, Mapping) else {}
+    confirmed = [e for e in (history.get("published") or {}).values()
+                 if isinstance(e, Mapping) and e.get("status") == "published"]
+    if not confirmed:
+        return []
+    running = max(confirmed, key=lambda e: int(e.get("pool_version") or 0))
+    pinned = {str(p.get("artifact_ref")) for p in running.get("members") or [] if isinstance(p, Mapping)}
+    return [ref for ref in dict.fromkeys(removed) if ref in pinned]
+
+
+def _trial_admission_candidate_ref(request: Mapping[str, Any]) -> str:
+    """The one candidate artifact_ref the request carries (the OODA packet ref is a URI, not a candidate)."""
+    refs = list(dict.fromkeys(
+        str(r) for r in (request.get("evidence_refs") or []) if r and "://" not in str(r)))
+    if len(refs) != 1:
+        raise WorkflowBlocked(
+            f"panel_case_file: trial admission needs exactly one candidate artifact_ref in "
+            f"evidence_refs, found {len(refs)}")
+    return refs[0]
+
+
 def _compose_panel_case_file(
     config: ExecutorConfig, request: Mapping[str, Any], decision: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -848,7 +970,7 @@ def _compose_panel_case_file(
     canary = "paper_canary_candidacy" in (panel.get("touches") or [])
     try:
         if decision["type"] == "trial_admission" and not canary:
-            refs = [str(decision["id"])]
+            refs = [_trial_admission_candidate_ref(request)]
         else:
             pool = _owner_read(
                 owners.pool, "persona", "PANTHEON_PERSONA_SERVICE_TOKEN",
@@ -856,6 +978,12 @@ def _compose_panel_case_file(
                 tenant_id=config.tenant_id)
             refs = [str(m["artifact_ref"]) for m in pool.get("members", [])
                     if m.get("stage") != "removed" and m.get("artifact_ref")]
+        if not refs and decision["type"] == "envelope_publication":
+            refs = _removed_running_member_refs(owners, config, persona, pool)
+            if not refs:
+                raise WorkflowBlocked(
+                    "panel_case_file: no subject member artifacts: pool has no live member and the "
+                    "running envelope holds no removed member")
         if not refs:
             raise WorkflowBlocked("panel_case_file: no subject member artifacts")
         if len(set(refs)) > decision_case.Budgets().max_items_per_group:
@@ -872,6 +1000,13 @@ def _compose_panel_case_file(
                 raise WorkflowBlocked("panel_case_file: registry subject binding missing")
             if entry.get("owner_tenant", entry.get("tenant_id")) not in (config.tenant_id, "__builtin__"):
                 raise WorkflowBlocked("panel_case_file: registry tenant binding mismatch")
+            if decision["type"] == "trial_admission" and not canary:
+                expected = hashlib.sha256(
+                    f"{ref}|{entry.get('checksum') or ''}".encode()).hexdigest()
+                if expected != str(decision.get("candidate_digest") or ""):
+                    raise WorkflowBlocked(
+                        "panel_case_file: trial admission candidate digest mismatch: registry "
+                        "entry does not match gated_decision.candidate_digest")
             families.setdefault(str(entry["strategy_id"]), []).append(entry)
         if os.getenv(_READ_FILE_ENV, "").strip():
             _tok, caller_actor, caller_roles = memory_read_identity()
@@ -1134,7 +1269,10 @@ def _panel_contribution(
     }
     if isinstance(request.get("case_file"), Mapping):
         ask["subject_field_contract"] = subject_field_contract(request["case_file"])
-    contribution = provider.obtain(
+    contribution = _await_with_lease(
+        config,
+        lambda: _renew(state, claim, config),
+        provider.obtain,
         tenant_id=config.tenant_id,
         request=ask,
         participant_scope=persona_id,
@@ -1357,17 +1495,13 @@ def _execute_panel_claim(
 ) -> dict[str, str]:
     participants, decision = _validated_panel(request, panel)
     try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(provider.ensure_agents, tenant_id=config.tenant_id,
-                                 persona_ids=[p["persona_id"] for p in participants])
-            while True:
-                try:
-                    future.result(timeout=max(0.05, config.lease_seconds / 3))
-                    break
-                except FutureTimeout:
-                    if future.done():
-                        raise
-                    claim = _renew(state, claim, config)
+        def _renew_panel() -> None:
+            nonlocal claim
+            claim = _renew(state, claim, config)
+
+        _await_with_lease(
+            config, _renew_panel, provider.ensure_agents, tenant_id=config.tenant_id,
+            persona_ids=[p["persona_id"] for p in participants])
     except AgentProvisioningInProgress:
         raise
     except ContributionProviderError as exc:
@@ -1393,16 +1527,9 @@ def _execute_panel_claim(
         try:
             # Owner reads are sequential inside the knowledge library. Keep the
             # durable lease alive during a slow composition and always join it.
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(_compose_panel_case_file, config, request, decision)
-                while True:
-                    try:
-                        case = future.result(timeout=max(0.05, config.lease_seconds / 3))
-                        break
-                    except FutureTimeout:
-                        if future.done():
-                            raise
-                        claim = _renew(state, claim, config)
+            case = _await_with_lease(
+                config, _renew_panel, _compose_panel_case_file, config, request, decision,
+                _budget_seconds=None)
         except WorkflowBlocked as exc:
             _api_post(config, f"/api/consult/requests/{claim.request_id}/events", {
                 "request_id": claim.request_id, "event_type": "panel_case_file_unavailable",
@@ -1684,6 +1811,7 @@ class _HttpMeetingStoreProxy:
         self.meeting_id = meeting_id
         self.trace_id = trace_id
         self._cached_meeting: dict[str, Any] | None = None
+        self._loaded_snapshot: dict[str, Any] | None = None
         self._attached_ids: set[str] = set()
 
     def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
@@ -1691,9 +1819,53 @@ class _HttpMeetingStoreProxy:
             return dict(self._cached_meeting)
         resp = _api_get(self.config, f"/api/consult/meetings/{meeting_id}")
         if isinstance(resp, Mapping):
-            self._cached_meeting = dict(resp)
-            return dict(resp)
+            meeting = dict(resp)
+            # The detail route adds display-only live owner progress and failed chair
+            # review enrichment to the frozen snapshot. Round inputs must be built from
+            # the stored snapshot alone, or a resumed round no longer matches its receipts.
+            _detail_only_action_keys = ("live_owner_status", "last_failed_chair_review")
+            meeting["prior_actions"] = [
+                {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                if isinstance(a, Mapping) else a
+                for a in meeting.get("prior_actions") or []
+            ]
+            if isinstance(meeting.get("actions"), list):
+                meeting["actions"] = [
+                    {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                    if isinstance(a, Mapping) else a
+                    for a in meeting["actions"]
+                ]
+            if isinstance(meeting.get("synthesis"), Mapping) and isinstance(meeting["synthesis"].get("actions"), list):
+                synth_copy = dict(meeting["synthesis"])
+                synth_copy["actions"] = [
+                    {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                    if isinstance(a, Mapping) else a
+                    for a in synth_copy["actions"]
+                ]
+                meeting["synthesis"] = synth_copy
+            meeting.pop("chair_review_readback", None)
+            meeting.pop("prior_action_review_failures", None)
+            self._cached_meeting = meeting
+            if self._loaded_snapshot is None:
+                self._loaded_snapshot = copy.deepcopy(meeting)
+            return dict(meeting)
         return None
+
+    def unchanged_since_load(self, meeting: Mapping[str, Any]) -> bool:
+        """True when the run left the meeting identical to the first owner read.
+
+        The detail view embeds volatile execution_state, so syncing an unchanged
+        projection back would append a full lifecycle snapshot on every wait poll.
+        """
+        return self._loaded_snapshot is not None and dict(meeting) == self._loaded_snapshot
+
+    def freeze_evidence(self, meeting_id: str) -> dict[str, Any] | None:
+        """Ask the owner to freeze the evidence set at the cutoff and return its record."""
+        self._cached_meeting = None
+        resp = _api_post(self.config, f"/api/consult/meetings/{meeting_id}/sync",
+                         {"freeze_evidence": True})
+        meeting = resp.get("meeting") if isinstance(resp, Mapping) else None
+        return dict(meeting) if isinstance(meeting, Mapping) else None
 
     def put_meeting(self, meeting: Mapping[str, Any]) -> None:
         self._cached_meeting = dict(meeting)
@@ -1855,15 +2027,7 @@ def _execute_meeting_claim(
         # Keep the fenced claim alive while OpenClaw is working. Always join
         # the bounded provider call, including on a renewal failure; no work
         # may keep running after this claim has returned to the executor.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(call, **kwargs)
-            while True:
-                try:
-                    return future.result(timeout=max(0.05, config.lease_seconds / 3))
-                except FutureTimeout:
-                    if future.done():
-                        return future.result()
-                    _renew_cb()
+        return _await_with_lease(config, _renew_cb, call, **kwargs)
 
     class LeaseRenewingProvider:
         def ensure_agents(self, **kwargs: Any) -> Any:
@@ -1899,6 +2063,40 @@ def _execute_meeting_claim(
             "request_id": claim.request_id,
             "outcome": "completed",
             "detail": f"meeting_refused={exc.reason}",
+        }
+
+    if completed_meeting.get("status") == "waiting_for_evidence":
+        if not proxy_store.unchanged_since_load(completed_meeting):
+            _api_post(
+                config,
+                f"/api/consult/meetings/{claim.request_id}/sync",
+                {
+                    "meeting": completed_meeting,
+                },
+            )
+        wait_state = completed_meeting.get("wait_state") if isinstance(completed_meeting.get("wait_state"), Mapping) else {}
+        now_ts = time.time()
+        deadline_ts = now_ts + max(1.0, float(config.retry_after_seconds))
+        raw_deadline = str(wait_state.get("deadline_at") or "").strip()
+        if raw_deadline:
+            try:
+                parsed_dt = datetime.fromisoformat(raw_deadline.replace("Z", "+00:00"))
+                deadline_ts = parsed_dt.timestamp()
+            except ValueError:
+                pass
+        if deadline_ts <= now_ts:
+            next_check_at = now_ts
+        else:
+            next_check_at = min(deadline_ts, now_ts + max(1.0, float(config.retry_after_seconds)))
+        state.park_waiting(nonlocal_claim, available_at=next_check_at, phase="waiting_for_evidence")
+        _phase_hook(phase_hook, "waiting_for_evidence")
+        return {
+            "request_id": claim.request_id,
+            "outcome": "waiting",
+            "detail": (
+                f"waiting_for_evidence ticket={wait_state.get('ticket_id') or 'none'} "
+                f"deadline={raw_deadline or 'unspecified'}"
+            ),
         }
 
     _api_post(
@@ -2041,7 +2239,9 @@ def _probe_ensure_route(
     persona_ids = _request_persona_ids(config, request_id)
     if not persona_ids:
         raise WorkflowBlocked("ensure probe has no persona to reconcile")
-    provider.ensure_agents(tenant_id=config.tenant_id, persona_ids=persona_ids)
+    _await_with_lease(
+        config, None, provider.ensure_agents,
+        tenant_id=config.tenant_id, persona_ids=persona_ids)
 
 
 def _record_recovery_exhausted(
@@ -2090,6 +2290,7 @@ def recover_dead_letters(
         REDRIVE_AUTH: [], REDRIVE_ENSURE: [], REDRIVE_WRITEBACK: [], REDRIVE_IDEMPOTENT: []}
     for row in rows:
         kind = recoverable_kind(row.get("last_error"))
+        _touch_progress()
         if recovery_exhausted(row):
             try:
                 _record_recovery_exhausted(config, row)
@@ -2116,6 +2317,7 @@ def recover_dead_letters(
         except Exception as exc:
             healthy[kind] = False
             summary["probe_failed"].append(f"{kind}: {_error_detail(exc)}"[:300])
+        _touch_progress()
     budget = AUTO_REDRIVE_PER_TICK
     for kind, items in candidates.items():
         if not healthy.get(kind):
@@ -2138,8 +2340,29 @@ def run_tick(
     config: ExecutorConfig | None = None,
     state: WorkflowStateStore | None = None,
     provider: HttpContributionProvider | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Discover, claim, and process a bounded batch of consultation work."""
+    """Discover, claim, and process a bounded batch of consultation work.
+
+    ``progress`` refreshes liveness only (file age / progress timestamp); it is
+    called on lease renewals, between claims and between dead-letter probes.
+    """
+    global _PROGRESS
+    previous = _PROGRESS
+    _PROGRESS = progress
+    _progress_last[0] = float("-inf")
+    try:
+        return _run_tick(config=config, state=state, provider=provider)
+    finally:
+        _PROGRESS = previous
+
+
+def _run_tick(
+    *,
+    config: ExecutorConfig | None,
+    state: WorkflowStateStore | None,
+    provider: HttpContributionProvider | None,
+) -> dict[str, Any]:
 
     config = config or ExecutorConfig.from_env()
     state = state or WorkflowStateStore(config.state_path)
@@ -2178,6 +2401,7 @@ def run_tick(
         errors.append(f"dead_letter_recovery_error={_error_detail(exc)}")
 
     for _ in range(config.batch_size):
+        _touch_progress()
         claim = state.claim_next(
             tenant_id=config.tenant_id,
             lease_owner=config.worker_id,
@@ -2250,6 +2474,7 @@ def run_tick(
         "completed": sum(
             item["outcome"] == "completed" for item in outcomes
         ),
+        "waiting": sum(item["outcome"] == "waiting" for item in outcomes),
         "blocked": sum(item["outcome"] == "blocked" for item in outcomes),
         "dead_lettered": sum(
             item["outcome"] == "dead_letter" for item in outcomes
@@ -2391,10 +2616,23 @@ def main() -> int:
     loop_id = os.getenv("PANTHEON_LOOP_ID") or "consultation"
 
     health = initial_health_state(config)
+
+    def _progress() -> None:
+        # Refresh only: the record of the last ended tick is re-written unchanged
+        # (status / last_success_at are never advanced) plus a progress timestamp.
+        _write_health(
+            health_file,
+            {**health, "progress_at": _utc_now(), "tick_in_progress": True},
+        )
+        if writer is not None:
+            asyncio.run(writer.record_heartbeat(loop_id))
+
     tick = 0
     while True:
         tick += 1
-        result = run_tick(config=config, state=state, provider=provider)
+        result = run_tick(
+            config=config, state=state, provider=provider, progress=_progress
+        )
         update_functional_health(health, result)
         _write_health(health_file, health)
         if writer is not None:

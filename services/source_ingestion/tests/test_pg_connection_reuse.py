@@ -192,14 +192,36 @@ def test_hosted_shaped_store_starts_inside_healthcheck_budget(pg_test_table):
     for k in kos:
         repo.add_knowledge_object(k)
 
-    # Measure startup time of a fresh repository instance
-    start_time = time.monotonic()
-    fresh_repo = PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=False)
-    startup_duration = time.monotonic() - start_time
+    # Startup cost is proven structurally, not by elapsed time: the number of connections opened and statements
+    # executed to load the hosted-shaped store is a small constant, independent of its 1000+ rows (a per-row
+    # query would multiply it).
+    startup_statements: list[str] = []
+    startup_connects: list[int] = []
+    orig_connect = PostgresSourceEvidenceRepository._connect
 
-    # Healthcheck budget is 5s start period + 10 * 10s retries = 105s.
-    # Must start well inside this budget (e.g. < 5.0 seconds).
-    assert startup_duration < 5.0
+    class _CountingConn:
+        def __init__(self, conn):
+            object.__setattr__(self, "_conn", conn)
+
+        def execute(self, sql, *args, **kwargs):
+            startup_statements.append(" ".join(str(sql).split()))
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def __setattr__(self, name, value):
+            setattr(self._conn, name, value)
+
+    def counting_connect(self):
+        startup_connects.append(1)
+        return _CountingConn(orig_connect(self))
+
+    with mock.patch.object(PostgresSourceEvidenceRepository, "_connect", counting_connect):
+        fresh_repo = PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=False)
+
+    assert len(startup_connects) <= 1
+    assert len(startup_statements) <= 3
 
     # Verify that all 757 bundles are reloaded and accessible
     assert len(fresh_repo.list_bundles(tenant_id=tenant_id)) == 757

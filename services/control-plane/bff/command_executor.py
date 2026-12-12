@@ -732,6 +732,88 @@ def _execute_issue_safe_mode(
     }
 
 
+_PAPER_OPERATOR_ALLOWED_ROLES = ("operator", "approver")
+_PAPER_OPERATOR_ADMISSION_GENERIC_ROLES = frozenset({"admin", "approver", "reviewer", "operator"})
+
+
+def _paper_operator_actor_context(
+    params: Dict[str, Any],
+    auth_token: Optional[str] = None,
+    mfa_token: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Bind authenticated actor_id and operator/approver role for a paper operator decision."""
+    try:
+        from services.control_plane.bff.auth.policy import extract_identity
+
+        raw = str(auth_token or "").strip()
+        if not raw:
+            raise ValueError("missing token")
+        if not raw.lower().startswith("bearer "):
+            raw = f"Bearer {raw}"
+        identity = extract_identity(raw, mfa_token=mfa_token)
+    except Exception as exc:
+        raise ActionUnavailableError(
+            "Paper operator decision requires a verified authenticated principal.",
+            error_code="FORBIDDEN",
+            suggestion="Act with an authenticated operator or approver identity.",
+            downstream_status=403,
+        ) from exc
+
+    principal = str(identity.operator_id or "").strip()
+    held = [str(r).strip() for r in (identity.roles or []) if str(r).strip()]
+    if not principal:
+        raise ActionUnavailableError(
+            "Paper operator decision requires a verified authenticated principal.",
+            error_code="FORBIDDEN",
+            downstream_status=403,
+        )
+    for key in ("actor_id", "approved_by_id"):
+        claimed = str(params.get(key) or "").strip()
+        if claimed and claimed != principal:
+            raise ActionUnavailableError(
+                f"{key} does not match the authenticated principal.",
+                error_code="FORBIDDEN",
+                downstream_status=403,
+            )
+
+    effective_params = params
+    if (
+        params.get("request_hash")
+        and str(params.get("actor_role") or "").strip() in _PAPER_OPERATOR_ADMISSION_GENERIC_ROLES
+    ):
+        effective_params = {k: v for k, v in params.items() if k != "actor_role"}
+
+    named = {
+        str(effective_params.get(key)).strip()
+        for key in ("approved_by_role", "actor_role")
+        if str(effective_params.get(key) or "").strip()
+    }
+    if len(named) > 1:
+        raise ActionUnavailableError(
+            "Conflicting actor_role and approved_by_role.",
+            error_code="FORBIDDEN",
+            downstream_status=403,
+        )
+    if named:
+        role = next(iter(named))
+        if role not in held or role not in _PAPER_OPERATOR_ALLOWED_ROLES:
+            raise ActionUnavailableError(
+                f"Authenticated principal cannot act with paper operator role {role!r}.",
+                error_code="FORBIDDEN",
+                downstream_status=403,
+            )
+        return principal, role
+
+    for preferred in _PAPER_OPERATOR_ALLOWED_ROLES:
+        if preferred in held:
+            return principal, preferred
+    raise ActionUnavailableError(
+        "Paper operator decision requires the operator or approver role.",
+        error_code="FORBIDDEN",
+        downstream_status=403,
+    )
+
+
 def _execute_approve_evolution_decision(
     command_id: str, params: Dict[str, Any],
     auth_token: Optional[str] = None, mfa_token: Optional[str] = None,
@@ -744,12 +826,46 @@ def _execute_approve_evolution_decision(
     if approval_action not in {"approve", "reject"}:
         raise ValueError("ApproveEvolutionDecision requires approval_action=approve|reject.")
 
+    approval_decision_id = params.get("approval_decision_id")
+    if params.get("paper_operator_decision") is True and not approval_decision_id:
+        actor_id, actor_role = _paper_operator_actor_context(
+            params, auth_token=auth_token, mfa_token=mfa_token
+        )
+        memo = str(
+            params.get("memo")
+            or params.get("approval_rationale")
+            or params.get("rationale")
+            or params.get("note")
+            or ""
+        ).strip()
+        if not memo:
+            raise ValueError("Paper operator decision requires a non-empty memo.")
+        payload: Dict[str, Any] = {
+            "approval_action": approval_action,
+            "actor_id": actor_id,
+            "actor_role": actor_role,
+            "memo": memo,
+        }
+        url = _evolution_url(
+            f"/api/evolution/proposals/{quote(decision_id, safe='')}/paper-operator-decision"
+        )
+        body = _post_evolution_owner(url, payload, auth_token=auth_token)
+        return {
+            "authoritative_readback": body,
+            "command_id": command_id,
+            "evolution_decision_id": body.get("decision_id", decision_id),
+            "approval_action": approval_action,
+            "decision_state": body.get("decision_state"),
+            "approval_decision_id": body.get("approval_decision_id"),
+            "risk_level": body.get("risk_level"),
+            "paper_operator_decision": True,
+        }
+
     actor_id, actor_role = _actor_context(params, auth_token=auth_token, mfa_token=mfa_token)
-    payload: Dict[str, Any] = {
+    payload = {
         "actor_id": actor_id,
         "actor_role": actor_role,
     }
-    approval_decision_id = params.get("approval_decision_id")
     if approval_decision_id:
         payload["approval_decision_id"] = approval_decision_id
     note = (

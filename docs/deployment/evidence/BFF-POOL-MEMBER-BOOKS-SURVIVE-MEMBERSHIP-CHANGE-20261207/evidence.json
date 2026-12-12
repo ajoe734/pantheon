@@ -1,0 +1,14 @@
+{
+  "task": "BFF-POOL-MEMBER-BOOKS-SURVIVE-MEMBERSHIP-CHANGE-20261207",
+  "class": "BFF-PERSONA-STRATEGY-VISIBILITY",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "change": "persona_pool.py observation(strict) : member_virtual_books uses strict=False (scope checks only, no membership equality); pool_health keeps strict membership equality and cycle_pool_snapshot_mismatch. A current member with no observed book is unavailable with reason member_not_in_latest_observation; checksum mismatch keeps member_book_missing_incomplete_or_mismatched; surface-level member_books_incomplete unchanged.",
+  "verification": {
+    "command": "python -m pytest services/control-plane/bff/tests/test_persona_pool_views.py -q",
+    "result": "42 passed, 2 failed (test_open_demands_read_from_operator_bff_compose_research_url x2); the same 2 fail on unmodified dev (41 passed, 2 failed), so they are pre-existing and unrelated.",
+    "tests_added": "test_changed_members_keep_snapshot_mismatch re-asserted per change (risk_weight/stage/removed keep books ok; added -> member_not_in_latest_observation; checksum -> unavailable; pool_health always mismatch); test_removed_member_book_stays_ok_after_membership_change"
+  },
+  "runtime_budget": "none (read path only)",
+  "delivery_state": "not merged, not deployed, not accepted"
+}

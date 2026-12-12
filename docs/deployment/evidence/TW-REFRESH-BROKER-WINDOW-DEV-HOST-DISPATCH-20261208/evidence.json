@@ -1,0 +1,160 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TW-REFRESH-BROKER-WINDOW-DEV-HOST-DISPATCH-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "register_classes": [
+    "Scheduled workflows start hours late or not at all (docs/operations/problem-register.md line 659)",
+    "WP3.1 / WP3.3 tw_broker_top whole market (docs/operations/problem-register.md line 1161, market-data owner cb4f6795)"
+  ],
+  "base_dev_sha": "b864513c1a5064b00308c9d06110e9a09f6d7441",
+  "delivery_state": "source_and_tests_ready_for_exact_head_review",
+  "independent_review": {
+    "status": "pending",
+    "reviewer": "Claude",
+    "authority": "Owner evidence manifest only; canonical exact-head handoff, independent Claude approval, and supervisor merge are required. Not merged, not installed on development host, and not hosted-accepted."
+  },
+  "incident": {
+    "observed_date": "2026-12-08",
+    "late_cron_runs": [
+      {
+        "run_id": "47412509349",
+        "timestamp_utc": "2026-12-04T19:52:00Z",
+        "outcome": "refused before collecting (environment lease busy, held by a Root deployment; --wait-seconds was 0)"
+      },
+      {
+        "run_id": "47956172746",
+        "timestamp_utc": "2026-12-08T00:43:00Z",
+        "outcome": "refused before collecting (Broker collection lease not acquired: quiet or market window)"
+      }
+    ],
+    "lease_contention_facts": "On 2026-12-08 Root 48039381445 held the shared dev environment lease at 11:01Z (refusing 10:50Z refresh 48043734834); the persona quiet window releases held Roots around 10:45Z, so the 11:30Z broker slot frequently meets an active Root.",
+    "backlog_impact": "Only 2 of 8 dedicated cron runs were created 2026-12-02..2026-12-07 and both were refused; broker collected only via 480s side legs (~220 symbols each), leaving 2026-12-03 at 1335/1966 symbols on 2026-12-08 with 2026-12-04 and 2026-12-07 unstarted."
+  },
+  "before_change_reproduction": {
+    "origin_dev_sha": "b864513c1a5064b00308c9d06110e9a09f6d7441",
+    "workflow_inspection": {
+      "on_schedule_crons": [
+        "0 7 * * 1-5",
+        "0 8 * * 1-5",
+        "30 10 * * 1-5",
+        "30 12 * * 1-5",
+        "30 11,13 * * 1-5"
+      ],
+      "workflow_dispatch_inputs": [
+        "force"
+      ],
+      "finmind_max_wall_expr": "${{ github.event.schedule == '30 11,13 * * 1-5' && 2400 || 480 }}",
+      "lease_wait_option": "--wait-seconds 0"
+    },
+    "cli_reproduction": [
+      {
+        "case": "2026-12-04T19:52:00Z late cron 30 11,13 * * 1-5",
+        "lease_window_rc": 0,
+        "wait_seconds_in_workflow": 0,
+        "effect": "Immediate exit 75 with no wait and no step summary naming holder when a Root holds the shared lease"
+      },
+      {
+        "case": "2026-12-08T00:43:00Z late cron 30 11,13 * * 1-5",
+        "lease_window_rc": 75,
+        "stdout": "Broker collection lease not acquired: quiet or market window",
+        "profiles": 0,
+        "broker_window_open": false
+      },
+      {
+        "case": "2026-12-08T11:30:00Z workflow_dispatch (no broker_window input)",
+        "lease_window_rc": 0,
+        "profiles": 12,
+        "broker_window_open": true,
+        "effect": "Mixed 12-profile refresh with 480s side leg only; dedicated broker window unreachable via workflow_dispatch"
+      }
+    ],
+    "new_focused_tests_on_origin_dev": {
+      "command": "git archive origin/dev -> isolated temp dir + copy final test files + PYTHONPATH=<tmp> $PANTHEON_DEPENDENCY_PYTHON -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q -k 'broker_lease_wait_seconds or format_lease_busy_summary or dedicated_broker_window_dispatch or dev_host_systemd_units or broker_only_resume_schedules' --disable-warnings --tb=no",
+      "result": "18 failed, 263 deselected in 1.87s",
+      "exit_code": 1
+    }
+  },
+  "changes": {
+    "workflow": ".github/workflows/dev-tw-market-refresh.yml: added workflow_dispatch boolean input broker_window (default false); removed cron '30 11,13 * * 1-5' while keeping 0 7, 0 8, 30 10, 30 12 unchanged; derived one job-level env.REFRESH_SLOT read by every step branch (exactly one occurrence of github.event.schedule in the file); wired lease step to request bounded wait/poll from tw_refresh_outcome_summary.py --broker-lease-window --print-wait-seconds and write a holder-naming summary line on exit 75 via --lease-busy-summary while keeping the pinned lease controller commit 09955f592202d0896ccc982fd76862184ee16859 and SHA256 checks untouched.",
+    "summary_script": "scripts/tw_refresh_outcome_summary.py: introduced BROKER_WINDOW_SLOT='broker_window', broker_lease_wait_seconds() (non-dedicated=0s/5s; dedicated=min(3600s, cutoff-now-1-poll) with 30s poll when waiting so worst-case wakeup+3900s stays strictly before 23:25Z quiet cutoff; None -> exit 75 outside admission), format_lease_busy_summary() naming holder/mode/expiry and durable-cursor resume, and CLI flags --print-wait-seconds and --lease-busy-summary.",
+    "dev_host_units": [
+      "deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.timer (Mon..Fri 11:30 UTC and 13:30 UTC, Persistent=false)",
+      "deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.service (Type=oneshot, GH_PROMPT_DISABLED=1, gh workflow run dev-tw-market-refresh.yml --repo ajoe734/pantheon --ref dev -f broker_window=true)",
+      "deploy/dev-host/README.md (inventory of all 7 dev-host dispatch slots including existing pantheon-tw-refresh-dispatch.timer, runtime budget, install and rollback commands)"
+    ],
+    "tests": [
+      "scripts/test_dev_tw_market_refresh.py: updated broker schedule contract tests to env.REFRESH_SLOT and broker_window, verified 30 11,13 removal and single github.event.schedule occurrence, added exact 06:40Z/07:40Z/10:50Z/23:30Z/00:25Z ordinary dispatch checks, broker_lease_wait_seconds cutoff matrix, and format_lease_busy_summary test.",
+      "scripts/test_dev_tw_market_refresh_workflow.py: added end-to-end dedicated broker_window expression/plan/budget checks, lease busy wait + exit 75 holder summary checks (11:30Z, 2026-12-04 19:52Z, 22:10Z), protected-window pre-lease refusal (including 2026-12-08 00:43Z), all-5-timer-slots + force=true unchanged dispatch checks, and systemd unit + README contract test."
+    ],
+    "problem_register": "docs/operations/problem-register.md: updated only the scheduled-workflows row (line 659) and the WP3.1/WP3.3 tw_broker_top whole-market row (line 1161); both rows remain open pending merge, timer installation by cb4f6795, and first weekday hosted read-only verification."
+  },
+  "runtime_budget": {
+    "cadence": "Two weekday dispatches (Mon..Fri 11:30 UTC and 13:30 UTC, Persistent=false) replace the removed GitHub cron '30 11,13 * * 1-5' one for one.",
+    "source_ingest_recreates_per_weekday": "At most 4 (2 bounded entries + 2 steady restores), matching SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201 (#8175). Completed sessions skip lease and recreate via pre-lease coverage probe.",
+    "controller_pause_minutes_per_weekday": "At most 116 minutes/day (2 x (48m broker step + 10m restore step)), unchanged from #8175.",
+    "finmind_request_quota": "Broker requests stay under 2,400/hour inside the shared 6,000/hour account cap, unchanged from #8175.",
+    "lease_wait_and_api_polls": "Dedicated broker window waits up to 3600s (clamped to 22:19:59Z - 30s so 3900s admission fits before 23:25Z) at 30s poll interval (<= 120 GitHub Contents API reads/slot, <= 2/min). Ordinary dispatches and non-broker crons keep --wait-seconds 0 --poll-seconds 5.",
+    "persistent_writers_and_storage": "Zero new persistent writers, tables, queues, caches, or recurring cleanup jobs beyond the two static systemd unit files in deploy/dev-host/systemd/. Keyed tw_broker_top partitions (<=6 MB/day, 750d), session cursors (<=256 KiB x 10), shared request ledger (<256 KiB), and receipts (<=16 KiB x 750) remain unchanged and registered in docs/operations/storage-manifest.json (check_storage_manifest.py passed, failures=[]). Temporary lease stderr file lives only inside job-scoped RUNNER_TEMP."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "result": "Provisioned checkout-scoped .venv-pantheon from PANTHEON_DEPENDENCY_PYTHON; foreign-cwd imports verified without PYTHONPATH",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy' --disable-warnings",
+      "result": "71 passed, 141 deselected in 7.91s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+      "result": "69 passed in 83.93s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py::test_refresh_lease_wait_defaults_to_twice_steady_interval -q --disable-warnings",
+      "result": "1 passed in 8.85s (after ensuring worker TMPDIR directory exists)",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs",
+      "result": "27 passed (all cross-contract, lease pin, and per-symbol broker tests passed; separate reader-inventory check noted in residual_findings)",
+      "exit_code": 0
+    },
+    {
+      "command": "bash -n on all 14 workflow shell steps; systemd-analyze calendar 'Mon..Fri 11:30 UTC' 'Mon..Fri 13:30 UTC'; python3 scripts/check_storage_manifest.py",
+      "result": "14/14 shell steps passed bash -n; systemd calendar normalized to Mon..Fri *-*-* 11:30:00 UTC and 13:30:00 UTC; storage manifest passed=true (393 entries, 0 failures)",
+      "exit_code": 0
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending_merge_install_and_first_weekday_dispatches",
+    "worker_actions_not_taken": "Worker did not dispatch dev-tw-market-refresh.yml and did not install, enable, or start any systemd timer/service on the development host.",
+    "owner_post_merge_steps": "After merge to dev, market-data owner cb4f6795 installs deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.{timer,service} per deploy/dev-host/README.md (putting the change in effect) and performs read-only verification of the first weekday 11:30Z and 13:30Z dispatches.",
+    "required_record": [
+      "First weekday 11:30Z and 13:30Z workflow_dispatch run IDs on merged dev head showing dedicated broker window execution",
+      "Stored symbol coverage increase on oldest open session (2026-12-03 backlog) and symbols stored per window",
+      "Projected date the backlog from 2026-12-03 clears",
+      "Register row stays open until this hosted read-only evidence is recorded"
+    ]
+  },
+  "residual_findings": [
+    {
+      "class": "WP1.4 build-input reader inventory (DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201)",
+      "finding": "Running scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory on origin/dev b864513c1 reported 18 pre-existing unaudited reader sites in unrelated files outside this task scope (deploy/collector/collector_stack/backfill.py, scripts/backfill_keyed_aux_datasets.py, scripts/dev_acceptance_stage.py, scripts/verify_agora_viz_v22_hosted_acceptance.py, services/control-plane/bff/agora/trading_room/library_pg.py, services/governance/approval_targets.py, services/research-worker-gateway/sandbox.py, services/runtime_manager/runtime_binding.py, services/source_ingestion/{candidate_pool_market_feed,connectors/collector_bundle,pipeline,survivorship_attestation}.py). Zero files touched by this task were flagged.",
+      "disposition": "Outside task scope; recorded here for coordinator attachment to the WP1.4 reader-inventory class rather than modifying out-of-scope build-input-inventory.json."
+    },
+    {
+      "class": "Scheduled workflows start hours late or not at all (other crons 0 7, 0 8, 30 10, 30 12)",
+      "finding": "Per AC 4, only the broker cron '30 11,13 * * 1-5' is removed; the four remaining crons (0 7, 0 8, 30 10, 30 12) remain unchanged and their late runs stay a separate register instance.",
+      "disposition": "Already tracked in the scheduled-workflows row of docs/operations/problem-register.md."
+    },
+    {
+      "class": "WP3.1 / WP3.3 tw_broker_top whole market (hosted acceptance pending)",
+      "finding": "Dedicated 11:30Z/13:30Z hosted collection throughput (symbols/window) and backlog clear date from 2026-12-03 remain unproven until merge, dev-host timer install by cb4f6795, and first weekday dispatches.",
+      "disposition": "Tracked under AC 9; register row stays open until hosted read-only evidence is recorded."
+    }
+  ]
+}

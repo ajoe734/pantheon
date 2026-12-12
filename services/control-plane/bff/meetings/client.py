@@ -1,6 +1,6 @@
 """Consultation-owner client and console projections for deliberative persona meetings.
 
-The BFF keeps no meeting store: all reads and the operator convene action
+The BFF keeps no durable meeting store: fresh reads and the operator convene action
 forward to the consultation service (`services/consultation`).
 """
 from __future__ import annotations
@@ -14,6 +14,8 @@ import os
 import socket
 import time
 import threading
+import hashlib
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import urllib.error
@@ -26,6 +28,8 @@ from urllib.parse import quote
 from services.consultation.client import ConsultationClientError, ConsultationServiceClient
 from services.control_plane.bff.core.display_names import current_resolver
 from services.control_plane.bff.core.owner_reads import (
+    ReadSnapshots,
+    authorization,
     remaining_management_read_budget,
     management_read_deadline,
     selected_tenant,
@@ -34,6 +38,84 @@ from services.control_plane.bff.core.owner_reads import (
 
 MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000
 MEETING_OWNER_WRITE_TIMEOUT_SECONDS = 30.0
+FAILED_CHAIR_REVIEW_REASON = "invalid_review_criterion_or_evidence"
+MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS = 200
+_SAFE_REVIEW_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+# Failure-only reuse, independent of the cockpit's short healthy-read reuse.
+_INBOX_MEETING_SNAPSHOTS = ReadSnapshots(
+    entries=64, bytes_limit=8 * 1024 * 1024, ttl=600.0, ttl_limit=600.0,
+)
+
+
+def _inbox_snapshot_key(owner: str, tenant_id: str, identity: Any) -> tuple:
+    # Research's authorized page and its can_respond projection both depend
+    # on the caller. Retain only a digest, never the bearer credential itself.
+    scope = None if owner == "consultation" else (
+        hashlib.sha256((authorization.get() or "").encode()).digest(),
+        getattr(identity, "operator_id", None),
+        tuple(sorted(getattr(identity, "roles", None) or [])),
+    )
+    return tenant_id, owner, scope
+
+
+def _inbox_tenant(tenant_id: Optional[str]) -> str:
+    from services.control_plane.bff.core.owner_reads import verified_caller_tenant
+    from services.control_plane.bff.research.client import resolve_orchestrator_base_url
+    if resolve_orchestrator_base_url():
+        return verified_caller_tenant(tenant_id=tenant_id)
+    return (tenant_id or selected_tenant.get() or os.getenv("PANTHEON_BFF_TENANT_ID")
+            or os.getenv("PANTHEON_BFF_DEFAULT_TENANT_ID")
+            or os.getenv("PANTHEON_TENANT_ID") or "tenant-dev")
+
+
+def _inbox_owner_last_good(owner, tenant_id, identity, items, surface):
+    key = _inbox_snapshot_key(owner, tenant_id, identity)
+    if surface["status"] == "ok":
+        snapshot_started = _INBOX_MEETING_SNAPSHOTS.clock()
+        last_known_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        _INBOX_MEETING_SNAPSHOTS.remember(key, {
+            "items": deepcopy(items), "last_known_at": last_known_at,
+        }, started_at=snapshot_started)
+        surface["snapshot_at"] = last_known_at
+    elif surface["status"] == "denied":
+        _INBOX_MEETING_SNAPSHOTS.discard(key)
+    elif (surface.get("reason") != "owner_page_has_more"
+          and not str(surface.get("reason", "")).endswith("unconfigured")):
+        cached = _INBOX_MEETING_SNAPSHOTS.lookup(key)
+        if cached is not None:
+            items = deepcopy(cached["items"])
+            surface = dict(surface, status="degraded", staleness={
+                "served_from": "cache", "last_known_at": cached["last_known_at"],
+            })
+    return items, surface
+
+
+def _inbox_meetings_surface(snapshot_at, surfaces, **extra):
+    states = [s["status"] for s in surfaces.values()]
+    surface = {"status": "ok" if all(s == "ok" for s in states) else "degraded" if any(
+        s in {"ok", "degraded"} for s in states) else "unavailable",
+        "source": "bff_composed", "snapshot_at": snapshot_at, "surfaces": surfaces, **extra}
+    cached_times = [s["staleness"]["last_known_at"] for s in surfaces.values()
+                    if s.get("staleness", {}).get("served_from") == "cache"]
+    if cached_times:
+        surface.update(status="degraded", staleness={
+            "served_from": "cache", "last_known_at": min(cached_times),
+        })
+    return surface
+
+
+def cached_human_inbox_meeting_items(snapshot_at, *, identity=None, tenant_id=None,
+                                    reason="read_timeout"):
+    """No owner I/O or waiting: fallback for the outer contributor deadline."""
+    tenant = _inbox_tenant(tenant_id)
+    items, surfaces = [], {}
+    for owner in ("consultation", "research"):
+        rows, surfaces[owner] = _inbox_owner_last_good(
+            owner, tenant, identity, [], {"status": "unavailable", "reason": reason},
+        )
+        items.extend(rows)
+    return items, _inbox_meetings_surface(snapshot_at, surfaces, reason=reason)
 
 
 def _meeting_owner_write_timeout_seconds() -> float:
@@ -539,28 +621,49 @@ def parse_topic_summary(topic: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _shape_meeting_conclusion(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _shape_meeting_conclusion(
+    raw: Mapping[str, Any],
+    *,
+    allow_counts: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Fixed-size summary of stored synthesis; never copy text or identities."""
     synthesis = raw.get("synthesis")
-    if not isinstance(synthesis, Mapping):
-        return None
     convened_by = raw.get("convened_by")
     kind = convened_by.get("kind") if isinstance(convened_by, Mapping) else None
     if not isinstance(kind, str) or kind not in {"persona", "operator", "agora_user", "trader"}:
         kind = None
 
-    def count(key: str) -> int:
-        items = synthesis.get(key)
-        return len(items) if isinstance(items, list) else 0
+    if isinstance(synthesis, Mapping):
+        def count(key: str) -> int:
+            items = synthesis.get(key)
+            return len(items) if isinstance(items, list) else 0
 
-    memo_id = synthesis.get("dissent_memo_id")
-    return {
-        "proposal_count": count("proposals"),
-        "adopted_action_count": count("actions"),
-        "rejected_action_count": count("rejected_actions"),
-        "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
-        "convened_by_kind": kind,
-    }
+        memo_id = synthesis.get("dissent_memo_id")
+        return {
+            "proposal_count": count("proposals"),
+            "adopted_action_count": count("actions"),
+            "rejected_action_count": count("rejected_actions"),
+            "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
+            "convened_by_kind": kind,
+        }
+
+    if allow_counts and synthesis is None:
+        counts = raw.get("conclusion_counts")
+        if isinstance(counts, Mapping):
+            return {
+                "proposal_count": _non_negative_int(counts.get("proposal_count")),
+                "adopted_action_count": _non_negative_int(counts.get("adopted_action_count")),
+                "rejected_action_count": _non_negative_int(counts.get("rejected_action_count")),
+                "has_dissent_memo": counts.get("has_dissent_memo") is True,
+                "convened_by_kind": kind,
+            }
+    return None
 
 
 def _execution_fields(raw: Mapping[str, Any]) -> Dict[str, Any]:
@@ -847,6 +950,7 @@ def shape_meeting_list_item(
         if isinstance(p, Mapping)
     ]
     shaped = _strip_private_fields(dict(raw)) or {}
+    shaped.pop("conclusion_counts", None)
     if not _can_view_trader(meeting_trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
         for k in list(shaped.keys()):
             if k in _TRADER_IDENTITY_KEYS:
@@ -884,7 +988,7 @@ def shape_meeting_list_item(
         "created_at": raw.get("created_at"),
         "closed_at": raw.get("closed_at"),
         "topic_summary": parse_topic_summary(raw.get("topic")),
-        "conclusion": _shape_meeting_conclusion(raw),
+        "conclusion": _shape_meeting_conclusion(raw, allow_counts=True),
         **_execution_fields(raw),
         "href": f"/management/meetings/{quote(meeting_id, safe='')}" if meeting_id else None,
     })
@@ -1009,6 +1113,129 @@ def _visible_action_data(
         return [cleaned for v in value if (cleaned := _visible_action_data(v,
             tenant_id=tenant_id, is_operator=is_operator, caller_user_id=caller_user_id, withheld_ids=withheld_ids)) is not None]
     return value
+
+
+def _bounded_text(value: Any, limit: int) -> Optional[str]:
+    text = value.strip() if isinstance(value, str) else ""
+    return text[:limit] if text else None
+
+
+def _clean_safe_review_code(value: Any, *, allow_none: bool = False) -> Tuple[bool, Optional[str]]:
+    if value is None:
+        return (True, None) if allow_none else (False, None)
+    if not isinstance(value, str):
+        return (False, None)
+    text = value.strip()
+    if not text:
+        return (True, None) if allow_none else (False, None)
+    if _SAFE_REVIEW_CODE_RE.fullmatch(text) is None:
+        return (False, None)
+    return (True, text)
+
+
+def shape_failed_chair_review_ref(
+    raw: Any,
+    *,
+    expected_action_id: Optional[str] = None,
+    expected_origin_meeting_id: Optional[str] = None,
+    expected_revision: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Validate and project the fixed safe read-only failed chair review reference."""
+    if not isinstance(raw, Mapping):
+        return None
+    action_id = raw.get("action_id")
+    origin_meeting_id = raw.get("origin_meeting_id")
+    reviewing_meeting_id = raw.get("reviewing_meeting_id")
+    submitted_revision = raw.get("submitted_revision")
+    if (
+        not isinstance(action_id, str)
+        or not action_id.strip()
+        or len(action_id.strip()) > 256
+        or not isinstance(origin_meeting_id, str)
+        or not origin_meeting_id.strip()
+        or len(origin_meeting_id.strip()) > 256
+        or not isinstance(reviewing_meeting_id, str)
+        or not reviewing_meeting_id.strip()
+        or len(reviewing_meeting_id.strip()) > 256
+        or type(submitted_revision) is not int
+        or submitted_revision < 0
+    ):
+        return None
+    action_id = action_id.strip()
+    origin_meeting_id = origin_meeting_id.strip()
+    reviewing_meeting_id = reviewing_meeting_id.strip()
+    if origin_meeting_id == reviewing_meeting_id:
+        return None
+    if expected_action_id is not None and action_id != expected_action_id:
+        return None
+    if expected_origin_meeting_id is not None and origin_meeting_id != expected_origin_meeting_id:
+        return None
+    if expected_revision is not None and submitted_revision != expected_revision:
+        return None
+    reason_ok, reason = _clean_safe_review_code(raw.get("reason"), allow_none=False)
+    if not reason_ok or reason != FAILED_CHAIR_REVIEW_REASON:
+        return None
+    detail_ok, detail = _clean_safe_review_code(raw.get("detail"), allow_none=True)
+    if not detail_ok:
+        return None
+    reviewed_at_raw = raw.get("reviewed_at")
+    reviewed_at = (
+        reviewed_at_raw.strip()[:64]
+        if isinstance(reviewed_at_raw, str) and reviewed_at_raw.strip()
+        else None
+    )
+    return {
+        "action_id": action_id,
+        "origin_meeting_id": origin_meeting_id,
+        "reviewing_meeting_id": reviewing_meeting_id,
+        "reviewing_meeting_href": (
+            f"/management/meetings/{quote(reviewing_meeting_id, safe='')}"
+            f"?action={quote(action_id, safe='')}"
+        ),
+        "submitted_revision": submitted_revision,
+        "reason": reason,
+        "detail": detail,
+        "reviewed_at": reviewed_at,
+    }
+
+
+def _shape_evidence_search(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Bounded public Search outcome the meeting's case file recorded for its own question.
+
+    Read from the existing stored evidence group; carries no items, so an empty or
+    unavailable result keeps the query actually sent and its request ref without
+    adding hit rows or exposing the raw case file."""
+    case_file = raw.get("case_file")
+    groups = case_file.get("groups") if isinstance(case_file, Mapping) else None
+    group = groups.get("evidence") if isinstance(groups, Mapping) else None
+    if not isinstance(group, Mapping):
+        return None
+    query = _bounded_text(group.get("search_query"), 500)
+    request_ref = _bounded_text(group.get("search_request_id"), 128)
+    question = group.get("question") if isinstance(group.get("question"), Mapping) else None
+    if not query and not request_ref and question is None:
+        return None
+    items = group.get("items") if isinstance(group.get("items"), list) else []
+    status = _bounded_text(group.get("status"), 32) or ("ok" if items else "empty")
+    unavailable = [
+        {"owner": _bounded_text(u.get("owner"), 64), "reason": _bounded_text(u.get("reason"), 200)}
+        for u in (group.get("unavailable") or [])[:5] if isinstance(u, Mapping)
+    ]
+    shaped: Dict[str, Any] = {"status": status, "query": query, "request_ref": request_ref,
+                              "result_count": len(items), "unavailable": unavailable}
+    if question is not None:
+        # The question the composer recorded and the public excerpts it found, so a reader can judge relevance
+        # without the raw case file; private memory never enters the evidence group.
+        shaped["reason"] = _bounded_text(group.get("reason"), 64)
+        shaped["question"] = dict(question)
+        shaped["items"] = [
+            {"item_id": _bounded_text(i.get("item_id"), 160), "kind": _bounded_text(i.get("kind"), 32),
+             "excerpt": _bounded_text(i.get("excerpt"), 600), "source_id": _bounded_text(i.get("source_id"), 160),
+             "page_ref": _bounded_text(i.get("page_ref"), 256),
+             "citations": [c for c in (i.get("citations") or []) if isinstance(c, str)][:3]}
+            for i in items[:8] if isinstance(i, Mapping) and not _is_private_memory_item(i)
+        ]
+    return shaped
 
 
 def shape_meeting_detail(
@@ -1224,6 +1451,125 @@ def shape_meeting_detail(
         "reason": "live_action_owner_status_not_recorded" if has_actions else "meeting_actions_not_recorded",
     })
 
+    # Present only Consultation's read-only failed chair review projections after
+    # validating fields, caller visibility, and Research's current submitted version.
+    # Never re-derive historical or current chair review state inside BFF.
+    permitted_series = _visible_action_data(
+        raw.get("meeting_series"),
+        tenant_id=tenant_id or raw.get("tenant_id"),
+        is_operator=is_operator,
+        caller_user_id=caller_user_id,
+        withheld_ids=withheld_ids,
+    )
+    series_withheld = raw.get("meeting_series") is not None and not isinstance(permitted_series, Mapping)
+    raw_readback = raw.get("chair_review_readback") if isinstance(raw.get("chair_review_readback"), Mapping) else None
+    raw_readback_status = str(raw_readback.get("status") or "ok").strip() if raw_readback is not None else None
+    raw_readback_unavailable = raw_readback is not None and raw_readback_status != "ok"
+
+    visible_prior_action_origins: Dict[str, set[str]] = {}
+    for pa in action_fields["prior_actions"] if isinstance(action_fields["prior_actions"], list) else []:
+        if not isinstance(pa, Mapping):
+            continue
+        pa_aid = str(pa.get("action_id") or pa.get("ticket_id") or "").strip()
+        if not pa_aid:
+            continue
+        pa_origin = str(pa.get("meeting_id") or "").strip()
+        visible_prior_action_origins.setdefault(pa_aid, set()).add(pa_origin)
+
+    visible_own_failures: List[Dict[str, Any]] = []
+    seen_own_failure_keys: set[Tuple[str, str, str, int]] = set()
+    raw_owner_failures = raw.get("prior_action_review_failures")
+    if not series_withheld and isinstance(raw_owner_failures, list):
+        for item in raw_owner_failures:
+            shaped_ref = shape_failed_chair_review_ref(item)
+            if shaped_ref is None or shaped_ref["reviewing_meeting_id"] != meeting_id:
+                continue
+            allowed_origins = visible_prior_action_origins.get(shaped_ref["action_id"])
+            if not allowed_origins:
+                continue
+            if "" not in allowed_origins and shaped_ref["origin_meeting_id"] not in allowed_origins:
+                continue
+            cleaned = visible_action_data(shaped_ref)
+            if not isinstance(cleaned, dict) or shape_failed_chair_review_ref(cleaned) is None:
+                continue
+            dedup_key = (
+                cleaned["action_id"],
+                cleaned["origin_meeting_id"],
+                cleaned["reviewing_meeting_id"],
+                cleaned["submitted_revision"],
+            )
+            if dedup_key in seen_own_failure_keys:
+                continue
+            seen_own_failure_keys.add(dedup_key)
+            visible_own_failures.append(cleaned)
+            if len(visible_own_failures) >= MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS:
+                break
+    action_fields["prior_action_review_failures"] = visible_own_failures
+
+    research_outage_reason: Optional[str] = None
+    evaluated_submitted_actions = False
+
+    def _reconcile_action_failed_review(act: Dict[str, Any], *, is_issuing: bool) -> None:
+        nonlocal research_outage_reason, evaluated_submitted_actions
+        existing_ref = act.pop("last_failed_chair_review", None)
+        live = act.get("live_owner_status")
+        if not isinstance(live, Mapping):
+            return
+        if live.get("status") != "ok":
+            if research_outage_reason is None:
+                research_outage_reason = str(live.get("reason") or "research_owner_unavailable")
+            return
+        ticket = live.get("ticket")
+        if not isinstance(ticket, Mapping):
+            return
+        t_state = ticket.get("state") if "state" in ticket else ticket.get("action_state")
+        t_rev = ticket.get("revision")
+        if t_state != "submitted" or type(t_rev) is not int or t_rev < 0:
+            return
+        rd = ticket.get("review_decision")
+        if isinstance(rd, Mapping) and rd.get("submission_revision") == t_rev:
+            return
+        aid = str(act.get("ticket_id") or act.get("action_id") or "").strip()
+        t_aid = str(ticket.get("ticket_id") or ticket.get("action_id") or "").strip()
+        if not aid or (t_aid and t_aid != aid):
+            return
+        t_origin = str(ticket.get("meeting_id") or "").strip()
+        if is_issuing:
+            origin_mid = t_origin or meeting_id
+            if not origin_mid or origin_mid != meeting_id:
+                return
+        else:
+            snap_origin = str(act.get("meeting_id") or "").strip()
+            if snap_origin and t_origin and snap_origin != t_origin:
+                return
+            origin_mid = t_origin or snap_origin
+            if not origin_mid or origin_mid == meeting_id:
+                return
+        evaluated_submitted_actions = True
+        if series_withheld or raw_readback_unavailable or existing_ref is None:
+            return
+        shaped_ref = shape_failed_chair_review_ref(
+            existing_ref,
+            expected_action_id=aid,
+            expected_origin_meeting_id=origin_mid,
+            expected_revision=t_rev,
+        )
+        if shaped_ref is not None:
+            visible_ref = visible_action_data(shaped_ref)
+            if isinstance(visible_ref, dict) and shape_failed_chair_review_ref(visible_ref) is not None:
+                act["last_failed_chair_review"] = visible_ref
+
+    if isinstance(action_fields["actions"], list):
+        for act in action_fields["actions"]:
+            if isinstance(act, dict):
+                _reconcile_action_failed_review(act, is_issuing=True)
+        if "actions" in synthesis:
+            synthesis["actions"] = action_fields["actions"]
+    if isinstance(action_fields["prior_actions"], list):
+        for pa in action_fields["prior_actions"]:
+            if isinstance(pa, dict):
+                _reconcile_action_failed_review(pa, is_issuing=False)
+
     # 6. Writebacks: never expose private memory text, only ids/status
     raw_writebacks = raw.get("writebacks") if isinstance(raw.get("writebacks"), list) else []
     writebacks: List[Dict[str, Any]] = []
@@ -1290,6 +1636,7 @@ def shape_meeting_detail(
         "participants": participants,
         "agenda": _strip_private_fields(raw.get("agenda")),
         "case_file_items": case_file_items,
+        "evidence_search": _shape_evidence_search(raw),
         "private_items_withheld": private_items_withheld,
         "pre_read": pre_read,
         "rounds": rounds,
@@ -1310,6 +1657,37 @@ def shape_meeting_detail(
             if k in raw:
                 detail[k] = raw[k]
 
+    surfaces: Dict[str, Any] = {
+        "meeting_detail": {
+            "status": "ok",
+            "source": "consultation",
+            "snapshot_at": snapshot_at,
+        }
+    }
+    if research_outage_reason is not None:
+        surfaces["chair_review_readback"] = {
+            "status": "unavailable",
+            "source": "research",
+            "reason": research_outage_reason,
+            "snapshot_at": snapshot_at,
+        }
+    elif raw_readback is not None and (evaluated_submitted_actions or raw_readback_unavailable):
+        rb_surface: Dict[str, Any] = {
+            "status": raw_readback_status or "ok",
+            "source": str(raw_readback.get("source") or "consultation"),
+            "snapshot_at": snapshot_at,
+        }
+        if raw_readback_unavailable and raw_readback.get("reason"):
+            rb_surface["reason"] = str(raw_readback["reason"])
+        surfaces["chair_review_readback"] = rb_surface
+    elif evaluated_submitted_actions:
+        surfaces["chair_review_readback"] = {
+            "status": "unavailable",
+            "source": "consultation",
+            "reason": "chair_review_readback_not_provided",
+            "snapshot_at": snapshot_at,
+        }
+
     return {
         "status": "ok",
         "owner": "consultation",
@@ -1325,13 +1703,7 @@ def shape_meeting_detail(
             "snapshot_at": snapshot_at,
             "status": "ok",
             "source": "consultation",
-            "surfaces": {
-                "meeting_detail": {
-                    "status": "ok",
-                    "source": "consultation",
-                    "snapshot_at": snapshot_at,
-                }
-            },
+            "surfaces": surfaces,
         },
     }
 
@@ -1568,16 +1940,22 @@ class MeetingsOwnerClient:
         *,
         extra_headers: Optional[Dict[str, str]] = None,
         owner_write: bool = False,
+        max_response_bytes: Optional[int] = None,
     ) -> Any:
         self._ensure_ready(owner_write=owner_write)
         if not extra_headers and not owner_write:
             try:
+                kwargs: Dict[str, Any] = {
+                    "tenant_id": self.tenant_id,
+                    "service_actor": f"bff:{self.actor_id}",
+                }
+                if max_response_bytes is not None:
+                    kwargs["max_response_bytes"] = max_response_bytes
                 return self.client._request_json(
                     method,
                     path,
                     payload,
-                    tenant_id=self.tenant_id,
-                    service_actor=f"bff:{self.actor_id}",
+                    **kwargs,
                 )
             except ConsultationClientError as exc:
                 self._raise_mapped_error(exc, path=path)
@@ -1728,6 +2106,25 @@ class MeetingsOwnerClient:
         item_tenant = raw.get("tenant_id")
         if item_tenant and self.tenant_id and str(item_tenant) != self.tenant_id:
             raise MeetingsOwnerNotFoundError(clean_id)
+        return dict(raw)
+
+    def lookup_failed_chair_reviews(self, items: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Single bounded batch lookup of recorded failed chair reviews for visible submitted tickets."""
+        clean_items = [dict(item) for item in items][:MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS]
+        if not clean_items:
+            return {"status": "ok", "checked_count": 0, "items": []}
+        raw = self._call(
+            "POST",
+            "/api/consult/meetings/action-review-failures/lookup",
+            {"items": clean_items},
+            max_response_bytes=262144,
+        )
+        if (
+            not isinstance(raw, Mapping)
+            or not isinstance(raw.get("items"), list)
+            or len(raw["items"]) > len(clean_items)
+        ):
+            raise MeetingsOwnerUnavailableError("invalid_failed_chair_reviews_response")
         return dict(raw)
 
     # ---- Persona gate panels (operator decision 2026-11-26) -------------------
@@ -2426,21 +2823,11 @@ def read_human_inbox_meeting_items(
         )
         return items, {"status": "ok", "source": "consultation", "snapshot_at": snapshot_at}
 
-    eff_tenant = (
-        tenant_id
-        or selected_tenant.get()
-        or os.getenv("PANTHEON_BFF_TENANT_ID")
-        or os.getenv("PANTHEON_BFF_DEFAULT_TENANT_ID")
-        or os.getenv("PANTHEON_TENANT_ID")
-        or "tenant-dev"
-    )
-    from services.control_plane.bff.core.owner_reads import verified_caller_tenant
+    eff_tenant = _inbox_tenant(tenant_id)
     from services.control_plane.bff.research.client import ResearchServiceClient, ResearchCommandError, resolve_orchestrator_base_url
 
     # Resolve from the authenticated caller, never the contributor service actor.
     research_configured = bool(resolve_orchestrator_base_url())
-    if research_configured:
-        eff_tenant = verified_caller_tenant(tenant_id=tenant_id)
     surfaces: Dict[str, Any] = {}
     items: List[Dict[str, Any]] = []
     # A partial owner failure must not hide work from a different owner.
@@ -2467,12 +2854,17 @@ def read_human_inbox_meeting_items(
             research_future.add_done_callback(lambda _future, slots=_INBOX_RESEARCH_SLOTS: slots.release())
 
         results, surfaces["consultation"] = _read_inbox_consultation(eff_tenant)
-        items.extend(project_human_inbox_meeting_items(
+        consultation_items = project_human_inbox_meeting_items(
             snapshot_at=snapshot_at,
             meetings=(results.get("list_meetings") or {}).get("items") or [],
             proposals=(results.get("list_proposals") or {}).get("items") or [],
             catalogue=results.get("get_catalogue") or {},
-        ))
+        )
+        consultation_items, surfaces["consultation"] = _inbox_owner_last_good(
+            "consultation", eff_tenant, identity, consultation_items, surfaces["consultation"],
+        )
+        items.extend(consultation_items)
+        research_items = []
         if research_future is not None:
             try:
                 done, _ = wait((research_future,), timeout=remaining_management_read_budget())
@@ -2480,8 +2872,8 @@ def read_human_inbox_meeting_items(
                     research_future.cancel()
                     raise TimeoutError("Research owner read deadline exceeded")
                 page = research_future.result()
-                items.extend(_human_input_ticket_items(page, tenant_id=eff_tenant, snapshot_at=snapshot_at,
-                                                      identity=identity))
+                research_items = _human_input_ticket_items(
+                    page, tenant_id=eff_tenant, snapshot_at=snapshot_at, identity=identity)
                 surfaces["research"] = {
                     "status": "degraded" if page["page_info"].get("next_page_token") else "ok",
                     "reason": "owner_page_has_more" if page["page_info"].get("next_page_token") else None,
@@ -2492,9 +2884,11 @@ def read_human_inbox_meeting_items(
                                         "reason": str(exc), "status_code": exc.status_code}
             except TimeoutError:
                 surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
-    states = [s["status"] for s in surfaces.values()]
-    return items, {"status": "ok" if all(s == "ok" for s in states) else "degraded" if any(s in {"ok", "degraded"} for s in states) else "unavailable",
-                   "source": "bff_composed", "snapshot_at": snapshot_at, "surfaces": surfaces}
+        research_items, surfaces["research"] = _inbox_owner_last_good(
+            "research", eff_tenant, identity, research_items, surfaces["research"],
+        )
+        items.extend(research_items)
+    return items, _inbox_meetings_surface(snapshot_at, surfaces)
 
 
 # ---- Persona gate panels in the Management meetings center -------------------------

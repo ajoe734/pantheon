@@ -288,3 +288,101 @@ def test_prelease_probe_checks_real_persisted_coverage_without_writes(tmp_path, 
     assert result.value.code == (0 if complete else 1)
     after = {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
     assert before == after
+
+
+# --- TW-BROKER-PER-SYMBOL-TIMEOUT-CONTINUE-20261210: one transient failure does not end the window ---
+
+class FlakyFetcher(Fetcher):
+    """Raises per-request errors from ``plan`` (request number -> exception); a failed request costs 30 s."""
+
+    def __init__(self, clock, plan=None, always=None):
+        super().__init__()
+        self.clock, self.plan, self.always, self.n = clock, plan or {}, always, 0
+
+    def fetch_broker_report(self, symbol, day):
+        self.n += 1
+        err = self.always or self.plan.get(self.n)
+        if err is not None:
+            self.calls.append((symbol, day))
+            self.clock.elapsed += self.timeout_seconds
+            raise err
+        return super().fetch_broker_report(symbol, day)
+
+
+def test_one_timeout_at_request_3_still_collects_other_199_symbols(tmp_path):
+    symbols = {str(1000 + i) for i in range(200)}
+    clock = Clock()
+    fetcher = FlakyFetcher(clock, {3: fm.FinMindTransientError("FinMind connection error: timed out")})
+    result = run(tmp_path, fetcher, symbols, clock, max_wall_seconds=2400, max_requests=2400)
+    assert result["symbols_done"] == 200  # the skipped symbol is retried once at the end of the window
+    assert result["status"] == "complete"
+    assert result["transient_failures"] == 1 and result["transient_skipped"] == 0
+    assert result["requests_made"] == 201 and len(fetcher.calls) == 201
+
+
+def test_timeout_without_budget_for_retry_leaves_symbol_pending(tmp_path):
+    clock = Clock()
+    fetcher = FlakyFetcher(clock, {1: fm.FinMindTransientError("timed out")})
+    result = run(tmp_path, fetcher, {"1101", "1102", "1103"}, clock, max_requests=3)
+    assert result["status"] == "partial" and result["status"] != "provider_refused"
+    assert result["symbols_done"] == 2 and result["transient_failures"] == 1
+    assert result["transient_skipped"] == 1 and result["symbols_pending"] == 1
+    cursor = json.loads((tmp_path / "progress/tw_broker_whole_market" / f"date={DAY}.json").read_text())
+    assert "1101" not in cursor["attempted_symbols"]
+    nxt = Fetcher()
+    assert run(tmp_path, nxt, {"1101", "1102", "1103"})["status"] == "complete"
+    assert [s for s, _ in nxt.calls] == ["1101"]
+
+
+def test_outage_from_first_request_stops_at_the_bound(tmp_path):
+    clock = Clock()
+    fetcher = FlakyFetcher(clock, always=fm.FinMindTransientError("FinMind connection error: timed out"))
+    result = run(tmp_path, fetcher, {str(1000 + i) for i in range(200)}, clock, max_wall_seconds=2400)
+    bound = fbb.WHOLE_MARKET_MAX_CONSECUTIVE_TRANSIENT
+    assert len(fetcher.calls) == bound == result["requests_made"] == result["transient_failures"]
+    assert result["stopped_reason"] == "provider_transient_outage" and result["status"] == "partial"
+    assert clock.elapsed == bound * 30 + (bound - 1) * fbb.DEFAULT_MIN_INTERVAL_SECONDS  # 156 s
+    assert result["symbols_done"] == 0
+
+
+@pytest.mark.parametrize("error,code", [
+    (fm.FinMindCredentialError("HTTP 401", quota_meta={"http_status": 401}), "credential_or_plan_rejected"),
+    (fm.FinMindCredentialError("HTTP 403", quota_meta={"http_status": 403}), "credential_or_plan_rejected"),
+    (fm.FinMindQuotaError("HTTP 402", quota_meta={"http_status": 402}), "quota_exhausted"),
+    (fm.FinMindQuotaError("HTTP 429", quota_meta={"http_status": 429}), "quota_exhausted"),
+])
+def test_credential_and_quota_refusals_still_stop_at_once(tmp_path, error, code):
+    clock = Clock()
+    fetcher = FlakyFetcher(clock, {1: error})
+    result = run(tmp_path, fetcher, {"1101", "1102"}, clock)
+    assert result["status"] == "provider_refused" and result["provider_reason_code"] == code
+    assert len(fetcher.calls) == 1
+
+
+def _real_fetcher_raising(monkeypatch, exc):
+    def boom(*args, **kwargs):
+        raise exc
+    monkeypatch.setattr(fm, "open_external_url", boom)
+    return Fetcher()
+
+
+@pytest.mark.parametrize("exc", [
+    urllib.error.URLError(TimeoutError("timed out")),                 # connect timeout
+    TimeoutError("The read operation timed out"),                     # read timeout outside URLError
+    ConnectionResetError(104, "Connection reset by peer"),
+    urllib.error.HTTPError("http://x", 503, "unavailable", {}, io.BytesIO(b"{}")),
+])
+def test_transport_failures_classify_as_transient(monkeypatch, exc):
+    fetcher = _real_fetcher_raising(monkeypatch, exc)
+    with pytest.raises(fm.FinMindTransientError):
+        fetcher._get_raw("https://api.finmindtrade.com/api/v4/data", token=TOKEN)
+
+
+@pytest.mark.parametrize("code,cls", [(401, fm.FinMindCredentialError), (403, fm.FinMindCredentialError),
+                                      (402, fm.FinMindQuotaError), (429, fm.FinMindQuotaError)])
+def test_refusal_http_codes_are_not_transient(monkeypatch, code, cls):
+    fetcher = _real_fetcher_raising(monkeypatch,
+        urllib.error.HTTPError("http://x", code, "no", {}, io.BytesIO(b"{}")))
+    with pytest.raises(cls) as caught:
+        fetcher._get_raw("https://api.finmindtrade.com/api/v4/data", token=TOKEN)
+    assert not isinstance(caught.value, fm.FinMindTransientError)

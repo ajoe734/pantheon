@@ -1,0 +1,227 @@
+"""Controls for the read-only published-positions probe; ledgers are written by the real runtime, summaries by the real store."""
+import importlib.machinery
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+PATH = ROOT / "acceptance" / "probes" / "paper-ledger-published-positions"
+loader = importlib.machinery.SourceFileLoader("paper_ledger_published_positions_probe", str(PATH))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+probe = importlib.util.module_from_spec(spec)
+loader.exec_module(probe)
+
+from services.execution.lean_runtime.paper_runtime import (  # noqa: E402
+    PaperExecutionAlgorithm, paper_account_identity, paper_account_state_filename,
+)
+from services.execution.lean_runtime import test_paper_runtime as _tpr  # noqa: E402
+from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore  # noqa: E402
+
+SYM = "2330.TW"
+
+
+class Fixture:
+    def __init__(self, root, *, hold=True):
+        self.root = Path(root)
+        self.bindings = _tpr.PaperAccountCarryTest.native_bindings()
+        self.binding = self.bindings[-1]
+        self.identity = paper_account_identity(self.binding)
+        self.path = self.root / paper_account_state_filename(self.binding)
+        algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=self.path)
+        algo._ensure_starting_cash()
+        algo._ledger_started_at = "2026-11-01T00:00:00Z"
+        algo._paper_account, algo._binding_lineage = dict(self.identity), ["old", "new"]
+        algo._performance_binding_id = "new"
+        if hold:  # the hosted Agora row: 2330.TW x10 average 2140.0
+            algo._commit_fill(SYM, next_quantity=10.0, next_cash=1_000_000.0 - 21_400.0 - 30.495, cost_delta=30.495,
+                              execution_price=2140.0, price_as_of="2026-12-03T01:00:00Z",
+                              filled_at="2026-12-03T05:00:00Z", is_market=True)
+        else:
+            algo._persist_state()
+        self.algo = algo
+        self.store = RuntimeSummaryProjectionStore(None)
+        self.runtime_id = self.binding["runtime_id"]
+
+    def publish(self, *, positions=True):
+        base = {k: v for k, v in self.identity.items() if k != "deployment_mode"}
+        facts = self.algo.published_ledger_book()
+        self.store.project_event({
+            "event_id": "hb-1", "event_type": "runtime_state_snapshot", "created_at": "2026-12-04T01:00:00Z",
+            **base, "binding_id": "new", "deployment_stage": "paper", "environment": "paper",
+            "metrics": {"state_snapshot": 1}, "metadata": {"account_facts": facts}})
+        summary = next(iter(self.store._summaries.values()))
+        return summary
+
+    def snapshot(self, summary):
+        path = self.root / "snapshot.json"
+        path.write_text(json.dumps({"bindings": self.bindings, "summaries": {self.runtime_id: summary}}))
+        return path
+
+    def args(self, summary, **kw):
+        return SimpleNamespace(snapshot=str(self.snapshot(summary)), state_root=str(self.root), window=0.0,
+                               interval=0.0, runtime_manager_url=None, telemetry_url=None, **kw)
+
+
+@pytest.fixture
+def fx(tmp_path):
+    return Fixture(tmp_path)
+
+
+def run(args):
+    return probe.judge(args, sleep=lambda _s: None)
+
+
+def test_equal_book_and_rows_with_an_open_position_pass_and_name_the_holder(fx):
+    code, out = run(fx.args(fx.publish()))
+    assert code == 0, out
+    assert out["runtimes_with_open_position"] == [fx.runtime_id]
+    assert out["accounts"][0]["differences"] == []
+    assert "realized_pnl_reported_not_judged" not in out["accounts"][0]
+    row = fx.publish()["positions"][0]  # built by the real store from the published book
+    assert (row["gross_realized_pnl"], row["realized_pnl"], row["costs"]) == (0.0, -30.495, 30.495)
+
+
+def test_realized_pnl_is_judged_per_row_against_the_book(fx):
+    for field, value, code in (("realized_pnl", 99999.0, "summary_realized_pnl"),
+                               ("gross_realized_pnl", 5.0, "summary_gross_realized_pnl")):
+        summary = fx.publish()
+        summary["positions"][0][field] = value
+        status, out = run(fx.args(summary))
+        assert status == 1 and code in out["accounts"][0]["differences"], out
+    summary = fx.publish()
+    summary["positions"][0]["realized_pnl"] += 5e-7
+    assert run(fx.args(summary))[0] == 0
+
+
+def test_positions_status_and_lineage_are_judged(fx):
+    summary = fx.publish()
+    summary.update(positions=[], position_count=None, positions_status="unavailable")
+    assert "summary_positions_status" in run(fx.args(summary))[1]["accounts"][0]["differences"]
+    summary = fx.publish()
+    summary["paper_account_lineage_binding_ids"] = ["new"]
+    assert "summary_lineage" in run(fx.args(summary))[1]["accounts"][0]["differences"]
+    summary = fx.publish()
+    summary.pop("paper_account_lineage_binding_ids")
+    assert "summary_lineage" in run(fx.args(summary))[1]["accounts"][0]["differences"]
+    summary = fx.publish()
+    summary["ledger_book"]["refusal"] = {"code": "paper_ledger_persist_error", "at": "x"}
+    summary.update(positions=[], position_count=None, positions_status="unavailable")
+    assert "summary_positions_status" not in run(fx.args(summary))[1]["accounts"][0]["differences"]
+
+
+@pytest.mark.parametrize("mutate,code", [
+    (lambda s: s["ledger_book"].update(revision=s["ledger_book"]["revision"] - 1), "revision"),
+    (lambda s: s["ledger_book"]["account_facts"].update(cash=1.0), "cash"),
+    (lambda s: s["ledger_book"]["account_facts"]["positions"][0].update(quantity=11.0), "rows"),
+    (lambda s: s["ledger_book"]["account_facts"].update(binding_lineage=["new"]), "binding_lineage"),
+    (lambda s: s["ledger_book"]["account_facts"].update(turnover_by_session={}), "turnover_by_session"),
+    (lambda s: s["positions"][0].update(quantity=9.0), "summary_quantity"),
+    (lambda s: s["positions"][0].update(average_price=2141.0), "summary_average_price"),
+    (lambda s: s["positions"][0].update(costs=1.0), "summary_costs"),
+    (lambda s: s.update(positions=[]), "summary_position_count"),
+    (lambda s: s["ledger_book"].update(refusal={"code": "paper_ledger_persist_error", "at": "x"}), "ledger_book_refused"),
+])
+def test_any_difference_fails_with_its_code(fx, mutate, code):
+    summary = fx.publish()
+    mutate(summary)
+    status, out = run(fx.args(summary))
+    assert status == 1
+    assert code in out["accounts"][0]["differences"], out
+
+
+def test_tolerance_is_1e_6(fx):
+    summary = fx.publish()
+    summary["positions"][0]["average_price"] += 5e-7
+    assert run(fx.args(summary))[0] == 0
+    summary["positions"][0]["average_price"] += 2e-6
+    assert run(fx.args(summary))[0] == 1
+
+
+def test_missing_book_or_summary_fails(fx):
+    summary = fx.publish()
+    summary.pop("ledger_book")
+    assert run(fx.args(summary))[1]["accounts"][0]["differences"] == ["ledger_book_missing"]
+    args = fx.args(summary)
+    Path(args.snapshot).write_text(json.dumps({"bindings": fx.bindings, "summaries": {}}))
+    assert run(args)[0] == 1
+
+
+def test_all_accounts_flat_is_77_and_a_flat_difference_is_still_1(tmp_path):
+    flat = Fixture(tmp_path, hold=False)
+    summary = flat.publish()
+    code, out = run(flat.args(summary))
+    assert (code, out["code"]) == (77, "all_accounts_flat")
+    summary["ledger_book"]["account_facts"]["cash"] = 1.0
+    assert run(flat.args(summary))[0] == 1
+
+
+def test_a_difference_is_re_read_until_the_window_ends_and_a_catch_up_passes(fx):
+    stale = fx.publish()
+    stale["ledger_book"]["account_facts"]["cash"] = 1.0
+    fresh = fx.publish()
+    reads, sleeps = [], []
+    args = fx.args(stale)
+    args.window, args.interval = 60.0, 5.0
+    ticks = iter(range(0, 1000, 5))
+    real_read = probe.read_inputs
+
+    def read_inputs(a):
+        catalog, _ = real_read(a)
+        def summary_of(_rid):
+            reads.append(1)
+            return stale if len(reads) < 3 else fresh
+        return catalog, summary_of
+    probe.read_inputs = read_inputs
+    try:
+        code, out = probe.judge(args, sleep=sleeps.append, clock=lambda: next(ticks))
+    finally:
+        probe.read_inputs = real_read
+    assert code == 0 and len(reads) == 3 and sleeps == [5.0, 5.0]
+    # never catches up: re-read for the whole window, then fail
+    reads.clear(), sleeps.clear()
+    ticks = iter(range(0, 1000, 5))
+    probe.read_inputs = lambda a: (real_read(a)[0], lambda _rid: stale)
+    try:
+        code, _ = probe.judge(args, sleep=sleeps.append, clock=lambda: next(ticks))
+    finally:
+        probe.read_inputs = real_read
+    assert code == 1 and 11 <= len(sleeps) <= 12
+
+
+def test_main_prints_no_path_token_or_exception_text(fx, tmp_path, capsys, monkeypatch):
+    summary = fx.publish()
+    snapshot = fx.snapshot(summary)
+    monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", "secret-token-value")
+    code = probe.main(["--snapshot", str(snapshot), "--state-root", str(fx.root), "--window", "0"])
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert "secret-token-value" not in printed and str(fx.root) not in printed
+    code = probe.main(["--snapshot", str(snapshot), "--state-root", str(tmp_path / "missing"), "--window", "0"])
+    printed = capsys.readouterr().out
+    assert code == 1 and json.loads(printed) == {"status": "failed", "code": "paper_ledger_published_positions_unreadable"}
+    assert probe.main([]) == 77
+
+
+def test_probe_writes_nothing_and_is_declared_as_a_state_probe(fx):
+    before = sorted(p.name for p in fx.root.iterdir())
+    run(fx.args(fx.publish()))
+    assert sorted(p.name for p in fx.root.iterdir()) == before + ["snapshot.json"]
+    listed = json.loads((ROOT / "acceptance" / "state_probes.json").read_text())["probes"]
+    assert {"id": "paper-ledger-published-positions"}.items() <= next(
+        p for p in listed if p["id"] == "paper-ledger-published-positions").items()
+    head = PATH.read_text().splitlines()[:20]
+    assert "# acceptance-owner: PAPER-LEDGER-PUBLISH-POSITIONS-20261210" in head
+    assert "# acceptance-compose-service: paper-fleet-reconciler" in head
+    assert PATH.stat().st_mode & 0o111
+
+
+def test_executable_runs_without_arguments_as_unavailable():
+    done = subprocess.run([sys.executable, str(PATH)], capture_output=True, text=True, timeout=60,
+                          env={"PATH": "/usr/bin:/bin"}, cwd=str(ROOT))
+    assert done.returncode == 77

@@ -1,0 +1,81 @@
+{
+  "task": "BFF-AGORA-DESK-WORKSPACE-HOLDINGS-20261209",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "register_class": "WP4.4",
+  "consumer_task": "FE-AGORA-HOLDINGS-WIDGET-20261209 (ajoe734/execute-plans)",
+  "kind": "functional evidence (backend only in ajoe734/pantheon; no VM/SSH/hosted access; hosted verification belongs to the later operator acceptance task)",
+  "delivery_state": "in_progress_for_review",
+  "artifacts": [
+    "services/control-plane/bff/agora/trading_room/routes/common.py",
+    "services/control-plane/bff/agora/trading_room/routes/workspaces.py",
+    "services/control-plane/bff/agora/trading_room/service.py",
+    "services/control-plane/bff/agora/trading_room/store.py",
+    "services/control-plane/bff/agora/trading_room/test_desk_workspace.py",
+    "docs/deployment/evidence/BFF-AGORA-DESK-WORKSPACE-HOLDINGS-20261209/evidence.json"
+  ],
+  "summary": "Adds a deterministic per-(tenant, user) default desk workspace on GET /bff/agora/trading-room/workspaces/lookup when strategy_id is omitted, containing one view (desk_overview) with one visible position_action_queue widget. Reads never write; the first PATCH /layout with the default ETag atomically persists the desk workspace and one version record with full CAS, ETag, idempotency, and cross-tenant/cross-user 403 refusal semantics. New strategy workspace proposals from _generate_workspace_proposal include one visible position_action_queue widget in the first view, while persisted legacy strategy workspaces lacking position_action_queue in any view receive one on read only without persisting until the next mutation (leaving trader-hidden visible=False widgets hidden). Caps retained workspace version snapshots at MAX_WORKSPACE_VERSIONS = 50 per workspace in TradingRoomStore.record_workspace_version (covering both in-memory and PostgresTradingRoomStore), pruning oldest snapshots synchronously on write.",
+  "runtime_budget": {
+    "cadence": "zero new recurring jobs; zero writes on GET /lookup, GET /workspaces/{id}, or GET /versions; event-driven writes occur only when a trader explicitly mutates layout/views/widgets",
+    "writer": "Existing TradingRoomStore / PostgresTradingRoomStore workspace persistence in agora.trading_room_store_state (state_id='trading-room-v1'); no new table, file, queue, or cache added",
+    "size_per_record": "Measured serialized JSONB footprint: 2,270 B (~2.2 KiB) per persisted desk workspace record and 2,544 B (~2.5 KiB) per desk workspace version snapshot",
+    "cap": "At most 1 desk workspace record per (tenant_id, user_id) written only on first explicit layout mutation; workspace version snapshots capped at TradingRoomStore.MAX_WORKSPACE_VERSIONS = 50 per workspace (both desk and strategy workspaces), enforced synchronously on write in TradingRoomStore.record_workspace_version",
+    "cleanup": "Synchronous write-time pruning in TradingRoomStore.record_workspace_version deletes oldest version snapshots whenever len(versions) > MAX_WORKSPACE_VERSIONS (50); desk layout mutations skip repeated-edit servant revision proposal creation (strategyId == '__desk__') so no superseded proposal rows accumulate for desk drags",
+    "count_and_growth_at_hosted_scale": "Hosted Dev currently has 1 active dev trader account (per docs/operations/storage-manifest.json trading_room_store_state entry; reference multi-trader Agora scale is 10 traders): 0 B written until first trader layout mutation; ~2.5 KiB per layout mutation up to 50 versions; steady-state ceiling <= 129,470 B (~126.4 KiB) for 1 hosted Dev trader (<= 1.29 MiB at 10-trader scale) and 0 B/day net growth once the 50-version cap is reached",
+    "storage_manifest_check": "python3 scripts/check_storage_manifest.py passed=true, failures=[]"
+  },
+  "rollback_safety": {
+    "store_shape": "Persisted desk workspaces use the exact existing TradingRoomWorkspace schema (id='trw_desk_<16-hex>', strategyId='__desk__', strategyVersion='desk-v1', dashboardVersion>=1, valid views/widgets/timestamps) and standard TradingRoomDashboardVersion snapshots under existing _workspaces and _workspace_versions attributes in trading-room-v1 JSONB; no new top-level state attributes or DB migrations are added.",
+    "pre_change_reader_behaviour": "Pre-change TradingRoomStore.get_workspace_for_strategy filters by exact strategyId so strategy_id != '__desk__' ignores the desk workspace; pre-change list_workspaces, get_workspace_record, list_workspace_version_records, _normalize_views_legacy_data_availability, and _workspace_etag read and sort the persisted desk record without error. Verified by test_rollback_safety_pre_change_readers_ignore_persisted_desk_record_for_strategy_reads with full _STATE_ATTRS JSON round-trip."
+  },
+  "contract_schema_impact": {
+    "agora_contract_bundle_changed": false,
+    "execute_plans_types_regeneration_required": false,
+    "validated_schema": "services/control-plane/specs/agora/v8/trading_room_workspace_v1_7.schema.json",
+    "notes": "Default desk workspace, persisted desk workspace, desk version record, updated strategy proposals, and read-normalized legacy strategy workspaces all pass Draft-07 validation against trading_room_workspace_v1_7.schema.json with additionalProperties=false."
+  },
+  "acceptance": {
+    "1": "GET /bff/agora/trading-room/workspaces/lookup without strategy_id (or blank strategy_id) returns 200 with deterministic per-(tenant, user) id trw_desk_<sha256[:16]>, identical TradingRoomWorkspace envelope and ETag header, one view (desk_overview) with one visible position_action_queue widget passing _validate_widget against pinned widget_registry.v2 and widget_registry.v3.",
+    "2": "Reading the desk workspace (via /lookup, /workspaces/{desk_id}, /workspaces/{desk_id}/versions) performs zero store writes: _workspaces and _workspace_versions remain empty and repeated GETs across advancing timestamps return identical ETag and payload.",
+    "3": "PATCH /bff/agora/trading-room/workspaces/{desk_id}/layout with the default ETag atomically persists the desk workspace and 1 version via commit_workspace_mutation(create_if_absent=True, expected_etag=WORKSPACE_NONE_ETAG) with identical 428/412/409/Idempotency-Replayed/concurrent-race/hide-restore semantics; foreign user or foreign tenant gets 403 cross_user_workspace_access_forbidden on both unpersisted and persisted desk workspaces.",
+    "4": "_generate_workspace_proposal ensures every completed strategy proposal (default winner_branch lens, alternate lenses, installed Library templates) includes one visible position_action_queue widget in views[0]. _normalize_workspace_for_read (called in load_workspace_for_identity, lookup_workspace, get_strategy_workspace, and _normalized_workspace_etag alongside _normalize_views_legacy_data_availability) injects one visible position_action_queue widget into views[0] on read only when no view has one, without mutating stored records until the next explicit mutation; any existing position_action_queue with visible=False stays hidden.",
+    "5": "TradingRoomStore.MAX_WORKSPACE_VERSIONS = 50 (>= 20) caps retained version snapshots per workspace for both desk and strategy workspaces and prunes oldest entries synchronously in record_workspace_version.",
+    "6": "Rollback safety verified by JSON-round-tripping _STATE_ATTRS containing both a persisted desk workspace and a strategy workspace and reading with pre-change strategy/list/version/ETag reader logic with zero errors.",
+    "7": "Zero edits under services/control-plane/specs/agora/; all emitted payloads validate against trading_room_workspace_v1_7.schema.json.",
+    "8": "Runtime budget recorded above from measured serialized byte sizes and hosted trader count.",
+    "9": "All 9 new tests in test_desk_workspace.py and all 159 existing trading_room tests pass (168 passed, 33 Postgres-DSN-gated skipped).",
+    "10": "Zero existing tests were modified, weakened, or deleted (services/control-plane/bff/agora/trading_room/test_trading_room.py unchanged)."
+  },
+  "changed_assertions": [],
+  "residual_findings": [],
+  "verification": {
+    "python": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/agora/trading_room/test_desk_workspace.py",
+        "exit_code": 0,
+        "summary": "9 passed, 3 warnings in 24.65s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/",
+        "exit_code": 0,
+        "summary": "168 passed, 33 skipped, 3 warnings in 146.15s (33 skipped are Postgres-DSN-gated tests when AGORA_TEST_PG_DSN is unset)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/skills/agora/trading_room_workspace/test_skill.py",
+        "exit_code": 0,
+        "summary": "14 passed in 0.48s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/test_operational_readiness.py services/control-plane/bff/agora/test_widget_runtime_status.py",
+        "exit_code": 0,
+        "summary": "30 passed, 1 skipped, 3 warnings in 14.22s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "summary": "passed=true, failures=[]"
+      }
+    ]
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "task": "TW-INDUSTRY-CLASSIFICATION-UNCHANGED-AND-SHORT-LIST-GUARD-20261211",
+  "delivery_state": "merged_pending",
+  "changes": {
+    "pipeline.persist_source_evidence_refs": "records of venues listed in storage summary unchanged_company_profile_venues are not sent to source evidence or the distillation queue",
+    "market_data_storage._refuse_incomplete_company_profiles": "before any write: empty list, or fewer than 98% of the venue's stored latest list, raises IndustryClassificationListRefused (typed code industry_classification_list_incomplete); first collection with nothing stored is not subject to the threshold (empty is still refused)",
+    "pipeline.post_processing_typed_failure": "uses the exception's typed_code when present, so the receipt shows its own reason instead of post_processing_failed"
+  },
+  "per_day_at_hosted_scale_unchanged_day": {
+    "base": {
+      "twse_1098": {
+        "evidence_items": 1098,
+        "distillation_jobs": 1098,
+        "outbox_bytes_measured_in_preview": 6300000
+      },
+      "tpex_900": {
+        "evidence_items": 900,
+        "distillation_jobs": 900,
+        "outbox_bytes_estimate_scaled_from_twse": 5160000
+      }
+    },
+    "after": {
+      "twse_1098": {
+        "evidence_items": 0,
+        "distillation_jobs": 0,
+        "bytes": 0
+      },
+      "tpex_900": {
+        "evidence_items": 0,
+        "distillation_jobs": 0,
+        "bytes": 0
+      }
+    },
+    "measured_by": "services/source_ingestion/tests/test_industry_classification_storage_guard.py::test_unchanged_day_sends_nothing_to_evidence_or_distillation_and_changed_venue_sends_its_full_list (real writer + persist_source_evidence_refs; with pipeline.py reverted to base the same test reports 1098 evidence items for the unchanged TWSE day)"
+  },
+  "retention_cap": "INDUSTRY_RETAINED_LISTS_PER_VENUE = 60 unchanged and still applied (prune_industry_history)",
+  "runtime_budget": "no new job, writer or file; no stored file rewritten or deleted",
+  "tests": {
+    "new": "guard suite passes (see review_fix_20261211_r2 for the final run)",
+    "existing_industry_and_profile_tests_in_test_taiwan_official_connectors": "8 passed"
+  },
+  "not_run": "nothing run on hosted; no provider called; services/execution and problem-register untouched",
+  "hosted_acceptance_pending": "criterion 8: market-data coordinator after the serving Root",
+  "review_fix_20261211": {
+    "fetch_failure": "write_run skips the list guard for failed/rejected runs; a TimeoutError keeps network_transport_failure retryable=True",
+    "empty_official_response": "run_job re-types only the scheduler zero-row rejection (error_type SourceEvidenceError and DLQ reason 'scheduled ingest returned zero rows without explicit no-new-data marker') of company-profile connectors; receipt code industry_classification_list_incomplete, reason empty, received 0, stored = size of the venue's stored latest list",
+    "receipt_detail": "typed_failure carries venue, received, stored, reason",
+    "tests": "test_industry_classification_storage_guard.py: run_job receipt, fetch timeout, refresh outcome summary; 99 passed in guard+taiwan connectors suites"
+  },
+  "review_fix_20261211_r2": {
+    "misclassification_fixed": "unparseable official body and oversized whole-market SourceEvidenceError keep code source_evidence_rejected (no reason/received rewrite); regression asserts added",
+    "stored_count": "_empty_industry_list_failure is an instance method and fills stored via latest_stored_industry_codes(self.market_data_storage_writer.root, venue); asserted == stored count in the empty-response run_job test",
+    "criterion_5_isolation": "each chip/profile step is its own workflow profile in dev-tw-market-refresh.yml, so a refused company-profile step fails only its own step; price, chip and broker steps still run",
+    "tests": "guard + taiwan connectors suites: 99 passed, 1 skipped"
+  }
+}

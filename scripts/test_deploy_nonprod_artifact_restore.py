@@ -418,7 +418,7 @@ def test_restore_lease_accepts_candidate_guard_or_fresh_prior_guard(fixture, tmp
 
 
 def test_normal_bff_recreate_reuses_runtime_environment_without_changing_service_set():
-    branch = _remote().split("\n  bff)\n", 1)[1].split("\n  exec)\n", 1)[0]
+    branch = _remote().split("\n  bff)\n", 1)[1].split("\n  refresh-only)\n", 1)[0]
     expected = ('with_dev_bff_runtime_env "${PANTHEON_DEPLOY_SHA}" '
                 '"${PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED}" \\\n'
                 '      run_dev_candidate_compose up -d --force-recreate --no-deps '
@@ -617,7 +617,7 @@ def test_three_candidate_start_sites_use_the_admitted_image_override():
     assert '"${DEV_CANDIDATE_RECEIPT_ACKED:-false}" == true' in compose
     assert 'validate_dev_candidate_override' in compose
     assert '-f "${PANTHEON_DEV_ARTIFACT_CANDIDATE_IMAGE_OVERRIDE_PATH}"' in compose
-    for branch in (case[case.index("  root)"):case.index("  bff)")], case[case.index("  bff)"):case.index("  control)")]):
+    for branch in (case[case.index("  root)"):case.index("  bff)")], case[case.index("  bff)"):case.index("  refresh-only)")]):
         assert branch.index("seal_dev_candidate_images") < branch.index("start_dev_paper_principal_issuer")
         assert branch.index("seal_dev_candidate_images") < branch.index("run_dev_candidate_compose up")
 

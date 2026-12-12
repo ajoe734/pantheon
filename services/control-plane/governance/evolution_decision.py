@@ -57,6 +57,14 @@ class EvolutionDecisionError(ValueError):
     """Raised when an evolution decision is invalid or violates invariants."""
 
 
+class PaperOperatorScopeError(EvolutionDecisionError):
+    """Raised when a decision or actor is outside the paper-only operator decision scope."""
+
+
+class PaperOperatorConflictError(EvolutionDecisionError):
+    """Raised when a paper-only operator decision has already been decided."""
+
+
 class EvolutionDecisionState(str, Enum):
     PROPOSED = "proposed"
     REVIEWED = "reviewed"
@@ -284,6 +292,54 @@ def is_discovery_paper_retire(
     )
 
 
+# Operator decision 2026-12-11: paper-only operator decisions created by
+# persona-svc (pool_envelope_publication or trial_admission) may be decided in
+# one step with an operator memo and no governance approval_decision_id.
+PAPER_OPERATOR_DECISION_KINDS = frozenset({
+    "pool_envelope_publication",
+    "trial_admission",
+})
+PAPER_OPERATOR_DECISION_ROLES = frozenset({"operator", "approver"})
+PAPER_OPERATOR_DECISION_MARKER = "paper_operator_decision_without_governance_approval"
+PAPER_OPERATOR_DECISION_CREATOR_ID = "persona-svc"
+
+
+def is_paper_operator_decision_scope(
+    *,
+    action_type: EvolutionActionType | str | None,
+    created_by_id: str | None,
+    created_by_role: EvolutionActorRole | str | None,
+    metadata: Mapping[str, Any] | None,
+    target_stage: str | None = None,
+) -> bool:
+    """Return True iff the record matches the 2026-12-11 paper-only operator scope."""
+    action_val = (
+        action_type.value
+        if isinstance(action_type, EvolutionActionType)
+        else str(action_type or "").strip()
+    )
+    role_val = (
+        created_by_role.value
+        if isinstance(created_by_role, EvolutionActorRole)
+        else str(created_by_role or "").strip()
+    )
+    stage_val = str(target_stage or "").strip().lower()
+    if stage_val and stage_val != "paper":
+        return False
+    if (
+        action_val != EvolutionActionType.FLAG_FOR_REVIEW.value
+        or str(created_by_id or "").strip() != PAPER_OPERATOR_DECISION_CREATOR_ID
+        or role_val != EvolutionActorRole.EVOLUTION_CONTROLLER.value
+        or not isinstance(metadata, Mapping)
+    ):
+        return False
+    return (
+        metadata.get("operator_required") is True
+        and metadata.get("paper_only") is True
+        and metadata.get("decision_kind") in PAPER_OPERATOR_DECISION_KINDS
+    )
+
+
 def infer_risk_level(
     action_type: EvolutionActionType | str,
     *,
@@ -376,19 +432,26 @@ class ReviewStep:
     actor_id: str
     timestamp: str
     note: Optional[str] = None
+    decision_mode: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        payload = asdict(self)
-        payload["step_type"] = (
-            self.step_type.value
-            if isinstance(self.step_type, ReviewStepType)
-            else self.step_type
-        )
-        payload["actor_role"] = (
-            self.actor_role.value
-            if isinstance(self.actor_role, EvolutionActorRole)
-            else self.actor_role
-        )
+        payload: Dict[str, Any] = {
+            "step_type": (
+                self.step_type.value
+                if isinstance(self.step_type, ReviewStepType)
+                else self.step_type
+            ),
+            "actor_role": (
+                self.actor_role.value
+                if isinstance(self.actor_role, EvolutionActorRole)
+                else self.actor_role
+            ),
+            "actor_id": self.actor_id,
+            "timestamp": self.timestamp,
+            "note": self.note,
+        }
+        if self.decision_mode is not None:
+            payload["decision_mode"] = self.decision_mode
         return payload
 
     @classmethod
@@ -399,6 +462,7 @@ class ReviewStep:
             actor_id=str(data["actor_id"]),
             timestamp=str(data["timestamp"]),
             note=data.get("note"),
+            decision_mode=data.get("decision_mode"),
         )
 
 
@@ -639,6 +703,82 @@ class EvolutionDecision:
                 actor_id=actor_id,
                 timestamp=rejected_at or utc_now(),
                 note=note,
+            )
+        )
+
+    def is_paper_operator_decision(self) -> bool:
+        return is_paper_operator_decision_scope(
+            action_type=self.action_type,
+            created_by_id=self.created_by_id,
+            created_by_role=self.created_by_role,
+            metadata=self.metadata,
+            target_stage=self.target_stage,
+        )
+
+    def decide_paper_operator(
+        self,
+        action: str,
+        actor_role: EvolutionActorRole | str,
+        actor_id: str,
+        *,
+        memo: str,
+        decided_at: str | None = None,
+        actor_tenant_id: str | None = None,
+    ) -> None:
+        """Record a one-step paper-only operator approve/reject decision without governance approval."""
+        self.assert_actor_tenant(actor_tenant_id)
+        if not self.is_paper_operator_decision():
+            raise PaperOperatorScopeError(
+                f"EvolutionDecision {self.decision_id} is outside the paper-only operator decision scope"
+            )
+        current_state = EvolutionDecisionState(self.decision_state)
+        if current_state not in {
+            EvolutionDecisionState.PROPOSED,
+            EvolutionDecisionState.REVIEWED,
+        }:
+            raise PaperOperatorConflictError(
+                f"Paper operator decision {self.decision_id} is already {current_state.value}; "
+                "only proposed or reviewed decisions can be decided"
+            )
+        normalized_action = str(action or "").strip().lower()
+        if normalized_action not in {"approve", "reject"}:
+            raise EvolutionDecisionError(
+                f"Paper operator decision action must be 'approve' or 'reject', got {action!r}"
+            )
+        role_value = (
+            actor_role.value
+            if isinstance(actor_role, EvolutionActorRole)
+            else str(actor_role or "").strip()
+        )
+        if role_value not in PAPER_OPERATOR_DECISION_ROLES:
+            allowed_labels = ", ".join(sorted(PAPER_OPERATOR_DECISION_ROLES))
+            raise PaperOperatorScopeError(
+                f"actor_role '{role_value}' is not authorized for paper operator decisions. "
+                f"Allowed roles: {allowed_labels}"
+            )
+        clean_actor_id = str(actor_id or "").strip()
+        if not clean_actor_id:
+            raise EvolutionDecisionError("actor_id is required for paper operator decision")
+        clean_memo = str(memo or "").strip()
+        if not clean_memo:
+            raise EvolutionDecisionError("memo is required for paper operator decision")
+
+        # Never invent an approval_decision_id: keep whatever is already stored (None if proposed).
+        if normalized_action == "approve":
+            self.decision_state = EvolutionDecisionState.APPROVED
+            step_type = ReviewStepType.APPROVED
+        else:
+            self.decision_state = EvolutionDecisionState.REJECTED
+            step_type = ReviewStepType.REJECTED
+
+        self.review_chain.append(
+            ReviewStep(
+                step_type=step_type,
+                actor_role=role_value,
+                actor_id=clean_actor_id,
+                timestamp=decided_at or utc_now(),
+                note=clean_memo,
+                decision_mode=PAPER_OPERATOR_DECISION_MARKER,
             )
         )
 
@@ -890,6 +1030,8 @@ class EvolutionDecision:
                     f"threshold_snapshots[{idx}].comparator is invalid: {snap.comparator}"
                 )
 
+        in_paper_op_scope = self.is_paper_operator_decision()
+        has_paper_operator_step = False
         seen_steps: list[ReviewStepType] = []
         for idx, step in enumerate(self.review_chain):
             step_type: ReviewStepType | None = None
@@ -898,21 +1040,51 @@ class EvolutionDecision:
                 seen_steps.append(step_type)
             except ValueError:
                 errors.append(f"review_chain[{idx}].step_type is invalid: {step.step_type}")
-            try:
-                role = EvolutionActorRole(step.actor_role)
-            except ValueError:
-                errors.append(f"review_chain[{idx}].actor_role is invalid: {step.actor_role}")
+            if step.decision_mode is not None:
+                role_str = (
+                    step.actor_role.value
+                    if isinstance(step.actor_role, EvolutionActorRole)
+                    else str(step.actor_role or "").strip()
+                )
+                if step.decision_mode != PAPER_OPERATOR_DECISION_MARKER:
+                    errors.append(
+                        f"review_chain[{idx}].decision_mode is invalid: {step.decision_mode}"
+                    )
+                elif not in_paper_op_scope:
+                    errors.append(
+                        f"review_chain[{idx}].decision_mode '{PAPER_OPERATOR_DECISION_MARKER}' "
+                        "is only allowed for in-scope paper operator decisions"
+                    )
+                elif step_type not in {ReviewStepType.APPROVED, ReviewStepType.REJECTED}:
+                    errors.append(
+                        f"review_chain[{idx}].step_type must be approved or rejected for paper operator decision"
+                    )
+                elif role_str not in PAPER_OPERATOR_DECISION_ROLES:
+                    errors.append(
+                        f"review_chain[{idx}].actor_role '{role_str}' is not allowed for paper operator decision"
+                    )
+                elif not str(step.note or "").strip():
+                    errors.append(
+                        f"review_chain[{idx}].note is required for paper operator decision"
+                    )
+                else:
+                    has_paper_operator_step = True
             else:
-                if risk is not None and step_type == ReviewStepType.REVIEWED:
-                    if role not in REVIEW_OWNER_MATRIX[risk]:
-                        errors.append(
-                            f"review_chain[{idx}].actor_role '{role.value}' cannot review risk '{risk.value}'"
-                        )
-                if risk is not None and step_type == ReviewStepType.APPROVED:
-                    if role not in APPROVAL_OWNER_MATRIX[risk]:
-                        errors.append(
-                            f"review_chain[{idx}].actor_role '{role.value}' cannot approve risk '{risk.value}'"
-                        )
+                try:
+                    role = EvolutionActorRole(step.actor_role)
+                except ValueError:
+                    errors.append(f"review_chain[{idx}].actor_role is invalid: {step.actor_role}")
+                else:
+                    if risk is not None and step_type == ReviewStepType.REVIEWED:
+                        if role not in REVIEW_OWNER_MATRIX[risk]:
+                            errors.append(
+                                f"review_chain[{idx}].actor_role '{role.value}' cannot review risk '{risk.value}'"
+                            )
+                    if risk is not None and step_type == ReviewStepType.APPROVED:
+                        if role not in APPROVAL_OWNER_MATRIX[risk]:
+                            errors.append(
+                                f"review_chain[{idx}].actor_role '{role.value}' cannot approve risk '{risk.value}'"
+                            )
             if not step.actor_id:
                 errors.append(f"review_chain[{idx}].actor_id is required")
             if not step.timestamp:
@@ -929,10 +1101,16 @@ class EvolutionDecision:
             EvolutionDecisionState.REJECTED,
             EvolutionDecisionState.EXECUTED,
         }:
-            if not self.approval_decision_id:
-                errors.append("approval_decision_id is required once review has started")
-            if not has_reviewed:
-                errors.append("review_chain must contain a reviewed step once state reaches reviewed or beyond")
+            paper_op_bypass = (
+                in_paper_op_scope
+                and has_paper_operator_step
+                and state in {EvolutionDecisionState.APPROVED, EvolutionDecisionState.REJECTED}
+            )
+            if not paper_op_bypass:
+                if not self.approval_decision_id:
+                    errors.append("approval_decision_id is required once review has started")
+                if not has_reviewed:
+                    errors.append("review_chain must contain a reviewed step once state reaches reviewed or beyond")
 
         if state == EvolutionDecisionState.APPROVED and not has_approved:
             errors.append("approved state requires an approved step in review_chain")

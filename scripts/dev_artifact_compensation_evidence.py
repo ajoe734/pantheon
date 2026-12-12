@@ -112,6 +112,7 @@ def load_evidence(env: dict[str, str], provenance: str) -> dict:
         "previous_frontend_sha": env.get("PANTHEON_ROLLBACK_FRONTEND_SHA", ""),
     }
     capture.identity_from_environment({ENV_PREFIX + key.upper(): value for key, value in identity.items()})
+    fe_manifest_backend = capture.previous_fe_manifest_backend_sha(env, identity)
     manifest_hash = capture.matches(env.get(ENV_PREFIX + "MANIFEST_SHA256", ""), r"[0-9a-f]{64}")
     baseline_path = Path(env.get(ENV_PREFIX + "BASELINE_FILE", ""))
     receipt_file = env.get(ENV_PREFIX + "CANDIDATE_RECEIPT_FILE", "")
@@ -186,9 +187,15 @@ def load_evidence(env: dict[str, str], provenance: str) -> dict:
     folder = capture.ARTIFACT_ROOT / f"baseline-{identity['run_id']}-{identity['attempt']}-{identity['candidate_id']}"
     # Reuse the producer's strict schema and archive validation, but anchor the
     # wrapper to the EXTERNAL seal and fixed remote path, never a self-hash.
-    sealed, outputs = capture.seal_result(capture.encoded({
-        "manifest_path": str(folder / "manifest.json"), "manifest_sha256": manifest_hash,
-        "manifest": baseline}), identity)
+    sealed, outputs = capture.seal_result(
+        capture.encoded({
+            "manifest_path": str(folder / "manifest.json"),
+            "manifest_sha256": manifest_hash,
+            "manifest": baseline,
+        }),
+        identity,
+        expected_fe_manifest_backend_sha=fe_manifest_backend,
+    )
     if sealed != baseline_raw:
         raise capture.CaptureError("baseline bytes differ from sealed bytes")
     receipt = None
@@ -220,6 +227,8 @@ def load_evidence(env: dict[str, str], provenance: str) -> dict:
         raise capture.CaptureError("whole-stack compensation requires a baseline restore and a v2 baseline")
     scope = "stack" if requested_scope == "stack" or (requested_scope == "auto" and stack_capable) else "images"
     exports = {ENV_PREFIX + key.upper(): value for key, value in identity.items()}
+    if fe_manifest_backend != identity["previous_backend_sha"]:
+        exports[ENV_PREFIX + "PREVIOUS_FE_MANIFEST_BACKEND_SHA"] = fe_manifest_backend
     exports.update({ENV_PREFIX + "OPERATION": operation,
                     ENV_PREFIX + "SCOPE": scope,
                     ENV_PREFIX + "TARGET": target,

@@ -592,7 +592,11 @@ def test_retry_after_a_restart_during_evaluation_resumes_without_a_second_sessio
     monkeypatch.delenv("RESEARCH_RETRAIN_EVAL_WAIT_SECONDS")
 
     client = TestClient(world.research.app)
-    retry = client.post(f"/api/research-orchestrator/runs/{first['run_id']}/retry", json={"actor_id": "operator-1"})
+    retry = client.post(
+        f"/api/research-orchestrator/runs/{first['run_id']}/retry",
+        json={"reason": "Resume retrain evaluation after restart"},
+        headers={"Authorization": "Bearer operator-1:operator", "X-Tenant-Id": TENANT},
+    )
     assert retry.status_code == 201, retry.text
     second = _wait(client, retry.json()["run_id"])
     assert second["status"] == "completed" and second["outcome"] == "candidate_created", second
@@ -620,7 +624,8 @@ def _settle(world: World, run_id: str) -> None:
     """Wait until this process's executor thread for the run has fully exited."""
     deadline = time.monotonic() + 30
     while run_id in world.research._retrain_active_runs:
-        assert time.monotonic() < deadline, "executor thread never exited"
+        if time.monotonic() >= deadline:
+            pytest.fail("executor thread never exited")
         time.sleep(0.05)
 
 
