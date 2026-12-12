@@ -4,7 +4,7 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "root_cause_class": "RC4 WP4.3 lost-lease recovery and cross-family review (problem-register.md, #7681, #7697, #7965)",
-  "source_base": "577e522d3c28f55b2ab4881905ac3d3b0c65c619",
+  "source_base": "1350b447321e2ddecdcce0a3fd796b11ea04a970",
   "scope": {
     "production": ".orchestrator/supervisor.py, lost-lease owner planning and unavailable assignment reconciliation including reassignment CAS",
     "tests": ".orchestrator/test_shared_quota_config.py",
@@ -24,7 +24,9 @@
     "The same fenced receipt, reassignment audit and dispatch queue carry the replacement to review. No additional dispatcher or persistence.",
     "For a terminal quota or auth failure without an active receipt, exhaust ordinary pairs before considering the rejecting reviewer as the source owner. Require a pending generation and actor matched requeue, rejected PR evidence and an unchanged local task head. Recheck task and holds at the existing assignment transaction. Only the exact rejection handoff may accompany this fallback.",
     "Check the whole Git range including merges. Exclude authors, prefer ready independent reviewers, account for earlier assignments and reserve nothing outside the normal planner. Reassignment retires the old intent and advances one generation. Reviewer replacement on later-generation PRs checks frozen Git authorship before switching.",
-    "Fail closed when the task branch has moved from the rejected head, history is shallow or task author trailers are missing, ambiguous or unknown. A fresh handoff must bind the changed head. No automatic approval."
+    "Fail closed when the task branch has moved from the rejected head, history is shallow or task author trailers are missing, ambiguous or unknown. A fresh handoff must bind the changed head. No automatic approval.",
+    "Allow a trailer-free merge only when it has two parents, the second is an ancestor of the pinned base, and Git's remerge diff is empty. Reject extra merge changes, including dropping an upstream file. Keep the existing task and author checks for source commits.",
+    "Before deferring review for lost-lease recovery, exclude authors from both local and origin-tracking task refs relative to the repository base. An empty branch has no authors. Unknown history stops the fallback. No remote fetch or new review authority."
   ],
   "verification": {
     "red": {
@@ -36,14 +38,14 @@
     },
     "green": {
       "source_blobs": {
-        ".orchestrator/supervisor.py": "6bdbd02b3f3eef4fed16d2c77fa1cbe0138833e4",
-        ".orchestrator/test_shared_quota_config.py": "2c47304e5e9736ed2e8447b380659d72a394f7f4"
+        ".orchestrator/supervisor.py": "1c3dd132fd8448c21859619c24274fb15666ecd1",
+        ".orchestrator/test_shared_quota_config.py": "0ca240985be3158e946a69943303f876b22c36cb"
       },
       "batches": [
         {
           "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 360 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_supervisor.py .orchestrator/test_shared_quota_config.py",
           "exit": 0,
-          "passed": 485,
+          "passed": 490,
           "subtests_passed": 239
         },
         {
@@ -57,6 +59,12 @@
           "exit": 0,
           "passed": 57,
           "subtests_passed": 114
+        },
+        {
+          "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short services/research/tests/test_template_pass_governance_wiring.py",
+          "exit": 0,
+          "passed": 6,
+          "warnings": 77
         }
       ]
     },
@@ -65,7 +73,9 @@
       "Local Git pushes exercise old and changed heads. Former owner handoff, obsolete reviewer trailer and missing prior-owner audit were rejected. The new owner and reviewer trailers with the real reassignment event passed. External PR preflight and activity I/O were simulated.",
       "Review remained unapproved. Quota and elapsed reset without a probe yielded no dispatch. A fresh synthetic live probe allowed one review request for the changed head through process_queue with worker launch mocked.",
       "Negative coverage includes unavailable or saturated owners, stale health, explicit holds, Human/Ops review, missing, disabled and same-family choices. Later ready pairs win. Existing reviewer-only, audited exception, exact approval, queue and race tests passed.",
-      "The reviewer reopen case rejected stale generation, actor and nonce shape, concurrent intent replacement, approval evidence, unresolved dependencies, holds, active recovery, reservation conflicts and unavailable capacity. Two candidates sharing a one-slot account produced one assignment with no further retries while queued. A later recovered prior author was excluded, and an independent eligible alternate could take review."
+      "The reviewer reopen case rejected stale generation, actor and nonce shape, concurrent intent replacement, approval evidence, unresolved dependencies, holds, active recovery, reservation conflicts and unavailable capacity. Two candidates sharing a one-slot account produced one assignment with no further retries while queued. A later recovered prior author was excluded, and an independent eligible alternate could take review.",
+      "After a clean dev merge, the unavailable Claude reviewer moved to Antigravity without changing the PR binding. The rejected owner case moved to Codex with Claude. Removing an upstream file at merge time prevented reassignment and produced no audit event.",
+      "Both pushed authors were excluded even when the local branch lagged behind origin. With only those reviewer choices the receipt had no pair. Adding an independent configured Antigravity reviewer allowed Codex to resume."
     ],
     "red_reopen": {
       "base": "7955ab336",
@@ -73,6 +83,13 @@
       "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py -k 'reopened_owner or lost_owner'",
       "exit": 1,
       "result": "reconcile_unavailable_assignments returned false. Three lost-owner tests passed. Subsequent negative controls on 5596a1476 exposed stale requeue intent falling through after reviewer drift and prior-author selection when quota recovered during review."
+    },
+    "red_refresh": {
+      "base": "34ffea4d7",
+      "test_anchor": "0aecdc147",
+      "command": "env -i HOME=\"$HOME\" PATH=\"$PATH\" LANG=C.UTF-8 AI_NAME=Codex timeout 180 .venv-pantheon/bin/python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py -k 'dev_refresh or excludes_pushed_authors'",
+      "exit": 1,
+      "result": "Three failures after integrating #8859. A clean refresh blocked generation-two reviewer replacement and a reopened source owner. A lost owner with pushed commits was selected to review. The modified-merge negative control passed."
     }
   },
   "runtime_budget": {
@@ -81,7 +98,9 @@
     "added_bytes_per_day": 0,
     "cleanup": "No added cadence, persistent files or growth. Existing planner, reassignment limit, receipt and queue retention apply. Local Git history checks are read-only on eligible recovery attempts."
   },
-  "residual_findings": [],
+  "residual_findings": [
+    "Old PR head f09f5c287 failed Research suite in CI run 49009712620 (market_evaluation_over_memory). All six tests in the affected file passed locally on the refreshed source. No Research changes. Check the new head's Service suites separately."
+  ],
   "follow_up": "RC4 WP4.3 requires controlled promotion after merge and a separate live dispatch receipt. No direct handoff defect remained in the isolated changed-head case.",
   "reopened_source_replay": {
     "class": "RC4 WP4.3 unavailable assignment after a reviewer rejection",
