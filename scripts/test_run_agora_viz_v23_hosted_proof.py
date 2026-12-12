@@ -1634,14 +1634,14 @@ def _green_probes(monkeypatch):
         "hosted_active_users": 3, "measured": {k: 0 for k in verifier.WRITER_CEILINGS}})
 
 
-def _run_main(tmp_path, monkeypatch, *, read=None, change=None):
+def _run_main(tmp_path, monkeypatch, *, read=None, change=None, docs=DOCS, expected=EXPECTED_IDENTITY):
     """``runner.main`` where only the ``read``-th /deployment.json + /bff/version pair is altered by ``change``."""
     for k, val in SECRETS.items():
         monkeypatch.setenv(k, val)
     _green_probes(monkeypatch)
     static = tmp_path / "static.json"
     static.write_text(json.dumps({
-        "expected_identity": EXPECTED_IDENTITY, "strategy_lenses": ["trend", "mean_reversion"],
+        "expected_identity": expected, "strategy_lenses": ["trend", "mean_reversion"],
         "merged": {"pull_requests": [{"merged": True, "merge_commit": "e" * 40}]},
         "retirement_ledger": {
             **{row: {"disposition": "RETIRED_IN_SOURCE", "evidence_commit": "e" * 40, "owner_task": "T",
@@ -1651,7 +1651,7 @@ def _run_main(tmp_path, monkeypatch, *, read=None, change=None):
 
     def drifting(url):
         reads[url] = reads.get(url, 0) + 1
-        doc = json.loads(json.dumps(DOCS[url]))
+        doc = json.loads(json.dumps(docs[url]))
         if reads[url] == read:
             change(url, doc)
         return doc
@@ -1721,3 +1721,35 @@ def test_main_agreeing_release_and_plugin_aliases_pass(tmp_path, monkeypatch):
     for read in (1, 2, 3):
         rc, evidence = _run_main(tmp_path, monkeypatch, read=read, change=agreeing)
         assert rc == 0, evidence["observed_identity"]
+
+
+def _manifest_docs(*artifacts):
+    served = {url: {k: v for k, v in doc.items() if k not in ("pluginArtifacts", "plugin_artifacts")}
+              for url, doc in DOCS.items()}
+    return {**served, PLUGIN_MANIFEST_URL: {"manifest_version": "plugin_build_manifest.v2", "artifacts": list(artifacts)}}
+
+
+def _artifact(*digests, **extra):
+    return {"plugin_id": "p1", "plugin_version": "1.0.0", "entry": "assets/plugin.js",
+            "files": [{"path": "assets/plugin.js", "sha256": char * 64} for char in digests], **extra}
+
+
+@pytest.mark.parametrize("artifact", [_artifact("c", "d"), _artifact("c", pluginId="other")])
+def test_main_ambiguous_build_manifest_fails(tmp_path, monkeypatch, artifact):
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_manifest_docs(artifact))
+    assert rc == 1
+    assert any("plugin-manifest.json rejected" in m for m in evidence["observed_identity"]["identity_conflicts"])
+
+
+def test_main_unambiguous_build_manifest_passes(tmp_path, monkeypatch):
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=_manifest_docs(_artifact("c")))
+    assert rc == 0, evidence["observed_identity"]
+
+
+def test_main_blank_plugin_id_fails_even_when_it_matches_the_expectation(tmp_path, monkeypatch):
+    rows = [{**_ROW, "plugin_id": "  "}]
+    docs = {url: {**doc, **{k: rows for k in ("pluginArtifacts", "plugin_artifacts") if k in doc}}
+            for url, doc in DOCS.items()}
+    rc, evidence = _run_main(tmp_path, monkeypatch, docs=docs,
+                             expected={**EXPECTED_IDENTITY, "plugin_artifacts": rows})
+    assert rc == 1 and evidence["areas"]["delivery_truth"]["checks"]["complete"] is False

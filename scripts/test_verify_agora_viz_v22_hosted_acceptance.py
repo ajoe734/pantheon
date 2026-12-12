@@ -510,3 +510,68 @@ def test_cli_status_is_branched_independently_of_reason(tmp_path, capsys, held, 
     assert _cli(tmp_path, evidence) == code
     out = json.loads(capsys.readouterr().out)
     assert out["overall_status"] == held and out["delivery_states"]["accepted"] == "no" and out["reason"]
+
+
+def _fetch_manifest(*artifacts):
+    """Served pair with no inline plugin list, so identities come from /plugin-manifest.json."""
+    def fetch(url):
+        if url.endswith("plugin-manifest.json"):
+            return {"manifest_version": "plugin_build_manifest.v2", "artifacts": list(artifacts)}
+        return {k: val for k, val in _healthy_fetch(url).items() if k not in ("pluginArtifacts", "plugin_artifacts")}
+    return fetch
+
+
+def _artifact(*files, **extra):
+    return {"plugin_id": "p1", "plugin_version": "1.0.0", "entry": "assets/plugin.js",
+            "files": [{"path": path, "sha256": char * 64} for path, char in files], **extra}
+
+
+ENTRY = ("assets/plugin.js", "c")
+AMBIGUOUS_MANIFESTS = {
+    "two_entry_digests": [_artifact(ENTRY, ("assets/plugin.js", "d"))],
+    "no_entry_match_two_digests": [_artifact(("a.js", "c"), ("b.js", "d"))],
+    "plugin_id_alias": [_artifact(ENTRY, pluginId="other")],
+    "one_version_two_digests": [_artifact(ENTRY), _artifact(("assets/plugin.js", "d"))],
+}
+
+
+@pytest.mark.parametrize("kind", sorted(AMBIGUOUS_MANIFESTS))
+def test_cli_ambiguous_build_manifest_is_never_accepted(tmp_path, capsys, kind):
+    assert _cli(tmp_path, good(), _fetch_manifest(*AMBIGUOUS_MANIFESTS[kind])) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no"
+    assert any("plugin-manifest.json rejected" in m for m in out["problems"])
+
+
+def test_cli_unambiguous_build_manifest_is_the_positive_control(tmp_path, capsys):
+    artifact = _artifact(("assets/plugin.css", "f"), ENTRY, ENTRY, pluginId="p1")
+    assert _cli(tmp_path, good(), _fetch_manifest(artifact)) == 0
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
+
+
+@pytest.mark.parametrize("plugin_id", ["  ", 7])
+def test_cli_blank_or_non_string_plugin_id_is_never_accepted_even_when_expected(tmp_path, capsys, plugin_id):
+    evidence = good()
+    rows = [{**ROW, "plugin_id": plugin_id}]
+    evidence["exact_pair"] = {**PAIR, "plugin_artifacts": rows}
+    evidence["observed_identity"]["plugin_artifacts"] = rows
+    assert _cli(tmp_path, evidence, _fetch_with(fe={"pluginArtifacts": rows}, bff={"plugin_artifacts": rows})) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no" and any("nonblank string" in m for m in out["problems"])
+
+
+@pytest.mark.parametrize("alias", [{"digestSha256": "d" * 64}, {"pluginId": "other"}])
+def test_cli_area_plugin_alias_conflict_fails_that_area(tmp_path, capsys, alias):
+    evidence = good()
+    evidence["areas"]["plugin_runtime"]["exact_pair"]["plugin_artifacts"] = [{**ROW, **alias}]
+    assert _cli(tmp_path, evidence) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no" and out["areas"]["plugin_runtime"]["status"] == "failed"
+    assert any("contradictory" in m for m in out["areas"]["plugin_runtime"]["problems"])
+
+
+def test_cli_agreeing_area_plugin_aliases_are_the_positive_control(tmp_path, capsys):
+    evidence = good()
+    evidence["areas"]["plugin_runtime"]["exact_pair"]["plugin_artifacts"] = AGREEING_CLAIMS["pluginArtifacts"]
+    assert _cli(tmp_path, evidence) == 0
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
