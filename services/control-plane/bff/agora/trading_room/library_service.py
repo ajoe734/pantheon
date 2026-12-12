@@ -60,6 +60,7 @@ from .routes.common import (
     _load_pinned_widget_registry,
     _resolve_widget_registry_version,
     _widget_declared_registry_values,
+    _widget_runtime_value,
     _widget_dependency_pins,
     _touch_workspace,
     _validate_view,
@@ -565,7 +566,8 @@ class LibraryService:
                 {
                     "widget_type": w.get("widgetType"),
                     "renderer_mode": (entries.get(str(w.get("widgetType"))) or {}).get("renderer", "chart_spec"),
-                    "chart_spec_version": str((w.get("chartSpec") or {}).get("version") or "1.0"),
+                    "chart_spec_version": str(self._pick(w.get("chartSpec"), "spec_version", "version") or "1.0"),
+                    "widget_spec_version": str(_widget_runtime_value(w, "spec_version") or "2.0"),
                 }
                 for w in widgets
             ],

@@ -630,8 +630,14 @@ def _check_interactions(widget: dict, entry: dict, errors: List[dict]) -> None:
             errors.append(_err("INTERACTION_NOT_ALLOWED", f"interactions[{i}]", f"Interaction kind '{kind}' not allowed"))
 
 
-def validate_widget_spec_v21(widget: Any) -> dict:
-    """Validate a WidgetSpec 2.1 record against its pinned registry release."""
+def validate_widget_spec_v21(widget: Any, *, spec_version: str = "2.1") -> dict:
+    """Validate a WidgetSpec 2.1 (or, with ``spec_version="2.2"``, 2.2) record against its pinned registry release.
+
+    2.2 shares 2.1 pin/adapter/plugin semantics; it differs in its schema (Data V2 query,
+    registry pattern pins) and carries ChartSpec 2.1 instead of 2.0.
+    """
+    schema_key = "widget_v2_2" if spec_version == "2.2" else "widget_v2_1"
+    chart_version = "2.1" if spec_version == "2.2" else "2.0"
     errors: List[dict] = []
 
     def result(reg_version: Optional[str] = None, checksum: Optional[str] = None) -> dict:
@@ -646,7 +652,7 @@ def validate_widget_spec_v21(widget: Any) -> dict:
     if not isinstance(widget, dict):
         errors.append(_err("SCHEMA_INVALID", "", "widget must be an object"))
         return result()
-    if widget.get("spec_version") != "2.1":
+    if widget.get("spec_version") != spec_version:
         errors.append(_err("SPEC_VERSION_UNSUPPORTED", "spec_version", f"unsupported spec_version {widget.get('spec_version')!r}"))
         return result()
     reg_version = widget.get("registry_version")
@@ -657,7 +663,7 @@ def validate_widget_spec_v21(widget: Any) -> dict:
         errors.append(_err("WIDGET_SIZE_EXCEEDED", "", f"widget exceeds {MAX_WIDGET_BYTES} bytes"))
         return result(reg_version)
 
-    errors.extend(_schema_errors("widget_v2_1", widget))
+    errors.extend(_schema_errors(schema_key, widget))
     for _k in ("query", "plugin"):
         if isinstance(widget.get(_k), dict):
             _scan_forbidden(widget[_k], _k, errors)
@@ -666,7 +672,7 @@ def validate_widget_spec_v21(widget: Any) -> dict:
         errors = [e for e in errors if not e["path"].startswith("chart_spec")]
         errors.extend(
             {**e, "path": e["path"] if e["path"].startswith("chart_spec") else "chart_spec." + e["path"].lstrip(".")}
-            for e in validate_chart_spec_v2(widget["chart_spec"])
+            for e in validate_chart_spec_v2(widget["chart_spec"], version=chart_version)
         )
     if errors:
         return result(reg_version)
@@ -719,7 +725,7 @@ def validate_widget_spec_v21(widget: Any) -> dict:
             if not (desc or {}).get("accepts_chart_spec"):
                 errors.append(_err("PLUGIN_CHART_SPEC_NOT_DECLARED", "chart_spec", "plugin does not declare accepts_chart_spec"))
             else:
-                errors.extend(validate_chart_spec_v2(widget["chart_spec"], entry))
+                errors.extend(validate_chart_spec_v2(widget["chart_spec"], entry, version=chart_version))
     else:
         if "plugin" in widget or "plugin" in pins:
             errors.append(_err("PLUGIN_NOT_ALLOWED", "plugin", "plugin pins only valid for render_mode 'plugin'"))
@@ -727,7 +733,7 @@ def validate_widget_spec_v21(widget: Any) -> dict:
             if "chart_spec" not in widget:
                 errors.append(_err("SCHEMA_REQUIRED", "chart_spec", "chart_spec is required for render_mode 'chart_spec'"))
             else:
-                errors.extend(validate_chart_spec_v2(widget["chart_spec"], entry))
+                errors.extend(validate_chart_spec_v2(widget["chart_spec"], entry, version=chart_version))
         elif "chart_spec" in widget:
             errors.append(_err("SCHEMA_ADDITIONAL_PROPERTY", "chart_spec", "chart_spec not allowed for builtin render_mode"))
     return result(reg_version, checksum)
@@ -738,6 +744,8 @@ def validate_widget_spec_any(widget: Any) -> dict:
     ver = widget.get("spec_version") if isinstance(widget, dict) else None
     if ver == "2.1":
         return validate_widget_spec_v21(widget)
+    if ver == "2.2":
+        return validate_widget_spec_v21(widget, spec_version="2.2")
     if ver == "2.0" or ver is None:
         spec = widget if isinstance(widget, dict) else {}
         pinned = spec.get("registry_version") or LEGACY_VALIDATION_REGISTRY_VERSION

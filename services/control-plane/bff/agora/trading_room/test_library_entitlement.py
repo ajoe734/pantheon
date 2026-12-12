@@ -490,3 +490,71 @@ def test_dev_login_jwt_grants_governed_library_sources(monkeypatch, tmp_path):
     assert {"agora.candidate.members", "winner_branch.branch_flow_daily"} <= operator
     assert "options.greeks" not in operator
     assert allowed("VIEWER") == set()
+
+
+# --------------------------------------------------------------------------------------------------
+# WidgetSpec 2.2 / ChartSpec 2.1 preserved through Library save -> publish -> install -> reload
+# --------------------------------------------------------------------------------------------------
+
+def _widget22(version=_V4, **override):
+    widget = _vega_widget(version=version)
+    widget["chartSpec"]["interactions"] = [{"kind": "request_widget_revision"}]
+    widget.update(specVersion="2.2", spec_version="2.2", renderMode="chart_spec", render_mode="chart_spec", query={"strategy_id": "strat-1", "limit": 200})
+    widget.update(override)
+    return widget
+
+
+def test_widget22_chart21_survives_publish_install_and_reload():
+    from .library_test_support import h, idem, make_workspace
+    client = _client()
+    ws = make_workspace(client)
+    payload = _widget22()
+    created = _create(client, payload)
+    assert created.status_code == 201, created.text
+    release = _publish(client, created)
+    assert release.status_code == 201, release.text
+    lock = release.json()["data"]["release"]["dependencyLock"]
+    assert lock["registry"] == {"registry_version": _V4, "registry_checksum": _checksum(_V4)}
+    assert lock["widget_definitions"][0]["widget_spec_version"] == "2.2"
+    assert lock["widget_definitions"][0]["chart_spec_version"] == "2.1"
+    release_id = release.json()["data"]["release"]["releaseId"]
+    preview = client.post(f"{_LIB}/installations/preview", headers=h(**{"Idempotency-Key": idem()}),
+                          json={"releaseId": release_id, "workspaceId": ws["workspace"]["id"]})
+    assert preview.status_code == 201, preview.text
+    applied = client.post(f"{_LIB}/installations/apply",
+                          headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}),
+                          json={"previewId": preview.json()["data"]["previewId"]})
+    assert applied.status_code == 200, applied.text
+    wid = ws["workspace"]["id"]
+    reloaded = client.get(f"/bff/agora/trading-room/workspaces/{wid}", headers=h())
+    assert reloaded.status_code == 200, reloaded.text
+    for workspace in (applied.json()["data"]["workspace"], reloaded.json()["data"]):
+        installed = [w for v in workspace["views"] for w in v["widgets"] if w["id"].startswith(payload["id"])]
+        assert len(installed) == 1
+        got = installed[0]
+        assert got["specVersion"] == "2.2" and got["registryVersion"] == _V4
+        assert got["chartSpec"]["spec_version"] == "2.1"
+        assert got["query"] == payload["query"]
+
+
+def test_widget22_negative_controls_are_refused_and_legacy_lock_unchanged():
+    client = _client()
+    wrong = "sha256:" + "0" * 64
+    for override in ({"specVersion": "2.5", "spec_version": "2.5"},
+                     {"specVersion": "latest", "spec_version": "latest"},
+                     {"specVersion": "2.2", "spec_version": "2.1"},  # contradictory aliases
+                     {"registryVersion": "latest", "registry_version": "latest"},
+                     {"registryChecksum": wrong, "registry_checksum": wrong},
+                     {"query": {"filters": {}, "limit": 10}},  # 2.0 query shape under 2.2
+                     {"rendererAdapter": "unknown_renderer", "renderer_adapter": "unknown_renderer"}):
+        r = _create(client, _widget22(**override))
+        assert r.status_code == 422, (override, r.text)
+        assert "render_mode" not in r.text, (override, r.text)  # refused for the intended reason
+    old_chart = _widget22()
+    old_chart["chartSpec"]["spec_version"] = "2.0"  # ChartSpec 2.0 inside WidgetSpec 2.2
+    assert _create(client, old_chart).status_code == 422
+    # legacy (undeclared spec_version) vega widget keeps its 2.0 projection and publishes unchanged
+    legacy = _publish(client, _create(client, _vega_widget()))
+    assert legacy.status_code == 201, legacy.text
+    definition = legacy.json()["data"]["release"]["dependencyLock"]["widget_definitions"][0]
+    assert definition["widget_spec_version"] == "2.0" and definition["chart_spec_version"] == "2.1"

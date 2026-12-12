@@ -1,0 +1,28 @@
+{
+  "task_id": "AGORA-VIZ-R2-SPEC-CONSUMER-BE-20261212",
+  "delivery_state": "local tests only; not merged/deployed/accepted",
+  "base": "origin/dev 9d37dcf7db26d77805a6a84e4ca71864379087e8",
+  "change": {
+    "widget_registry.py": "validate_widget_spec_any dispatches 2.2 to the 2.1 pinned validator parameterised with widget_v2_2 schema and ChartSpec 2.1; 2.0/2.1 paths unchanged (SUPPORTED_* constants untouched)",
+    "routes/common.py": "_to_registry_widget_spec preserves an explicitly declared 2.1/2.2 spec_version instead of hard-coding 2.0; undeclared legacy items still project as 2.0",
+    "library_service.py": "dependency lock chart_spec_version now reads chartSpec.spec_version (was the non-existent 'version' key) and records widget_spec_version (default 2.0)"
+  },
+  "test_commands": [
+    {
+      "cmd": "cd services/control-plane/bff && python -m pytest agora/trading_room tests/test_agora_widget_contracts_v2_1.py ../../../tests/contracts/test_agora_registry_v3_bundle.py -q -rs",
+      "result": "258 passed, 33 skipped (all skips: test_postgres_store.py, TEST_DATABASE_URL not set), 0 failed"
+    }
+  ],
+  "new_tests": {
+    "bff/tests/test_agora_widget_contracts_v2_1.py": ["test_widget22_chart21_valid_through_dispatcher_on_v3_and_v4", "test_widget22_requires_chart21_and_widget21_requires_chart20", "test_widget22_negatives_refused (latest/wildcard/unknown registry, checksum, pin mismatch, renderer, adapter, 2.0 query shape)", "test_widget_neg_unknown_version (2.2 no longer unknown; 2.5/latest/2.*/2 refused)"],
+    "agora/trading_room/test_library_entitlement.py": ["test_widget22_chart21_survives_publish_install_and_reload (HTTP create/publish/install/reload)", "test_widget22_negative_controls_are_refused_and_legacy_lock_unchanged"],
+    "agora/trading_room/test_trading_room.py": ["test_workspace_widget_spec_22_round_trips_through_add_reload_and_rollback (HTTP add/reload/rollback + contradictory-alias/unknown-version refusal)"]
+  },
+  "legacy_controls": "v2/v2.1 dispatcher tests and all pre-existing Library/Trading Room suites pass unchanged; ChartSpec 2.1 inside WidgetSpec 2.1 still refused",
+  "runtime_budget": "No new writer, job, table, queue, cache or dependency; existing limits (128 KiB widget) untouched.",
+  "residual_findings": [
+    "Library lock chart_spec_version previously always reported '1.0' because it read a non-existent key; existing locks are immutable and were not rewritten.",
+    "33 Postgres-backed tests skipped locally (no TEST_DATABASE_URL); covered by CI.",
+    "Hosted same-pair readback stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208."
+  ]
+}

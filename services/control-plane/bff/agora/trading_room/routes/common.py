@@ -1053,9 +1053,12 @@ def _to_registry_widget_spec(
         name: _widget_runtime_value(widget, name)
         for name in ("registry_checksum", "dependency_pins", "render_mode", "renderer_adapter", "plugin")
     }
+    declared_spec = _widget_runtime_value(widget, "spec_version")
     return {
         **{name: value for name, value in runtime.items() if value is not None},
-        "spec_version": "2.0",
+        # Preserve an explicitly declared WidgetSpec version (2.1 / 2.2); undeclared legacy
+        # items stay 2.0 and are never silently relabelled.
+        "spec_version": declared_spec if declared_spec in ("2.1", "2.2") else "2.0",
         "widget_id": widget.get("id"),
         "widget_type": widget.get("widgetType"),
         "title": widget.get("title"),

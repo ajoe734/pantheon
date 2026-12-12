@@ -129,8 +129,9 @@ def test_chart_composition_disallowed_for_non_flow_entry():
 
 # ── WidgetSpec 2.1 negatives ───────────────────────────────────────────────
 def test_widget_neg_unknown_version():
-    w = _widget(); w["spec_version"] = "2.2"
-    assert codes(wr.validate_widget_spec_any(w)) == {"SPEC_VERSION_UNSUPPORTED"}
+    for bad in ("2.5", "latest", "2.*", "2"):
+        w = _widget(); w["spec_version"] = bad
+        assert codes(wr.validate_widget_spec_any(w)) == {"SPEC_VERSION_UNSUPPORTED"}, bad
 
 
 def test_widget_neg_unknown_registry_version():
@@ -408,3 +409,48 @@ def test_widget_spec_21_cannot_pin_registry_v3_factor_series():
     # Published WidgetSpec 2.1 keeps its v1|v2 registry enum; v3 pins belong to WidgetSpec 2.2.
     res = wr.validate_widget_spec_v21(w)
     assert not res["valid"] and any(x["path"] == "registry_version" for x in res["errors"])
+
+
+# ── WidgetSpec 2.2 / ChartSpec 2.1 through the real dispatcher (SPEC-CONSUMER) ──
+def _chart21():
+    c = _chart(); c["spec_version"] = "2.1"
+    c["interactions"] = [{"kind": "cross_highlight", "params": {"group_id": "g1"}}]
+    return c
+
+
+def _widget22(reg=V3):
+    w = _widget(reg)
+    w.update(spec_version="2.2", chart_spec=_chart21(),
+             query={"strategy_id": "strat-1", "limit": 100},
+             interactions=[{"kind": "cross_highlight", "params": {"group_id": "g1"}}])
+    return w
+
+
+def test_widget22_chart21_valid_through_dispatcher_on_v3_and_v4():
+    for reg in (V3, "widget_registry.v4"):
+        res = wr.validate_widget_spec_any(_widget22(reg))
+        assert res["valid"], (reg, res["errors"])
+        assert res["registry_version"] == reg
+
+
+def test_widget22_requires_chart21_and_widget21_requires_chart20():
+    w = _widget22(); w["chart_spec"] = _chart()  # ChartSpec 2.0 inside 2.2
+    assert "CHART_VERSION_MISMATCH" in codes(wr.validate_widget_spec_any(w))
+    w = _widget(); w["chart_spec"] = _chart21()  # ChartSpec 2.1 inside 2.1 (legacy reader unchanged)
+    assert codes(wr.validate_widget_spec_any(w)) == {"SPEC_VERSION_UNSUPPORTED"}
+
+
+def test_widget22_negatives_refused():
+    def bad(mutate):
+        w = _widget22(); mutate(w)
+        res = wr.validate_widget_spec_any(w)
+        assert not res["valid"]
+        return codes(res)
+    assert "REGISTRY_VERSION_UNSUPPORTED" in bad(lambda w: w.update(registry_version="latest"))
+    assert "REGISTRY_VERSION_UNSUPPORTED" in bad(lambda w: w.update(registry_version="widget_registry.v*"))
+    assert "REGISTRY_VERSION_UNSUPPORTED" in bad(lambda w: w.update(registry_version="widget_registry.v99"))
+    assert "REGISTRY_CHECKSUM_MISMATCH" in bad(lambda w: w.update(registry_checksum="sha256:" + "0" * 64))
+    assert "PIN_MISMATCH" in bad(lambda w: w["dependency_pins"]["registry"].update(version=V2))
+    assert "RENDERER_MISMATCH" in bad(lambda w: w.update(render_mode="builtin"))
+    assert "SCHEMA_INVALID" in bad(lambda w: w.update(renderer_adapter="recharts"))
+    assert bad(lambda w: w.update(query={"filters": {}, "limit": 10}))  # 2.0 query shape is not a Data V2 query
