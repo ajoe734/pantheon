@@ -69,6 +69,9 @@ def default_state() -> dict[str, Any]:
             "last_run": None,
             "last_orphan_prune_at": None,
         },
+        # Free-disk record written by ``refresh_host_storage``; the dispatcher
+        # starts no new worker while ``low`` is true, so it must survive reload.
+        "host_storage": {},
         "auto_commit_archive": {
             "pending_token": None,
             "pending_since": None,
