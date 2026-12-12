@@ -13,7 +13,7 @@ Read-only, through the BFF with the viewer credential the acceptance stage alrea
 * ``GET /api/v1/runtime-bindings`` once;
 * ``GET /api/v1/evolution-decisions/{decision_id}`` once per queued operator decision.
 
-That is at most 4 reads per short persona. Global search health is judged by the
+That is at most 5 reads per short persona, including both admission and publication decisions. Global search health is judged by the
 ``discovery-pipeline`` probe and is not judged again here.
 
 Per short persona (latest pool-cycle packet has short_measures or no live member) one verdict per
@@ -272,7 +272,8 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     stages["running"] = _running(member, bindings, stages["published"])
     result = _finish(persona_id, latest, stages)
     pub = _dict(_dict(pool.get("act")).get("publication"))
-    result["publication"] = {"status": pub.get("status"), "reason": pub.get("reason")}
+    result["publication"] = {"status": pub.get("status"), "reason": pub.get("reason") or pub.get("consultation_reason"),
+                             "operator_decision_id": pub.get("operator_decision_id"), "decision_mode": pub.get("decision_mode")}
     return result
 
 
@@ -353,19 +354,29 @@ def _consultation(episode, latest, candidate_stage) -> Dict[str, Any]:
 def _operator(latest, consultation, fetch_decision) -> Dict[str, Any]:
     ref = latest["ref"]
     receipt = _route(latest, CONSULT_ROUTE)
-    if not receipt or receipt.get("status") != "operator_decision_required":
-        # An operator publication consultation without a trial-admission receipt is a held publication.
-        pub = _dict(_dict(latest["pool"].get("act")).get("publication"))
-        if str(pub.get("status")) in ("consultation_operator", "operator_pending") or pub.get("operator_decision_id"):
-            queued = _dict(pub.get("operator_decision"))
-            return _decision_stage(queued, pub.get("operator_decision_id") or queued.get("decision_id"), ref, fetch_decision,
-                                   queue_error=queued.get("error") if queued.get("status") in ("queue_failed", "read_failed") else None)
-        if consultation["status"] == "failed":
-            return _stage("operator_decision", "pending", "not_reached", ref)
-        return _stage("operator_decision", "passed" if consultation["status"] == "passed" else "pending",
-                      "not_required" if consultation["status"] == "passed" else "not_reached", ref)
-    queued = _dict(receipt.get("operator_decision"))
-    return _decision_stage(queued, queued.get("decision_id"), ref, fetch_decision, queue_error=receipt.get("queue_error"))
+    admission = _route(latest, ADMIT_ROUTE) or {}
+    pub = _dict(_dict(latest["pool"].get("act")).get("publication"))
+    decisions = []
+    if receipt and receipt.get("status") == "operator_decision_required":
+        queued = _dict(receipt.get("operator_decision"))
+        decisions.append(_decision_stage(queued, queued.get("decision_id"), ref, fetch_decision,
+                                         queue_error=receipt.get("queue_error")))
+    elif admission.get("operator_decision_id") or admission.get("decision_mode") == "paper_auto_policy":
+        decisions.append(_decision_stage(admission, admission.get("operator_decision_id"), ref, fetch_decision))
+    if pub.get("operator_decision_id") or pub.get("decision_mode") == "paper_auto_policy":
+        decisions.append(_decision_stage(pub, pub.get("operator_decision_id"), ref, fetch_decision))
+    elif pub.get("status") in ("consultation_operator", "operator_pending"):
+        queued = _dict(pub.get("operator_decision"))
+        error = queued.get("error") if queued.get("status") in ("queue_failed", "read_failed") else None
+        decisions.append(_decision_stage(queued, queued.get("decision_id"), ref, fetch_decision, queue_error=error))
+    if not decisions:
+        passed = consultation["status"] == "passed"
+        return _stage("operator_decision", "passed" if passed else "pending",
+                      "not_required" if passed else "not_reached", ref)
+    if len(decisions) == 1:
+        return decisions[0]
+    worst = max(decisions, key=lambda d: ("passed", "pending", "failed").index(d["status"]))
+    return _stage("operator_decision", worst["status"], worst["reason"], worst["evidence_ref"], decisions=decisions)
 
 
 def _decision_stage(queued, decision_id, ref, fetch_decision, queue_error=None) -> Dict[str, Any]:
@@ -382,6 +393,23 @@ def _decision_stage(queued, decision_id, ref, fetch_decision, queue_error=None) 
     data = _dict(body.get("data")) or body
     state = str(data.get("decision_state") or data.get("status") or data.get("state") or "").lower()
     ev = f"decision:{decision_id}"
+    if queued.get("decision_mode") == "paper_auto_policy":
+        chain = _list(data.get("review_chain"))
+        step = _dict(chain[0]) if len(chain) == 1 else {}
+        evidence = {key: queued.get(key) for key in
+                    ("consultation_reason", "consultation_request_id", "consultation_memo_id")}
+        if (data.get("decision_id") != decision_id or state != "approved"
+                or step.get("decision_mode") != "paper_auto_policy" or step.get("step_type") != "approved"
+                or step.get("actor_id") != "paper-pool-operator-policy-2026-12-12"
+                or step.get("actor_role") != "evolution_controller"
+                or not evidence["consultation_reason"] or not evidence["consultation_request_id"]
+                or any(f"{key}={value}" not in str(step.get("note") or "").split()
+                       for key, value in (("reason", evidence["consultation_reason"]),
+                                          ("consultation_request_id", evidence["consultation_request_id"]),
+                                          ("consultation_memo_id", evidence["consultation_memo_id"])) if value)):
+            return _stage("operator_decision", "failed", "paper_policy_evidence_mismatch", ev, decision_state=state)
+        return _stage("operator_decision", "passed", "paper_auto_policy", ev, decision_state=state,
+                      actor_id=step["actor_id"], **evidence)
     if state in OPERATOR_APPROVED:
         return _stage("operator_decision", "passed", "operator_approved", ev, decision_state=state)
     if state in OPERATOR_OPEN:

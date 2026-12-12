@@ -9,8 +9,8 @@ every action goes through an existing owner route, paper only:
   admit_trial      consultation owner opens a risk persona panel (trial_admission, via
                    consult_triggers) and the cycle does not admit; a LATER cycle admits
                    through persona owner POST .../strategy-pool/decisions (admit) only
-                   with the verified published memo. Oppose / missing / ambiguous risk
-                   answer queues an operator decision (evolution proposal) instead.
+                   with the verified memo or an escalation approved by Evolution
+                   under the paper policy or by an operator.
   reweight/remove  persona owner   POST .../strategy-pool/decisions (reweight; the
                                    owner removes members past its drawdown rule)
   publish          after the act step, an applied pool version that changes live membership, a stage or a
@@ -118,6 +118,17 @@ def decide(*, pool, health, open_demands, candidates, tried, now_day) -> dict[st
             + ",".join(health.get("demand_reasons", []) or ["sufficient"]), "short_measures": []}
 
 
+def _escalation_evidence(consult):
+    return {"consultation_reason": consult["reason"], "consultation_request_id": consult.get("request_id"),
+            "consultation_memo_id": consult.get("memo_id")}
+
+
+def _escalation_detail(evidence):
+    return " ".join(f"{key}={evidence[key]}" for key in
+                    ("consultation_reason", "consultation_request_id", "consultation_memo_id", "operator_decision_id")
+                    if evidence.get(key))
+
+
 class PoolAutonomyCycle:
     def __init__(self, ports: Any, *, now: Callable[[], str] = _now) -> None:
         self.ports, self.now = ports, now
@@ -178,6 +189,10 @@ class PoolAutonomyCycle:
         publication = self._publish(persona, packet_id)
         # Learn
         self._step = "learn"
+        if publication.get("operator_decision_id"):
+            learned.append({"outcome": "publication_operator_decision",
+                            "artifact_ref": publication.get("envelope_artifact_id"),
+                            "detail": _escalation_detail(publication)})
         self._learn(persona, learned, packet_id, memory_errors)
         learned = pre_learned + learned
         return {"status": "completed", "observe": {"pool_version": pool["pool_version"], "members": len(pool["members"]),
@@ -251,7 +266,7 @@ class PoolAutonomyCycle:
 
         Compared with the newest *confirmed* publication, so an unchanged daily re-weight publishes
         nothing and a failed or unconfirmed publish is retried by the next cycle. A change of live
-        membership proceeds only with the verified envelope_publication memo.
+        membership requires a verified memo or an approved escalation.
         """
         ports = self.ports
         if not hasattr(ports, "publish_pool") or not hasattr(ports, "publication_state"):
@@ -309,24 +324,30 @@ class PoolAutonomyCycle:
             if change["membership_changed"]:
                 consult = ports.envelope_publication_consultation(persona, pool, packet_id)
                 if consult["state"] == "operator" and hasattr(ports, "publication_operator_decision"):
-                    held = self._publication_operator_gate(persona, pool, consult)
-                    if held is not None:
-                        return {**base, **held}
-                    base.update(operator_decision_id=ports.publication_operator_decision_id(consult),
-                                consultation_request_id=consult.get("request_id"))
+                    base.update(_escalation_evidence(consult))
+                    gate = self._publication_operator_gate(persona, pool, consult)
+                    if "status" in gate:
+                        return {**base, **gate}
+                    base.update(gate)
                 elif consult["state"] != "verified":
                     reason = consult.get("reason") or "consultation_" + consult["state"]
                     return {**base, "status": "consultation_" + consult["state"], "reason": reason,
                             "request_id": consult.get("request_id"), "decision_id": consult.get("decision_id")}
                 else:
                     base["consultation_memo_id"] = consult["memo_id"]
-            if confirmed_dispatch:
-                # One owner binding snapshot per cycle: the confirmation has used
-                # this tick's budget. Publish the changed version on the next tick.
+            policy_approved = base.get("decision_mode") == "paper_auto_policy"
+            if confirmed_dispatch and not policy_approved:
+                # Ordinary changes defer after confirming an earlier dispatch.
+                # The policy requires publishing its own version in this cycle.
                 return {**base, "status": "published", "pool_version": latest["pool_version"],
                         "next_pool_version": pool["pool_version"], "publication_pending": True,
                         "envelope_artifact_id": latest.get("envelope_artifact_id")}
-            receipt = ports.publish_pool(persona, pool["pool_version"])
+            # Only policy approvals request synchronous owner readback. A dispatch
+            # alone is still unconfirmed and follows the normal reconciliation path.
+            if policy_approved:
+                receipt = ports.publish_pool(persona, pool["pool_version"], defer_confirmation=False)
+            else:
+                receipt = ports.publish_pool(persona, pool["pool_version"])
         except Exception as exc:  # noqa: BLE001 - the previous envelope keeps running; the next cycle retries
             return {**base, "status": "failed", "step": "publish", "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
         status = receipt.get("status")
@@ -337,14 +358,8 @@ class PoolAutonomyCycle:
     OPERATOR_APPROVED = OPERATOR_APPROVED
     OPERATOR_CLOSED = OPERATOR_CLOSED
 
-    def _publication_operator_gate(self, persona, pool, consult) -> dict[str, Any] | None:
-        """An escalated envelope publication waits for, and then follows, the operator's decision.
-
-        Returns None only when the operator approved this exact consultation (membership + pool version):
-        the caller then publishes. Otherwise the cycle result: the decision is queued once through the
-        governance queue trial admissions use and the publication stays held (``consultation_operator``),
-        or the operator rejected it (``operator_rejected``) and the previous envelope keeps running.
-        """
+    def _publication_operator_gate(self, persona, pool, consult) -> dict[str, Any]:
+        """Return approval evidence or a hold status for this exact membership consultation."""
         ports = self.ports
         held = {"status": "consultation_operator", "reason": consult.get("reason") or "consultation_operator",
                 "request_id": consult.get("request_id"), "decision_id": consult.get("decision_id")}
@@ -353,17 +368,16 @@ class PoolAutonomyCycle:
         except Exception as exc:  # noqa: BLE001 - an unreadable decision is never an approval
             return {**held, "operator_decision": {"status": "read_failed",
                                                   "error": f"{type(exc).__name__}: {str(exc)[:160]}"}}
-        if decision is None:
+        if decision is None or decision["decision_state"] == "proposed":
             try:
-                queued = ports.queue_publication_operator_decision(persona, pool, consult)
+                decision = ports.queue_publication_operator_decision(persona, pool, consult)
             except Exception as exc:  # noqa: BLE001 - still held; the next cycle queues again
                 return {**held, "operator_decision": {"decision_id": ports.publication_operator_decision_id(consult),
                                                       "status": "queue_failed",
                                                       "error": f"{type(exc).__name__}: {str(exc)[:160]}"}}
-            return {**held, "operator_decision": queued}
         state = decision["decision_state"]
         if state in self.OPERATOR_APPROVED:
-            return None
+            return {"operator_decision_id": decision["decision_id"], "decision_mode": decision.get("decision_mode")}
         if state in self.OPERATOR_CLOSED:
             return {**held, "status": "operator_rejected", "reason": decision.get("note") or "operator_" + state,
                     "operator_decision": {"decision_id": decision["decision_id"], "status": state,
@@ -382,8 +396,7 @@ class PoolAutonomyCycle:
         """Trial admission goes through the risk persona consultation (design D6 / 6.4).
 
         Asynchronous: one cycle opens the panel, a later cycle verifies the published memo.
-        Returns ``memo_id`` only when the memo verified; otherwise the receipts and memory
-        entries (pending / operator decision / unavailable) and no admission. A pending
+        A verified memo or a bound approved operator decision permits an admission attempt. A pending
         consultation is never recorded as a refusal or a tried family.
         """
         ports, route = self.ports, "consultation:trial_admission"
@@ -404,6 +417,8 @@ class PoolAutonomyCycle:
             out["learned"].append({"outcome": "admission_pending", "family": cand.get("family"),
                                    "artifact_ref": cand["artifact_ref"],
                                    "detail": f"risk consultation {state}: {consult.get('request_id')}"})
+        elif state == "failed":
+            out["receipts"].append({**base, **ids, "status": "consultation_failed", "reason": consult["reason"]})
         elif state == "operator":
             self._trial_operator_gate(persona, pool, cand, consult, base, ids, out)
         elif state == "verified":
@@ -413,16 +428,12 @@ class PoolAutonomyCycle:
         return out
 
     def _trial_operator_gate(self, persona, pool, cand, consult, base, ids, out) -> None:
-        """An escalated trial admission waits for, and then follows, the operator's decision.
-
-        Same read and binding check as the publication gate (``read_operator_decision``). Approved or
-        executed -> ``out['operator_decision_id']`` (the caller admits); closed -> ``operator_rejected``,
-        nothing queued again; absent -> queued once; anything else, or unreadable -> held.
-        """
+        """Only a bound approval can replace a verified memo in the pool owner request."""
         ports = self.ports
-        receipt = {**base, **ids, "status": "operator_decision_required", "reason": consult["reason"]}
+        evidence = _escalation_evidence(consult)
+        receipt = {**base, **ids, **evidence, "status": "operator_decision_required", "reason": consult["reason"]}
         learn = {"outcome": "admission_operator_decision", "family": cand.get("family"),
-                 "artifact_ref": cand["artifact_ref"], "detail": consult["reason"]}
+                 "artifact_ref": cand["artifact_ref"], "detail": _escalation_detail(evidence)}
         try:
             decision = ports.trial_admission_operator_decision(persona, cand, consult) \
                 if hasattr(ports, "trial_admission_operator_decision") else None
@@ -431,17 +442,20 @@ class PoolAutonomyCycle:
             out["receipts"].append(receipt)
             out["learned"].append(learn)
             return
-        if decision is None:
+        if decision is None or decision["decision_state"] == "proposed":
             try:
-                receipt["operator_decision"] = ports.queue_operator_decision(persona, pool, cand, consult)
-            except Exception as exc:  # noqa: BLE001 - still never auto-admitted
+                decision = ports.queue_operator_decision(persona, pool, cand, consult)
+            except Exception as exc:
                 receipt["queue_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
-            out["receipts"].append(receipt)
-            out["learned"].append(learn)
-            return
+                out["receipts"].append(receipt)
+                out["learned"].append(learn)
+                return
         state = decision["decision_state"]
         if state in self.OPERATOR_APPROVED:
             out["operator_decision_id"], out["pool_version"] = decision["decision_id"], consult.get("pool_version")
+            out["evidence"] = {**evidence, "operator_decision_id": decision["decision_id"],
+                               "decision_mode": decision.get("decision_mode")}
+            out["learned"].append({**learn, "detail": _escalation_detail(out["evidence"])})
             return
         if state in self.OPERATOR_CLOSED:
             receipt.update(status="operator_rejected", reason=decision.get("note") or "operator_" + state,
@@ -474,17 +488,18 @@ class PoolAutonomyCycle:
             learned.extend(gate["learned"])
             if not gate.get("memo_id") and not gate.get("operator_decision_id"):
                 return receipts, learned
+            admission = {"route": "persona:strategy-pool/decisions", "action": "admit", **gate.get("evidence", {})}
             try:
                 dataset = ports.admission_dataset(persona, cand)
             except Exception as exc:  # noqa: BLE001 - missing data fails closed, never synthetic
-                receipts.append({"route": "persona:strategy-pool/decisions", "action": "admit", "status": "not_attempted",
+                receipts.append({**admission, "status": "not_attempted",
                                  "reason": "governed_dataset_unavailable:" + type(exc).__name__
                                  + (": " + str(exc) if str(exc).startswith("feature dataset coverage missing") else "")})
                 return receipts, learned
             try:
                 cand_book = ports.candidate_book(persona, cand, dataset)
             except Exception as exc:  # noqa: BLE001 - no replay, no admission; never fabricate returns
-                receipts.append({"route": "persona:strategy-pool/decisions", "action": "admit", "status": "not_attempted",
+                receipts.append({**admission, "status": "not_attempted",
                                  "reason": "candidate_book_unavailable:" + type(exc).__name__})
                 return receipts, learned
             result = ports.decide_pool(persona, {
@@ -498,9 +513,8 @@ class PoolAutonomyCycle:
                 "books": {**observe.get("books", {}), cand["artifact_ref"]: cand_book},
                 "observations": observe.get("observations", []), "dataset": dataset})
             status = (result.get("decision") or {}).get("status")
-            receipts.append({"route": "persona:strategy-pool/decisions", "action": "admit", "status": status,
-                             **({"consultation_memo_id": gate["memo_id"]} if gate.get("memo_id")
-                                else {"operator_decision_id": gate["operator_decision_id"]}),
+            receipts.append({**admission, "status": status,
+                             **({"consultation_memo_id": gate["memo_id"]} if gate.get("memo_id") else {}),
                              "pool_version": result.get("pool_version"), "reasons": (result.get("decision") or {}).get("reasons", [])})
             learned.append({"outcome": "admitted" if status == "applied" else "admission_refused",
                             "family": cand.get("family"), "artifact_ref": cand["artifact_ref"],
@@ -687,7 +701,11 @@ class HttpPoolCyclePorts(PoolPublishPort):
             raise RuntimeError(f"owner_credential_unconfigured:{service}")
         headers = {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant,
                    "Content-Type": "application/json"}
-        if service == "evolution" and method == "POST" and path.endswith("/supersede"):
+        metadata = (body or {}).get("metadata") or {}
+        pool_proposal = (path == "/api/evolution/proposals" and metadata.get("operator_required") is True
+                         and metadata.get("paper_only") is True
+                         and metadata.get("decision_kind") in ("trial_admission", "pool_envelope_publication"))
+        if service == "evolution" and method == "POST" and (path.endswith("/supersede") or pool_proposal):
             publication_token = configured_service_token("PERSONA_POOL_PUBLISH_BFF_TOKEN", self.env)
             if not publication_token:
                 raise RuntimeError("owner_credential_unconfigured:publication_authority")
@@ -1055,7 +1073,9 @@ class HttpPoolCyclePorts(PoolPublishPort):
             check = verify_published_memo(reader, memo["memo_id"], tenant_id=tenant, persona_id=pid, requirement=requirement)
             if check.ok:
                 return {"state": "verified", "memo_id": memo["memo_id"], **ids}
-        return {"state": "operator", "reason": check.reason, **ids}
+        if not check.operator_decision_required:
+            return {"state": "failed", "reason": check.reason, **ids}
+        return {"state": "operator", "reason": check.reason, "memo_id": memo["memo_id"], **ids}
 
     def queue_operator_decision(self, persona, pool, cand, consult):
         """Turn the admission into an operator decision through the existing governance queue (evolution proposals)."""
@@ -1068,16 +1088,12 @@ class HttpPoolCyclePorts(PoolPublishPort):
                 "evidence_refs": [{"ref_type": "service_handoff", "ref_id": consult.get("request_id") or consult["decision_id"],
                                    "storage_ref": {"owner": "consultation-svc", "persona_id": persona["persona_id"],
                                                    "kind": "trial_admission_consultation"}}],
-                "metadata": {"operator_required": True, "reason": consult["reason"], "candidate": {
+                "metadata": {"operator_required": True, "decision_kind": "trial_admission",
+                    "consultation_request_id": consult.get("request_id"), "consultation_memo_id": consult.get("memo_id"),
+                    "reason": consult["reason"], "candidate": {
                     "artifact_ref": cand["artifact_ref"], "checksum": cand["checksum"]},
                     "consultation_decision_id": consult["decision_id"], "paper_only": True}}
-        try:
-            self._call("POST", "evolution", "/api/evolution/proposals", persona, body)
-        except Exception as exc:  # noqa: BLE001 - a repeated id is the existing queue entry, not a new one
-            if getattr(exc, "code", None) != 409:
-                raise
-            return {"decision_id": decision_id, "status": "already_queued"}
-        return {"decision_id": decision_id, "status": "queued"}
+        return self._submit_operator_decision(persona, body)
 
     def republish_pool_version(self, persona, pool, reasons):
         """Owner append of one version identical to ``pool`` for an envelope republish (joined_at carry)."""
