@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 from collections import Counter
+from datetime import timezone
 import fcntl
 import hashlib
 import json
@@ -38,24 +39,9 @@ FAMILY_TRIAL_BUDGET = 500
 RUN_BUDGET = 50
 # Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125, re-derived by
 # TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
-# 1. Memory guard: peak RSS of evaluate_template_candidate includes cold library/JIT import overhead (vectorbt/numba/
-#    pandas) on the first evaluation plus working-set growth with symbols x days. Measured in fresh Python 3.12
-#    processes on the dev VM over the recorded two-year TWSE export (qlib_alpha158:KMID / KLEN compiled by
-#    compile_template with whole_governed_tw_boundary.v1 and real SharedReplicationGate), excluding only the four
-#    symbols with official non-traded sessions in the window (0050, 00631L, 2317, 3665 -> 58x487 = 28,246 symbol-days):
-#    - Post-compile scaling (3 complete runs each at 20x487, 40x487, 50x487, 58x487, load1 3.69-6.41, zero protocol
-#      errors): OLS slope +2.65 KiB/symbol-day (+4.69 MiB to hosted 60x501 = 30,060; +7.64 MiB to 60x520 = 31,200);
-#      back-to-back screened + entry-only control diagnostic at 58x487 added +10.27 MiB (+10,764,288 B) over screened.
-#    - Cold-service full-gate runs loading services/research/main.py (consecutive_eval.py --mode service at 58x487):
-#      Eval 1 cold-import peak minus idle was +417.46..+421.39 MiB (437.7-441.9 MB); Eval 2 reused retained arenas
-#      (+24.28 MiB above Eval 1 resting, +433.54 MiB total over idle). Adding the OLS delta to 60x520 (+7.64 MiB) and
-#      screened+control delta (+10.27 MiB) onto the 421.39 MiB cold-service Eval 1 delta gives 439.30 MiB (Eval 2 total
-#      over idle at 60x520: 441.18 MiB); rounding up with margin gives 448 MiB (469,762,048 B).
-#    Before evaluating, we read process RSS (/proc/self/statm) and the container memory limit (/sys/fs/cgroup/memory.max,
-#    which is 1536 MiB in Dev docker-compose.yml and 1024 MiB in docker-compose.staging-full.yml; falling back to
-#    RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the conservative 1024 MiB non-Dev default when cgroup is unreadable
-#    or unbounded) and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 448 MiB exceeds
-#    90% of the limit (or when RSS or the limit is unreadable).
+# 1. Template-search memory: cold bound covers the 563 MiB hosted-shape replay.
+#    Use the cold bound until a warm evaluation has been measured, then its maximum plus 32 MiB.
+#    Keep the original 448 MiB export for the independent revalidation worker.
 # 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
 #    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
 #    45.2-46.7 s at 50x487, and 52.6-54.1 s at 58x487 (OLS 3.28 s + 1.757 ms/symbol-day -> 56.10 s at hosted 60x501
@@ -66,6 +52,8 @@ RUN_BUDGET = 50
 # Service cap evidence: docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json.
 # The source-attestation preflight runs before either resource guard.
 EVALUATION_MEMORY_INCREMENT_BYTES = 448 * 1024 * 1024
+SEARCH_COLD_BYTES = 640 * 1024 * 1024
+SEARCH_MARGIN_BYTES = 32 * 1024 * 1024
 DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
@@ -518,6 +506,94 @@ def inputs_available(template: Mapping, universe: list[str], dataset: Mapping) -
 
 
 
+class _SearchMemory:
+    """Process-wide, serialized by the template search lock across demand runs."""
+
+    def __init__(self):
+        self.pid = os.getpid()
+        self.completed = False
+        self.largest = None
+        self.valid = False
+
+    def begin(self, cold: int) -> tuple[int, int | None]:
+        if self.pid != os.getpid():
+            self.__init__()
+        try:
+            # Linux clear_refs mode 5 resets VmHWM to current RSS.
+            Path("/proc/self/clear_refs").write_text("5")
+            baseline = _peak_bytes()
+        except OSError:
+            baseline = None
+        if baseline is not None and self.valid and self.largest is not None:
+            return self.largest + SEARCH_MARGIN_BYTES, baseline
+        return cold, baseline
+
+    def finish(self, baseline: int | None) -> None:
+        peak = _peak_bytes() if baseline is not None else None
+        self.valid = peak is not None and peak >= baseline
+        # The first evaluation loads libraries and allocator arenas already
+        # included in subsequent RSS. Only later evaluations are warm samples.
+        if self.completed and self.valid:
+            self.largest = max(self.largest or 0, peak - baseline)
+        self.completed = True
+
+
+def _peak_bytes() -> int | None:
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                _, value, unit = line.split()
+                if unit == "kB" and int(value) > 0:
+                    return int(value) * 1024
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+_SEARCH_MEMORY = _SearchMemory()
+_COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1")
+
+
+def _gate_digest(gate) -> str:
+    config = getattr(gate, "config", None)
+    if config is None or isinstance(config, Mapping):
+        return _digest(config)
+    # GateConfig.to_dict() includes criteria but omits daily numeric thresholds.
+    return _digest([config.to_dict(), {k: v for k, v in vars(config).items()
+                                      if k not in ("required_criteria", "optional_criteria")}])
+
+
+def _reusable_attempts(rows, demand, day):
+    sources = {}
+    for row in rows:
+        if (row["status"] != "open" or row["tenant_id"] != demand["tenant_id"]
+                or row["demand_id"] == demand["demand_id"]):
+            continue
+        search = (row.get("discovery") or {}).get("template_search") or {}
+        for aid, receipt in (search.get("attempts") or {}).items():
+            if not isinstance(receipt, dict) or receipt.get("attempt_day") != day or "reused_from" in receipt:
+                continue
+            gate = receipt.get("gate")
+            status = receipt.get("status")
+            if (status not in ("rejected", "insufficient_history") or not isinstance(gate, dict)
+                    or not gate.get("gate_run_id") or gate.get("admission_status", status) != status
+                    or gate.get("replication_status", "failed") not in ("failed", "insufficient_history")
+                    or gate.get("passed") is True or "artifact" in receipt):
+                continue
+            key = receipt.get("reuse_key")
+            if not isinstance(key, str):
+                continue
+            summary = str(gate.get("summary") or status)[:96]
+            if len(json.dumps(summary)) > 100:
+                summary = status
+            sources[key] = {
+                "reused_from": {"demand_id": row["demand_id"], "attempt_id": aid,
+                                "gate_run_id": gate["gate_run_id"]},
+                "status": status, "summary": summary,
+            }
+    return sources
+
+
 def _registration_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}:{str(exc)[:200]}"
 
@@ -529,7 +605,7 @@ class TemplateDemandSearch:
                  registrar=None, family_budget=FAMILY_TRIAL_BUDGET, run_budget=RUN_BUDGET,
                  max_symbol_days=MAX_EVALUATION_SYMBOL_DAYS,
                  memory_limit_bytes: Any = _UNSET,
-                 memory_increment_bytes: int = EVALUATION_MEMORY_INCREMENT_BYTES,
+                 memory_increment_bytes: int = SEARCH_COLD_BYTES,
                  cgroup_memory_max_path: Path = CGROUP_MEMORY_MAX_PATH,
                  statm_path: Path = PROC_STATM_PATH):
         if not 0 < family_budget <= FAMILY_TRIAL_BUDGET or not 0 < run_budget <= RUN_BUDGET:
@@ -544,7 +620,7 @@ class TemplateDemandSearch:
         if not isinstance(memory_increment_bytes, int) or isinstance(memory_increment_bytes, bool) \
                 or memory_increment_bytes < EVALUATION_MEMORY_INCREMENT_BYTES:
             raise ValueError("invalid_template_search_memory_increment")
-        self.memory_increment_bytes = memory_increment_bytes
+        self.memory_increment_bytes = max(SEARCH_COLD_BYTES, memory_increment_bytes)
         if memory_limit_bytes is _UNSET:
             env_limit = os.getenv(MEMORY_LIMIT_ENV)
             self.memory_limit_bytes = env_limit if env_limit is not None else DEFAULT_MEMORY_LIMIT_BYTES
@@ -559,18 +635,22 @@ class TemplateDemandSearch:
             fcntl.flock(lock, fcntl.LOCK_EX)
             # Refresh after acquiring the search lock: concurrent persona cycles
             # must see the prior receipt before they can run the same candidate.
-            demand = next(r for r in self.store.list(demand["tenant_id"], demand["persona_id"])
-                          if r["demand_id"] == demand["demand_id"])
+            rows = self.store.list(demand["tenant_id"])
+            demand = next(r for r in rows
+                          if r["demand_id"] == demand["demand_id"] and r["persona_id"] == demand["persona_id"])
             if demand["status"] != "open":
                 return demand
-            return self._run(demand)
+            timestamp = self.store._now().astimezone(timezone.utc).isoformat()
+            sources = _reusable_attempts(rows, demand, timestamp[:10])
+            del rows  # retain only compact references while running a backtest
+            return self._run(demand, timestamp, sources)
 
-    def _run(self, demand):
+    def _run(self, demand, timestamp, sources):
         from services.research.alpha_replication.admission import evaluate_template_candidate
         from services.research.candidate_registration import TemplateProofCapturingGate
 
-        timestamp = self.store._now().isoformat()
         previous = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
+        seen = {r.get("template_id") for r in previous.values() if isinstance(r, Mapping)}
         record = {"run_at": timestamp, "attempts": {}, "templates_attempted": 0,
                   "excluded": [], "excluded_by_reason": {}, "paper_only": True}
         tried = set(demand["tried_families"])
@@ -609,6 +689,7 @@ class TemplateDemandSearch:
                 record["reason"] = _survivorship_refusal(market)
                 return persist()
             entries = context["templates"]
+            gate_digest = _gate_digest(self.gate)
             if self.registrar is not None:
                 for prev_aid, prev_receipt in previous.items():
                     if (isinstance(prev_receipt, Mapping)
@@ -656,29 +737,41 @@ class TemplateDemandSearch:
                     tried.add(family)
                     record["excluded"].append({"template_id": tid, "family_id": family, "reason": "family_tried"})
                     continue
-                if any(isinstance(r, Mapping) and r.get("template_id") == tid for r in previous.values()):
+                if tid in seen:
                     continue  # evaluated once per demand: a newer daily snapshot never re-spends a family trial
                 usable, dropped = usable_symbols(template, universe, dataset)
                 if not usable:
                     record["excluded"].append({"template_id": tid, "reason": "template_inputs_missing"})
                     continue
+                key = _digest([tid, entry["checksum"], dataset["dataset_id"], usable,
+                               _COMPILE_CONVENTION, gate_digest])
+                identity = {"template_id": tid, "family_id": family, "dataset_id": dataset["dataset_id"],
+                            "attempt_day": timestamp[:10], "demand_ref": demand["demand_id"]}
+                if key in sources:
+                    aid = "reuse-" + _digest([demand["demand_id"], key])[:24]
+                    seen.add(tid)
+                    record["attempts"][aid] = {**identity, **sources[key]}
+                    continue
                 if new_attempts >= self.run_budget:
                     record["reason"] = "run_budget_exhausted"
                     break
+                increment, baseline = _SEARCH_MEMORY.begin(self.memory_increment_bytes)
                 rss = process_rss_bytes(self.statm_path)
                 mem_limit = container_memory_limit_bytes(self.cgroup_memory_max_path, self.memory_limit_bytes)
-                if rss is None or mem_limit is None or (rss + self.memory_increment_bytes) * 10 > mem_limit * 9:
+                if rss is None or mem_limit is None or (rss + increment) * 10 > mem_limit * 9:
                     # Fail closed before compiling or spending a trial when RSS + increment exceeds 90% of the limit
                     # or when either RSS or the memory limit cannot be read.
+                    record["refused_template_id"] = tid
                     rss_label = "unreadable" if rss is None else str(rss)
                     limit_label = "unreadable" if mem_limit is None else str(mem_limit)
                     record["reason"] = (
-                        f"market_evaluation_over_memory:{rss_label}+{self.memory_increment_bytes}:{limit_label}"
+                        f"market_evaluation_over_memory:{rss_label}+{increment}:{limit_label}"
                     )
                     break
                 n_symbols, n_days = evaluation_cost(usable, dataset)
                 if n_symbols * n_days > self.max_symbol_days:
                     # Second bound: fail closed before compiling or spending a trial; the boundary is never truncated.
+                    record["refused_template_id"] = tid
                     record["reason"] = f"market_evaluation_over_limit:{n_symbols}x{n_days}:{self.max_symbol_days}"
                     break
                 artifact = compile_template(template, universe=usable, demand=demand,
@@ -691,21 +784,23 @@ class TemplateDemandSearch:
                 response = evaluate_template_candidate(
                     gate=capturing_gate, artifact=artifact, dataset=dict(gate_dataset), demand=demand,
                     family_id=family, source_ref="registry:" + entry["registry_id"], timestamp=timestamp)
+                _SEARCH_MEMORY.finish(baseline)
                 # Incomplete histories / invalid backtests return before the gate's
                 # numeric trial check. They still consumed one compiled-template trial.
                 if self.gate.get_family_total_trial_count(family) == before:
                     self.gate.record_family_trial(family)
                 total = self.gate.get_family_total_trial_count(family)
-                receipt = {"template_id": tid, "family_id": family, "family_trial_count": total,
+                receipt = {**identity, "reuse_key": key, "family_trial_count": total,
                            "template_checksum": entry["checksum"],
-                           "demand_ref": demand["demand_id"], "persona_id": demand["persona_id"],
+                           "persona_id": demand["persona_id"],
                            "tenant_id": demand["tenant_id"], "paper_only": True,
-                           "dataset_id": dataset["dataset_id"], "boundary_symbols": len(usable),
+                           "boundary_symbols": len(usable),
                            "symbols_without_inputs": len(dropped),
                            "status": response.admission_status.value, "gate": response.to_dict()}
                 if response.passed:
                     receipt.update(artifact=artifact, mechanism_status="mechanism_untested",
                                    mechanism_support=None)
+                seen.add(tid)
                 record["attempts"][aid] = receipt
                 record["templates_attempted"] += 1
                 # Commit each terminal receipt before starting registration or the next backtest.
