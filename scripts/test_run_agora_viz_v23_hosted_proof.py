@@ -1791,7 +1791,8 @@ def test_runner_records_registry_checksum_drift_under_same_name(tmp_path, monkey
     assert any("registry_release_sha256 changed" in msg for msg in record["identity_conflicts"])
 
 
-@pytest.mark.parametrize("kind", [*RELEASE_FAILURES, "checksum_changed", "checksum_omitted", "checksum_unrecorded"])
+@pytest.mark.parametrize("kind", [*RELEASE_FAILURES, "checksum_changed", "checksum_omitted", "checksum_unrecorded",
+                                   "numeric_evidence"])
 def test_verifier_rejects_release_or_checksum_drift_on_replay(tmp_path, monkeypatch, capsys, kind):
     rc, evidence = _run_main(tmp_path, monkeypatch, docs=_bff_docs())
     assert rc == 0
@@ -1803,6 +1804,8 @@ def test_verifier_rejects_release_or_checksum_drift_on_replay(tmp_path, monkeypa
         del version["registry_release_sha256"]
     elif kind == "checksum_unrecorded":
         del evidence["observed_identity"]["registry_release_sha256"]
+    elif kind == "numeric_evidence":
+        evidence["observed_identity"]["bff_commit_evidence"] = 1
     capsys.readouterr()
     assert _verifier_cli(tmp_path, evidence, docs) == 1
     assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "no"

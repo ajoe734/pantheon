@@ -362,8 +362,8 @@ def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ance
                             "descendants and ancestors are not the accepted pair")
     if observed.get("bff_version_sha") != observed.get("backend_sha"):
         problems.append("hosted /deployment.json bffCommit differs from /bff/version source_commit_sha")
-    expected_rel, live_rel = str(pair.get("registry_release") or "").strip(), str(observed.get("registry_release") or "").strip()
-    if not live_rel:
+    expected_rel, live_rel = pair.get("registry_release"), observed.get("registry_release")
+    if not isinstance(live_rel, str) or not live_rel.strip():
         problems.append("no Registry release observed on the served pair")
     elif live_rel != expected_rel:
         problems.append(f"hosted Registry release {live_rel!r} differs from evidence exact_pair.registry_release {expected_rel!r}")
@@ -375,7 +375,7 @@ def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ance
     else:
         if sorted(map(repr, map(sorted_items, seen))) != sorted(map(repr, map(sorted_items, want))):
             problems.append("served plugin artifact identities/digests differ from evidence exact_pair.plugin_artifacts")
-    if observed.get("deployment_state") not in {"accepted", "functional-accepted", "deployed"}:
+    if observed.get("deployment_state") not in ("accepted", "functional-accepted", "deployed"):
         problems.append(f"deploymentState={observed.get('deployment_state')!r} is not a deployed state")
     return problems
 
@@ -411,7 +411,7 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
             for problem in identity_problems(pair, row, ancestry) if isinstance(row, Mapping) else ["malformed drift entry"]:
                 rep.fail("delivery_truth", f"recorded drift: {problem}")
     for key in OBSERVED_PROVENANCE:
-        if record.get(key) != observed.get(key):
+        if type(record.get(key)) is not type(observed.get(key)) or record.get(key) != observed.get(key):
             rep.fail("delivery_truth", f"recorded observation {key} {record.get(key)!r} "
                                        f"differs from served {observed.get(key)!r}")
 

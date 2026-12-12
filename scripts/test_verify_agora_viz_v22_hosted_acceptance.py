@@ -244,7 +244,7 @@ def test_exact_same_pair_still_accepted():
     assert r["overall_status"] == "passed" and r["delivery_states"] == {"merged": "yes", "deployed": "yes", "accepted": "yes"}
 
 
-@pytest.mark.parametrize("registry", [None, "", "  ", "reg-other"])
+@pytest.mark.parametrize("registry", [None, "", "  ", "reg-other", "reg-2.2.0 "])
 def test_registry_absent_or_drifted_is_never_accepted(registry):
     r = run(good(), {**OBSERVED, "registry_release": registry})
     assert r["overall_status"] == "failed" and r["delivery_states"]["accepted"] == "no"
