@@ -6465,10 +6465,16 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     timestamp = iso_now()
     task.pop(REVIEW_DECISION_INTENT_KEY, None)
     task.pop(REVIEW_DECISION_INTENT_RECOVERY_KEY, None)
+    # Authorship holds expire with the frozen head. Identify them while
+    # status and next still describe the review being reopened.
+    preserve_hold = (
+        actor != "Human/Ops"
+        and task.get("waiting_for") == "Human/Ops"
+        and not reviewer_authored_head_hold(task)
+    )
     # A held todo has never started: use the existing START transition after
     # the operator-only preflight, then the same durable requeue intent below.
     apply_task_lifecycle_transition(task, "start" if task.get("status") == "todo" else "reopen")
-    preserve_hold = actor != "Human/Ops" and task.get("waiting_for") == "Human/Ops"
     generation = max(1, int(task.get("generation", 1) or 1))
     landed = integration_receipt.parse_integration_receipt(task.get("integration_receipt"))
     if landed is not None and landed["task_generation"] == generation:
@@ -6498,7 +6504,6 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     task[REVIEW_REQUEUE_INTENT_KEY] = deepcopy(requeue_intent)
     task["generation"], task["last_update"] = generation, timestamp
     task["next"] = message
-    # Only an explicit operator reopen may release an operator stop/hold.
     if not preserve_hold:
         task.pop("waiting_for", None)
     # A reviewer rejection returns the work to the owner.  A subsequent

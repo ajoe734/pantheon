@@ -8151,6 +8151,45 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertEqual(event["target_agent"], "Antigravity")
         self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, replacement))
 
+    def test_reviewer_authored_head_reopen_releases_only_the_old_head_hold(self):
+        task, commits = self._agora_review(authors=["Codex", "Claude2", "Codex"])
+        state = self._state()
+        [(expected, message)] = self._review_plan(state)["review_holds"]
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
+        held = supervisor.load_status(self.config)
+        # Resubmit just the owner commit preceding the conflicting change.
+        binding = dict(task["delivery_binding"], head_sha=commits["Codex"][0])
+        for actor in ("Codex", "Claude2", "Human/Ops"):
+            with (
+                self.subTest(actor=actor),
+                mock.patch.object(ai_status, "current_actor", return_value=actor) as current,
+                mock.patch.object(ai_status, "consume_external_mutation_preflight", return_value={}) as preflight,
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                if actor != "Human/Ops":
+                    other = copy.deepcopy(held)
+                    other["tasks"][0]["next"] = "Operator paused review"
+                    ai_status.command_reopen(other, [task["id"], "Rework"])
+                    self.assertEqual(other["tasks"][0]["waiting_for"], "Human/Ops")
+                status = copy.deepcopy(held)
+                ai_status.command_reopen(status, [task["id"], "Drop conflicting change"])
+                reopened = status["tasks"][0]
+                self.assertNotIn("waiting_for", reopened)
+                self.assertNotIn("delivery_binding", reopened)
+                supervisor.write_status(self.config, status, source="test-reopen")
+                [owner] = self._review_plan(state)["events"]
+                self.assertEqual((owner["target_agent"], owner["reason"]), ("Codex", supervisor.REASON_OWNED_IN_PROGRESS))
+                current.return_value = "Codex"
+                preflight.return_value = {"delivery_binding": binding}
+                with mock.patch.object(Path, "cwd", return_value=self.root.parent / "source"):
+                    ai_status.command_handoff(status, [task["id"], "Claude2", "Review owner change"])
+                supervisor.write_status(self.config, status, source="test-handoff")
+                plan = self._review_plan(state)
+                self.assertEqual(plan["review_holds"], [])
+                [review] = plan["events"]
+                self.assertEqual((review["target_agent"], review["reason"]), ("Claude2", supervisor.REASON_REVIEW_READY))
+
     def test_reviewer_authored_head_queued_before_promotion_never_launches(self):
         task, commits = self._agora_review(authors=["Claude2", "Codex"])
         state = self._state()
@@ -8195,6 +8234,24 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertFalse(supervisor.task_has_active_worker_recovery(held))
         self.assertEqual(worker["status"], "superseded")
         self.assertEqual(record["status"], "failed")
+        self.assertEqual(self._review_plan(state)["events"], [])
+
+    def test_reviewer_authored_head_first_detected_on_lease_loss(self):
+        task, commits = self._agora_review(authors=["Claude2", "Codex"], generation=52)
+        state = self._state()
+        worker = self._worker(agent_id="claude2", generation=52, task_id=task["id"])
+        worker["request_snapshot"]["reason"] = supervisor.REASON_REVIEW_READY
+        self._store_started(state, worker)
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.recover_lost_worker_lease(
+                self.config, state, worker, reason_kind="worker_process_missing", reason="no verdict"))
+        status = supervisor.load_status(self.config)
+        held = status["tasks"][0]
+        self.assertEqual(held["waiting_for"], "Human/Ops")
+        self.assertIn(commits["Claude2"][0], held["next"])
+        receipt = supervisor._canonical_worker_recovery_receipt(status, held)
+        self.assertEqual((receipt["status"], receipt["fence_generation"]), ("held", 53))
+        self.assertFalse(supervisor.task_has_active_worker_recovery(held))
         self.assertEqual(self._review_plan(state)["events"], [])
 
     def test_reviewer_authored_head_releases_existing_recovery_on_restart(self):
