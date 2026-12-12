@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -114,22 +115,51 @@ def parse_numstat(out: str) -> list[dict[str, Any]]:
     return files
 
 
-def promote_snapshot(head: str) -> str | None:
-    """Resolve the immutable publish parent from the checked-out Actions SHA."""
+def resolve_commit(*refs: str) -> str:
+    for ref in refs:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    raise SystemExit(f"diff budget: cannot resolve {' or '.join(refs)}")
+
+
+def promote_range(base: str, head: str) -> tuple[str, str] | None:
+    """Identify master and the versioned snapshot even after Update branch."""
     if os.environ.get("GITHUB_SHA", head) != head:
         return None  # A separate local comparison inside an Actions job.
     event = os.environ.get("GITHUB_EVENT_NAME")
-    if (
-        event == "pull_request"
-        and os.environ.get("GITHUB_BASE_REF") == "master"
-        and os.environ.get("GITHUB_HEAD_REF", "").startswith("promote/")
-    ):
-        # GitHub's test merge wraps publish_promote.py's (master, publish) merge.
-        return f"{head}^2^2"
-    if event == "workflow_dispatch" and os.environ.get("GITHUB_REF_NAME", "").startswith("promote/"):
-        # Branch CI validates this exact promote head and uses head~1 as base.
-        return f"{head}^2"
-    return None
+    if event == "pull_request" and os.environ.get("GITHUB_BASE_REF") == "master":
+        branch = os.environ.get("GITHUB_HEAD_REF", "")
+        promote = f"{head}^2"  # GitHub's synthetic merge wraps the PR head.
+    elif event == "workflow_dispatch":
+        branch = os.environ.get("GITHUB_REF_NAME", "")
+        promote = head
+    else:
+        return None
+    if not branch.startswith("promote/"):
+        return None
+
+    version = branch.removeprefix("promote/")
+    if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*", version):
+        raise SystemExit(f"diff budget: invalid promote version {version!r}")
+    snapshot = resolve_commit(
+        f"refs/tags/release/{version}", f"refs/remotes/origin/publish/{version}", f"refs/heads/publish/{version}",
+    )
+    if event == "workflow_dispatch":
+        # The table's head~1 may already contain the snapshot after a refresh.
+        base = resolve_commit("refs/remotes/origin/master", "refs/heads/master")
+
+    # The oldest merge on the promote branch must introduce this exact release.
+    # Later merges from master can change the tip's second parent repeatedly.
+    parents = subprocess.check_output(
+        ["git", "log", "--first-parent", "--format=%P", f"{base}..{promote}"], text=True,
+    ).splitlines()
+    if not parents or parents[-1].split()[1:] != [snapshot]:
+        raise SystemExit(f"diff budget: {branch} does not match publish snapshot {snapshot}")
+    return base, snapshot
 
 
 def promote_violations(base: str, snapshot: str, config: Mapping[str, Any]) -> list[str]:
@@ -143,6 +173,8 @@ def promote_violations(base: str, snapshot: str, config: Mapping[str, Any]) -> l
         check=True,
         stdout=subprocess.PIPE,
     ).stdout.decode("utf-8", "surrogateescape")
+    if not out:
+        raise SystemExit(f"diff budget: empty promote range {base}..{snapshot}")
     problems = []
     # With -z, the extra NUL before each header makes a double-NUL boundary.
     # Paths can contain tabs and newlines, so never split the log by lines.
@@ -175,9 +207,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as handle:
             handle.write("### Diff budget\n\n" + table + "\n")
-    snapshot = promote_snapshot(args.head)
-    if snapshot:
-        problems = promote_violations(args.base, snapshot, config)
+    promotion = promote_range(args.base, args.head)
+    if promotion:
+        problems = promote_violations(*promotion, config)
     else:
         problems = violations(summary, config, label=f"{args.base[:12]}..{args.head[:12]}")
     for problem in problems:
