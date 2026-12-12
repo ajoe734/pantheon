@@ -56,6 +56,7 @@ def good():
                   "remaining_active_writers": 0} for r in v.RETIREMENT_ROWS}
     ledger.update({r: {"disposition": "KEEP"} for r in v.KEEP_ROWS})
     return {"schema_version": v.EVIDENCE_SCHEMA, "exact_pair": PAIR, "areas": areas,
+            "observed_identity": copy.deepcopy(OBSERVED),
             "merged": {"pull_requests": [{"merged": True, "merge_commit": "e" * 40}]},
             "writer_budget": {"hosted_active_users": 3, "measured": {k: 1 for k in v.WRITER_CEILINGS}},
             "storage_manifest": {"registered": True, "manifest_sha256": hashlib.sha256(v.STORAGE_MANIFEST.read_bytes()).hexdigest(), "commit": "1" * 40},
@@ -403,3 +404,22 @@ def test_cli_observe_reads_plugin_manifest_and_keeps_provenance():
     del docs["https://fe/plugin-manifest.json"]
     observed = v.observe_deployment("https://fe", "https://bff", docs.__getitem__)
     assert observed["plugin_artifacts"] == [] and any("plugin-manifest.json" in c for c in observed["identity_conflicts"])
+
+
+@pytest.mark.parametrize("change", [
+    {"registry_release": "other"}, {"plugin_artifacts": []}, {"bff_version_sha": "9" * 40},
+    {"frontend_sha": None}, {"deployment_state": None}, {"identity_conflicts": ["drifted"]},
+    {"pair_id": "other"}, {"profile": "other"}, None])
+def test_cli_rejects_contradictory_or_missing_recorded_observation(tmp_path, capsys, change):
+    evidence = good()
+    if change is None:
+        del evidence["observed_identity"]
+    else:
+        evidence["observed_identity"].update(change)
+    p = tmp_path / "e.json"
+    p.write_text(json.dumps(evidence))
+    code = v.main(["--fe-url", "https://fe", "--bff-url", "https://bff", "--evidence", str(p)],
+                  fetch=_healthy_fetch, raw=_healthy_raw, ancestry=ANC)
+    out = json.loads(capsys.readouterr().out)
+    assert code == 1 and out["delivery_states"]["accepted"] == "no"
+    assert any(("observed_identity record missing" if change is None else "recorded observation") in m for m in out["problems"])

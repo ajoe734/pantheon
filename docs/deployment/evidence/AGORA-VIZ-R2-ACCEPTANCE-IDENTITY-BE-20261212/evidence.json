@@ -1,21 +1,30 @@
 {
   "task": "AGORA-VIZ-R2-ACCEPTANCE-IDENTITY-BE-20261212",
-  "base": "9d37dcf7db26d77805a6a84e4ca71864379087e8",
+  "base": "48d26252695219f3029ca995e28823672835c6e1",
   "scope": "local source and local tests only; no hosted access, no deploy, no new writer/job/storage",
   "change": {
     "verifier": "accepted now requires tested FE+BFF SHAs EXACTLY equal to served ones, served /bff/version == bffCommit, observed Registry release == expected, observed plugin {plugin_id,digest_sha256} multiset == expected; contradictory FE manifest vs /bff/version recorded in observed.identity_conflicts and fail. Ancestry kept only as a diagnostic in the failure message. observe_deployment now reads plugin identities from the served documents; nothing is backfilled from evidence.",
-    "runner": "evidence.exact_pair is the EXPECTATION (CLI SHAs + static-evidence expected_identity{registry_release,plugin_artifacts}), no longer copied from served facts; undeclared expectation or mismatch stops before login.",
-    "legacy_removed": "ancestry-grants-deployed/accepted behaviour and registry check gated on exact-anchor; test_evidence_survives_unrelated_deploy_via_ancestry replaced by negative tests",
-    "round2": "Reopen AC1-3: area exact_pair.plugin_artifacts must equal top-level; journeys/flows with skipped/blocked/pending/non-passed status fail even with passed:true; parse_plugin_manifest + /plugin-manifest.json read moved into verifier.observe_deployment (shared by verifier CLI and runner; rejection recorded in identity_conflicts); observed pair_id/profile preserved and emitted as evidence.observed_identity (never copied into exact_pair); skipped FE-checkout test now supplies independent expected_identity."
+    "runner": "evidence.exact_pair is the EXPECTATION (CLI SHAs + static-evidence expected_identity{registry_release,plugin_artifacts}), no longer copied from served facts; undeclared expectation or mismatch stops before login. Repeat deployment/version reads (check_edge and final live_checks) are held to the same expected identities and to the first read's pair_id/profile; drift fails the run and is kept in observed_identity.identity_conflicts/drift.",
+    "legacy_removed": "ancestry-grants-deployed/accepted behaviour and registry check gated on exact-anchor; test_evidence_survives_unrelated_deploy_via_ancestry replaced by negative tests; hand-authored evidence without observed_identity is no longer accepted (the runner is the only producer; no legacy reader retained)",
+    "round2": "Reopen AC1-3: area exact_pair.plugin_artifacts must equal top-level; journeys/flows with skipped/blocked/pending/non-passed status fail even with passed:true; parse_plugin_manifest + /plugin-manifest.json read moved into verifier.observe_deployment (shared by verifier CLI and runner; rejection recorded in identity_conflicts); observed pair_id/profile preserved and emitted as evidence.observed_identity (never copied into exact_pair); skipped FE-checkout test now supplies independent expected_identity.",
+    "round3": "Reopen of head 6109e731 AC1-2: live_checks takes `expected` and returns identity_parity.observed; final live read moved before evidence assembly; verifier check_identity now requires evidence.observed_identity and holds it to exact_pair and served pair_id/profile. Negative CLI controls: repeat reads 2 and 3 x {fe_sha,bff_sha,registry,plugin,pair_id,profile} (12) plus stable control; verifier.main x 9 contradictory/missing records."
   },
   "tests": {
     "command": "python -m pytest scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_run_agora_viz_v23_hosted_proof.py -q -p no:cacheprovider -rs",
     "result": {
-      "passed": 201,
+      "passed": 223,
       "failed": 0,
       "skipped": 1
     },
-    "skip": "FE node_modules checkout absent (set AGORA_VIZ_FE_REPO); pre-existing, unrelated to identity"
+    "skip": "FE node_modules checkout absent (set AGORA_VIZ_FE_REPO); pre-existing, unrelated to identity",
+    "dependents": {
+      "command": "python -m pytest scripts/test_dev_acceptance_stage.py -q -p no:cacheprovider",
+      "result": {
+        "passed": 129,
+        "failed": 0,
+        "skipped": 0
+      }
+    }
   },
   "residuals": [
     "Owner AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208 must supply expected_identity {registry_release, plugin_artifacts} in the reviewed static evidence for the hosted run; committed static-evidence.json does not declare it, so the runner fails closed until provided. Verifier CLI evidence.exact_pair already carries these fields.",

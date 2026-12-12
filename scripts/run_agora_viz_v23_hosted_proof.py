@@ -298,6 +298,10 @@ def expected_identity(ctx: Context) -> dict[str, Any]:
             "plugin_artifacts": declared.get("plugin_artifacts") or []}
 
 
+def expected_pair(ctx: Context) -> dict[str, Any]:
+    return {"frontend_sha": ctx.expected_fe_sha, "backend_sha": ctx.expected_bff_sha, **expected_identity(ctx)}
+
+
 def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
     problems: list[str] = []
     manifest = fetch(f"{ctx.fe}/deployment.json")
@@ -319,9 +323,7 @@ def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> t
     elif not expected["registry_release"] or not expected["plugin_artifacts"]:
         problems.append("static evidence expected_identity {registry_release, plugin_artifacts} not declared")
     else:
-        problems.extend(verifier.identity_problems(
-            {"frontend_sha": ctx.expected_fe_sha, "backend_sha": ctx.expected_bff_sha, **expected},
-            observed, lambda *_: None))
+        problems.extend(verifier.identity_problems(expected_pair(ctx), observed, lambda *_: None))
     return observed, problems
 
 
@@ -1101,7 +1103,8 @@ def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
 def check_edge(ctx: Context, ledger: Ledger, fetch: Callable[[str], Mapping[str, Any]],
                raw: verifier.RawFetch, manifest_path: Path | None = None) -> dict[str, Any]:
     """Reuse the verifier's live read-only assertions, then add a real-browser CSP check (fail closed)."""
-    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path or verifier.STORAGE_MANIFEST)
+    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path or verifier.STORAGE_MANIFEST,
+                                expected=expected_pair(ctx))
     for name, result in live.items():
         ledger.record(("delivery_truth.checks.complete",), result["status"] == "passed",
                       f"live:{name} {'; '.join(result['problems'])}".strip())
@@ -1188,7 +1191,7 @@ def build_evidence(ledger: Ledger, observed: Mapping[str, Any], *, static: Mappi
         "schema_version": verifier.EVIDENCE_SCHEMA, "generated_by": TASK_ID, "generated_at": now,
         "exact_pair": pair, "observed_identity": {k: observed.get(k) for k in (
             "frontend_sha", "backend_sha", "bff_version_sha", "registry_release", "plugin_artifacts", "pair_id", "profile",
-            "deployment_state")},
+            "deployment_state", "identity_conflicts", "drift")},
         "areas": areas, "unproven_keys": sorted(unproven),
         "storage_manifest": {"registered": registered, "manifest_sha256": manifest_sha, "commit": head_sha},
         "writer_budget": {k: v for k, v in writer_budget.items() if v is not None},
@@ -1215,6 +1218,7 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
             static: Mapping[str, Any], creds: Mapping[str, tuple[str, str]], manifest_path: Path,
             head_sha: str, ancestry: verifier.Ancestry) -> tuple[dict[str, Any], dict[str, Any]]:
     ledger = Ledger()
+    edge: Mapping[str, Any] = {}
     ctx.static = static or ctx.static
     try:
         observed, problems = check_identity(ctx, fetch)
@@ -1230,7 +1234,7 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
                 raise ProofError("operator/peer/viewer dev-login identities must be distinct")
             resolve_auto_fixtures(ctx)
             ledger.notes.extend(ctx.discovery_errors)
-            check_edge(ctx, ledger, fetch, raw, manifest_path)
+            edge = check_edge(ctx, ledger, fetch, raw, manifest_path)
             check_library(ctx, ledger)
             check_concurrent_tenants(ctx, ledger)
             check_plugin_status_lease(ctx, ledger)
@@ -1244,11 +1248,23 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
         finally:
             cleanup(ctx, ledger)
     budget = run_writer_budget(ctx, ledger) if not problems else {}
-    evidence = build_evidence(ledger, observed, static=static, writer_budget=budget,
-                              manifest_path=manifest_path, head_sha=head_sha,
-                              expected={"frontend_sha": ctx.expected_fe_sha, "backend_sha": ctx.expected_bff_sha,
-                                        **expected_identity(ctx)})
-    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path) if observed else {}
+    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path,
+                                expected=expected_pair(ctx)) if observed else {}
+    record = dict(observed)
+    for checks in (edge, live):  # every repeat read is held to the same identities; drift is kept as evidence
+        parity = checks.get("identity_parity") or {}
+        seen = parity.get("observed")
+        if not seen:
+            continue
+        drift = list(parity["problems"]) + [
+            f"{key} changed between reads: {observed.get(key)!r} -> {seen.get(key)!r}"
+            for key in ("pair_id", "profile") if seen.get(key) != observed.get(key)]
+        if drift:
+            record["identity_conflicts"] = [*record.get("identity_conflicts", []), *drift]
+            record["drift"] = [*record.get("drift", []), seen]
+            ledger.record(("delivery_truth.checks.complete",), False, "repeat observation: " + "; ".join(drift))
+    evidence = build_evidence(ledger, record, static=static, writer_budget=budget,
+                              manifest_path=manifest_path, head_sha=head_sha, expected=expected_pair(ctx))
     report = verifier.verify(evidence, observed, manifest_path=manifest_path, live=live, ancestry=ancestry) \
         if observed else {"overall_status": "failed", "problems": problems}
     return evidence, report

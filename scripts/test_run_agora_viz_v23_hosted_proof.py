@@ -342,7 +342,7 @@ def test_writer_budget_uses_quoted_remote_dir(monkeypatch):
 
 def test_check_edge_uses_supplied_manifest_path(tmp_path, monkeypatch):
     seen = []
-    monkeypatch.setattr(verifier, "live_checks", lambda fe, bff, f, r, m: seen.append(m) or {})
+    monkeypatch.setattr(verifier, "live_checks", lambda fe, bff, f, r, m, **_: seen.append(m) or {})
     mp = tmp_path / "manifest.json"
     runner.check_edge(make_ctx(FakeBff()), runner.Ledger(), fetch, raw, mp)
     assert seen == [mp]
@@ -1618,3 +1618,78 @@ def test_observed_provenance_is_preserved_and_not_backfilled_into_expectation():
                                head_sha="0" * 40, expected=EXP_PAIR)
     assert ev["observed_identity"]["pair_id"] == "pair-7" and ev["observed_identity"]["registry_release"] == observed["registry_release"]
     assert "pair_id" not in ev["exact_pair"]
+
+
+def _green_probes(monkeypatch):
+    """Every non-identity probe passes, so only the identity reads decide the verdict."""
+    def green(ctx, ledger, *_):
+        for key in runner.all_keys():
+            if key != "delivery_truth.checks.complete":
+                ledger.record([key], True, "green")
+    monkeypatch.setattr(runner, "run_source_checks", green)
+    for name in ("resolve_auto_fixtures", "check_library", "check_concurrent_tenants", "check_plugin_status_lease",
+                 "check_postgres", "run_fixture_probes", "run_pg_checks", "run_browser_checks", "cleanup"):
+        monkeypatch.setattr(runner, name, lambda *_: None)
+    monkeypatch.setattr(runner, "run_writer_budget", lambda ctx, ledger: {
+        "hosted_active_users": 3, "measured": {k: 0 for k in verifier.WRITER_CEILINGS}})
+
+
+def _run_main(tmp_path, monkeypatch, *, read=None, change=None):
+    """``runner.main`` where only the ``read``-th /deployment.json + /bff/version pair is altered by ``change``."""
+    for k, val in SECRETS.items():
+        monkeypatch.setenv(k, val)
+    _green_probes(monkeypatch)
+    static = tmp_path / "static.json"
+    static.write_text(json.dumps({
+        "expected_identity": EXPECTED_IDENTITY, "strategy_lenses": ["trend", "mean_reversion"],
+        "merged": {"pull_requests": [{"merged": True, "merge_commit": "e" * 40}]},
+        "retirement_ledger": {
+            **{row: {"disposition": "RETIRED_IN_SOURCE", "evidence_commit": "e" * 40, "owner_task": "T",
+                     "caller_trace": ["x"], "remaining_active_writers": 0} for row in verifier.RETIREMENT_ROWS},
+            **{row: {"disposition": "KEEP"} for row in verifier.KEEP_ROWS}}}))
+    reads: dict[str, int] = {}
+
+    def drifting(url):
+        reads[url] = reads.get(url, 0) + 1
+        doc = json.loads(json.dumps(DOCS[url]))
+        if reads[url] == read:
+            change(url, doc)
+        return doc
+
+    out = tmp_path / "evidence.json"
+    rc = runner.main(["--bff-base-url", BFF_URL, "--fe-base-url", FE_URL, "--expected-bff-sha", BE,
+                      "--expected-fe-sha", FE, "--static-evidence", str(static), "--output", str(out)],
+                     transport=FakeBff(), fetch=drifting, raw=raw, shell=None, browser=lambda u: [], ancestry=anc)
+    return rc, json.loads(out.read_text(encoding="utf-8"))
+
+
+def _fe(**fields):
+    return lambda url, doc: doc.update(fields) if url.endswith("deployment.json") else None
+
+
+def _both_bff(url, doc):
+    doc.update({"bffCommit" if url.endswith("deployment.json") else "source_commit_sha": "9" * 40})
+
+
+DRIFTS = {
+    "fe_sha": _fe(frontendSha="7" * 40), "registry": _fe(registryRelease="other"),
+    "plugin": _fe(pluginArtifacts=[{"plugin_id": "p1", "digest_sha256": "d" * 64}]),
+    "bff_sha": _both_bff, "pair_id": _fe(pairId="other"), "profile": _fe(profile="other"),
+}
+
+
+def test_main_stable_reads_pass(tmp_path, monkeypatch):
+    rc, evidence = _run_main(tmp_path, monkeypatch)
+    assert rc == 0, evidence
+    assert evidence["observed_identity"]["drift"] is None
+
+
+@pytest.mark.parametrize("read", [2, 3])
+@pytest.mark.parametrize("kind", sorted(DRIFTS))
+def test_main_fails_and_records_drift_on_repeat_reads(tmp_path, monkeypatch, read, kind):
+    rc, evidence = _run_main(tmp_path, monkeypatch, read=read, change=DRIFTS[kind])
+    assert rc == 1
+    assert len(evidence["observed_identity"]["drift"]) == 1
+    assert evidence["observed_identity"]["identity_conflicts"]
+    assert evidence["areas"]["delivery_truth"]["checks"]["complete"] is False
+    assert verifier.verify(evidence, evidence["observed_identity"], ancestry=anc)["delivery_states"]["accepted"] == "no"

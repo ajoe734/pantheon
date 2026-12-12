@@ -329,6 +329,16 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
         rep.fail("delivery_truth", "exact_pair.plugin_artifacts needs >=1 {plugin_id, digest_sha256}")
     for problem in identity_problems(pair, observed, ancestry):
         rep.fail("delivery_truth", problem)
+    record = evidence.get("observed_identity")
+    if not isinstance(record, Mapping):
+        rep.fail("delivery_truth", "evidence.observed_identity record missing")
+        return
+    for problem in identity_problems(pair, record, ancestry):
+        rep.fail("delivery_truth", f"recorded observation: {problem}")
+    for key in ("pair_id", "profile"):
+        if record.get(key) != observed.get(key):
+            rep.fail("delivery_truth", f"recorded observation {key} {record.get(key)!r} "
+                                       f"differs from served {observed.get(key)!r}")
 
 
 def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], area_failed: bool,
@@ -586,8 +596,11 @@ def check_live_lazy_bundle(fe: str, raw: RawFetch, html: str) -> list[str]:
 
 def live_checks(fe_url: str, bff_url: str, fetch: Fetch, raw: RawFetch,
                 manifest_path: Path = STORAGE_MANIFEST, *, manifest: Mapping[str, Any] | None = None,
-                version: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Read-only assertions executed against the live hosted origins on every run."""
+                version: Mapping[str, Any] | None = None,
+                expected: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Read-only assertions executed against the live hosted origins on every run.
+
+    With ``expected``, this read's identities are also held to it and returned as ``identity_parity.observed``."""
     fe, bff = fe_url.rstrip("/"), bff_url.rstrip("/")
     results: dict[str, list[str]] = {}
     manifest = manifest if manifest is not None else fetch(f"{fe}/deployment.json")
@@ -599,6 +612,10 @@ def live_checks(fe_url: str, bff_url: str, fetch: Fetch, raw: RawFetch,
             ident.append(f"{key} is not a 40-hex SHA")
     if manifest.get("bffCommit") != version.get("source_commit_sha"):
         ident.append("/deployment.json bffCommit != /bff/version source_commit_sha")
+    seen = None
+    if expected is not None:
+        seen = observe_deployment(fe, bff, fetch, manifest=manifest, version=version)
+        ident.extend(identity_problems(expected, seen, lambda *_: None))
     results["identity_parity"] = ident
     status, headers, body = raw(f"{fe}/")
     if status != 200:
@@ -620,7 +637,11 @@ def live_checks(fe_url: str, bff_url: str, fetch: Fetch, raw: RawFetch,
             manifest_path.read_bytes()).hexdigest(), "commit": "0" * 40}}, manifest_path)
         sm = rep.problems
     results["storage_manifest_library_writer"] = sm
-    return {name: {"status": "failed" if probs else "passed", "problems": probs} for name, probs in results.items()}
+    out: dict[str, Any] = {name: {"status": "failed" if probs else "passed", "problems": probs}
+                           for name, probs in results.items()}
+    if seen is not None:
+        out["identity_parity"]["observed"] = seen
+    return out
 
 
 # --------------------------------------------------------------------------- driver
