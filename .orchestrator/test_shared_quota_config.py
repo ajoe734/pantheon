@@ -378,7 +378,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
             state = json.loads(json.dumps(state))
         (event,) = supervisor.queue_events(state)
         self.assertEqual((event["target_agent"], event["task_generation"], event["reason"]),
-                         ("Codex", 4, supervisor.REASON_OWNED_IN_PROGRESS))
+                         ("codex", 4, supervisor.REASON_OWNED_IN_PROGRESS))
         self.assertNotIn("review_requeue_intent_id", event)
         state["queue"]["events"][event["event_id"]]["status"] = "completed"
         self._verify_changed_head_review(state, latest, source, push, original, audit)

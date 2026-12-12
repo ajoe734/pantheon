@@ -10922,6 +10922,7 @@ def _persist_task_reassignment_locked(
     expected_status: str | None = None,
     expected_generation: int | None = None,
     worker_recovery_receipt: Mapping[str, Any] | None = None,
+    expected_rejection: Mapping[str, Any] | None = None,
 ) -> bool:
     status = load_status(config)
     if status.get("status_activity_outbox") not in (None, {}, []):
@@ -10930,6 +10931,11 @@ def _persist_task_reassignment_locked(
     timestamp = utc_now()
     task = next((item for item in tasks if item.get("id") == task_id), None)
     if task is None or task.get("review_decision_intent") not in (None, {}, []):
+        return False
+
+    if expected_rejection is not None and (
+        task != expected_rejection or not _pending_source_rejection(status, task)
+    ):
         return False
 
     old_owner = str(task.get("owner") or "")
@@ -11177,6 +11183,7 @@ def persist_task_reassignment(
     expected_status: str | None = None,
     expected_generation: int | None = None,
     worker_recovery_receipt: Mapping[str, Any] | None = None,
+    expected_rejection: Mapping[str, Any] | None = None,
 ) -> bool:
     status_path = config_path(config, "status_file")
     with canonical_task_state_lock_file(
@@ -11200,6 +11207,7 @@ def persist_task_reassignment(
             expected_status=expected_status,
             expected_generation=expected_generation,
             worker_recovery_receipt=worker_recovery_receipt,
+            expected_rejection=expected_rejection,
         )
     if not applied:
         return False
@@ -11941,6 +11949,106 @@ def task_has_explicit_recovery_hold(
     return False
 
 
+def _source_owner_pair(
+    config: dict[str, Any], state: dict[str, Any], task: dict[str, Any],
+    candidate_owner: str, *, excluded_reviewers: set[str] | None = None,
+) -> tuple[str, str] | None:
+    """Defer reviewer health only, never configured capacity or independence."""
+    family = agent_family(candidate_owner)
+    if not family:
+        return None
+    configured = {
+        display_name_for(config, endpoint.endpoint_id)
+        for endpoint in _configured_delivery_endpoints(config)
+        if account_concurrency_limit(config, endpoint.endpoint_id)
+    }
+    return plan_task_assignment_pair(
+        config, task, state=state, owner_candidates=[candidate_owner],
+        allowed_reviewers=[
+            name for name in configured if agent_family(name) not in (None, family)
+        ],
+        excluded_reviewers=excluded_reviewers,
+        require_reviewer_ready=False,
+    )
+
+
+def _rejected_source_authors(
+    config: dict[str, Any], task: dict[str, Any],
+) -> set[str] | None:
+    """Prove every task author at the rejected head, including merge commits."""
+    bridge = task.get("github_review_bridge")
+    task_id = task["id"]
+    branch = worker_task_branch(config, task_id)
+    if (
+        not isinstance(bridge, Mapping)
+        or bridge.get("decision") != "reopen"
+        or bridge.get("actor") != task["reviewer"]
+        or bridge.get("head_branch") != branch
+        or not re.fullmatch(r"[0-9a-f]{40}", str(bridge.get("head_sha") or ""))
+    ):
+        return None
+    head = bridge["head_sha"]
+    try:
+        repository = validate_task_repository_scope(config, task)
+        source = worker_worktree_source_root(config, repository_id=repository)
+        base = worker_repository_base_ref(config, repository)
+        if base != f"origin/{bridge.get('base')}":
+            return None
+        local, _ = _git_resolve_commit(source, f"refs/heads/{branch}")
+        if local != head:
+            return None
+        history = subprocess.run(
+            ["git", "log", "-z", "--format=%B", f"{base}..{head}", "--"],
+            cwd=source, capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+    authors = set()
+    for body in history.split("\x00"):
+        if not body:
+            continue
+        trailers = _BRANCH_TRAILER_RE.findall(body)
+        agents = [value for key, value in trailers if key == "LLM-Agent"]
+        if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
+            return None
+        author = canonical_agent_name(config, agents[0])
+        if not agent_is_known(config, author):
+            return None
+        authors.add(author)
+    return authors if task["owner"] in authors else None
+
+
+def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    intent = task_review_requeue_intent(task)
+    recovery = task.get(WORKER_RECOVERY_TASK_KEY)
+    if (
+        not intent
+        or task.get("status") != "in_progress"
+        or intent["reopened_by"] != task["reviewer"]
+        or not re.fullmatch(r"review-requeue-[0-9a-f]{64}", str(intent["intent_id"]))
+        or not str(intent["reason"] or "").strip()
+        or not _parse_iso_utc(str(intent["reopened_at"]))
+        or task.get("execution_resources", []) != []
+        or "hosted" in (task.get("completion_tracks") or {})
+        or (recovery is not None and (
+            not isinstance(recovery, Mapping) or recovery.get("status") != "materialized"
+        ))
+        or any(task.get(key) is not None for key in (
+            "delivery_binding", "review_binding", "review_decision_intent",
+            "operator_acceptance", "integration_receipt", "finalize_intent",
+        ))
+    ):
+        return False
+    # command_reopen writes a pending handoff back to the unavailable owner.
+    # Only that exact transfer is part of the rejection, never another hold.
+    transfer = {
+        "task_id": task["id"], "from": task["reviewer"], "to": task["owner"],
+        "message": intent["reason"], "created_at": intent["reopened_at"], "status": "pending",
+    }
+    others = [h for h in status.get("handoffs", []) or [] if h != transfer]
+    return not task_has_explicit_recovery_hold({**status, "handoffs": others}, task)
+
+
 def reconcile_unavailable_assignments(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -12004,6 +12112,7 @@ def reconcile_unavailable_assignments(
         load_balance_watch.pop(stale_task_id, None)
         changed = True
     actions: list[dict[str, Any]] = []
+    reserved_endpoints: set[str] = set()
 
     for task in tasks:
         if len(actions) >= limit:
@@ -12155,6 +12264,46 @@ def reconcile_unavailable_assignments(
                 owner_candidates=candidates,
                 preferred_reviewers=[reviewer],
             )
+        # A rejected PR has no review authority left. Only after ordinary
+        # pairs fail may its rejecting reviewer take the implementation.
+        replacement = None
+        if (
+            pair is None and role == "owner"
+            and unavailable_reason.startswith(("terminal_quota:", "terminal_auth:"))
+            and task_id not in pending_agents_by_task
+            and not reviewer_is_explicit_human_gate(reviewer)
+            and _pending_source_rejection(status, task)
+            and reviewer in reassignment_candidate_order(
+                config, settings.get("owner_fallbacks", {}) or {}, roots=[owner], exclude={owner},
+            )
+            and agent_can_take_task(config, reviewer, task, state=state)
+        ):
+            authors = _rejected_source_authors(config, task)
+            if not authors:
+                continue
+            pair = _source_owner_pair(config, state, task, reviewer, excluded_reviewers=authors)
+            if not pair:
+                continue
+            # Model the same generation change as the reassignment CAS. Count
+            # earlier moves before the next dispatch pass reserves real slots.
+            candidate = dict(task, owner=pair[0], reviewer=pair[1], generation=task_generation(task) + 1)
+            candidate.pop(REVIEW_REQUEUE_INTENT_KEY)
+            accounts = queued_account_counts(config, state, queue_events(state), task_map)
+            for action in actions:
+                target = action[action["role"]]
+                account = agent_account_id(config, normalize_agent_id(target))
+                accounts[account] = accounts.get(account, 0) + 1
+            replacement = evaluate_task_delivery_admission(
+                config, state, candidate, reviewer, task_resolver_for_config(config, task_map),
+                active_task_ids=active_task_ids,
+                pending_task_ids=set(pending_agents_by_task) | {a["task_id"] for a in actions},
+                agent_loads=agent_loads,
+                active_account_loads=active_account_counts(config, state, active_statuses),
+                pending_account_loads=accounts,
+                provisional_reserved_endpoint_ids=reserved_endpoints,
+            )
+            if not replacement.eligible:
+                continue
         if pair is None:
             continue
         new_owner, new_reviewer = pair
@@ -12215,9 +12364,12 @@ def reconcile_unavailable_assignments(
             expected_reviewer=reviewer,
             expected_status=str(task.get("status") or ""),
             expected_generation=task_generation(task),
+            expected_rejection=task if replacement else None,
         ):
             continue
         load_balance_watch.pop(task_id, None)
+        if replacement and replacement.endpoint_id:
+            reserved_endpoints.add(replacement.endpoint_id)
         task["owner"] = new_owner
         task["reviewer"] = new_reviewer
         agent_loads.setdefault(new_owner, []).append(1)
@@ -14292,23 +14444,8 @@ def worker_recovery_assignment_pair(
         and not task_has_explicit_recovery_hold(status, task)
         and assignment_terminal_unavailability(config, state, owner)
     ):
-        # Defer live health only. Intersect the planner's usual reviewer
-        # graph with configured lanes that have a usable account and endpoint.
-        configured = set()
-        for endpoint in _configured_delivery_endpoints(config):
-            if account_concurrency_limit(config, endpoint.endpoint_id):
-                configured.add(display_name_for(config, endpoint.endpoint_id))
         for candidate_owner in owner_candidates:
-            family = agent_family(candidate_owner)
-            if not family:
-                continue
-            pair = plan_task_assignment_pair(
-                config, task, state=state, owner_candidates=[candidate_owner],
-                allowed_reviewers=[
-                    name for name in configured if agent_family(name) not in (None, family)
-                ],
-                require_reviewer_ready=False,
-            )
+            pair = _source_owner_pair(config, state, task, candidate_owner)
             if pair and _worker_recovery_candidate_has_capacity(
                 config, state, status, task,
                 owner=pair[0], reviewer=pair[1], target_agent=pair[0],
