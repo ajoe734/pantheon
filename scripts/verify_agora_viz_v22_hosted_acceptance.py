@@ -204,6 +204,8 @@ def plugin_identities(raw: Any, conflicts: list[str] | None = None) -> list[dict
     Disagreeing spellings of one field and blank or non-string IDs are appended to ``conflicts``."""
     conflicts = [] if conflicts is None else conflicts
     rows: list[dict[str, Any]] = []
+    if raw is not None and not isinstance(raw, list):
+        conflicts.append("published plugin artifact list is not a list")
     for p in raw if isinstance(raw, list) else []:
         m = p if isinstance(p, Mapping) else {}
         rows.append({"plugin_id": one_claim(conflicts, "plugin_id/pluginId", m.get("plugin_id"), m.get("pluginId")),

@@ -575,3 +575,10 @@ def test_cli_agreeing_area_plugin_aliases_are_the_positive_control(tmp_path, cap
     evidence["areas"]["plugin_runtime"]["exact_pair"]["plugin_artifacts"] = AGREEING_CLAIMS["pluginArtifacts"]
     assert _cli(tmp_path, evidence) == 0
     assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
+
+
+@pytest.mark.parametrize("malformed", [{"plugin_id": "other"}, "other", 0])
+def test_cli_non_list_served_plugin_list_is_not_silently_dropped(tmp_path, capsys, malformed):
+    assert _cli(tmp_path, good(), _fetch_with(bff={"plugin_artifacts": malformed})) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no" and any("not a list" in m for m in out["problems"])
