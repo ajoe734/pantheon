@@ -4927,3 +4927,26 @@ def test_revision_replaces_initial_citations_and_keeps_counts():
     assert use["read_action_evidence_segment_ok"] == 2
     assert use["tool_call_by_target"] == {segment: 1}
     assert use["cited_tools"] == [segment] and use["cited_native_targets"] == []
+
+
+def test_20261211_six_refused_native_calls_produce_no_success_or_verdict(system):
+    from acceptance.persona_day import evaluate_persona_day
+
+    controller, state, owner, _ = system
+    state["answer"] = {"proposals": []}
+    state["record_override"] = lambda rec: {
+        **rec, "profile_revision": "persona-tool-profile-v3:ae7b25e09afd",
+        "calls": [{"id": i, "tool": "tool_call", "outcome": "refused", "reason": "tool_call_target_required",
+                   "measurement": {"outcome_category": "refused", "work_ref": f"work:{i}"}}
+                  for i in range(172, 178)]}
+    now = datetime(2026, 12, 11, 11, 5, tzinfo=timezone.utc)
+    job = {**run(1), "runAtMs": int(now.replace(hour=10, minute=4, second=35).timestamp() * 1000)}
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", job)
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == "tool_record_unavailable:no_proposal_submitted"
+    assert cycle["tool_use"]["tool_call_by_target"] == {}
+    assert cycle["tool_use"]["tool_measurements_summary"]["outcome_counts"] == {"refused": 6}
+    day = evaluate_persona_day(persona["persona_id"], lifecycle_state="paper_owner", cron_jobs=None,
+                               packets=[packet], now=now)
+    assert day["capability_status"] == "cycle_not_run" and day["capabilities"] == {}

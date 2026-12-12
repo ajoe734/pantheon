@@ -931,7 +931,8 @@ _PANEL_ACTOR_ROLES = ("consultation_session",)
 AUTHORIZATION_TTL_SECONDS = 600.0
 MAX_AUTHORIZATIONS = 2000
 
-# Registered runs and per-run tool call records: ~3-10 runs/day at hosted scale, <=44 calls/run.
+# Registered runs and per-run tool call records: ~3-10 runs/day at hosted scale.
+# Native audit rows add at most 32/run independently of the executed-tool budgets.
 # Expired runs (and their calls) are deleted on registration, session lookup, and run-record readback;
 # hard row caps atomically evict whole oldest runs (never deleting individual calls from a still-live
 # run) and refuse fail-closed when active runs fill MAX_CALLS.
@@ -1377,14 +1378,15 @@ def _child_use(calls: Sequence[sqlite3.Row]) -> Dict[str, int]:
     for row in calls:
         if row["tool"] == _CHILD_DELEGATION_MARKER and row["outcome"] == "delegated":
             event = json.loads(row["proposal"])
-            # Native reservations are rebound in place only on subagent_spawned.
-            if event.get("spawn_correlated") is True:
+            # Direct delegations carry the actual child id. Native reservations
+            # start with spawn_correlated=False and are rebound on subagent_spawned.
+            if event.get("spawn_correlated", True) is True:
                 spawned.add(event["child_run_id"])
         elif row["tool"] == _CHILD_ANNOUNCE_MARKER and row["outcome"] == "announced":
             event = json.loads(row["proposal"])
-            if event.get("late"):
-                continue
             child_id = event["child_run_id"]
+            if event.get("late") or child_id not in spawned:
+                continue
             announced.add(child_id)
             if event.get("outcome_status") == "completed":
                 completed.add(child_id)
@@ -4907,8 +4909,6 @@ class PersonaToolBroker:
                 or is_research_backtest_granted
                 or is_pricing_analytics_granted
             )
-            # Profile refusals (especially research_readonly) also belong to the registered session.
-            run = self._store.find_for_session(persona_id, session_key, self._clock())
             if (
                 tool not in PERSONA_BROKERED_TOOLS
                 and not is_action_evidence_tool
@@ -4919,9 +4919,16 @@ class PersonaToolBroker:
                 and not is_research_backtest_granted
                 and not is_pricing_analytics_granted
             ) or not self._profile_allows(agent["profile"], tool):
+                # Restricted profiles reject these at the profile gate before purpose checks.
+                # Keep unknown tool names out of the store and never bind a run on a denial.
+                if authorize_only and tool in (*NATIVE_TOOL_SEARCH_TOOLS, "sessions_spawn", PERSONA_PROPOSAL_TOOL):
+                    denied_run = self._store.find_for_session(persona_id, session_key, self._clock())
+                    if denied_run and denied_run["purpose"] in {PURPOSE_PANEL_INTERPRETATION, PURPOSE_RESEARCH_READONLY}:
+                        run = denied_run
                 raise BrokerRefusal(403, "tool_outside_profile")
             if tool in agent_tool_grants and not is_allowed_grant_tool(tool):
                 raise BrokerRefusal(403, "tool_outside_profile")
+            run = self._store.find_for_session(persona_id, session_key, self._clock())
             if run is None:
                 raise BrokerRefusal(403, "run_not_registered")
             if not self._store.bind_run_id(run["run_ref"], run_id):

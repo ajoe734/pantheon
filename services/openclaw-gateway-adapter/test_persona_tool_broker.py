@@ -176,9 +176,10 @@ def test_unregistered_agent_is_refused_before_memory(env):
 
 def test_tool_outside_the_profile_and_denied_tool_are_refused(env):
     broker, registry, memory = env
-    register(broker)
+    ref = register(broker)
     assert call(broker, "exec", {"cmd": "ls"}).body["reason"] == "tool_outside_profile"
     assert call(broker, "persona_reflect", {"query": "q"}).body["reason"] == "tool_outside_profile"
+    assert broker.run_record(ref)["calls"] == []
     # deny-first: a tool that is both allowed and denied is refused
     registry.agents[ALPHA]["tools"]["deny"].append("persona_memory_recall")
     # a profile that no longer matches the governed persona profile is not a persona agent at all
