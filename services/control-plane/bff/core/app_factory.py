@@ -2035,8 +2035,7 @@ def assert_main_reexport_parity(
 
 # ---- Default governed Factor owner callbacks (fail-closed, no synthetic fallback) ----
 # rule lookup -> Registry owner /api/registry/entries/{id} (alpha_template metadata) as the caller;
-# entitlement -> governed factor_rule feature catalogue; dataset reader -> source-ingest owner
-# snapshots/latest, returned only when the payload carries a complete dated PIT dataset.
+# entitlement -> verified login and current issuer grants; dataset -> dated Source daily bars.
 from typing import Any as _Any, Callable as _Callable, Dict as _Dict, Optional as _Optional
 from urllib.parse import urlencode as _urlencode
 
@@ -2057,7 +2056,8 @@ def make_default_factor_rule_lookup(
         if not isinstance(entry, dict) or not entry:
             return None
         tpl = (entry.get("metadata") or {}).get("alpha_template")
-        if not isinstance(tpl, dict) or "expression" not in tpl:
+        if (not isinstance(tpl, dict) or "expression" not in tpl
+                or not isinstance(tpl.get("inputs"), list) or not tpl["inputs"]):
             return None
         version = entry.get("version")
         if not isinstance(version, str) or not version.strip():
@@ -2065,69 +2065,127 @@ def make_default_factor_rule_lookup(
         return {
             "rule_version": version,
             "expression": tpl["expression"],
+            "inputs": tpl["inputs"],
             "parameters": dict(tpl.get("parameters") or {}),
         }
 
     return lookup
 
 
-def make_default_factor_entitlement(
-    governed_datasets: _Optional[_Callable[[], _Any]] = None,
-) -> tuple[_Callable[..., _Any], _Callable[..., _Any]]:
-    def _datasets() -> frozenset:
-        if governed_datasets is not None:
-            return frozenset(governed_datasets())
-        from services.registry import factor_rule as fr
-        return frozenset(d.dataset for d in fr.list_feature_definitions())
+# The built-in Registry AlphaTemplates name the daily OHLCV projection
+# tw_price_volume. A saved rule must match the requested catalogue id exactly.
+_DAILY_FACTOR_DATASETS = ("tw_price_daily", "tw_price_volume")
+
+
+def make_default_factor_entitlement() -> tuple[_Callable[..., _Any], _Callable[..., _Any]]:
+    from ..agora.trading_data.factor_providers import factor_identity
+    from ..agora.trading_room.library_entitlement import claimed_data_sources
+    from ..auth.policy import dev_login_forbidden_environment, dev_login_identity_registry
 
     def check(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
-        if not tenant_id or not user_id or dataset_ref not in _datasets():
+        identity = factor_identity.get()
+        if (dataset_ref not in _DAILY_FACTOR_DATASETS or not tenant_id or not user_id
+                or getattr(identity, "token_kind", None) not in ("jwt", "cookie")):
             return False
-        return {"entitled": True, "scope": "governed_feature_catalogue:v1"}
+        claims = identity.claims
+        # A signed token alone cannot tell us whether the issuer has withdrawn
+        # the grant. Only dev-login currently exposes its live source grants.
+        if (claims.get("token_use") != "pantheon-bff-dev-login" or dev_login_forbidden_environment()
+                or not claims.get("jti") or claims.get("sub") != user_id or claims.get("tenant_id") != tenant_id):
+            return False
+        profile = dev_login_identity_registry().get(claims.get("identity"))
+        if (not profile or profile["subject"] != user_id or profile["tenant_id"] != tenant_id
+                or profile["client_id"] != claims.get("client_id")):
+            return False
+        issued = claimed_data_sources(identity)
+        current = profile["data_sources"]
+        required = {"agora.factor.series", "market.ohlcv"}
+        if not required.issubset(issued) or not required.issubset(current):
+            return False
+        # The existing scope hash versions the actual grant contents, including
+        # changes under an already-issued token. Never hash profile credentials.
+        return {"entitled": True, "issued": sorted(issued), "current": current,
+                "issuer": claims.get("iss"), "client": profile["client_id"], "issuance": claims["jti"]}
 
     def scope(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
-        import hashlib
-        fields = sorted(
-            f"{d.dataset}.{d.field}:{d.min_availability_lag}"
-            for d in __import__("services.registry.factor_rule", fromlist=["x"]).list_feature_definitions()
-            if d.dataset == dataset_ref
-        ) if governed_datasets is None else []
-        return {"catalogue_digest": hashlib.sha256("|".join(fields).encode()).hexdigest()}
+        from services.registry import factor_rule as fr
+        return [(d.field, d.min_availability_lag, d.availability_lag_unit)
+                for d in fr.list_feature_definitions() if d.dataset == dataset_ref]
 
     return check, scope
-
-
-_REQUIRED_KEYS = ("timestamps", "inputs", "dataset_version", "unit", "adjustment")
 
 
 def make_default_factor_dataset_reader(
     fetch_json: _Optional[_Callable[[str], _Any]] = None,
 ) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+    from urllib.error import HTTPError
+    from services.registry import factor_rule as fr
+
     def reader(*, tenant_id: str, user_id: str, dataset_ref: str, instrument: str,
-               frequency: str, limit: int = 504, **_kw: _Any) -> _Optional[_Dict[str, _Any]]:
-        if not tenant_id or not user_id or not instrument:
+               frequency: str, start: str, end: str, cutoff: str, warmup_bars: int,
+               limit: int, rule_inputs: _Any = None) -> _Optional[_Dict[str, _Any]]:
+        if (not tenant_id or not user_id or not instrument.strip() or len(instrument) > 64
+                or dataset_ref not in _DAILY_FACTOR_DATASETS or frequency != "1d"):
             return None
-        if fetch_json is not None:
-            fetch = fetch_json
-        else:
-            orr = _owner_reads()
-            auth = orr.authorization.get()
-            if not auth:
+        # The existing Source window bound includes history. Reject overflow
+        # instead of returning a truncated window as a complete result.
+        query = {"dataset_ref": dataset_ref, "symbol": instrument, "frequency": frequency,
+                 "start": start, "end": end, "cutoff": cutoff, "warmup_bars": warmup_bars,
+                 "limit": min(limit, 504)}
+        if not 0 <= warmup_bars < query["limit"]:
+            return {"unavailable_reason": "WINDOW_TOO_LARGE"}
+        if not rule_inputs:
+            return {"unavailable_reason": "PIT_METADATA_REQUIRED"}
+        policies = {}
+        for item in rule_inputs:
+            name, field, lag = item["name"], item["field"], item["availability_lag_days"]
+            definition = fr.get_feature_definition(dataset_ref, field)
+            if (item["dataset"] != dataset_ref or field not in ("open", "high", "low", "close", "volume")
+                    or definition is None or name in policies):
                 return None
-            base = orr.get_base_url("PANTHEON_SOURCE_INGEST_API_URL", "PANTHEON_SOURCE_INGEST_URL")
-            token = auth.removeprefix("Bearer ")
-
-            def fetch(path: str) -> _Any:
-                return orr.http_request_json(base + path, auth_token=token, tenant_id=tenant_id)
-
-        qs = _urlencode({"symbol": instrument, "frequency": frequency,
-                        "min_closes": max(1, min(int(limit), 504))})
-        body = fetch(f"/api/source-ingest/snapshots/latest?{qs}")
-        # Only an owner payload that already carries a complete dated PIT dataset is usable;
-        # bare closes (no per-bar timestamps/PIT policy) are never reconstructed or guessed.
-        ds = body.get("factor_dataset") if isinstance(body, dict) else None
-        if not isinstance(ds, dict) or any(not ds.get(k) for k in _REQUIRED_KEYS):
+            if type(lag) is not int or lag < definition.min_availability_lag_days:
+                return {"unavailable_reason": "PIT_VIOLATION"}
+            policies[name] = {"dataset": dataset_ref, "field": field, "availability_lag_days": lag}
+        path = "/api/source-ingest/history/daily-bars?" + _urlencode(query)
+        try:
+            if fetch_json is not None:
+                body = fetch_json(path)
+            else:
+                orr = _owner_reads()
+                auth = orr.authorization.get()
+                if not auth:
+                    return None
+                base = orr.get_base_url("PANTHEON_SOURCE_INGEST_API_URL", "PANTHEON_SOURCE_INGEST_URL")
+                body = orr.http_request_json(base + path, auth_token=auth.removeprefix("Bearer "),
+                                             tenant_id=tenant_id, timeout=2.0)
+        except HTTPError as exc:
+            if exc.code in (401, 403):
+                raise PermissionError(dataset_ref) from exc
+            if exc.code == 422:
+                return {"unavailable_reason": "WINDOW_TOO_LARGE"}
+            raise
+        if (not isinstance(body, dict) or body.get("schema_version") != "daily_bars.window.v1"
+                or body.get("query") != query):
             return None
-        return ds
+        if body.get("reason") == "pit_metadata_required":
+            return {"unavailable_reason": "PIT_METADATA_REQUIRED"}
+        if body.get("reason") == "history_insufficient":
+            return {"unavailable_reason": "INSUFFICIENT_HISTORY"}
+        bars = body.get("bars")
+        if body.get("reason") or not isinstance(bars, list) or len(bars) > query["limit"]:
+            return None
+        if not bars:
+            return {"unavailable_reason": "DATA_MISSING"}
+        keys = ("dataset_version", "calendar_id", "calendar_version", "pit_policy_version", "unit", "adjustment")
+        if any(not isinstance(body.get(k), str) or not body[k].strip() for k in keys):
+            return None
+        return {
+            **{k: body[k] for k in keys},
+            "timestamps": [bar["event_time"] for bar in bars],
+            "available_at": [bar["available_time"] for bar in bars],
+            "inputs": {name: [bar[policy["field"]] for bar in bars] for name, policy in policies.items()},
+            "input_lags": policies,
+            "as_of": cutoff,
+        }
 
     return reader

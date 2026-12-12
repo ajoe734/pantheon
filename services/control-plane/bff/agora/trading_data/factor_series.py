@@ -45,7 +45,7 @@ from .factor_executor import (
     CancellationToken,
     FactorExecutionProfile,
 )
-from .factor_providers import EntitlementCheck, compute_entitlement_scope_hash
+from .factor_providers import EntitlementCheck, GovernedFactorDatasetProvider, compute_entitlement_scope_hash
 from .models import (
     WidgetDataQueryRequest,
     WidgetDataQueryResponse,
@@ -73,6 +73,7 @@ _KNOWN_ERROR_CODES = frozenset({
     "RULE_DIGEST_MISMATCH",
     "DATASET_NOT_ENTITLED",
     "DATASET_UNAVAILABLE",
+    "DATA_MISSING",
     "WINDOW_TOO_LARGE",
     "INVALID_RULE",
     "INVALID_REQUEST",
@@ -141,6 +142,8 @@ def _canonical_query_json(
     *,
     rule_ref: str,
     rule_digest: str,
+    rule_version: str,
+    rule_inputs: Any,
     evaluator_semantics_version: str,
     dataset_ref: str,
     instrument: str,
@@ -153,6 +156,8 @@ def _canonical_query_json(
         {
             "rule_ref": rule_ref,
             "rule_digest": rule_digest,
+            "rule_version": rule_version,
+            "rule_inputs": rule_inputs,
             "evaluator_semantics_version": evaluator_semantics_version,
             "dataset_ref": dataset_ref,
             "instrument": instrument,
@@ -196,6 +201,7 @@ class FactorDatasetProvider(Protocol):
         cutoff: str,
         warmup_bars: int,
         limit: int,
+        rule_inputs: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Return governed dataset payload with ``dataset_version``, ``unit``, ``adjustment``,
         ``calendar_id``, ``calendar_version``, ``pit_policy_version``, ``timestamps``,
@@ -587,6 +593,11 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         if ent_status in ("busy", "cancelled"):
             return self._unavailable(now, cutoff, "COMPUTE_BUSY")
         assert entitlement_scope_hash is not None
+        # Bind both reads to the grant used for the cache key, including
+        # across Registry I/O. An independent checker has its own hash format.
+        scope_guard = {}
+        if self._entitlement_check is None and isinstance(self._datasets, GovernedFactorDatasetProvider):
+            scope_guard["expected_scope_hash"] = entitlement_scope_hash
 
         # Resolve rule + verify digest before cache lookup (revoked/changed rules never hit cache)
         rule_st, rule = self._executor.run_provider_call(
@@ -622,9 +633,13 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         except fr.FactorRuleValidationError:
             return self._unavailable(now, cutoff, R.INVALID_RULE)
 
+        if "inputs" in rule and len(rule["inputs"]) > self._executor.profile.max_features:
+            return self._unavailable(now, cutoff, "COMPUTE_BUDGET_EXCEEDED")
         canonical_query = _canonical_query_json(
             rule_ref=p.rule_ref,
             rule_digest=digest,
+            rule_version=rule_version,
+            rule_inputs=rule.get("inputs"),
             evaluator_semantics_version=semantics_version,
             dataset_ref=p.dataset_ref,
             instrument=p.instrument,
@@ -647,6 +662,7 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
                         instrument=p.instrument,
                         frequency=p.frequency,
                         cutoff=cut_z,
+                        **scope_guard,
                     ),
                     deadline_seconds=_remaining_provider(),
                     cancel_token=cancel_token,
@@ -694,6 +710,8 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cut_z,
                 warmup_bars=warmup_bars,
                 limit=self._max_points + warmup_bars + 1,
+                **scope_guard,
+                **({"rule_inputs": rule["inputs"]} if "inputs" in rule else {}),
             ),
             deadline_seconds=_remaining_provider(),
             cancel_token=cancel_token,
@@ -705,6 +723,8 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
             return self._unavailable(now, cutoff, "COMPUTE_DEADLINE_EXCEEDED")
         if ds_st in ("busy", "cancelled"):
             return self._unavailable(now, cutoff, "COMPUTE_BUSY")
+        if ds_st == "ok" and isinstance(ds, Mapping) and ds.get("unavailable_reason"):
+            return self._unavailable(now, cutoff, ds["unavailable_reason"])
         if ds_st != "ok" or not isinstance(ds, Mapping) or not ds.get("timestamps"):
             return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
 

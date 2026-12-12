@@ -406,30 +406,35 @@ def test_app_factory_defaults_are_real_governed_fail_closed_callbacks():
     import pytest
     with pytest.raises(Exception):
         kw["factor_rule_lookup"](tenant_id="t", user_id="u", rule_ref="r")
-    assert kw["factor_dataset_reader"](tenant_id="t", user_id="u", dataset_ref="tw_price_1d",
-                                       instrument="2330", frequency="1d") is None
+    assert kw["factor_dataset_reader"](tenant_id="t", user_id="u", dataset_ref="tw_price_daily",
+                                       rule_inputs=[{"name": "close", "dataset": "tw_price_daily", "field": "close",
+                                                     "availability_lag_days": 0}],
+                                       instrument="2330", frequency="1d", start=NOW, end=NOW,
+                                       cutoff=NOW, warmup_bars=0, limit=1) is None
     assert kw["factor_entitlement_check"](tenant_id="t", user_id="u", dataset_ref="not-governed") is False
     assert kw["factor_entitlement_check"](tenant_id="", user_id="u", dataset_ref="tw_price_1d") is False
 
 
 def test_default_rule_lookup_maps_registry_alpha_template_entry():
     from ...core.app_factory import make_default_factor_rule_lookup as mk
+    inputs = [{"name": "close", "field": "close", "dataset": "tw_price_daily", "availability_lag_days": 0}]
     entry = {"registry_id": "r1", "version": "1.0.0",
-             "metadata": {"alpha_template": {"expression": {"op": "x"}, "parameters": {"n": 3}}}}
+             "metadata": {"alpha_template": {"inputs": inputs, "expression": {"op": "x"}, "parameters": {"n": 3}}}}
     look = mk(lambda rid, tid: entry if rid == "r1" else {})
     assert look(tenant_id="t", user_id="u", rule_ref="r1") == {
-        "rule_version": "1.0.0", "expression": {"op": "x"}, "parameters": {"n": 3}}
+        "rule_version": "1.0.0", "inputs": inputs, "expression": {"op": "x"}, "parameters": {"n": 3}}
     assert look(tenant_id="t", user_id="u", rule_ref="nope") is None
 
 
 def test_default_dataset_reader_never_synthesises_from_bare_closes():
     from ...core.app_factory import make_default_factor_dataset_reader as mk
-    r = mk(lambda path: {"symbol": "2330", "closes": [1.0, 2.0, 3.0]})
-    assert r(tenant_id="t", user_id="u", dataset_ref="d", instrument="2330", frequency="1d") is None
-    full = {"timestamps": ["2026-11-02T00:00:00Z"], "inputs": {"close": [1.0]},
-            "dataset_version": "v", "unit": "price", "adjustment": "none"}
-    r2 = mk(lambda path: {"factor_dataset": full})
-    assert r2(tenant_id="t", user_id="u", dataset_ref="d", instrument="2330", frequency="1d") == full
+    query = dict(tenant_id="t", user_id="u", dataset_ref="tw_price_daily", instrument="2330",
+                 frequency="1d", start="2026-11-02T00:00:00Z", end=NOW, cutoff=NOW, warmup_bars=0, limit=1,
+                 rule_inputs=[{"name": "close", "field": "close", "dataset": "tw_price_daily",
+                               "availability_lag_days": 0}])
+    assert mk(lambda path: {"symbol": "2330", "closes": [1.0, 2.0]})(**query) is None
+    assert mk(lambda path: {"factor_dataset": {"timestamps": [NOW]}})(**query) is None
+    assert mk(lambda path: {"schema_version": "daily_bars.window.v1", "query": {}, "bars": []})(**query) is None
 
 
 # ---- Data V2 agora.factor.series HTTP (Factor F1-F4) ----
@@ -503,3 +508,185 @@ def test_data_v2_factor_preserves_omitted_cutoff_for_cache_bypass(monkeypatch):
     _post(c, _factor_body(case, cutoff=None))
     _post(c, _factor_body(case, cutoff="2026-11-12T00:00:00+00:00"))
     assert seen == [None, "2026-11-12T00:00:00+00:00"]
+
+
+def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
+    """Dev-login JWT -> real Data V2 wiring -> Source router -> stored daily partitions."""
+    from datetime import datetime
+    from urllib.parse import urlsplit
+    from urllib.error import HTTPError
+    from services.control_plane.bff.auth import policy, test_policy
+    from services.control_plane.bff.core import owner_reads
+    from services.control_plane.bff.agora import router as agora
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.tests.test_snapshot_min_closes_window import (
+        LatestMarketSnapshot, _point, client, rows_for,
+    )
+
+    test_policy._configure_dev_login_identities(monkeypatch)
+    for name in ("JWT_SECRET", "JWT_ISSUER", "JWT_AUDIENCE"):
+        monkeypatch.setenv("PANTHEON_RUNTIME_" + name, getattr(test_policy, "TEST_" + name))
+    monkeypatch.setenv("PANTHEON_BFF_TENANT_ID", "tenant-a")
+    monkeypatch.setenv("PANTHEON_SOURCE_INGEST_API_URL", "http://source.test")
+    monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", "http://registry.test")
+    login = TestClient(test_policy._build_standalone_app(
+        test_policy.SessionLifecycleStore(str(tmp_path / "sessions.json"))))
+
+    def headers(name):
+        token = test_policy._dev_login(login, name).json()["access_token"]
+        return {"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-a"}
+
+    operator = headers("operator_a")
+    symbol = "1000.TWSE"
+    store = DailyBarsStore(tmp_path)
+    dates = [f"2026-11-0{i}" for i in range(2, 7)]
+    for i, day in enumerate(dates):
+        rows = rows_for(1, day, i)
+        # Wednesday's close was first available on Thursday.
+        publication = dates[3] if i == 2 else day
+        rows[0]["available_time"] = datetime.fromisoformat(publication + "T05:30:00+00:00")
+        store.write_day(day, rows, ingest_run_id="run-" + day)
+    snapshot = LatestMarketSnapshot(symbol=symbol, observed_at="2026-11-06T07:00:00Z",
+                                    points=tuple(_point(d, 10.5 + i) for i, d in enumerate(dates)))
+    source, runtime = client(tmp_path, {symbol: snapshot})
+    from services.registry.alpha_template import load_library_templates, validate_alpha_template
+    template = next(t for t in load_library_templates() if t["template_id"] == "qlib_alpha158:MA5")
+    case = _case()
+    template = validate_alpha_template(dict(template, template_id="local:MEAN3", name="Local mean",
+                                            expression=case["expression"], parameters=case["parameters"]))
+    reads = []
+
+    def local_http(url, *, auth_token, tenant_id, timeout=None):
+        target = urlsplit(url)
+        if target.hostname == "registry.test" and target.path == "/api/registry/entries/r1":
+            return {"entry": {"registry_id": "r1", "version": "1.0.0", "metadata": {
+                "alpha_template": template}}}
+        assert target.hostname == "source.test"
+        response = source.get(target.path + "?" + target.query, headers={
+            "Authorization": "Bearer " + auth_token, "X-Tenant-Id": tenant_id})
+        reads.append((target.path, dict(response.request.url.params), response.json()))
+        if response.status_code != 200:
+            raise HTTPError(url, response.status_code, "source", {}, None)
+        return response.json()
+
+    monkeypatch.setattr(owner_reads, "http_request_json", local_http)
+    app = FastAPI()
+    app.add_middleware(owner_reads.OwnerReadContextMiddleware)
+    from services.control_plane.bff.agora.trading_data.factor_series import FactorSeriesWidgetAdapter
+    adapters = []
+    original_query = FactorSeriesWidgetAdapter.query
+
+    def observe(adapter, *args, **kw):
+        adapters.append(adapter)
+        return original_query(adapter, *args, **kw)
+
+    monkeypatch.setattr(FactorSeriesWidgetAdapter, "query", observe)
+    kwargs = _capture_agora_router_kwargs()
+    kwargs.update(extract_identity=policy.extract_identity_jwt, require_read_role=policy.require_read_role,
+                  bff_error=policy.bff_error, utc_now=lambda: NOW)
+    app.include_router(agora.create_agora_router(**kwargs))
+    bff = TestClient(app)
+    window = {"start": "2026-11-04T05:30:00Z", "end": "2026-11-06T00:00:00Z"}
+    body = _factor_body(case, cutoff="2026-11-06T01:00:00Z", window=window,
+                        dataset_ref="tw_price_volume", instrument=symbol)
+
+    def query(headers=operator, request=body):
+        response = bff.post(URL, headers=headers, json=request)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    first = query()
+    assert first["status"] == "ok", (first, reads)
+    assert first["data"]["points"] == [
+        {"timestamp": "2026-11-04T05:30:00Z", "value": None, "validity_reason": "not_yet_available"},
+        {"timestamp": "2026-11-05T05:30:00Z", "value": 12.5, "validity_reason": None},
+    ]
+
+    path, params, payload = reads[0]
+    assert path == "/api/source-ingest/history/daily-bars"
+    assert params == {"dataset_ref": "tw_price_volume", "symbol": symbol, "frequency": "1d",
+                      **window, "cutoff": body["cutoff"], "warmup_bars": "2", "limit": "504"}
+    assert [b["event_time"][:10] for b in payload["bars"]] == dates[:4]
+    assert first["data"]["dataset_version"] == payload["dataset_version"]
+    assert first["data"]["calendar_version"] == payload["calendar_version"]
+    assert first["data"]["pit_policy_version"] == payload["pit_policy_version"]
+    assert first["cutoff"] == body["cutoff"]
+    adapter = adapters[0]
+    assert query() == first
+    assert adapter.cache_stats()["hits"] == 1
+    viewer = headers("viewer")
+    assert query(viewer)["status"] == "denied"
+    assert source.get(path, params=params, headers=viewer).status_code == 403
+    assert source.get(path, params={**params, "limit": 505}, headers=operator).status_code == 422
+    assert source.get(path, params={**params, "frequency": "1m"}, headers=operator).status_code == 422
+    assert bff.post(URL, headers={**operator, "X-Tenant-Id": "tenant-b"}, json=body).status_code == 403
+    assert len(reads) == 2
+
+    # The exact same signed JWT remains valid. Change the current issuer grant
+    # without losing the required sources, then revoke one while both keys are warm.
+    override = "PANTHEON_BFF_DEV_LOGIN_OPERATOR_A_DATA_SOURCES"
+    monkeypatch.setenv(override, "agora.factor.series,market.ohlcv")
+    revised = query()
+    assert revised["data"] == first["data"]
+    assert revised["lineage"] != first["lineage"]
+    assert adapter.cache_stats()["hits"] == 1 and adapter.cache_stats()["entries"] == 2
+    monkeypatch.setenv(override, "agora.factor.series")
+    denied = query()
+    assert denied["status"] == "denied" and denied["unavailable_reason"] == "DATASET_NOT_ENTITLED"
+    assert not denied["data"] and adapter.cache_stats()["entries"] == 0
+    assert adapter.cache_stats()["purges"] == 2 and len(reads) == 3
+    monkeypatch.setenv(override, "market.ohlcv")
+    assert query()["status"] == "denied"
+    without_factor = headers("operator_a")
+    monkeypatch.delenv(override)
+    assert query(without_factor)["status"] == "denied"
+    assert query()["status"] == "ok"
+
+    # The rule digest covers AST and parameters only. A stricter saved input
+    # lag must invalidate the warm result even under that same digest.
+    template["inputs"][0]["availability_lag_days"] = 1
+    delayed = query()
+    assert [p["validity_reason"] for p in delayed["data"]["points"]] == ["not_yet_available"] * 2
+    assert delayed["lineage"] != first["lineage"]
+    template["inputs"][0]["availability_lag_days"] = 0
+    mismatched = query(request={**body, "query": {**body["query"], "dataset_ref": "tw_price_daily"}})
+    assert mismatched["unavailable_reason"] == "DATASET_UNAVAILABLE"
+    missing = query(request={**body, "query": {**body["query"], "instrument": "9999"}})
+    assert missing["unavailable_reason"] == "DATA_MISSING" and not missing["data"]
+
+    original_read = runtime._min_closes_reader.read_daily_window
+
+    def revoke_during_read(*args, **kwargs):
+        result = original_read(*args, **kwargs)
+        monkeypatch.setenv(override, "")
+        return result
+
+    monkeypatch.setattr(runtime._min_closes_reader, "read_daily_window", revoke_during_read)
+    assert query()["status"] == "denied"
+    assert adapter.cache_stats()["entries"] == 0
+    monkeypatch.delenv(override)
+    monkeypatch.setattr(runtime._min_closes_reader, "read_daily_window", original_read)
+    assert query()["status"] == "ok"
+
+    # A revision during Registry lookup must not reuse the preceding warm key,
+    # even if the new grant still allows this dataset.
+    def revise_during_lookup(url, **kwargs):
+        if urlsplit(url).hostname == "registry.test":
+            monkeypatch.setenv(override, "agora.factor.series,market.ohlcv")
+        return local_http(url, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_reads, "http_request_json", revise_during_lookup)
+        assert query()["status"] == "denied"
+        assert adapter.cache_stats()["entries"] == 0
+    monkeypatch.delenv(override)
+    assert query()["status"] == "ok"
+
+    def outage(*args, **kwargs):
+        raise OSError("store offline")
+
+    monkeypatch.setattr(runtime._min_closes_reader, "read_daily_window", outage)
+    unavailable = query()
+    assert unavailable["status"] == "unavailable" and not unavailable["data"]
+    assert unavailable["unavailable_reason"] == "DATASET_UNAVAILABLE"
+    adapter.close()
