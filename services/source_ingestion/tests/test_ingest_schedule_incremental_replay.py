@@ -175,7 +175,8 @@ def test_partial_unicode_receipt_is_deferred_until_newline(tmp_path, captured, s
     with path.open("ab") as handle:
         handle.write(raw[:cut])
     if startup:
-        store = JsonlIngestScheduleStore(path)
+        # Retention off: the captured receipts have fixed dates and would age out on reload.
+        store = JsonlIngestScheduleStore(path, retention_days=0)
     assert store.get_receipt(receipt.ingest_run_id) is None
     assert store.get_receipt(prior.ingest_run_id).to_dict() == prior.to_dict()
     assert store._read_offset == len(prefix)
