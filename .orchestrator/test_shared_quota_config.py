@@ -201,6 +201,60 @@ class SharedQuotaConfigTests(unittest.TestCase):
             self.assertIsNone(supervisor.worker_recovery_assignment_pair(
                 self.config, state, status, task, receipt))
 
+    def _lost_owner_replay(self):
+        # RC4 WP4.3, 2026-12-12. Use independent source accounts and the
+        # recorded occupancy, with relative reset times and synthetic IDs.
+        self.config = self.source_config
+        harness = fixtures.DurableWorkerRecoveryTests()
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        for key in ("paths", "task_state_store"):
+            self.config[key] = harness.config[key]
+        harness.config = self.config
+        task = fixtures.task_fixture(owner="Claude2", reviewer="Codex", status="in_progress")
+        supervisor.write_status(self.config, {"tasks": [task], "blockers": [], "handoffs": []},
+                                source="test-owner-quota-seed")
+        exhausted = ("claude", "claude2", "antigravity", "antigravity2")
+        state = self.healthy((*exhausted, "codex"))
+        for name in exhausted:
+            self.fail_quota(state, supervisor.delivery_lane_for_agent(self.config, name),
+                            (self.now + timedelta(minutes=5)).isoformat())
+        lane = supervisor.delivery_lane_for_agent(self.config, "codex")
+        self.assertEqual(lane.max_parallel, 4)
+        for i, slot in enumerate(lane.endpoints[:2]):
+            state["workers"][f"busy-{i}"] = {
+                "agent_id": slot.endpoint_id, "logical_agent_id": "codex",
+                "provider": slot.provider_id, "status": "running", "task_id": f"OTHER-{i}"}
+        self.assertEqual(len(state["workers"]), 2)
+        self.assertEqual([name for name in (*exhausted, "codex", "codex2")
+                          if supervisor.agent_can_take_task(self.config, name, task, state=state)],
+                         ["codex"])
+        worker = harness._worker(agent_id="claude2")
+        harness._store_started(state, worker)
+        return harness, state, worker
+
+    def test_lost_owner_resumes_once_before_independent_review(self):
+        harness, state, worker = self._lost_owner_replay()
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=harness._drain_status_outbox):
+            self.assertTrue(supervisor.recover_lost_worker_lease(
+                self.config, state, worker, reason_kind="worker_process_missing",
+                reason="synthetic terminal quota"))
+            latest = supervisor.load_status(self.config)
+            receipts = latest[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]
+            (receipt_id,) = receipts
+            self.assertEqual(receipts[receipt_id]["status"], "reassigned")
+            task = latest["tasks"][0]
+            self.assertEqual((task["owner"], task["reviewer"], task["generation"]),
+                             ("Codex", "Claude", 3))
+            self.assertFalse(supervisor.worker_matches_current_task_generation(worker, task))
+            for _ in range(2):
+                supervisor.reconcile_pending_worker_recoveries(self.config, state)
+            events = [e for e in supervisor.queue_events(state)
+                      if e.get("recovery_receipt_id") == receipt_id]
+            self.assertEqual([(e["target_agent"], e["task_generation"]) for e in events],
+                             [("codex", 3)])
+            self.assertEqual(len(state["workers"]), 3)
+
     def test_canonical_recovery_holds_then_reserves_one_fallback(self):
         # Reuse the existing isolated authoritative TaskStore harness, retaining
         # the complete real source topology, capacity and fallback configuration.
