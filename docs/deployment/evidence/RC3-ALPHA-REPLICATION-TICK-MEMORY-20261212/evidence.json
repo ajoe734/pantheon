@@ -1,0 +1,60 @@
+{
+ "task_id": "RC3-ALPHA-REPLICATION-TICK-MEMORY-20261212",
+ "owner": "Claude2",
+ "reviewer": "Codex",
+ "source_base": "origin/dev 76d5e430c (== HEAD at task start); served ea4eb09fc is an ancestor of origin/dev",
+ "stage_status": {
+  "source": "done: 3 files changed (see changes)",
+  "tested": "done: 220 tests passed in bounded batches (63 + 151 + 6); new tests fail on the unfixed controller (5 failed, 1 passed)",
+  "merged": "not done: no PR yet",
+  "deployed": "not done: nothing deployed; no Dev container touched, restarted or re-limited",
+  "accepted": "not done: AC6 (>=10 min 1 s cgroup sampling on the exact Dev deployment) and AC7 (independent review) are open"
+ },
+ "ac1_reproducer": {
+  "result": "NOT reproduced; OOM neither confirmed nor excluded on Dev. The Dev volumes, Dev cgroup OOM log and the 60-323 MiB child PID were not reachable from this worker (mounting the Dev volume was refused for approval; no sudo/dmesg).",
+  "method": "synthetic governed daily_bars store (1429 symbols x 540 sessions, same shape as the hosted measurement), locked services-research requirements, python:3.12 in a throwaway container --memory 768m --memory-swap 768m --network none, scripts kept outside the repo",
+  "measured_rss_mib": {
+   "after_controller_imports": 55,
+   "card_readiness_dataset_load": 216,
+   "template_due_boundary_read": 157,
+   "template_universe_loaded": 243,
+   "template_18_batches_end": 330,
+   "template_peak_during_batches": 347
+  },
+  "container_cgroup": {
+   "memory_peak_bytes": 346177536,
+   "oom": 0,
+   "oom_kill": 0
+  },
+  "stage_found": "Two unlocked whole-market allocations existed beside MARKET_EVALUATION_LOCK: (a) TemplateEvaluationScheduler._due -> build_market_boundary (+~100 MiB RSS measured) ran outside the lock (only _run_batch held it); (b) card_evaluation_readiness only looked at lock.locked() and then loaded the 60-symbol dataset (+~160 MiB) without holding it. Arithmetic, not an observed OOM: a card evaluation is admitted at RSS <= 243 MiB (90% of 768 MiB minus the 448 MiB increment) and peaks near 690 MiB; one unlocked boundary read on top exceeds 768 MiB. It requires a due check with no cycle in progress, so it does not by itself explain repeated restarts.",
+  "child_or_parallel_path": "The controller spawns no child process (only git rev-parse in _get_git_commit_sha, short). The 60-323 MiB PID in the Dev OOM reports is not created by this code; a docker exec / healthcheck / probe process in the same cgroup is the open candidate and is invisible to memory_refusal, which reads only the process's own RSS. Left as an open finding for the existing RC3 memory-guard category; no cgroup-wide guard added."
+ },
+ "ac2_seed_lineage": "SeedLineageCounter source is byte-identical between ea4eb09 and origin/dev 76d5e430c; unchanged by this task (bounded incremental reader of PR #7902 kept, not redone).",
+ "ac3_contract": {
+  "memory": "at most one whole-market allocation at a time: MARKET_EVALUATION_LOCK is held by every template scheduler step (boundary read, cycle start, batch), every card readiness dataset load and every card gate evaluation; a card that finds it taken is deferred with template_evaluation_batch_running, nothing spent",
+  "concurrency_bounds": "1 card evaluation per tick; 1 new card admission per tick; <= 3 pages x 20 = 60 drafts read per tick; 60 symbols per dataset; 10 templates per batch (18 batches per cycle, persisted resume); 1 survivorship read thread; 4 pyarrow reader threads per reader; 1 heartbeat thread bounded by 1200 s; 0 child processes",
+  "cgroup_limit": "unchanged (768m); not raised"
+ },
+ "ac4_fix": "No new framework, queue or writer: start_template_evaluation wraps scheduler.step instead of only _run_batch (same lock), and card_evaluation_readiness acquires the same lock non-blocking around its memory check and dataset load and releases it in finally. Existing rollback (ALPHA_TEMPLATE_EVAL_ENABLED=0, ALPHA_REPLICATION_CARD_ADMISSION_ENABLED=0, git revert) unchanged.",
+ "ac5_tests": {
+  "added": [
+   "test_template_due_check_holds_the_market_lock_and_releases_it[refused|failed]",
+   "test_card_readiness_holds_the_market_lock_for_the_dataset_load[ok|failed]",
+   "test_template_step_waits_for_a_card_load_so_at_most_one_market_read_runs",
+   "test_card_readiness_is_deferred_without_loading_while_a_template_step_runs",
+   "test_failed_and_successful_ticks_leave_the_market_lock_free"
+  ],
+  "adjusted": "services/research/tests/test_card_gate_evaluation_ready.py: the scheduler fake now exposes step (the wrapped unit) instead of _run_batch",
+  "runs": [
+   "services/research/alpha_replication/test_replication_controller.py + tests/test_card_gate_evaluation_ready.py + tests/test_alpha_template_schedule.py: 63 passed",
+   "remaining alpha_replication test files: 151 passed",
+   "tests/test_card_admission_production_integration.py: 6 passed"
+  ]
+ },
+ "not_changed": "card_production_wiring.py and test_card_production_wiring.py untouched",
+ "open_for_review": [
+  "AC1 Dev-side confirmation of the OOM stage and the child PID identity (needs Dev cgroup/dmesg access)",
+  "AC6 10-minute 1 s cgroup sampling after merge and deployment",
+  "AC7 independent review by a different model family; other findings go under the existing RC3 memory-guard category"
+ ]
+}
