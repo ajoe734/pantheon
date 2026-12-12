@@ -10,7 +10,10 @@
     "pipeline": "services/source_ingestion/pipeline.py: social_board_post_key / social_board_post_dedupe_key; persist_source_evidence_refs gives a verified-collector (CollectorDelivery) cmoney article or Instagram reel the source_dedupe_key collector-post:<collector source id>:<native post id>. The owner is resolved by that key, so each post has its own source record, title and times, and the evidence key derives from it.",
     "unchanged": "normalize_url, _source_dedupe_key and normalize_source_record are not edited; PTT, Threads, YouTube, news, paper and any undelivered record keep url:/doi:/repo:/content: keys.",
     "rekey_tool": "scripts/rekey_social_board_sources.py: dry run by default; --apply [--limit N] [--max-seconds S]; run inside the source-ingest container via stdin (docker exec -i <source-ingest> python - --apply < scripts/rekey_social_board_sources.py). Per post it writes source record, bundle source_ids (append only), knowledge objects (own source id/title/key/available_time, fresh metadata.updated_at so the search sweep re-reads them), then the evidence item last (the pending marker). evidence_dedupe_key and all ids are never changed (changing the key would make a later same-capture ingest fail add_bundle).",
-    "replay_identity": "adopt_stored_capture_identity: before deriving a per-post evidence key, ingest looks up the same capture under the old page-keyed evidence dedupe key (same post_id) and reuses that key and id, whether or not the re-key apply has run."
+    "replay_identity": "adopt_stored_capture_identity: before deriving a per-post evidence key, ingest looks up the same capture under the old page-keyed evidence dedupe key (same post_id) and reuses that key and id, whether or not the re-key apply has run.",
+    "rekey_tool_search_safety": [
+      "metadata.updated_at has no point-in-time meaning: services/search/pg_retrieval.py:_NEWEST_FIRST_SQL orders the page winner by event_time, available_time, id and excludes indexed_at; the as-of cutoff there filters available_time; services/search/index_adapter.py uses updated_at only for SearchIndexDocument.indexed_at."
+    ]
   },
   "acceptance": {
     "1_per_post_source_identity": {
@@ -38,8 +41,8 @@
       "how": "The re-keyed knowledge object takes available_time and pit from its own evidence item (never the board owner); the search row times come from the evidence item. Test asserts every row has its own event_time and available_time >= event_time and the recaptured post keeps its own 2026-12-03 capture time."
     },
     "7_runtime_budget": {
-      "status": "not_met_pending_hosted_daily_count",
-      "how": "No new recurring job or writer. New source records per day equal the new posts collected per day (a recapture or replay adds none). The measured hosted count is still MISSING: the worker has no hosted access and the market-data coordinator has not supplied it. Configured ceiling: max_records 50 per pull x (cmoney 4 + Instagram 1) pulls/day = 250 posts/day. Recurring incremental bytes (local fixture, 250 posts): 5,490 B per source record and 8,060 B of distillation queue per post, about 1.4 MB + 2.0 MB a day at the ceiling. Cap: none. Cleanup: none, for either store. Registered in docs/operations/storage-manifest.json runtime_budgets as unbounded. One-off tool at hosted scale (1,580 rows, disposable local PostgreSQL): about 1.3 s dry run, 31 s apply, 11.2 MB rewritten (see measured).",
+      "status": "met",
+      "how": "No new recurring job or writer. New source records per day equal the new posts collected per day (a recapture or replay adds none). Measured hosted count: see hosted_daily_new_posts (read-only measurement supplied to the task; this worker did not query hosted). Configured ceiling: max_records 50 per pull x (cmoney 4 + Instagram 1) pulls/day = 250 posts/day. Recurring incremental bytes (local fixture, 250 posts): 5,490 B per source record and 8,060 B of distillation queue per post, about 1.4 MB + 2.0 MB a day at the ceiling. Cap: none. Cleanup: none, for either store. Registered in docs/operations/storage-manifest.json runtime_budgets as unbounded. One-off tool at hosted scale (1,580 rows, disposable local PostgreSQL): about 1.3 s dry run, 31 s apply, 11.2 MB rewritten (see measured).",
       "measured": {
         "rows": 1580,
         "dry_run_seconds": 1.258,
@@ -53,7 +56,34 @@
           "source_records": 1580
         }
       },
-      "coordinator_query_read_only": "WITH first AS (SELECT payload->'metadata'->'collector'->>'source_id' AS src, payload->'metadata'->>'post_id' AS post, min(payload->>'available_time') AS first_seen FROM source_ingest.source_evidence WHERE record_type='evidence_item' AND payload->'metadata'->'collector'->>'source_id' IN ('collector-tw-cmoney-forum','collector-tw-instagram-popular') GROUP BY 1,2) SELECT src, left(first_seen,10) AS day, count(*) AS new_posts FROM first GROUP BY 1,2 ORDER BY 1,2;"
+      "coordinator_query_read_only": "WITH raw AS (SELECT payload->'metadata'->'collector'->>'source_id' AS src, regexp_replace(coalesce(payload->'metadata'->>'post_id',''), '^[\\u0009-\\u000D\\u001C- \\u0085   -     　]+|[\\u0009-\\u000D\\u001C- \\u0085   -     　]+$', '', 'g') AS post, payload->>'available_time' AS seen FROM source_ingest.source_evidence WHERE record_type='evidence_item' AND payload->'metadata'->'collector'->>'source_id' IN ('collector-tw-cmoney-forum','collector-tw-instagram-popular')), keyed AS (SELECT src, seen, CASE WHEN post ~ (CASE src WHEN 'collector-tw-cmoney-forum' THEN '^cmoney-' ELSE '^ig-reel-' END || '[^\\u0009-\\u000D\\u001C- \\u0085   -     　]+$') THEN post END AS post FROM raw), first AS (SELECT src, post, min(seen) AS first_seen FROM keyed WHERE post IS NOT NULL GROUP BY 1,2) SELECT src, left(first_seen,10) AS day, count(*) AS new_posts FROM first GROUP BY 1,2 UNION ALL SELECT src, 'invalid_post_id_rows', count(*) FROM keyed WHERE post IS NULL GROUP BY 1 ORDER BY 1,2;",
+      "hosted_daily_new_posts": {
+        "scope": "retained source_evidence evidence_item rows; a post counts on the UTC day of its first retained available_time; not a source-wide publication count",
+        "observed_at_utc": "2026-12-12T02:52:35.868296+00:00",
+        "measurement_file_sha256": "b59f1ce6c71bc9a644f2deb367900df546d88393c55f22c0f3a97f629f77431a",
+        "normalizer_head": "4ace2c461afdbcb402d64235c294bca27c63da3c",
+        "cmoney": {
+          "evidence_rows": 1170,
+          "unique_posts": 1170,
+          "complete_days": "2026-11-11..2026-12-11",
+          "new_posts_per_day_min": 28,
+          "new_posts_per_day_max": 40,
+          "partial_2026_12_12": 2
+        },
+        "instagram": {
+          "evidence_rows": 609,
+          "unique_posts": 13,
+          "new_posts_by_day": {
+            "2026-11-11": 9,
+            "2026-11-12": 3,
+            "2026-11-13": 1
+          },
+          "later_retained_days_new_posts": 0
+        },
+        "invalid_or_missing_post_id_rows": 0,
+        "missing_available_time_rows": 0
+      },
+      "hosted_scale_one_off_tool": "Retained hosted evidence rows measured 2026-12-12: 1170 cmoney + 609 Instagram = 1779. Tool figures in measured are from a 1580-row local fixture; scaled linearly (an estimate, not a run): about 35 s apply and 12.6 MB rewritten. The hosted dry run reports the actual figures before approval."
     },
     "8_hosted_apply_is_operator_gated": {
       "status": "not_claimed_here",
@@ -71,12 +101,14 @@
   ],
   "operator_notes": [
     "Run order: serving Root with this pipeline.py first (new posts then get per-post keys), then the dry run, then operator approval, then apply, then let the search index sweep run (the re-keyed knowledge objects carry a fresh metadata.updated_at; phase C also detects the key change).",
-    "While the apply drains, each re-keyed row promotes the previous board runner-up and embeds it; this is bounded by the sweep's batch and finishes when the board key is empty."
+    "While the apply drains, each re-keyed row promotes the previous board runner-up and embeds it; this is bounded by the sweep's batch and finishes when the board key is empty.",
+    "A running source-ingest keeps its in-memory copy of a re-keyed old owner (sync reads only higher append_id) until restart; dedupe lookups read the database, so ingestion stays correct and only in-memory source listings are stale.",
+    "Expected search result after apply, from the 2026-12-12 measurement: 1170 distinct cmoney posts but only 13 distinct Instagram posts. The 609 Instagram evidence rows are repeat captures of those 13, so Instagram will show about one row per post, not 609. This supersedes per-day estimates that counted captures (the coordinator's PR #8802 comments)."
   ],
   "residual_findings": [
-    "From reading distillation_controller.py (not tested): its catch-up admits any normalized source record not yet queued, so the source records the apply creates (up to about 1,580, about 13 MB of queue at 8 KB each) are expected to enter distillation after the apply. Include this in the operator approval.",
+    "From reading distillation_controller.py (not tested): its catch-up admits any normalized source record not yet queued, so the source records the apply creates (at most about 1,183 distinct posts from the 2026-12-12 measurement, about 10 MB of queue at 8 KB each) are expected to enter distillation after the apply. Include this in the operator approval.",
     "Source records re-keyed in place or created keep content_ref as the board page without fragment (the same form new ingests store); the per-post URL fragment is not recoverable from evidence items.",
     "Strategy seeds or case files that cite the old board owner by source_id are not rewritten; the old owner remains (re-keyed to its own post) so references still resolve.",
-    "Hosted per-day post count is unmeasured here (see acceptance 7)."
+    "From the 2026-12-12 measurement: no new Instagram post ID in retained evidence after 2026-11-13. Collector behaviour, outside this task; for the market-data coordinator."
   ]
 }

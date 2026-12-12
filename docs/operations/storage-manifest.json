@@ -8144,7 +8144,7 @@
    "register_class": "RC3",
    "writer": "services/source_ingestion/pipeline.py persist_source_evidence_refs (existing ingest write; the per-post key makes each new post its own source record, which admit_normalized_records_to_distillation enqueues once). One-off: scripts/rekey_social_board_sources.py --apply. No new scheduler, timer or writer process",
    "cadence": "on existing collector pulls only: cmoney 4 pulls/day, Instagram 1 pull/day, max_records 50 per pull",
-   "count_at_hosted_scale": "stored today: 971 cmoney + 609 Instagram active search rows (read-only, 2026-12-11). New posts per day on hosted: NOT measured; configured ceiling 250/day",
+   "count_at_hosted_scale": "stored today: 971 cmoney + 609 Instagram active search rows (read-only, 2026-12-11). New posts per UTC day in retained hosted evidence (read-only, 2026-12-12): cmoney 28-40 (2026-11-11..12-11); Instagram 9, 3, 1 on 11-11..11-13 and none later; configured ceiling 250/day",
    "size": "local fixture of 250 posts with ~500-character bodies: source record 5,490 B JSON on average; distillation queue file grew 8,060 B per post. Not measured on hosted; excludes PostgreSQL index and TOAST overhead",
    "growth_driver": "new distinct cmoney/Instagram posts; a recapture or replay of a known post adds no source record",
    "growth_per_day": "incremental over the previous one-owner-per-board behaviour, at the 250 posts/day ceiling: about 1.4 MB source records + 2.0 MB distillation queue. Evidence items, knowledge objects and bundles were already written per post before this task",
