@@ -5,7 +5,7 @@
   "reviewer": "Claude2",
   "root_cause_class": "WP4.3, reviewer authored commits in the frozen review range (problem register #8868)",
   "source_base": "0f854c87ab69aa4f1ce59ff29dbb6ac5880ade8d",
-  "tested_source": "9a30093f42ce3331b9135d5a77a75a50cbb35d64",
+  "tested_source": "e596e97f28c359f00562a36ad6ee9bfa22dfd801",
   "scope": [
     ".orchestrator/supervisor.py",
     ".orchestrator/test_supervisor.py",
@@ -18,6 +18,8 @@
     "The isolated #8850 fixture reconstructs 19 task commits for Codex / Claude2 at generation 54. A Claude2 commit at the base and a later Antigravity commit outside the frozen range do not count. Only the 14 Claude2 commits appear in the conflict list. TaskStore retains review and the binding, records Human/Ops and reviewer_authored_head, and rejects stale observations. No dispatch is planned.",
     "An existing queued review with a single reviewer commit is completed without launching a worker. The held review's lost lease at generation 52 produces one held receipt at generation 53. Restart with pending or reassigned recovery at generation 54 settles the fence without reserving another worker.",
     "Human/Ops assignment to Antigravity2 is refused with both commit IDs. Antigravity is eligible despite sharing that author's family and receives the subsequent generation 55 review reservation. The #8849 fixture exercises the local operator registry across split roots, case normalization, unrelated Task-ID filtering, audit of notes and preservation of unrelated waits.",
+    "Reproduced the PR #8871 review finding against 91f6af831 with the new regression test. Both Codex and Claude2 reopen left waiting_for set to Human/Ops (exit 1). Reopen now identifies the authorship hold before changing status or next. For Codex, Claude2 and Human/Ops, the planner dispatches the owner after reopen, then dispatches Claude2 after handoff of a different head containing only a Codex task commit. A separate operator pause survives owner and reviewer reopen.",
+    "When lease loss is the first observation of a conflict, recovery records Human/Ops and the reviewer commit, writes a held receipt at generation 53, releases the recovery fence and schedules no replacement.",
     "Tests use generated Git objects and isolated task journals. They do not read or modify the two incident tasks or PRs. Missing Git objects and non-overlap retain normal review dispatch."
   ],
   "existing_assertions_changed": false,
@@ -33,12 +35,12 @@
   "validation": [
     {
       "command": "TMPDIR=/var/tmp timeout 80 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py scripts/test_ai_status.py -k reviewer_authored_head --tb=short",
-      "result": "7 passed, 2 subtests passed",
+      "result": "9 passed, 5 subtests passed",
       "exit_code": 0
     },
     {
       "command": "TMPDIR=/var/tmp timeout 360 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py scripts/test_ai_status.py --tb=short",
-      "result": "1029 passed, 613 subtests passed in 157.89s",
+      "result": "1031 passed, 616 subtests passed in 154.28s",
       "exit_code": 0
     },
     {
