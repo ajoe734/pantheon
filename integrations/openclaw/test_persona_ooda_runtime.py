@@ -875,3 +875,15 @@ def test_r1_brokered_prompt_mentions_read_action_evidence_segment_within_budget(
     assert "continuation_hint" in prompt
     assert len(prompt.encode("utf-8")) <= 6000
 
+
+
+def test_explicit_prompt_projection_keeps_owner_history_summary_and_current_state():
+    import copy
+    observe = {"books": {"member": {"positions": [{"symbol": "2330", "quantity": 17}],
+               "fills": [{"fill_id": "last", "source_ref": "original-source", "quantity": 17}],
+               "fills_elided": {"elided": True, "length": 252, "omitted_count": 251,
+                                 "sha256": "original-history-digest", "source_ref": "owner-source"}}}}
+    original = copy.deepcopy(observe)
+    prompt = rt.build_brokered_cycle_prompt({"persona_id": "p"}, observe, projected=True)
+    assert json.loads(prompt.split("Observe:\n", 1)[1]) == original
+    assert observe == original

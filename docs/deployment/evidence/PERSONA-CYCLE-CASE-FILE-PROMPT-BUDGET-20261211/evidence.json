@@ -1,0 +1,293 @@
+{
+  "task_id": "PERSONA-CYCLE-CASE-FILE-PROMPT-BUDGET-20261211",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "register_class": "RC3: Unbounded data reaches the model; December 11 root 48744141443 instance",
+  "merge_target": "dev",
+  "base_sha": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+  "baseline_merge": {
+    "merge_commit": "b0834e016a15518363e776db524cc867f27ca115",
+    "merged_dev_sha": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+    "merged_dev_pr": 8818,
+    "inherited_replay_test_path": "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+    "inherited_replay_test_blob": "0d199faff8c767c402a068df1c34c6e13f58b6f3",
+    "original_product_and_test_files_preserved_byte_exact": true
+  },
+  "source_status": "Post-merge focused regressions and inherited PR #8818 replay/consultation suites all passed (exit 0) after merging fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 once into PR #8815 with all five product/test files unchanged. Ready for fresh Claude2 independent exact-head review and full required CI. Not merged, deployed, or hosted-accepted.",
+  "independent_review": {
+    "status": "pending",
+    "authority": "Assigned Claude2 fresh exact-head canonical review on the new PR #8815 head; prior-head checks and approval do not approve the new head. Owner does not approve or merge."
+  },
+  "prior_head_review": {
+    "head": "1fe55fa7de13d8108e8940d1e25fd15ca772c220",
+    "base_sha": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "author": "Codex",
+    "reviewer": "Claude2",
+    "approved_at": "2026-12-12T00:17:47Z",
+    "summary": "Claude2 approved 1fe55fa7d vs 8795433fd (334 passed, 5 skipped; diff_budget exit 0). Smoke acceptance failed solely on unrelated pre-PR-#8818 wall-clock retention rollover in test_ingest_schedule_incremental_replay.py.",
+    "approves_new_head": false
+  },
+  "root_cause": [
+    "Growing cumulative fills in JSON-wrapped owner book snapshots survive Observe bounds and repeat in all CaseFile groups. A zero-preview floor still exceeds the 65536-byte turn budget.",
+    "The previous generic JSON-pointer/columns_rows encoder retained all historical values. The independent 125/252-fill replay correctly rejected that candidate; encoding alone does not bound history.",
+    "Initial and revised entry points need the same prompt-only typed history projection, current state and named obligations, with stored source identities kept separately."
+  ],
+  "implementation": [
+    "Preserve the original initial/revised rendering byte-exact when it fits, including exactly 65536 UTF-8 bytes.",
+    "Replace the generic JSON-pointer, columns/rows and JSON-excerpt decoder fallback with one shared builder and one preview-fitting pass.",
+    "Only over-budget prompts project owner books/runtime summaries and identifiable member_virtual_book JSON excerpts. Optional fills, ledger_fills, dates and return histories retain their last five source-order rows; *_elided keeps original count, digest, source ref, omitted/kept count and time range when supplied. Current metrics, basis, positions, unresolved fill_gaps and source scope/identity remain.",
+    "Repeated byte-identical owner snapshot excerpts across CaseFile groups reuse the existing case_file_ref anchor; each item retains its own citation ID, owner, source ID, subject revision and checksum. Different snapshot revisions remain separate. Arbitrary JSON research/review prose and ambiguous duplicate-key JSON remain unchanged.",
+    "Projected JSON excerpts remain ordinary JSON text with explicit excerpt_history_elided and original UTF-8 SHA-256. Persisted originals and case digests remain unchanged. No agent decoder or new serialization protocol is required.",
+    "Keep full named meeting obligations, original review reasons, ticket revision and evidence identities. Existing Observe/case anchors and Research note/artifact continuation reads remain available; never advertise a telemetry/full-ledger read.",
+    "Unrepresentable required content still exceeds the budget and the unchanged broker gate refuses before registration. No scheduling, research choice, meeting trigger or product write changes."
+  ],
+  "historical_measurements": {
+    "origin": "Provided December 11 summary only; these are not reconstructed output sizes and no historical evidence was edited.",
+    "root": "48744141443",
+    "summary_file": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/persona-tool-hosted-20261211/cycle-detail-20261211.json",
+    "summary_sha256": "8fe88ff039de578027190b570cd54a340d8822ed07c53972611e33be14d48a2c",
+    "packets": [
+      {
+        "packet_id": "ooda-persona-2012502a78eb92347655f1958ba017c8be020f7140cd380cefdc57b44b0a1d3b",
+        "turn_input_bytes": 92937,
+        "failure_reason": "turn_input_budget_exceeded",
+        "largest_observe_keys": [
+          {
+            "key": "telemetry",
+            "bytes": 28680
+          },
+          {
+            "key": "meeting_actions",
+            "bytes": 18814
+          },
+          {
+            "key": "books",
+            "bytes": 11856
+          },
+          {
+            "key": "pool",
+            "bytes": 4041
+          },
+          {
+            "key": "observations",
+            "bytes": 3061
+          }
+        ]
+      },
+      {
+        "packet_id": "ooda-persona-67d172f3a5916cebd5151016843e36f2416b4b6aff3881ddc729b884b4a3634a",
+        "turn_input_bytes": 90983,
+        "failure_reason": "turn_input_budget_exceeded",
+        "largest_observe_keys": [
+          {
+            "key": "telemetry",
+            "bytes": 28293
+          },
+          {
+            "key": "meeting_actions",
+            "bytes": 19132
+          },
+          {
+            "key": "books",
+            "bytes": 11862
+          },
+          {
+            "key": "pool",
+            "bytes": 4041
+          },
+          {
+            "key": "observations",
+            "bytes": 3883
+          }
+        ]
+      },
+      {
+        "packet_id": "ooda-persona-aecc1217a225b80228ecf4186bc4a7a8eccc41f8eecbb8a87bfeac6e6a747e5c",
+        "turn_input_bytes": 65536,
+        "failure_reason": "tool_record_unavailable:no_proposal_submitted",
+        "largest_observe_keys": [
+          {
+            "key": "telemetry",
+            "bytes": 24914
+          },
+          {
+            "key": "books",
+            "bytes": 11131
+          },
+          {
+            "key": "meeting_actions",
+            "bytes": 6617
+          },
+          {
+            "key": "pool",
+            "bytes": 4095
+          },
+          {
+            "key": "observations",
+            "bytes": 2998
+          }
+        ]
+      }
+    ]
+  },
+  "source_shape_measurements": {
+    "origin": "Deterministic reconstructed full-group cases, NOT the unavailable original December 11 Observe/CaseFile payloads.",
+    "fixture": "services/persona/test_persona_cycle_controller.py::_growing_case_snapshot",
+    "budget_bytes": 65536,
+    "results": [
+      {
+        "fills": 8,
+        "raw_initial": 99640,
+        "initial": 65536,
+        "revision": 65536
+      },
+      {
+        "fills": 23,
+        "raw_initial": 124490,
+        "initial": 65526,
+        "revision": 65532
+      },
+      {
+        "fills": 60,
+        "raw_initial": 185815,
+        "initial": 65536,
+        "revision": 65536
+      },
+      {
+        "fills": 90,
+        "raw_initial": 208796,
+        "initial": 65536,
+        "revision": 65536
+      },
+      {
+        "fills": 125,
+        "raw_initial": 256433,
+        "initial": 65528,
+        "revision": 65534
+      },
+      {
+        "fills": 252,
+        "raw_initial": 429405,
+        "initial": 65526,
+        "revision": 65532
+      }
+    ],
+    "exact_boundary": "Both initial and revised builders preserve the original at exactly 65536 UTF-8 bytes; genuinely irreducible required content stays over budget.",
+    "ordinary_path": "Existing controller/registrar/HTTP broker fixtures exercise both ordinary initial and revised entry points with 23, 90, 125 and 252 fills, validate citations and persist original CaseFiles. Isolated source regressions, not hosted model/trading records."
+  },
+  "validation": {
+    "status": "passed_post_merge_on_dev_76d5e430c",
+    "coverage_accounting": "All post-merge batches exited 0 on merge commit b0834e016a15518363e776db524cc867f27ca115 (product/test files byte-identical to 1fe55fa7d): 338 passed, 1 skipped across the three task suites (153 controller + 135 meeting-action + 50 OpenClaw), plus 11 passed on inherited replay test blob 0d199faff8c767c402a068df1c34c6e13f58b6f3 and 122 passed, 18 skipped on inherited PR #8818 consultation suites.",
+    "batches": [
+      {
+        "command": "npm_config_cache=/tmp/pantheon-npm-cache-persona-budget timeout 360 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/persona/test_persona_cycle_controller.py",
+        "exit_code": 0,
+        "result": "153 passed, 5 warnings in 137.75s"
+      },
+      {
+        "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/persona/test_meeting_action_execution.py",
+        "exit_code": 0,
+        "result": "135 passed, 1 skipped, 1 warning in 144.96s"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings integrations/openclaw/test_persona_ooda_runtime.py",
+        "exit_code": 0,
+        "result": "50 passed in 8.50s"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+        "exit_code": 0,
+        "result": "11 passed, 1 warning in 9.07s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_persona_meeting_action_loop.py",
+        "exit_code": 0,
+        "result": "122 passed, 18 skipped, 65 warnings in 40.18s"
+      }
+    ],
+    "governance_checks": {
+      "diff_budget_exit_code": 0,
+      "commit_trailers_exit_code": 0,
+      "git_diff_check_exit_code": 0
+    }
+  },
+  "validation_notes": [
+    "Merged fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 (PR #8818) once into task/PERSONA-CYCLE-CASE-FILE-PROMPT-BUDGET-20261211 at b0834e016a15518363e776db524cc867f27ca115; verified inherited services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py blob 0d199faff8c767c402a068df1c34c6e13f58b6f3 (retention_days=0) and byte-exact preservation of all five product/test artifacts.",
+    "An initial concurrent controller run errored in setup of test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker because npm could not mkdir $HOME/.npm under the worker HOME; rerunning the full 153-test suite with writable npm_config_cache exited 0 (153 passed, 5 warnings in 137.75s).",
+    "Historical prior-head validation (head 1fe55fa7d, base 8795433fd): 338 unique tests passed across controller/OpenClaw/meeting suites, 19 focused regressions passed, disposable validation container python3 scripts/disposable_container.py persona-prompt-budget-validation 2 --rm python:3.12-slim python -V exited 0, and Claude2 approved 1fe55fa7d at 2026-12-12T00:17:47Z."
+  ],
+  "hosted_acceptance": {
+    "status": "pending",
+    "external_wait": true,
+    "owner_task": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+    "owner": "Human/Ops",
+    "source_and_hosted_are_separate": true,
+    "probe": "Existing read-only acceptance/persona_day.py and the parent task ordinary-cycle readback; do not trigger a cycle.",
+    "required": "After this exact source is deployed in the hosted FE/backend pair, read the next genuine ordinary daily packet for each of Qinghe, Chengchuan and Hengyue and record exact release identities, byte counts, tool/research outcome and original source bindings in the existing parent.",
+    "this_session": "No deployment, trading, manual cycle trigger or hosted mutation. This is source-only delivery for independent review; natural-cycle proof remains with the existing acceptance parent."
+  },
+  "runtime_budget": {
+    "new_services": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "added_storage_bytes_per_day": 0,
+    "cadence": "Existing ordinary daily turns only; no trigger/scheduling change. Three hosted trading personas, at most one initial and one existing revision turn each per daily cycle.",
+    "size_and_count": "Accepted input remains <=65536 UTF-8 bytes per turn; required overages fail before broker registration. One static task evidence file, no accumulating records or new source snapshots.",
+    "cap_and_cleanup": "Stored originals and retention unchanged. Prompt projection copies and snapshot sharing maps live only during prompt construction and are released on return. Optional histories retain five rows plus constant-size count/hash/window summaries. No new storage-manifest writer. Disposable validation container used the governed wrapper with two-hour expiry and --rm; terminal exit 0."
+  },
+  "residual_findings": [
+    {
+      "class": "RC3",
+      "owner_task": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+      "finding": "The supplied local evidence has sizes and largest-key summaries but no complete original December 11 payloads. Exact historical initial/revised replay is not claimed; it remains pending retrieval of immutable source snapshots. Reconstructed source checks must not be labelled hosted acceptance."
+    },
+    {
+      "class": "R1 native tool-call refusal (separate existing owner per task brief)",
+      "finding": "The historical Hengyue packet had six native tool-call refusals. This change does not fix or discharge that separate class."
+    },
+    {
+      "class": "RC3",
+      "finding": "Required unique obligations or current state may still exceed the fixed budget; that must fail explicitly before broker registration. Historical rows omitted from prompt projections are labelled with counts and original digests, never treated as read or as newly available evidence."
+    }
+  ],
+  "scoped_artifacts": [
+    {
+      "path": "services/persona/persona_cycle_controller.py",
+      "sha256": "37674e7996ceb998c1f17c9429087b58a25b02235ce993976bbe72f3ae7e40c6"
+    },
+    {
+      "path": "services/persona/test_persona_cycle_controller.py",
+      "sha256": "8bb7c7bed02c04e11c59fe7ef01e3f85851b9dcc5f3f9a9fcaf556c17d9d210d"
+    },
+    {
+      "path": "services/persona/test_meeting_action_execution.py",
+      "sha256": "c82c835a588cc8de57f0bf5ee37f99eccdff6b92c086b2c875923e25dcd4c0de"
+    },
+    {
+      "path": "integrations/openclaw/persona_ooda_runtime.py",
+      "sha256": "702d67bc13d30bb665e9d171e03407c5979db7391d13cf1825e10a9aa5e41b3c"
+    },
+    {
+      "path": "integrations/openclaw/test_persona_ooda_runtime.py",
+      "sha256": "1eaf6fcc6e7cac03eee68572c32a3f455888802dfd08e753159c40650ed46798"
+    }
+  ],
+  "previous_candidate_review": {
+    "head": "36abca8cb9938d6d50ce5aeb0d19754926ac43c9",
+    "source": "/tmp/pantheon-case-growth-review.wAsxPkNB/pr8815-review-growth.json",
+    "scope": "Independent isolated growth replay, not hosted data",
+    "results": [
+      {
+        "fills": 125,
+        "initial": 81513,
+        "revision": 82207
+      },
+      {
+        "fills": 252,
+        "initial": 101007,
+        "revision": 101701
+      }
+    ]
+  }
+}

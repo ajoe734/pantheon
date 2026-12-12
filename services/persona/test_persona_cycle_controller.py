@@ -207,7 +207,12 @@ def system(tmp_path, monkeypatch, memory_service):
             elif self.path == "/v1/responses":
                 state["turns"] += 1
                 pid = body["model"].split("/", 1)[1]
-                assert pid != 'persona-cycle-test' or '"harness_version": 1' in body["input"]
+                if pid == 'persona-cycle-test':
+                    if "Observe:\n" in body["input"]:
+                        sent_observe = json.loads(body["input"].split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+                        assert sent_observe["harness_version"] == 1
+                    else:
+                        assert '"harness_version": 1' in body["input"]
                 state["prompts"][pid] = body["input"]
                 status = 503 if state["outage"] else 200
                 answer = state["answer_fn"](pid, body["input"]) if state["answer_fn"] else state["answer"]
@@ -2545,7 +2550,10 @@ def test_revision_prompt_deduplicates_proposal_case_files_and_fits_budget():
         {"persona_id": pid, "mandate": "m"}, observe, cycle_case, draft, {0: proposal_case})
     assert len(revision_prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
     proposal_cases_json = json.loads(revision_prompt.split("ProposalCaseFiles: ", 1)[1])
+    cycle_json = json.loads(revision_prompt.split("\nRevision:", 1)[0].rsplit("\n", 1)[1])
     for item in proposal_cases_json["0"]["groups"]["facts"]["items"]:
+        if "case_file_ref" in item:
+            item = next(i for i in cycle_json["groups"]["facts"]["items"] if i["item_id"] == item["item_id"])
         tid = item["subject_fields"]["ticket_id"]
         assert item["subject_fields"]["review_decision"] == {
             "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].review_decision"
@@ -4648,3 +4656,216 @@ def test_r4_cycle_controller_caps_tool_capability_requests_to_two_per_run(system
     assert len(submitted_ops) == 2
 
 
+
+
+# RC3 December 11: full groups + JSON owner snapshots + cumulative fill history.
+# Reconstructed shapes, not a replay of unavailable hosted originals.
+def _growing_case_snapshot(fill_count=23):
+    observe, case = _safe_live_telemetry_bundle("persona-case-growth", "artifact-case-growth")
+    book = observe["books"]["artifact-case-growth"]
+    book["fills"] = [
+        {"fill_id": f"fill-{i:04d}", "event_id": f"paper-event-{i:04d}",
+         "runtime_binding_id": "binding-original", "source_ref": f"source-ingest://snapshot-{i:04d}",
+         "as_of": f"2026-12-{i % 28 + 1:02d}", "instrument_id": "2330.TW",
+         "side": "buy" if i % 2 else "sell", "quantity": i + 1, "price": 990.25 + i,
+         "commission": 1.425, "tax": 3.0, "currency": "TWD"}
+        for i in range(fill_count)
+    ]
+    # Full owner book snapshots in every group: not only meeting-action facts.
+    for group_name, group in case["groups"].items():
+        group["items"].append({
+            "item_id": f"{group_name}:owner_book:original", "kind": "member_virtual_book",
+            "source_owner": "telemetry", "source_id": "artifact-case-growth",
+            "excerpt": json.dumps(book, ensure_ascii=False),
+            "subject_fields": {"revision": 17, "scope": "tenant-a/paper", "basis": book["basis"]},
+            "checksum": "original-book-checksum",
+        })
+    actions, _ = _returned_meeting_actions_fixture("persona-case-growth", count=2,
+                                                  reason="原始審查理由不可刪除" * 30, prior_count=2)
+    for row in actions["runnable"]:
+        row["reviewer_sources"] = {"status": "resolved", "meeting_id": "review-meeting-original",
+                                   "revision": row["revision"], "checksum": "review-checksum-original"}
+        row["evidence_refs"] = [
+            {"kind": "meeting_case_item", "artifact_id": f"facts:book:{row['ticket_id']}",
+             "checksum": "issuing-snapshot-checksum", "meeting_id": "meeting-origin",
+             "case_file_id": "case-original", "excerpt": "原始證據" * 100},
+            {"kind": "research_note", "artifact_id": f"note:{row['ticket_id']}",
+             "checksum": "note-original-checksum", "excerpt": "既有研究" * 300},
+        ]
+    observe["meeting_actions"] = actions
+    return observe, regime_consumer._action_case_file(case, observe)
+
+
+def test_owner_history_projection_preserves_current_state_distinct_revisions_and_originals():
+    import hashlib
+    observe, case = _growing_case_snapshot(252)
+    # A different owner revision must keep its own payload rather than reuse an
+    # excerpt with the same artifact ID. Arbitrary review JSON is never parsed.
+    different = copy.deepcopy(case["groups"]["lessons"]["items"][-1])
+    different["item_id"] = "lessons:owner_book:changed"
+    snapshot = json.loads(different["excerpt"])
+    snapshot.update(version=18, checksum="new-book-checksum", total_return=0.2)
+    different["excerpt"] = json.dumps(snapshot)
+    case["groups"]["lessons"]["items"].append(different)
+    ambiguous = '{"member_id":"m","revision":1,"revision":2,"fills":[]}'
+    review = {"item_id": "facts:review", "kind": "research_note", "excerpt": json.dumps(snapshot)}
+    case["groups"]["facts"]["items"].extend([
+        review, {"item_id": "facts:ambiguous", "kind": "member_virtual_book", "excerpt": ambiguous}])
+    originals = copy.deepcopy((observe, case))
+    projected = regime_consumer._project_case_history_for_prompt(case)
+    owner_item = next(i for i in projected["groups"]["facts"]["items"] if i["item_id"] == "facts:owner_book:original")
+    original_book = observe["books"]["artifact-case-growth"]
+    book = json.loads(owner_item["excerpt"])
+    for key, value in original_book.items():
+        if key not in regime_consumer._BOOK_HISTORY_KEYS and key != "net_of_costs":
+            assert book[key] == value
+    assert book["net_of_costs"]["basis"] == original_book["net_of_costs"]["basis"]
+    assert book["net_of_costs"]["total_return"] == original_book["net_of_costs"]["total_return"]
+    assert book["fills"] == original_book["fills"][-5:]
+    history = book["fills_elided"]
+    assert history["length"] == 252 and history["omitted_count"] == 247 and history["kept_count"] == 5
+    assert history["source_ref"] == original_book["source_ref"]
+    assert history["first_as_of"] == original_book["fills"][0]["as_of"]
+    assert history["last_as_of"] == original_book["fills"][-1]["as_of"]
+    original_text = next(i["excerpt"] for i in originals[1]["groups"]["facts"]["items"]
+                         if i["item_id"] == "facts:owner_book:original")
+    assert owner_item["excerpt_original_utf8_sha256"] == hashlib.sha256(original_text.encode()).hexdigest()
+    changed = projected["groups"]["lessons"]["items"][-1]
+    assert json.loads(changed["excerpt"])["version"] == 18
+    assert json.loads(changed["excerpt"])["checksum"] == "new-book-checksum"
+    assert projected["groups"]["facts"]["items"][-2] == review
+    assert projected["groups"]["facts"]["items"][-1]["excerpt"] == ambiguous
+    assert (observe, case) == originals
+
+
+@pytest.mark.parametrize("fill_count", [8, 23, 60, 90, 125, 252])
+def test_growing_full_case_files_fit_initial_and_revision_with_exact_sources(fill_count):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    persona = {"persona_id": "persona-case-growth", "mandate": "只研究自己的紙上策略與既有回件"}
+    observe, case = _growing_case_snapshot(fill_count)
+    originals = copy.deepcopy((observe, case))
+    projected_observe = regime_consumer._project_observe_for_prompt(regime_consumer.bound_observe(observe))
+    projected_case = regime_consumer._project_case_file_for_prompt(case, regime_consumer.bound_observe(observe))
+    # Reproduce the previous irreducible zero-preview floor, not just the raw overage.
+    old_floor = regime_consumer._render_case_file_prompt(
+        persona, regime_consumer._bound_action_source_excerpts(
+            regime_consumer._compact_action_snapshot_fields(
+                regime_consumer._bound_prior_submission_excerpts(projected_observe, 0)), 0), projected_case)
+    assert len(old_floor.encode("utf-8")) > TURN_INPUT_BYTES_BUDGET
+    draft = regime_consumer.CaseFileTurnOutput(proposals=[regime_consumer.CaseFileProposal(
+        kind="no_action", reason="Wait for named research", evidence_refs=[],
+        case_file_item_ids=["facts:owner_book:original"])])
+    for prompt in (regime_consumer.build_case_file_prompt(persona, observe, case),
+                   regime_consumer.build_proposal_case_prompt(persona, observe, case, draft, {0: case})):
+        assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+        assert "Prompt projection:" in prompt
+        obs = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+        cf = json.loads(prompt.split("\nRevision:", 1)[0].rsplit("\n", 1)[1])
+        roots = {"Observe": obs, "CaseFile": cf}
+        if "ProposalCaseFiles: " in prompt:
+            roots["ProposalCaseFiles"] = json.loads(prompt.split("ProposalCaseFiles: ", 1)[1])
+        assert "prompt_encoding" not in prompt and "prompt_ref" not in prompt
+        for original, sent in zip(observe["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"]):
+            for field in ("ticket_id", "revision", "review_decision", "acceptance_criterion", "reviewer_sources"):
+                assert sent[field] == original[field]
+            assert [{k: r[k] for k in ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id") if k in r}
+                    for r in sent["evidence_refs"]] == [
+                        {k: r[k] for k in ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id") if k in r}
+                        for r in original["evidence_refs"]]
+        book = obs["books"]["artifact-case-growth"]
+        assert book["fills"] == observe["books"]["artifact-case-growth"]["fills"][-5:]
+        assert book["fills_elided"]["length"] == fill_count
+        owner_item = next(i for i in cf["groups"]["facts"]["items"]
+                          if i["item_id"] == "facts:owner_book:original")
+        assert json.loads(owner_item["excerpt"])["fills"] == book["fills"]
+        assert owner_item["checksum"] == "original-book-checksum"
+        for group_name in ("similar_history", "lessons", "evidence"):
+            repeated = next(i for i in cf["groups"][group_name]["items"]
+                            if i["item_id"] == f"{group_name}:owner_book:original")
+            assert repeated["excerpt"] == {"case_file_ref": "CaseFile.groups.facts[item_id=facts:owner_book:original].excerpt"}
+        if "ProposalCaseFiles" in roots:
+            revised = roots["ProposalCaseFiles"]["0"]
+            assert revised["digest"] == case["digest"]
+            assert regime_consumer.case_file_item_ids(revised) == regime_consumer.case_file_item_ids(case)
+        assert regime_consumer.case_file_item_ids(cf) == regime_consumer.case_file_item_ids(case)
+        assert cf["digest"] == case["digest"] and cf["case_file_id"] == case["case_file_id"]
+        regime_consumer.check_case_file_citations(draft, case)
+        bad = draft.model_copy(deep=True)
+        bad.proposals[0].case_file_item_ids = ["facts:invented:source"]
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_case_file_citations(bad, case)
+    assert (observe, case) == originals
+
+
+@pytest.mark.parametrize("revised", [False, True])
+def test_exact_utf8_boundary_preserves_original_and_irreducible_overage(revised):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    observe = {"required": "中文字🚀"}
+    case = {"groups": {"facts": {"items": []}}, "digest": "original", "case_file_id": "cf"}
+    draft = regime_consumer.CaseFileTurnOutput(proposals=[regime_consumer.CaseFileProposal(
+        kind="no_action", reason="Wait", evidence_refs=[], none_applicable_reason="No sources")])
+    def render(persona):
+        base = regime_consumer._render_case_file_prompt(persona, observe, case)
+        return base + regime_consumer._revision_prompt_suffix(draft, {"0": case}) if revised else base
+    def build(persona):
+        return (regime_consumer.build_proposal_case_prompt(persona, observe, case, draft, {0: case})
+                if revised else regime_consumer.build_case_file_prompt(persona, observe, case))
+    persona = {"persona_id": "p", "mandate": ""}
+    padding = TURN_INPUT_BYTES_BUDGET - len(render(persona).encode("utf-8"))
+    persona["mandate"] = "x" * padding
+    exact = render(persona)
+    assert len(exact.encode("utf-8")) == 65536
+    assert build(persona) == exact
+    persona["mandate"] += "x"
+    assert len(build(persona).encode("utf-8")) > 65536
+    # An irreducible mandate alone is over the entire ceiling in either representation.
+    persona["mandate"] = "必" * 22000
+    assert len(build(persona).encode("utf-8")) > 65536
+
+
+@pytest.mark.parametrize("fill_count", [23, 90, 125, 252])
+def test_ordinary_controller_initial_revision_and_later_history_keep_persisted_snapshots(system, memory_service, monkeypatch, fill_count):
+    controller, state, owner, _ = system
+    persona = _seed_decision_lessons(controller, owner, memory_service, base=990 + fill_count * 10)
+    growth, _ = _growing_case_snapshot(fill_count)
+    book = growth["books"]["artifact-case-growth"]
+    original_case_file = controller.owners.case_file
+    def case_file(*args):
+        result = original_case_file(*args)
+        for gname, group in result["groups"].items():
+            group["items"].append({"item_id": f"{gname}:growth:original", "kind": "member_virtual_book",
+                                   "source_owner": "telemetry", "source_id": "artifact-case-growth",
+                                   "excerpt": json.dumps(book), "subject_fields": {"revision": 17}})
+        # Test owner provides a fresh source identity, not a digest of the prompt projection.
+        result["digest"] = regime_consumer.case_files._digest(result["groups"])
+        result["case_file_id"] = "casefile-" + result["digest"][:24]
+        return result
+    monkeypatch.setattr(controller.owners, "case_file", case_file)
+    prompts = []
+    def answer(pid, prompt):
+        prompts.append(prompt)
+        assert len(prompt.encode("utf-8")) <= 65536
+        obs = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+        cf = json.loads(prompt.split("\nRevision:", 1)[0].rsplit("\n", 1)[1])
+        roots = {"Observe": obs, "CaseFile": cf}
+        revised = "ProposalCaseFiles: " in prompt
+        if revised:
+            roots["ProposalCaseFiles"] = json.loads(prompt.split("ProposalCaseFiles: ", 1)[1])
+        case = roots["ProposalCaseFiles"]["0"] if revised else roots["CaseFile"]
+        marker = "REMOVAL-ONLY" if revised else "CYCLE-ONLY"
+        ids = [i["item_id"] for g in case["groups"].values() for i in g["items"]
+               if isinstance(i.get("excerpt"), str) and marker in i["excerpt"]]
+        assert ids
+        return {"orient": "Remove.", "proposals": [{"kind": "remove", "reason": "Review.",
+                "evidence_refs": [], "parameters": {"artifact_ref": "artifact-cycle"}, "case_file_item_ids": ids[:1]}]}
+    state["answer_fn"] = answer
+    packet = controller.consume_run(persona, "job-1", run(990))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None and len(prompts) == 2
+    assert cycle["turn_input_bytes"] <= 65536 and cycle["revision_turn_input_bytes"] <= 65536
+    for stored in cycle["case_files"].values():
+        for group in stored["groups"].values():
+            growth_item = next(i for i in group["items"] if i["item_id"].endswith(":growth:original"))
+            assert isinstance(growth_item["excerpt"], str)
+            assert json.loads(growth_item["excerpt"]) == book
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["case_files"] == cycle["case_files"]

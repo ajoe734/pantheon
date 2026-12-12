@@ -66,7 +66,8 @@ def build_daily_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str, A
     )
 
 
-def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str, Any]) -> str:
+def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str, Any], *,
+                               projected: bool = False) -> str:
     """The daily-cycle prompt for the brokered tool-call path (design H9 + P0-B).
 
     The persona reads its own memory bank at least once before submitting its first proposal, may
@@ -145,7 +146,9 @@ def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str
         "facts:meeting_action_result:<ticket_id>, facts:lesson_candidate_status:<id>) in case_file_item_ids; "
         "never cite private memory. Rely on recorded facts only.\n"
         "Persona:\n" + json.dumps({"persona_id": persona["persona_id"], "mandate": persona.get("mandate")})
-        + "\nObserve:\n" + json.dumps(bound_observe(observe), ensure_ascii=False, allow_nan=False)
+        + "\nObserve:\n" + json.dumps(dict(observe) if projected else bound_observe(observe),
+                                     ensure_ascii=False, allow_nan=False,
+                                     **({"separators": (",", ":")} if projected else {}))
     )
 
 

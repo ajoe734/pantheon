@@ -2504,10 +2504,27 @@ def test_long_research_note_preserves_2161_bytes_and_marks_truncation_with_conti
     assert hint["next_offset_bytes"] == first_slice["excerpt_kept_bytes"]
     assert hint["remaining_bytes"] == len(body_long.encode("utf-8")) - hint["next_offset_bytes"]
 
+    # The prompt projection's source anchor resolves to the same shipped owner
+    # read, including the original revision/checksum, never a synthetic endpoint.
+    from services.persona.persona_cycle_controller import _action_case_file, _project_case_file_for_prompt
+    action_row = {"ticket_id": t_long["ticket_id"], "revision": 2, "state": "returned",
+                  "deliverable": "Read the attached diagnostic note",
+                  "reviewer_sources": {"meeting_id": "review-meeting"}, "evidence_refs": [first_slice]}
+    original_observe = {"meeting_actions": {"runnable": [action_row]}}
+    original_case = _action_case_file({"groups": {"facts": {"items": []}}, "budgets": {}}, original_observe)
+    projected_case = _project_case_file_for_prompt(original_case, original_observe)
+    projected_item = projected_case["groups"]["facts"]["items"][0]
+    assert projected_item["subject_fields"]["ticket_id"] == t_long["ticket_id"]
+    assert projected_item["subject_fields"]["revision"] == 2
+    assert projected_item["evidence_refs"] == [
+        {k: first_slice[k] for k in ("kind", "artifact_id", "checksum")}]
+    source_row = original_observe["meeting_actions"]["runnable"][0]
+    assert source_row == action_row
+
     # Named continuation segment readback retrieves the exact remainder and verifies revision + checksum.
     tail_slice = controller.owners.read_action_evidence_segment(
-        persona, t_long["ticket_id"], t_long["evidence_refs"][0],
-        expected_revision=2, offset_bytes=hint["next_offset_bytes"],
+        persona, source_row["ticket_id"], source_row["evidence_refs"][0],
+        expected_revision=source_row["revision"], offset_bytes=hint["next_offset_bytes"],
     )
     assert end_marker in tail_slice["excerpt"]
     assert first_slice["excerpt"] + tail_slice["excerpt"] == body_long
