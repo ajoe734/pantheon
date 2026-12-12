@@ -1096,7 +1096,15 @@ def _meeting_persona_prompt(
                 " Before the round-2 evidence cutoff, the chair may optionally include chair_decision "
                 "(decision: continue, conclude, or wait_for_evidence with wait_for naming ticket_id "
                 "or a concrete research assignment, question, assignee, assignee_kind, acceptance_criterion, "
-                "and deadline_at/wait_seconds)."
+                "source_refs, and deadline_at/wait_seconds). Use your own judgment: name the missing fact that "
+                "could change the decision and whether it is obtainable. Conclude when the evidence justifies "
+                "it; wait only for a recoverable gap. For prior work already waiting, name its original "
+                "ticket_id and create nothing new. For new work give a concrete question/deliverable, an "
+                "existing accountable authorized assignee, a usable acceptance_criterion and deadline, and 1-8 "
+                "source_refs copied from visible shared case-file items (including an item evidencing the "
+                "gap); add required_data only if genuinely needed and human_requirement only for human-only "
+                "work. If no real source exists, never invent a reference: state the specific unresolved "
+                "reason, and do not present lack of evidence as a negative research result."
                 if round_val == 2
                 else ""
             )
