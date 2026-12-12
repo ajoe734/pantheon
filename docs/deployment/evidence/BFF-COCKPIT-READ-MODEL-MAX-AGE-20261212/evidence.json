@@ -1,0 +1,53 @@
+{
+  "task": "BFF-COCKPIT-READ-MODEL-MAX-AGE-20261212",
+  "owner": "Antigravity2",
+  "previous_owner": "Claude2",
+  "reviewer": "Codex",
+  "kind": "functional evidence (no hosted access; hosted verification is the cockpit coordinator's after release)",
+  "base": "dev ca51e6482",
+  "design": {
+    "change": "read path of CockpitReadModel only; _start, _run_build and _store are unchanged and service.py is unchanged",
+    "over_age": "copy whose later of last build and last attempt is >= PANTHEON_BFF_COCKPIT_READ_MODEL_MAX_SERVE_AGE_SECONDS (default 300, refresh interval..3600) starts or joins the rebuild, or waits on the existing condition for a slot, up to PANTHEON_BFF_COCKPIT_READ_MODEL_STALE_WAIT_SECONDS (default 8, 0..cold wait)",
+    "fallback": "stored copy with status refreshing and meta.read_model.rebuild_wait_exhausted true; the copy held before waiting is used even if the key was evicted meanwhile",
+    "event_loop": "the router already calls the overview composer through asyncio.to_thread (management_read_models/router.py), so the wait does not block the event loop",
+    "lru": "read() touches the key's least-recently-read position (move_to_end) on every cache hit under the condition, before any rebuild start or slot wait, as on dev; answer() touches again",
+    "wait_marking": "read() marks a wait only when time remains before the deadline: the future wait is skipped at zero budget, a prior condition wait keeps the mark"
+  },
+  "acceptance": {
+    "1": "test_first_read_after_hosted_idle_period_returns_a_copy_built_during_that_read; test_max_serve_age_and_stale_wait_are_bounded",
+    "2": "test_exhausted_stale_wait_returns_the_stored_copy_with_every_section (data and surfaces equal the stored copy); test_over_age_read_refreshes_its_lru_position_before_waiting (32 calibrated-shape keys, target read longest ago, 29737 s idle, one key inserted through the second slot while the target rebuild is gated then fails: the waiting reply and the next reply both keep all 3 trading_pulse.rankings rows, the old built_at and 5 section_errors; before the fix both lost the rows)",
+    "3": "test_copy_younger_than_max_serve_age_is_returned_without_waiting (31 s: returned while the build is gated, one rebuild)",
+    "4": "waited_seconds asserted present on cold and over-age reads that waited and absent on others; a zero budget (COLD_WAIT_SECONDS=0 or STALE_WAIT_SECONDS=0) is a poll and never reports a wait, whether the read starts the rebuild, joins it, or finds both slots busy (test_zero_cold_wait_never_reports_a_wait and test_zero_stale_wait_returns_the_stored_copy_without_reporting_a_wait, each with slots free and busy, on calibrated rows; the two free-slot cases failed before the fix); a wait on the condition for a slot stays marked; status values unchanged; execute-plans not edited",
+    "5": "test_failing_rebuild_makes_only_one_read_wait_per_max_serve_age (one waiting read, three immediate with section_errors, a second wait only after 301 s more)",
+    "6": "test_seven_concurrent_over_age_reads_start_one_rebuild_and_all_get_it (model lock acquirable while all seven wait); test_over_age_read_waits_for_a_rebuild_slot_within_the_stale_wait[True|False]",
+    "7": "before the change the hosted-case test failed: second read returned the old built_at (assert '2026-12-12T10:29:01.812386Z' > '2026-12-12T10:29:01.819596Z'); passes after. The injected clock drives the copy's age for the serve decision; age_seconds in the payload is wall-clock and is not moved by the test",
+    "8": "see runtime_budget",
+    "9": "BFF_API_CONTRACT.md 'Max serve age' paragraph; probe not edited; no existing test or assertion changed or removed (tests only appended; the architecture inventory rationale gained one clause)",
+    "10": "not run here; coordinator's hosted read-only check after release"
+  },
+  "runtime_budget": {
+    "writers": "no new writer, timer, thread or executor in product code (one test uses threading.Timer)",
+    "rebuilds": "still started only by a read; at most one per key per refresh interval",
+    "memory": "32 keys and 2 concurrent rebuilds unchanged",
+    "waiting_requests": "an over-age read holds its asyncio.to_thread worker for at most the stale wait",
+    "storage_manifest": "entry 'BFF cockpit tenant read model (process memory)' unchanged and still accurate; scripts/check_storage_manifest.py passed"
+  },
+  "verification": {
+    "python": ".venv-pantheon provisioned by scripts/dev/provision_python_distribution.py",
+    "passed": [
+      "from repo root with .venv-pantheon: services/control-plane/bff/tests/test_cockpit_tenant_read_model.py (42), test_bff_test_architecture.py (39), test_control_room_slim_views.py (12), test_bff_management_cockpit.py (34), test_cockpit_trading_overview.py (11): 137 passed, 1 skipped (optional measurement)",
+      "scripts/check_storage_manifest.py passed (394 entries, 0 failures)",
+      "scripts/ci_test_inventory.py check, scripts/check_test_wall_clock.py check, and pytest scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py (44 passed)",
+      "scripts/check_staged_generated_files.py --diff-name-status, scripts/git/check_commit_trailers.py --range origin/dev..HEAD, and git diff --check origin/dev...HEAD passed",
+      "diagnostic local run of unrelated CI-red test services/consultation/tests/test_panel_lease_renewal.py: 4 passed in 3.33s"
+    ]
+  },
+  "residual_findings": [
+    "Out-of-scope CI flake (matches docs/operations/problem-register.md Dev Branch CI Gate test-only regressions timing class): PR #8836 prior head 5f4275779 failed Branch CI Gate run 48971048328 job 150625274987 Service suites (postgres) on services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing (assert 1000445.0 - 1000000.0 <= 410.0). Its background tick_clock thread sleeps 1 ms and advances clock[0] += 5 while fast_poll waits 5 ms; ~15-20 ms of scheduling jitter under 4-way parallel postgres CI load pushes clock[0] past budget+LEASE/3+10. Passes locally (4 passed in 3.33s) and on dev base run 48970772573; untouched here because services/consultation is outside BFF cockpit scope.",
+    "When owners fail for every section, the rebuild still completes and records section_errors: the waiting read returns the old values with status current, an old age_seconds and no rebuild_wait_exhausted. Hosted check 10 (age under 60 or exhausted) would not hold during such an outage; section_errors names the cause.",
+    "While a slow rebuild is still in flight (up to the 30 s build deadline) each new over-age read joins it and waits up to the stale wait; the once-per-max-serve-age limit starts when the attempt is recorded.",
+    "A read that gives up waiting for a rebuild slot records no attempt, so the next read of that key waits again.",
+    "docs/operations/problem-register.md is updated by the remediation coordinator.",
+    "A key evicted by 32 other keys read while its own rebuild is in flight still has no previous entry in _store, so a failed rebuild publishes empty sections (same on dev); fixing it is outside the read path."
+  ]
+}
