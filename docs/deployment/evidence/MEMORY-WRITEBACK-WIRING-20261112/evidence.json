@@ -5,7 +5,7 @@
   "recorded_at": "2026-12-12",
   "source_status": "residual_implemented_pending_independent_review",
   "hosted_status": "external_wait",
-  "integration_base": "8795433fd",
+  "integration_base": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
   "review_decision": "pending_assigned_reviewer",
   "prior_pr_7262_functional_receipt": {
     "owner": "Codex",
@@ -18,8 +18,27 @@
     "review_url": "https://github.com/ajoe734/pantheon/pull/7262#pullrequestreview-5880432691",
     "source_functional_record": "Preserved unchanged from canonical task completion_tracks.functional."
   },
+  "prior_pr_8819_review_receipt": {
+    "owner": "Antigravity2",
+    "reviewer": "Codex",
+    "recorded_at": "2026-12-12T01:26:51Z",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8819",
+    "head_sha": "298ca5d1138891d322cbf0dcbba17703c8c48ea5",
+    "integration_base": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "review_url": "https://github.com/ajoe734/pantheon/pull/8819#pullrequestreview-6309340600",
+    "superseded_reason": "Branch CI Gate Smoke acceptance failed on pre-existing services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py 30-day retention expiration before PR #8818 landed on dev. Retained as genuine historical product-review evidence; old-head checks and approval do not approve the new composed head."
+  },
   "residual_20261212_postmortem_binding_owner": {
     "scope": "Published postmortem learning_feedback_bridge must resolve the real Persona owner of persona_capital_binding_id via Capital GET /api/bindings/{binding_id}, never derive a persona ID by stripping pcb-.",
+    "dev_baseline_refresh_20261212": {
+      "merged_dev_commit": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+      "merge_commit_on_branch": "2c60436ce2e261c1b91d09c2948d7e1d3c494b91",
+      "source_pr": "https://github.com/ajoe734/pantheon/pull/8818",
+      "inherited_replay_test_path": "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+      "inherited_replay_test_blob": "0d199faff8c767c402a068df1c34c6e13f58b6f3",
+      "inherited_replay_test_check": "retention_days=0 verified on line 179; passed in composed batch 1.",
+      "product_diff_preserved": "Exact byte-for-byte product/test/compose diff preserved relative to 8795433fdc..298ca5d11; merged fixed dev baseline once without waiting for #8821. Fresh independent Codex review and full required CI remain required for the new exact head."
+    },
     "offline_source_evidence": {
       "path": "/tmp/pantheon-memory-owner-readback-c0lcugr0/offline-comparison.json",
       "sha256": "ce86b8db5c5b6a509c67450b6cd5f52340a4a0df56c0847ca216fba2bede82e0",
@@ -37,6 +56,57 @@
       "Added integration regressions in services/research/tests/test_memory_writeback_wiring.py (driving real learning_feedback_bridge, real Capital strict-JWT route, real Memory learn-feedback/retrieve, and real Governance authz with only urllib.request.urlopen faked) and updated services/postmortems/test_main_routes.py."
     ],
     "validation": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+        "exit_status": 0,
+        "result": "102 passed, 17 warnings in 29.58s",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 (includes inherited replay test blob 0d199faff8c767c402a068df1c34c6e13f58b6f3)"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/research/tests/test_research_orchestrator_http_service.py services/persona/test_pool_autonomy_cycle.py -k \"not slow\"",
+        "exit_status": 0,
+        "result": "398 passed, 10 skipped, 3 deselected, 639 warnings, 2 subtests passed in 153.72s",
+        "skip_reason": "External Hindsight container/URL and PostgreSQL usefulness DSN not set in worker host",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings scripts/test_paper_runtime_topology_contract.py scripts/test_dev_paper_principal_renewal.py scripts/test_issue_dev_paper_principals.py scripts/test_persona_cycle_owner_ports_compose_contract.py",
+        "exit_status": 0,
+        "result": "172 passed, 1 warning in 137.47s",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings scripts/test_dev_release_artifacts.py -k \"learning_feedback or capital or compose or steady\"",
+        "exit_status": 0,
+        "result": "18 passed, 204 deselected in 90.86s",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": "docker compose --profile root config -q",
+        "exit_status": 0,
+        "result": "passed",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py",
+        "exit_status": 0,
+        "result": "passed",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_status": 0,
+        "result": "test inventory ok; test wall-clock check: ok",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": "git diff --check origin/dev...HEAD && git diff --name-status origin/dev...HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status",
+        "exit_status": 0,
+        "result": "passed",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      }
+    ],
+    "prior_head_298ca5d11_validation": [
       {
         "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
         "exit_status": 0,
