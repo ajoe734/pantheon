@@ -931,6 +931,10 @@ def read_served_identity(*, fe_url: str, bff_url: str, fetch=_fetch_json) -> dic
 
 # scripts/ whole: existing callers import same-revision helpers (e.g. verify_agora_viz_v22_hosted_acceptance)
 PROBE_SOURCE_PATHS = ("acceptance", "scripts")
+# non-code inputs the selected callers read relative to their extracted root (e.g. the Agora v2.2 helper's
+# storage manifest and program evidence); optional: a revision may predate them
+PROBE_CONTEXT_PATHS = ("docs/operations/storage-manifest.json",
+                       "docs/deployment/evidence/AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208")
 PROBE_SOURCE_BASE_REF = "dev"
 PROBE_SOURCE_FETCH_DEPTH = 1000
 
@@ -978,6 +982,10 @@ def materialize_probe_source(sha: str, *, repo: Path, dest: Path, runner=_run) -
         code, listed = _git(repo, ["ls-tree", "--name-only", sha, "--", path], runner=runner)
         if code == 0 and listed.strip():
             present.append(path)
+    for path in PROBE_CONTEXT_PATHS:
+        code, listed = _git(repo, ["ls-tree", "--name-only", sha, "--", path], runner=runner)
+        if code == 0 and listed.strip():
+            present.append(path)
     if "acceptance" not in present:
         raise ProbeSourceUnavailable(f"served revision {sha[:12]} has no acceptance/ directory")
     code, out = _git(repo, ["archive", "--format=tar", f"--output={archive}", sha, *present], runner=runner)
@@ -988,6 +996,9 @@ def materialize_probe_source(sha: str, *, repo: Path, dest: Path, runner=_run) -
     code, out = runner(["tar", "-x", "-f", str(archive), "-C", str(tree)], {"PATH": os.environ.get("PATH", "")}, 120)
     if code != 0:
         raise ProbeSourceUnavailable(f"could not extract probe source at {sha[:12]}: {out.strip()[-300:]}")
+    code, gitdir = _git(repo, ["rev-parse", "--absolute-git-dir"], runner=runner)
+    if code == 0 and gitdir.strip():  # repository context: callers resolve ancestry with git -C <root>
+        (tree / ".git").write_text(f"gitdir: {gitdir.strip()}\n", encoding="utf-8")
     return {"probes_dirs": [tree / "acceptance" / "probes", tree / "scripts" / "acceptance"],
             "state_probes": tree / STATE_PROBES_PATH, "source": "served-revision"}
 
@@ -996,6 +1007,8 @@ def load_served_probes(sha: str, *, repo: Path, dest: Path, runner=_run) -> tupl
     """(state probes, classification, source info) of the served revision; raises ProbeSourceUnavailable."""
     source = materialize_probe_source(sha, repo=repo, dest=dest, runner=runner)
     try:
+        if not Path(source["state_probes"]).is_file():
+            raise FileNotFoundError(f"{STATE_PROBES_PATH} absent at served revision")
         state = load_state_probes(source["state_probes"])
         probes = split_probes(discover_probes_in(source["probes_dirs"]), state)[1]
     except Exception as exc:

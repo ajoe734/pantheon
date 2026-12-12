@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -2904,3 +2905,43 @@ def test_pinned_state_materializes_same_revision_scripts_helper_for_existing_cal
                                                             runner=_offline_runner(repo)))
     assert outcome["status"] == "passed", outcome
     assert any(r["id"] == "probe:caller" and r["status"] == "passed" for r in outcome["results"])
+
+
+def test_pinned_state_missing_served_manifest_is_pending_not_passed(tmp_path):
+    repo, served, git, _ = _git_repo(tmp_path, "exit 0\n")
+    git("rm", "-q", "acceptance/state_probes.json")
+    git("commit", "-q", "-m", "no manifest")
+    served = git("rev-parse", "HEAD")
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ),
+        fetch=_served(backend=served),
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path / "w",
+                                                            runner=_offline_runner(repo)))
+    assert outcome["status"] == "pending" and outcome["reason"] == "probe_source_unavailable", outcome
+    assert outcome["results"] == []
+
+
+def test_pinned_state_ships_real_agora_entrypoint_inputs(tmp_path):
+    """The actual selected Agora caller + helper find the served revision's storage manifest and git context."""
+    repo, _, git, _ = _git_repo(tmp_path, "exit 0\n")
+    real = Path(stage.__file__).resolve().parents[1]
+    (repo / "scripts" / "acceptance").mkdir(parents=True)
+    for rel in ("scripts/acceptance/agora-viz-v22-hosted-acceptance",
+                "scripts/verify_agora_viz_v22_hosted_acceptance.py", "docs/operations/storage-manifest.json"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real / rel, repo / rel)
+    git("add", "-A")
+    git("commit", "-q", "-m", "agora served")
+    served = git("rev-parse", "HEAD")
+    (repo / "docs" / "operations" / "storage-manifest.json").write_text("{}")
+    git("commit", "-aq", "-m", "newer manifest")
+    source = stage.materialize_probe_source(served, repo=repo, dest=tmp_path / "w", runner=_offline_runner(repo))
+    root = source["state_probes"].parents[1]
+    assert (root / "docs" / "operations" / "storage-manifest.json").read_text() != "{}"
+    code = subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys; sys.path.insert(0, 'scripts'); import verify_agora_viz_v22_hosted_acceptance as v; "
+         "assert v.STORAGE_MANIFEST.is_file(); "
+         f"assert v._git_is_ancestor(v.REPO_ROOT, '{served}', '{served}') is True"],
+        cwd=root, capture_output=True, text=True)
+    assert code.returncode == 0, code.stderr
