@@ -1,10 +1,13 @@
 {
   "task": "DEV-RESTORE-WHOLE-CONTAINER-ENV-20261212",
   "class": "RC1 WP1.3/WP1.5 compensation: settings lost on restore",
-  "owner": "Claude2",
-  "reviewer": "Antigravity2",
+  "owner": "Codex",
+  "reviewer": "Claude",
   "incident": {
-    "instances": ["2026-12-10 morning compensation and Root 110 restore (proposer id empty)", "Root 113 restore 2026-12-11 11:43Z (id token and token file empty)"],
+    "instances": [
+      "2026-12-10 morning compensation and Root 110 restore (proposer id empty)",
+      "Root 113 restore 2026-12-11 11:43Z (id token and token file empty)"
+    ],
     "problem": "Capture kept only STACK_ENV_KEYS and the CONTROL_POSTURE name lists; restore re-derived every other value from the caller, so values set at deploy time fell back to Compose defaults and the 12-11 paper risk renewals stopped."
   },
   "solution": {
@@ -12,7 +15,7 @@
     "restore": "Whole-stack scope loads the file, refuses a file whose per-service hash differs from the baseline, applies the whole env as a Compose environment override for each recreated service ('$' written as '$$'), and resets with '!reset null' every Compose-rendered key the baseline lacked. An unchanged image is skipped only when its env hash also equals the baseline.",
     "readback": "Per-service env hash comparison; a mismatch names the service and the differing key names only.",
     "one_env_path": "STACK_ENV_KEYS, the CONTROL_POSTURE env name lists, and the interim broker env helper (deploy script prepare_dev_restore_runtime_env and issue_dev_paper_principals.py --output-runtime-env) are deleted.",
-    "cleanup": "Override file removed in a finally after success, failure and timeout. The env file is kept until the switch ends; workflow step restore_env_cleanup runs remove_restore_env at the end of deploy-dev (no switch job follows) and of coordinate-dev-release (always(), also when verification and compensation are skipped). It deletes the file only when run id, attempt and candidate id are this run's; another run's file is left alone. A dead runner leaves the file for the next capture to overwrite.",
+    "cleanup": "The driver removes the 0600 override in finally on success, error and timeout. The workflow keeps restore-env.json available through compensation. It cleans up at deploy-dev end if no switch follows, otherwise in coordinate-dev-release even if verification and compensation were skipped. Publication, capture sweep and switch cleanup use flock on the same private directory. Cleanup holds it across identity read, sweep and unlink. A foreign run, attempt or candidate leaves the file and stages intact. Matching cleanup and the next capture remove orphaned images/.restore-*/images.json stages and root .restoreenv-tmp-* partials. Capture replaces a dead runner's fixed file atomically.",
     "unchanged": "Restore deadlines of DEV-RESTORE-UP-DEADLINE-PROFILES-20261210, readback of DEV-DEPLOY-ROLLBACK-RESTORE-READBACK-20261123, and all lease controller pins and checksums."
   },
   "acceptance_map": {
@@ -20,44 +23,75 @@
     "2": "test_real_compose_applies_the_whole_baseline_env_and_resets_every_key_the_baseline_lacks (real docker compose config), dollar-sign tests",
     "3": "per-service skip and readback tests; failures carry env_keys names only",
     "4": "workflow and issuer tests assert the helper and name lists are gone",
-    "5": "test_override_file_is_removed_after_success_failure_and_timeout, test_nonprod_dev_artifact_workflow.py cleanup and run-isolation tests",
+    "5": [
+      "test_override_file_is_removed_after_success_failure_and_timeout",
+      "test_switch_cleanup_removes_interrupted_driver_override preserves the actual first override by moving its stage before unwinding, then checks foreign and matching cleanup",
+      "test_next_capture_overwrites_a_dead_runners_file_and_sweeps_its_stages uses the driver layout and operator-bff fixture",
+      "test_cleanup_serializes_replacement_from_identity_read_through_unlink probes writer contention at both boundaries",
+      "test_cleanup_command_runs_from_stdin_as_the_workflow_pipes_it runs with a scratch root and requires foreign, removed and absent in order",
+      "test_nonprod_dev_artifact_workflow.py covers switch ownership, skipped steps and run isolation"
+    ],
     "6": "see token_review",
     "7": "see runtime_budget",
     "8": "baseline fixtures differ from Compose defaults in a credential id and a boolean switch",
-    "9": "hosted, not claimed here; left to the operator acceptance task",
+    "9": "Deferred to the operator's next natural hosted restore. Require matching hashes for every restored service and a present PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID on operator-bff.",
     "10": "see changed_assertions"
   },
   "token_review": {
-    "env_only_services": {
-      "EVOLUTION_AUTH_TOKEN": ["postmortems", "operator-bff", "learning-feedback-bridge", "evolution", "evolution-dispatch-worker", "evolution-daily-sweep-scheduler"],
-      "EVOLUTION_AUTH_TOKEN_with_optional_file": ["persona (EVOLUTION_AUTH_TOKEN_FILE also supported)"],
-      "AUTO_CONSUMER_EVOLUTION_TOKEN": ["persona-evaluator-agent"],
-      "CONSULTATION_SERVICE_TOKEN": ["consultation-svc", "training-session-svc", "operator-bff", "persona", "persona-evaluator-agent"],
-      "CONSULTATION_API_TOKEN": ["consultation-svc", "persona"]
+    "scope": "Dev docker-compose.yml environment bindings and service readers for the three AC6 shared secrets, the enrollment JWT and the broker credentials carried by the retired helper. No hosted credential inspection.",
+    "env_only_paths": {
+      "EVOLUTION_AUTH_TOKEN": [
+        "postmortems (main.py)",
+        "operator-bff (core/owner_reads.py and command_adapters/base.py)",
+        "learning-feedback-bridge (learning_feedback_bridge.py)",
+        "evolution (main.py)",
+        "evolution-dispatch-worker (dispatch_worker.py)",
+        "evolution-daily-sweep-scheduler (scheduler_worker.py)"
+      ],
+      "AUTO_CONSUMER_EVOLUTION_TOKEN": "persona-evaluator-agent reads this alias of EVOLUTION_AUTH_TOKEN directly in persona_evaluator_agent.py.",
+      "CONSULTATION_SERVICE_TOKEN": [
+        "consultation-svc inbound auth.py",
+        "training-session-svc consultation_client.py",
+        "operator-bff operations_consultation.py and strategy_workshop/operations.py",
+        "persona-evaluator-agent persona_evaluator_agent.py"
+      ],
+      "CONSULTATION_API_TOKEN": "consultation-svc workflow_executor.py prefers this outbound token then the service token. Compose maps both to the service secret there. Training and BFF clients allow API as fallback but Compose supplies only the service token to those services.",
+      "broker_and_MCP": "Compose supplies PERSONA_TOOL_BROKER_TOKEN to openclaw-gateway and openclaw-gateway-adapter. The adapter also gets aliases of the service secrets used by research-orchestrator-svc and research-worker-gateway-compute-svc. The deploy issuer uses persistent secrets for these, outside its JWT refresh loop."
     },
-    "source": "docker-compose.yml environment blocks; a service listed reads the token from env, with no file alternative unless stated.",
-    "lifetime": "EVOLUTION_AUTH_TOKEN, CONSULTATION_SERVICE_TOKEN and CONSULTATION_API_TOKEN are static values passed through from the deploy environment; they carry no expiry claim, so an env copy cannot expire. The issuer JWTs (24 h TTL_SECONDS, re-issued hourly into files) do expire; an env copy is never applied after 20 h, tied to those constants by test_env_copy_never_outlives_the_issuer_token_lifetime."
+    "file_first_paths": [
+      "operator-bff persona_paper_enrollment.py calls services/service_token_file.py configured_service_token for PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN. A configured file wins and an unreadable configured file fails closed. Only an unset or empty file setting selects inline env.",
+      "persona uses file-aware evolution readers in pool_autonomy_cycle.py, harness_adoption.py and owner_port_health.py. Compose exposes EVOLUTION_AUTH_TOKEN_FILE but the issuer supplies no file for this shared secret.",
+      "persona_cycle_controller.py and consultation-svc meeting_outputs.py use configured_service_token for CONSULTATION_SERVICE_TOKEN. Persona owner_port_health.py also checks CONSULTATION_API_TOKEN as fallback. Compose passes these consultation secrets inline, with no file binding. Persona API defaults to its service secret."
+    ],
+    "lifetime": "scripts/issue_dev_paper_principals.py issue_environment passes through all three shared secrets. They are outside CONSUMER_FILES. Evolution token mode (services/evolution/main.py) and consultation service auth (services/consultation/auth.py) compare bearer strings with hmac.compare_digest. The consultation API token is an outbound credential. These paths impose no JWT expiry. Rotation or mismatched configuration can still invalidate a credential.",
+    "capture_age": "20 hours limits file age only. A captured JWT may already be expired. Dev paper JWT TTL is 24 hours and the issuer refreshes files hourly. Inline copies do not refresh. Exact env readback cannot prove authentication.",
+    "tests": [
+      "test_evolution_and_consultation_tokens_are_passed_through_across_jwt_renewal verifies all three and the API fallback across more than 24 hours",
+      "test_fresh_capture_keeps_expired_proposer_jwt_but_configured_file_takes_precedence verifies a 25-hour-old JWT fails authentication yet round-trips at capture age 5 seconds. The selected file token verifies, a missing configured file fails and an unconfigured path selects the inline value."
+    ]
   },
   "runtime_budget": {
     "files": 1,
     "size": "about 104 KB raw Config.Env (58 containers, 103626 bytes measured on hosted dev 2026-12-10), about 125 KB as JSON",
     "growth_per_day": "none; each capture replaces the file whole",
     "cap": "one file, 512 KiB, 128 services",
-    "registered_in": "docs/operations/storage-manifest.json runtime_budgets entry release-artifacts/restore-env.json (same path as the manifest file; no alternative path was needed)"
+    "registered_in": "docs/operations/storage-manifest.json runtime_budgets entry release-artifacts/restore-env.json (same path as the manifest file; no alternative path was needed)",
+    "cadence": "One write per Dev Root capture. Switch cleanup once per capture, with recovery on the next capture.",
+    "cleanup": "Matching switch cleanup removes the fixed file. One transient capture sibling and one private override stage during normal operation. Matching cleanup and next capture sweep interruptions. Directory locking adds no file."
   },
   "changed_assertions": {
     "justification": "Every removed assertion tested a mechanism AC4 orders deleted (name-list env capture, control_env posture lists, broker runtime env helper and its --output-runtime-env mode, recorded env of only PANTHEON_TENANT_ID and GIT_SHA). Each is replaced by a stronger check on the same behaviour: whole-env hash equality, exact override content, key-name-only diagnostics, a real docker compose render of the override, and workflow cleanup/isolation checks. The issuer secret-never-in-diagnostics check is kept as test_capture_never_prints_or_returns_environment_values. The workflow-test fixture env changed because the v2 baseline carries env_sha256 instead of an env map.",
-    "no_test_skipped_or_loosened": true
+    "no_test_skipped_or_loosened": true,
+    "correction": "Retained both age budget inequalities, asserted the 20 h limit and renamed the test to remove an unsupported token-validity inference. Added real issuer and verifier tests. Kept root cleanup checks, added images directory checks and replaced the stdin test's permissive host-dependent outcome with three exact scratch outcomes."
   },
   "verification": {
-    "environment": "scratch venv with pytest, pytest-xdist, jsonschema, fastapi, pydantic, flask, httpx, requests",
+    "environment": "Local scratch Python environment, pytest 9.2.0, pytest-xdist 3.9.0, Docker Compose v5.5.0. Synthetic credentials only.",
     "commands_and_results": [
-      "pytest scripts/test_dev_release_artifacts.py (-n 8): 249 passed, 2 skipped (pre-existing skips)",
-      "pytest scripts/test_dev_release_artifact_driver.py: 338 passed",
-      "pytest scripts/test_issue_dev_paper_principals.py: 122 passed",
-      "pytest scripts/test_nonprod_dev_artifact_workflow.py: 184 passed",
-      "pytest scripts/test_capture_dev_artifact_baseline.py: 190 passed"
+      "python -m pytest -n 8 -q -rs --tb=short scripts/test_dev_release_artifacts.py scripts/test_dev_release_artifact_driver.py scripts/test_issue_dev_paper_principals.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_capture_dev_artifact_baseline.py — 1088 passed, 2 skipped, exit 0. Real Compose rendering passed. Existing skips require an isolated pgvector image and a separate frontend digest helper with Node.",
+      "python3 scripts/check_storage_manifest.py --output <scratch> — 394 entries, no failures, exit 0",
+      "python -m unittest scripts.test_check_storage_manifest — 11 passed, exit 0",
+      "bash -n scripts/deploy_nonprod_vm.sh — exit 0"
     ],
-    "hosted": "No VM, SSH, hosted access or deployment by this worker; AC9 is for the operator acceptance task."
+    "hosted": "Functional evidence only. No VM, SSH, hosted checks or deployment. AC9 is pending operator acceptance."
   }
 }
