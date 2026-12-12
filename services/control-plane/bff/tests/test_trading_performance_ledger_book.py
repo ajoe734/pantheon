@@ -1,0 +1,178 @@
+"""Account realized PnL reads the published runtime ledger book (RC4 WP4.4 step 3a).
+
+Summaries are built by the real telemetry store from a published book, so the key that names the source
+(``positions_source``) and the ``ledger_book`` shape are the ones telemetry writes. The four net realized
+values are the hosted accounts of 2026-12-12; how each net splits into gross and costs, and into symbols,
+is synthetic (only the net is exact in every ledger).
+"""
+from __future__ import annotations
+
+import copy
+
+import pytest
+
+from services.control_plane.bff.management_read_models.trading_performance import (
+    compute_trading_portfolio_totals,
+    extract_binding_ledger_performance,
+)
+from services.control_plane.bff.personas.service import _capital_pool_totals
+from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+from services.telemetry.test_runtime_summary_ledger_book import REFUSED, ROW_2330, facts, heartbeat
+
+SNAP = "2026-12-12T03:00:00Z"
+PERSONA_RT = "rt-persona-paper-9a93b9d77c9fb6cbafb8"
+
+
+def _cost(gross, costs):
+    return {"average_price": None, "quantity": 0.0, "realized_pnl": gross, "costs": costs, "costs_known": True}
+
+
+# runtime -> (pool, total pnl, net realized, book gross, book costs, recompute entries incl. closed symbols, rows)
+ACCOUNTS = {
+    "rt-3252fa75": ("pool-a", -588.754688, -588.754688, -500.0, 88.754688,
+                    {"2317.TWSE": _cost(-500.0, 88.754688)}, ()),
+    "rt-3b65a843": ("pool-b", 16455.284196, 16455.284196, 16700.0, 244.715804,
+                    {"ssf:SRF:202611": _cost(16500.0, 170.17), "0050.TWSE": _cost(200.0, 74.545804)}, ()),
+    "rt-ad81501b": ("pool-a", 1905.277125, 1905.277125, 2000.0, 94.722875,
+                    {"2330.TWSE": _cost(2000.0, 94.722875)}, ()),
+    PERSONA_RT: ("pool-b", 69.505, -30.495, 0.0, 30.495, {"2330.TW": _cost(0.0, 30.495)}, (ROW_2330,)),
+}
+UNREALIZED = {"rt-3252fa75": 0.0, "rt-3b65a843": 0.0, "rt-ad81501b": 0.0, PERSONA_RT: 100.0}
+
+
+def _binding(runtime_id):
+    return {"runtime_id": runtime_id, "runtime_binding_id": "rb-" + runtime_id, "persona_id": "p-" + runtime_id,
+            "capital_pool_id": ACCOUNTS[runtime_id][0], "deployment_stage": "paper", "status": "active"}
+
+
+def _summary(runtime_id, book_facts=None):
+    _pool, pnl, _net, gross, costs, cost_by_symbol, rows = ACCOUNTS[runtime_id]
+    binding_id = "rb-" + runtime_id
+    if book_facts is None:
+        book_facts = {**facts(5, rows=rows, binding_lineage=(binding_id,)), "realized_pnl": gross,
+                      "total_costs": costs}
+    store = RuntimeSummaryProjectionStore(None)
+    event = heartbeat(book_facts, binding=binding_id, at="2026-12-12T02:00:00Z")
+    event["runtime_id"] = runtime_id
+    store.project_event(event)
+    raw = copy.deepcopy(next(iter(store._summaries.values())))
+    raw["_cost_by_symbol"] = copy.deepcopy(cost_by_symbol)
+    raw["quarter_equity_observations"] = [{
+        "runtime_id": runtime_id, "binding_id": binding_id, "status": "known",
+        "valuation_method": "fill_cash_ledger_mark_to_market", "as_of": "2026-12-12T02:00:00Z",
+        "initial_cash": 100000.0, "equity": 100000.0 + pnl, "pnl": pnl, "cash": 100000.0 + pnl,
+        "period_start_at": "2026-10-01T00:00:00Z", "currency": "TWD",
+    }]
+    return raw
+
+
+def _perf(runtime_id, raw):
+    return extract_binding_ledger_performance(_binding(runtime_id), raw, snapshot_at=SNAP)
+
+
+def _before(raw):
+    """The same summary as telemetry served it before this change: no source key, so today's order."""
+    return {k: v for k, v in raw.items() if k != "positions_source"}
+
+
+def test_four_hosted_accounts_and_their_sums_are_the_same_before_and_after():
+    results = {}
+    for name, shape in (("before", _before), ("after", lambda raw: raw)):
+        rows = []
+        for runtime_id in ACCOUNTS:
+            raw = _summary(runtime_id)
+            assert raw["positions_source"] == "ledger_book"
+            rows.append(_perf(runtime_id, shape(raw)))
+        for runtime_id, row in zip(ACCOUNTS, rows):
+            assert row["realized_pnl"] == pytest.approx(ACCOUNTS[runtime_id][2], abs=1e-6), (name, runtime_id)
+            assert row["unrealized_pnl"] == pytest.approx(UNREALIZED[runtime_id], abs=1e-6), (name, runtime_id)
+        totals = compute_trading_portfolio_totals(rows)
+        assert totals["unrealizedPnl"] == pytest.approx(100.0, abs=1e-6), name
+        assert totals["total_pnl"] == pytest.approx(17841.311633, abs=1e-6), name
+        pools = {}
+        for pool_id in ("pool-a", "pool-b"):
+            pools[pool_id] = _capital_pool_totals([r for r in rows if r["capital_pool_id"] == pool_id])
+        results[name] = pools
+    for name, pools in results.items():
+        assert pools["pool-a"]["realized_pnl"] == pytest.approx(1316.522437, abs=1e-6), name
+        assert pools["pool-a"]["unrealized_pnl"] == pytest.approx(0.0, abs=1e-6), name
+        assert pools["pool-b"]["realized_pnl"] == pytest.approx(16424.789196, abs=1e-6), name
+        assert pools["pool-b"]["unrealized_pnl"] == pytest.approx(100.0, abs=1e-6), name
+
+
+@pytest.mark.parametrize("damage", [
+    lambda raw: raw.update(_cost_withheld=True),
+    lambda raw: [entry.update(costs_known=False) for entry in raw["_cost_by_symbol"].values()],
+    lambda raw: raw.pop("_cost_by_symbol"),
+    lambda raw: raw.update(_cost_by_symbol={"2330.TW": _cost(999.0, 1.0)}),
+    lambda raw: raw.update(realized_pnl=999.0),
+], ids=["cost_withheld", "costs_unknown", "no_cost_ledger", "different_recompute", "stray_summary_realized_pnl"])
+def test_a_used_book_is_not_changed_by_the_recompute_or_a_summary_value(damage):
+    raw = _summary("rt-3b65a843")
+    damage(raw)
+    row = _perf("rt-3b65a843", raw)
+    assert row["realized_pnl"] == pytest.approx(16455.284196, abs=1e-6)
+    assert "realized_pnl" not in row["unavailable_reasons"]
+
+
+def test_only_the_net_of_the_book_is_used_and_published():
+    raw = _summary("rt-ad81501b")
+    # Another gross/cost split with the same net (a closed segment without fill costs): same result.
+    raw["ledger_book"]["account_facts"].update(realized_pnl=1905.277125 + 7.0, total_costs=7.0)
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] == pytest.approx(1905.277125, abs=1e-6)
+    assert not {"total_costs", "gross_realized_pnl", "costs"} & set(row)
+
+
+def test_refused_or_null_positions_book_gives_no_realized_pnl_and_names_the_book():
+    for book_facts in (None, {**facts(6, rows=None, reason="paper_ledger_rows_unreadable",
+                                      binding_lineage=("rb-rt-ad81501b",))}):
+        raw = _summary("rt-ad81501b", book_facts)
+        if book_facts is None:  # a refusal newer than the stored book
+            store = RuntimeSummaryProjectionStore(None)
+            for n, published in enumerate((facts(5), REFUSED), start=1):
+                store.project_event(heartbeat(published, n=n, at=f"2026-12-12T02:00:{n:02d}Z",
+                                              binding="rb-rt-ad81501b"))
+            refused = next(iter(store._summaries.values()))
+            raw.update(positions_source=refused["positions_source"], ledger_book=refused["ledger_book"])
+        raw["realized_pnl"] = 999.0  # a summary value never stands in for an unavailable book
+        assert raw["positions_source"] == "ledger_book_unavailable"
+        row = _perf("rt-ad81501b", raw)
+        assert row["realized_pnl"] is None
+        assert row["unrealized_pnl"] is None
+        assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_unavailable"
+        assert row["unavailable_reasons"]["unrealized_pnl"] == "ledger_book_unavailable"
+
+
+def test_a_used_book_without_totals_gives_no_value_instead_of_the_recompute():
+    raw = _summary("rt-ad81501b")
+    raw["ledger_book"]["account_facts"]["total_costs"] = None
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] is None
+    assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_realized_pnl_unavailable"
+
+
+@pytest.mark.parametrize("source", ["recompute", None])
+def test_recompute_or_a_missing_key_keeps_todays_order(source):
+    raw = _summary("rt-ad81501b")
+    raw["ledger_book"]["account_facts"].update(realized_pnl=5000.0, total_costs=1.0)  # must be ignored
+    raw.pop("positions_source")
+    if source:
+        raw["positions_source"] = source
+    assert _perf("rt-ad81501b", {**raw, "realized_pnl": 12.5})["realized_pnl"] == 12.5
+    assert _perf("rt-ad81501b", raw)["realized_pnl"] == pytest.approx(1905.277125, abs=1e-6)
+    raw.pop("_cost_by_symbol")
+    raw.update(positions=[{"symbol": "2330.TW", "quantity": 1.0, "realized_pnl": 3.0}], positions_status=None)
+    assert _perf("rt-ad81501b", raw)["realized_pnl"] == 3.0
+
+
+@pytest.mark.parametrize("source", [None, "unknown"])
+def test_a_present_null_or_unknown_source_gives_no_value_instead_of_the_recompute(source):
+    raw = _summary("rt-ad81501b", facts(6, rows=None, reason="paper_ledger_rows_unreadable",
+                                        binding_lineage=("rb-rt-ad81501b",)))
+    raw["positions_status"] = "unavailable"
+    raw["positions_source"] = source
+    assert raw["_cost_by_symbol"]
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] is None
+    assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_unavailable"
