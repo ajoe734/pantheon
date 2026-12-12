@@ -530,20 +530,20 @@ def test_a_card_never_starts_while_the_weekly_template_evaluation_runs_a_batch(t
     assert result["deferred"][0]["reason"] == TEMPLATE_BATCH_RUNNING_REASON
 
 
-def test_the_scheduled_template_step_holds_the_same_lock_and_waits_for_a_card(tmp_path, monkeypatch):
+def test_the_scheduled_template_batch_holds_the_same_lock_and_waits_for_a_card(tmp_path, monkeypatch):
     from services.research.alpha_replication import replication_controller as rc
 
     held_inside: list[bool] = []
     done = threading.Event()
 
     class Scheduler:
-        def step(self) -> dict[str, str]:
+        def _run_batch(self, *args: Any) -> dict[str, str]:
             held_inside.append(MARKET_EVALUATION_LOCK.locked())
             done.set()
             return {"action": "batch_evaluated"}
 
         def run_forever(self, stop: Any, log: Any) -> None:
-            pass  # the thread body is not under test: the step wrapper is
+            pass  # the thread body is not under test: the batch wrapper is
 
     scheduler = Scheduler()
     monkeypatch.setattr("services.research.alpha_templates.schedule.build_production_scheduler",
@@ -551,11 +551,11 @@ def test_the_scheduled_template_step_holds_the_same_lock_and_waits_for_a_card(tm
     monkeypatch.delenv("ALPHA_TEMPLATE_EVAL_ENABLED", raising=False)
     config = mock.Mock(data_dir=tmp_path)
     assert rc.start_template_evaluation(config) is not None
-    scheduler.step()
+    scheduler._run_batch({}, {}, {})
     assert held_inside == [True] and not MARKET_EVALUATION_LOCK.locked()
     done.clear()
     with MARKET_EVALUATION_LOCK:  # a card evaluation in progress: the batch waits for it
-        thread = threading.Thread(target=scheduler.step)
+        thread = threading.Thread(target=scheduler._run_batch, args=({}, {}, {}))
         thread.start()
         time.sleep(0.2)
         assert not done.is_set()

@@ -793,9 +793,10 @@ def build_production_config() -> ReplicationControllerConfig:
 def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
     """Run the scheduled AlphaTemplate evaluation beside the controller loop (own thread, never blocks a tick).
 
-    Every scheduler step (the due check's market boundary read, cycle start and batch) holds
+    Every whole-market read of the scheduler (the due check's market boundary and each batch) holds
     ``MARKET_EVALUATION_LOCK``, so none of it runs beside a hypothesis-card readiness load or gate evaluation (they
-    would not fit the 768 MB container together); a card that finds the lock taken is deferred, nothing spent. Same thread and ``ALPHA_TEMPLATE_EVAL_ENABLED`` switch as ``alpha_templates.schedule.start_background``.
+    would not fit the 768 MB container together); a card that finds the lock taken is deferred, nothing spent.
+    Same thread and ``ALPHA_TEMPLATE_EVAL_ENABLED`` switch as ``alpha_templates.schedule.start_background``.
     A failure to start is reported and never stops the controller."""
     try:
         from services.research.alpha_replication.revalidation_worker import MARKET_EVALUATION_LOCK
@@ -804,13 +805,20 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
         if os.getenv("ALPHA_TEMPLATE_EVAL_ENABLED", "1").strip().lower() in ("0", "false", "no"):
             return None
         scheduler = build_production_scheduler(config.data_dir)
-        step = scheduler.step
 
-        def exclusive_step() -> Any:
-            with MARKET_EVALUATION_LOCK:
-                return step()
+        def exclusive(unit: Any) -> Any:
+            def locked_unit(*args: Any, **kwargs: Any) -> Any:
+                with MARKET_EVALUATION_LOCK:
+                    return unit(*args, **kwargs)
 
-        scheduler.step = exclusive_step
+            return locked_unit
+
+        # ``_due`` reads the market boundary, ``_run_batch`` evaluates one batch; ``step`` calls them one after the
+        # other (never nested), so the one non-reentrant lock covers every whole-market read of the scheduler.
+        for name in ("_due", "_run_batch"):
+            unit = getattr(scheduler, name, None)
+            if unit is not None:
+                setattr(scheduler, name, exclusive(unit))
         stop = threading.Event()
         threading.Thread(target=scheduler.run_forever, args=(stop, print), name="alpha-template-evaluation",
                          daemon=True).start()

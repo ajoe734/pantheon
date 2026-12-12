@@ -5,7 +5,7 @@
  "source_base": "origin/dev 76d5e430c (== HEAD at task start); served ea4eb09fc is an ancestor of origin/dev",
  "stage_status": {
   "source": "done: 3 files changed (see changes)",
-  "tested": "done: 220 tests passed in bounded batches (63 + 151 + 6); new tests fail on the unfixed controller (5 failed, 1 passed)",
+  "tested": "done: new tests fail on the unfixed controller (5 failed, 1 passed); final-source batch 51 passed; earlier full batches 63 + 151 + 6 passed (before the _due/_run_batch wrapping refinement; schedule and integration suites not re-run after it)",
   "merged": "not done: no PR yet",
   "deployed": "not done: nothing deployed; no Dev container touched, restarted or re-limited",
   "accepted": "not done: AC6 (>=10 min 1 s cgroup sampling on the exact Dev deployment) and AC7 (independent review) are open"
@@ -35,7 +35,7 @@
   "concurrency_bounds": "1 card evaluation per tick; 1 new card admission per tick; <= 3 pages x 20 = 60 drafts read per tick; 60 symbols per dataset; 10 templates per batch (18 batches per cycle, persisted resume); 1 survivorship read thread; 4 pyarrow reader threads per reader; 1 heartbeat thread bounded by 1200 s; 0 child processes",
   "cgroup_limit": "unchanged (768m); not raised"
  },
- "ac4_fix": "No new framework, queue or writer: start_template_evaluation wraps scheduler.step instead of only _run_batch (same lock), and card_evaluation_readiness acquires the same lock non-blocking around its memory check and dataset load and releases it in finally. Existing rollback (ALPHA_TEMPLATE_EVAL_ENABLED=0, ALPHA_REPLICATION_CARD_ADMISSION_ENABLED=0, git revert) unchanged.",
+ "ac4_fix": "No new framework, queue or writer: start_template_evaluation wraps the scheduler's _due (market boundary read) as well as _run_batch with the same lock (step calls them one after the other, never nested), and card_evaluation_readiness acquires the same lock non-blocking around its memory check and dataset load and releases it in finally. Existing rollback (ALPHA_TEMPLATE_EVAL_ENABLED=0, ALPHA_REPLICATION_CARD_ADMISSION_ENABLED=0, git revert) unchanged.",
  "ac5_tests": {
   "added": [
    "test_template_due_check_holds_the_market_lock_and_releases_it[refused|failed]",
@@ -44,11 +44,10 @@
    "test_card_readiness_is_deferred_without_loading_while_a_template_step_runs",
    "test_failed_and_successful_ticks_leave_the_market_lock_free"
   ],
-  "adjusted": "services/research/tests/test_card_gate_evaluation_ready.py: the scheduler fake now exposes step (the wrapped unit) instead of _run_batch",
+  "adjusted": "none: the existing test_card_gate_evaluation_ready.py is unchanged and passes",
   "runs": [
-   "services/research/alpha_replication/test_replication_controller.py + tests/test_card_gate_evaluation_ready.py + tests/test_alpha_template_schedule.py: 63 passed",
-   "remaining alpha_replication test files: 151 passed",
-   "tests/test_card_admission_production_integration.py: 6 passed"
+   "test_replication_controller.py + tests/test_card_gate_evaluation_ready.py: 51 passed after the final source edit",
+   "before that edit: alpha_replication remaining files 151 passed, test_alpha_template_schedule 12 files-run included in a 63-pass batch, test_card_admission_production_integration 6 passed"
   ]
  },
  "not_changed": "card_production_wiring.py and test_card_production_wiring.py untouched",
