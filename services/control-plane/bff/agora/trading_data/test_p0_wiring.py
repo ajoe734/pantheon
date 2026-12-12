@@ -503,3 +503,172 @@ def test_data_v2_factor_preserves_omitted_cutoff_for_cache_bypass(monkeypatch):
     _post(c, _factor_body(case, cutoff=None))
     _post(c, _factor_body(case, cutoff="2026-11-12T00:00:00+00:00"))
     assert seen == [None, "2026-11-12T00:00:00+00:00"]
+
+
+# ---- Data V2 HTTP cancellation reaches the Factor executor (AGORA-VIZ-R2-DATA-V2-HTTP-CANCEL) ----
+
+import asyncio
+import json as _json
+import pytest
+import threading
+import time
+
+
+class _HeldData:
+    """Wraps the governed Data double; ``get_inputs`` blocks until released."""
+
+    def __new__(cls, inner, entered, release):
+        class _H(type(inner)):
+            def get_inputs(self, **kw):
+                entered.set()
+                release.wait(10)
+                return inner.get_inputs(**kw)
+        h = _H.__new__(_H)
+        h.__dict__.update(inner.__dict__)
+        return h
+
+
+def _asgi_app(rules, data, executor=None):
+    from .factor_series import FactorSeriesWidgetAdapter
+    from .service import TradingDataService
+    svc = TradingDataService(factor_rule_provider=rules, factor_dataset_provider=data,
+                             is_live_profile=False)
+    if executor is not None:
+        svc.registry.get("factor_series").executor.shutdown()
+        svc.registry.register(FactorSeriesWidgetAdapter(rules, data, executor=executor))
+    app = FastAPI()
+    app.include_router(create_trading_data_router(
+        extract_identity=lambda a: {"user_id": "u1", "tenant_id": "t1", "roles": ["operator"]},
+        require_read_role=lambda _i: None,
+        bff_error=lambda st, _c, m, r, **_k: HTTPException(st, detail={"message": m, "reason": r}),
+        utc_now=lambda: NOW, service=svc))
+    return app, svc
+
+
+async def _asgi_post(app, body, disconnect=None):
+    """Drive the real ASGI app; ``disconnect`` (asyncio.Event) emits http.disconnect."""
+    raw = _json.dumps(body).encode()
+    sent, state = [], {"body": False}
+
+    async def receive():
+        if not state["body"]:
+            state["body"] = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+        if disconnect is None:
+            await asyncio.Event().wait()
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(m):
+        sent.append(m)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "path": URL, "raw_path": URL.encode(), "query_string": b"", "scheme": "http",
+             "server": ("t", 80), "client": ("c", 1), "root_path": "",
+             "headers": [(b"authorization", b"Bearer x"), (b"content-type", b"application/json")]}
+    await app(scope, receive, send)
+    status = next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+    payload = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return status, (_json.loads(payload) if payload else None)
+
+
+def _no_leaked_tasks():
+    me = asyncio.current_task()
+    return [t for t in asyncio.all_tasks() if t is not me and not t.done()]
+
+
+@pytest.mark.parametrize("mode", ["task_cancel", "client_disconnect"])
+def test_v2_http_cancel_with_held_provider_no_late_compute_or_cache(mode):
+    from .test_factor_series import Data, Rules
+    case = _case()
+    entered, release = threading.Event(), threading.Event()
+    app, svc = _asgi_app(Rules(case), _HeldData(Data(), entered, release))
+    adapter = svc.registry.get("factor_series")
+    body = _factor_body(case)
+
+    async def run():
+        disc = asyncio.Event()
+        task = asyncio.ensure_future(_asgi_post(app, body, disconnect=disc))
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        if mode == "task_cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            disc.set()
+            await asyncio.sleep(0.5)  # watcher (0.1s poll) cancels the token while held
+            release.set()
+            await asyncio.wait_for(task, 10)
+        release.set()
+        await asyncio.sleep(0.3)
+        assert _no_leaked_tasks() == []
+        # a next request after cancellation is served normally on the same executor
+        st, d = await _asgi_post(app, body)
+        return st, d
+
+    try:
+        # task_cancel path: release only after cancel to prove no late publication
+        st, d = asyncio.run(run())
+        assert st == 200 and d["data"]["status"] == "ok"
+        ex = adapter.executor.stats()
+        assert ex["in_flight_count"] == 0 and ex["queued_count"] == 0
+        assert ex["cancelled_count"] + ex["completed_count"] >= 1
+        # exactly the follow-up request published; the cancelled one never did
+        assert len(adapter._cache) == 1
+    finally:
+        release.set()
+        adapter.close()
+
+
+def test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffected():
+    from .factor_executor import BoundedFactorExecutor, FactorExecutionProfile
+    from .test_factor_series import Data, Rules, _heavy_case_and_data
+    case, stamps, closes, start_z, end_z, cut_z = _heavy_case_and_data(n_bars=2500)
+    prof = FactorExecutionProfile(
+        max_workers=1, aggregate_tenant_max_in_flight=1, max_weighted_cost=20_000_000,
+        aggregate_tenant_cost_per_minute=200_000_000, aggregate_user_cost_per_minute=200_000_000,
+        execution_deadline_seconds=8.0, total_deadline_seconds=12.0)
+    ex = BoundedFactorExecutor(profile=prof)
+    app, svc = _asgi_app(Rules(case), Data(stamps=stamps, closes=closes), executor=ex)
+    adapter = svc.registry.get("factor_series")
+    body = _factor_body(case, cutoff=cut_z, window={"start": start_z, "end": end_z})
+
+    async def run():
+        task = asyncio.ensure_future(_asgi_post(app, body))
+        for _ in range(300):
+            if ex.stats()["in_flight_count"] >= 1:
+                break
+            await asyncio.sleep(0.005)
+        assert ex.stats()["in_flight_count"] >= 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert _no_leaked_tasks() == []
+        s = ex.stats()
+        for _ in range(100):
+            if s["in_flight_count"] == 0:
+                break
+            await asyncio.sleep(0.05)
+            s = ex.stats()
+        assert s["in_flight_count"] == 0 and s["cancelled_count"] >= 1
+        assert len(adapter._cache) == 0
+        # permits freed: the very next request is admitted and completes
+        st, d = await _asgi_post(app, body)
+        assert st == 200 and d["data"]["status"] == "ok", d
+        # ordinary legacy request: unaffected, still validated
+        st, d = await _asgi_post(app, {"widget_type": "strategy_performance", "tenant_id": "t1",
+                                       "user_id": "u1", "params": {"bogus": 1}})
+        assert st == 200 and d["data"]["unavailable_reason"] == "INVALID_REQUEST"
+        st, _ = await _asgi_post(app, {"widget_type": "strategy_performance", "tenant_id": "t1",
+                                       "user_id": "u1", "data_source_id": "x"})
+        assert st == 422
+
+    try:
+        asyncio.run(run())
+        assert ex.stats()["live_worker_count"] <= 1
+    finally:
+        adapter.close()

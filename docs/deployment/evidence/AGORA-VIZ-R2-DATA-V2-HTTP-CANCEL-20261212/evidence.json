@@ -1,0 +1,25 @@
+{
+  "task_id": "AGORA-VIZ-R2-DATA-V2-HTTP-CANCEL-20261212",
+  "base": "9d37dcf7db26d77805a6a84e4ca71864379087e8 (origin/dev at start)",
+  "delivery_state": "local change only; not merged, not deployed, not accepted",
+  "change": "POST /bff/agora/trading-data/query is async; the sync TradingDataService call runs in a worker thread under one CancellationToken (contextvars preserved). ASGI task cancellation and client disconnect (0.1s is_disconnected watcher, always reaped in finally) cancel the token; it is passed via TradingDataService -> WidgetAdapterRegistry -> FactorSeriesWidgetAdapter.query only for adapters with supports_cancel. Existing FactorSeriesWidgetAdapter/BoundedFactorExecutor reused; no new executor, writer, job, table, queue or dependency.",
+  "tests": [
+    {"cmd": "python -m pytest -q services/control-plane/bff/agora/trading_data", "result": "79 passed, 0 failed, 0 skipped"},
+    {"cmd": "python -m pytest -q services/control-plane/bff/agora", "result": "600 passed, 7 failed, 50 skipped (7 failures are pre-existing, see residual)"},
+    {"cmd": "same 3 failing files on pristine HEAD 9d37dcf7d (git archive copy)", "result": "7 failed, 47 passed, 1 skipped - identical failures without this change"}
+  ],
+  "new_regressions": [
+    "test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[task_cancel]",
+    "test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[client_disconnect]",
+    "test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffected"
+  ],
+  "coverage": "real ASGI app; provider held then cancel/disconnect then release: no cache publication, executor in_flight/queued 0, no leaked asyncio tasks (watcher reaped), next request 200 ok; active child cancelled: cancelled_count>=1, reaped, in_flight returns to 0 (released asynchronously, polled), cache empty, next request admitted; legacy validation (INVALID_REQUEST, data_source_id without v2 -> 422) unchanged.",
+  "negative_control": "before this change the router never created a token, so no cancel signal reached the executor",
+  "runtime_budget": "no new persistent writer; the existing factor result cache and executor limits are unchanged; added watcher is one short-lived asyncio task per request, polling every 0.1s, cancelled at request end",
+  "legacy_cleanup": "none replaced; unversioned reader retained and now receives the same token",
+  "residual_findings": [
+    "7 pre-existing failures on dev HEAD: agora/interaction/test_worker.py::test_idle_tick_truth_is_admitted_by_loop_inventory; strategy_workshop/test_reconstruction.py (5 tests, HTTP 500); strategy_workshop/test_reconstruction_worker.py::test_worker_reads_private_owner_content_not_placeholder_and_upgrades_old_card. Outside scope; need a register class owner.",
+    "Executor permit release after cancellation is asynchronous (in_flight may briefly be 1 right after the request returns)."
+  ],
+  "hosted": "not claimed; hosted readback belongs to AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208"
+}

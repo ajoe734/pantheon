@@ -221,6 +221,8 @@ class _CacheEntry:
 
 
 class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
+    supports_cancel = True
+
     def __init__(
         self,
         rule_provider: Optional[FactorRuleProvider] = None,

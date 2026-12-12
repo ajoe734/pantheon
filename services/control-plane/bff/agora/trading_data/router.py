@@ -1,16 +1,58 @@
 """FastAPI router for Agora trading data widget queries."""
 from __future__ import annotations
 
+import asyncio
+import contextvars
 from typing import Any, Callable, Dict, Optional
 
-from fastapi import APIRouter, Body, Header, HTTPException
+from fastapi import APIRouter, Body, Header, HTTPException, Request
 
 from ..identity.scope import AgoraScopeResolutionError, resolve_agora_user_scope
 from ..models import AgoraEnvelope, AgoraMeta
 from pydantic import ValidationError
 
+from .factor_executor import CancellationToken
 from .models import WidgetDataQueryRequest, WidgetDataQueryRequestV2, WidgetDataQueryResponse
 from .service import DataV2RequestError, TradingDataService
+
+
+_DISCONNECT_POLL_SECONDS = 0.1
+
+
+async def _run_cancellable(request: Request, fn: Callable[[CancellationToken], Any]) -> Any:
+    """Run the sync service call in a worker thread under one CancellationToken.
+
+    ASGI task cancellation and client disconnect both cancel the token, which the existing
+    bounded Factor executor honours. The disconnect watcher is always reaped on exit.
+    """
+    token = CancellationToken()
+    ctx = contextvars.copy_context()
+    loop = asyncio.get_running_loop()
+    fut = loop.run_in_executor(None, lambda: ctx.run(fn, token))
+
+    async def _watch() -> None:
+        while not token.cancelled:
+            if await request.is_disconnected():
+                token.cancel()
+                return
+            await asyncio.sleep(_DISCONNECT_POLL_SECONDS)
+
+    watcher = asyncio.ensure_future(_watch())
+    try:
+        return await fut
+    except asyncio.CancelledError:
+        token.cancel()
+        try:
+            await asyncio.shield(fut)
+        except BaseException:
+            pass
+        raise
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except BaseException:
+            pass
 
 
 def create_trading_data_router(
@@ -33,7 +75,8 @@ def create_trading_data_router(
     )
 
     @router.post("/bff/agora/trading-data/query")
-    def query_trading_data(
+    async def query_trading_data(
+        http_request: Request,
         body: Dict[str, Any] = Body(...),
         authorization: Optional[str] = Header(default=None),
         x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
@@ -60,11 +103,15 @@ def create_trading_data_router(
             except ValidationError as exc:
                 raise bff_error(422, "VALIDATION_FAILED", "invalid Data V2 request", f"INVALID_REQUEST: {exc.errors()[0].get('loc')}")
             try:
-                res = data_service.query_widget_data_v2(
-                    req_v2,
-                    scope_tenant_id=scope.tenant_id,
-                    scope_user_id=scope.user_id,
-                    utc_now=now_str,
+                res = await _run_cancellable(
+                    http_request,
+                    lambda tok: data_service.query_widget_data_v2(
+                        req_v2,
+                        scope_tenant_id=scope.tenant_id,
+                        scope_user_id=scope.user_id,
+                        utc_now=now_str,
+                        cancel_token=tok,
+                    ),
                 )
             except DataV2RequestError as exc:
                 raise bff_error(422, "VALIDATION_FAILED", exc.message, exc.code)
@@ -75,11 +122,15 @@ def create_trading_data_router(
                 req = WidgetDataQueryRequest(**body)
             except ValidationError as exc:
                 raise bff_error(422, "VALIDATION_FAILED", "invalid trading-data request", f"INVALID_REQUEST: {exc.errors()[0].get('loc')}")
-            res = data_service.query_widget_data(
-                req,
-                scope_tenant_id=scope.tenant_id,
-                scope_user_id=scope.user_id,
-                utc_now=now_str,
+            res = await _run_cancellable(
+                http_request,
+                lambda tok: data_service.query_widget_data(
+                    req,
+                    scope_tenant_id=scope.tenant_id,
+                    scope_user_id=scope.user_id,
+                    utc_now=now_str,
+                    cancel_token=tok,
+                ),
             )
 
         envelope = AgoraEnvelope(
