@@ -569,7 +569,9 @@ def _extract_fill_ledger_realized_pnl(raw: Mapping[str, Any]) -> Tuple[Optional[
     stored runtime ledger book; only the net of the book totals is exact.
     """
     source = raw.get("positions_source")
-    if source == "ledger_book_unavailable":
+    if "positions_source" in raw and source not in ("ledger_book", "recompute"):
+        # Only an absent key or the explicit recompute marker may use the legacy order;
+        # unavailable, null or any unknown marker never falls back to the recompute.
         return None, "ledger_book_unavailable"
     if source == "ledger_book":
         book = raw.get("ledger_book")

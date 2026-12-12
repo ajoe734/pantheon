@@ -164,3 +164,15 @@ def test_recompute_or_a_missing_key_keeps_todays_order(source):
     raw.pop("_cost_by_symbol")
     raw.update(positions=[{"symbol": "2330.TW", "quantity": 1.0, "realized_pnl": 3.0}], positions_status=None)
     assert _perf("rt-ad81501b", raw)["realized_pnl"] == 3.0
+
+
+@pytest.mark.parametrize("source", [None, "unknown"])
+def test_a_present_null_or_unknown_source_gives_no_value_instead_of_the_recompute(source):
+    raw = _summary("rt-ad81501b", facts(6, rows=None, reason="paper_ledger_rows_unreadable",
+                                        binding_lineage=("rb-rt-ad81501b",)))
+    raw["positions_status"] = "unavailable"
+    raw["positions_source"] = source
+    assert raw["_cost_by_symbol"]
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] is None
+    assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_unavailable"
