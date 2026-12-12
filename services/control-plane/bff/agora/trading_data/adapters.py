@@ -71,6 +71,9 @@ class BaseWidgetDataAdapter(abc.ABC):
     def source_name(self) -> str:
         pass
 
+    # Adapters that accept ``cancel_token`` in ``query`` (bounded executor owners) set this.
+    supports_cancel = False
+
     @property
     def supported_sources(self) -> Tuple[str, ...]:
         """Exact Registry data_source_ids this adapter owns (v2 dispatch)."""
@@ -949,6 +952,7 @@ class WidgetAdapterRegistry:
         request: WidgetDataQueryRequest,
         is_live_profile: bool = False,
         utc_now: Optional[str] = None,
+        cancel_token: Optional[Any] = None,
     ) -> WidgetDataQueryResponse:
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
@@ -980,4 +984,8 @@ class WidgetAdapterRegistry:
                 unavailable_reason=WidgetUnavailableReason.SOURCE_NOT_SUPPORTED.value,
             )
 
+        if cancel_token is not None and adapter.supports_cancel:
+            return adapter.query(
+                request, is_live_profile=is_live_profile, utc_now=now_str, cancel_token=cancel_token
+            )
         return adapter.query(request, is_live_profile=is_live_profile, utc_now=now_str)
