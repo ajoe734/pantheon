@@ -1,25 +1,43 @@
 {
   "task_id": "AGORA-VIZ-R2-DATA-V2-HTTP-CANCEL-20261212",
-  "base": "9d37dcf7db26d77805a6a84e4ca71864379087e8 (origin/dev at start)",
+  "base": "48d262526 (origin/dev, merged); first delivery based on 9d37dcf7d",
   "delivery_state": "local change only; not merged, not deployed, not accepted",
-  "change": "POST /bff/agora/trading-data/query is async; the sync TradingDataService call runs in a worker thread under one CancellationToken (contextvars preserved). ASGI task cancellation and client disconnect (0.1s is_disconnected watcher, always reaped in finally) cancel the token; it is passed via TradingDataService -> WidgetAdapterRegistry -> FactorSeriesWidgetAdapter.query only for adapters with supports_cancel. Existing FactorSeriesWidgetAdapter/BoundedFactorExecutor reused; no new executor, writer, job, table, queue or dependency.",
+  "change": "POST /bff/agora/trading-data/query is async. The whole former sync handler (identity, role, scope, validation, dispatch) runs in the request threadpool via run_in_threadpool in one copied context, so JWKS/OIDC urlopen no longer blocks the event loop and contextvars/roles/scope are preserved. One CancellationToken is passed TradingDataService -> WidgetAdapterRegistry -> FactorSeriesWidgetAdapter (supports_cancel only). A watcher awaits request.receive() after the body is read and cancels the token on http.disconnect immediately (no polling); ASGI task cancellation cancels the same token and awaits the work. The watcher is always cancelled and awaited in finally. No new executor, writer, job, table, queue or dependency.",
   "tests": [
-    {"cmd": "python -m pytest -q services/control-plane/bff/agora/trading_data", "result": "79 passed, 0 failed, 0 skipped"},
-    {"cmd": "python -m pytest -q services/control-plane/bff/agora", "result": "600 passed, 7 failed, 50 skipped (7 failures are pre-existing, see residual)"},
-    {"cmd": "same 3 failing files on pristine HEAD 9d37dcf7d (git archive copy)", "result": "7 failed, 47 passed, 1 skipped - identical failures without this change"}
+    {
+      "cmd": "python -m pytest -q services/control-plane/bff/agora/trading_data",
+      "result": "81 passed, 0 failed, 0 skipped (3 consecutive runs)"
+    },
+    {
+      "cmd": "python -m pytest -q services/control-plane/bff/agora",
+      "result": "head: 602 passed, 7 failed, 50 skipped; origin/dev 48d262526 (git archive): 597 passed, 7 failed, 50 skipped; same 7 failures, new tests add 5 passed"
+    },
+    {
+      "cmd": "the 3 files with the 7 failures, base and head, also with PANTHEON_* env unset",
+      "result": "7 failed, 47 passed, 1 skipped each; reviewer environment did not reproduce them (reviewer: 604 / 607 passed, 50 skipped), so this is an environment difference, left untouched per task scope"
+    },
+    {
+      "cmd": "new test_trading_data.py copied onto git archive of 9d37dcf7d (negative control)",
+      "result": "3 failed (both held-provider modes, active child), 8 passed"
+    },
+    {
+      "cmd": "new test_trading_data.py copied onto git archive of 35155f8eb",
+      "result": "2 failed: client_disconnect (5ms release), identity off event loop"
+    }
   ],
   "new_regressions": [
-    "test_trading_data.py::test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[task_cancel]",
-    "test_trading_data.py::test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[client_disconnect]",
-    "test_trading_data.py::test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffected"
+    "test_v2_http_cancel_with_held_provider_no_late_compute_or_cache[none|task_cancel|client_disconnect]",
+    "test_v2_http_identity_verification_runs_off_the_event_loop_in_request_context",
+    "test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffected"
   ],
-  "coverage": "real ASGI app; provider held then cancel/disconnect then release: no cache publication, executor in_flight/queued 0, no leaked asyncio tasks (watcher reaped), next request 200 ok; active child cancelled: cancelled_count>=1, reaped, in_flight returns to 0 (released asynchronously, polled), cache empty, next request admitted; legacy validation (INVALID_REQUEST, data_source_id without v2 -> 422) unchanged.",
-  "negative_control": "before this change the router never created a token, so no cancel signal reached the executor",
-  "runtime_budget": "no new persistent writer; the existing factor result cache and executor limits are unchanged; added watcher is one short-lived asyncio task per request, polling every 0.1s, cancelled at request end",
+  "coverage": "Real ASGI app. Warm-up under another cutoff, then default-cutoff request held in get_inputs, cancel/disconnect, release after 5ms, and BEFORE any retry assert executor.execute and _cache_put spies saw 0 calls and the cache is unchanged, no leaked tasks; the 'none' control proves the spies see execute+_cache_put. Retry then returns 200 ok and computes once. Active child: a busy worker PID is confirmed alive before cancel; after cancel in_flight 1->0, cancelled_count==1, PID in reaped list, returncode set, os.waitpid raises ChildProcessError, cache empty, next request admitted, external executor shut down. Identity: blocking extract_identity completes only after the event loop runs a timer, and its contextvar reaches the provider thread. Legacy validation (INVALID_REQUEST, data_source_id without v2 -> 422) unchanged. Provider deadline (2s) is the existing executor bound, unchanged.",
+  "negative_control": "see tests: base 9d37dcf7d fails 3, 35155f8eb fails 2 of the new tests",
+  "runtime_budget": "no new persistent writer; factor result cache and executor limits unchanged; one asyncio watcher per request, event driven, cancelled and awaited at request end; request threadpool use matches the former sync route",
   "legacy_cleanup": "none replaced; unversioned reader retained and now receives the same token",
   "residual_findings": [
-    "7 pre-existing failures on dev HEAD: agora/interaction/test_worker.py::test_idle_tick_truth_is_admitted_by_loop_inventory; strategy_workshop/test_reconstruction.py (5 tests, HTTP 500); strategy_workshop/test_reconstruction_worker.py::test_worker_reads_private_owner_content_not_placeholder_and_upgrades_old_card. Outside scope; need a register class owner.",
-    "Executor permit release after cancellation is asynchronous (in_flight may briefly be 1 right after the request returns)."
+    "7 failures in interaction/test_worker.py::test_idle_tick_truth_is_admitted_by_loop_inventory, strategy_workshop/test_reconstruction.py (5), strategy_workshop/test_reconstruction_worker.py (1) reproduce on base in this worker environment only; out of scope.",
+    "Executor permit release after cancellation is asynchronous (polled in tests)."
   ],
-  "hosted": "not claimed; hosted readback belongs to AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208"
+  "hosted": "not claimed; hosted readback belongs to AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
+  "environment": "Python 3.12.3, FastAPI 0.168.0, Starlette 1.10.0, pytest 9.2.0 (venv /tmp/agy2venv); PYTHONDONTWRITEBYTECODE=1, -p no:cacheprovider"
 }
