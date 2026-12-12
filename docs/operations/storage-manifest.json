@@ -1845,17 +1845,17 @@
     "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
    },
    "bound_status": "bounded",
-   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=44 calls/run; calls.measurement JSON capped at MAX_MEASUREMENT_BYTES = 8192); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); child_delegations: MAX_CHILD_DELEGATION_EVENTS = 2000 (TTL CHILD_DELEGATION_TTL_SECONDS = 604800s / 7 days, surviving across 1h runs TTL); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
+   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=80 granted-tool rows (sum of DEFAULT_RUN_LIMITS) plus <=32 native control rows (MAX_NATIVE_ROWS_PER_RUN; over the cap counted in native_overflow without a row) per run; refusal rows have no per-run cap and are not written once the store holds MAX_CALLS rows; calls.measurement JSON capped at MAX_MEASUREMENT_BYTES = 8192); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); child_delegations: MAX_CHILD_DELEGATION_EVENTS = 2000 (TTL CHILD_DELEGATION_TTL_SECONDS = 604800s / 7 days, surviving across 1h runs TTL); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
    "cleanup": "expired runs (expires_at <= now) and their calls deleted by _Store._prune_locked on register, find_for_session, and run_record; expired child_delegations (> 7d) and oldest rows over MAX_CHILD_DELEGATION_EVENTS = 2000 pruned in _Store._prune_locked and record_child_event; orphan calls deleted and oldest runs over MAX_RUNS or MAX_CALLS evicted atomically (runs + calls together, never deleting individual rows from a still-live run); active runs refuse fail-closed (call_store_cap_reached) if no older run can be evicted; authorizations deleted on first use and on TTL/cap at add_authorization",
    "growth_driver": "registered persona daily_cycle, panel_interpretation, and research_child runs, per-run tool calls (including bounded calls.measurement JSON receipt added by PERSONA-TOOL-P3-A-20261201), durable child_delegations recovery events (PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208), and one-time hook authorizations in SQLite (event-driven; 0 new recurring jobs)",
-   "growth_per_day": "about 3-10 runs/day (<=440 calls/day, <=45 authorizations/day, <=24 child_delegations events/day) at hosted scale; <=7 KB/day for run binding/child-lineage columns, <=48 KB/day for child_delegations before 7d TTL pruning, plus <= ~1.5 KB/call typical (<=8192 B hard cap, <= ~660 KB/day typical / <= 3.6 MB/day worst-case ceiling at 440 calls/day) for calls.measurement before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS/MAX_CHILD_DELEGATION_EVENTS",
+   "growth_per_day": "about 3-10 runs/day (<=800 granted-tool and <=320 native control rows/day plus refusal rows, <=45 authorizations/day, <=24 child_delegations events/day) at hosted scale; <=7 KB/day for run binding/child-lineage columns, <=48 KB/day for child_delegations before 7d TTL pruning, plus <= ~1.5 KB/call typical (<=8192 B hard cap, <= ~1.2 MB/day typical / <= 6.6 MB/day worst-case ceiling at 800 granted-tool rows/day; native control rows carry no measurement) for calls.measurement before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS/MAX_CHILD_DELEGATION_EVENTS",
    "kind": "sqlite_connect",
    "name": "services/openclaw-gateway-adapter/persona_tool_broker.py",
    "owner": "openclaw-gateway-adapter",
    "readers": [
     "services/openclaw-gateway-adapter/persona_tool_broker.py"
    ],
-   "task": "PERSONA-TOOL-P0-B-20261201, PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-P3-A-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208"
+   "task": "PERSONA-TOOL-P0-B-20261201, PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-P3-A-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208, PERSONA-TOOL-R1-TOOL-USE-COUNTERS-20261212"
   },
   {
    "bound_status": "unreviewed",
@@ -3257,8 +3257,8 @@
    "bound_status": "unreviewed",
    "cap": "persona_tool_broker.py bounded by MAX_CALLS = 10000, MAX_MEASUREMENT_BYTES = 8192 per call measurement JSON (PERSONA-TOOL-P3-A-20261201), and run TTL/MAX_RUNS cascade (PERSONA-TOOL-P0-B-20261201); memory_llm_bridge.py and hypothesis_card.py daily counter tables remain unreviewed under RC3 WP3.1",
    "cleanup": "persona_tool_broker.py deletes calls when their run expires (run_ttl_seconds = 3600s) or is atomically evicted by MAX_RUNS = 500 / MAX_CALLS = 10000 (never deleting individual rows from a still-live run) and refuses fail-closed when active runs fill MAX_CALLS; memory_llm_bridge.py and hypothesis_card.py cleanup tracked under RC3 WP3.1",
-   "growth_driver": "rows inserted by persona_tool_broker.py (per-run tool calls, <=44/run) plus daily counter rows in memory_llm_bridge.py and hypothesis_card.py",
-   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=440 calls/day, ~1.5 KB/call typical / <=8192 B hard cap for calls.measurement, <= ~660 KB/day typical before 3600s TTL pruning) capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
+   "growth_driver": "rows inserted by persona_tool_broker.py (per-run tool calls: <=80 granted-tool rows (sum of DEFAULT_RUN_LIMITS) plus <=32 native control rows (MAX_NATIVE_ROWS_PER_RUN; over the cap counted in native_overflow without a row) per run; refusal rows have no per-run cap and are not written once the store holds MAX_CALLS rows) plus daily counter rows in memory_llm_bridge.py and hypothesis_card.py",
+   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=800 granted-tool and <=320 native control rows/day plus refusal rows, ~1.5 KB/call typical / <=8192 B hard cap for calls.measurement on granted-tool rows only, <= ~1.2 MB/day typical before 3600s TTL pruning) capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
    "kind": "table",
    "name": "calls",
    "owner": "openclaw-gateway-adapter",
@@ -7930,8 +7930,8 @@
    "cadence": "Event-driven per brokered persona tool call recorded in PersonaToolBroker._Store.record; 0 new recurring jobs.",
    "cap": "Bounded per call by MAX_MEASUREMENT_BYTES = 8192 bytes and globally by existing SQLite broker bounds: MAX_CALLS = 10000 rows, MAX_RUNS = 500 rows, run_ttl_seconds = 3600s (min 60s).",
    "cleanup": "Existing _Store._prune_locked atomically deletes expired runs (expires_at <= now) together with their calls (including calls.measurement) and evicts whole oldest runs over MAX_RUNS / MAX_CALLS on register, find_for_session, and run_record; PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED=false stops populating calls.measurement immediately.",
-   "count_at_hosted_scale": "3 enrolled dev personas x ~1-3 runs/day x <=44 calls/run -> <=440 call rows/day (steady-state live rows bounded by 3600s TTL and MAX_CALLS = 10000).",
-   "growth_per_day": "~1.5 KB/call typical (<= 8192 B hard cap) -> <= ~660 KB/day typical (<= 3.6 MB/day worst-case) before 3600s TTL pruning; 0 B/day net steady-state.",
+   "count_at_hosted_scale": "~3-10 registered runs/day x <=80 granted-tool calls/run (sum of DEFAULT_RUN_LIMITS) -> <=800 rows/day with a measurement; native control rows from PERSONA-TOOL-R1-TOOL-USE-COUNTERS-20261212 carry none (steady-state live rows bounded by 3600s TTL and MAX_CALLS = 10000).",
+   "growth_per_day": "~1.5 KB/call typical (<= 8192 B hard cap) -> <= ~1.2 MB/day typical (<= 6.6 MB/day worst-case) before 3600s TTL pruning; 0 B/day net steady-state.",
    "kind": "sqlite_table_columns",
    "name": "PersonaToolBroker calls.measurement column (bounded JSON receipt inside SQLite calls table)",
    "owner": "openclaw-gateway-adapter (services/openclaw-gateway-adapter/persona_tool_broker.py)",
