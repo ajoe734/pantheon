@@ -668,6 +668,20 @@ def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime._min_closes_reader, "read_daily_window", original_read)
     assert query()["status"] == "ok"
 
+    # A revision during Registry lookup must not reuse the preceding warm key,
+    # even if the new grant still allows this dataset.
+    def revise_during_lookup(url, **kwargs):
+        if urlsplit(url).hostname == "registry.test":
+            monkeypatch.setenv(override, "agora.factor.series,market.ohlcv")
+        return local_http(url, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_reads, "http_request_json", revise_during_lookup)
+        assert query()["status"] == "denied"
+        assert adapter.cache_stats()["entries"] == 0
+    monkeypatch.delenv(override)
+    assert query()["status"] == "ok"
+
     def outage(*args, **kwargs):
         raise OSError("store offline")
 

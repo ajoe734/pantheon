@@ -265,7 +265,11 @@ def test_dated_window_selects_before_read_and_masks_late_publications(tmp_path, 
     with pytest.raises(DailyBarsReadLimit):
         reader.read_daily_window("1000", start, end, end, 2, 505)
     assert not opened
-    window = reader.read_daily_window("1000", start, end, end, 2, 4)
+    # One calendar selection per request, even if manifests change before I/O.
+    with monkeypatch.context() as patch:
+        calendars = iter([dates, dates[2:]])
+        patch.setattr(reader, "trade_dates", lambda: next(calendars))
+        window = reader.read_daily_window("1000", start, end, end, 2, 4)
     assert sorted(opened) == dates[1:5]
     assert [b["close"] for b in window["bars"]] == [10.5, 10.5, 10.5, None]
     assert window["bars"][-1]["available_time"] == dates[4] + "T07:00:00+00:00"
