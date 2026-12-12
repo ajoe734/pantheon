@@ -1,9 +1,10 @@
 {
   "task": "BFF-COCKPIT-READ-MODEL-MAX-AGE-20261212",
-  "owner": "Claude2",
+  "owner": "Antigravity2",
+  "previous_owner": "Claude2",
   "reviewer": "Codex",
   "kind": "functional evidence (no hosted access; hosted verification is the cockpit coordinator's after release)",
-  "base": "dev 19cddf0a2",
+  "base": "dev ca51e6482",
   "design": {
     "change": "read path of CockpitReadModel only; _start, _run_build and _store are unchanged and service.py is unchanged",
     "over_age": "copy whose later of last build and last attempt is >= PANTHEON_BFF_COCKPIT_READ_MODEL_MAX_SERVE_AGE_SECONDS (default 300, refresh interval..3600) starts or joins the rebuild, or waits on the existing condition for a slot, up to PANTHEON_BFF_COCKPIT_READ_MODEL_STALE_WAIT_SECONDS (default 8, 0..cold wait)",
@@ -34,12 +35,15 @@
   "verification": {
     "python": ".venv-pantheon provisioned by scripts/dev/provision_python_distribution.py",
     "passed": [
-      "from repo root with .venv-pantheon: tests/test_cockpit_tenant_read_model.py, test_bff_test_architecture.py, test_control_room_slim_views.py, test_bff_management_cockpit.py, test_cockpit_trading_overview.py: all passed (the batch run from the bff directory showed 8 test_bff_management_cockpit failures that are a wrong working directory, FileNotFoundError on a repo-relative path; from the root that file gives 34 passed)",
-      "scripts/check_storage_manifest.py passed",
-      "git diff --check passed"
+      "from repo root with .venv-pantheon: services/control-plane/bff/tests/test_cockpit_tenant_read_model.py (42), test_bff_test_architecture.py (39), test_control_room_slim_views.py (12), test_bff_management_cockpit.py (34), test_cockpit_trading_overview.py (11): 137 passed, 1 skipped (optional measurement)",
+      "scripts/check_storage_manifest.py passed (394 entries, 0 failures)",
+      "scripts/ci_test_inventory.py check, scripts/check_test_wall_clock.py check, and pytest scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py (44 passed)",
+      "scripts/check_staged_generated_files.py --diff-name-status, scripts/git/check_commit_trailers.py --range origin/dev..HEAD, and git diff --check origin/dev...HEAD passed",
+      "diagnostic local run of unrelated CI-red test services/consultation/tests/test_panel_lease_renewal.py: 4 passed in 3.33s"
     ]
   },
   "residual_findings": [
+    "Out-of-scope CI flake (matches docs/operations/problem-register.md Dev Branch CI Gate test-only regressions timing class): PR #8836 prior head 5f4275779 failed Branch CI Gate run 48971048328 job 150625274987 Service suites (postgres) on services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing (assert 1000445.0 - 1000000.0 <= 410.0). Its background tick_clock thread sleeps 1 ms and advances clock[0] += 5 while fast_poll waits 5 ms; ~15-20 ms of scheduling jitter under 4-way parallel postgres CI load pushes clock[0] past budget+LEASE/3+10. Passes locally (4 passed in 3.33s) and on dev base run 48970772573; untouched here because services/consultation is outside BFF cockpit scope.",
     "When owners fail for every section, the rebuild still completes and records section_errors: the waiting read returns the old values with status current, an old age_seconds and no rebuild_wait_exhausted. Hosted check 10 (age under 60 or exhausted) would not hold during such an outage; section_errors names the cause.",
     "While a slow rebuild is still in flight (up to the 30 s build deadline) each new over-age read joins it and waits up to the stale wait; the once-per-max-serve-age limit starts when the attempt is recorded.",
     "A read that gives up waiting for a rebuild slot records no attempt, so the next read of that key waits again.",
