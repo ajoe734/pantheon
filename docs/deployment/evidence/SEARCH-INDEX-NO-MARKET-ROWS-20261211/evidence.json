@@ -2,7 +2,7 @@
   "schema_version": "task_functional_evidence.v1",
   "task_id": "SEARCH-INDEX-NO-MARKET-ROWS-20261211",
   "owner": "Antigravity2",
-  "reviewer": "Claude",
+  "reviewer": "Codex",
   "root_cause_class": "problem register RC4 row New class 2026-12-10 case-file research evidence (step 2)",
   "design": "docs/04/pantheon_case_file_research_evidence_2026-12-10/SD_CASE_FILE_RESEARCH_EVIDENCE_2026-12-10.md sections 2.2, 3.2, and 5",
   "evidence_level": "functional (source, live PostgreSQL + pgvector, and local ONNX multilingual-e5-large benchmark); hosted acceptance is the separate operator acceptance task and is NOT claimed here",
@@ -243,23 +243,29 @@
     },
     "additional_freshness_status_requirement": {
       "status": "met",
-      "how": "IncrementalIndexPipeline.freshness_status() now reports backlog_count, oldest_waiting_object_at, and oldest_waiting_age_seconds (via PostgresStreamingEvidenceRepository.indexable_backlog_summary in streaming mode and _waiting_backlog_age in non-streaming mode, excluding market rows). It reports fresh (status='fresh', is_fresh=True, within_sla=True) ONLY when both seconds_since_last_run and oldest_waiting_age_seconds (when backlog_count > 0) are within freshness_sla_seconds. All 11 existing response keys consumed by services/control-plane/bff/ports/research_knowledge_source.py (~line 4879) are preserved; when backlog_count == 0, staleness_seconds == seconds_since_last_run as before. Proven by test_freshness_status_stale_when_waiting_backlog_older_than_sla, test_freshness_status_reports_backlog_and_oldest_waiting_age_on_real_pg, and services/control-plane/bff/tests/test_research_knowledge_source_ports.py."
+      "how": "IncrementalIndexPipeline.freshness_status() now reports backlog_count, oldest_waiting_object_at, and oldest_waiting_age_seconds (via PostgresStreamingEvidenceRepository.indexable_backlog_summary in streaming mode and _waiting_backlog_age in non-streaming mode, excluding market rows). indexable_backlog_summary normalizes each candidate effective timestamp field (metadata.updated_at, metadata.indexed_at, metadata.created_at, created_at) to UTC timestamptz via strict ISO-8601 regex + PostgreSQL 16 pg_input_is_valid (anchoring naive timestamps to UTC via AT TIME ZONE 'UTC' regardless of session TimeZone and mapping missing/malformed/calendar-invalid values and Postgres keywords such as -infinity/now to NULL) before taking MIN, so mixed timezone offsets order by true instant rather than TEXT order. It reports fresh (status='fresh', is_fresh=True, within_sla=True) ONLY when both seconds_since_last_run and oldest_waiting_age_seconds (when backlog_count > 0) are within freshness_sla_seconds (and fails closed to stale when waiting rows have no valid timestamps). All 11 existing response keys consumed by services/control-plane/bff/ports/research_knowledge_source.py (~line 4879) are preserved; when backlog_count == 0, staleness_seconds == seconds_since_last_run as before. Proven by test_freshness_status_stale_when_waiting_backlog_older_than_sla, test_freshness_status_reports_backlog_and_oldest_waiting_age_on_real_pg, test_freshness_status_mixed_timezone_offsets_and_malformed_timestamps_on_real_pg, test_freshness_status_all_waiting_timestamps_malformed_fails_closed_on_real_pg, and services/control-plane/bff/tests/test_research_knowledge_source_ports.py."
     }
+  },
+  "review_remediation": {
+    "reopened_pr": 8814,
+    "reopened_head_sha": "f4f099e95770a8b8b520b843473b786cb247b45a",
+    "finding": "P2 on services/search/pg_store.py:399: indexable_backlog_summary computed MIN over timestamp TEXT, so mixed timezone offsets (e.g. 5m-old -05:00 vs 2h-old +08:00) misordered and could falsely report fresh.",
+    "fix": "Replaced text MIN with MIN(_KO_EFFECTIVE_TIMESTAMPTZ_EXPR) normalizing ISO-8601 timestamps to UTC timestamptz with strict ISO regex + pg_input_is_valid and naive-as-UTC anchoring; added real-PostgreSQL mixed-offset, malformed-timestamp, non-UTC session TimeZone, and all-malformed fail-closed regressions in services/search/tests/test_index_no_market_rows.py."
   },
   "verification": {
     "python_interpreter": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py from $PANTHEON_DEPENDENCY_PYTHON)",
     "real_pgvector_no_market_rows_suite": {
       "command": ".venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_index_no_market_rows.py",
       "container": "pgvector/pgvector:pg16 via scripts.disposable_container.label_args('search-no-market-rows-test'), removed in fixture finally block",
-      "result": "5 passed in 8.47s (exit 0)"
+      "result": "7 passed in 11.39s (exit 0)"
     },
     "search_core_pipeline_pgvector_and_store_batch": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/test_index_pipeline.py services/search/tests/test_pg_retrieval.py services/search/tests/test_index_no_market_rows.py services/search/tests/test_index_one_active_row_per_page.py services/search/tests/test_retrieval_activation.py services/search/tests/test_search_refresh.py services/search/tests/test_retrieval_query_log.py services/search/tests/test_memory_projection_removed.py services/search/tests/test_search_memory_bound.py services/search/test_index_scheduler_worker.py services/search/test_postgres_store.py services/search/test_retriever_mixed_tz_sort.py services/search/tests/test_query_path_statements.py services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_embedding_cpu_bound.py services/search/tests/test_retrieval_schema_on_start.py",
-      "result": "250 passed, 31 skipped in 146.74s (exit 0; skipped tests are opt-in external-DSN integration tests)"
+      "result": "252 passed, 31 skipped in 97.89s (exit 0; skipped tests are opt-in external-DSN integration tests)"
     },
     "search_http_contract_and_bff_ports_batch": {
       "command": "PANTHEON_SEARCH_BACKEND=jsonl .venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_case_file_collector_grant.py services/search/tests/test_citation_resolve.py services/search/tests/test_contracts.py services/search/tests/test_e2e_record_exclusion.py services/search/tests/test_governed_search.py services/search/tests/test_governed_search_v2.py services/search/tests/test_http_service.py services/search/tests/test_local_retrieval_isolation.py services/search/tests/test_materialized_index.py services/search/tests/test_retrieval_rank_filter_cutoff_contract.py services/search/tests/test_service_activation_contract.py services/search/tests/test_structured_alpha.py services/control-plane/bff/tests/test_research_knowledge_source_ports.py -k 'not slow'",
-      "result": "182 passed, 5 skipped, 4 subtests passed in 35.41s (exit 0)"
+      "result": "182 passed, 5 skipped, 4 subtests passed in 22.61s (exit 0)"
     }
   },
   "not_changed": [

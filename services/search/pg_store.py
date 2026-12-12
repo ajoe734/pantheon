@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -72,6 +73,46 @@ _OBJECT_ID_EXPR = (
 _KO_EFFECTIVE_TIME_EXPR = (
     "COALESCE(NULLIF(payload->'metadata'->>'updated_at', ''), NULLIF(payload->'metadata'->>'indexed_at', ''), "
     "NULLIF(payload->'metadata'->>'created_at', ''), NULLIF(payload->>'created_at', ''), '')"
+)
+_ISO_TZ_TS_PG_REGEX = (
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?"
+    r"([Zz]|[+-][0-9]{2}(:?[0-9]{2}(:?[0-9]{2})?)?)$"
+)
+_ISO_NAIVE_TS_PG_REGEX = (
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}([Tt ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?)?$"
+)
+
+
+def _pg_safe_timestamptz_sql(expr: str) -> str:
+    """Normalize an ISO-8601 text timestamp expression to UTC timestamptz (NULL if invalid).
+
+    Explicit offsets/Z cast directly to ``timestamptz``; naive ISO timestamps/dates are anchored
+    to UTC (``AT TIME ZONE 'UTC'``) to match ``index_pipeline._as_utc`` regardless of the Postgres
+    session TimeZone. Non-ISO text (including Postgres keywords such as ``now``/``-infinity``) and
+    calendar-invalid dates (e.g. ``2026-02-30``) return NULL instead of raising.
+    """
+    return (
+        f"(CASE "
+        f"WHEN ({expr}) ~ '{_ISO_TZ_TS_PG_REGEX}' AND pg_input_is_valid({expr}, 'timestamptz') "
+        f"THEN ({expr})::timestamptz "
+        f"WHEN ({expr}) ~ '{_ISO_NAIVE_TS_PG_REGEX}' AND pg_input_is_valid({expr}, 'timestamp') "
+        f"THEN ({expr})::timestamp AT TIME ZONE 'UTC' "
+        f"ELSE NULL END)"
+    )
+
+
+_KO_EFFECTIVE_TIMESTAMPTZ_EXPR = (
+    "COALESCE("
+    + ", ".join(
+        _pg_safe_timestamptz_sql(expr)
+        for expr in (
+            "payload->'metadata'->>'updated_at'",
+            "payload->'metadata'->>'indexed_at'",
+            "payload->'metadata'->>'created_at'",
+            "payload->>'created_at'",
+        )
+    )
+    + ")"
 )
 _KO_NOT_COLLECTOR_BUNDLE = (
     "NOT (payload->>'source_type' = 'market' AND "
@@ -392,11 +433,13 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
         """Return (waiting_indexable_count, oldest_waiting_effective_time_iso) above after_append_id.
 
         Uses one aggregate over knowledge objects above the Phase A cursor; market rows are
-        excluded so freshness reflects waiting research objects only.
+        excluded so freshness reflects waiting research objects only. Effective timestamps are
+        normalized to UTC ``timestamptz`` before ``MIN`` so mixed timezone offsets order by true
+        instant while missing or malformed timestamps are ignored safely.
         """
         where = f"record_type = 'knowledge_object' AND append_id > %s AND {_KO_INDEXABLE_SQL}"
         rows = self._query(
-            f"SELECT count(*), MIN(NULLIF({_KO_EFFECTIVE_TIME_EXPR}, '')) "
+            f"SELECT count(*), MIN({_KO_EFFECTIVE_TIMESTAMPTZ_EXPR}) "
             f"FROM {self.table} WHERE {where}",
             (int(after_append_id),),
         )
@@ -408,7 +451,18 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
         else:
             vals = list(row.values())
             count, oldest = vals[0], vals[1]
-        return int(count or 0), (str(oldest) if oldest else None)
+        if isinstance(oldest, datetime):
+            oldest_utc = (
+                oldest.replace(tzinfo=timezone.utc)
+                if oldest.tzinfo is None
+                else oldest.astimezone(timezone.utc)
+            )
+            oldest_iso: str | None = oldest_utc.isoformat().replace("+00:00", "Z")
+        elif oldest:
+            oldest_iso = str(oldest)
+        else:
+            oldest_iso = None
+        return int(count or 0), oldest_iso
 
     def _cached(self, key: str, compute: Any) -> Any:
         now = time.monotonic()

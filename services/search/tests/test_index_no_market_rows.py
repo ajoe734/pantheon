@@ -625,6 +625,171 @@ def test_freshness_status_reports_backlog_and_oldest_waiting_age_on_real_pg(dsn,
     assert st3["within_sla"] is True
 
 
+def test_freshness_status_mixed_timezone_offsets_and_malformed_timestamps_on_real_pg(dsn, env, tmp_path):
+    """Regression: indexable_backlog_summary must compare normalized instants, not timestamp TEXT.
+
+    With a 5-minute-old -05:00 timestamp (lexicographically smaller) and a 2-hour-old +08:00
+    timestamp (lexicographically larger), freshness_status must select the 2-hour-old instant
+    and report stale against a 3600s SLA while safely ignoring malformed/missing timestamps and
+    Postgres special date keywords.
+    """
+    backend, _, owner_repo, stream_repo = env
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+    tz_minus5 = timezone(timedelta(hours=-5))
+    tz_plus8 = timezone(timedelta(hours=8))
+
+    indexed_ts = (now_utc - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+    five_min_minus5 = (now_utc - timedelta(minutes=5)).astimezone(tz_minus5).isoformat()
+    two_hr_utc = now_utc - timedelta(hours=2)
+    two_hr_plus8 = two_hr_utc.astimezone(tz_plus8).isoformat()
+    two_hr_utc_iso = two_hr_utc.isoformat().replace("+00:00", "Z")
+    # Sanity-check that naive TEXT comparison would indeed pick the newer -05:00 timestamp
+    assert five_min_minus5 < two_hr_plus8
+
+    # 1. Seed and index one baseline news object so last_run is fresh (< 30s ago)
+    _add_real_shaped_object(
+        owner_repo, ko_id="ko-tz-indexed-0", source_type="news",
+        title="Baseline indexed news", body="Indexed before mixed-offset waiting rows",
+        created_at=indexed_ts, source_dedupe_key="url:https://news.cnyes.com/tz0",
+    )
+    store = JsonlIndexPipelineStore(tmp_path / "pipeline-tz.jsonl")
+    pipeline = IncrementalIndexPipeline(
+        stream_repo, store, freshness_sla_seconds=3600, retrieval_backend=backend, max_batch_size=1, chunk_size=1
+    )
+    snap = pipeline.run(triggered_by="scheduled_refresh")
+    assert snap.incremental_count == 1
+    assert snap.backlog_remaining == 0
+
+    # 2. Write the two mixed-offset waiting news KOs through PostgresSourceEvidenceRepository
+    _add_real_shaped_object(
+        owner_repo, ko_id="ko-tz-recent-minus5", source_type="news",
+        title="Recent US-offset news", body="Captured 5 minutes ago in UTC-5",
+        created_at=five_min_minus5, source_dedupe_key="url:https://news.cnyes.com/tz-minus5",
+    )
+    _add_real_shaped_object(
+        owner_repo, ko_id="ko-tz-old-plus8", source_type="news",
+        title="Stale Taipei-offset news", body="Captured 2 hours ago in UTC+8",
+        created_at=two_hr_plus8, source_dedupe_key="url:https://news.cnyes.com/tz-plus8",
+    )
+
+    st = pipeline.freshness_status()
+    assert st["seconds_since_last_run"] < 30
+    assert st["backlog_count"] == 2
+    assert st["oldest_waiting_object_at"] == two_hr_utc_iso
+    assert st["oldest_waiting_age_seconds"] >= 7200 - 10
+    assert st["status"] == "stale"
+    assert st["is_fresh"] is False
+    assert st["within_sla"] is False
+    assert st["staleness_seconds"] >= st["oldest_waiting_age_seconds"]
+
+    # 3. Add waiting rows with malformed metadata timestamps, Postgres keywords (-infinity / now),
+    #    calendar-invalid dates (2026-02-30), and completely missing timestamps; none may raise or
+    #    corrupt the oldest valid instant.
+    one_min_iso = (now_utc - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    _add_real_shaped_object(
+        owner_repo, ko_id="ko-tz-bad-updated-fallback", source_type="news",
+        title="News with malformed updated_at", body="Falls back to valid created_at",
+        created_at=one_min_iso, source_dedupe_key="url:https://news.cnyes.com/tz-bad-upd",
+        extra_meta={"updated_at": "-infinity", "indexed_at": "2026-02-30T12:00:00Z"},
+    )
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            "INSERT INTO source_ingest.source_evidence (record_type, record_id, payload) VALUES (%s, %s, %s::jsonb)",
+            (
+                "knowledge_object",
+                "@t7:default:ko-tz-all-malformed",
+                json.dumps({
+                    "knowledge_object_id": "ko-tz-all-malformed",
+                    "source_id": "src-tz-all-malformed",
+                    "evidence_item_id": "evi-tz-all-malformed",
+                    "evidence_bundle_id": "evb-tz-all-malformed",
+                    "title": "Malformed timestamps only",
+                    "text": "Missing and invalid timestamp fields",
+                    "source_type": "news",
+                    "created_at": "not-a-timestamp",
+                    "metadata": {
+                        "tenant_id": "default",
+                        "updated_at": "2026-02-30T99:00:00Z",
+                        "indexed_at": "now",
+                        "created_at": "",
+                    },
+                }),
+            ),
+        )
+        conn.commit()
+
+    st_malformed = pipeline.freshness_status()
+    assert st_malformed["backlog_count"] == 4
+    assert st_malformed["oldest_waiting_object_at"] == two_hr_utc_iso
+    assert st_malformed["oldest_waiting_age_seconds"] >= 7200 - 10
+    assert st_malformed["status"] == "stale"
+    assert st_malformed["is_fresh"] is False
+
+    # 4. A naive ISO timestamp (3 hours old, no offset) must normalize as UTC regardless of
+    #    PostgreSQL session TimeZone (matching index_pipeline._as_utc).
+    three_hr_utc = now_utc - timedelta(hours=3)
+    three_hr_naive = three_hr_utc.replace(tzinfo=None).isoformat()
+    three_hr_utc_iso = three_hr_utc.isoformat().replace("+00:00", "Z")
+    _add_real_shaped_object(
+        owner_repo, ko_id="ko-tz-naive-utc", source_type="news",
+        title="Naive UTC news", body="Timestamp stored without offset",
+        created_at=three_hr_naive, source_dedupe_key="url:https://news.cnyes.com/tz-naive",
+    )
+    ny_stream_repo = PostgresStreamingEvidenceRepository(
+        dsn=f"{dsn}?options=-c%20timezone%3DAmerica%2FNew_York",
+        table="source_ingest.source_evidence",
+    )
+    count_ny, oldest_ny = ny_stream_repo.indexable_backlog_summary(snap.indexed_append_cursor)
+    assert count_ny == 5
+    assert oldest_ny == three_hr_utc_iso
+
+
+def test_freshness_status_all_waiting_timestamps_malformed_fails_closed_on_real_pg(dsn, env, tmp_path):
+    """When every waiting object has missing/malformed timestamps, freshness_status does not crash
+    and fails closed to stale with oldest_waiting_object_at=None."""
+    backend, _, owner_repo, stream_repo = env
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    _add_real_shaped_object(
+        owner_repo, ko_id="ko-only-bad-indexed", source_type="news",
+        title="Baseline indexed news", body="Valid indexed news",
+        created_at=now_iso, source_dedupe_key="url:https://news.cnyes.com/only-bad-0",
+    )
+    store = JsonlIndexPipelineStore(tmp_path / "pipeline-only-bad.jsonl")
+    pipeline = IncrementalIndexPipeline(
+        stream_repo, store, freshness_sla_seconds=3600, retrieval_backend=backend, max_batch_size=1, chunk_size=1
+    )
+    pipeline.run(triggered_by="scheduled_refresh")
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            "INSERT INTO source_ingest.source_evidence (record_type, record_id, payload) VALUES (%s, %s, %s::jsonb)",
+            (
+                "knowledge_object",
+                "@t7:default:ko-only-bad-waiting",
+                json.dumps({
+                    "knowledge_object_id": "ko-only-bad-waiting",
+                    "source_id": "src-only-bad-waiting",
+                    "evidence_item_id": "evi-only-bad-waiting",
+                    "evidence_bundle_id": "evb-only-bad-waiting",
+                    "title": "Waiting news with invalid timestamps",
+                    "text": "No valid timestamp present",
+                    "source_type": "news",
+                    "created_at": "",
+                    "metadata": {"tenant_id": "default", "updated_at": "2026-02-30T00:00:00Z"},
+                }),
+            ),
+        )
+        conn.commit()
+
+    st = pipeline.freshness_status()
+    assert st["backlog_count"] == 1
+    assert st["oldest_waiting_object_at"] is None
+    assert st["oldest_waiting_age_seconds"] is None
+    assert st["status"] == "stale"
+    assert st["is_fresh"] is False
+    assert st["within_sla"] is False
+
+
 def test_non_streaming_jsonl_pipeline_also_excludes_and_retires_market_rows(dsn, env, tmp_path):
     """Non-streaming JsonlEvidenceRepository path obeys the exact same market exclusion and
     zero-market-write invariants across repeated runs and force_full."""
