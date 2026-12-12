@@ -514,24 +514,24 @@ class _SearchMemory:
         self.largest = None
         self.valid = False
 
-    def begin(self, cold: int) -> tuple[int, bool]:
+    def begin(self, cold: int) -> tuple[int, int | None]:
         if self.pid != os.getpid():
             self.__init__()
         try:
             # Linux clear_refs mode 5 resets VmHWM to current RSS.
             Path("/proc/self/clear_refs").write_text("5")
-            reset = _peak_bytes() is not None
+            baseline = _peak_bytes()
         except OSError:
-            reset = False
-        if reset and self.valid:
-            return self.largest + SEARCH_MARGIN_BYTES, True
-        return cold, reset
+            baseline = None
+        if baseline is not None and self.valid:
+            return self.largest + SEARCH_MARGIN_BYTES, baseline
+        return cold, baseline
 
-    def finish(self, rss: int, reset: bool) -> None:
-        peak = _peak_bytes() if reset else None
-        self.valid = peak is not None and peak >= rss
+    def finish(self, baseline: int | None) -> None:
+        peak = _peak_bytes() if baseline is not None else None
+        self.valid = peak is not None and peak >= baseline
         if self.valid:
-            self.largest = max(self.largest or 0, peak - rss)
+            self.largest = max(self.largest or 0, peak - baseline)
 
 
 def _peak_bytes() -> int | None:
@@ -576,10 +576,16 @@ def _reusable_attempts(rows, demand, day):
                     or gate.get("replication_status", "failed") not in ("failed", "insufficient_history")
                     or gate.get("passed") is True or "artifact" in receipt):
                 continue
-            sources[receipt.get("reuse_key")] = {
+            key = receipt.get("reuse_key")
+            if not isinstance(key, str):
+                continue
+            summary = str(gate.get("summary") or status)[:96]
+            if len(json.dumps(summary)) > 100:
+                summary = status
+            sources[key] = {
                 "reused_from": {"demand_id": row["demand_id"], "attempt_id": aid,
                                 "gate_run_id": gate["gate_run_id"]},
-                "status": status, "summary": str(gate.get("summary") or status)[:96],
+                "status": status, "summary": summary,
             }
     return sources
 
@@ -640,6 +646,7 @@ class TemplateDemandSearch:
         from services.research.candidate_registration import TemplateProofCapturingGate
 
         previous = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
+        seen = {r.get("template_id") for r in previous.values() if isinstance(r, Mapping)}
         record = {"run_at": timestamp, "attempts": {}, "templates_attempted": 0,
                   "excluded": [], "excluded_by_reason": {}, "paper_only": True}
         tried = set(demand["tried_families"])
@@ -726,8 +733,7 @@ class TemplateDemandSearch:
                     tried.add(family)
                     record["excluded"].append({"template_id": tid, "family_id": family, "reason": "family_tried"})
                     continue
-                if any(isinstance(r, Mapping) and r.get("template_id") == tid
-                       for r in (*previous.values(), *record["attempts"].values())):
+                if tid in seen:
                     continue  # evaluated once per demand: a newer daily snapshot never re-spends a family trial
                 usable, dropped = usable_symbols(template, universe, dataset)
                 if not usable:
@@ -739,12 +745,13 @@ class TemplateDemandSearch:
                             "attempt_day": timestamp[:10], "demand_ref": demand["demand_id"]}
                 if key in sources:
                     aid = "reuse-" + _digest([demand["demand_id"], key])[:24]
+                    seen.add(tid)
                     record["attempts"][aid] = {**identity, **sources[key]}
                     continue
                 if new_attempts >= self.run_budget:
                     record["reason"] = "run_budget_exhausted"
                     break
-                increment, reset = _SEARCH_MEMORY.begin(self.memory_increment_bytes)
+                increment, baseline = _SEARCH_MEMORY.begin(self.memory_increment_bytes)
                 rss = process_rss_bytes(self.statm_path)
                 mem_limit = container_memory_limit_bytes(self.cgroup_memory_max_path, self.memory_limit_bytes)
                 if rss is None or mem_limit is None or (rss + increment) * 10 > mem_limit * 9:
@@ -773,7 +780,7 @@ class TemplateDemandSearch:
                 response = evaluate_template_candidate(
                     gate=capturing_gate, artifact=artifact, dataset=dict(gate_dataset), demand=demand,
                     family_id=family, source_ref="registry:" + entry["registry_id"], timestamp=timestamp)
-                _SEARCH_MEMORY.finish(rss, reset)
+                _SEARCH_MEMORY.finish(baseline)
                 # Incomplete histories / invalid backtests return before the gate's
                 # numeric trial check. They still consumed one compiled-template trial.
                 if self.gate.get_family_total_trial_count(family) == before:
@@ -789,6 +796,7 @@ class TemplateDemandSearch:
                 if response.passed:
                     receipt.update(artifact=artifact, mechanism_status="mechanism_untested",
                                    mechanism_support=None)
+                seen.add(tid)
                 record["attempts"][aid] = receipt
                 record["templates_attempted"] += 1
                 # Commit each terminal receipt before starting registration or the next backtest.

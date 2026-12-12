@@ -126,24 +126,24 @@ def test_peak_projection_and_failure_recovery(monkeypatch):
     monkeypatch.setattr(search_module, "_peak_bytes", lambda: (next(readings) or 0) * mib or None)
     writes = []
     monkeypatch.setattr(Path, "write_text", lambda path, value: writes.append((path, value)))
-    assert memory.begin(cold) == (cold, True)
-    memory.finish(100 * mib, True)
-    assert memory.begin(cold) == (92 * mib, True)
-    memory.finish(150 * mib, True)
-    assert memory.begin(cold) == (92 * mib, True)
-    memory.finish(160 * mib, True)
-    assert memory.begin(cold) == (122 * mib, True)
-    memory.finish(230 * mib, True)
-    assert memory.begin(cold) == (cold, True)
+    assert memory.begin(cold) == (cold, 100 * mib)
+    memory.finish(100 * mib)
+    assert memory.begin(cold) == (92 * mib, 150 * mib)
+    memory.finish(150 * mib)
+    assert memory.begin(cold) == (92 * mib, 160 * mib)
+    memory.finish(160 * mib)
+    assert memory.begin(cold) == (122 * mib, 230 * mib)
+    memory.finish(230 * mib)
+    assert memory.begin(cold) == (cold, 240 * mib)
     assert writes == [(Path("/proc/self/clear_refs"), "5")] * 5
-    memory.finish(0, False)
+    memory.finish(None)
 
     def denied(*args):
         raise PermissionError
 
     monkeypatch.setattr(Path, "write_text", denied)
     memory.valid = True
-    assert memory.begin(cold) == (cold, False)
+    assert memory.begin(cold) == (cold, None)
 
 
 @pytest.mark.parametrize("missing", ["rss", "limit", "over", "exact"])
@@ -170,9 +170,9 @@ def test_readers_and_utc_probe(pair, tmp_path, monkeypatch):
 
     search, first, other, context = pair
     original = search.run(first)
+    monkeypatch.setenv("ALPHA_REPLICATION_DATA_DIR", str(tmp_path / "alpha"))
     module = _load_service_module(data_dir=str(tmp_path / "service"))
     monkeypatch.setattr(module, "research_demand_store", search.store)
-    monkeypatch.setattr(module, "ALPHA_REPLICATION_DATA_DIR", tmp_path / "alpha")
     monkeypatch.setattr(module, "_template_search_context", lambda _: context)
     params = {"action_type": "template_search", "demand_id": other["demand_id"],
               "tenant_id": "tenant-a", "persona_id": "other"}
