@@ -302,6 +302,8 @@ PAPER_OPERATOR_DECISION_KINDS = frozenset({
 PAPER_OPERATOR_DECISION_ROLES = frozenset({"operator", "approver"})
 PAPER_OPERATOR_DECISION_MARKER = "paper_operator_decision_without_governance_approval"
 PAPER_OPERATOR_DECISION_CREATOR_ID = "persona-svc"
+PAPER_AUTO_POLICY = "paper_auto_policy"
+PAPER_AUTO_ACTOR = "paper-pool-operator-policy-2026-12-12"
 
 
 def is_paper_operator_decision_scope(
@@ -715,6 +717,34 @@ class EvolutionDecision:
             target_stage=self.target_stage,
         )
 
+    def _paper_policy_note(self) -> str:
+        metadata = self.metadata or {}
+        return " ".join(
+            f"{key}={metadata[key]}"
+            for key in ("reason", "consultation_request_id", "consultation_memo_id")
+            if metadata.get(key)
+        )
+
+    def apply_paper_operator_policy(self, *, actor_tenant_id: str) -> None:
+        """Approve only an untouched paper escalation, using the stored consultation evidence."""
+        self.assert_actor_tenant(actor_tenant_id)
+        if not self.is_paper_operator_decision():
+            raise PaperOperatorScopeError("Outside the paper operator policy scope")
+        if (self.decision_state != EvolutionDecisionState.PROPOSED
+                or self.review_chain or self.approval_decision_id):
+            raise PaperOperatorConflictError("Paper policy requires an untouched proposal")
+        if not self.metadata.get("reason") or not self.metadata.get("consultation_request_id"):
+            raise EvolutionDecisionError("Paper policy requires the consultation reason and request id")
+        self.review_chain.append(ReviewStep(
+            step_type=ReviewStepType.APPROVED,
+            actor_role=EvolutionActorRole.EVOLUTION_CONTROLLER,
+            actor_id=PAPER_AUTO_ACTOR,
+            timestamp=utc_now(),
+            note=self._paper_policy_note(),
+            decision_mode=PAPER_AUTO_POLICY,
+        ))
+        self.decision_state = EvolutionDecisionState.APPROVED
+
     def decide_paper_operator(
         self,
         action: str,
@@ -894,6 +924,11 @@ class EvolutionDecision:
 
     def is_active(self, *, as_of: str | None = None) -> bool:
         state = EvolutionDecisionState(self.decision_state)
+        # A policy disposition has no Evolution execution phase. Keeping it active
+        # would permanently block the next escalation for the same persona.
+        if (state == EvolutionDecisionState.APPROVED and self.is_paper_operator_decision()
+                and len(self.review_chain) == 1 and self.review_chain[0].decision_mode == PAPER_AUTO_POLICY):
+            return False
         if state in {
             EvolutionDecisionState.PROPOSED,
             EvolutionDecisionState.REVIEWED,
@@ -1046,7 +1081,19 @@ class EvolutionDecision:
                     if isinstance(step.actor_role, EvolutionActorRole)
                     else str(step.actor_role or "").strip()
                 )
-                if step.decision_mode != PAPER_OPERATOR_DECISION_MARKER:
+                if step.decision_mode == PAPER_AUTO_POLICY:
+                    if (not in_paper_op_scope or step_type != ReviewStepType.APPROVED
+                            or role_str != EvolutionActorRole.EVOLUTION_CONTROLLER.value
+                            or step.actor_id != PAPER_AUTO_ACTOR or idx != 0
+                            or (state == EvolutionDecisionState.APPROVED and len(self.review_chain) != 1)
+                            or state in {EvolutionDecisionState.PROPOSED, EvolutionDecisionState.REVIEWED,
+                                         EvolutionDecisionState.REJECTED}
+                            or not self.metadata.get("reason") or not self.metadata.get("consultation_request_id")
+                            or step.note != self._paper_policy_note()):
+                        errors.append(f"review_chain[{idx}] invalid paper auto policy approval")
+                    elif state == EvolutionDecisionState.APPROVED:
+                        has_paper_operator_step = True
+                elif step.decision_mode != PAPER_OPERATOR_DECISION_MARKER:
                     errors.append(
                         f"review_chain[{idx}].decision_mode is invalid: {step.decision_mode}"
                     )
