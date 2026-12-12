@@ -1,0 +1,193 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "RC6-TRADING-PULSE-PNL-SCOPE-WITNESS-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "classification": {"root_cause_class": "RC6", "work_package": "WP6.5"},
+  "stage": "investigation_pending_identity_preserving_observation_receipt",
+  "decision": "No source correction is established yet. Numeric reconciliation succeeds, but the supplied observation identities cannot establish authorized lineage membership. Do not turn this ambiguity into an expected PnL or a BFF defect claim.",
+  "lineage": {
+    "predecessor": "RC6-TRADING-PULSE-PNL-SCOPE-READONLY-20261212",
+    "predecessor_outcome": "superseded, not completed",
+    "predecessor_pr": "https://github.com/ajoe734/execute-plans/pull/1228",
+    "predecessor_anchor": "fe4e3c7a684397b0c58e9de854f8f3d8c64458e0",
+    "predecessor_manifest_read_at_anchor": true,
+    "declared_dependencies": [],
+    "separate_scope": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 remains separate; no accounting persistence, FE, BFF runtime, auth or release changes."
+  },
+  "receipts": [
+    {
+      "name": "trading-pulse-failure-1505.json",
+      "directory": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/resume-readonly-20261212",
+      "sha256": "1f66d8ceac09f368f52eaafdb261a48ff99abce6181128b8f6785d3d5ba0a7c7",
+      "digest_verified": true
+    },
+    {
+      "name": "trading-pulse-masked-triad-072815.json",
+      "bytes": 168045,
+      "sha256": "cd710ab0e98e5ce66579a9cedfb3c5515583f18111c9d3fbe9e8e4df80c39684",
+      "digest_verified": true,
+      "capture": "2026-12-12T07:28:16.194Z..2026-12-12T07:28:21.762Z"
+    },
+    {
+      "name": "trading-pulse-ledger-fallback-073606.json",
+      "bytes": 52765,
+      "sha256": "d6b6dbada7e4e49828e49d8acc1fa2afef7a85141c123e415f58030c8d011b90",
+      "digest_verified": true,
+      "capture": "2026-12-12T07:36:06.035950+00:00"
+    },
+    {
+      "name": "trading-pulse-ownership-0707.json",
+      "sha256": "932904afd9fbfa04cff925d3c579b88aab8d3d7d5db78866daf300147c0cf3f1",
+      "digest_verified": true
+    }
+  ],
+  "historical_served_pair": {
+    "fe": "453e04844f673ecfb2b306f6d9fe89e288409c8e",
+    "bff": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "pair_id": "1774b0405834af9831124f2919759cd2cdf01be531d81c12fef847a78f9f79ee",
+    "strict": true,
+    "auth_stub": false,
+    "receipt_before_after_stable": true,
+    "current_hosted_identity_claimed": false,
+    "note": "These are the receipts' then-served identities. No new hosted observation or acceptance was run in this continuation."
+  },
+  "original_qa": {
+    "root_run_id": "48930032528",
+    "outcome": "failed",
+    "cli_exit_code": 1,
+    "actions_step_conclusion": "success",
+    "supplementary_not_a_release_gate": true,
+    "cli_sha256": "8d7fe4da24ab26fc30277698554b14a80845aa3ce8982eb8960c286f3ade17fa",
+    "helper_sha256": "39d95904e253efb5410c1e06ef538882a4260aee61f1c91c35c6b6e7b46bcf09",
+    "original_cli_and_helper_fetched_at_predecessor_anchor_and_digests_verified": true,
+    "contexts": [
+      {"locale": "zh-TW", "width": 1440, "entry": "sidebar"},
+      {"locale": "zh-TW", "width": 390, "entry": "command_palette"},
+      {"locale": "en-US", "width": 1440, "entry": "sidebar"}
+    ],
+    "dom_failures": ["row[2]:pnl_value_currency", "unverified_comparable_subtotal"],
+    "wire_failures": ["row[2]:ledger_values", "row[2]:pnl_scope", "unverified_comparable_subtotal", "rankings_name_or_value", "rankings_unverified_scope"],
+    "preserved_passing_checks": ["diagnostics_expand_source_and_collapse", "persona_detail_roundtrip_keyboard", "historical_rejection_roundtrip"],
+    "business_writes": 0,
+    "probe_business_writes": "blocked"
+  },
+  "independent_adjudication": {
+    "source": "fallback receipt raw_telemetry.body, independently collected owner telemetry GET; no Pulse values supply the expected oracle",
+    "source_position": 2,
+    "runtime_id": "runtime_3",
+    "binding_id": "binding_3",
+    "underlying_symbol": "0050.TWSE",
+    "top_level_pnl_and_economic_period": "absent",
+    "top_level_valuation_failure_and_staleness": "absent in delivered extract; do not invent failures or freshness guarantees",
+    "observation_count": 18,
+    "known_observation_count": 3,
+    "latest_known_observation": {
+      "index": 17,
+      "event_id": "d260bf9c-a0da-47aa-9754-2c9b8d619aa3",
+      "runtime_id": "runtime_3",
+      "binding_id": "[other identity]",
+      "status": "known",
+      "currency": null,
+      "initial_cash": 100000.0,
+      "equity": 116455.28419624998,
+      "pnl": 16455.28419624998,
+      "fill_count": 8,
+      "period_start_at": "2026-11-10T07:01:46Z",
+      "as_of": "2026-12-03T23:36:20Z",
+      "valuation_method": "fill_cash_ledger_mark_to_market"
+    },
+    "arithmetic": {
+      "equity_equals_initial_cash_plus_pnl": true,
+      "ledger_cash_equals_equity_with_no_positions": true,
+      "ledger_realized_pnl_minus_total_costs_equals_observed_pnl": true,
+      "cash": 116455.28419624998,
+      "realized_pnl": 16614.850000000002,
+      "total_costs": 159.56580375,
+      "positions": [],
+      "tolerance": 0.000001,
+      "conclusion": "Arithmetic alone does not verify binding ownership, currency, economic continuity or source freshness."
+    },
+    "chronology": "All delivered unknown observations (invalid_ledger, then marks_unavailable) precede the final known observation. No later observation is present in this extract. The 2026-12-12 collection/book event times cannot replace the 2026-12-03 economic valuation end.",
+    "identity_gap": {
+      "all_18_observation_bindings": "[other identity]",
+      "supplement_ledger_binding_lineage": ["[other identity]", "[other identity]", "[other identity]", "binding_3"],
+      "triad_ledger_binding_lineage": ["binding_id_2", "binding_id_6", "binding_id_7", "binding_3"],
+      "paper_account_lineage_binding_ids": "not present in delivered raw_telemetry.body",
+      "conclusion": "The supplement collapses multiple retired or foreign identities into one placeholder. Equality of placeholders does not prove equality of original bindings or membership in verified lineage. Triad has distinct lineage aliases but omits observations; cross-receipt retired-observation mapping is unavailable."
+    },
+    "source_rule_readback": {
+      "commit": "8795433fdc84697dd6b24d63337e264bc23dc250",
+      "path": "services/control-plane/bff/management_read_models/trading_performance.py",
+      "functions": ["record_lineage_binding_ids", "_extract_known_ledger_observations"],
+      "finding": "Existing product read logic accepts predecessor binding observations only with paper_account_lineage_binding_ids. It does not infer lineage from numeric agreement or a collapsed mask. This was a source diagnostic, not an imported expected-value selector.",
+      "bff_defect_proven": false
+    },
+    "oracle_requirements_before_repair": [
+      "Independent owner evidence must establish same tenant/runtime and exact current binding or a verified predecessor binding. Preserve distinct identities when masking.",
+      "A known sample must reconcile finite equity, positive initial cash and PnL, with exact economic start/end and valuation method. Do not use collection time as the economic period.",
+      "Currency must come from compatible independent ledger/mark facts; mixed or unknown facts stay unverified.",
+      "Explicit source staleness and later invalid or unavailable observations must be evaluated separately from a legitimate retained historical valuation.",
+      "Different economic starts remain separate subtotal groups; retained historical valuation never supplies permission to weaken ranking, scope or original browser assertions."
+    ]
+  },
+  "verification": [
+    {
+      "command": "SHA-256 of all four supplied receipts and original CLI/helper fetched at fe4e3c7a684397b0c58e9de854f8f3d8c64458e0",
+      "exit_code": 0,
+      "result": "all expected digests matched; embedded unmasked provenance digests were not recomputed from masked bytes"
+    },
+    {
+      "command": "node --input-type=module; import unchanged assessOverview/assessWire from verified original helper, replay triad, assert both failure arrays equal receipt",
+      "exit_code": 0,
+      "result": "reproduced original 2 DOM and 5 wire failures; this is a successful diagnostic replay of failed QA, not acceptance"
+    },
+    {
+      "command": "python3 stdlib assertions over fallback raw_telemetry.body: observation count/identity, missing lineage field, equity/capital/PnL, flat cash, realized PnL less costs",
+      "exit_code": 0,
+      "result": "18 observations, 3 known; arithmetic reconciles within 1e-6; identity remains unverified"
+    },
+    {
+      "command": "python3 -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py",
+      "exit_code": 1,
+      "result": "system Python has no pytest; validation rerun in isolated temporary venv"
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py",
+      "exit_code": 0,
+      "result": "233 passed in 11.15s; existing baseline only, no source correction or new regression claimed"
+    }
+  ],
+  "residual_findings": [
+    {
+      "class": "RC6 / WP6.5 diagnostic evidence fidelity",
+      "finding": "Fallback receipt masking loses equality relationships among historical observation bindings and verified lineage. Raw source selection cannot be independently adjudicated from these bytes.",
+      "disposition": "Existing Dev evidence owner/coordinator must supply the bounded identity-preserving receipt below; no new task, runner, credentials or business writes are required."
+    }
+  ],
+  "required_to_resume": {
+    "actor": "Human/Ops with existing Dev read-only evidence owner",
+    "scope": "runtime_3/binding_3 only",
+    "fields": [
+      "quarter_equity_observations[*]: binding_id, runtime_id, as_of, status, reason using distinct consistent aliases",
+      "ledger_book.account_facts.binding_lineage using the same alias map",
+      "Whether paper_account_lineage_binding_ids exists in the original raw summary, and its value using that same alias map if present",
+      "Confirm whether delivered raw_telemetry.body is a complete response or a field-selected extract",
+      "Existing collected_at/window/staleness/_valuation_failure presence, stable strict FE/BFF before and after, and original-response provenance digest"
+    ],
+    "restriction": "Use the already authorized existing viewer read-only path. No worker credentials, SSH/GCP, auth/approval changes, deployment, product execution or business writes. Keep original pair labels historical if Dev has moved.",
+    "after_receipt": "Resume this same task. Adjudicate identity, currency and chronology first; implement only evidence-proven witness changes. If BFF fault is actually proven, block for official addition of only the necessary existing BFF paths/tests before editing."
+  },
+  "delivery": {
+    "source_repaired": false,
+    "source_tests": "existing baseline passed",
+    "new_observed_shape_regression": false,
+    "independent_review": "not requested; source adjudication pending",
+    "merged": false,
+    "deployed": false,
+    "hosted_accepted": false,
+    "business_writes_attempted": 0,
+    "runtime_writers_added": 0,
+    "runtime_budget": "Evidence-only static task artifact. No recurring cadence, job, emitter, runtime storage growth or cleanup policy change."
+  }
+}
