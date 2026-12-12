@@ -1537,3 +1537,37 @@ class TestUnsupportedSchemaRefusedBeforeModelCall:
             )
         assert len(calls) == 1
         assert result.status == "completed"
+
+
+@pytest.mark.parametrize("routing_mode, gateway_default, moved", [
+    ("pool_default", {"primary": "fx-a/model-1", "fallbacks": ["fx-b/model-2"]}, True),
+    ("hard_pin", {"primary": "fx-a/model-1", "fallbacks": ["fx-b/model-2"]}, False),
+    ("pool_default", None, False),  # unreadable Gateway chain: do not guess a primary
+])
+def test_opinion_replay_follows_the_served_chain_only_for_pool_default(routing_mode, gateway_default, moved):
+    import subprocess
+
+    import main as adapter_main
+
+    agents = [{"id": "persona-opinion-x", "model": {"primary": "fx-old/model", "fallbacks": []}}]
+
+    def runtime(args):
+        if args[:3] == ["openclaw", "config", "set"]:
+            agents[:] = json.loads(args[4])
+        value = {"agents.list": agents, "agents.defaults.model": gateway_default}.get(args[3])
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(value), stderr="")
+
+    # The adapter's configured chain can name a primary the Gateway dropped; the served chain wins.
+    configured = {"primary": "fx-configured/model", "fallbacks": []}
+    with patch.object(adapter_main, "_gateway_state_agent_runner", side_effect=runtime):
+        if not moved:
+            with pytest.raises(RuntimeError, match="model_drift_update_unavailable"):
+                adapter_main._apply_persona_opinion_runtime_policy(
+                    "persona-opinion-x", model_policy=configured, routing_mode=routing_mode)
+            assert agents[0]["model"]["primary"] == "fx-old/model"
+            return
+        for _ in range(2):
+            entry = adapter_main._apply_persona_opinion_runtime_policy(
+                "persona-opinion-x", model_policy=configured, routing_mode=routing_mode)
+            assert entry["model"] == agents[0]["model"] == gateway_default
+            assert entry["tools"]["deny"] == ["*"]
