@@ -12,6 +12,10 @@ Pantheon 已經整合多種 OSS 及研究 Adapter。本案**不是重新開發�
 
 MCP 是 Agent 可發現、可呼叫的介面，不是底層演算法或資料系統。優先擴充既有 Research Worker Gateway、既有 Adapter 與既有 MCP registry；不得另建第二套 Research Engine、Tool Catalog、Dispatcher、Orchestrator 或 Scheduler。
 
+## 跨系統進度基準
+
+最新跨 Repository 進度、hosted pair、Persona／OpenClaw／Agora／Factor／Trading Pulse 殘餘工作及執行順序，請參閱 [Pantheon 全系統進度與下一階段驗收基準（2026-12-12）](../PANTHEON_SYSTEM_WIDE_PROGRESS_AND_ACCEPTANCE_2026-12-12.md)。本文件仍是 Persona Tool Autonomy 的正式設計與責任邊界，不因進度快照而改變。
+
 ## 重要現況：不要把登錄誤認成可呼叫
 
 - `services/persona/oss_runtime.py` 已有 Persona-scoped OSS request/result 組合入口，涵蓋 Qlib、vectorbt、statsmodels、QuantLib、FinRL、RLlib、Ray Tune、DSPy、TRL、MLflow/W&B 等。但它不是 OpenClaw MCP server；需逐個追蹤其實際 backend、fixture、offline backend、worker 與 owner readback，不能因矩陣函式存在就宣稱所有元件都可在 hosted 真實執行。
