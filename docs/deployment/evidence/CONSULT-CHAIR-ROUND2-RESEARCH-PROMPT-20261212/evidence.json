@@ -1,0 +1,12 @@
+{
+  "task": "CONSULT-CHAIR-ROUND2-RESEARCH-PROMPT-20261212",
+  "baseline": {"path": "pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/chair-round-two-public-baseline-assignment-20261212.json", "sha256": "8627bb5bb11fc87549d27208b717cf1e7e57fd6ceafb29c50bfdb714596579fb"},
+  "change": "Round-2 chair_decision instruction in _meeting_persona_prompt now names source_refs, chair judgment on missing fact/obtainability, same-ticket wait without new ticket, and no invented references. Round 1, Round 3 and synthesis prompts are unchanged.",
+  "prompt_byte_delta": {"round_2_only_bytes_added": 768, "method": "added minus removed literal text in the diff; Round 1/3/synthesis delta 0", "existing_caps_unchanged": "chair wait_for schema (source_refs 1-8, 256 chars each), 4096-byte refs cap, 8 actions, 65,536-byte turn budget"},
+  "new_writes_jobs_services_model_turns": 0,
+  "tests": {
+    "services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py": "59 passed (new: round-2 prompt carries source_refs/no-invention text, round 3 does not; fails on pre-change source)",
+    "services/consultation/tests/test_persona_meeting_action_loop.py": "63 passed, 18 skipped (new: real _validate_adopted_actions accepts visible source_ref, rejects omitted/empty/invented as invalid_action_source_refs)"
+  },
+  "not_claimed": "Independent isolated-receipt contrast of named-ticket and no-source paths is for the reviewer; no hosted natural Round 3 observed. Last actual hosted natural Round 3 remains under PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112; hosted read-only follow-up is a separate obligation."
+}
