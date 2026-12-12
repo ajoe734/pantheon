@@ -45,7 +45,7 @@ from .factor_executor import (
     CancellationToken,
     FactorExecutionProfile,
 )
-from .factor_providers import EntitlementCheck, compute_entitlement_scope_hash
+from .factor_providers import EntitlementCheck, GovernedFactorDatasetProvider, compute_entitlement_scope_hash
 from .models import (
     WidgetDataQueryRequest,
     WidgetDataQueryResponse,
@@ -593,6 +593,11 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         if ent_status in ("busy", "cancelled"):
             return self._unavailable(now, cutoff, "COMPUTE_BUSY")
         assert entitlement_scope_hash is not None
+        # Bind both reads to the grant used for the cache key, including
+        # across Registry I/O. An independent checker has its own hash format.
+        scope_guard = {}
+        if self._entitlement_check is None and isinstance(self._datasets, GovernedFactorDatasetProvider):
+            scope_guard["expected_scope_hash"] = entitlement_scope_hash
 
         # Resolve rule + verify digest before cache lookup (revoked/changed rules never hit cache)
         rule_st, rule = self._executor.run_provider_call(
@@ -657,6 +662,7 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
                         instrument=p.instrument,
                         frequency=p.frequency,
                         cutoff=cut_z,
+                        **scope_guard,
                     ),
                     deadline_seconds=_remaining_provider(),
                     cancel_token=cancel_token,
@@ -704,6 +710,7 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cut_z,
                 warmup_bars=warmup_bars,
                 limit=self._max_points + warmup_bars + 1,
+                **scope_guard,
                 **({"rule_inputs": rule["inputs"]} if "inputs" in rule else {}),
             ),
             deadline_seconds=_remaining_provider(),

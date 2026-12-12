@@ -293,8 +293,10 @@ class DailyBarsReader:
         if first == stop:
             return {"bars": []}
         selected = dates[begin:stop]
-        rows = self.read_close_window(
-            symbol, selected[-1], len(selected), any_form=True,
+        # Keep the selected sessions pinned. read_close_window would resolve
+        # the calendar again, allowing a concurrent manifest change to shift it.
+        rows = self._read_shaped(
+            selected, self._symbols(symbol), single=True, any_form=True,
             columns=[*PRICE_COLUMNS, "available_time", "adjusted", "source_id", "content_hash"],
         )
         if not rows or not any(r["trade_date"] >= dates[first] for r in rows):

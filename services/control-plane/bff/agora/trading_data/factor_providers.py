@@ -135,9 +135,13 @@ class GovernedFactorDatasetProvider:
         instrument: str,
         frequency: str,
         cutoff: str,
+        expected_scope_hash: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Re-check entitlement and optionally resolve lightweight immutable snapshot identity."""
-        self.check_entitlement(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
+        principal = dict(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
+        revision = self.check_entitlement(**principal)
+        if expected_scope_hash is not None and revision != expected_scope_hash:
+            raise PermissionError(dataset_ref)
         if self._dataset_metadata is None:
             return None
         try:
@@ -151,6 +155,8 @@ class GovernedFactorDatasetProvider:
             )
         except Exception:
             return None
+        if self.check_entitlement(**principal) != revision:
+            raise PermissionError(dataset_ref)
         return dict(meta) if isinstance(meta, Mapping) else None
 
     def get_inputs(
@@ -159,10 +165,13 @@ class GovernedFactorDatasetProvider:
         tenant_id: str,
         user_id: str,
         dataset_ref: str,
+        expected_scope_hash: Optional[str] = None,
         **kw: Any,
     ) -> Optional[Dict[str, Any]]:
         principal = dict(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
         revision = self.check_entitlement(**principal)
+        if expected_scope_hash is not None and revision != expected_scope_hash:
+            raise PermissionError(dataset_ref)
         try:
             result = self._reader(**principal, **kw)
             # The grant can be withdrawn while waiting on the Source owner.
