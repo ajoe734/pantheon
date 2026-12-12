@@ -55,6 +55,11 @@ def _antigravity_home(config: dict | None = None, provider_id: str | None = None
     return Path(os.path.expanduser(home)) if home else Path.home()
 
 
+def antigravity_cli_root(config: dict | None = None, provider_id: str | None = None) -> Path:
+    """The Antigravity CLI state directory of one provider home."""
+    return _antigravity_home(config, provider_id) / ANTIGRAVITY_OAUTH_TOKEN_REL.parent
+
+
 def _oauth_token_path(config: dict | None = None, provider_id: str | None = None) -> Path:
     return _antigravity_home(config, provider_id) / ANTIGRAVITY_OAUTH_TOKEN_REL
 

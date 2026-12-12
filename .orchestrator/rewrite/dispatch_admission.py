@@ -44,6 +44,7 @@ class DispatchBlockReason(str, Enum):
     ACCOUNT_RETRY_AFTER = "account_retry_after"
     HEALTH_REFRESH_REQUIRED = "health_refresh_required"
     RESOURCE_CAPACITY_REACHED = "resource_capacity_reached"
+    HOST_STORAGE_LOW = "host_storage_low"
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,8 @@ class AdmissionSnapshot:
     reserved_endpoint_ids: frozenset[str] = frozenset()
     leased_task_ids: frozenset[str] = frozenset()
     pending_task_ids: frozenset[str] = frozenset()
+    # Host free disk is below the configured floor: start no new worker.
+    host_storage_low: bool = False
 
 
 @dataclass(frozen=True)
@@ -371,6 +374,13 @@ def evaluate_dispatch_intent(
         return DispatchDecision(False, DispatchBlockReason.TASK_LEASED, task_reason, lane_id)
     if _contains(snapshot.pending_task_ids, intent.task_id):
         return DispatchDecision(False, DispatchBlockReason.TASK_PENDING, task_reason, lane_id)
+    if snapshot.host_storage_low:
+        return DispatchDecision(
+            False,
+            DispatchBlockReason.HOST_STORAGE_LOW,
+            task_reason,
+            lane_id,
+        )
     if snapshot.global_limit is not None and snapshot.global_reserved >= max(0, snapshot.global_limit):
         return DispatchDecision(
             False,

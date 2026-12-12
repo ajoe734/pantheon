@@ -2015,12 +2015,16 @@ def _pulse_operator_scope(store: Any, bindings: List[Dict[str, Any]], directory:
     }
 
 
-def _pulse_matching_record(record: Dict[str, Any], binding: Dict[str, Any], snap: str) -> bool:
+def _pulse_matching_record(
+    record: Dict[str, Any], binding: Dict[str, Any], snap: str, *, monitoring_session: bool = False
+) -> bool:
     """A runtime name alone cannot prove the binding, tenant or business period."""
     bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
     if _trading_pulse_binding_id(record) != bid:
         return False
-    if binding.get("tenant_id") and record.get("tenant_id") != binding.get("tenant_id"):
+    # Only reconciler sessions can rely on the scoped binding alone.
+    require_tenant = not monitoring_session or "tenant_id" in record
+    if require_tenant and binding.get("tenant_id") and record.get("tenant_id") != binding.get("tenant_id"):
         return False
     stage = record.get("deployment_stage") or record.get("environment")
     if stage and stage != _trading_pulse_stage(binding):
@@ -4601,7 +4605,18 @@ class ManagementService:
         if not binding_read_ok:
             operator_scope.update(status="unavailable", persona_count=None, runtime_count=None,
                                   reason="runtime_bindings_unavailable")
-        _, monitoring_by_binding_id = _trading_pulse_monitoring_indexes([r for r in monitoring_sessions if r.get("tenant_id") == operator_scope.get("tenant_id")])
+        # Filter before session preference so a foreign row cannot mask a valid one.
+        scoped_binding_ids = {
+            _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
+            for binding in runtime_bindings
+        }
+        tenant = operator_scope.get("tenant_id")
+        _, monitoring_by_binding_id = _trading_pulse_monitoring_indexes([
+            session for session in monitoring_sessions
+            if isinstance(session, dict)
+            and _trading_pulse_binding_id(session) in scoped_binding_ids
+            and session.get("tenant_id", tenant) == tenant
+        ])
         # Only admitted bindings may identify a strategy. Reuse each bounded
         # owner read (including failures) within this snapshot; artifact IDs
         # are not strategy IDs and must never be probed as a fallback.
@@ -4702,7 +4717,7 @@ class ManagementService:
             )
             raw = _pulse_binding_telemetry(binding, telemetry_by_binding, snap)
             session = monitoring_by_binding_id.get(binding_id)
-            if session and not _pulse_matching_record(session, binding, snap):
+            if session and not _pulse_matching_record(session, binding, snap, monitoring_session=True):
                 session = None
             row = _project_operator_runtime_state_row(
                 store, binding, telemetry_summary_record=raw,
