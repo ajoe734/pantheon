@@ -5102,7 +5102,10 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     timestamp = iso_now()
     task["last_update"] = timestamp
-    task["next"] = message
+    # A note remains auditable without erasing the operator's assignment
+    # instructions or the identity of the hold that assign must release.
+    if not reviewer_authored_head_hold(task):
+        task["next"] = message
     append_log(
         {
             "ts": timestamp,
@@ -6700,7 +6703,7 @@ def _task_commit_agents(
     except (OSError, UnicodeError, subprocess.SubprocessError):
         return []
     checker = _commit_trailer_checker()
-    result = []
+    result: list[tuple[str, str, str]] = []
     for record in history.split("\0"):
         if not record:
             continue

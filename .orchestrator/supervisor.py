@@ -4328,8 +4328,9 @@ def process_queue(
             conflict = _review_author_conflict(config, task)
             if conflict:
                 persist_reviewer_authored_head_hold(config, task, conflict)
-                record.update(status="completed", processed_at=utc_now(),
-                              skip_reason="reviewer_authored_head")
+                record.update(
+                    status="completed", processed_at=utc_now(), skip_reason="reviewer_authored_head",
+                )
                 changed = True
                 continue
         attempt_count = int(record.get("attempt_count", 0)) + 1
@@ -14969,7 +14970,10 @@ def recover_lost_worker_lease(
         return True
     # A reviewer already running at promotion can lose its lease before
     # the planner has observed this head. Hold it before choosing a fallback.
-    held = task.get("status") == "blocked" or _ai_status_module().reviewer_authored_head_hold(task)
+    held = (
+        str(task.get("status") or "").strip().lower() == "blocked"
+        or _ai_status_module().reviewer_authored_head_hold(task)
+    )
     if not held and role == "reviewer":
         conflict = _review_author_conflict(config, task)
         if conflict:
@@ -15324,7 +15328,7 @@ def reconcile_pending_worker_recoveries(
                 if not receipt:
                     continue
                 _adopt_worker_recovery_receipt(state, receipt)
-        if receipt["status"] == "held":
+        if receipt.get("status") == "held":
             # Also settle a pre-promotion pending lease after a restart.
             worker = (state.get("workers") or {}).get(receipt.get("worker_run_id"))
             if (
@@ -17162,8 +17166,8 @@ def dispatch_ready_tasks(
     status_snapshot: dict[str, Any] | None = None,
     queue_events_snapshot: list[dict[str, Any]] | None = None,
     live_total_snapshot: int | None = None,
-    review_holds: list[tuple[dict[str, Any], str]] | None = None,
     event_sink: Any | None = None,
+    review_holds: list[tuple[dict[str, Any], str]] | None = None,
 ) -> bool:
     """Plan all currently executable canonical work up to hard capacities.
 
