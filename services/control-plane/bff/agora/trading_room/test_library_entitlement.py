@@ -513,6 +513,7 @@ def test_widget22_chart21_survives_publish_install_and_reload():
     client = _client()
     ws = make_workspace(client)
     payload = _widget22()
+    payload["chartSpec"]["interactions"][0]["params"] = {"note": "first"}
     created = _create(client, payload)
     assert created.status_code == 201, created.text
     release = _publish(client, created)
@@ -530,15 +531,45 @@ def test_widget22_chart21_survives_publish_install_and_reload():
                           json={"previewId": preview.json()["data"]["previewId"]})
     assert applied.status_code == 200, applied.text
     wid = ws["workspace"]["id"]
-    reloaded = client.get(f"/bff/agora/trading-room/workspaces/{wid}", headers=h())
-    assert reloaded.status_code == 200, reloaded.text
-    for workspace in (applied.json()["data"]["workspace"], reloaded.json()["data"]):
+
+    def check_workspace(workspace, expected):
         installed = [w for v in workspace["views"] for w in v["widgets"] if w["id"].startswith(payload["id"])]
         assert len(installed) == 1
         got = installed[0]
         assert got["specVersion"] == "2.2" and got["registryVersion"] == _V4
-        assert got["chartSpec"]["spec_version"] == "2.1"
+        assert got["chartSpec"] == expected["chartSpec"]
+        assert got["dependency_pins"] == expected["dependency_pins"]
         assert got["query"] == payload["query"]
+
+    def check_install(response, expected, expected_lock):
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["installation"]["dependencyLock"] == expected_lock
+        check_workspace(data["workspace"], expected)
+        reloaded = client.get(f"/bff/agora/trading-room/workspaces/{wid}", headers=h())
+        assert reloaded.status_code == 200, reloaded.text
+        check_workspace(reloaded.json()["data"], expected)
+
+    def change_install(previous, action):
+        installation = previous.json()["data"]["installation"]["installationId"]
+        url = f"{_LIB}/installations/{installation}/{action}"
+        preview = client.post(f"{url}-preview", headers=h(**{"Idempotency-Key": idem()}), json={})
+        assert preview.status_code == 201, preview.text
+        return client.post(f"{url}-apply", headers=h(**{"Idempotency-Key": idem(), "If-Match": previous.headers["etag"]}),
+                           json={"previewId": preview.json()["data"]["previewId"]})
+
+    check_install(applied, payload, lock)
+    updated = copy.deepcopy(payload)
+    updated["chartSpec"]["interactions"][0]["params"]["note"] = "second"
+    url = f"{_LIB}/assets/{created.json()['data']['asset']['assetId']}"
+    etag = client.get(url, headers=h()).headers["etag"]
+    patch = client.patch(url, headers=h(**{"Idempotency-Key": idem(), "If-Match": etag}), json={"payload": updated})
+    assert patch.status_code == 200, patch.text
+    second = _publish(client, patch)
+    assert second.status_code == 201, second.text
+    upgraded = change_install(applied, "upgrade")
+    check_install(upgraded, updated, second.json()["data"]["release"]["dependencyLock"])
+    check_install(change_install(upgraded, "rollback"), payload, lock)
 
 
 def test_widget22_negative_controls_are_refused_and_legacy_lock_unchanged():
@@ -817,6 +848,10 @@ def test_historical_release_read_keeps_original_lock_after_export():
     ("dependency_lock.lock_schema_version", "*"),
     ("dependency_lock.lock_schema_version", "2.0"),
     ("dependency_lock.content.content_sha256", "0" * 64),
+    ("dependency_lock.registry", ["*"]),
+    ("dependency_lock.plugins", ["latest"]),
+    ("dependency_lock.vega_runtime", "*"),
+    ("dependency_lock.factor_rules", 1),
 ])
 def test_import_rejects_conflicting_identity_before_write(path, value):
     from .library_test_support import make_app
@@ -831,7 +866,7 @@ def test_import_rejects_conflicting_identity_before_write(path, value):
         target = target[parent]
     target[key] = value
     before = _mine(client), set(store.assets), set(store.revisions)
-    response = _import(client, package)  # re-sign the outer digest to isolate the nested check
+    response = _import(client, package)  # recompute the outer digest to isolate the nested check
     assert response.status_code == 422, response.text
     assert (_mine(client), set(store.assets), set(store.revisions)) == before
 

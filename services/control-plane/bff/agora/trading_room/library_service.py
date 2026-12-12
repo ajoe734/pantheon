@@ -628,9 +628,10 @@ class LibraryService:
         schema_id = expected["content"]["canonical_schema_id"]
         # V1 requires the content identity. Older packages may omit the duplicate
         # envelope ID, lock version or digest, but supplied values must agree.
+        lock_version = expected["lock_schema_version"]
         if (not isinstance(content, dict) or content.get("canonical_schema_id") != schema_id
                 or package.get("canonical_schema_id", schema_id) != schema_id
-                or ("lock_schema_version" in supplied and supplied["lock_schema_version"] != expected["lock_schema_version"])):
+                or supplied.get("lock_schema_version", lock_version) != lock_version):
             raise validation("library_schema_or_registry_incompatible", "Package schema or lock version mismatch")
         if "content_sha256" in content and content["content_sha256"] != expected["content"]["content_sha256"]:
             raise validation("library_import_digest_mismatch", "Lock digest does not match the package payload")
@@ -1704,15 +1705,22 @@ class LibraryService:
             {k: pkg.get(k) for k in ("title", "description", "categories", "tags")})
         if hits:
             raise validation("library_import_forbidden_content", "Package contains forbidden content", paths=hits[:20])
-        if not isinstance(pkg["dependency_lock"], dict):
+        lock = pkg["dependency_lock"]
+        if not isinstance(lock, dict):
             raise validation("library_import_schema_invalid", "dependency_lock must be an object")
-        self._assert_pinned(pkg["dependency_lock"])
+        lock_registry = lock.get("registry")
+        if not isinstance(lock_registry, dict):
+            raise validation("library_import_schema_invalid", "dependency_lock.registry must be an object")
+        if lock.get("vega_runtime") is not None and not isinstance(lock["vega_runtime"], dict):
+            raise validation("library_import_schema_invalid", "dependency_lock.vega_runtime must be an object")
+        for key in ("plugins", "factor_rules"):
+            pins = lock.get(key)
+            if pins is not None and (not isinstance(pins, list) or not all(isinstance(pin, dict) for pin in pins)):
+                raise validation("library_import_schema_invalid", f"dependency_lock.{key} must be an array of objects")
+        self._assert_pinned(lock)
         _minimum, slotinfo, widgets = self._validate_payload(pkg["asset_kind"], pkg["payload"], declared_sensitivity=pkg["sensitivity"])
         meta = self._metadata({"title": pkg["title"], "description": pkg.get("description", ""),
                                "categories": pkg.get("categories"), "tags": pkg.get("tags")})
-        lock_registry = pkg["dependency_lock"].get("registry") or {}
-        if not isinstance(lock_registry, dict):
-            raise validation("library_import_schema_invalid", "dependency_lock.registry must be an object")
         try:
             _e, checksum, _v = self._registry(str(lock_registry.get("registry_version") or ""))
         except KeyError:
