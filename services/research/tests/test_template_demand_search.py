@@ -21,7 +21,7 @@ from services.registry.strategy_artifact import validate_strategy_artifact
 from services.research.alpha_replication.shared_stores import SharedBacktestRunStore, SharedReplicationGate
 from services.research.research_demand import ResearchDemandStore
 from services.research.template_demand_search import (
-    TemplateDemandSearch, compile_template, inputs_available, usable_symbols, market_from_dataset,
+    SEARCH_COLD_BYTES, TemplateDemandSearch, compile_template, inputs_available, usable_symbols, market_from_dataset,
 )
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 from services.source_ingestion.tests.test_survivorship_attestation import window_store
@@ -29,6 +29,12 @@ from services.source_ingestion.tests.test_survivorship_attestation import window
 FIXTURE = Path(__file__).with_name('fixtures') / 'template_demand_tw_bars.json'
 BODY = dict(persona_id='persona-template', mandate='TW equity', missing_datasets=[], tried_families=[],
             short_measure='effective_bets', pool_version=0)
+
+
+@pytest.fixture(autouse=True)
+def isolated_search_memory(monkeypatch):
+    from services.research import template_demand_search as search_module
+    monkeypatch.setattr(search_module, '_SEARCH_MEMORY', search_module._SearchMemory())
 
 
 @pytest.fixture
@@ -907,39 +913,39 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     search.cgroup_memory_max_path = cgroup
 
     # 1. In research-orchestrator-svc (384 MiB cgroup memory.max), the service baseline after loading the governed
-    #    dataset (192 MiB) plus the measured 448 MiB evaluation increment (640 MiB) exceeds 90% of 384 MiB (345.6 MiB).
+    #    dataset (192 MiB) plus the 640 MiB cold search increment (832 MiB total) exceeds 90% of 384 MiB (345.6 MiB).
     rss_192 = (192 * 1024 * 1024 // page_size) * page_size
     statm.write_text(f'{rss_192 // page_size} {rss_192 // page_size} 0 0 0 0 0\n', encoding='utf-8')
     old_hosted_limit = 384 * 1024**2
     cgroup.write_text(f'{old_hosted_limit}\n', encoding='utf-8')
     row = search.run(demand)
-    expected = f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{old_hosted_limit}'
+    expected = f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{SEARCH_COLD_BYTES}:{old_hosted_limit}'
     assert row['discovery']['template_search']['reason'] == expected
     assert row['discovery']['template_search']['attempts'] == {}
     assert search.gate.get_family_total_trial_count('template:qlib_alpha158:kbar') == 0
     assert row['status'] == 'open' and row.get('satisfied_by') is None
 
     # 2. Exact 90% boundary via cgroup memory.max: one byte below required limit refuses; at the 90% limit it passes.
-    exact_allow_limit = ((rss_192 + EVALUATION_MEMORY_INCREMENT_BYTES) * 10 + 8) // 9
-    refuse_limit = (rss_192 + EVALUATION_MEMORY_INCREMENT_BYTES) * 10 // 9
-    if (rss_192 + EVALUATION_MEMORY_INCREMENT_BYTES) * 10 == refuse_limit * 9:
+    exact_allow_limit = ((rss_192 + SEARCH_COLD_BYTES) * 10 + 8) // 9
+    refuse_limit = (rss_192 + SEARCH_COLD_BYTES) * 10 // 9
+    if (rss_192 + SEARCH_COLD_BYTES) * 10 == refuse_limit * 9:
         refuse_limit -= 1
     cgroup.write_text(f'{refuse_limit}\n', encoding='utf-8')
     row = search.run(demand)
     assert row['discovery']['template_search']['reason'] == (
-        f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{refuse_limit}'
+        f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{SEARCH_COLD_BYTES}:{refuse_limit}'
     )
     assert row['discovery']['template_search']['attempts'] == {}
 
     # 3. Unreadable limits (corrupt cgroup file, non-positive cgroup value, unbounded cgroup with missing/invalid
     #    fallback configured limit, or unreadable RSS) all fail closed before spending any trial.
     for bad_cgroup, bad_fallback, expected_tail in [
-        ('corrupt\n', exact_allow_limit, f'{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:unreadable'),
-        ('0\n', exact_allow_limit, f'{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:unreadable'),
-        ('-1\n', exact_allow_limit, f'{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:unreadable'),
-        ('max\n', None, f'{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:unreadable'),
-        ('max\n', 'not-a-number', f'{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:unreadable'),
-        ('max\n', 0, f'{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:unreadable'),
+        ('corrupt\n', exact_allow_limit, f'{rss_192}+{SEARCH_COLD_BYTES}:unreadable'),
+        ('0\n', exact_allow_limit, f'{rss_192}+{SEARCH_COLD_BYTES}:unreadable'),
+        ('-1\n', exact_allow_limit, f'{rss_192}+{SEARCH_COLD_BYTES}:unreadable'),
+        ('max\n', None, f'{rss_192}+{SEARCH_COLD_BYTES}:unreadable'),
+        ('max\n', 'not-a-number', f'{rss_192}+{SEARCH_COLD_BYTES}:unreadable'),
+        ('max\n', 0, f'{rss_192}+{SEARCH_COLD_BYTES}:unreadable'),
     ]:
         cgroup.write_text(bad_cgroup, encoding='utf-8')
         search.memory_limit_bytes = bad_fallback
@@ -953,7 +959,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     search.memory_limit_bytes = refuse_limit
     row = search.run(demand)
     assert row['discovery']['template_search']['reason'] == (
-        f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{refuse_limit}'
+        f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{SEARCH_COLD_BYTES}:{refuse_limit}'
     )
     assert row['discovery']['template_search']['attempts'] == {}
 
@@ -962,7 +968,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     search.memory_limit_bytes = exact_allow_limit
     row = search.run(demand)
     assert row['discovery']['template_search']['reason'] == (
-        f'template_search_unavailable:market_evaluation_over_memory:unreadable+{EVALUATION_MEMORY_INCREMENT_BYTES}:{exact_allow_limit}'
+        f'template_search_unavailable:market_evaluation_over_memory:unreadable+{SEARCH_COLD_BYTES}:{exact_allow_limit}'
     )
     assert row['discovery']['template_search']['attempts'] == {}
 
@@ -971,7 +977,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     live_rss = process_rss_bytes()
     assert live_rss is not None and live_rss > 0
     search.statm_path = Path('/proc/self/statm')
-    allow_live_limit = ((live_rss + EVALUATION_MEMORY_INCREMENT_BYTES) * 10) // 9 + 64 * 1024 * 1024
+    allow_live_limit = ((live_rss + SEARCH_COLD_BYTES) * 10) // 9 + 64 * 1024 * 1024
     cgroup.write_text(f'{allow_live_limit}\n', encoding='utf-8')
     search.max_symbol_days = 1
     row = search.run(demand)
@@ -1161,9 +1167,10 @@ def test_dataset_refusal_precedes_every_template_guard_and_trial(
 
 @pytest.mark.parametrize('demand_id,persona_id', HOSTED_DEMANDS)
 @pytest.mark.parametrize('rss,limit,attested,reason', [
-    (339406848, 402653184, True, 'market_evaluation_over_memory:339406848+469762048:402653184'),
-    (346726400, 402653184, True, 'market_evaluation_over_memory:346726400+469762048:402653184'),
-    (346726400, 1073741824, True, 'market_evaluation_over_limit:61x520:31200'),
+    (339406848, 402653184, True, f'market_evaluation_over_memory:339406848+{SEARCH_COLD_BYTES}:402653184'),
+    (346726400, 402653184, True, f'market_evaluation_over_memory:346726400+{SEARCH_COLD_BYTES}:402653184'),
+    # The cold search must fit in memory to reach the symbol-day guard.
+    (346726400, 1536 * 1024**2, True, 'market_evaluation_over_limit:61x520:31200'),
     (339406848, 402653184, False, 'survivorship_unattested:includes_delisted,includes_suspended'),
 ])
 def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
@@ -1234,7 +1241,7 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: next(costs))
     result = search.run(demand)['discovery']['template_search']
     assert result['templates_attempted'] == len(result['attempts']) == 1
-    expected = ('market_evaluation_over_memory:1099511627776+469762048:1073741824' if guard == 'memory'
+    expected = (f'market_evaluation_over_memory:1099511627776+{SEARCH_COLD_BYTES}:1073741824' if guard == 'memory'
                 else 'market_evaluation_over_limit:61x520:31200')
     assert result['reason'] == expected
     assert sum(search.gate.counts.values()) == 1
@@ -1266,6 +1273,7 @@ def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fai
     assert MAX_EVALUATION_SYMBOL_DAYS == 60 * 520  # two-year 60x520 ceiling (+10.5% above measured 58x487)
     assert EVALUATION_MEMORY_INCREMENT_BYTES == 448 * 1024 * 1024  # covers cold-service + 60x520 + control margin
     assert EVALUATION_MEMORY_INCREMENT_BYTES >= 441_864_192  # exceeds observed cold-service 58x487 Eval 1 increment
+    assert SEARCH_COLD_BYTES == 640 * 1024**2
     assert DEFAULT_MEMORY_LIMIT_BYTES == 1024 * 1024 * 1024  # conservative non-Dev fallback when cgroup is unreadable
 
     # Exact hosted 60x501 cost with Dev 1536 MiB cgroup cap passes both guards at idle (330.66 MiB) and post-eval-1 resting.
@@ -1298,7 +1306,7 @@ def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fai
     monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: DEFAULT_MEMORY_LIMIT_BYTES)
     refused_mem = search_mem.run(demand_mem)['discovery']['template_search']
     assert refused_mem['reason'] == (
-        f'template_search_unavailable:market_evaluation_over_memory:{resting_536}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{DEFAULT_MEMORY_LIMIT_BYTES}'
+        f'template_search_unavailable:market_evaluation_over_memory:{resting_536}+{SEARCH_COLD_BYTES}:{DEFAULT_MEMORY_LIMIT_BYTES}'
     )
     assert refused_mem['templates_attempted'] == 0 and refused_mem['attempts'] == {}
     assert compiled == [] and evaluated == []

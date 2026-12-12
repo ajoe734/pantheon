@@ -538,7 +538,9 @@ def _search_items(
         raw = _run_reason(latest)
         result = latest.get("template_search") if isinstance(latest.get("template_search"), dict) else {}
         receipts = result.get("attempts") if isinstance(result.get("attempts"), dict) else {}
-        templates_attempted = result.get("templates_attempted", len(receipts))
+        templates_attempted = result.get("templates_attempted")
+        if templates_attempted is None:
+            templates_attempted = sum(isinstance(r, dict) and "reused_from" not in r for r in receipts.values())
         excluded_by_reason: Dict[str, int] = {}
         # Older hosted runs predate the aggregate; derive it from their recorded rows.
         for exclusion in result.get("excluded") or []:

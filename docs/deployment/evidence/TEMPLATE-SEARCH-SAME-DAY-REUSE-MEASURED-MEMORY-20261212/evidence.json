@@ -1,0 +1,292 @@
+{
+  "task_id": "TEMPLATE-SEARCH-SAME-DAY-REUSE-MEASURED-MEMORY-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "tested_head": "63c819e9669a6ef2548436e008a470ddc1a3c41a",
+  "scope": "RC2 discovery B1-1. Existing tenant search lock and UTC attempt day. Hash binds the template ID, checksum, dataset ID, sorted usable symbol set, compile and screen conventions and gate configuration. Only original rejected and insufficient_history gate receipts can be sources. Passed candidates retain independent evaluation and registration.",
+  "readers": {
+    "research_demand": "Preserve attempt day and reuse provenance through compaction. Read one file snapshot per lookup.",
+    "main": "Registration and artifact required for replication entries. Search runs copy the per-run fresh count alongside cumulative receipts.",
+    "tasks": "Counts search runs. No receipt total.",
+    "alpha_factory": "Exclude reuse from the legacy fallback when templates_attempted is absent.",
+    "institutional_knowledge": "Only positive statuses establish validation."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q -n 4 --dist=loadfile services/research",
+      "head": "63c819e9669a6ef2548436e008a470ddc1a3c41a",
+      "summary": "1577 passed, 117 skipped, 5844 warnings, 10 subtests passed in 883.22s (0:14:43)",
+      "exit": 0,
+      "failed": 0,
+      "passed": 1577,
+      "skipped": 117,
+      "warnings": 5844,
+      "subtests_passed": 10
+    },
+    {
+      "command": "timeout 480 .venv-pantheon/bin/python -m pytest -q services/research/tests/test_template_search_same_day_reuse.py services/research/tests/test_template_demand_search.py",
+      "exit": 124,
+      "outcome": "Additional serial run timed out. Excluded from pass totals. Both files run in full in the dev-push command above."
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/research/tests/test_template_search_same_day_reuse.py services/research/tests/test_template_demand_search.py -k 'test_template_search_same_day_reuse or evaluation_memory_guard or hosted_zero_attempt_refusals or guard_after_an_attempt or hosted_sixty_by_five_hundred_one'",
+      "head": "63c819e9669a6ef2548436e008a470ddc1a3c41a",
+      "summary": "33 passed, 73 deselected, 414 warnings in 19.16s",
+      "exit": 0,
+      "failed": 0,
+      "passed": 33,
+      "deselected": 73,
+      "warnings": 414
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/{test_research_tasks_read,test_agora_institutional_knowledge,test_bff_alpha_factory_contract,test_bff_research_tasks_reason}.py",
+      "head": "63c819e9669a6ef2548436e008a470ddc1a3c41a",
+      "summary": "79 passed, 64 warnings in 24.89s",
+      "exit": 0,
+      "failed": 0,
+      "passed": 79,
+      "warnings": 64
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pip check",
+      "exit": 0
+    },
+    {
+      "check": "Local probe main with temporary demand and run JSON. Two demands, one evaluation, one reuse, one distinct template and one added trial. No change to file names or modification times.",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_template_search_same_day_reuse.py",
+      "head": "06bcfa59f380ec742c37b5675038d36d0139d611",
+      "summary": "27 passed, 594 warnings in 136.57s (0:02:16)",
+      "exit": 0,
+      "failed": 0,
+      "passed": 27,
+      "warnings": 594
+    }
+  ],
+  "runtime_budget": {
+    "writers": "Existing research_demands.json and research_runs.json entries in docs/operations/storage-manifest.json. No new persistent writer, job, route, runtime file or cache. PID, warm maximum and two flags are constant-size process state reset on process change or exit.",
+    "cadence": "One tenant list read under the search lock per search. Inspect open sibling demands only (four open in total at hosted scale). Existing demand updates and run snapshots continue. One search per open demand per weekday persona cycle, one fresh trial per search at most.",
+    "size": "Local KMID receipt serialized with json.dumps, in bytes: fresh 5198, fresh excluding gate 579, reused 499. Reuse has no gate, artifact or trial count and a summary of at most 96 characters.",
+    "growth_per_day": "At four open demands starting on the same candidate: up to 4 fresh and 6 reused that cycle, about 68 KB fresh at the manifest's 17 KB estimate plus 3 KB reused at the measured size, excluding JSON indentation and snapshot copies. Backlog catch-up can reuse additional templates within the finite catalog.",
+    "cap_cleanup": "One receipt per template per demand across its lifetime, at most 171 time-series templates in this catalog. Demand TTL 30 days. Closed demands drop heavy bodies 60 days after expiry and keep readable fields. Run snapshots follow the existing 5000-record cap with oldest terminal records pruned first. No new cleanup."
+  },
+  "memory": {
+    "source": "Local archived gate_dataset_1209.json.gz from coordinator b0-ab-replay-20261210, 60 symbols and 30272 records, SHA256 fad4c82db825346accee21891c1ec25705972e24cd1b584f3131775fed1f5a35. Both records and market bars restamped to available_time on trade date at 06:30Z per coordinator replay.",
+    "method": "Local Python 3.12.3, configured 1536 MiB limit, no hosted access. Four open personas, one process, one fresh TemplateDemandSearch per demand, run_budget=1. Reload archive and registry templates on every search. Real SharedReplicationGate with temporary demand, backtest and trial files. Same four alpha101 templates in registry order. Weak references track each context and its records list without forcing GC.",
+    "projection": "Reset VmHWM with clear_refs mode 5 before compilation and read it after evaluate_template_candidate. Until the first warm sample, use 640 MiB, covering the coordinator’s local 563 MiB increase and this replay. At the reported idle RSS this projects 769 MiB against 1382.4 MiB allowed. The first evaluation loads libraries and allocator arenas already reflected in current RSS. Use the largest subsequent peak increase plus a 32 MiB margin for allocation variance. Measurement failure falls back to cold. Refuse unreadable RSS or limit, projections above 90%, and costs above 31200 symbol-days.",
+    "retention": "No context or record list survived its search according to weak references. Each subsequent change in RSS was below the largest warm increment plus margin. No retained dataset detected.",
+    "rss_hwm_bytes_order": [
+      "RSS",
+      "VmHWM"
+    ],
+    "measurements": [
+      {
+        "run": 1,
+        "evaluated": "alpha101:#101",
+        "status": "rejected",
+        "family_trial_count": 1,
+        "reused": [],
+        "live_context_or_record_list_refs": 0,
+        "reason": "run_budget_exhausted",
+        "rss_hwm_bytes": {
+          "before_search": [
+            56639488,
+            56639488
+          ],
+          "guard": [
+            96817152,
+            96817152
+          ],
+          "before_eval": [
+            122589184,
+            122589184
+          ],
+          "after_eval": [
+            516378624,
+            560234496
+          ],
+          "after_search": [
+            482824192,
+            560234496
+          ]
+        },
+        "reset_baseline_bytes": 96817152,
+        "projected_increment_bytes": 671088640,
+        "peak_increase_bytes": 463417344,
+        "search_rss_change_bytes": 426184704,
+        "elapsed_seconds": 82.55,
+        "warm_max_after_bytes": null
+      },
+      {
+        "run": 2,
+        "evaluated": "alpha101:#12",
+        "status": "rejected",
+        "family_trial_count": 1,
+        "reused": [
+          "alpha101:#101"
+        ],
+        "live_context_or_record_list_refs": 0,
+        "reason": "run_budget_exhausted",
+        "rss_hwm_bytes": {
+          "before_search": [
+            482824192,
+            560234496
+          ],
+          "guard": [
+            481001472,
+            481001472
+          ],
+          "before_eval": [
+            507322368,
+            507322368
+          ],
+          "after_eval": [
+            563879936,
+            586711040
+          ],
+          "after_search": [
+            560750592,
+            586711040
+          ]
+        },
+        "reset_baseline_bytes": 481001472,
+        "projected_increment_bytes": 671088640,
+        "peak_increase_bytes": 105709568,
+        "search_rss_change_bytes": 77926400,
+        "elapsed_seconds": 79.61,
+        "warm_max_after_bytes": 105709568
+      },
+      {
+        "run": 3,
+        "evaluated": "alpha101:#23",
+        "status": "rejected",
+        "family_trial_count": 2,
+        "reused": [
+          "alpha101:#101",
+          "alpha101:#12"
+        ],
+        "live_context_or_record_list_refs": 0,
+        "reason": "run_budget_exhausted",
+        "rss_hwm_bytes": {
+          "before_search": [
+            560750592,
+            586711040
+          ],
+          "guard": [
+            534429696,
+            534429696
+          ],
+          "before_eval": [
+            560750592,
+            560750592
+          ],
+          "after_eval": [
+            579571712,
+            590012416
+          ],
+          "after_search": [
+            568135680,
+            590012416
+          ]
+        },
+        "reset_baseline_bytes": 534429696,
+        "projected_increment_bytes": 139264000,
+        "peak_increase_bytes": 55582720,
+        "search_rss_change_bytes": 7385088,
+        "elapsed_seconds": 89.73,
+        "warm_max_after_bytes": 105709568
+      },
+      {
+        "run": 4,
+        "evaluated": "alpha101:#26",
+        "status": "rejected",
+        "family_trial_count": 1,
+        "reused": [
+          "alpha101:#101",
+          "alpha101:#12",
+          "alpha101:#23"
+        ],
+        "live_context_or_record_list_refs": 0,
+        "reason": "search_completed",
+        "rss_hwm_bytes": {
+          "before_search": [
+            568135680,
+            590012416
+          ],
+          "guard": [
+            543764480,
+            543764480
+          ],
+          "before_eval": [
+            570085376,
+            570085376
+          ],
+          "after_eval": [
+            589844480,
+            596520960
+          ],
+          "after_search": [
+            589844480,
+            596520960
+          ]
+        },
+        "reset_baseline_bytes": 543764480,
+        "projected_increment_bytes": 139264000,
+        "peak_increase_bytes": 52756480,
+        "search_rss_change_bytes": 21708800,
+        "elapsed_seconds": 98.96,
+        "warm_max_after_bytes": 105709568
+      }
+    ],
+    "hosted_shape": {
+      "source": "Coordinator 2dc972b7 read-only observation on 2026-12-12 at 12:24 UTC. No worker hosted access.",
+      "container": "pantheon-research-orchestrator-svc-1",
+      "limit_bytes": 1610612736,
+      "uvicorn_pid_1_rss_mib": 129,
+      "uvicorn_pid_1_hwm_mib": 155,
+      "cgroup_current_mib": 135
+    }
+  },
+  "hosted_acceptance": {
+    "status": "pending coordinator after deployment",
+    "target": "2026-12-14 about 10:00 UTC",
+    "command": "docker compose exec -T research-orchestrator-svc python -B - 2026-12-14 < scripts/probe_template_search_same_day_reuse.py",
+    "check": "Exit zero, all four open demands searched and each template gated at most once per dataset. The probe flags repeated evaluations even when a passing verdict required fresh proof."
+  },
+  "residual_findings": [],
+  "source_equivalence": "After the full suite, merge 06bcfa59f brought dev PR #8842 into the branch. git diff --exit-code 63c819e96 06bcfa59f over all task artifacts returned 0. The only Research change from dev was test_persona_cycle_demand_integration.py, rerun with the same-day tests.",
+  "review_revision": {
+    "authority": "Coordinator 2dc972b7 added test_template_demand_search.py to the artifact contract at 2026-12-12T12:22:39Z after Claude2 reviewed fc34454db. Both test modules use an autouse fixture to isolate process measurements per test.",
+    "seven_previous_failures": {
+      "test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable_limit": "Recalculate the exact 90% threshold, refusal diagnostics, fallback and live RSS check using 640 MiB until a warm sample exists. Preserve the 448 MiB constructor minimum.",
+      "test_hosted_zero_attempt_refusals_fail_the_real_research_worker": "Four cases below assert exact cold refusal details before any compile or trial. The separate 61x520 cost input for both personas uses the current 1536 MiB limit so memory admission still reaches the unchanged symbol-day assertion. At 1024 MiB the new cold guard would refuse first.",
+      "memory_cases": [
+        {
+          "rss_bytes": 339406848,
+          "limit_bytes": 402653184,
+          "demand_id": "rd-796e24e24bf2055d3c42"
+        },
+        {
+          "rss_bytes": 339406848,
+          "limit_bytes": 402653184,
+          "demand_id": "rd-975bb89106f1c696a680"
+        },
+        {
+          "rss_bytes": 346726400,
+          "limit_bytes": 402653184,
+          "demand_id": "rd-796e24e24bf2055d3c42"
+        },
+        {
+          "rss_bytes": 346726400,
+          "limit_bytes": 402653184,
+          "demand_id": "rd-975bb89106f1c696a680"
+        }
+      ],
+      "test_guard_after_an_attempt_keeps_the_existing_partial_run_reason[memory]": "The second guard still uses 640 MiB. Preserve the bare reason and one spent trial.",
+      "test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fails_closed": "Assert 640 MiB for the second projection at 536 MiB RSS with a 1024 MiB fallback. Retain 448 MiB revalidation assertions and both cost boundaries."
+    },
+    "warm_tests": "test_peak_projection_and_failure_recovery excludes a 563 MiB first increase, projects 640 MiB again, then uses warm maxima of 20 and 90 MiB plus 32 MiB, keeps the larger sample, and covers read/reset failures. test_high_rss_needs_a_warm_sample checks both refusal and admission at 950 MiB RSS with a 1536 MiB limit and a 40 MiB warm sample."
+  }
+}
