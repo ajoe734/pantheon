@@ -1585,5 +1585,6 @@ def test_only_one_env_path_remains_the_interim_runtime_env_helper_is_gone(tmp_pa
     with pytest.raises(SystemExit) as exc:
         issuer.main()
     assert exc.value.code == 2
-    assert "output-runtime-env" in capsys.readouterr().err
+    usage = capsys.readouterr().err
+    assert "--output-env" in usage and "runtime" not in usage.split("error:")[0]
     assert not (tmp_path / "rt.env").exists()

@@ -698,8 +698,127 @@ def test_restore_has_one_env_path_and_no_interim_broker_env_helper():
     assert "prepare_dev_restore_runtime_env" not in script and "--output-runtime-env" not in script
     driver = script[script.index("run_dev_artifact_driver() {"):]
     driver = driver[:driver.index("\nvalidate_dev_candidate_override()")]
-    assert "issue_dev_paper_principals" not in driver and "source " not in driver.replace("# ", "")
+    assert "issue_dev_paper_principals.py" not in driver
+    assert re.search(r"^\s*(source|\.)\s", driver, re.M) is None      # nothing is sourced into the restore shell
     assert driver.index('with_dev_bff_runtime_env "${runtime_sha}" false') > driver.index("artifact_scope=")
     # The driver, not the shell, owns the env file: it is read only by the whole-stack restore.
     source = (ROOT / "scripts/dev_release_artifact_driver.py").read_text()
     assert source.count("load_restore_env(ROOT)") == 1 and 'if scope == "stack" else None' in source
+
+
+# --- End-of-switch cleanup of the whole-env host file (DEV-RESTORE-WHOLE-CONTAINER-ENV-20261212) ----
+
+def test_env_file_cleanup_steps_sit_after_every_possible_restore_and_are_never_skipped_by_their_outcome():
+    deploy_ids = [item.get("id") for item in DEPLOY["steps"]]
+    # deploy-dev: after in-job compensation and the lease release, so compensation keeps its access.
+    assert deploy_ids.index("deploy_compensation") < deploy_ids.index("lease_cleanup") < deploy_ids.index("restore_env_cleanup")
+    switch_ids = [item.get("id") for item in COORDINATE["steps"]]
+    # switch job: after the final verify and the rejected-release compensation, before the outcome is enforced.
+    assert switch_ids.index("final_artifact_verify") < switch_ids.index("compensation") < switch_ids.index("restore_env_cleanup")
+    names = [item.get("name") for item in COORDINATE["steps"]]
+    assert switch_ids.index("restore_env_cleanup") < names.index("Enforce accepted or proven compensated outcome")
+    assert step(COORDINATE, "restore_env_cleanup")["if"] == "${{ always() }}"
+    for job in (DEPLOY, COORDINATE):
+        cleanup = step(job, "restore_env_cleanup")
+        assert cleanup["continue-on-error"] is True      # a failed cleanup is loud but never changes the release outcome
+        assert "restore_env_cleanup" not in str(job["outputs"])
+
+
+def _cleanup_condition(values):
+    return evaluate(step(DEPLOY, "restore_env_cleanup")["if"], values)
+
+
+@pytest.mark.parametrize("baseline", ["success", "failure", "cancelled"])
+@pytest.mark.parametrize("complete", ["true", "", "false"])
+def test_deploy_job_keeps_the_env_file_exactly_while_a_switch_job_can_still_need_it(baseline, complete):
+    """The switch job starts only when lease_cleanup recorded complete_success; then it owns the cleanup."""
+    values = {"steps.artifact_baseline.outcome": baseline, "steps.lease_cleanup.outputs.complete_success": complete}
+    switch_follows = evaluate(DEPLOY["outputs"]["bff_fe_pair_verified"], values)
+    assert _cleanup_condition(values) is (not switch_follows)
+    # No baseline was ever captured: no file exists, nothing to remove.
+    assert _cleanup_condition({**values, "steps.artifact_baseline.outcome": "skipped"}) is False
+
+
+FAKE_TRANSPORT = r"""#!/bin/bash
+# Runs the remote command locally against a scratch release-artifacts root, as the real transport would on the VM.
+set -euo pipefail
+case "$1" in
+  prepare) install -d -m 0700 "$2" ;;
+  exec)
+    [[ "${FAKE_TRANSPORT_FAIL:-}" == "1" ]] && { echo "ssh: connection refused" >&2; exit 255; }
+    library="$(mktemp)"
+    sed "s#/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/release-artifacts#${FAKE_ARTIFACT_ROOT}#" > "${library}"
+    command="${2/python3 -/python3 ${library}}"
+    bash -c "${command}"
+    rm -f "${library}" ;;
+esac
+"""
+
+
+def _run_cleanup(tmp_path, job, run_id, attempt, candidate, *, root, fail=False):
+    cleanup = step(job, "restore_env_cleanup")
+    workspace = tmp_path / "workspace"
+    checkout = ".agora-gate-controller" if job is DEPLOY else ".target"
+    scripts = workspace / checkout / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    transport = scripts / "dev_vm_ssh.sh"
+    transport.write_text(FAKE_TRANSPORT)
+    transport.chmod(0o755)
+    (scripts / "dev_release_artifacts.py").write_text((ROOT / "scripts/dev_release_artifacts.py").read_text())
+    rendered = re.sub(r"\$\{\{.*?\}\}", "validated-placeholder", cleanup["run"])
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", rendered], text=True, capture_output=True, timeout=60,
+        env={"PATH": os.environ["PATH"], "GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(tmp_path / "runner"),
+             "GITHUB_RUN_ID": run_id, "GITHUB_RUN_ATTEMPT": attempt, "RESTORE_ENV_CANDIDATE_ID": candidate,
+             "FAKE_ARTIFACT_ROOT": str(root), "FAKE_TRANSPORT_FAIL": "1" if fail else ""})
+
+
+@pytest.mark.parametrize("job", [DEPLOY, COORDINATE])
+def test_cleanup_step_removes_this_runs_file_and_leaves_another_runs_file_alone(tmp_path, job):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("artifacts_under_test", ROOT / "scripts/dev_release_artifacts.py")
+    library = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(library)
+    root = tmp_path / "release-artifacts"
+    root.mkdir(mode=0o700)
+    mine = {"run_id": "7001", "attempt": "2", "candidate_id": "a" * 64}
+    path = root / library.RESTORE_ENV_NAME
+    library.write_restore_env(root, {"operator-bff": {"PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID": "pantheon-dev-persona-enrollment-proposer"}},
+                              identity=mine)
+    original = path.read_bytes()
+    # A different run (or another attempt of the same run, or another candidate) must not delete it.
+    for other in (("7002", "2", "a" * 64), ("7001", "1", "a" * 64), ("7001", "2", "b" * 64)):
+        result = _run_cleanup(tmp_path, job, *other, root=root)
+        assert result.returncode == 0, result.stderr
+        assert "restore environment file: foreign" in result.stdout and path.read_bytes() == original
+    result = _run_cleanup(tmp_path, job, "7001", "2", "a" * 64, root=root)
+    assert result.returncode == 0, result.stderr
+    assert "restore environment file: removed" in result.stdout and not path.exists()
+    assert "pantheon-dev-persona-enrollment-proposer" not in result.stdout + result.stderr
+    again = _run_cleanup(tmp_path, job, "7001", "2", "a" * 64, root=root)
+    assert again.returncode == 0 and "restore environment file: absent" in again.stdout
+
+
+@pytest.mark.parametrize("job", [DEPLOY, COORDINATE])
+def test_cleanup_step_reports_a_failed_removal_loudly_without_claiming_success(tmp_path, job):
+    root = tmp_path / "release-artifacts"
+    root.mkdir(mode=0o700)
+    result = _run_cleanup(tmp_path, job, "7001", "2", "a" * 64, root=root, fail=True)
+    assert result.returncode == 1
+    assert "::error::restore environment file could not be removed" in result.stderr
+    assert "restore environment file:" not in result.stdout
+
+
+def test_cleanup_step_rejects_a_malformed_candidate_identity_before_any_transport(tmp_path):
+    root = tmp_path / "release-artifacts"
+    root.mkdir(mode=0o700)
+    result = _run_cleanup(tmp_path, COORDINATE, "7001", "2", "$(touch /tmp/pwned)", root=root)
+    assert result.returncode != 0 and not Path("/tmp/pwned").exists()
+
+
+def test_workflow_change_leaves_the_lease_controller_pins_and_checksums_intact():
+    assert WORKFLOW["env"]["DEV_LEASE_CLI_SHA256"] == "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
+    assert WORKFLOW["env"]["DEV_LEASE_WRAPPER_SHA256"] == "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
+    for job in (DEPLOY, COORDINATE):
+        run_text = step(job, "restore_env_cleanup")["run"]
+        assert "dev_environment_lease" not in run_text and "PANTHEON_ENVIRONMENT_LEASE_TOKEN" not in run_text
