@@ -4869,3 +4869,61 @@ def test_ordinary_controller_initial_revision_and_later_history_keep_persisted_s
             assert isinstance(growth_item["excerpt"], str)
             assert json.loads(growth_item["excerpt"]) == book
     assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["case_files"] == cycle["case_files"]
+
+
+def test_cycle_tool_use_counts_only_broker_successes_and_matching_citations(system):
+    controller, state, owner, _ = system
+    market = "market_data_get_snapshot"
+    segment = "read_action_evidence_segment"
+    state["answer"] = {"proposals": [{"kind": "no_action", "reason": "I used every tool",
+                                    "case_file_item_ids": ["market_snapshot:s1"], "evidence_refs": []}]}
+
+    def add_calls(record):
+        return {**record, "allowed_tools": ["tool_search", "tool_call", segment, market],
+                "granted_tools": [market], "native_overflow": {"tool_search": 2, "tool_call:" + market: 3},
+                "child_spawn": 2, "child_announce": 1, "child_completion": 1, "child_artifact_readback_ok": 1,
+                "calls": [
+                    {"tool": "tool_search", "outcome": "ok"},
+                    {"tool": "tool_describe", "outcome": "ok"},
+                    {"tool": "tool_call", "outcome": "refused", "native_target_id": segment},
+                    {"tool": "tool_call", "outcome": "ok", "native_target_id": market},
+                    {"tool": market, "outcome": "ok", "canonical_ids": ["market_snapshot:s1"]},
+                    {"tool": market, "outcome": "quarantined", "canonical_ids": ["market_snapshot:s2"]},
+                    {"tool": segment, "outcome": "ok", "canonical_ids": ["research_artifact:a1"]},
+                    {"tool": segment, "outcome": "refused", "canonical_ids": ["market_snapshot:s1"]},
+                    *record["calls"]]}
+
+    state["record_override"] = add_calls
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    use = cycle["tool_use"]
+    assert use["tool_search"] == 3 and use["tool_describe"] == 1
+    assert use["tool_call_by_target"] == {market: 4}
+    assert use["granted_tool_calls_ok"] == {market: 1}
+    assert use["read_action_evidence_segment_ok"] == 1
+    assert use["child_spawn"] == 2
+    assert use["child_announce"] == use["child_completion"] == use["child_artifact_readback_ok"] == 1
+    assert use["cited_tools"] == use["cited_native_targets"] == [market]
+    assert "market_snapshot:s1" not in json.dumps(use)
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["tool_use"] == use
+
+
+def test_revision_replaces_initial_citations_and_keeps_counts():
+    use, sources = {}, {}
+    segment = "read_action_evidence_segment"
+    record = {"allowed_tools": [segment, "tool_call"]}
+    calls = [{"tool": "tool_call", "outcome": "ok", "native_target_id": segment},
+             {"tool": segment, "outcome": "ok", "canonical_ids": ["research_note:one"]}]
+    regime_consumer._record_tool_use(use, record, calls, sources)
+    proposal = CaseFileProposal(kind="no_action", reason="test", evidence_refs=[], case_file_item_ids=["research_note:one"])
+    output = regime_consumer.CaseFileTurnOutput(proposals=[proposal])
+    regime_consumer._record_tool_citations(use, output, sources)
+    assert use["cited_native_targets"] == [segment]
+    regime_consumer._record_tool_use(use, record, [
+        {"tool": segment, "outcome": "ok", "canonical_ids": ["research_note:two"]}], sources)
+    output.proposals[0].case_file_item_ids = ["research_note:two"]
+    regime_consumer._record_tool_citations(use, output, sources)
+    assert use["read_action_evidence_segment_ok"] == 2
+    assert use["tool_call_by_target"] == {segment: 1}
+    assert use["cited_tools"] == [segment] and use["cited_native_targets"] == []
