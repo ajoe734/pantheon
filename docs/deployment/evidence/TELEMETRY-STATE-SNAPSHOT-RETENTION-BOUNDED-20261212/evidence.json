@@ -1,0 +1,62 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TELEMETRY-STATE-SNAPSHOT-RETENTION-BOUNDED-20261212",
+  "title": "Bound the existing state snapshot retention candidate selection (RC3)",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "register_class": "RC3",
+  "work_package": "WP3.2 (runtime_state_snapshot class, 2026-12-12 instance)",
+  "delivery_state": "source_ready_for_review",
+  "independent_review": {
+    "status": "pending",
+    "authority": "Canonical exact-head handoff and assigned Antigravity2 review; this owner manifest is not approval."
+  },
+  "lineage": {
+    "original_instance": "PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118 (PR #7559, merge 5d4935abdddaa8aa9042addf446a0ab051f9836a), terminal; not reopened",
+    "foundation": "PAPER-RUNTIME-STATE-SNAPSHOT-ON-CHANGE-20261117 (PR #7482), intact",
+    "sibling_not_closed": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 keeps its own hosted obligation"
+  },
+  "hosted_observation": {
+    "release": "ea4eb09fc / FE 453e04844, Root 48744141443",
+    "state_snapshot_phase": "7 failed / 0 succeeded / 0 deleted since 2026-12-12T02:17:25Z; latest 02:50:56Z 15006.069 ms, canceling statement due to statement timeout",
+    "same_pass_14d_phase": "success in 2127.799 ms",
+    "readonly_explain": "~/pantheon-acceptance-evidence/resume-readonly-20261212/snapshot-retention-readonly-explain.json (SHA256 db18caf82c921190734142ee65709428fae8ecc0adb874b5a6b814220fe5bb80): three bitmap heap scans of ~11157 snapshot rows, two hash semi joins with a row-comparison join filter, sort before LIMIT 5000, startup cost 105842.07"
+  },
+  "root_cause": "The candidate select compared every snapshot with its runtime's other snapshots through two correlated EXISTS terms. Each comparison recomputed the runtime identity expression, and the status filter, from the large JSONB payload, and DELETE statements run without parallel workers, so the hash semi joins repeated that decompression across whole per-runtime groups.",
+  "change": {
+    "file": "services/telemetry/heartbeat_retention.py",
+    "statement": "STATE_SNAPSHOT_PRUNE_SQL replaces the inline statement in phase 3 of run_heartbeat_retention_on_connection; parameters, ORDER BY ingested_seq, LIMIT, the loop, the batch cap and the timeout handling are unchanged",
+    "method": "one MATERIALIZED scan of runtime_state_snapshot rows extracting (event_id, created_at, ingested_seq, runtime identity, status) with a single payload decompression per row; two row_number() windows per runtime ordered by (created_at, ingested_seq) ascending and descending; candidates are rows with neither rank 1 that satisfy the unchanged cutoff, safe_ingested_seq and keep-status predicates"
+  },
+  "preserved_semantics": [
+    "oldest and newest snapshot per runtime by (created_at, ingested_seq) over all snapshot rows, including young rows and rows above the watermark",
+    "STATE_SNAPSHOT_KEEP_STATUSES rows are never selected",
+    "safe_ingested_seq watermark and the 3-day cutoff",
+    "runtime identity COALESCE(NULLIF(trim(payload.runtime_id)), NULLIF(trim(payload.metadata.runtime_id)), 'unknown')",
+    "ingested_seq is unique, so the row-comparison tie order equals the window order",
+    "<= 5000 deletes per batch, <= 20 batches, 300 s interval, 15000 ms statement timeout; generic 14-day, heartbeat and infrastructure_health phases not edited"
+  ],
+  "persistent_state": {
+    "new_index_table_writer_or_scheduler": "none",
+    "cadence": "unchanged: HeartbeatRetentionJob every 300 s",
+    "count": "unchanged: no new rows",
+    "bytes": "unchanged: no new stored bytes",
+    "growth": "unchanged",
+    "cap": "unchanged; telemetry_events 5 GB cap remains not yet met on hosted and owned by TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202",
+    "cleanup": "unchanged: the same job deletes the same eligible rows"
+  },
+  "local_proof": {
+    "environment": "disposable postgres:16-alpine container, serial DELETE statement as the job runs it, 11157 snapshot rows over 4 runtimes, VACUUM ANALYZE; local figures, not hosted acceptance",
+    "replaced_statement_15kb_payloads": "did not finish within a 60 s statement timeout (11157 rows, 15709 text bytes, 4083 stored bytes each)",
+    "new_statement_15kb_payloads": "0.49 s for a 5000-row DELETE batch (EXPLAIN ANALYZE execution 396 ms, 37349 buffers)",
+    "new_statement_78kb_payloads": "2.53 s for a 5000-row DELETE batch (78109 text bytes, 19102 stored bytes each; execution 2111 ms, 55944 buffers)",
+    "equivalence": "a 600-row fixture returned identical 592 ids from the replaced and new statements; test_state_snapshot_prune_statement_matches_original_selection compares both statements batch by batch across top-level, padded, legacy metadata-only, blank-then-metadata and unknown identities, same-timestamp ties, all-protected runtimes, a single-row runtime, young rows and rows above the watermark",
+    "bounded_phase": "test_state_snapshot_phase_finishes_large_payload_backlog_within_statement_timeout: 11200 old snapshots with out-of-line payloads, unchanged 15000 ms timeout, 3 batches (5000, 5000, 1192), 4 x 2798 deleted, phase error null",
+    "regression": "services/telemetry/test_heartbeat_retention.py 23 passed, including the unchanged runtime-state snapshot retention and summary-identity test",
+    "repeated_passes": "once the eligible rows are gone the next batch returns zero rows and the loop ends; kept anchors cannot be selected, and later deletable rows are reached because the ordering is by ingested_seq over eligible rows only"
+  },
+  "residuals": [
+    "each batch still reads every runtime_state_snapshot row once; cost grows with retained snapshot count and payload size (about 0.2 ms per 78 KB payload locally). A partial expression index would remove that but adds a persistent index and a build on the hosted table, which this task does not do",
+    "hosted acceptance is not claimed: after merge and the release owner's deploy, observe natural state_snapshot runs for status=ok, rows deleted and anchors still present"
+  ]
+}

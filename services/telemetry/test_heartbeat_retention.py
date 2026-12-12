@@ -46,6 +46,8 @@ from services.telemetry.heartbeat_retention import (
     resolve_protected_telemetry_anchor_event_ids,
     run_heartbeat_retention,
     truncate_utc_hour,
+    STATE_SNAPSHOT_KEEP_STATUSES,
+    STATE_SNAPSHOT_PRUNE_SQL,
 )
 from services.telemetry.ingest_svc import (
     INFRASTRUCTURE_HEALTH_SCHEMA_VERSION,
@@ -4114,3 +4116,147 @@ def test_14d_concurrent_sync_reset_and_prune_preserve_protected_rows(
             await conn_a.close()
 
     asyncio.run(_run_all_concurrency_scenarios())
+
+
+# TELEMETRY-STATE-SNAPSHOT-RETENTION-BOUNDED-20261212: the selection the single-scan
+# statement replaced, kept verbatim as the semantic reference.
+_SNAPSHOT_RUNTIME_EXPR = """COALESCE(
+    NULLIF(trim({a}.payload->>'runtime_id'), ''),
+    NULLIF(trim({a}.payload->'metadata'->>'runtime_id'), ''),
+    'unknown')"""
+_ORIGINAL_SNAPSHOT_SELECT_SQL = f"""
+SELECT e.event_id
+FROM public.telemetry_events e
+WHERE e.event_type = 'runtime_state_snapshot'
+  AND e.created_at < $1
+  AND e.ingested_seq <= $2
+  AND COALESCE(e.payload->'metadata'->'performance_telemetry'->>'status', '') <> ALL($4::text[])
+  AND EXISTS (
+      SELECT 1 FROM public.telemetry_events n
+      WHERE n.event_type = 'runtime_state_snapshot'
+        AND {_SNAPSHOT_RUNTIME_EXPR.format(a="n")} = {_SNAPSHOT_RUNTIME_EXPR.format(a="e")}
+        AND (n.created_at, n.ingested_seq) > (e.created_at, e.ingested_seq))
+  AND EXISTS (
+      SELECT 1 FROM public.telemetry_events o
+      WHERE o.event_type = 'runtime_state_snapshot'
+        AND {_SNAPSHOT_RUNTIME_EXPR.format(a="o")} = {_SNAPSHOT_RUNTIME_EXPR.format(a="e")}
+        AND (o.created_at, o.ingested_seq) < (e.created_at, e.ingested_seq))
+ORDER BY e.ingested_seq ASC
+LIMIT $3
+"""
+
+_SNAPSHOT_SEED_SQL = """
+INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
+SELECT $1 || g,
+       'runtime_state_snapshot',
+       $2::timestamptz + (g / $3::int) * interval '1 second',
+       $4::jsonb || jsonb_build_object('metadata',
+           COALESCE($4::jsonb->'metadata', '{}'::jsonb) || jsonb_build_object(
+               'performance_telemetry', jsonb_build_object('status', $5::text),
+               'member_virtual_books', (
+                   SELECT jsonb_agg(jsonb_build_object(
+                       'fill_id', md5(g::text || ':' || i::text), 'symbol', '2330.TW',
+                       'side', 'buy', 'quantity', 1000, 'price', 587.5))
+                   FROM generate_series(1, $6::int) i)))
+FROM generate_series(1, $7::int) g
+"""
+
+
+async def _seed_snapshots(
+    conn: Any,
+    prefix: str,
+    identity: dict[str, Any],
+    *,
+    count: int,
+    start: datetime,
+    status: str = "valued",
+    fills: int = 1,
+    per_timestamp: int = 1,
+) -> None:
+    await conn.execute(
+        _SNAPSHOT_SEED_SQL, prefix, start, per_timestamp, json.dumps(identity), status,
+        fills, count, timeout=300,
+    )
+
+
+def test_state_snapshot_prune_statement_matches_original_selection(pg_cluster: str) -> None:
+    """Same ids as the replaced selection, batch by batch, across identity forms and ties."""
+    import asyncpg  # type: ignore[import]
+
+    async def scenario() -> None:
+        db_dsn = await _create_migrated_db(
+            pg_cluster, "test_state_snapshot_equiv", with_trade_journey=False
+        )
+        conn = await asyncpg.connect(db_dsn)
+        try:
+            old = datetime(2026, 11, 1, tzinfo=timezone.utc)
+            young = datetime(2026, 11, 20, tzinfo=timezone.utc)
+            cutoff = datetime(2026, 11, 15, tzinfo=timezone.utc)
+            # Top-level id (padded to the same trimmed identity) mixed with legacy metadata id;
+            # three rows share each timestamp, so oldest and newest are decided by ingested_seq.
+            await _seed_snapshots(conn, "top-", {"runtime_id": " rt-a "}, count=12, start=old, per_timestamp=3)
+            await _seed_snapshots(conn, "legacy-a-", {"metadata": {"runtime_id": "rt-a"}}, count=6, start=old, per_timestamp=3)
+            await _seed_snapshots(conn, "legacy-b-", {"runtime_id": " ", "metadata": {"runtime_id": "rt-b"}}, count=9, start=old, per_timestamp=3)
+            await _seed_snapshots(conn, "unknown-", {}, count=9, start=old, per_timestamp=3)
+            for n, status in enumerate(STATE_SNAPSHOT_KEEP_STATUSES):
+                await _seed_snapshots(conn, f"kept-{n}-", {"runtime_id": "rt-kept"}, count=4, start=old, status=status)
+            await _seed_snapshots(conn, "young-", {"runtime_id": "rt-a"}, count=3, start=young)
+            await _seed_snapshots(conn, "single-", {"runtime_id": "rt-single"}, count=1, start=old)
+            await _seed_snapshots(conn, "above-", {"runtime_id": "rt-b"}, count=4, start=old + timedelta(days=1))
+            safe_seq = await conn.fetchval(
+                "SELECT max(ingested_seq) - 2 FROM public.telemetry_events"
+            )  # the last two "above-" rows are past the consumer watermark
+            args = (cutoff, safe_seq, 4, list(STATE_SNAPSHOT_KEEP_STATUSES))
+            deleted: set[str] = set()
+            while True:
+                expected = {r["event_id"] for r in await conn.fetch(_ORIGINAL_SNAPSHOT_SELECT_SQL, *args)}
+                actual = {r["event_id"] for r in await conn.fetch(STATE_SNAPSHOT_PRUNE_SQL, *args)}
+                assert actual == expected
+                if not actual:
+                    break
+                assert len(actual) <= 4
+                deleted |= actual
+            remaining = {
+                r["event_id"] for r in await conn.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert {"single-1", "young-3", "above-3", "above-4"} <= remaining
+            assert sum(e.startswith("kept-") for e in remaining) == 12
+            assert {e for e in remaining if e.startswith("unknown-")} == {"unknown-1", "unknown-9"}
+            assert {"top-1", "top-2", "above-1", "above-2"} <= deleted | remaining
+            assert not any(e.startswith("kept-") for e in deleted)
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+def test_state_snapshot_phase_finishes_large_payload_backlog_within_statement_timeout(
+    pg_cluster: str,
+) -> None:
+    """Hosted-sized candidate set with compressed out-of-line payloads, unchanged 15s timeout."""
+    import asyncpg  # type: ignore[import]
+
+    now = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    old = now - timedelta(days=10)
+
+    async def seed() -> str:
+        db_dsn = await _create_migrated_db(
+            pg_cluster, "test_state_snapshot_scale", with_trade_journey=False
+        )
+        conn = await asyncpg.connect(db_dsn)
+        try:
+            for n in range(4):
+                await _seed_snapshots(conn, f"big-{n}-", {"runtime_id": f"rt-{n}"}, count=2800, start=old, fills=100)
+            await conn.execute("ANALYZE public.telemetry_events")
+        finally:
+            await conn.close()
+        return db_dsn
+
+    db_dsn = asyncio.run(seed())
+    result = asyncio.run(
+        run_heartbeat_retention(db_dsn, now=now, statement_timeout_ms=15000)
+    )
+    assert result.phases["state_snapshot"]["error"] is None
+    # oldest and newest per runtime stay; 11192 rows go in batches of at most 5000
+    assert result.state_snapshot_rows_deleted == 4 * 2798
+    assert result.state_snapshot_batches_executed == 3

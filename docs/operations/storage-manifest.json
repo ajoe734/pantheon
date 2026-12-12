@@ -5002,7 +5002,7 @@
     "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2), 2026-11-21 reclaim measurement, and 2026-12-02 read-only hosted dev inspection"
    },
    "name": "telemetry_events",
-   "note": "code enforces 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and per-statement bounded 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (TELEMETRY-EVENTS-RETENTION-14D-20261125, TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 5 GB bound is NOT yet met on hosted (5.84 GB on 2026-12-02) until deployed and accepted after backlog drain",
+   "note": "code enforces 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and per-statement bounded 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (TELEMETRY-EVENTS-RETENTION-14D-20261125, TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 5 GB bound is NOT yet met on hosted (5.84 GB on 2026-12-02) until deployed and accepted after backlog drain; the runtime_state_snapshot selection statement was rewritten as a single ranked scan (TELEMETRY-STATE-SNAPSHOT-RETENTION-BOUNDED-20261212) with no new index, table, writer, cadence, row count, byte or growth change",
    "owner": "telemetry",
    "readers": [
     "scripts/db_migrate.sh",
@@ -5953,7 +5953,7 @@
     "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2), 2026-11-21 reclaim measurement, and 2026-12-02 read-only hosted dev inspection"
    },
    "name": "public.telemetry_events",
-   "note": "code enforces 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and per-statement bounded 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (TELEMETRY-EVENTS-RETENTION-14D-20261125, TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 5 GB bound is NOT yet met on hosted (5.84 GB on 2026-12-02) until deployed and accepted after backlog drain",
+   "note": "code enforces 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and per-statement bounded 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (TELEMETRY-EVENTS-RETENTION-14D-20261125, TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 5 GB bound is NOT yet met on hosted (5.84 GB on 2026-12-02) until deployed and accepted after backlog drain; the runtime_state_snapshot selection statement was rewritten as a single ranked scan (TELEMETRY-STATE-SNAPSHOT-RETENTION-BOUNDED-20261212) with no new index, table, writer, cadence, row count, byte or growth change",
    "owner": "schema:public",
    "readers": [
     "services/telemetry/heartbeat_retention.py",
