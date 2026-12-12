@@ -64,5 +64,5 @@
     "Legacy widget with ChartSpec 2.0 and vega_lite publishes widget_definitions.chart_spec_version 2.0 beside vega_runtime.chart_spec_version 2.1. Kept deliberately: definitions record the widget's actual pin (SD_FREEZE_LIBRARY_PERSISTENCE: old pins retained by actual version) and vega_runtime.chart_spec_version is the frozen runtime contract constant 2.1; not relabelled."
   ],
   "regression_repro": "Before the fix, a legacy vega-type widget without runtime fields and chartSpec.spec_version latest/*/9.9: create 201, publish 201, lock recorded the value. After: create 422. Covered by test_unsupported_explicit_chart_spec_version_refused_before_lock.",
-  "diff_budget": "scripts/git/diff_budget.py --base origin/dev (exit 0) before this commit: production +72/-17 (net +55), test +296, docs/evidence +61; refreshed at commit"
+  "diff_budget": "scripts/git/diff_budget.py --base origin/dev at 282e5335c (exit 0): production +92/-24 (net +68), test +372/-2 (net +370), docs/evidence +68 (this refresh adds a few evidence lines)"
 }
