@@ -61,6 +61,7 @@ def test_missing_scalar_is_recovered_from_authorized_latest_raw_valuation():
     facts = ledger_pnl_facts(raw, "binding_3")
     account = raw["ledger_book"]["account_facts"]
     expected = account["realized_pnl"] - account["total_costs"]
+    assert facts["pnl"] == round(expected, 6)  # existing recovered-cash wire precision
     assert facts["pnl"] == pytest.approx(expected, abs=1e-6)
     assert facts["pnl"] == pytest.approx(account["cash"] - raw["initial_cash"], abs=1e-6)
     assert capital_return(facts, "paper", "binding_3") == pytest.approx(expected / 100000.0)
@@ -79,7 +80,8 @@ def test_missing_scalar_is_recovered_from_authorized_latest_raw_valuation():
     "unknown_latest", "invalid_latest", "later_invalid", "later_marks", "undated", "bad_start", "future_sample",
     "no_currency", "mixed_currency", "wrong_currency", "bad_capital", "conflicting_capital", "bad_equity",
     "bad_pnl", "bad_method", "conflicting_start", "conflicting_end", "conflicting_method", "newer_fills",
-    "simultaneous_conflict", "stale", "age_stale", "failure",
+    "simultaneous_conflict", "stale", "age_stale", "failure", "book_binding", "book_tenant",
+    "book_runtime", "book_cash", "book_costs", "book_unavailable", "foreign_tenant",
 ])
 def test_unverified_observation_fallback_never_manufactures_pnl_or_scope(mutation):
     raw = lineage_ledger_fixture()
@@ -92,6 +94,8 @@ def test_unverified_observation_fallback_never_manufactures_pnl_or_scope(mutatio
         obs["binding_id"] = "foreign"
     elif mutation == "wrong_runtime":
         obs["runtime_id"] = "foreign"
+    elif mutation == "foreign_tenant":
+        obs["tenant_id"] = "foreign"
     elif mutation == "missing_runtime":
         raw.pop("runtime_id")
     elif mutation == "wrong_binding":
@@ -141,10 +145,31 @@ def test_unverified_observation_fallback_never_manufactures_pnl_or_scope(mutatio
         raw["staleness"] = {"age_seconds": 301, "threshold_seconds": 300}
     elif mutation == "failure":
         raw["_valuation_failure"] = {"code": "invalid_ledger", "at": "2026-12-04T00:00:00Z"}
+    elif mutation == "book_binding":
+        raw["ledger_book"]["binding_id"] = "foreign"
+    elif mutation in {"book_tenant", "book_runtime"}:
+        raw["ledger_book"]["paper_account"] = {
+            "tenant_id" if mutation == "book_tenant" else "runtime_id": "foreign"}
+    elif mutation == "book_cash":
+        raw["ledger_book"]["account_facts"]["cash"] = 1
+    elif mutation == "book_costs":
+        raw["ledger_book"]["account_facts"]["total_costs"] = 0
+    elif mutation == "book_unavailable":
+        raw["ledger_book"]["account_facts"]["unavailable_reason"] = "invalid_ledger"
     facts = ledger_pnl_facts(raw, "binding_3")
     assert facts.get("pnl") is None
     assert capital_return(facts, "paper", "binding_3") is None
     assert pnl_groups([{"raw": facts, "stage": "paper", "binding_id": "binding_3", "persona_id": "p3"}]) == []
+
+
+def test_current_binding_observation_needs_no_predecessor_lineage_and_equal_duplicates_are_unambiguous():
+    raw = lineage_ledger_fixture()
+    raw.pop("paper_account_lineage_binding_ids")
+    for obs in raw["quarter_equity_observations"]:
+        obs["binding_id"] = "binding_3"
+    raw["quarter_equity_observations"].append(copy.deepcopy(raw["quarter_equity_observations"][-1]))
+    assert ledger_pnl_facts(raw, "binding_3")["pnl"] == round(
+        raw["ledger_book"]["account_facts"]["cash"] - raw["initial_cash"], 6)
 
 
 def test_recovered_economic_starts_remain_separate_groups_and_zero_is_not_missing():
@@ -160,6 +185,7 @@ def test_recovered_economic_starts_remain_separate_groups_and_zero_is_not_missin
     assert ledger_pnl_facts(raw, "binding_3") is raw
     raw.pop("pnl")
     raw["quarter_equity_observations"][-1].update(pnl=0.0, equity=100000.0)
+    raw["ledger_book"]["account_facts"].update(cash=100000.0, realized_pnl=0.0, total_costs=0.0)
     zero = ledger_pnl_facts(raw, "binding_3")
     assert zero["pnl"] == 0.0 and capital_return(zero, "paper", "binding_3") == 0.0
 

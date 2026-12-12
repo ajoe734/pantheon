@@ -324,6 +324,7 @@ def test_browser_witness_recovers_missing_pnl_from_raw_lineage_and_keeps_raw_dig
     from acceptance.test_trading_pulse_operator import lineage_ledger_fixture
     raw = lineage_ledger_fixture()
     raw.update(runtime_id="rt-1", binding_id="rb-1", tenant_id=T)
+    raw["ledger_book"]["binding_id"] = "rb-1"
     raw["paper_account_lineage_binding_ids"][-1] = "rb-1"
     for obs in raw["quarter_equity_observations"]:
         obs["runtime_id"] = "rt-1"

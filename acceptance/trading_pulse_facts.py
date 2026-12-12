@@ -233,6 +233,7 @@ def ledger_pnl_facts(raw, binding_id):
         start = _time(obs.get("period_start_at"))
         method = obs.get("valuation_method")
         if (obs.get("status") != "known" or obs.get("reason")
+                or obs.get("tenant_id") not in (None, raw["tenant_id"])
                 or method != "fill_cash_ledger_mark_to_market" or start is None or start > end
                 or capital is None or capital <= 0 or equity is None or pnl is None
                 or not math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
@@ -252,12 +253,34 @@ def ledger_pnl_facts(raw, binding_id):
         fills = raw.get("ledger_fill_count", raw.get("total_trades"))
         if fills is not None and (number(fills) is None or number(obs.get("fill_count")) != number(fills)):
             return raw
+        book = raw.get("ledger_book")
+        if isinstance(book, dict):
+            account = book.get("account_facts") or {}
+            identity = book.get("paper_account") or {}
+            if (book.get("binding_id") not in (None, binding_id)
+                    or identity.get("runtime_id") not in (None, runtime)
+                    or identity.get("tenant_id") not in (None, raw["tenant_id"])
+                    or account.get("unavailable_reason")):
+                return raw
+            checks = [(account.get("initial_cash"), capital), (account.get("fill_count"), obs.get("fill_count"))]
+            if account.get("positions") == []:
+                checks.append((account.get("cash"), equity))
+                realized, costs = number(account.get("realized_pnl")), number(account.get("total_costs"))
+                if realized is not None and costs is not None:
+                    checks.append((realized - costs, pnl))
+            if any(actual is not None and (number(actual) is None or number(expected) is None
+                   or not math.isclose(number(actual), number(expected), rel_tol=1e-9, abs_tol=1e-6))
+                   for actual, expected in checks):
+                return raw
         values.append((start, capital, equity, pnl, method))
     # Conflicting simultaneous samples stay unverified, regardless of list order.
     if any(value != values[0] for value in values[1:]):
         return raw
     obs = latest[0]
-    return {**raw, "pnl": values[0][3], "initial_cash": values[0][1],
+    # The existing ledger-performance wire represents recovered cash PnL to
+    # six decimals. Apply that representation to the independently reconciled
+    # amount, retaining full-precision observations and the raw digest.
+    return {**raw, "pnl": round(values[0][3], 6), "initial_cash": values[0][1],
             "pnl_currency": currency, "pnl_definition": values[0][4],
             "pnl_period_start_at": obs["period_start_at"], "pnl_at": obs["as_of"]}
 
