@@ -5870,23 +5870,39 @@ def _dependency_contract_validate_worker_recovery(
         raise DependencyContractBusy(f"{task_id} has pending {WORKER_RECOVERY_TASK_KEY}")
 
 
-def _dependency_contract_validate_materialized_review_requeue(
-    task_id: str, task: Mapping[str, Any]
-) -> None:
-    """Allow only a settled reopen outbox record on an operator-held task.
+def _dependency_contract_validate_review_requeue(
+    task_id: str,
+    task: Mapping[str, Any],
+    *,
+    allow_pending_unschedulable: bool = False,
+) -> bool:
+    """Validate a reopen record and return whether its generation must move.
 
-    A review reopen is materialized before the owner receives the queue event.
-    When that owner later records a real blocker, the completed outbox record is
-    historical state rather than live dispatch authority.  The runtime fence
-    above still rejects active workers, queued events, leases, and off-lock
-    reservations; this narrow exception only lets Human/Ops revise the blocked
-    task's dependency contract.
+    A review reopen is normally materialized before the owner receives the
+    queue event.  When that owner later records a real blocker, the completed
+    outbox record is historical state rather than live dispatch authority.  A
+    narrower race is possible when Human/Ops corrects an unsatisfied stale
+    dependency after the reviewer has reopened the task but before the
+    supervisor has materialized that reopen.  The runtime fence above proves
+    there is no active worker, queue event, lease, or off-lock reservation in
+    that case; carrying the pending intent to the new assignment generation
+    preserves the existing outbox instead of stranding the owner or creating a
+    second reopen mechanism.
     """
-    if task.get("status") != "blocked":
-        raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
     record = task_review_requeue_record(task)
-    if record is None or record.get("status") != "materialized":
+    if record is None:
         raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+    if record.get("status") == "materialized":
+        if task.get("status") != "blocked":
+            raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+        return False
+    if (
+        allow_pending_unschedulable
+        and record.get("status") == "pending"
+        and task.get("status") == "in_progress"
+    ):
+        return True
+    raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
 
 
 
@@ -5921,6 +5937,7 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
             raise SystemExit(f"dependency-contract requires admitted nonterminal task: {task_id}")
         if task_mutation_cas_digest(task) != row["expected_sha256"]:
             raise SystemExit(f"dependency-contract expected-state CAS failed: {task_id}")
+        unschedulable_in_progress = False
         if task.get("status") == "in_progress":
             # Unschedulable in_progress: at least one current dependency is
             # unsatisfied/superseded. Runtime fence and pending-intent checks
@@ -5931,8 +5948,10 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
                 dependency_is_satisfied(resolver, dep, task) for dep in current_deps
             ):
                 raise DependencyContractBusy(f"{task_id} is in_progress with all dependencies satisfied")
+            unschedulable_in_progress = True
         elif task.get("status") not in {"todo", "blocked"}:
             raise DependencyContractBusy(f"{task_id} is not pre-dispatch todo/blocked")
+        carry_pending_review_requeue = False
         for field in ("review_decision_intent", "review_decision_intent_recovery", "review_decision_resume", "review_requeue_intent", "worker_recovery", "finalize_intent"):
             value = task.get(field)
             if value not in (None, {}, []):
@@ -5940,7 +5959,11 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
                     _dependency_contract_validate_worker_recovery(task_id, task)
                     continue
                 if field == REVIEW_REQUEUE_INTENT_KEY:
-                    _dependency_contract_validate_materialized_review_requeue(task_id, task)
+                    carry_pending_review_requeue = _dependency_contract_validate_review_requeue(
+                        task_id,
+                        task,
+                        allow_pending_unschedulable=unschedulable_in_progress,
+                    )
                     continue
                 raise DependencyContractBusy(f"{task_id} has pending {field}")
         bridge = task.get("dev_bridge")
@@ -5971,12 +5994,20 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
         revised = prospective[task_id]
         revised["depends_on"] = list(row["depends_on"])
         revised["dependency_tracks"] = {dep: track for dep, track in tracks.items() if dep in row["depends_on"]}
-        revised["generation"] = task_assignment_generation(task) + 1
+        revised_generation = task_assignment_generation(task) + 1
+        revised["generation"] = revised_generation
+        if carry_pending_review_requeue:
+            carried_requeue = deepcopy(task[REVIEW_REQUEUE_INTENT_KEY])
+            carried_requeue["task_generation"] = revised_generation
+            revised[REVIEW_REQUEUE_INTENT_KEY] = carried_requeue
         change = {
             "task_id": task_id, "expected_sha256": row["expected_sha256"],
             "previous": {"depends_on": old_deps, "dependency_tracks": tracks, "generation": task_assignment_generation(task)},
             "current": {key: deepcopy(revised[key]) for key in ("depends_on", "dependency_tracks", "generation")},
         }
+        if carry_pending_review_requeue:
+            change["previous"]["review_requeue_task_generation"] = task[REVIEW_REQUEUE_INTENT_KEY]["task_generation"]
+            change["current"]["review_requeue_task_generation"] = revised_generation
         revised["contract_revision"] = {
             "kind": "dependency_contract", "request_sha256": digest,
             "reason": batch["reason"], "updated_at": timestamp, "updated_by": "Human/Ops",
