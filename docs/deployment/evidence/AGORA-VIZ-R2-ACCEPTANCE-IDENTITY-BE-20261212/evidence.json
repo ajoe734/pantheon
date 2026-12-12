@@ -5,11 +5,16 @@
   "change": {
     "verifier": "accepted now requires tested FE+BFF SHAs EXACTLY equal to served ones, served /bff/version == bffCommit, observed Registry release == expected, observed plugin {plugin_id,digest_sha256} multiset == expected; contradictory FE manifest vs /bff/version recorded in observed.identity_conflicts and fail. Ancestry kept only as a diagnostic in the failure message. observe_deployment now reads plugin identities from the served documents; nothing is backfilled from evidence.",
     "runner": "evidence.exact_pair is the EXPECTATION (CLI SHAs + static-evidence expected_identity{registry_release,plugin_artifacts}), no longer copied from served facts; undeclared expectation or mismatch stops before login.",
-    "legacy_removed": "ancestry-grants-deployed/accepted behaviour and registry check gated on exact-anchor; test_evidence_survives_unrelated_deploy_via_ancestry replaced by negative tests"
+    "legacy_removed": "ancestry-grants-deployed/accepted behaviour and registry check gated on exact-anchor; test_evidence_survives_unrelated_deploy_via_ancestry replaced by negative tests",
+    "round2": "Reopen AC1-3: area exact_pair.plugin_artifacts must equal top-level; journeys/flows with skipped/blocked/pending/non-passed status fail even with passed:true; parse_plugin_manifest + /plugin-manifest.json read moved into verifier.observe_deployment (shared by verifier CLI and runner; rejection recorded in identity_conflicts); observed pair_id/profile preserved and emitted as evidence.observed_identity (never copied into exact_pair); skipped FE-checkout test now supplies independent expected_identity."
   },
   "tests": {
     "command": "python -m pytest scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_run_agora_viz_v23_hosted_proof.py -q -p no:cacheprovider -rs",
-    "result": {"passed": 192, "failed": 0, "skipped": 1},
+    "result": {
+      "passed": 201,
+      "failed": 0,
+      "skipped": 1
+    },
     "skip": "FE node_modules checkout absent (set AGORA_VIZ_FE_REPO); pre-existing, unrelated to identity"
   },
   "residuals": [

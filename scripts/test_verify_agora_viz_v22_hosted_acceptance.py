@@ -372,3 +372,34 @@ def test_real_two_repo_ancestry(tmp_path):
     pair = {"frontend_sha": fe1, "backend_sha": be1}
     assert v.pair_anchor(pair, {"frontend_sha": fe2, "backend_sha": be2}, anc)["frontend_sha"] is True
     assert v.pair_anchor(pair, {"frontend_sha": fe2, "backend_sha": be2}, nofe)["frontend_sha"] is None
+
+
+def test_area_plugin_identity_conflicting_with_top_level_is_never_accepted():
+    ev = good()
+    ev["areas"]["plugin_runtime"]["exact_pair"]["plugin_artifacts"] = [{"plugin_id": "p1", "digest_sha256": "9" * 64}]
+    report = run(ev)
+    assert report["delivery_states"]["accepted"] == "no" and report["overall_status"] == "failed"
+
+
+@pytest.mark.parametrize("flags", [{"status": "skipped", "skipped": True}, {"status": "blocked"}, {"blocked": True},
+                                   {"pending": True}, {"status": "pending"}])
+def test_skipped_or_blocked_required_journey_is_never_accepted_even_with_pass_flag(flags):
+    ev = good()
+    ev["areas"]["library_experience"]["journeys"]["journey_1"] = {"passed": True, **flags}
+    report = run(ev)
+    assert report["delivery_states"]["accepted"] == "no" and report["overall_status"] == "failed"
+
+
+def test_cli_observe_reads_plugin_manifest_and_keeps_provenance():
+    manifest = {"manifest_version": "plugin_build_manifest.v2", "artifacts": [
+        {"plugin_id": "p1", "entry": "a.js", "files": [{"path": "a.js", "sha256": "c" * 64}]}]}
+    docs = {"https://fe/deployment.json": {"frontendSha": FE, "bffCommit": BE, "registryRelease": "reg-2.2.0", "pairId": "pr1",
+                                           "profile": "dev", "deploymentState": "deployed"},
+            "https://bff/bff/version": {"source_commit_sha": BE},
+            "https://fe/plugin-manifest.json": manifest}
+    observed = v.observe_deployment("https://fe", "https://bff", docs.__getitem__)
+    assert observed["plugin_artifacts"] == PAIR["plugin_artifacts"] and observed["pair_id"] == "pr1" and observed["profile"] == "dev"
+    assert v.identity_problems(PAIR, observed, ANC) == []
+    del docs["https://fe/plugin-manifest.json"]
+    observed = v.observe_deployment("https://fe", "https://bff", docs.__getitem__)
+    assert observed["plugin_artifacts"] == [] and any("plugin-manifest.json" in c for c in observed["identity_conflicts"])

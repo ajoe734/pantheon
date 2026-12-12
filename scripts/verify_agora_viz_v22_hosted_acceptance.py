@@ -199,6 +199,36 @@ def plugin_identities(raw: Any) -> list[dict[str, Any]]:
     return rows
 
 
+PLUGIN_MANIFEST_VERSION = "plugin_build_manifest.v2"
+
+
+def parse_plugin_manifest(document: Any) -> list[dict[str, str]]:
+    """``{plugin_id, digest_sha256}`` per artifact of the FE build manifest; any malformed artifact raises.
+
+    The digest is that of the emitted entry file (``files[0]`` when no file path equals ``entry``)."""
+    if not isinstance(document, Mapping) or document.get("manifest_version") != PLUGIN_MANIFEST_VERSION:
+        raise ValueError(f"not a {PLUGIN_MANIFEST_VERSION} document")
+    artifacts = document.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise ValueError("artifacts must be a non-empty list")
+    identities: list[dict[str, str]] = []
+    for index, artifact in enumerate(artifacts):
+        if not isinstance(artifact, Mapping):
+            raise ValueError(f"artifacts[{index}] is not an object")
+        plugin_id = artifact.get("plugin_id")
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            raise ValueError(f"artifacts[{index}] has no plugin_id")
+        files = artifact.get("files")
+        if not isinstance(files, list) or not files or not all(isinstance(f, Mapping) for f in files):
+            raise ValueError(f"artifacts[{index}] files must be a non-empty list of objects")
+        entry = next((f for f in files if f.get("path") == artifact.get("entry")), files[0])
+        digest = str(entry.get("sha256") or "").removeprefix("sha256:")
+        if not SHA256.fullmatch(digest):
+            raise ValueError(f"artifacts[{index}] entry file sha256 is not 64-hex")
+        identities.append({"plugin_id": plugin_id, "digest_sha256": digest})
+    return identities
+
+
 def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Mapping[str, Any] | None = None,
                        version: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Direct read-only observation of the deployed pair (pre-fetched documents are reused, not refetched).
@@ -214,13 +244,21 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
     m_plug, v_plug = plugin_identities(manifest.get("pluginArtifacts")), plugin_identities(version.get("plugin_artifacts"))
     if m_plug and v_plug and sorted(map(repr, map(sorted_items, m_plug))) != sorted(map(repr, map(sorted_items, v_plug))):
         conflicts.append("FE manifest pluginArtifacts contradict /bff/version plugin_artifacts")
+    plugins = m_plug or v_plug
+    if not plugins:  # no inline identities: the served FE build manifest is the remaining existing source
+        try:
+            plugins = parse_plugin_manifest(fetch(f"{fe_url.rstrip('/')}/plugin-manifest.json"))
+        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError, KeyError) as exc:
+            conflicts.append(f"/plugin-manifest.json rejected: {exc}")
     return {
         "frontend_sha": manifest.get("frontendSha"),
         "backend_sha": manifest.get("bffCommit"),
         "bff_version_sha": version.get("source_commit_sha"),
         "deployment_state": manifest.get("deploymentState"),
         "registry_release": m_rel or v_rel,
-        "plugin_artifacts": m_plug or v_plug,
+        "plugin_artifacts": plugins,
+        "pair_id": manifest.get("pairId") or version.get("pair_id"),
+        "profile": manifest.get("profile") or manifest.get("deploymentProfile") or version.get("profile"),
         "identity_conflicts": conflicts,
     }
 
@@ -333,7 +371,10 @@ def _area_entry(rep: Report, evidence: Mapping[str, Any], area: str) -> Mapping[
         rep.fail(area, "observed_at is in the future")
     pair = entry.get("exact_pair")
     top = evidence.get("exact_pair") or {}
-    if not isinstance(pair, Mapping) or any(pair.get(k) != top.get(k) for k in ("backend_sha", "frontend_sha", "registry_release")):
+    if not isinstance(pair, Mapping) or any(pair.get(k) != top.get(k) for k in (
+            "backend_sha", "frontend_sha", "registry_release")) or (
+            "plugin_artifacts" in pair and sorted(map(repr, map(sorted_items, plugin_identities(pair.get("plugin_artifacts")))))
+            != sorted(map(repr, map(sorted_items, plugin_identities(top.get("plugin_artifacts")))))):
         rep.fail(area, "area evidence is not bound to the exact FE/BFF/Registry identity")
     refs = entry.get("evidence_refs")
     if not isinstance(refs, list) or not refs or not all(isinstance(r, str) and r.strip() for r in refs):
@@ -348,7 +389,10 @@ def _require_keys(rep: Report, area: str, entry: Mapping[str, Any], field: str, 
         return
     for key in keys:
         value = block.get(key)
-        if not (value is True or (isinstance(value, Mapping) and value.get("passed") is True)):
+        if isinstance(value, Mapping) and (value.get("skipped") or value.get("blocked") or value.get("pending")
+                                           or str(value.get("status") or "passed").lower() != "passed"):
+            rep.fail(area, f"{field}.{key} is skipped/blocked/not passed ({value.get('status')!r}); a pass flag cannot override it")
+        elif not (value is True or (isinstance(value, Mapping) and value.get("passed") is True)):
             rep.fail(area, f"{field}.{key} not proven (must be true or {{passed:true}})")
 
 

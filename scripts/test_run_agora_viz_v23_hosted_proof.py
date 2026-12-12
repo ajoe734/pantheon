@@ -1164,7 +1164,7 @@ def test_committed_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
     ctx.shell = lambda cmd: (0, "9\n" if "information_schema.tables" in cmd else ("0\n" if "library-v1" in cmd else
                                                                                    ("7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))))
-    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static=static, creds=ADMIN_CREDS,
+    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static={**static, "expected_identity": EXPECTED_IDENTITY}, creds=ADMIN_CREDS,
                                       manifest_path=verifier.STORAGE_MANIFEST, head_sha=be_sha, ancestry=anc)
     assert [n for n in json.dumps(evidence).split("\"") if "FAILED" in n] == []
     assert probed == ["/", "/agora"]
@@ -1599,3 +1599,22 @@ def test_evidence_exact_pair_is_the_expectation_not_the_served_facts():
     evidence, report = runner.execute(make_ctx(FakeBff()), fetch=_fetch_from(docs), raw=raw, static={}, creds=CREDS,
                                       manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
     assert evidence["exact_pair"]["registry_release"] == "reg-1" and report["overall_status"] == "failed"
+
+
+def test_verifier_cli_path_reads_plugin_manifest_when_no_inline_plugins():
+    """Same shared read as the runner: observe_deployment itself consumes /plugin-manifest.json."""
+    docs = _docs_without_inline_plugins(_build_manifest())
+    observed = verifier.observe_deployment(FE_URL, BFF_URL, _fetch_from(docs))
+    assert observed["plugin_artifacts"] == runner.check_identity(make_ctx(FakeBff(), expected=BUILD_EXPECTED), _fetch_from(docs))[0]["plugin_artifacts"]
+    assert len(observed["plugin_artifacts"]) == 2 and observed["identity_conflicts"] == []
+
+
+def test_observed_provenance_is_preserved_and_not_backfilled_into_expectation():
+    docs = {**DOCS, f"{FE_URL}/deployment.json": {**DOCS[f"{FE_URL}/deployment.json"], "pairId": "pair-7", "deploymentProfile": "dev"}}
+    observed, problems = runner.check_identity(make_ctx(FakeBff()), _fetch_from(docs))
+    assert problems == [] and observed["pair_id"] == "pair-7" and observed["profile"] == "dev"
+    ledger = runner.Ledger()
+    ev = runner.build_evidence(ledger, observed, static={}, writer_budget={}, manifest_path=verifier.STORAGE_MANIFEST,
+                               head_sha="0" * 40, expected=EXP_PAIR)
+    assert ev["observed_identity"]["pair_id"] == "pair-7" and ev["observed_identity"]["registry_release"] == observed["registry_release"]
+    assert "pair_id" not in ev["exact_pair"]
