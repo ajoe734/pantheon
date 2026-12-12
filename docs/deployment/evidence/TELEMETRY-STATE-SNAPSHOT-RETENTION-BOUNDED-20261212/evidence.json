@@ -50,9 +50,10 @@
     "replaced_statement_15kb_payloads": "did not finish within a 60 s statement timeout (11157 rows, 15709 text bytes, 4083 stored bytes each)",
     "new_statement_15kb_payloads": "0.49 s for a 5000-row DELETE batch (EXPLAIN ANALYZE execution 396 ms, 37349 buffers)",
     "new_statement_78kb_payloads": "2.53 s for a 5000-row DELETE batch (78109 text bytes, 19102 stored bytes each; execution 2111 ms, 55944 buffers)",
-    "equivalence": "a 600-row fixture returned identical 592 ids from the replaced and new statements; test_state_snapshot_prune_statement_matches_original_selection compares both statements batch by batch across top-level, padded, legacy metadata-only, blank-then-metadata and unknown identities, same-timestamp ties, all-protected runtimes, a single-row runtime, young rows and rows above the watermark",
+    "equivalence": "a 600-row fixture returned identical 592 ids from the replaced and new statements; test_state_snapshot_prune_statement_matches_original_selection compares both statements batch by batch across top-level, padded, legacy metadata-only, blank-then-metadata and unknown identities, a metadata-only runtime, same-timestamp ties at both the oldest and the newest end, all-protected runtimes, a single-row runtime, young rows and rows above the watermark",
     "bounded_phase": "test_state_snapshot_phase_finishes_large_payload_backlog_within_statement_timeout: 11200 old snapshots with out-of-line payloads, unchanged 15000 ms timeout, 3 batches (5000, 5000, 1192), 4 x 2798 deleted, phase error null",
     "regression": "services/telemetry/test_heartbeat_retention.py 23 passed, including the unchanged runtime-state snapshot retention and summary-identity test",
+    "tie_order_mutation": "changing the newest-row window from ingested_seq DESC to ASC in a temporary local edit makes test_state_snapshot_prune_statement_matches_original_selection fail; the edit was reverted",
     "repeated_passes": "once the eligible rows are gone the next batch returns zero rows and the loop ends; kept anchors cannot be selected, and later deletable rows are reached because the ordering is by ingested_seq over eligible rows only"
   },
   "residuals": [

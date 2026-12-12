@@ -4149,7 +4149,7 @@ _SNAPSHOT_SEED_SQL = """
 INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
 SELECT $1 || g,
        'runtime_state_snapshot',
-       $2::timestamptz + (g / $3::int) * interval '1 second',
+       $2::timestamptz + ((g - 1) / $3::int) * interval '1 second',
        $4::jsonb || jsonb_build_object('metadata',
            COALESCE($4::jsonb->'metadata', '{}'::jsonb) || jsonb_build_object(
                'performance_telemetry', jsonb_build_object('status', $5::text),
@@ -4198,6 +4198,8 @@ def test_state_snapshot_prune_statement_matches_original_selection(pg_cluster: s
             await _seed_snapshots(conn, "legacy-a-", {"metadata": {"runtime_id": "rt-a"}}, count=6, start=old, per_timestamp=3)
             await _seed_snapshots(conn, "legacy-b-", {"runtime_id": " ", "metadata": {"runtime_id": "rt-b"}}, count=9, start=old, per_timestamp=3)
             await _seed_snapshots(conn, "unknown-", {}, count=9, start=old, per_timestamp=3)
+            # Legacy ids only, with a tie at both the oldest and the newest timestamp.
+            await _seed_snapshots(conn, "solo-", {"metadata": {"runtime_id": "rt-legacy"}}, count=6, start=old, per_timestamp=3)
             for n, status in enumerate(STATE_SNAPSHOT_KEEP_STATUSES):
                 await _seed_snapshots(conn, f"kept-{n}-", {"runtime_id": "rt-kept"}, count=4, start=old, status=status)
             await _seed_snapshots(conn, "young-", {"runtime_id": "rt-a"}, count=3, start=young)
@@ -4222,7 +4224,9 @@ def test_state_snapshot_prune_statement_matches_original_selection(pg_cluster: s
             assert {"single-1", "young-3", "above-3", "above-4"} <= remaining
             assert sum(e.startswith("kept-") for e in remaining) == 12
             assert {e for e in remaining if e.startswith("unknown-")} == {"unknown-1", "unknown-9"}
-            assert {"top-1", "top-2", "above-1", "above-2"} <= deleted | remaining
+            assert {e for e in remaining if e.startswith("solo-")} == {"solo-1", "solo-6"}
+            assert {"top-1", "legacy-b-1"} <= remaining
+            assert {"top-2", "above-1", "above-2"} <= deleted
             assert not any(e.startswith("kept-") for e in deleted)
         finally:
             await conn.close()
