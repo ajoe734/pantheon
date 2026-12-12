@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -220,8 +221,10 @@ class LoadRuntimeStateTests(unittest.TestCase):
     def test_refresh_authority_is_bounded_and_normalized(self):
         state = runtime_state.default_state()
         key = "delivery_health_refresh_authority"
-        expected = {"topology_fingerprint": "a" * 64,
-                    "human_ops_refresh_requested_at": "2026-12-12T18:15:26Z"}
+        expected = {
+            "topology_fingerprint": "a" * 64,
+            "human_ops_refresh_requested_at": "2026-12-12T18:15:26Z",
+        }
         state["supervisor"][key] = {**expected, "extra": {"untrusted": True}}
         normalized = runtime_state.normalize_v2_runtime_cache(state)
         self.assertEqual(normalized["supervisor"][key], expected)
@@ -254,8 +257,8 @@ class LoadRuntimeStateTests(unittest.TestCase):
                 if trigger == "request":
                     supervisor.request_delivery_health_refresh(state)
                     state = round_trip()
-                    self.assertTrue(state["supervisor"]["delivery_health_refresh_authority"]
-                                    ["human_ops_refresh_requested_at"])
+                    authority = state["supervisor"]["delivery_health_refresh_authority"]
+                    self.assertTrue(authority["human_ops_refresh_requested_at"])
                 elif trigger == "topology":
                     config["agents"]["other"] = {"provider": "other", "max_parallel": 1}
                     config["providers"]["other"] = {"delivery_mode": "claude_cli", "account": "shared"}
@@ -266,6 +269,59 @@ class LoadRuntimeStateTests(unittest.TestCase):
                 self.assertEqual(supervisor.authorized_delivery_health_refresh_targets(config, state), [])
                 self.assertFalse(supervisor.record_delivery_health_refresh_authority_consumed(config, state))
                 self.assertEqual(supervisor.idle_delivery_health_refresh_targets(config, state), [])
+
+    def test_shared_quota_waits_until_reset_then_recovers_through_scheduler(self):
+        config = self.config
+        accounts = {"claude": "shared", "alias": "shared", "claude2": "separate"}
+        config["agents"] = {key: {"provider": key, "max_parallel": 1} for key in accounts}
+        config["providers"] = {
+            key: {"delivery_mode": "claude_cli", "account": account}
+            for key, account in accounts.items()
+        }
+        state = runtime_state.default_state()
+        reset = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+        deadline = "2026-12-14T12:00:00Z"
+        denied = {
+            "source": "live", "ready": False, "status": "quota_reached",
+            "checked_at": "2026-12-12T18:15:26Z", "quota_reset_at": deadline,
+        }
+        supervisor.apply_delivery_health_observations(config, state, [
+            {"endpoint_id": "claude", "account_id": "shared", "probe": denied},
+            {"endpoint_id": "claude2", "account_id": "separate",
+             "probe": {**denied, "quota_reset_at": "2026-12-15T12:00:00Z"}},
+        ])
+        supervisor.record_delivery_health_refresh_authority_consumed(config, state)
+        runtime_state.save_runtime_state(config, state)
+        state = runtime_state.load_runtime_state(config)
+        separate = state["delivery_health"]["accounts"]["separate"].copy()
+        success = {"source": "live", "ready": True, "method": "claude_prompt", "checked_at": deadline}
+        with (
+            mock.patch.object(supervisor, "datetime", wraps=datetime) as clock,
+            mock.patch.object(supervisor.rewrite_provider_health, "_utc_now") as health_clock,
+            mock.patch.object(supervisor, "probe_provider_auth", return_value=success) as probe,
+        ):
+            clock.now.return_value = health_clock.return_value = reset - timedelta(seconds=1)
+            targets = supervisor.idle_delivery_health_refresh_targets(config, state)
+            targets += supervisor.authorized_delivery_health_refresh_targets(config, state)
+            self.assertEqual(targets, [])
+            supervisor.probe_demanded_delivery_health(config, targets, quiet=True, state=state)
+            probe.assert_not_called()
+
+            clock.now.return_value = health_clock.return_value = reset
+            active = {"tasks": [{"status": "todo", "owner": "Claude"}]}
+            due = supervisor.idle_delivery_health_refresh_targets(config, state, active)
+            self.assertEqual(due, [{"scope": "endpoint", "id": "claude"}])
+            observations = supervisor.probe_demanded_delivery_health(config, due, quiet=True, state=state)
+            probe.assert_called_once_with(config, "claude", force=True, check_capacity=True)
+            self.assertTrue(supervisor.apply_delivery_health_observations(config, state, observations))
+            runtime_state.save_runtime_state(config, state)
+            state = runtime_state.load_runtime_state(config)
+            self.assertEqual(supervisor.idle_delivery_health_refresh_targets(config, state, active), [])
+            health = state["delivery_health"]
+            self.assertEqual(health["accounts"]["shared"]["state"], "healthy")
+            self.assertNotIn("quota_reset_at", health["accounts"]["shared"])
+            self.assertEqual(health["accounts"]["separate"], separate)
+            self.assertNotIn("alias", health["endpoints"])
 
     def test_load_runtime_state_drops_suspended_worker_without_queue_event(self) -> None:
         self._write_json(
