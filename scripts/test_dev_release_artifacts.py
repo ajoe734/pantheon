@@ -573,7 +573,9 @@ STEADY_BFF = {"PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID": PROPOSER_ID,
               "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN": "",
               "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE": PROPOSER_TOKEN_FILE,
               "GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED": "true",
-              "PANTHEON_ASSISTANT_CONTROL_PASSPHRASE_HASH": DOLLAR_HASH}
+              "PANTHEON_ASSISTANT_CONTROL_PASSPHRASE_HASH": DOLLAR_HASH,
+              # Carried exactly: no interpolation, no trimming, no re-encoding.
+              "PANTHEON_LITERAL_PROBE": "pre ${NOT_SET} $$x = tail \u00fc  "}
 COMPOSE_BFF = {"PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID": "", "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN": "",
                "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE": "",
                "GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED": "false",
@@ -2471,6 +2473,248 @@ def test_real_compose_applies_the_whole_baseline_env_and_resets_every_key_the_ba
                 assert rendered[service]["restart"] == stack["services"][service]["restart"] == "unless-stopped"
             checked.add(service)
     assert {SCHEDULER, API, PAPER, ISSUER, *SEALED} <= checked
+
+
+# --- Whole container env: the private host file, its lifecycle and isolation ---------------------
+
+IDENTITY = {"run_id": "26001", "attempt": "1", "candidate_id": "c" * 64}
+OTHER_IDENTITY = {"run_id": "26002", "attempt": "1", "candidate_id": "d" * 64}
+
+
+def private_root(tmp_path, name="release-artifacts"):
+    root = tmp_path / name
+    root.mkdir(mode=0o700)
+    return root
+
+
+def test_env_file_is_one_private_fixed_path_file_replaced_whole(tmp_path):
+    root = private_root(tmp_path)
+    size = artifacts.write_restore_env(root, {"a": {"K": "1", "OLD": "x"}}, identity=IDENTITY)
+    path = root / artifacts.RESTORE_ENV_NAME
+    assert path.stat().st_size == size and stat.S_IMODE(path.stat().st_mode) == 0o600
+    # The next capture replaces the file whole (a dead runner's file is never merged or kept) ...
+    artifacts.write_restore_env(root, {"b": {"K": "2"}}, identity=OTHER_IDENTITY)
+    assert sorted(entry.name for entry in root.iterdir()) == [artifacts.RESTORE_ENV_NAME]   # cap of one file
+    assert artifacts.load_restore_env(root) == {"b": {"K": "2"}}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    # ... and never follows a link planted at the fixed path.
+    victim = tmp_path / "victim"
+    victim.write_text("untouched")
+    path.unlink()
+    path.symlink_to(victim)
+    artifacts.write_restore_env(root, {"b": {"K": "3"}}, identity=IDENTITY)
+    assert victim.read_text() == "untouched" and not path.is_symlink()
+    assert artifacts.load_restore_env(root) == {"b": {"K": "3"}}
+
+
+def test_env_file_budget_is_one_file_of_about_104kb_and_capped(tmp_path):
+    """AC7: hosted measurement 2026-12-10 was 58 containers / 103626 bytes of raw Config.Env."""
+    root = private_root(tmp_path)
+    env, remaining = {}, 103626
+    for index in range(58):
+        service = f"svc-{index:02d}"
+        env[service], share = {}, remaining // (58 - index)
+        for key_index in range(40):
+            value = "v" * max(0, share // 40 - len(f"KEY_{key_index:02d}=") - 1)
+            env[service][f"KEY_{key_index:02d}"] = value
+        remaining -= sum(len(k) + 1 + len(v) + 1 for k, v in env[service].items())
+    raw = sum(len(k) + 1 + len(v) + 1 for values in env.values() for k, v in values.items())
+    assert 100000 <= raw <= 106000
+    size = artifacts.write_restore_env(root, env, identity=IDENTITY)
+    assert raw < size < 1.3 * raw and size < artifacts.RESTORE_ENV_MAX_BYTES // 3   # ~125 KB, a quarter of the cap
+    assert len(list(root.iterdir())) == 1
+    too_big = {"svc": {"K": "x" * artifacts.RESTORE_ENV_MAX_BYTES}}
+    with pytest.raises(artifacts.ArtifactError, match="size cap"):
+        artifacts.write_restore_env(root, too_big, identity=IDENTITY)
+    assert artifacts.load_restore_env(root) == env      # a refused write leaves the previous file intact
+    assert sorted(entry.name for entry in root.iterdir()) == [artifacts.RESTORE_ENV_NAME]
+
+
+def test_env_file_values_round_trip_exactly(tmp_path):
+    root = private_root(tmp_path)
+    env = {"svc": {"EMPTY": "", "DOLLAR": DOLLAR_HASH, "TEMPLATE": "${X:-y} $$ $", "EQ": "a=b=c", "SPACE": " lead and trail ",
+                   "NEWLINE": "line1\nline2", "UNICODE": "\u00fc\u4e2d\U0001f600", "QUOTE": '"\'`\\'}}
+    artifacts.write_restore_env(root, env, identity=IDENTITY)
+    assert artifacts.load_restore_env(root) == env
+
+
+@pytest.mark.parametrize("fault", ["group_readable", "symlink", "other_schema", "bad_service", "bad_key", "stale", "future", "oversize", "missing"])
+def test_env_file_is_refused_when_unsafe_stale_or_malformed(tmp_path, fault):
+    root = private_root(tmp_path)
+    artifacts.write_restore_env(root, {"svc": {"K": "v"}}, identity=IDENTITY, now=1_000_000)
+    path = root / artifacts.RESTORE_ENV_NAME
+    now = 1_000_000 + 60
+    if fault == "group_readable":
+        path.chmod(0o640)
+    elif fault == "symlink":
+        real = tmp_path / "real"
+        real.write_bytes(path.read_bytes())
+        real.chmod(0o600)
+        path.unlink()
+        path.symlink_to(real)
+    elif fault in ("other_schema", "bad_service", "bad_key"):
+        document = json.loads(path.read_text())
+        if fault == "other_schema":
+            document["schema_version"] = "pantheon.dev-restore-env.v0"
+        elif fault == "bad_service":
+            document["services"] = {"Bad Service": {"K": "v"}}
+        else:
+            document["services"] = {"svc": {"BAD KEY": "v"}}
+        path.write_text(json.dumps(document))
+    elif fault == "stale":
+        now = 1_000_000 + artifacts.RESTORE_ENV_MAX_AGE_SECONDS + 1
+    elif fault == "future":
+        now = 1_000_000 - 3600
+    elif fault == "oversize":
+        path.write_bytes(b"{" + b" " * artifacts.RESTORE_ENV_MAX_BYTES + b"}")
+        path.chmod(0o600)
+    else:
+        path.unlink()
+    with pytest.raises(artifacts.ArtifactError) as caught:
+        artifacts.load_restore_env(root, now=now)
+    assert '"K"' not in str(caught.value) and "v1" not in str(caught.value)    # never the file content
+
+
+def test_env_file_exactly_at_the_age_limit_is_still_accepted(tmp_path):
+    root = private_root(tmp_path)
+    artifacts.write_restore_env(root, {"svc": {"K": "v"}}, identity=IDENTITY, now=1_000_000)
+    assert artifacts.load_restore_env(root, now=1_000_000 + artifacts.RESTORE_ENV_MAX_AGE_SECONDS) == {"svc": {"K": "v"}}
+
+
+def test_env_copy_never_outlives_the_issuer_token_lifetime():
+    """AC6: JWT principals the issuer mints are valid 24 h and refreshed hourly into files; a restore
+    never relies on an env copy older than that lifetime minus the refresh margin."""
+    from scripts import issue_dev_paper_principals as issuer
+    assert artifacts.RESTORE_ENV_MAX_AGE_SECONDS + 2 * issuer.REFRESH_SECONDS <= issuer.TTL_SECONDS
+    assert artifacts.RESTORE_ENV_MAX_AGE_SECONDS > 6 * 3600 + 3900   # the deploy job budget plus a compensation lease wait
+
+
+def test_cleanup_removes_only_this_runs_file_and_never_another_runs(tmp_path):
+    """AC5/isolation: one run's end-of-switch cleanup cannot remove another run's compensation access."""
+    root = private_root(tmp_path)
+    artifacts.write_restore_env(root, {"svc": {"K": "run-a"}}, identity=IDENTITY)
+    path = root / artifacts.RESTORE_ENV_NAME
+    before = path.read_bytes()
+    assert artifacts.remove_restore_env(root, OTHER_IDENTITY) == "foreign" and path.read_bytes() == before
+    for field in artifacts.RESTORE_IDENTITY_KEYS:       # every identity field must match, not just the run
+        assert artifacts.remove_restore_env(root, {**IDENTITY, field: "9" * 64 if field == "candidate_id" else "99"}) == "foreign"
+    assert path.read_bytes() == before
+    (root / ".restore-leftover").mkdir(mode=0o700)
+    (root / ".restore-leftover" / "images.json").write_text("override with secrets")
+    (root / ".restoreenv-tmp-leftover").write_text("partial")
+    assert artifacts.remove_restore_env(root, IDENTITY) == "removed"
+    assert sorted(entry.name for entry in root.iterdir()) == []   # file, override stage and temp file all gone
+    assert artifacts.remove_restore_env(root, IDENTITY) == "absent"
+    # A file this run cannot parse (another writer, a crash) is not its own to delete.
+    (root / artifacts.RESTORE_ENV_NAME).write_text("not json")
+    assert artifacts.remove_restore_env(root, IDENTITY) == "foreign" and (root / artifacts.RESTORE_ENV_NAME).exists()
+
+
+def test_cleanup_command_validates_identity_and_reports_only_a_status(tmp_path, monkeypatch, capsys):
+    root = private_root(tmp_path)
+    monkeypatch.setattr(artifacts, "RELEASE_ARTIFACT_ROOT", root)
+    artifacts.write_restore_env(root, {"svc": {"K": "secret-value"}}, identity=IDENTITY)
+    args = ["remove-restore-env", IDENTITY["run_id"], IDENTITY["attempt"], IDENTITY["candidate_id"]]
+    for bad in (["remove-restore-env"], ["other", *args[1:]], [*args[:3], "not-a-digest"], [*args[:1], "x", *args[2:]], [*args, "extra"]):
+        assert artifacts.main(bad) == 2
+    capsys.readouterr()
+    assert artifacts.main([*args[:3], OTHER_IDENTITY["candidate_id"]]) == 0
+    assert artifacts.main(args) == 0
+    assert artifacts.main(args) == 0
+    out = capsys.readouterr()
+    assert out.out.split() == ["foreign", "removed", "absent"] and "secret-value" not in out.out + out.err
+
+
+def test_cleanup_command_runs_from_stdin_as_the_workflow_pipes_it(tmp_path):
+    """The workflow pipes this very file into a remote ``python3 -``: it must run as __main__ there."""
+    result = subprocess.run([sys.executable, "-", "remove-restore-env", "1", "1", "e" * 64],
+                            input=Path(artifacts.__file__).read_text(), text=True, capture_output=True, timeout=30,
+                            cwd=tmp_path, env={**os.environ, "PYTHONSAFEPATH": "1"})
+    assert result.returncode == 0 and result.stdout.strip() in ("absent", "foreign"), result.stderr
+
+
+def test_restore_without_the_env_file_or_with_a_wrong_hash_fails_before_any_mutation(stack_case):
+    _, docker, _, _, stack, _, _ = stack_case
+    docker.mutate_to_candidate()
+    before = {s: dict(r) for s, r in docker.containers.items()}
+    mark = len(docker.calls)
+    for restore_env in (None, {}):
+        with pytest.raises(artifacts.ArtifactError):
+            restore_stack(stack_case, restore_env=restore_env)
+    # One service's captured env is not the env its baseline hash was taken from (another run's file).
+    wrong = copy.deepcopy(docker.captured_env)
+    wrong[BFF]["GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED"] = "false"
+    wrong["svc-09"]["SMUGGLED_SECRET_NAME"] = "value-that-must-not-be-reported"
+    with pytest.raises(artifacts.StackError) as caught:
+        restore_stack(stack_case, restore_env=wrong)
+    assert caught.value.services == (BFF, "svc-09")
+    assert "value-that-must-not-be-reported" not in str(caught.value) and "SMUGGLED" not in str(caught.value)
+    assert not docker.up_calls and {s: dict(r) for s, r in docker.containers.items()} == before
+    assert not [call for call in docker.calls[mark:] if call[0] in ("stop", "start", "tag", "compose")]
+
+
+@pytest.mark.parametrize("failure", ["success", "compose_cli_failure", "timeout", "guard_cancelled", "readback_mismatch"])
+def test_override_file_is_removed_after_success_failure_and_timeout(stack_case, failure):
+    """AC5: the override carries every value; it exists privately only while Compose reads it."""
+    root, docker, _, _, _, _, _ = stack_case
+    docker.mutate_to_candidate()
+    original = docker.call
+    seen = []
+
+    def call(*args, **kwargs):
+        if args[0] == "compose" and "up" in args:
+            override = Path([args[i + 1] for i, v in enumerate(args) if v == "-f"][-1])
+            seen.append((override, override.exists(), stat.S_IMODE(override.stat().st_mode)))
+            if failure == "compose_cli_failure":
+                raise artifacts.DockerOperationError("Docker artifact operation failed", args, 1, 300) from \
+                    subprocess.CalledProcessError(1, ["docker", *args], stderr="boom")
+            if failure == "timeout":
+                raise artifacts.DockerOperationError("Docker artifact operation timed out", args, 301, 300) from \
+                    subprocess.TimeoutExpired(["docker", *args], 300)
+            if failure == "guard_cancelled":
+                raise artifacts.ArtifactError("guard cancellation channel closed")
+        return original(*args, **kwargs)
+
+    docker.call = call
+    if failure == "readback_mismatch":
+        docker.stuck.add("source-ingest")
+    if failure == "success":
+        restore_stack(stack_case)
+    else:
+        with pytest.raises(artifacts.ArtifactError):
+            restore_stack(stack_case, readback_seconds=0)
+    assert seen and all(exists and mode == 0o600 for _, exists, mode in seen)
+    assert all(not path.exists() for path, _, _ in seen) and not list(root.glob(".restore-*"))
+
+
+def test_capture_detects_a_container_recreated_with_the_same_image_while_its_env_was_read(stack_case):
+    _, docker, lease, _, _, _, _ = stack_case
+    original = docker.call
+    state = {"swapped": False}
+
+    def call(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[0] == "inspect" and args[2] == artifacts.ENV_FORMAT and not state["swapped"]:
+            state["swapped"] = True
+            service, row = docker.by_cid(args[-1])
+            row["cid"] = "f" * 64          # same image, new container: the env that was read is stale
+        return result
+
+    docker.call = call
+    with pytest.raises(artifacts.StackError, match="container changed during stack capture"):
+        artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease, env_out={})
+
+
+def test_capture_never_prints_or_returns_environment_values(stack_case, capsys):
+    _, docker, lease, _, _, _, _ = stack_case
+    env_out = {}
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease, env_out=env_out)
+    out = capsys.readouterr()
+    sensitive = [DOLLAR_HASH, PROPOSER_ID, PROPOSER_TOKEN_FILE, STEADY_ADAPTER["PERSONA_TOOL_BROKER_TOKEN"],
+                 STEADY_BFF["PANTHEON_LITERAL_PROBE"]]
+    assert all(value in env_out[BFF].values() or value in env_out[ADAPTER].values() for value in sensitive)
+    assert not any(value in out.out + out.err + json.dumps(stack) for value in sensitive)
+    assert sorted(stack["services"][BFF]) == ["env_sha256", "has_healthcheck", "healthy_at_capture", "image_id", "state"]
 
 
 def test_restore_up_deadline_names_services_missing_from_the_rendered_config():

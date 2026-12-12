@@ -2274,6 +2274,34 @@ jobs:
           lease_token=""
           echo "complete_success=true" >> "${GITHUB_OUTPUT}"
 
+      - name: Remove the restore environment file when no switch job follows
+        id: restore_env_cleanup
+        if: ${{ always() && steps.artifact_baseline.outcome != 'skipped' && steps.lease_cleanup.outputs.complete_success != 'true' }}
+        # The file holds every container's whole environment (mode 0600, one fixed host path, never
+        # uploaded). It is removed only when its recorded identity is THIS run's capture, so one run can
+        # never delete another run's compensation access; a leftover from a dead runner is overwritten
+        # by the next capture. A cleanup failure is reported loudly but cannot change the release outcome.
+        continue-on-error: true
+        env:
+          DEV_DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEV_DEPLOY_SSH_PRIVATE_KEY }}
+          DEV_DEPLOY_SSH_KNOWN_HOSTS: ${{ vars.DEV_DEPLOY_SSH_KNOWN_HOSTS }}
+          RESTORE_ENV_CANDIDATE_ID: ${{ steps.release_admission.outputs.release_candidate_id }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          transport="${GITHUB_WORKSPACE}/.agora-gate-controller/scripts/dev_vm_ssh.sh"
+          library="${GITHUB_WORKSPACE}/.agora-gate-controller/scripts/dev_release_artifacts.py"
+          [[ -f "${transport}" && ! -L "${transport}" && -f "${library}" && ! -L "${library}" ]]
+          [[ "${RESTORE_ENV_CANDIDATE_ID}" =~ ^[0-9a-f]{64}$ ]]
+          "${transport}" prepare "${credentials_dir}" >/dev/null
+          if ! status="$("${transport}" exec \
+              "python3 - remove-restore-env ${GITHUB_RUN_ID} ${GITHUB_RUN_ATTEMPT} ${RESTORE_ENV_CANDIDATE_ID}" \
+              < "${library}")" || [[ ! "${status}" =~ ^(removed|absent|foreign)$ ]]; then
+            echo "::error::restore environment file could not be removed; it stays private (0600) until the next capture overwrites it" >&2
+            exit 1
+          fi
+          echo "restore environment file: ${status}"
+
       - name: Summarize dev deployment
         if: ${{ success() }}
         run: |
@@ -2681,6 +2709,34 @@ jobs:
           OPENCLAW_MODEL_CHAIN: ${{ vars.OPENCLAW_MODEL_CHAIN }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: bash .target/scripts/compensate_cross_repo_release.sh
+
+      - name: Remove the restore environment file at the end of the switch
+        id: restore_env_cleanup
+        if: ${{ always() }}
+        # The file holds every container's whole environment (mode 0600, one fixed host path, never
+        # uploaded). It is removed only when its recorded identity is THIS run's capture, so one run can
+        # never delete another run's compensation access; a leftover from a dead runner is overwritten
+        # by the next capture. A cleanup failure is reported loudly but cannot change the release outcome.
+        continue-on-error: true
+        env:
+          DEV_DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEV_DEPLOY_SSH_PRIVATE_KEY }}
+          DEV_DEPLOY_SSH_KNOWN_HOSTS: ${{ vars.DEV_DEPLOY_SSH_KNOWN_HOSTS }}
+          RESTORE_ENV_CANDIDATE_ID: ${{ needs.deploy-dev.outputs.release_candidate_id }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          transport="${GITHUB_WORKSPACE}/.target/scripts/dev_vm_ssh.sh"
+          library="${GITHUB_WORKSPACE}/.target/scripts/dev_release_artifacts.py"
+          [[ -f "${transport}" && ! -L "${transport}" && -f "${library}" && ! -L "${library}" ]]
+          [[ "${RESTORE_ENV_CANDIDATE_ID}" =~ ^[0-9a-f]{64}$ ]]
+          "${transport}" prepare "${credentials_dir}" >/dev/null
+          if ! status="$("${transport}" exec \
+              "python3 - remove-restore-env ${GITHUB_RUN_ID} ${GITHUB_RUN_ATTEMPT} ${RESTORE_ENV_CANDIDATE_ID}" \
+              < "${library}")" || [[ ! "${status}" =~ ^(removed|absent|foreign)$ ]]; then
+            echo "::error::restore environment file could not be removed; it stays private (0600) until the next capture overwrites it" >&2
+            exit 1
+          fi
+          echo "restore environment file: ${status}"
 
       - name: Checkout exact FE revision for original read-only QA CLI
         id: original_qa_frontend

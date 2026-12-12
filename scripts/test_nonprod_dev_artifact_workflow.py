@@ -688,39 +688,18 @@ def test_deploy_nonprod_vm_forwards_and_validates_previous_fe_manifest_backend_s
     assert ok.returncode == 0, ok.stderr
 
 
-def test_restore_reloads_non_jwt_runtime_env_only_for_restore_operations():
+def test_restore_has_one_env_path_and_no_interim_broker_env_helper():
+    """AC4: replaces the two tests of ``prepare_dev_restore_runtime_env`` (a host-file broker env reload
+    sourced into the shell before restore). The restore now applies the captured whole container env
+    from the private host file inside the pinned driver, so the shell must neither source an env
+    helper nor call the issuer in any mode before the driver runs; the broker/P2 values themselves
+    are proven by the whole-stack restore tests."""
     script = (ROOT / "scripts/deploy_nonprod_vm.sh").read_text()
-    start = script.index("prepare_dev_restore_runtime_env() {")
-    helper = script[start:script.index("run_dev_artifact_driver() {", start)]
-    assert "--output-runtime-env" in helper
-    assert "--output-env" not in helper.replace("--output-runtime-env", "")
-    assert 'rm -f -- "${env_file}"' in helper and "mktemp -d" in helper
+    assert "prepare_dev_restore_runtime_env" not in script and "--output-runtime-env" not in script
     driver = script[script.index("run_dev_artifact_driver() {"):]
     driver = driver[:driver.index("\nvalidate_dev_candidate_override()")]
-    guard = '[[ "${operation}" == restore || "${operation}" == restore-final ]]'
-    assert guard in driver
-    assert driver.index(guard) < driver.index('with_dev_bff_runtime_env "${runtime_sha}" false')
-    assert driver.count("prepare_dev_restore_runtime_env") == 1
-
-
-def test_prepare_runtime_env_exports_broker_and_cleans_up(tmp_path):
-    secrets = tmp_path / "s"
-    secrets.mkdir(mode=0o700)
-    token = secrets / "broker.token"
-    token.write_text("t" * 40)
-    token.chmod(0o600)
-    script = (ROOT / "scripts/deploy_nonprod_vm.sh").read_text()
-    start = script.index("prepare_dev_restore_runtime_env() {")
-    helper = script[start:script.index("run_dev_artifact_driver() {", start)]
-    tmp = tmp_path / "tmp"
-    tmp.mkdir()
-    code = f'info() {{ :; }}\n{helper}\nprepare_dev_restore_runtime_env\nprintf "%s|%s" "$PERSONA_TOOL_BROKER_ENABLED" "$PERSONA_TOOL_BROKER_TOKEN"\n'
-    result = subprocess.run(
-        ["bash", "-c", code], capture_output=True, text=True, timeout=30,
-        env={**os.environ, "PANTHEON_DEPLOY_ENV": "dev", "PANTHEON_REMOTE_DIR": str(ROOT),
-             "PANTHEON_SECRETS_DIR": str(secrets),
-             "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(token), "TMPDIR": str(tmp)},
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "true|" + "t" * 40
-    assert list(tmp.iterdir()) == []
+    assert "issue_dev_paper_principals" not in driver and "source " not in driver.replace("# ", "")
+    assert driver.index('with_dev_bff_runtime_env "${runtime_sha}" false') > driver.index("artifact_scope=")
+    # The driver, not the shell, owns the env file: it is read only by the whole-stack restore.
+    source = (ROOT / "scripts/dev_release_artifact_driver.py").read_text()
+    assert source.count("load_restore_env(ROOT)") == 1 and 'if scope == "stack" else None' in source
