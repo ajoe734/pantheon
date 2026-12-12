@@ -251,7 +251,7 @@ instance.register({{
   registerTool(f) {{ factory = f; }},
   on(name, handler) {{ hooks[name] = handler; }},
 }});
-assert.ok(hooks.llm_input && hooks.before_tool_call && hooks.subagent_spawned && hooks.subagent_ended);
+assert.ok(hooks.llm_input && hooks.after_tool_call && hooks.before_tool_call && hooks.subagent_spawned && hooks.subagent_ended);
 
 const dailyCtx = {{ agentId: pid, sessionKey: `agent:${{pid}}:openresponses-user:daily-int-1`, runId: "gw-daily-1" }};
 const panelCtx = {{ agentId: pid, sessionKey: `agent:${{pid}}:openresponses-user:panel-int-1`, runId: "gw-panel-1" }};
@@ -333,31 +333,43 @@ const consultBlocked = await hooks.before_tool_call({{
 assert.equal(consultBlocked?.block, true);
 assert.match(consultBlocked.blockReason, /not_a_persona_agent/);
 
-// C. Full native child lifecycle: sessions_spawn -> subagent_spawned -> child readonly call -> subagent_ended -> replay
-assert.equal(await hooks.before_tool_call({{
+// C. Full native child lifecycle: sessions_spawn -> echoed per-call label in subagent_spawned + idempotent after_tool_call -> child readonly call -> subagent_ended -> replay
+const spMainRes = await hooks.before_tool_call({{
   toolName: "sessions_spawn",
   params: {{
     agentId: childId,
     caseRef: "case:rt-int-77",
     ticketId: "rt-int-77",
+    label: "breadth-check",
     task: "Verify 20-day breadth baseline",
     allowedTools: ["persona_capability_snapshot", "tool_call"],
     maxCalls: 3,
     deadlineSeconds: 180,
   }},
   toolCallId: "tc-spawn-int-1",
-}}, dailyCtx), undefined);
+}}, dailyCtx);
+assert.equal(spMainRes?.block, undefined);
+assert.match(String(spMainRes?.params?.label ?? ""), /^breadth-check \\[pantheon_spawn:ptsp-[0-9a-f]{{16}}\\]$/);
 
 const realChildRunId = "subrun-int-real-77";
 const realChildSk = `agent:${{childId}}:subagent:uuid-int-77`;
 await hooks.subagent_spawned(
-  {{ runId: realChildRunId, childSessionKey: realChildSk, agentId: childId, mode: "run", label: "breadth-check" }},
+  {{ runId: realChildRunId, childSessionKey: realChildSk, agentId: childId, mode: "run", label: spMainRes.params.label }},
   {{ runId: realChildRunId, childSessionKey: realChildSk, requesterSessionKey: dailyCtx.sessionKey }},
 );
-// Duplicate subagent_spawned replay is idempotent
+// Duplicate subagent_spawned replay + subsequent after_tool_call(status=accepted) are idempotent
 await hooks.subagent_spawned(
-  {{ runId: realChildRunId, childSessionKey: realChildSk, agentId: childId, mode: "run", label: "breadth-check" }},
+  {{ runId: realChildRunId, childSessionKey: realChildSk, agentId: childId, mode: "run", label: spMainRes.params.label }},
   {{ runId: realChildRunId, childSessionKey: realChildSk, requesterSessionKey: dailyCtx.sessionKey }},
+);
+await hooks.after_tool_call(
+  {{
+    toolName: "sessions_spawn",
+    params: spMainRes.params,
+    toolCallId: "tc-spawn-int-1",
+    result: {{ details: {{ status: "accepted", runId: realChildRunId, childSessionKey: realChildSk, mode: "run" }} }},
+  }},
+  {{ agentId: pid, sessionKey: dailyCtx.sessionKey, runId: dailyCtx.runId, toolCallId: "tc-spawn-int-1" }},
 );
 
 // Child executes allowed readonly catalog tool_call, while read / tool_search / nested spawn are blocked
@@ -537,6 +549,7 @@ console.log(JSON.stringify({{ ok: true, realChildRunId, realChildSk }}));
                 "child_session_key": f"agent:{child_id}:subagent:uuid-quar-2",
                 "requester_session_key": f"agent:{pid}:openresponses-user:daily-int-1",
                 "child_agent_id": child_id,
+                "label": sp2_body["spawn_label"],
             },
         )
         assert st_corr2 == 200
@@ -561,6 +574,184 @@ console.log(JSON.stringify({{ ok: true, realChildRunId, realChildSk }}));
         )
         assert st_rq == 200 and rq_body["delegations"]["completed_once"] == []
         assert len(rq_body["delegations"]["quarantined"]) == 1
+
+        # 7. Compiled plugin + real adapter regression for AC3:
+        #    (a) failed spawn A (after_tool_call error) releases concurrency slot;
+        #    (b) failed spawn U (no subagent_spawned, no after_tool_call) + spawn V: label-less subagent_spawned fails closed (never attaches to U),
+        #        while V's after_tool_call binds strictly to V;
+        #    (c) two concurrent sibling spawns X and Y with REVERSED subagent_spawned order (Y before X) attach strictly to their own cases.
+        owner_control["kill_switch_active"] = False
+        st_daily2, _ = _http_json(
+            "POST",
+            f"{base_url}/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_headers,
+            payload={
+                "persona_id": pid,
+                "purpose": "daily_cycle",
+                "session_user": "daily-int-order-2",
+                "tenant_id": "tenant-dev",
+                "snapshot_id": "snap-r1-int-1",
+            },
+        )
+        assert st_daily2 == 201
+        driver_order_js = tmp_path / "drive_plugin_order.mjs"
+        driver_order_js.write_text(
+            f"""
+import assert from "node:assert/strict";
+import {{ createPlugin, PLUGIN_ID, TOOL_SPECS }} from {json.dumps(str(plugin_entry))};
+
+const brokerUrl = {json.dumps(f"{base_url}/internal/persona-tools/v1")};
+const brokerToken = {json.dumps(broker_token)};
+const pid = {json.dumps(pid)};
+const childId = {json.dumps(child_id)};
+
+const instance = createPlugin({{ env: {{}} }});
+const hooks = {{}};
+instance.register({{
+  id: PLUGIN_ID,
+  version: "1.0.0",
+  pluginConfig: {{ brokerUrl, brokerToken }},
+  registerTool() {{}},
+  on(name, handler) {{ hooks[name] = handler; }},
+}});
+
+const ctx = {{ agentId: pid, sessionKey: `agent:${{pid}}:openresponses-user:daily-int-order-2`, runId: "gw-daily-order-2" }};
+await hooks.llm_input({{
+  runId: ctx.runId,
+  tools: TOOL_SPECS.map((s) => ({{ name: s.name, description: s.description, parameters: s.parameters }})),
+}}, ctx);
+
+// (a) Failed spawn F released by after_tool_call error frees its concurrency slot.
+const spF = await hooks.before_tool_call({{
+  toolName: "sessions_spawn",
+  params: {{ agentId: childId, caseRef: "case:failed-released", ticketId: "rt-failed-rel", label: "fail-rel" }},
+  toolCallId: "tc-ord-fail-rel",
+}}, ctx);
+assert.equal(spF?.block, undefined);
+await hooks.after_tool_call(
+  {{
+    toolName: "sessions_spawn",
+    params: spF.params,
+    toolCallId: "tc-ord-fail-rel",
+    result: {{ details: {{ status: "error", error: "model timeout during spawn" }} }},
+  }},
+  {{ agentId: pid, sessionKey: ctx.sessionKey, runId: ctx.runId, toolCallId: "tc-ord-fail-rel" }},
+);
+
+// (b) Two concurrent spawns X and Y (proving F's slot was released under cap-2!) with REVERSED subagent_spawned order (Y before X).
+const spX = await hooks.before_tool_call({{
+  toolName: "sessions_spawn",
+  params: {{ agentId: childId, caseRef: "case:conc-X", ticketId: "rt-conc-X", label: "slice-X" }},
+  toolCallId: "tc-ord-X",
+}}, ctx);
+const spY = await hooks.before_tool_call({{
+  toolName: "sessions_spawn",
+  params: {{ agentId: childId, caseRef: "case:conc-Y", ticketId: "rt-conc-Y", label: "slice-Y" }},
+  toolCallId: "tc-ord-Y",
+}}, ctx);
+assert.equal(spX?.block, undefined);
+assert.equal(spY?.block, undefined);
+
+const runY = "subrun-ord-Y";
+const skY = `agent:${{childId}}:subagent:uuid-ord-Y`;
+const runX = "subrun-ord-X";
+const skX = `agent:${{childId}}:subagent:uuid-ord-X`;
+
+// Y arrives FIRST, then X arrives SECOND.
+await hooks.subagent_spawned(
+  {{ runId: runY, childSessionKey: skY, agentId: childId, mode: "run", label: spY.params.label }},
+  {{ runId: runY, childSessionKey: skY, requesterSessionKey: ctx.sessionKey }},
+);
+await hooks.subagent_spawned(
+  {{ runId: runX, childSessionKey: skX, agentId: childId, mode: "run", label: spX.params.label }},
+  {{ runId: runX, childSessionKey: skX, requesterSessionKey: ctx.sessionKey }},
+);
+await hooks.subagent_ended(
+  {{ targetSessionKey: skY, runId: runY, outcome: "ok", reason: "subagent-complete" }},
+  {{ runId: runY, childSessionKey: skY, requesterSessionKey: ctx.sessionKey }},
+);
+await hooks.subagent_ended(
+  {{ targetSessionKey: skX, runId: runX, outcome: "ok", reason: "subagent-complete" }},
+  {{ runId: runX, childSessionKey: skX, requesterSessionKey: ctx.sessionKey }},
+);
+
+// (c) Failed spawn U (no subagent_spawned AND no after_tool_call) followed by spawn V:
+//     label-less subagent_spawned for V MUST fail closed (never cross-attribute to U),
+//     and V's after_tool_call binds strictly to V!
+const spU = await hooks.before_tool_call({{
+  toolName: "sessions_spawn",
+  params: {{ agentId: childId, caseRef: "case:failed-unreleased-U", ticketId: "rt-failed-U" }},
+  toolCallId: "tc-ord-U",
+}}, ctx);
+const spV = await hooks.before_tool_call({{
+  toolName: "sessions_spawn",
+  params: {{ agentId: childId, caseRef: "case:ok-after-U-V", ticketId: "rt-ok-V" }},
+  toolCallId: "tc-ord-V",
+}}, ctx);
+assert.equal(spU?.block, undefined);
+assert.equal(spV?.block, undefined);
+
+const runV = "subrun-ord-V";
+const skV = `agent:${{childId}}:subagent:uuid-ord-V`;
+// Label-less subagent_spawned -> refused (409 ambiguous), touches neither U nor V!
+await hooks.subagent_spawned(
+  {{ runId: runV, childSessionKey: skV, agentId: childId, mode: "run" }},
+  {{ runId: runV, childSessionKey: skV, requesterSessionKey: ctx.sessionKey }},
+);
+// after_tool_call for V carries exact toolCallId + result runId/childSessionKey -> binds ONLY V!
+await hooks.after_tool_call(
+  {{
+    toolName: "sessions_spawn",
+    params: spV.params,
+    toolCallId: "tc-ord-V",
+    result: {{ details: {{ status: "accepted", runId: runV, childSessionKey: skV, mode: "run" }} }},
+  }},
+  {{ agentId: pid, sessionKey: ctx.sessionKey, runId: ctx.runId, toolCallId: "tc-ord-V" }},
+);
+await hooks.subagent_ended(
+  {{ targetSessionKey: skV, runId: runV, outcome: "ok", reason: "subagent-complete" }},
+  {{ runId: runV, childSessionKey: skV, requesterSessionKey: ctx.sessionKey }},
+);
+console.log(JSON.stringify({{ ok: true }}));
+""",
+            encoding="utf-8",
+        )
+        proc_ord = subprocess.run(
+            ["node", str(driver_order_js)],
+            cwd=PLUGIN_DIR,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_ord.returncode == 0, f"node order driver failed:\nSTDOUT:\n{proc_ord.stdout}\nSTDERR:\n{proc_ord.stderr}"
+
+        def _recover(case_ref_val: str) -> Dict[str, Any]:
+            q = urllib.parse.urlencode({"tenant_id": "tenant-dev", "persona_id": pid, "case_ref": case_ref_val})
+            code, body = _http_json(
+                "GET", f"{base_url}/api/openclaw-adapter/agents/persona-tools/delegations/recover?{q}", headers=svc_headers
+            )
+            assert code == 200, body
+            return body["delegations"]
+
+        rec_f = _recover("case:failed-released")
+        assert rec_f["pending"] == [] and rec_f["completed_once"] == [] and len(rec_f["failed"]) == 1
+
+        rec_x = _recover("case:conc-X")
+        rec_y = _recover("case:conc-Y")
+        assert rec_x["pending"] == [] and len(rec_x["completed_once"]) == 1
+        assert rec_x["completed_once"][0]["child_run_id"] == "subrun-ord-X"
+        assert rec_x["completed_once"][0]["ticket_id"] == "rt-conc-X"
+        assert rec_y["pending"] == [] and len(rec_y["completed_once"]) == 1
+        assert rec_y["completed_once"][0]["child_run_id"] == "subrun-ord-Y"
+        assert rec_y["completed_once"][0]["ticket_id"] == "rt-conc-Y"
+
+        rec_u = _recover("case:failed-unreleased-U")
+        rec_v = _recover("case:ok-after-U-V")
+        assert rec_u["completed_once"] == [] and len(rec_u["pending"]) == 1
+        assert rec_v["pending"] == [] and len(rec_v["completed_once"]) == 1
+        assert rec_v["completed_once"][0]["child_run_id"] == "subrun-ord-V"
+        assert rec_v["completed_once"][0]["ticket_id"] == "rt-ok-V"
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)

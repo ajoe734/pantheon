@@ -29,7 +29,9 @@
     "verified_files": [
       "/app/dist/tool-search-sbSPbli5.js:481-520,1174-1221,1650-1673 (classifyTool, makeCatalogId `${source}:${sourceName}:${tool.name}`, readId `id ?? toolId ?? name`, readCallArgs `args ?? input ?? {}`)",
       "/app/dist/agent-bundle-mcp-names-B9PLR-i_.js (TOOL_NAME_MAX_PREFIX=30 safe prefix `<serverName>__<toolName>`)",
-      "/app/dist/openclaw-tools-CIBcX9Ku.js:11619-11639 (subagent_spawned void hook event `{runId, childSessionKey, agentId, label, mode, requester, threadRequested}` and ctx `{runId, childSessionKey, requesterSessionKey}`)",
+      "/app/dist/openclaw-tools-CIBcX9Ku.js:11619-11639 (subagent_spawned void hook event `{runId, childSessionKey, agentId, label, mode, requester, threadRequested}` and ctx `{runId, childSessionKey, requesterSessionKey}`; `spawnSubagentDirect` echoes `params.label` verbatim into `subagent_spawned.event.label` and returns `jsonResult({status:'accepted', childSessionKey, runId, mode, ...})` or `{status:'error', error})`",
+      "/app/dist/agent-tools.before-tool-call-84fX7TrL.js (mergeParamsWithApprovalOverrides merges `before_tool_call` returned `params` into `sessions_spawn` execution args)",
+      "/app/dist/hook-helpers-CjNtiCqD.js & /app/dist/selection-8ixiqbew.js (after_tool_call void hook event `{toolName, params, runId, toolCallId, result, error, durationMs}` and ctx `{toolName, agentId, sessionKey, sessionId, runId, toolCallId}`)",
       "/app/dist/subagent-registry-C0ZFLPm8.js:306-345,2769-2790 (subagent_ended void hook event `{targetSessionKey, targetKind, reason, runId, endedAt, outcome, error}` and ctx `{runId, childSessionKey, requesterSessionKey}`)"
     ]
   },
@@ -39,22 +41,22 @@
       "summary": [
         "Added fail-closed native OpenClaw 2026.7.1 tool_call target resolution (_parse_single_tool_call_target, _resolve_tool_call_target) supporting id/toolId/name and legacy name/tool/tool_name/capability_id plus strict authorized catalog namespaces (openclaw:core:read, openclaw:pantheon-persona-tools:<tool>, mcp:bundle-mcp:<serverPrefix>__<tool>, mcp:<serverId>:<tool>), refusing malformed syntax, conflicting multi-key targets (ambiguous_tool_call_target), unauthorized source/plugin/server namespace collisions (unauthorized_tool_namespace), and disallowed targets.",
         "Added fail-closed native payload extraction and identity/mutation inspection (_extract_tool_call_nested_args, _reject_forged_nested_tool_call_identities) applying identical forged-owner, mutation, deferred/stub worker, _meta smuggling, and conflicting-payload (conflicting_tool_call_arguments) enforcement across args, input, and legacy arguments.",
-        "Updated sessions_spawn reservation to persist requester_session_key, reservation_id, spawn_tool_call_id, child_session_key, spawn_correlated, and untrusted_child_output=true in the existing SQLite child_delegations store.",
-        "Added correlate_native_child_spawn and correlate_native_child_end backed by atomic in-place _Store correlation helpers (zero extra delegation rows), binding real OpenClaw runId/childSessionKey/requesterSessionKey, registering bounded research_child runs enforcing parent-child intersection (allowed_tools, max_calls, deadline_seconds, depth cap), delegating end returns into existing record_child_announce (with live parent grant/revocation/kill-switch quarantine, once-only dedup, untrusted_child_output=true, can_close_research_work=false), and surfacing quarantined records cleanly in recover_case_delegations and extract_receipt_measurements without delivering them to completed_once."
+        "Updated sessions_spawn reservation to persist requester_session_key, reservation_id, spawn_tool_call_id, broker-issued per-call spawn_correlation_token and spawn_label (stripping any forged marker), child_session_key, spawn_correlated, and untrusted_child_output=true in the existing SQLite child_delegations store.",
+        "Added correlate_native_child_spawn, release_failed_child_spawn, and correlate_native_child_end backed by atomic in-place _Store correlation helpers (zero extra delegation rows), binding real OpenClaw runId/childSessionKey/requesterSessionKey strictly by per-call spawn_tool_call_id or spawn_correlation_token (never queue order; failing closed with 409 child_delegation_ambiguous on >1 indistinguishable candidate and 403 child_delegation_correlation_required when per-call identity is omitted), releasing errored spawn reservations via _child_spawn_failed to immediately free concurrency slots, registering bounded research_child runs enforcing parent-child intersection (allowed_tools, max_calls, deadline_seconds, depth cap), delegating end returns into existing record_child_announce (with live parent grant/revocation/kill-switch quarantine, once-only dedup, untrusted_child_output=true, can_close_research_work=false), and surfacing failed/quarantined records cleanly in recover_case_delegations and extract_receipt_measurements without delivering them to pending or completed_once."
       ]
     },
     "adapter_http": {
       "file": "services/openclaw-gateway-adapter/main.py",
       "summary": [
-        "Extended existing authenticated POST /internal/persona-tools/v1/child-announce (PersonaChildAnnounceRequest with extra=forbid) to handle closed event_type union ('announce' | 'subagent_spawned' | 'subagent_ended') while preserving legacy announce compatibility and Bearer token authentication.",
+        "Extended existing authenticated POST /internal/persona-tools/v1/child-announce (PersonaChildAnnounceRequest with extra=forbid) to handle closed event_type union ('announce' | 'subagent_spawned' | 'subagent_ended' | 'spawn_failed') plus spawn_correlation_token while preserving legacy announce compatibility and Bearer token authentication.",
         "Hardened GET /api/openclaw-adapter/agents/persona-tools/delegations/recover to fail closed (422) when tenant_id, persona_id, or case_ref is blank."
       ]
     },
     "plugin": {
       "file": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
       "summary": [
-        "Registered production subagent_spawned and subagent_ended void hooks (before before_tool_call to preserve legacy single-hook test double ordering) that post authenticated correlation events to existing /internal/persona-tools/v1/child-announce without inventing new credentials, SDK imports, or dispatchers.",
-        "Added bounded in-process pendingPersonaSpawns hint correlation from before_tool_call(sessions_spawn) while remaining resilient across plugin re-registration and cold gateway restarts via durable SQLite broker correlation.",
+        "Registered production after_tool_call, subagent_spawned, and subagent_ended void hooks (before before_tool_call to preserve legacy single-hook test double ordering) that post authenticated per-call correlation and spawn_failed release events to existing /internal/persona-tools/v1/child-announce without inventing new credentials, SDK imports, or dispatchers.",
+        "Replaced FIFO spawn queuing with strict per-call identity correlation: before_tool_call(sessions_spawn) stamps broker-issued spawn_label (`[pantheon_spawn:<token>]`) into merged params so subagent_spawned echoes exact per-call identity across sibling concurrency and cold restarts, while after_tool_call(sessions_spawn) binds exact toolCallId + result runId/childSessionKey idempotently on accepted spawns and releases reservations via event_type=spawn_failed on errored spawns.",
         "Added OpenClaw 2026.7.1 30-char sanitized MCP server prefixes to GOVERNED_MCP_SERVER_PREFIXES and added new single-tool refusal codes to SINGLE_TOOL_DENIAL_REASONS so single bad tool_call invocations never poison warm Persona sessions."
       ]
     },
@@ -76,13 +78,13 @@
     "cadence": "Event-driven on Persona daily_cycle turns only (3-10 runs/day, <=2 concurrent research children/run, <=24 child_delegations events/day at hosted scale).",
     "measured_local_lifecycle_bytes": {
       "child_delegations_rows_per_complete_child": 2,
-      "child_delegation_row_payload_bytes_after_in_place_correlation": 1242,
-      "child_announce_row_payload_bytes": 637,
-      "total_child_delegations_payload_bytes_per_lifecycle": 1879,
+      "child_delegation_row_payload_bytes_after_in_place_correlation": 1427,
+      "child_announce_row_payload_bytes": 655,
+      "total_child_delegations_payload_bytes_per_lifecycle": 2082,
       "duplicate_replay_extra_rows": 0,
       "sqlite_file_bytes_single_lifecycle_db": 45056
     },
-    "estimated_growth_per_day_hosted_scale": "<= ~22.5 KB/day typical (at <=12 complete child lifecycles / <=24 events/day), within registered <=48 KB/day ceiling before 7-day TTL pruning.",
+    "estimated_growth_per_day_hosted_scale": "<= ~25.0 KB/day typical (at <=12 complete child lifecycles / <=24 events/day), within registered <=48 KB/day ceiling before 7-day TTL pruning.",
     "caps": {
       "child_delegations": "MAX_CHILD_DELEGATION_EVENTS = 2000; CHILD_DELEGATION_TTL_SECONDS = 604800 (7 days)",
       "runs": "MAX_RUNS = 500; run_ttl_seconds = 3600 (child runs further capped by intersection.deadline_seconds <= 300s)",
@@ -97,12 +99,12 @@
       {
         "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test",
         "exit_code": 0,
-        "result": "41 passed, 0 failed, 0 skipped (including R1-20261212 native tool_call scoped refusal, 30-char MCP prefix, and subagent_spawned/subagent_ended hook correlation tests)"
+        "result": "41 passed, 0 failed, 0 skipped (including R1-20261212 native tool_call scoped refusal, 30-char MCP prefix, per-call label/after_tool_call spawn correlation, failed-spawn release, and reversed-order concurrent spawn tests)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/tests/test_persona_tool_r1_native_call_and_child_return.py",
         "exit_code": 0,
-        "result": "72 passed, 4 skipped, 0 failed (includes compiled production dist/src/index.js + real FastAPI/uvicorn main.py HTTP replay test)"
+        "result": "73 passed, 4 skipped, 0 failed (includes failed-spawn release + concurrency slot freeing, fail-closed ambiguity/missing-token checks, cold-restart reversed concurrent spawn order, and compiled production dist/src/index.js + real FastAPI/uvicorn main.py HTTP replay test)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py",

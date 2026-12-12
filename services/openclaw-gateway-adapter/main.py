@@ -2814,20 +2814,21 @@ def read_persona_tool_run(run_ref: str) -> JSONResponse:
 class PersonaChildAnnounceRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
-    event_type: Literal["announce", "subagent_spawned", "subagent_ended"] = "announce"
+    event_type: Literal["announce", "subagent_spawned", "subagent_ended", "spawn_failed"] = "announce"
     parent_run_ref: str = Field(default="", max_length=160)
-    child_run_id: str = Field(min_length=1, max_length=160)
+    child_run_id: str = Field(default="", max_length=160)
     result_id: str = Field(default="", max_length=160)
     case_ref: str = Field(default="", max_length=240)
     artifact_id: str = Field(default="", max_length=200)
     checksum: str = Field(default="", max_length=128)
     status: str = Field(default="completed", max_length=40)
     late: bool = False
-    # Native OpenClaw 2026.7.1 subagent_spawned / subagent_ended correlation fields
+    # Native OpenClaw 2026.7.1 subagent_spawned / subagent_ended / after_tool_call correlation fields
     child_session_key: str = Field(default="", max_length=400)
     requester_session_key: str = Field(default="", max_length=400)
     child_agent_id: str = Field(default="", max_length=160)
     spawn_tool_call_id: str = Field(default="", max_length=160)
+    spawn_correlation_token: str = Field(default="", max_length=128)
     ticket_id: str = Field(default="", max_length=160)
     mode: str = Field(default="", max_length=40)
     label: str = Field(default="", max_length=200)
@@ -2842,10 +2843,27 @@ async def persona_tool_child_announce(
     req: PersonaChildAnnounceRequest,
     authorization: Optional[str] = Header(default=None),
 ) -> JSONResponse:
-    """Native child spawn/end correlation and announce callback across 1h run TTL."""
+    """Native child spawn/end/fail correlation and announce callback across 1h run TTL."""
     if not _PERSONA_TOOL_BROKER._authenticated(authorization):
         return JSONResponse(status_code=401, content={"error": "unauthorized", "reason": "invalid_broker_token"})
     try:
+        if req.event_type == "spawn_failed":
+            released = await run_in_threadpool(
+                _PERSONA_TOOL_BROKER.release_failed_child_spawn,
+                requester_session_key=req.requester_session_key,
+                child_agent_id=req.child_agent_id,
+                spawn_tool_call_id=req.spawn_tool_call_id,
+                spawn_correlation_token=req.spawn_correlation_token,
+                parent_run_ref=req.parent_run_ref,
+                label=req.label,
+                error=req.error,
+            )
+            return JSONResponse(status_code=200, content={"status": "ok", "delegation": released})
+        if not req.child_run_id.strip():
+            return JSONResponse(
+                status_code=422,
+                content={"error": "refused", "reason": "invalid_parameters", "message": "child_run_id is required"},
+            )
         if req.event_type == "subagent_spawned":
             delegation = await run_in_threadpool(
                 _PERSONA_TOOL_BROKER.correlate_native_child_spawn,
@@ -2854,6 +2872,7 @@ async def persona_tool_child_announce(
                 requester_session_key=req.requester_session_key,
                 child_agent_id=req.child_agent_id,
                 spawn_tool_call_id=req.spawn_tool_call_id,
+                spawn_correlation_token=req.spawn_correlation_token,
                 parent_run_ref=req.parent_run_ref,
                 mode=req.mode,
                 label=req.label,

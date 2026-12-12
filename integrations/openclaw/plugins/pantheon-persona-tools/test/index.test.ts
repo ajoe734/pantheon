@@ -66,6 +66,7 @@ function harness(opts: {
   const instance = createPlugin({ fetchImpl: fetchImpl as any, env: {}, ...(opts.now ? { now: opts.now } : {}) });
   let hook: Handler | undefined;
   let llmInputHook: Handler | undefined;
+  let afterToolCallHook: Handler | undefined;
   let subagentSpawnedHook: Handler | undefined;
   let subagentEndedHook: Handler | undefined;
   let factory: ((ctx: any) => any) | undefined;
@@ -74,6 +75,7 @@ function harness(opts: {
     target: {
       hook?: Handler;
       llmInputHook?: Handler;
+      afterToolCallHook?: Handler;
       subagentSpawnedHook?: Handler;
       subagentEndedHook?: Handler;
       factory?: (ctx: any) => any;
@@ -96,6 +98,8 @@ function harness(opts: {
       on(name: string, handler: Handler) {
         if (name === "llm_input") {
           target.llmInputHook = handler;
+        } else if (name === "after_tool_call") {
+          target.afterToolCallHook = handler;
         } else if (name === "subagent_spawned") {
           target.subagentSpawnedHook = handler;
         } else if (name === "subagent_ended") {
@@ -108,6 +112,7 @@ function harness(opts: {
   const first: {
     hook?: Handler;
     llmInputHook?: Handler;
+    afterToolCallHook?: Handler;
     subagentSpawnedHook?: Handler;
     subagentEndedHook?: Handler;
     factory?: (ctx: any) => any;
@@ -116,6 +121,7 @@ function harness(opts: {
   registerOn(first);
   hook = first.hook;
   llmInputHook = first.llmInputHook;
+  afterToolCallHook = first.afterToolCallHook;
   subagentSpawnedHook = first.subagentSpawnedHook;
   subagentEndedHook = first.subagentEndedHook;
   factory = first.factory;
@@ -124,6 +130,7 @@ function harness(opts: {
     calls,
     hook: hook!,
     llmInputHook: llmInputHook!,
+    afterToolCallHook: afterToolCallHook!,
     subagentSpawnedHook: subagentSpawnedHook!,
     subagentEndedHook: subagentEndedHook!,
     factory: factory!,
@@ -134,6 +141,7 @@ function harness(opts: {
       return t as {
         hook: Handler;
         llmInputHook: Handler;
+        afterToolCallHook: Handler;
         subagentSpawnedHook: Handler;
         subagentEndedHook: Handler;
         factory: (ctx: any) => any;
@@ -2772,12 +2780,17 @@ test("R1-20261212: native tool_call id/toolId/args/input refusals stay scoped an
   assert.equal(calls.at(-1)?.body.tool, "quant_research_run_diagnostics");
 });
 
-test("R1-20261212: subagent_spawned and subagent_ended hooks post authenticated correlation to /child-announce and fail closed on missing identity or refusals", async () => {
-  const { calls, hook, llmInputHook, subagentSpawnedHook, subagentEndedHook, registerAgain } = harness({
+test("R1-20261212: subagent_spawned, after_tool_call, and subagent_ended bind per-call identity without FIFO guessing", async () => {
+  let spawnSeq = 0;
+  const { calls, hook, llmInputHook, afterToolCallHook, subagentSpawnedHook, subagentEndedHook, registerAgain } = harness({
     apiId: PLUGIN_ID,
     apiVersion: "1.0.3",
     respond: (call) => {
       if (call.url.endsWith("/authorize") && call.body.tool === "sessions_spawn") {
+        spawnSeq += 1;
+        const tok = `ptsp-unit0000000${spawnSeq}`;
+        const rawLbl = typeof call.body.params?.label === "string" ? call.body.params.label.trim() : "";
+        const spawnLabel = rawLbl ? `${rawLbl} [pantheon_spawn:${tok}]` : `[pantheon_spawn:${tok}]`;
         return {
           status: 200,
           body: {
@@ -2787,7 +2800,9 @@ test("R1-20261212: subagent_spawned and subagent_ended hooks post authenticated 
             parent_run_ref: "ptr-parent-1",
             child_run_id: call.body.tool_call_id,
             child_agent_id: "persona-alpha--research-child",
-            case_ref: "case:rt-101",
+            case_ref: String(call.body.params?.caseRef ?? "case:rt-101"),
+            spawn_correlation_token: tok,
+            spawn_label: spawnLabel,
             allowed_tools: [...PANTHEON_TOOLS],
             allowed_native_tools: ["tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield"],
             allow_native_read: true,
@@ -2827,20 +2842,19 @@ test("R1-20261212: subagent_spawned and subagent_ended hooks post authenticated 
     parentCtx,
   );
 
-  // 1. Authorize sessions_spawn via before_tool_call -> plugin caches pending spawn hint.
-  assert.equal(
-    await hook(
-      {
-        toolName: "sessions_spawn",
-        params: { agentId: "persona-alpha--research-child", task: "Check baseline", caseRef: "case:rt-101" },
-        toolCallId: "tc-spawn-1",
-      },
-      parentCtx,
-    ),
-    undefined,
+  // 1. Authorize sessions_spawn via before_tool_call -> returns adjusted params with broker-issued per-call label.
+  const sp1Res = await hook(
+    {
+      toolName: "sessions_spawn",
+      params: { agentId: "persona-alpha--research-child", task: "Check baseline", caseRef: "case:rt-101", label: "baseline-check" },
+      toolCallId: "tc-spawn-1",
+    },
+    parentCtx,
   );
+  assert.equal(sp1Res?.block, undefined);
+  assert.equal(sp1Res?.params?.label, "baseline-check [pantheon_spawn:ptsp-unit00000001]");
 
-  // 2. OpenClaw emits subagent_spawned with real runId/childSessionKey/requesterSessionKey (even on a second register() instance).
+  // 2. OpenClaw emits subagent_spawned with echoed label (even on a second register() instance).
   const second = registerAgain({ apiId: PLUGIN_ID, apiVersion: "1.0.3" });
   const childSessionKey = "agent:persona-alpha--research-child:subagent:uuid-real-1";
   await second.subagentSpawnedHook(
@@ -2848,7 +2862,7 @@ test("R1-20261212: subagent_spawned and subagent_ended hooks post authenticated 
       runId: "child-real-run-1",
       childSessionKey,
       agentId: "persona-alpha--research-child",
-      label: "baseline-check",
+      label: String(sp1Res?.params?.label),
       mode: "run",
     },
     {
@@ -2867,9 +2881,10 @@ test("R1-20261212: subagent_spawned and subagent_ended hooks post authenticated 
     requester_session_key: parentCtx.sessionKey,
     child_agent_id: "persona-alpha--research-child",
     spawn_tool_call_id: "tc-spawn-1",
+    spawn_correlation_token: "ptsp-unit00000001",
     parent_run_ref: "ptr-parent-1",
     mode: "run",
-    label: "baseline-check",
+    label: "baseline-check [pantheon_spawn:ptsp-unit00000001]",
   });
 
   // Child session is immediately observed as a persona session even before llm_input, so native read is blocked.
@@ -2908,13 +2923,132 @@ test("R1-20261212: subagent_spawned and subagent_ended hooks post authenticated 
     ended_at: 1733965200000,
   });
 
-  // 4. Missing identity in subagent_spawned / subagent_ended fails closed with 0 broker calls.
+  // 4. Failed spawn A -> after_tool_call posts spawn_failed with exact toolCallId & token, then spawn B succeeds
+  //    without ever inheriting A's toolCallId!
+  const spFailRes = await hook(
+    {
+      toolName: "sessions_spawn",
+      params: { agentId: "persona-alpha--research-child", task: "Will error", caseRef: "case:failed-A", label: "fail-a" },
+      toolCallId: "tc-spawn-fail-A",
+    },
+    parentCtx,
+  );
+  assert.equal(spFailRes?.params?.label, "fail-a [pantheon_spawn:ptsp-unit00000002]");
+  await afterToolCallHook(
+    {
+      toolName: "sessions_spawn",
+      params: spFailRes?.params,
+      toolCallId: "tc-spawn-fail-A",
+      result: { details: { status: "error", error: "subagent registration rejected" } },
+    },
+    { agentId: parentCtx.agentId, sessionKey: parentCtx.sessionKey, runId: parentCtx.runId, toolCallId: "tc-spawn-fail-A" },
+  );
+  const failPost = calls.at(-1);
+  assert.equal(failPost?.url.endsWith("/child-announce"), true);
+  assert.deepEqual(failPost?.body, {
+    event_type: "spawn_failed",
+    requester_session_key: parentCtx.sessionKey,
+    child_agent_id: "persona-alpha--research-child",
+    spawn_tool_call_id: "tc-spawn-fail-A",
+    spawn_correlation_token: "ptsp-unit00000002",
+    parent_run_ref: "ptr-parent-1",
+    label: "fail-a [pantheon_spawn:ptsp-unit00000002]",
+    error: "subagent registration rejected",
+  });
+
+  // 5. Two concurrent spawns (C and D) with REVERSED subagent_spawned order (D before C), plus a label-less
+  //    subagent_spawned proving the plugin NEVER guesses FIFO toolCallId and after_tool_call binds by exact toolCallId.
+  const spC = await hook(
+    {
+      toolName: "sessions_spawn",
+      params: { agentId: "persona-alpha--research-child", task: "Task C", caseRef: "case:conc-C", label: "task-c" },
+      toolCallId: "tc-spawn-C",
+    },
+    parentCtx,
+  );
+  const spD = await hook(
+    {
+      toolName: "sessions_spawn",
+      params: { agentId: "persona-alpha--research-child", task: "Task D", caseRef: "case:conc-D", label: "task-d" },
+      toolCallId: "tc-spawn-D",
+    },
+    parentCtx,
+  );
+  // D spawns FIRST (reversed order) -> must carry tc-spawn-D & token 4, NOT tc-spawn-C!
+  await subagentSpawnedHook(
+    {
+      runId: "child-run-D",
+      childSessionKey: "agent:persona-alpha--research-child:subagent:uuid-D",
+      agentId: "persona-alpha--research-child",
+      label: String(spD?.params?.label),
+      mode: "run",
+    },
+    {
+      runId: "child-run-D",
+      childSessionKey: "agent:persona-alpha--research-child:subagent:uuid-D",
+      requesterSessionKey: parentCtx.sessionKey,
+    },
+  );
+  assert.equal(calls.at(-1)?.body.spawn_tool_call_id, "tc-spawn-D");
+  assert.equal(calls.at(-1)?.body.spawn_correlation_token, "ptsp-unit00000004");
+
+  // Label-less subagent_spawned MUST NOT send any guessed FIFO spawn_tool_call_id!
+  await subagentSpawnedHook(
+    {
+      runId: "child-run-C",
+      childSessionKey: "agent:persona-alpha--research-child:subagent:uuid-C",
+      agentId: "persona-alpha--research-child",
+      mode: "run",
+    },
+    {
+      runId: "child-run-C",
+      childSessionKey: "agent:persona-alpha--research-child:subagent:uuid-C",
+      requesterSessionKey: parentCtx.sessionKey,
+    },
+  );
+  assert.equal("spawn_tool_call_id" in (calls.at(-1)?.body ?? {}), false);
+  assert.equal("spawn_correlation_token" in (calls.at(-1)?.body ?? {}), false);
+
+  // after_tool_call for C carries exact toolCallId + result runId/childSessionKey -> binds tc-spawn-C!
+  await afterToolCallHook(
+    {
+      toolName: "sessions_spawn",
+      params: spC?.params,
+      toolCallId: "tc-spawn-C",
+      result: {
+        details: {
+          status: "accepted",
+          runId: "child-run-C",
+          childSessionKey: "agent:persona-alpha--research-child:subagent:uuid-C",
+          mode: "run",
+        },
+      },
+    },
+    { agentId: parentCtx.agentId, sessionKey: parentCtx.sessionKey, runId: parentCtx.runId, toolCallId: "tc-spawn-C" },
+  );
+  assert.equal(calls.at(-1)?.body.event_type, "subagent_spawned");
+  assert.equal(calls.at(-1)?.body.spawn_tool_call_id, "tc-spawn-C");
+  assert.equal(calls.at(-1)?.body.spawn_correlation_token, "ptsp-unit00000003");
+  assert.equal(calls.at(-1)?.body.child_run_id, "child-run-C");
+
+  // 6. Missing identity in subagent_spawned / subagent_ended fails closed with 0 broker calls.
   const beforeMissing = calls.length;
   await subagentSpawnedHook({ runId: "r-missing", agentId: "persona-alpha--research-child" }, {});
   await subagentEndedHook({ runId: "r-missing", outcome: "ok" }, {});
   assert.equal(calls.length, beforeMissing);
 
-  // 5. Unrelated / refused subagent_spawned does not throw and does not poison unrelated non-persona sessions.
+  // 7. Unrelated / non-persona sessions stay untouched (after_tool_call on main makes 0 broker calls).
+  const beforeMainAfter = calls.length;
+  await afterToolCallHook(
+    {
+      toolName: "sessions_spawn",
+      params: { agentId: "main" },
+      toolCallId: "tc-main-sp",
+      result: { details: { status: "error", error: "nope" } },
+    },
+    { agentId: "main", sessionKey: "agent:main:user:unrelated", runId: "r-m", toolCallId: "tc-main-sp" },
+  );
+  assert.equal(calls.length, beforeMainAfter);
   await subagentSpawnedHook(
     { runId: "main-child-1", childSessionKey: "agent:main:subagent:1", agentId: "main" },
     { runId: "main-child-1", childSessionKey: "agent:main:subagent:1", requesterSessionKey: "agent:main:user:unrelated" },

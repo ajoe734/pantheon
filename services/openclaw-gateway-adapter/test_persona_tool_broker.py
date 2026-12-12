@@ -12316,13 +12316,26 @@ def test_r1_native_subagent_spawned_and_ended_correlation_once_only_and_fail_clo
         },
     )
     assert sp2.status_code == 200
+    assert sp2.body["spawn_correlation_token"].startswith("ptsp-")
+    assert sp2.body["spawn_correlation_token"] in sp2.body["spawn_label"]
     real_child_run_2 = "subrun-uuid-real-002"
     real_child_sk_2 = f"agent:{child_id}:subagent:uuid-real-002"
+    # Correlating without per-call identity fails closed even with a single unbound reservation.
+    with pytest.raises(BrokerRefusal) as no_id_exc:
+        broker.correlate_native_child_spawn(
+            child_run_id=real_child_run_2,
+            child_session_key=real_child_sk_2,
+            requester_session_key=parent_sk,
+            child_agent_id=child_id,
+        )
+    assert no_id_exc.value.status_code == 403 and no_id_exc.value.reason == "child_delegation_correlation_required"
+    # Correlating with echoed broker-issued label succeeds.
     broker.correlate_native_child_spawn(
         child_run_id=real_child_run_2,
         child_session_key=real_child_sk_2,
         requester_session_key=parent_sk,
         child_agent_id=child_id,
+        label=sp2.body["spawn_label"],
     )
     owner_control["kill_switch"] = True
     quar_end = broker.correlate_native_child_end(
@@ -12335,3 +12348,195 @@ def test_r1_native_subagent_spawned_and_ended_correlation_once_only_and_fail_clo
     rec_q = broker.recover_case_delegations(tenant_id="tenant-dev", persona_id=pid, case_ref="case:rt-quar-99")
     assert rec_q["completed_once"] == [] and rec_q["pending"] == [] and len(rec_q["quarantined"]) == 1
     assert rec_q["quarantined"][0]["deliverable_to_persona"] is False
+
+
+def test_r1_native_child_failed_spawn_release_and_concurrent_reversed_spawn_order(tmp_path):
+    """AC3 regression: failed-spawn-then-success and concurrent spawns in reversed spawned order never cross-attribute."""
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+    )
+
+    pid = "persona-ee7112a829d38b9135ac"
+    child_id = f"{pid}--research-child"
+    ordinary_profile = copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)
+    agents = {
+        pid: {
+            "id": pid,
+            "tenant_id": "tenant-dev",
+            "profile_revision": "ptp-r4:rev",
+            "tools": ordinary_profile,
+        },
+        child_id: {
+            "id": child_id,
+            "tenant_id": "tenant-dev",
+            "parent_persona_id": pid,
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+    }
+    state_db = tmp_path / "r1_spawn_order.sqlite3"
+
+    def make_broker() -> PersonaToolBroker:
+        return PersonaToolBroker(
+            BrokerConfig(enabled=True, token="tok-order", state_path=str(state_db)),
+            agent_lookup=lambda aid: agents.get(aid),
+            memory_get=lambda *a, **k: {},
+        )
+
+    broker = make_broker()
+    auth = "Bearer tok-order"
+    parent_run = broker.register_run(pid, "daily_cycle", "daily-order-1", tenant_id="tenant-dev")
+    parent_sk = f"agent:{pid}:openresponses-user:daily-order-1"
+
+    # 1. Failed spawn A (case:failed-A) released via spawn_failed frees its concurrency slot immediately.
+    sp_fail = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "sessions_spawn",
+            "agent_id": pid,
+            "run_id": "gw-ord-1",
+            "session_key": parent_sk,
+            "tool_call_id": "tc-fail-A",
+            "params": {
+                "agentId": child_id,
+                "caseRef": "case:failed-A",
+                "ticketId": "rt-failed-A",
+                "label": "attempt-A [pantheon_spawn:forged_token_1234]",
+            },
+        },
+    )
+    assert sp_fail.status_code == 200
+    assert "forged_token_1234" not in sp_fail.body["spawn_label"]
+    assert broker._active_child_count(parent_run["run_ref"]) == 1
+
+    # Releasing A frees concurrency slot (1 -> 0) and is idempotent on replay.
+    rel = broker.release_failed_child_spawn(
+        requester_session_key=parent_sk,
+        child_agent_id=child_id,
+        spawn_tool_call_id="tc-fail-A",
+        spawn_correlation_token=sp_fail.body["spawn_correlation_token"],
+        error="OpenClaw subagent register failed",
+    )
+    assert rel["status"] == "released" and rel["released"] is True and rel["duplicate"] is False
+    assert broker._active_child_count(parent_run["run_ref"]) == 0
+    rel_dup = broker.release_failed_child_spawn(
+        requester_session_key=parent_sk,
+        child_agent_id=child_id,
+        spawn_tool_call_id="tc-fail-A",
+    )
+    assert rel_dup["status"] == "already_released" and rel_dup["duplicate"] is True
+
+    # Attempting to correlate the released reservation fails closed (409 child_delegation_failed).
+    with pytest.raises(BrokerRefusal) as fail_corr_exc:
+        broker.correlate_native_child_spawn(
+            child_run_id="subrun-stale-A",
+            child_session_key=f"agent:{child_id}:subagent:stale-A",
+            requester_session_key=parent_sk,
+            child_agent_id=child_id,
+            spawn_tool_call_id="tc-fail-A",
+        )
+    assert fail_corr_exc.value.status_code == 409 and fail_corr_exc.value.reason == "child_delegation_failed"
+    rec_failed = broker.recover_case_delegations(tenant_id="tenant-dev", persona_id=pid, case_ref="case:failed-A")
+    assert rec_failed["pending"] == [] and rec_failed["completed_once"] == [] and len(rec_failed["failed"]) == 1
+
+    # 2. Because slot was released, TWO concurrent sibling spawns (B and C) both fit within cap-2 concurrency!
+    sp_b = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "sessions_spawn",
+            "agent_id": pid,
+            "run_id": "gw-ord-1",
+            "session_key": parent_sk,
+            "tool_call_id": "tc-conc-B",
+            "params": {"agentId": child_id, "caseRef": "case:conc-B", "ticketId": "rt-conc-B", "label": "slice-B"},
+        },
+    )
+    sp_c = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "sessions_spawn",
+            "agent_id": pid,
+            "run_id": "gw-ord-1",
+            "session_key": parent_sk,
+            "tool_call_id": "tc-conc-C",
+            "params": {"agentId": child_id, "caseRef": "case:conc-C", "ticketId": "rt-conc-C", "label": "slice-C"},
+        },
+    )
+    assert sp_b.status_code == 200 and sp_c.status_code == 200
+    assert broker._active_child_count(parent_run["run_ref"]) == 2
+
+    # Simulate cold broker restart from SQLite before subagent_spawned arrives.
+    restarted = make_broker()
+
+    # Without per-call identity, >1 indistinguishable unbound candidates MUST fail closed (409 child_delegation_ambiguous).
+    with pytest.raises(BrokerRefusal) as amb_exc:
+        restarted.correlate_native_child_spawn(
+            child_run_id="subrun-C",
+            child_session_key=f"agent:{child_id}:subagent:uuid-C",
+            requester_session_key=parent_sk,
+            child_agent_id=child_id,
+        )
+    assert amb_exc.value.status_code == 409 and amb_exc.value.reason == "child_delegation_ambiguous"
+
+    # Mismatched explicit token vs label token fails closed (403 child_identity_mismatch).
+    with pytest.raises(BrokerRefusal) as mis_exc:
+        restarted.correlate_native_child_spawn(
+            child_run_id="subrun-C",
+            child_session_key=f"agent:{child_id}:subagent:uuid-C",
+            requester_session_key=parent_sk,
+            child_agent_id=child_id,
+            spawn_correlation_token=sp_b.body["spawn_correlation_token"],
+            label=sp_c.body["spawn_label"],
+        )
+    assert mis_exc.value.status_code == 403 and mis_exc.value.reason == "child_identity_mismatch"
+
+    # REVERSED order: C spawns FIRST (correlated via echoed per-call label), then B spawns SECOND (via spawn_tool_call_id).
+    corr_c = restarted.correlate_native_child_spawn(
+        child_run_id="subrun-C",
+        child_session_key=f"agent:{child_id}:subagent:uuid-C",
+        requester_session_key=parent_sk,
+        child_agent_id=child_id,
+        label=sp_c.body["spawn_label"],
+    )
+    assert corr_c["case_ref"] == "case:conc-C" and corr_c["ticket_id"] == "rt-conc-C"
+
+    # Releasing an already-correlated reservation as spawn_failed fails closed (409 child_delegation_conflict).
+    with pytest.raises(BrokerRefusal) as rel_conf:
+        restarted.release_failed_child_spawn(
+            requester_session_key=parent_sk,
+            child_agent_id=child_id,
+            spawn_tool_call_id="tc-conc-C",
+        )
+    assert rel_conf.value.status_code == 409 and rel_conf.value.reason == "child_delegation_conflict"
+
+    corr_b = restarted.correlate_native_child_spawn(
+        child_run_id="subrun-B",
+        child_session_key=f"agent:{child_id}:subagent:uuid-B",
+        requester_session_key=parent_sk,
+        child_agent_id=child_id,
+        spawn_tool_call_id="tc-conc-B",
+    )
+    assert corr_b["case_ref"] == "case:conc-B" and corr_b["ticket_id"] == "rt-conc-B"
+
+    # Both complete -> each attaches strictly to its own case/ticket, never cross-attributed.
+    end_c = restarted.correlate_native_child_end(
+        child_run_id="subrun-C",
+        child_session_key=f"agent:{child_id}:subagent:uuid-C",
+        requester_session_key=parent_sk,
+        outcome="ok",
+    )
+    end_b = restarted.correlate_native_child_end(
+        child_run_id="subrun-B",
+        child_session_key=f"agent:{child_id}:subagent:uuid-B",
+        requester_session_key=parent_sk,
+        outcome="ok",
+    )
+    assert end_c["case_ref"] == "case:conc-C" and end_b["case_ref"] == "case:conc-B"
+    rec_b = restarted.recover_case_delegations(tenant_id="tenant-dev", persona_id=pid, case_ref="case:conc-B")
+    rec_c = restarted.recover_case_delegations(tenant_id="tenant-dev", persona_id=pid, case_ref="case:conc-C")
+    assert len(rec_b["completed_once"]) == 1 and rec_b["completed_once"][0]["child_run_id"] == "subrun-B"
+    assert len(rec_c["completed_once"]) == 1 and rec_c["completed_once"][0]["child_run_id"] == "subrun-C"
+    assert restarted._active_child_count(parent_run["run_ref"]) == 0
