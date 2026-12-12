@@ -5,7 +5,7 @@ own: what changed is decided by the pool policy's ``publication_change`` against
 publish record, and the publication itself goes through the BFF publish route, i.e. the
 existing publisher + coordinator + Deployment chain. The only new rule here is the
 ``envelope_publication`` consultation: a publication that changes live membership proceeds
-only with a verified published memo of the risk persona panel; a pure re-weight does not.
+with a verified memo or an approved escalation. A pure re-weight needs neither.
 Missing configuration or data fails closed with a readable reason.
 """
 from __future__ import annotations
@@ -50,7 +50,7 @@ def operator_decision_from_record(record: Any, *, decision_id: str, tenant_id: s
     chain = [step for step in record.get("review_chain") or [] if isinstance(step, Mapping)]
     last = chain[-1] if chain else {}
     return {"decision_id": decision_id, "decision_state": str(record.get("decision_state") or ""),
-            "actor_id": last.get("actor_id"), "note": last.get("note"),
+            "actor_id": last.get("actor_id"), "note": last.get("note"), "decision_mode": last.get("decision_mode"),
             "approval_decision_id": record.get("approval_decision_id"),
             "target_version": record.get("target_version")}
 
@@ -156,6 +156,8 @@ class PoolPublishPort:
             check = verify_published_memo(reader, memo["memo_id"], tenant_id=tenant, persona_id=pid, requirement=requirement)
             if check.ok:
                 return {"state": "verified", "memo_id": memo["memo_id"], **ids}
+        if not check.operator_decision_required:
+            return {"state": "failed", "reason": check.reason, **ids}
         return {"state": "operator", "reason": check.reason, "memo_id": memo["memo_id"], **ids}
 
     # --- operator decision for an escalated envelope publication -------------------------------------
@@ -189,7 +191,7 @@ class PoolPublishPort:
                                       candidate={"artifact_ref": cand["artifact_ref"], "checksum": cand["checksum"]})
 
     def queue_publication_operator_decision(self, persona, pool, consult):
-        """Queue the escalated publication once as an operator decision (paper only, never auto-approved)."""
+        """Submit or replay the same paper escalation to the Evolution owner."""
         decision_id = self.publication_operator_decision_id(consult)
         pool_version = int(consult.get("pool_version") or pool["pool_version"])
         reason = consult.get("reason") or "consultation_operator"
@@ -207,13 +209,22 @@ class PoolPublishPort:
                              "consultation_decision_id": consult["decision_id"],
                              "consultation_request_id": consult.get("request_id"),
                              "consultation_memo_id": consult.get("memo_id"), "paper_only": True}}
+        return self._submit_operator_decision(persona, body)
+
+    def _submit_operator_decision(self, persona, body):
+        """Create or settle a pending proposal. A conflict requires reading the winner."""
+        decision_id = body["decision_id"]
+        metadata = body["metadata"]
         try:
-            self._call("POST", "evolution", "/api/evolution/proposals", persona, body)
-        except Exception as exc:  # noqa: BLE001 - a repeated id is the existing queue entry, not a new one
+            record = self._call("POST", "evolution", "/api/evolution/proposals", persona, body)
+        except Exception as exc:
             if getattr(exc, "code", None) != 409:
                 raise
-            return {"decision_id": decision_id, "status": "already_queued"}
-        return {"decision_id": decision_id, "status": "queued"}
+            record = self._call("GET", "evolution", "/api/evolution/proposals/" + quote(decision_id, safe=""), persona)
+        return operator_decision_from_record(
+            record, decision_id=decision_id, tenant_id=persona["tenant_id"], persona_id=persona["persona_id"],
+            consultation_decision_id=metadata["consultation_decision_id"], candidate=metadata.get("candidate"),
+        )
 
     def supersede_publication_operator_decisions(self, persona, pool, confirmed):
         """Withdraw our pending escalations for the now-confirmed membership only."""
