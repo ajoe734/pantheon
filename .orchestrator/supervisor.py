@@ -12025,8 +12025,9 @@ def _task_source_authors(
             header, _, body = record.partition("\n")
             commit, *parents = header.split()
             trailers = _BRANCH_TRAILER_RE.findall(body)
-            if len(parents) > 1:
-                # Only a two-parent base refresh can omit trailers. Compare
+            if len(parents) > 1 and not trailers:
+                # Attributed resolutions count as source below. Only an
+                # automatic two-parent base refresh can omit trailers. Compare
                 # against Git's automatic merge, not a combined diff (which
                 # hides resolutions matching either parent's version).
                 if len(parents) != 2:
@@ -12035,8 +12036,7 @@ def _task_source_authors(
                 if git("show", "--remerge-diff", "--format=", "--no-ext-diff",
                        "--no-textconv", "--ignore-submodules=none", commit, "--"):
                     return None
-                if not trailers:
-                    continue
+                continue
             agents = [value for key, value in trailers if key == "LLM-Agent"]
             if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
                 return None
