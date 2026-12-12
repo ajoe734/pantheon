@@ -250,22 +250,51 @@
     "reopened_pr": 8814,
     "reopened_head_sha": "f4f099e95770a8b8b520b843473b786cb247b45a",
     "finding": "P2 on services/search/pg_store.py:399: indexable_backlog_summary computed MIN over timestamp TEXT, so mixed timezone offsets (e.g. 5m-old -05:00 vs 2h-old +08:00) misordered and could falsely report fresh.",
-    "fix": "Replaced text MIN with MIN(_KO_EFFECTIVE_TIMESTAMPTZ_EXPR) normalizing ISO-8601 timestamps to UTC timestamptz with strict ISO regex + pg_input_is_valid and naive-as-UTC anchoring; added real-PostgreSQL mixed-offset, malformed-timestamp, non-UTC session TimeZone, and all-malformed fail-closed regressions in services/search/tests/test_index_no_market_rows.py."
+    "fix": "Replaced text MIN with MIN(_KO_EFFECTIVE_TIMESTAMPTZ_EXPR) normalizing ISO-8601 timestamps to UTC timestamptz with strict ISO regex + pg_input_is_valid and naive-as-UTC anchoring; added real-PostgreSQL mixed-offset, malformed-timestamp, non-UTC session TimeZone, and all-malformed fail-closed regressions in services/search/tests/test_index_no_market_rows.py.",
+    "prior_approved_head_sha": "10968745ff086959caddf7712f29526870a6442f",
+    "prior_approved_base_sha": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "prior_approved_evidence_blob_sha": "57e1f868b73ba365cd0a8dfac6783b3cac12917a",
+    "prior_approved_note": "Historical product review PASS by Codex on exact head 10968745ff086959caddf7712f29526870a6442f; preserved as history only and does NOT approve the refreshed head after the dev baseline merge."
+  },
+  "baseline_refresh": {
+    "pr_number": 8814,
+    "merged_dev_baseline_sha": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+    "merged_dev_baseline_source": "PR #8818 merged by canonical_auto_integrator at 2026-12-12T03:50:23Z",
+    "merge_commit_sha": "07c4586ef5241d598609e387e4a2d7ce0aa6fc57",
+    "reason": "Prior PR #8814 head 10968745ff086959caddf7712f29526870a6442f failed Smoke acceptance on pre-existing replay test retention aging; merged fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 once into task/SEARCH-INDEX-NO-MARKET-ROWS-20261211 to inherit the retention_days=0 replay fix while preserving all original product and test changes.",
+    "inherited_replay_test_path": "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+    "inherited_replay_test_blob_sha": "0d199faff8c767c402a068df1c34c6e13f58b6f3",
+    "original_product_and_test_diff_unchanged": true,
+    "fresh_independent_review_and_ci_required": true
   },
   "verification": {
     "python_interpreter": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py from $PANTHEON_DEPENDENCY_PYTHON)",
+    "inherited_replay_regression_suite": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+      "blob_sha": "0d199faff8c767c402a068df1c34c6e13f58b6f3",
+      "result": "11 passed in 9.51s (exit 0)"
+    },
     "real_pgvector_no_market_rows_suite": {
       "command": ".venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_index_no_market_rows.py",
       "container": "pgvector/pgvector:pg16 via scripts.disposable_container.label_args('search-no-market-rows-test'), removed in fixture finally block",
-      "result": "7 passed in 11.39s (exit 0)"
+      "result": "7 passed in 15.03s (exit 0)"
     },
     "search_core_pipeline_pgvector_and_store_batch": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/test_index_pipeline.py services/search/tests/test_pg_retrieval.py services/search/tests/test_index_no_market_rows.py services/search/tests/test_index_one_active_row_per_page.py services/search/tests/test_retrieval_activation.py services/search/tests/test_search_refresh.py services/search/tests/test_retrieval_query_log.py services/search/tests/test_memory_projection_removed.py services/search/tests/test_search_memory_bound.py services/search/test_index_scheduler_worker.py services/search/test_postgres_store.py services/search/test_retriever_mixed_tz_sort.py services/search/tests/test_query_path_statements.py services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_embedding_cpu_bound.py services/search/tests/test_retrieval_schema_on_start.py",
-      "result": "252 passed, 31 skipped in 97.89s (exit 0; skipped tests are opt-in external-DSN integration tests)"
+      "result": "252 passed, 31 skipped in 135.29s (exit 0; skipped tests are opt-in external-DSN integration tests)"
     },
     "search_http_contract_and_bff_ports_batch": {
       "command": "PANTHEON_SEARCH_BACKEND=jsonl .venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_case_file_collector_grant.py services/search/tests/test_citation_resolve.py services/search/tests/test_contracts.py services/search/tests/test_e2e_record_exclusion.py services/search/tests/test_governed_search.py services/search/tests/test_governed_search_v2.py services/search/tests/test_http_service.py services/search/tests/test_local_retrieval_isolation.py services/search/tests/test_materialized_index.py services/search/tests/test_retrieval_rank_filter_cutoff_contract.py services/search/tests/test_service_activation_contract.py services/search/tests/test_structured_alpha.py services/control-plane/bff/tests/test_research_knowledge_source_ports.py -k 'not slow'",
-      "result": "182 passed, 5 skipped, 4 subtests passed in 22.61s (exit 0)"
+      "result": "182 passed, 5 skipped, 4 subtests passed in 30.01s (exit 0)"
+    },
+    "inherited_dev_baseline_tests_batch": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+      "result": "133 passed, 18 skipped in 51.13s (exit 0)"
+    },
+    "local_ci_guards": {
+      "test_inventory": "scripts/ci_test_inventory.py check -> test inventory ok (exit 0)",
+      "wall_clock": "scripts/check_test_wall_clock.py check -> test wall-clock check: ok (exit 0)",
+      "runtime_mirror_guard": "scripts/check_staged_generated_files.py --diff-name-status against 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 -> exit 0"
     }
   },
   "not_changed": [
