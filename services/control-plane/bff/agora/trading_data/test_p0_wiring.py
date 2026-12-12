@@ -503,3 +503,83 @@ def test_data_v2_factor_preserves_omitted_cutoff_for_cache_bypass(monkeypatch):
     _post(c, _factor_body(case, cutoff=None))
     _post(c, _factor_body(case, cutoff="2026-11-12T00:00:00+00:00"))
     assert seen == [None, "2026-11-12T00:00:00+00:00"]
+
+
+def test_factory_factor_dated_source_and_live_grant(tmp_path, monkeypatch):
+    """Dev-login JWT -> real Data V2 wiring -> Source router -> stored daily partitions."""
+    from datetime import datetime
+    from urllib.parse import urlsplit
+    from urllib.error import HTTPError
+    from services.control_plane.bff.auth import policy, test_policy
+    from services.control_plane.bff.core import owner_reads
+    from services.control_plane.bff.agora import router as agora
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.tests.test_snapshot_min_closes_window import (
+        LatestMarketSnapshot, _point, client, rows_for,
+    )
+
+    test_policy._configure_dev_login_identities(monkeypatch)
+    for name in ("JWT_SECRET", "JWT_ISSUER", "JWT_AUDIENCE"):
+        monkeypatch.setenv("PANTHEON_RUNTIME_" + name, getattr(test_policy, "TEST_" + name))
+    monkeypatch.setenv("PANTHEON_BFF_TENANT_ID", "tenant-a")
+    monkeypatch.setenv("PANTHEON_SOURCE_INGEST_API_URL", "http://source.test")
+    monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", "http://registry.test")
+    login = TestClient(test_policy._build_standalone_app(
+        test_policy.SessionLifecycleStore(str(tmp_path / "sessions.json"))))
+
+    def headers(name):
+        token = test_policy._dev_login(login, name).json()["access_token"]
+        return {"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-a"}
+
+    operator = headers("operator_a")
+    symbol = "1000.TWSE"
+    store = DailyBarsStore(tmp_path)
+    dates = [f"2026-11-0{i}" for i in range(2, 7)]
+    for i, day in enumerate(dates):
+        rows = rows_for(1, day, i)
+        # Wednesday's close was first available on Thursday.
+        publication = dates[3] if i == 2 else day
+        rows[0]["available_time"] = datetime.fromisoformat(publication + "T05:30:00+00:00")
+        store.write_day(day, rows, ingest_run_id="run-" + day)
+    snapshot = LatestMarketSnapshot(symbol=symbol, observed_at="2026-11-06T07:00:00Z",
+                                    points=tuple(_point(d, 10.5 + i) for i, d in enumerate(dates)))
+    source, runtime = client(tmp_path, {symbol: snapshot})
+    case = _case()
+    reads = []
+
+    def local_http(url, *, auth_token, tenant_id, timeout=None):
+        target = urlsplit(url)
+        if target.hostname == "registry.test" and target.path == "/api/registry/entries/r1":
+            return {"entry": {"registry_id": "r1", "version": "1.0.0", "metadata": {
+                "alpha_template": {"expression": case["expression"], "parameters": case["parameters"]}}}}
+        assert target.hostname == "source.test"
+        response = source.get(target.path + "?" + target.query, headers={
+            "Authorization": "Bearer " + auth_token, "X-Tenant-Id": tenant_id})
+        reads.append((target.path, dict(response.request.url.params), response.json()))
+        if response.status_code != 200:
+            raise HTTPError(url, response.status_code, "source", {}, None)
+        return response.json()
+
+    monkeypatch.setattr(owner_reads, "http_request_json", local_http)
+    app = FastAPI()
+    app.add_middleware(owner_reads.OwnerReadContextMiddleware)
+    kwargs = _capture_agora_router_kwargs()
+    kwargs.update(extract_identity=policy.extract_identity_jwt, require_read_role=policy.require_read_role,
+                  bff_error=policy.bff_error, utc_now=lambda: NOW)
+    app.include_router(agora.create_agora_router(**kwargs))
+    bff = TestClient(app)
+    window = {"start": "2026-11-04T05:30:00Z", "end": "2026-11-06T05:30:00Z"}
+    body = _factor_body(case, cutoff="2026-11-06T05:45:00Z", window=window,
+                        dataset_ref="tw_price_daily", instrument=symbol)
+
+    def query(headers=operator, request=body):
+        response = bff.post(URL, headers=headers, json=request)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    first = query()
+    assert first["status"] == "ok", (first, reads)
+    assert first["data"]["points"] == [
+        {"timestamp": "2026-11-04T05:30:00Z", "value": None, "validity_reason": "not_yet_available"},
+        {"timestamp": "2026-11-05T05:30:00Z", "value": 12.5, "validity_reason": None},
+    ]
