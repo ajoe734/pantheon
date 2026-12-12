@@ -570,9 +570,27 @@ def bind_worker_sandbox(
         if p.exists() and p.is_dir():
             bwrap_cmd.extend(["--bind-try", str(p), str(p)])
 
+    temp_mounts: list[str] = []
     if worker_temp_dir:
-        wt = Path(worker_temp_dir).expanduser().resolve()
-        if wt.is_dir():
+        from rewrite import worker_workspace
+
+        wt = Path(worker_temp_dir).expanduser().absolute()
+        if _first_symlink_component(wt) is not None or not wt.is_dir():
+            raise RuntimeError(f"invalid worker temp directory: {wt}")
+        managed = worker_workspace.worker_temp_root().absolute()
+        # env -i inside a custom-root worker falls back to the default root.
+        # Protect both, never the arbitrary parent of caller-supplied scratch.
+        default = Path(worker_workspace.DEFAULT_WORKER_TEMP_ROOT)
+        for base in dict.fromkeys((managed, default)):
+            if _first_symlink_component(base) is not None:
+                raise RuntimeError(f"worker temp root contains a symlink: {base}")
+            if base in (Path("/"), Path("/tmp"), Path("/var/tmp"), Path.home().resolve()):
+                raise RuntimeError(f"worker temp requires a dedicated root: {base}")
+            if base.is_dir():
+                temp_mounts.extend(["--ro-bind", str(base), str(base)])
+        if wt.parent == managed:
+            temp_mounts.extend(["--bind", str(wt), str(wt)])
+        else:
             bwrap_cmd.extend(["--bind-try", str(wt), str(wt)])
 
     try:
@@ -668,6 +686,10 @@ def bind_worker_sandbox(
     # branches, tags, or linked worktrees.
     if ws_resolved and not read_only_worktree:
         _append_leased_git_metadata_mounts(bwrap_cmd, ws_resolved)
+
+    # Seal shared temp after all broad writable mounts, then reopen only the
+    # leased child. Neither mount may silently disappear during launch.
+    bwrap_cmd.extend(temp_mounts)
 
     # /tmp and provider cache mounts above can otherwise reopen a command
     # runtime located below them. Seal the exact pinned runtime last.
