@@ -754,6 +754,88 @@ def _mine(client):
     return client.get(f"{_LIB}/search?scope=mine&page_size=50", headers=h()).json()["data"]["total"]
 
 
+def _widget21():
+    widget = _vega_widget(version="widget_registry.v2", specVersion="2.1", renderMode="chart_spec")
+    widget["chartSpec"]["spec_version"] = "2.0"
+    return widget
+
+
+@pytest.mark.parametrize("kind,payload,schema", [
+    ("widget", _vega_widget(), "widget_spec/v2"),
+    ("widget", _vega_widget(spec_version="2.0"), "widget_spec/v2"),
+    ("widget", _widget21(), "widget_spec/v2_1"),
+    ("widget", _widget22(), "widget_spec/v2_2"),
+    ("workspace_template", _template(_widget22()), "dashboard_recipe/v2"),
+])
+def test_publish_and_export_bind_schema_to_payload(kind, payload, schema):
+    from .library_test_support import make_app
+    from .store import TradingRoomStore
+
+    store = TradingRoomStore()
+    client = make_app(store)
+    expected = f"https://pantheon/agora/{schema}"
+    release = _publish(client, _create(client, payload, kind))
+    assert release.status_code == 201, release.text
+    assert release.json()["data"]["release"]["dependencyLock"]["content"]["canonical_schema_id"] == expected
+    package = _export(client, payload, kind)
+    assert package["canonical_schema_id"] == package["dependency_lock"]["content"]["canonical_schema_id"] == expected
+    imported = _import(client, package)
+    assert imported.status_code == 201, imported.text
+    assert {rev["canonical_schema_id"] for rev in store.revisions.values()} == {expected}
+
+
+def test_historical_release_read_keeps_original_lock_after_export():
+    from .library_test_support import h, idem, make_app
+    from .store import TradingRoomStore
+
+    store = TradingRoomStore()
+    client = make_app(store)
+    created = client.post(f"{_LIB}/assets", headers=h(**{"Idempotency-Key": idem()}),
+                          json={"assetKind": "widget", "title": "old", "payload": _widget21(), "canExport": True})
+    release_id = _publish(client, created).json()["data"]["release"]["releaseId"]
+    release = store.releases[release_id]
+    revision = store.revisions[release["revision_id"]]
+    # Simulate a pre-fix release whose 2.1 payload was recorded under the old constant.
+    revision["canonical_schema_id"] = "https://pantheon/agora/widget_spec/v2"
+    for row in (revision, release):
+        row["dependency_lock"]["content"]["canonical_schema_id"] = revision["canonical_schema_id"]
+    original = copy.deepcopy((revision, release))
+    url = f"{_LIB}/releases/{release_id}"
+    package = client.post(f"{url}/export", headers=h(**{"Idempotency-Key": idem()})).json()["data"]["package"]
+    assert package["canonical_schema_id"] == "https://pantheon/agora/widget_spec/v2_1"
+    assert _import(client, package).status_code == 201
+    assert client.get(url, headers=h()).json()["data"]["release"]["dependencyLock"] == original[1]["dependency_lock"]
+    assert (store.revisions[revision["revision_id"]], store.releases[release_id]) == original
+
+
+@pytest.mark.parametrize("path,value", [
+    ("canonical_schema_id", "https://pantheon/agora/widget_spec/latest"),
+    ("canonical_schema_id", None),
+    ("dependency_lock.content.canonical_schema_id", "https://pantheon/agora/widget_spec/v2_1"),
+    ("dependency_lock.content", []),
+    ("dependency_lock.content", {}),
+    ("dependency_lock.lock_schema_version", "*"),
+    ("dependency_lock.lock_schema_version", "2.0"),
+    ("dependency_lock.content.content_sha256", "0" * 64),
+])
+def test_import_rejects_conflicting_identity_before_write(path, value):
+    from .library_test_support import make_app
+    from .store import TradingRoomStore
+
+    store = TradingRoomStore()
+    client = make_app(store)
+    package = _export(client, _widget22())
+    target = package
+    *parents, key = path.split(".")
+    for parent in parents:
+        target = target[parent]
+    target[key] = value
+    before = _mine(client), set(store.assets), set(store.revisions)
+    response = _import(client, package)  # re-sign the outer digest to isolate the nested check
+    assert response.status_code == 422, response.text
+    assert (_mine(client), set(store.assets), set(store.revisions)) == before
+
+
 def _definition(**patch):
     return lambda lock: lock["widget_definitions"][0].update(patch)
 
@@ -796,6 +878,9 @@ def test_import_accepts_exact_and_historical_locks():
             definition.pop("widget_spec_version")
             definition["chart_spec_version"] = "1.0"
         lock.update(plugins=[], factor_rules=[], vega_runtime=None)
+        package.pop("canonical_schema_id")
+        lock.pop("lock_schema_version")
+        lock["content"].pop("content_sha256")
         r = _import(client, package)
         assert r.status_code == 201, r.text
 

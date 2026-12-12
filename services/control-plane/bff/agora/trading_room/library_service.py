@@ -70,7 +70,11 @@ from .routes.common import (
 from .workspace_revision_port import WorkspaceRevisionPort
 
 PACKAGE_SCHEMA = "agora.library.package.v1"
-WIDGET_SCHEMA_ID = "https://pantheon/agora/widget_spec/v2"
+WIDGET_SCHEMA_IDS = {
+    "2.0": "https://pantheon/agora/widget_spec/v2",
+    "2.1": "https://pantheon/agora/widget_spec/v2_1",
+    "2.2": "https://pantheon/agora/widget_spec/v2_2",
+}
 TEMPLATE_SCHEMA_ID = "https://pantheon/agora/dashboard_recipe/v2"
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 PERM_RANK = {"view": 1, "install": 2, "export": 3}
@@ -104,6 +108,17 @@ class _OpResult:
     ref: Dict[str, Any] = field(default_factory=dict)
     audit: Dict[str, Any] = field(default_factory=dict)
     outcome: str = "succeeded"
+
+
+def _canonical_schema_id(kind: str, payload: Dict[str, Any]) -> str:
+    if kind == "workspace_template":
+        return TEMPLATE_SCHEMA_ID
+    version = _widget_runtime_value(payload, "spec_version")
+    if version is None:
+        return WIDGET_SCHEMA_IDS["2.0"]
+    if not isinstance(version, str) or version not in WIDGET_SCHEMA_IDS:
+        raise validation("library_schema_or_registry_incompatible", "Unsupported WidgetSpec version")
+    return WIDGET_SCHEMA_IDS[version]
 
 
 def _iso_after(now: str, seconds: int) -> str:
@@ -580,7 +595,7 @@ class LibraryService:
                 for w in widgets
             ],
             "content": {
-                "canonical_schema_id": WIDGET_SCHEMA_ID if kind == "widget" else TEMPLATE_SCHEMA_ID,
+                "canonical_schema_id": _canonical_schema_id(kind, payload),
                 "revision_id": revision_id,
                 "content_sha256": content_sha,
             },
@@ -602,12 +617,23 @@ class LibraryService:
         return lock
 
     @staticmethod
-    def _assert_lock_matches(supplied: Dict[str, Any], expected: Dict[str, Any]) -> None:
+    def _assert_lock_matches(package: Dict[str, Any], expected: Dict[str, Any]) -> None:
         """An imported lock's registry, versions and pins must be the ones its payload would lock.
 
         Historical locks stay readable: absent definitions/pins are accepted, as is the constant chart
         version "1.0" written by locks that predate ``widget_spec_version``.
         """
+        supplied = package["dependency_lock"]
+        content = supplied.get("content")
+        schema_id = expected["content"]["canonical_schema_id"]
+        # V1 requires the content identity. Older packages may omit the duplicate
+        # envelope ID, lock version or digest, but supplied values must agree.
+        if (not isinstance(content, dict) or content.get("canonical_schema_id") != schema_id
+                or package.get("canonical_schema_id", schema_id) != schema_id
+                or ("lock_schema_version" in supplied and supplied["lock_schema_version"] != expected["lock_schema_version"])):
+            raise validation("library_schema_or_registry_incompatible", "Package schema or lock version mismatch")
+        if "content_sha256" in content and content["content_sha256"] != expected["content"]["content_sha256"]:
+            raise validation("library_import_digest_mismatch", "Lock digest does not match the package payload")
         ok = supplied["registry"].get("registry_version") == expected["registry"]["registry_version"]
         definitions = supplied.get("widget_definitions")
         if definitions not in (None, []):
@@ -852,7 +878,7 @@ class LibraryService:
         row = {
             "revision_id": rev_id, "asset_id": asset["asset_id"], "tenant_id": caller["tenant_id"],
             "owner_user_id": caller["user_id"], "revision_number": number, "revision_kind": revision_kind,
-            "canonical_schema_id": WIDGET_SCHEMA_ID if kind == "widget" else TEMPLATE_SCHEMA_ID,
+            "canonical_schema_id": _canonical_schema_id(kind, payload),
             "canonical_payload": copy.deepcopy(payload), "content_sha256": content_sha, "dependency_lock": {},
             "parameter_slots": copy.deepcopy(slots), "required_sources": [], "sensitivity": sensitivity,
             "can_export": can_export, "payload_bytes": payload_bytes, "created_at": now, "prunable_after": None,
@@ -1617,15 +1643,17 @@ class LibraryService:
         redacted = list(redacted) + [f"$.metadata{h[1:]}" for h in meta_hits]
         slots_clean, slot_red = redact(copy.deepcopy(rev["parameter_slots"]), "$.parameter_slots")
         redacted += slot_red
+        content_sha = sha256_hex(payload)
         if not lock:
             _m, _s, widgets = self._validate_payload(asset["asset_kind"], payload)
-            lock = self._build_lock(asset["asset_kind"], payload, widgets, revision_id="export", content_sha=sha256_hex(payload))
-        content_sha = sha256_hex(payload)
-        lock.setdefault("content", {})["content_sha256"] = content_sha
+            lock = self._build_lock(asset["asset_kind"], payload, widgets, revision_id="export", content_sha=content_sha)
+        # Export binds the redacted payload on a copy. Stored historical releases stay immutable.
+        schema_id = _canonical_schema_id(asset["asset_kind"], payload)
+        lock.setdefault("content", {}).update(canonical_schema_id=schema_id, content_sha256=content_sha)
         envelope = {
             "package_schema": PACKAGE_SCHEMA, "asset_kind": asset["asset_kind"], "title": title, "description": desc,
             "categories": meta_clean["categories"], "tags": meta_clean["tags"],
-            "canonical_schema_id": rev["canonical_schema_id"], "payload": payload, "content_sha256": content_sha,
+            "canonical_schema_id": schema_id, "payload": payload, "content_sha256": content_sha,
             "dependency_lock": lock, "parameter_slots": slots_clean,
             "sensitivity": sensitivity, "can_export": True, "origin_release_id": origin,
         }
@@ -1691,7 +1719,7 @@ class LibraryService:
             raise validation("library_schema_or_registry_incompatible", "Unknown registry release")
         if lock_registry.get("registry_checksum") != checksum:
             raise validation("library_schema_or_registry_incompatible", "Registry checksum drift")
-        self._assert_lock_matches(pkg["dependency_lock"], self._build_lock(
+        self._assert_lock_matches(pkg, self._build_lock(
             pkg["asset_kind"], pkg["payload"], widgets, revision_id="import", content_sha=pkg["content_sha256"]))
         idem = self._idem(idempotency_key, op="library.import", resource=caller["user_id"], method="POST",
                           path="/bff/agora/library/import", if_match=None, body={"package_sha256": pkg["package_sha256"]})
