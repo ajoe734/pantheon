@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import supervisor
+import dispatch_policy
 import runtime_state
 import common
 from adapters.base import DeliveryResult
@@ -2182,6 +2183,161 @@ class OrphanUnmergedWorktreeStalenessTests(unittest.TestCase):
                 supervisor.prune_orphan_worktrees(config, state)
 
             self.assertTrue(worktree_path.exists())
+
+    def test_failed_dirty_archive_is_not_repeated_while_status_is_unchanged(self) -> None:
+        # 2026-12-10: an unarchivable worktree was copied again every tick and
+        # 98 partial copies filled the host disk.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _repo_root, worktree_path = self._make_repo_with_unmerged_worktree(
+                root, commit_age_days=30
+            )
+            cleanup = config["worker_worktree_cleanup"]
+            cleanup["archive_max_file_bytes"] = 8
+            cleanup["orphan_prune_interval_seconds"] = 0
+            (worktree_path / "draft.txt").write_text("uncommitted work over the cap\n", encoding="utf-8")
+            state: dict[str, object] = {"worker_worktrees": {"leases": {}}, "workers": {}}
+            key = str(worktree_path.resolve())
+            real_archive = worker_workspace._archive_dirty_worktree
+
+            with (
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+                mock.patch.object(
+                    worker_workspace, "_archive_dirty_worktree", wraps=real_archive
+                ) as archive,
+            ):
+                supervisor.prune_orphan_worktrees(config, state)
+                supervisor.prune_orphan_worktrees(config, state)
+                self.assertEqual(archive.call_count, 1)
+                failures = state["worker_worktree_cleanup"]["archive_failures"]
+                self.assertEqual(failures[key]["reason"], "incomplete")
+                self.assertEqual(failures[key]["attempts"], 1)
+                details = state["worker_worktree_cleanup"]["last_run"]["details"]
+                self.assertIn({"path": key, "disposition": "archive_failed_unchanged"}, details)
+
+                (worktree_path / "second draft.txt").write_text("more\n", encoding="utf-8")
+                supervisor.prune_orphan_worktrees(config, state)
+                self.assertEqual(archive.call_count, 2)
+
+                failures[key]["failed_at"] = "2026-01-01T00:00:00Z"
+                supervisor.prune_orphan_worktrees(config, state)
+                self.assertEqual(archive.call_count, 3)
+                self.assertEqual(failures[key]["attempts"], 2)
+
+            self.assertTrue(worktree_path.exists())
+            archive_root = root / "archive"
+            self.assertEqual(list(archive_root.iterdir()) if archive_root.exists() else [], [])
+            notices = [
+                call.args[1]
+                for call in activity.call_args_list
+                if call.args[1].get("type") == "worktree_archive_failed"
+            ]
+            # One notice per distinct worktree state, not one per retry.
+            self.assertEqual(len(notices), 2)
+
+            self._git(_repo_root, "worktree", "remove", "--force", str(worktree_path))
+            with mock.patch.object(supervisor, "write_activity_log"):
+                supervisor.prune_orphan_worktrees(config, state)
+            self.assertNotIn(key, state["worker_worktree_cleanup"]["archive_failures"])
+
+    def test_dirty_worktree_with_links_and_nested_repo_is_archived_and_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _repo_root, worktree_path = self._make_repo_with_unmerged_worktree(
+                root, commit_age_days=30
+            )
+            nested = worktree_path / ".wcs-work" / "repo"
+            nested.mkdir(parents=True)
+            self._git(nested, "init", "-q")
+            (nested / "copy.txt").write_text("scratch copy\n", encoding="utf-8")
+            (worktree_path / "link").symlink_to(root / "outside")
+            state: dict[str, object] = {"worker_worktrees": {"leases": {}}, "workers": {}}
+
+            with mock.patch.object(supervisor, "write_activity_log"):
+                supervisor.prune_orphan_worktrees(config, state)
+
+            self.assertFalse(worktree_path.exists())
+            manifests = list((root / "archive").glob("*/manifest.json"))
+            self.assertEqual(len(manifests), 1)
+            manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+            self.assertTrue(manifest["complete"])
+            self.assertEqual(manifest["symlinks"], {"link": str(root / "outside")})
+            self.assertIn(".wcs-work/repo/", manifest["trees"])
+
+
+class HostStorageDispatchGateTests(unittest.TestCase):
+    def _config(self, root: Path, floor: float) -> dict[str, object]:
+        config = config_fixture(root)
+        config["ready_dispatcher"]["min_host_disk_free_gb"] = floor
+        config["worker_worktrees"] = {"root": str(root / "worktrees")}
+        config["worker_worktree_cleanup"] = {
+            "archive_root": str(root / "archive"),
+            "worker_temp_root": str(root / "temp"),
+        }
+        return config
+
+    def test_low_disk_pauses_dispatch_once_and_resumes_with_margin(self) -> None:
+        gib = worker_workspace.host_storage.GIB
+        readings = iter(
+            [(80 * gib, "/"), (79 * gib, "/"), (12 * gib, "/"), (31 * gib, "/"), (40 * gib, "/")]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            config = self._config(Path(directory), 30)
+            state: dict[str, object] = {}
+            with (
+                mock.patch.object(
+                    worker_workspace.host_storage, "free_bytes", side_effect=lambda _paths: next(readings)
+                ),
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+            ):
+                self.assertTrue(supervisor.refresh_host_storage(config, state))
+                self.assertFalse(supervisor.refresh_host_storage(config, state))
+                self.assertFalse(dispatch_policy.host_storage_dispatch_blocked(state))
+                self.assertTrue(supervisor.refresh_host_storage(config, state))
+                self.assertTrue(dispatch_policy.host_storage_dispatch_blocked(state))
+                self.assertEqual(state["host_storage"]["free_gb"], 12.0)
+                # 31 GiB is above the floor but inside the recovery margin.
+                self.assertFalse(supervisor.refresh_host_storage(config, state))
+                self.assertTrue(dispatch_policy.host_storage_dispatch_blocked(state))
+                self.assertTrue(supervisor.refresh_host_storage(config, state))
+                self.assertFalse(dispatch_policy.host_storage_dispatch_blocked(state))
+            self.assertEqual(
+                [call.args[1]["type"] for call in activity.call_args_list],
+                ["host_storage_low", "host_storage_recovered"],
+            )
+
+    def test_disabled_floor_clears_a_previous_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = self._config(Path(directory), 0)
+            state: dict[str, object] = {"host_storage": {"low": True, "min_free_gb": 30}}
+            with mock.patch.object(supervisor, "write_activity_log"):
+                self.assertTrue(supervisor.refresh_host_storage(config, state))
+                self.assertFalse(dispatch_policy.host_storage_dispatch_blocked(state))
+                self.assertFalse(supervisor.refresh_host_storage(config, state))
+
+    def test_reserved_prune_phase_refreshes_the_gate_after_cleanup(self) -> None:
+        order: list[str] = []
+        with (
+            mock.patch.object(
+                supervisor, "prune_orphan_worktrees", side_effect=lambda *a, **k: order.append("prune") or False
+            ),
+            mock.patch.object(
+                supervisor,
+                "cleanup_inactive_worker_worktrees",
+                side_effect=lambda *a, **k: order.append("cleanup") or False,
+            ),
+            mock.patch.object(
+                supervisor, "refresh_host_storage", side_effect=lambda *a: order.append("refresh") or True
+            ),
+        ):
+            self.assertTrue(supervisor._run_reserved_worktree_prunes({}, {}))
+        self.assertEqual(order, ["prune", "cleanup", "refresh"])
+        with (
+            mock.patch.object(supervisor, "prune_orphan_worktrees", return_value=True),
+            mock.patch.object(supervisor, "cleanup_inactive_worker_worktrees", return_value=False),
+            mock.patch.object(supervisor, "refresh_host_storage", side_effect=OSError("statvfs")),
+        ):
+            self.assertTrue(supervisor._run_reserved_worktree_prunes({}, {}))
 
 
 class RuntimeConfigurationContractTests(unittest.TestCase):

@@ -155,6 +155,7 @@ from rewrite.worker_workspace import (
     isolated_workspace_commit_sha,
     prepare_worker_workspace,
     prune_orphan_worktrees,
+    refresh_host_storage,
     resolve_worker_base_snapshot,
     validate_worker_repository_source,
     validate_worker_workspace_binding,
@@ -18274,7 +18275,11 @@ def _run_reserved_worktree_prunes(
     config: dict[str, Any],
     state: dict[str, Any],
 ) -> bool:
-    """Prune ordinary orphaned and inactive worker worktrees."""
+    """Prune ordinary orphaned and inactive worker worktrees.
+
+    Also refreshes the host free-space reading that gates new dispatch, so
+    the gate follows the cleanup that runs in the same phase.
+    """
 
     changed = prune_orphan_worktrees(
         config,
@@ -18282,7 +18287,7 @@ def _run_reserved_worktree_prunes(
         sweep_worker_temp=True,
         reclaim_codex_catalog=True,
     )
-    return (
+    changed = (
         cleanup_inactive_worker_worktrees(
             config,
             state,
@@ -18290,6 +18295,10 @@ def _run_reserved_worktree_prunes(
         )
         or changed
     )
+    try:
+        return refresh_host_storage(config, state) or changed
+    except Exception:  # a failed free-space reading keeps the previous gate
+        return changed
 
 
 def _finalize_runtime_cycle_locked(
