@@ -259,6 +259,10 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertIsNone(pair(config))
         policy["reviewer_fallbacks"]["Codex"].append("Claude2")
         self.assertEqual(pair(config), ("Codex", "Claude2"))
+        account = supervisor.agent_account_id(config, "claude2")
+        limits = config["ready_dispatcher"]["max_concurrent_per_account"]
+        with mock.patch.dict(limits, {account: 0}):
+            self.assertIsNone(pair(config))
         config["agents"]["claude2"]["max_parallel"] = 0
         self.assertIsNone(pair(config))
         policy["reviewer_fallbacks"]["Codex"].append("Claude")

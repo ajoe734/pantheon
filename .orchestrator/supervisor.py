@@ -14285,26 +14285,28 @@ def worker_recovery_assignment_pair(
     if (
         role == "owner"
         and task.get("status") == "in_progress"
-        and owner and reviewer
+        and owner
+        and reviewer
         and not task.get("execution_resources")
         and "hosted" not in (task.get("completion_tracks") or {})
         and not task_has_explicit_recovery_hold(status, task)
         and assignment_terminal_unavailability(config, state, owner)
     ):
-        # With no health observations, only static configuration (roster,
-        # capacity and delivery topology) can rule out a future reviewer.
-        # The planner still restricts this set to its normal reviewer graph.
-        configured = [
-            name for name in known_agent_display_names(config)
-            if agent_family(name) and not assignment_terminal_unavailability(config, {}, name)
-        ]
+        # Defer live health only. Intersect the planner's usual reviewer
+        # graph with configured lanes that have a usable account and endpoint.
+        configured = set()
+        for endpoint in _configured_delivery_endpoints(config):
+            if account_concurrency_limit(config, endpoint.endpoint_id):
+                configured.add(display_name_for(config, endpoint.endpoint_id))
         for candidate_owner in owner_candidates:
             family = agent_family(candidate_owner)
             if not family:
                 continue
             pair = plan_task_assignment_pair(
                 config, task, state=state, owner_candidates=[candidate_owner],
-                allowed_reviewers=[name for name in configured if agent_family(name) != family],
+                allowed_reviewers=[
+                    name for name in configured if agent_family(name) not in (None, family)
+                ],
                 require_reviewer_ready=False,
             )
             if pair and _worker_recovery_candidate_has_capacity(
