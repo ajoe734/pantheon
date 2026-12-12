@@ -1,0 +1,65 @@
+{
+  "task_id": "CI-PROMOTE-DIFF-BUDGET-PER-CHANGE-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": "RC1 functional evidence only. No hosted verification or promotion actions.",
+  "implementation": "Use the existing Actions refs. The test merge's second parent is the promote head, whose second parent is the immutable publish snapshot. The validated workflow dispatch starts at the promote head. Git walks only first parents of the snapshot and excludes all commits reachable from the base. The net-size table always uses the full base and head.",
+  "tests": {
+    "command": ".venv-pantheon/bin/python -m pytest -q scripts/git/test_diff_budget.py scripts/test_branch_ci_gate_selection.py",
+    "result": "39 passed, 5 subtests passed",
+    "existing_assertions_changed": [],
+    "coverage": "Temporary Git histories with two 300-line merges, a 401-line merge, deletion after overflow, a direct dev commit, a previous master promotion, the 400-line boundary, dispatch, dev PR, dev push and non-promote master PR."
+  },
+  "pr_8823": {
+    "version": "v2026.12.11.12",
+    "base": "2beea4eb39f3f828e597c58b70e77aba2460fb62",
+    "test_merge": "78a86dfaad40ae10bd322faeb77b8a2d26b1496e",
+    "promote_head": "a9910affc58a1071e2579b2706fa61748d431fd9",
+    "publish_snapshot": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "baseline_exit": 1,
+    "replay_commands": [
+      "GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=master GITHUB_HEAD_REF=promote/v2026.12.11.12 GITHUB_SHA=$(git rev-parse 78a86dfaa) python3 scripts/git/diff_budget.py --base $(git rev-parse 2beea4eb3) --head $(git rev-parse 78a86dfaa)",
+      "GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF_NAME=promote/v2026.12.11.12 GITHUB_SHA=$(git rev-parse a9910affc) python3 scripts/git/diff_budget.py --base a9910affc~1 --head $(git rev-parse a9910affc)"
+    ],
+    "pull_request_exit": 0,
+    "workflow_dispatch_exit": 0,
+    "unchanged_cumulative_table": {
+      "production": "+135360 -15293 net +120067",
+      "test": "+167418 -11123 net +156295",
+      "docs/evidence": "+57470 -1958 net +55512"
+    },
+    "independent_cross_check": "For each SHA from git rev-list --first-parent 2beea4eb3..8795433fd, run git_numstat(SHA + '^1', SHA), summarize, and apply violations with .orchestrator/config.json.",
+    "changes_checked": 564,
+    "cap": 400,
+    "individual_violations": [],
+    "largest_single_addition": {
+      "sha": "507a02320725a7c1a32953293d68f39684a288a8",
+      "path": "docs/deployment/evidence/SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203/read_hosted_search_eligibility.py",
+      "lines": 395
+    },
+    "evidence_json_by_task": {
+      "GOVERNED-DATASET-LIQUIDITY-SELECTION-LETTERED-CODES-20261202": {
+        "cumulative": 455,
+        "additions_by_commit": {"84b92d655": 296, "32196daf0": 164}
+      },
+      "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201": {
+        "cumulative": 502,
+        "additions_by_commit": {"4c18bfa08": 214, "ec057cff3": 74, "570c4ac97": 217}
+      },
+      "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202": {
+        "cumulative": 807,
+        "additions_by_commit": {"5677e1efe": 355, "7f6aaa6fc": 89, "a4dd368ce": 190, "5ff4dc224": 124, "37fbc57b1": 78}
+      },
+      "PERSONA-TOOL-P0-B-20261201": {
+        "cumulative": 1014,
+        "additions_by_commit": {"fd75a83a2": 229, "9956b6032": 105, "79a2af4c2": 265, "9a93a991e": 80, "2ed7aac9a": 216, "2c6a5e58b": 157}
+      }
+    },
+    "other_checks": "Local generated-file diff guard passed. No embedded execute-plans tree at 78a86dfaa. GitHub showed Commit trailers success and Smoke acceptance skipped behind the failed guard. Service suites failed with skipped legs and is not required on master. No additional required check failure established."
+  },
+  "residual_findings": [
+    "A simulated master push for 2beea4eb3..78a86dfaa still exits 1 on the same four cumulative files. Push behavior is unchanged. This is a post-merge Branch CI risk separate from the promote PR."
+  ],
+  "runtime_budget": "Existing Diff budget step only. One additional read-only git log per promotion check. No new job, emitter, persistent runtime file or writer, zero persistent growth. Tests use self-cleaning temporary repositories.",
+  "delivery_boundary": "No workflow, protection or required check name changes. Existing promote PRs were only read. Operator acceptance remains pending for the first containing snapshot, Runtime mirror guard success, master merge and prod/<VER> tag."
+}
