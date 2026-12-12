@@ -96,7 +96,7 @@ class CodexAdapter(BaseAdapter):
             "-C",
             str(workspace_root),
             "-c",
-            f'ask_for_approval="{codex_settings.get("ask_for_approval", "never")}"',
+            f'approval_policy="{codex_settings.get("ask_for_approval", "never")}"',
             "-s",
             codex_settings.get("sandbox_mode", "workspace-write"),
             "--skip-git-repo-check",
