@@ -35,12 +35,14 @@ from services.research.alpha_replication.replication_controller import (
     _evaluation_guard,
     run_controller_tick,
 )
+from services.research.alpha_replication import revalidation_worker
 from services.research.alpha_replication.revalidation_worker import (
     CARD_EVALUATION_LEASE_SECONDS,
     CARD_EVALUATION_MAX_SECONDS,
     MARKET_EVALUATION_LOCK,
     TEMPLATE_BATCH_RUNNING_REASON,
     AlphaRevalidationWorker,
+    EvaluationDeferred,
     memory_refusal,
 )
 from services.research.alpha_replication.test_revalidation_worker import (
@@ -55,6 +57,69 @@ MIB = 1024 * 1024
 PIN = "gmd-2026-10-30-aaaaaaaaaaaa"  # the snapshot pinned when the card was compiled
 CURRENT = "gmd-2026-12-09-bbbbbbbbbbbb"  # the snapshot read at gate time
 AS_OF = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)  # settled end day 2026-12-09
+
+
+def test_a_deferred_card_does_not_hold_back_the_plain_spec_behind_it(tmp_path):
+    """One long-lived worker: a card deferred for memory stays first in the queue, no other card is tried that tick
+    (it would meet the same refusal), and the plain spec queued behind it is still claimed and evaluated."""
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority, probe=lambda: (700 * MIB, 768 * MIB))
+    first, first_entry = _card(tmp_path, "one")
+    second, second_entry = _card(tmp_path, "two")
+    plain = _queue_payload(strategy_spec_id="reg-plain-1.0.0", strategy_id="strat-plain")
+    entries = {first["strategy_spec_id"]: first_entry, second["strategy_spec_id"]: second_entry,
+               plain["strategy_spec_id"]: _registry_entry(plain, _strategy_spec(strategy_id="strat-plain"))}
+    for payload in (first, second, plain):
+        queue.enqueue(payload)
+    pr = Probe(tmp_path, entries)
+    for tick in (1, 2):  # the next tick meets the same queue: the deferred card is claimed first again
+        result = pr.run(worker)
+        assert [d["strategy_spec_id"] for d in result["deferred"]] == [first["strategy_spec_id"]]
+        assert result["card_evaluations"] == 0
+        held = queue.get_entry("tenant-a", first["strategy_spec_id"])
+        assert held["status"] == "pending" and held["attempt_count"] == 0 and held["deferral_count"] == tick
+        untouched = queue.get_entry("tenant-a", second["strategy_spec_id"])
+        assert untouched["status"] == "pending" and untouched["attempt_count"] == 0 and not untouched.get("deferral_count")
+        assert queue.get_entry("tenant-a", plain["strategy_spec_id"])["attempt_count"] >= 1
+    assert len(pr.gate_requests) == 1  # the plain spec is evaluated once and is final; no card reached the gate
+    assert MARKET_EVALUATION_LOCK.acquire(blocking=False)
+    MARKET_EVALUATION_LOCK.release()
+
+
+def test_a_non_card_deferral_still_stops_the_tick(tmp_path):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    first = _queue_payload(strategy_spec_id="reg-plain-a-1.0.0", strategy_id="strat-a")
+    second = _queue_payload(strategy_spec_id="reg-plain-b-1.0.0", strategy_id="strat-b")
+    entries = {p["strategy_spec_id"]: _registry_entry(p, _strategy_spec(strategy_id=p["strategy_id"]))
+               for p in (first, second)}
+    queue.enqueue(first)
+    queue.enqueue(second)
+    pr = Probe(tmp_path, entries)
+    with mock.patch.object(worker, "_lift_card_inputs", side_effect=EvaluationDeferred("store_unavailable")):
+        result = pr.run(worker)
+    assert [d["strategy_spec_id"] for d in result["deferred"]] == [first["strategy_spec_id"]]
+    assert queue.get_entry("tenant-a", second["strategy_spec_id"])["attempt_count"] == 0
+
+
+def test_memory_returned_by_an_earlier_read_is_released_before_the_guard_refuses(monkeypatch):
+    """Same 90% line and increment: the guard only hands freed heap back to the OS once and re-reads RSS."""
+    released = []
+    monkeypatch.setattr(revalidation_worker, "release_free_memory", lambda: released.append(1))
+    readings = iter([(700 * MIB, 768 * MIB), (100 * MIB, 768 * MIB)])
+    assert memory_refusal(lambda: next(readings)) is None and released == [1]
+    released.clear()
+    assert memory_refusal(lambda: (700 * MIB, 768 * MIB)).startswith("market_evaluation_over_memory:")
+    assert released == [1]  # one release, then the refusal stands
+    released.clear()
+    assert memory_refusal(lambda: (100 * MIB, 768 * MIB)) is None and released == []  # nothing to hand back
+    # the cap is not the thing that moved: at (RSS + 448 MiB) * 10 > limit * 9 the answer is still a refusal
+    assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None and memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+
+
+def test_release_free_memory_is_safe_without_malloc_trim(monkeypatch):
+    monkeypatch.setattr(revalidation_worker.ctypes, "CDLL", mock.Mock(side_effect=OSError("no libc")))
+    revalidation_worker.release_free_memory()
 
 
 # --- fixtures -----------------------------------------------------------------------------------------------
@@ -193,7 +258,7 @@ def test_card_gate_and_template_search_read_through_the_one_shared_loader(tmp_pa
                 "market_boundary": {"end_day": "2026-12-09"}}
 
     with mock.patch.object(gmd, "load_settled_market_dataset", loader), \
-         mock.patch("services.research.template_demand_search.market_from_dataset", lambda ds, root=None: {"symbols": []}):
+         mock.patch("services.research.template_demand_search.market_from_dataset", lambda ds, **_: {"symbols": []}):
         wiring.build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(tmp_path)}, now=lambda: AS_OF)(
             {"dataset_id": PIN, "scope": "all_governed_tw"})
     assert [k["as_of"] for k in seen] == [AS_OF]

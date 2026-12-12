@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import ctypes
+import gc
 import hashlib
 import json
 import os
@@ -185,7 +187,27 @@ def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = N
 
     ``process_rss_bytes`` + the 60-symbol evaluation increment must stay within 90% of
     ``container_memory_limit_bytes``; an unreadable RSS or limit refuses too. Returns the named reason
-    (``market_evaluation_over_memory:<rss>+<increment>:<limit>``) or ``None`` when the evaluation may start."""
+    (``market_evaluation_over_memory:<rss>+<increment>:<limit>``) or ``None`` when the evaluation may start.
+    Before refusing, memory already freed by an earlier read is handed back to the OS and RSS is read once more,
+    so a finished evaluation's retained heap does not defer every later card. The limit is the same both times."""
+    reason = _memory_refusal_now(probe, increment_bytes)
+    if reason:
+        release_free_memory()
+        reason = _memory_refusal_now(probe, increment_bytes)
+    return reason
+
+
+def release_free_memory() -> None:
+    """Collect garbage and return free heap pages to the OS (glibc ``malloc_trim``; a no-op elsewhere)."""
+    gc.collect()
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _memory_refusal_now(probe: Callable[[], tuple[int | None, int | None]] | None,
+                        increment_bytes: int | None) -> str | None:
     from services.research import template_demand_search as tds
 
     increment = increment_bytes or tds.EVALUATION_MEMORY_INCREMENT_BYTES
@@ -345,6 +367,7 @@ class AlphaRevalidationWorker:
         deferred: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         card_evaluations = 0
+        card_deferred = False
         processed_count = 0
         attempted: set[tuple[str, str]] = set()
         tick_at = _utc_now()
@@ -357,9 +380,11 @@ class AlphaRevalidationWorker:
                         claimant=self._worker_id,
                         lease_seconds=self._lease_seconds,
                         ignore_keys=attempted,
-                        # at most max_card_evaluations_per_tick card evaluations a tick: later cards wait pending
+                        # at most max_card_evaluations_per_tick card evaluations a tick: later cards wait pending,
+                        # and after one card is deferred no other card is tried this tick
                         exclude_source_kinds=(
-                            {"card"} if card_evaluations >= self._max_card_evaluations_per_tick else None
+                            {"card"} if card_deferred or card_evaluations >= self._max_card_evaluations_per_tick
+                            else None
                         ),
                     )
                     if entry is None:
@@ -536,13 +561,16 @@ class AlphaRevalidationWorker:
                             }
                         )
                     except EvaluationDeferred as exc:
-                        # Not the spec's fault and not an attempt: stays pending, nothing spent. The cause is
-                        # shared (store, memory, weekly evaluation), so the tick stops instead of trying the rest.
+                        # Not the spec's fault and not an attempt: stays pending, nothing spent. A card's cause
+                        # (memory, weekly evaluation, its data) must not hold back the plain specs queued behind it;
+                        # any other cause is shared, so the tick stops instead of trying the rest.
                         self._queue.defer_claim(
                             tenant, entry["strategy_spec_id"], claim_token=entry["claim_token"], reason=exc.reason)
                         deferred.append({"tenant_id": tenant, "strategy_spec_id": entry["strategy_spec_id"],
                                          "reason": exc.reason})
-                        break
+                        if not is_card_entry:
+                            break
+                        card_deferred = True
                     except TerminalSpecRejection as exc:
                         self._queue.mark_rejected(
                             tenant, entry["strategy_spec_id"], claim_token=entry["claim_token"],

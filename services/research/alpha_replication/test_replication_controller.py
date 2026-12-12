@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from unittest import mock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from services.research import governed_market_dataset as governed
+from services.research.alpha_replication import replication_controller
 from services.research.alpha_replication.admission import (
     ReplicationAdmissionStore,
 )
@@ -23,6 +26,10 @@ from services.research.alpha_replication.replication_controller import (
     _queue_payload_from_registry_entry,
     initialize_controller_state,
     run_controller_tick,
+)
+from services.research.alpha_replication.revalidation_worker import (
+    MARKET_EVALUATION_LOCK,
+    TEMPLATE_BATCH_RUNNING_REASON,
 )
 from services.research.experiment_orchestrator.authority import (
     ResearchAuthorityHttpClient,
@@ -748,3 +755,109 @@ def test_tick_fails_closed_on_malformed_seed_store(tmp_path) -> None:
                             environment="dev", deployment={"git_sha": "t"})
     with pytest.raises(RuntimeError, match="discovery trigger store for lineage"):
         run_controller_tick(config=config, state=state, store=state_store, writer=None)
+
+
+# --- market-evaluation concurrency contract (RC3-ALPHA-REPLICATION-TICK-MEMORY-20261212) ---------------------------
+# One whole-market allocation at a time in the worker: every template scheduler step and every card readiness load
+# holds MARKET_EVALUATION_LOCK (card gate evaluations already did).
+
+
+def _wrapped_scheduler(tmp_path, monkeypatch, boundary_builder):
+    """The real template scheduler as ``start_template_evaluation`` wraps it, without its background thread."""
+    from services.research.alpha_templates import schedule
+
+    scheduler = schedule.TemplateEvaluationScheduler(
+        schedule.ScheduleConfig(data_dir=tmp_path / "template-evaluation"), registry_service_factory=lambda: None,
+        research_store_factory=lambda path: None, boundary_builder=boundary_builder)
+    scheduler.run_forever = lambda stop, log: None
+    monkeypatch.setattr(schedule, "build_production_scheduler", lambda data_dir: scheduler)
+    monkeypatch.delenv("ALPHA_TEMPLATE_EVAL_ENABLED", raising=False)
+    assert replication_controller.start_template_evaluation(mock.Mock(data_dir=tmp_path)) is not None
+    return scheduler
+
+
+def _readiness(resolver):
+    config = mock.Mock(memory_probe=lambda: (100 * 1024**2, 768 * 1024**2), dataset_resolver=resolver)
+    return replication_controller.card_evaluation_readiness(config)
+
+
+@pytest.mark.parametrize("outcome", ["refused", "failed"])
+def test_template_due_check_holds_the_market_lock_and_releases_it(tmp_path, monkeypatch, outcome):
+    held: list[bool] = []
+
+    def boundary(**_kwargs):
+        held.append(MARKET_EVALUATION_LOCK.locked())
+        if outcome == "failed":
+            raise OSError("store unreadable")
+        raise governed.GovernedMarketDatasetError("daily_bars_store_missing", "none")
+
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, boundary)
+    if outcome == "failed":
+        with pytest.raises(OSError):
+            scheduler.step()
+    else:
+        assert scheduler.step()["action"] == "governed_data_refused"
+    assert held == [True]  # the boundary read happens before any batch and used to run unlocked
+    assert not MARKET_EVALUATION_LOCK.locked()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_card_readiness_holds_the_market_lock_for_the_dataset_load(fails):
+    held: list[bool] = []
+
+    def resolver(_binding):
+        held.append(MARKET_EVALUATION_LOCK.locked())
+        if fails:
+            raise RuntimeError("store unreadable")
+        return {"records": [1]}
+
+    reason = _readiness(resolver)({}, {})
+    assert (reason is not None and reason.startswith("evaluation_data_unavailable:")) if fails else reason is None
+    assert held == [True] and not MARKET_EVALUATION_LOCK.locked()
+
+
+def test_template_step_waits_for_a_card_load_so_at_most_one_market_read_runs(tmp_path, monkeypatch):
+    loading, release, boundary_read = threading.Event(), threading.Event(), threading.Event()
+
+    def resolver(_binding):
+        loading.set()
+        assert release.wait(5)
+        return {"records": [1]}
+
+    def boundary(**_kwargs):
+        boundary_read.set()
+        raise governed.GovernedMarketDatasetError("daily_bars_store_missing", "none")
+
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, boundary)
+    card = threading.Thread(target=_readiness(resolver), args=({}, {}))
+    template = threading.Thread(target=scheduler.step)
+    card.start()
+    assert loading.wait(5)
+    template.start()
+    assert not boundary_read.wait(0.2)
+    release.set()
+    card.join(5)
+    template.join(5)
+    assert boundary_read.is_set() and not MARKET_EVALUATION_LOCK.locked()
+
+
+def test_card_readiness_is_deferred_without_loading_while_a_template_step_runs():
+    resolver = mock.Mock()
+    with MARKET_EVALUATION_LOCK:
+        assert _readiness(resolver)({}, {}) == TEMPLATE_BATCH_RUNNING_REASON
+    resolver.assert_not_called()
+
+
+def test_failed_and_successful_ticks_leave_the_market_lock_free(tmp_path):
+    seed_path = tmp_path / "seeds.jsonl"
+    seed_path.write_text("not json\n", encoding="utf-8")
+    config = _config(tmp_path, seed_store_path=seed_path, authority=FakeAuthority())
+    state_store = ControllerStateStore(tmp_path / "state.json")
+    state = ControllerState(controller_id="c", controller_name="alpha-replication-controller", tenant_id="tenant-a",
+                            environment="dev", deployment={"git_sha": "t"})
+    with pytest.raises(RuntimeError):
+        run_controller_tick(config=config, state=state, store=state_store, writer=None)
+    assert not MARKET_EVALUATION_LOCK.locked()
+    seed_path.write_text('{"source_id": "a"}\n', encoding="utf-8")
+    assert run_controller_tick(config=config, state=state, store=state_store, writer=None)
+    assert not MARKET_EVALUATION_LOCK.locked()
