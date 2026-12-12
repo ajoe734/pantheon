@@ -24,5 +24,12 @@
     "growth_per_day": "worst case 100% of meetings carry a maximal CJK question: 1.3 meetings/day x ~6 upserts x ~1.5 KB = ~12 KB/day (~9 meetings/week x 6 x 1.5 KB = ~81 KB/week); typical ASCII/short question is a few KB/day. Against the manifest's ~90-320 KB/day base meeting lifecycle this is <= ~4-13% incremental",
     "cap": "per-value 500 chars and the existing meeting-count caps above. Honest gap: no whole-writer byte/row cap exists in code for consult_lifecycle_events.jsonl (manifest bound_status=unreviewed, RC3 WP3.1); this task does not add one",
     "cleanup": "none added; existing append-only journal retention/compaction remains open under RC3 WP3.1 and covers this field unchanged. Unchanged retries write 0 new events. Storage manifest entry for the writer is unchanged (no new writer registered; field growth recorded here)"
+  },
+  "baseline_refresh": {
+    "merged_dev_commit": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+    "merge_commit": "4db9e6d6e46c694f68b9480e7e6c7e1eabc799c9",
+    "conflicts": "none; product diff against the merged baseline is unchanged (same six task files)",
+    "run": "at merge commit: 424 passed, 18 skipped (test_meeting_triggers.py, test_persona_meetings.py, test_persona_meeting_action_loop.py, test_consultation_meeting_rounds.py, test_ingest_schedule_incremental_replay.py)",
+    "skips": "skipped tests are not counted as verified; full required CI runs on the new head"
   }
 }
