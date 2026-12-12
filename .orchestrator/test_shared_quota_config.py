@@ -367,11 +367,20 @@ class SharedQuotaConfigTests(unittest.TestCase):
         _, state, task = self._lost_owner_replay()
         receipt = {"status": "pending", "recovery_role": "owner",
                    "reason_kind": "worker_process_missing", "worker": {"agent": "Claude2"}}
-        self.push("Claude", "Codex")
+        first = self.push("Claude", "Codex")
         self.push("Claude2", "Codex")
         self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Codex": ["Claude2", "Claude"]}
         self.assertIsNone(supervisor.worker_recovery_assignment_pair(
             self.config, state, {"tasks": [task]}, task, receipt))
+        # The local branch may lag behind the pushed partial head.
+        git = fixtures.LostLeaseWorkspaceRecoveryTests._git
+        git(self.source, "checkout", "dev")
+        git(self.source, "branch", "-f", "task/TASK-1", first["head_sha"])
+        self.assertIsNone(supervisor.worker_recovery_assignment_pair(
+            self.config, state, {"tasks": [task]}, task, receipt))
+        self.config["worker_reassignment"]["reviewer_fallbacks"]["Codex"].append("Antigravity")
+        self.assertEqual(supervisor.worker_recovery_assignment_pair(
+            self.config, state, {"tasks": [task]}, task, receipt), ("Codex", "Antigravity"))
 
     def _reopened_owner_replay(self, previous=None, *, refresh=False, extra_change=False):
         harness, state, task = self._lost_owner_replay()

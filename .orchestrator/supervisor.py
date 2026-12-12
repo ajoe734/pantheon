@@ -11951,7 +11951,7 @@ def task_has_explicit_recovery_hold(
 
 def _source_owner_pair(
     config: dict[str, Any], state: dict[str, Any], task: dict[str, Any],
-    candidate_owner: str, *, excluded_reviewers: set[str] | None = None,
+    candidate_owner: str, *, excluded_reviewers: set[str], ready_pairs_tried: bool = False,
 ) -> tuple[str, str] | None:
     """Defer reviewer health only, never configured capacity or independence."""
     family = agent_family(candidate_owner)
@@ -11965,7 +11965,7 @@ def _source_owner_pair(
     allowed = [name for name in configured if agent_family(name) not in (None, family)]
     # Lost-lease recovery already tried ready pairs for every owner. The
     # rejecting reviewer is a new owner candidate here, so try ready first.
-    for require_ready in ((True, False) if excluded_reviewers else (False,)):
+    for require_ready in ((False,) if ready_pairs_tried else (True, False)):
         pair = plan_task_assignment_pair(
             config, task, state=state, owner_candidates=[candidate_owner],
             allowed_reviewers=allowed, excluded_reviewers=excluded_reviewers,
@@ -14508,7 +14508,9 @@ def worker_recovery_assignment_pair(
         if authors is None:
             return None
         for candidate_owner in owner_candidates:
-            pair = _source_owner_pair(config, state, task, candidate_owner, excluded_reviewers=authors)
+            pair = _source_owner_pair(
+                config, state, task, candidate_owner, excluded_reviewers=authors, ready_pairs_tried=True,
+            )
             if pair and _worker_recovery_candidate_has_capacity(
                 config, state, status, task,
                 owner=pair[0], reviewer=pair[1], target_agent=pair[0],
