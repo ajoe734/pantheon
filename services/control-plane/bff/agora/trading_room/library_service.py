@@ -572,7 +572,9 @@ class LibraryService:
                 {
                     "widget_type": w.get("widgetType"),
                     "renderer_mode": (entries.get(str(w.get("widgetType"))) or {}).get("renderer", "chart_spec"),
-                    "chart_spec_version": str(self._pick(w.get("chartSpec"), "spec_version", "version") or "1.0"),
+                    # A chartless successor widget pins no chart version.
+                    **({"chart_spec_version": str(self._pick(w.get("chartSpec"), "spec_version", "version") or "1.0")}
+                       if "chartSpec" in w else {}),
                     "widget_spec_version": str(_widget_runtime_value(w, "spec_version") or "2.0"),
                 }
                 for w in widgets
@@ -598,6 +600,31 @@ class LibraryService:
         }
         self._assert_pinned(lock)
         return lock
+
+    @staticmethod
+    def _assert_lock_matches(supplied: Dict[str, Any], expected: Dict[str, Any]) -> None:
+        """An imported lock's registry, versions and pins must be the ones its payload would lock.
+
+        Historical locks stay readable: absent definitions/pins are accepted, as is the constant chart
+        version "1.0" written by locks that predate ``widget_spec_version``.
+        """
+        ok = supplied["registry"].get("registry_version") == expected["registry"]["registry_version"]
+        definitions = supplied.get("widget_definitions")
+        if definitions not in (None, []):
+            ok = ok and isinstance(definitions, list) and len(definitions) == len(expected["widget_definitions"]) and all(
+                isinstance(got, dict) and all(
+                    value == want.get(key)
+                    or (key == "chart_spec_version" and value == "1.0" and "widget_spec_version" not in got)
+                    for key, value in got.items())
+                for got, want in zip(definitions, expected["widget_definitions"]))
+        for key in ("plugins", "factor_rules"):
+            pins = supplied.get(key)
+            if pins is not None:
+                ok = ok and isinstance(pins, list) and all(pin in expected[key] for pin in pins)
+        ok = ok and supplied.get("vega_runtime") in (None, expected["vega_runtime"])
+        if not ok:
+            raise validation("library_schema_or_registry_incompatible",
+                             "dependency_lock does not match the package payload")
 
     @staticmethod
     def _pick(node: Any, *names: str) -> Any:
@@ -1664,6 +1691,8 @@ class LibraryService:
             raise validation("library_schema_or_registry_incompatible", "Unknown registry release")
         if lock_registry.get("registry_checksum") != checksum:
             raise validation("library_schema_or_registry_incompatible", "Registry checksum drift")
+        self._assert_lock_matches(pkg["dependency_lock"], self._build_lock(
+            pkg["asset_kind"], pkg["payload"], widgets, revision_id="import", content_sha=pkg["content_sha256"]))
         idem = self._idem(idempotency_key, op="library.import", resource=caller["user_id"], method="POST",
                           path="/bff/agora/library/import", if_match=None, body={"package_sha256": pkg["package_sha256"]})
 
@@ -1820,7 +1849,10 @@ class LibraryService:
                 target = id_map.get(str(slot.get("widget_id")))
                 for widget in widgets_in:
                     if widget["id"] == target:
+                        locked = self._factor_rule_pins([widget])
                         self._set_path(widget, str(slot["path"]), bindings[sid])
+                        if self._factor_rule_pins([widget]) != locked:
+                            raise validation("library_slot_invalid", f"slot {sid} cannot change a locked factor rule")
         if views_in is None:
             views = ws.get("views") or []
             if not views:

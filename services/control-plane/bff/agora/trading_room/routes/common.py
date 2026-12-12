@@ -1072,12 +1072,14 @@ def _to_registry_widget_spec(
     }
     declared_spec = _widget_runtime_value(widget, "spec_version")
     successor = declared_spec in ("2.1", "2.2")
-    # Successor specs are validated exactly as submitted; only legacy 2.0 projections default empty containers.
+    # Successor specs are validated exactly as submitted (a chartless builtin/plugin gets no dummy chart);
+    # only legacy 2.0 projections default empty containers.
     containers = {
         target: widget.get(source) if successor else widget.get(source) or empty()
         for target, source, empty in (
             ("query", "query", dict), ("chart_spec", "chartSpec", dict), ("interactions", "interactions", list)
         )
+        if not (successor and source == "chartSpec" and source not in widget)
     }
     return {
         **{name: value for name, value in runtime.items() if value is not None},
@@ -1169,6 +1171,9 @@ def _validate_widget(
         )
         if key not in widget
     ]
+    # 2.1/2.2 require a chart only in chart_spec render mode, which the versioned validator enforces.
+    if "chartSpec" in missing and _widget_runtime_value(widget, "spec_version") in ("2.1", "2.2"):
+        missing.remove("chartSpec")
     if require_data_availability and "dataAvailability" not in widget:
         missing.append("dataAvailability")
     if missing:
