@@ -302,16 +302,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
             state["delivery_health"][bucket].update(fresh[bucket])
         self.assertEqual(pair(state), ("Antigravity", "Codex"))
 
-    def test_lost_owner_resumes_once_before_independent_review(self):
-        harness, state, task = self._lost_owner_replay()
-        worker = harness._worker(agent_id="claude2")
-        harness._store_started(state, worker)
-        audit = []
-
-        def drain(config):
-            audit.extend(supervisor.load_status(config)["status_activity_outbox"]["events"])
-            return harness._drain_status_outbox(config)
-
+    def _source_branch(self, harness):
         source = harness.root.parent / "source"
         git = fixtures.LostLeaseWorkspaceRecoveryTests._git
         git(source, "init", "-b", "dev")
@@ -333,6 +324,76 @@ class SharedQuotaConfigTests(unittest.TestCase):
             binding["base_sha"] = git(source, "rev-parse", "origin/dev")
             return binding
 
+        return source, push
+
+    def _reopened_owner_replay(self):
+        harness, state, task = self._lost_owner_replay()
+        state["workers"].clear()
+        source, push = self._source_branch(harness)
+        original = push("Claude2", "Codex")
+        task.update(status="review", generation=3, delivery_binding=original,
+                    worker_recovery={"receipt_id": "old", "status": "materialized",
+                                     "replacement_generation": 3})
+        status = {"tasks": [task], "blockers": [], "handoffs": []}
+        bridge = {key: original[key] for key in ("pr", "head_sha", "head_branch", "base")}
+        bridge.update(actor="Codex", decision="reopen", mode="pull_request_review",
+                      github_review_id=123)
+        with (
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch.object(ai_status, "current_actor", return_value="Codex"),
+            mock.patch.object(ai_status, "consume_external_mutation_preflight",
+                              return_value={"github_review_bridge": bridge}),
+        ):
+            ai_status.command_reopen(status, ["TASK-1", "Fix rejected source"])
+        self.assertEqual(task["review_requeue_intent"]["status"], "pending")
+        supervisor.write_status(self.config, status, source="test-reopen")
+        audit = []
+
+        def drain(config):
+            audit.extend(supervisor.load_status(config)["status_activity_outbox"]["events"])
+            return harness._drain_status_outbox(config)
+
+        self.enterContext(mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain))
+        return state, status, source, push, original, audit
+
+    def test_reopened_owner_requeues_once_and_needs_fresh_review(self):
+        state, status, source, push, original, audit = self._reopened_owner_replay()
+        self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        latest = supervisor.load_status(self.config)
+        task = latest["tasks"][0]
+        self.assertEqual((task["owner"], task["reviewer"], task["generation"]),
+                         ("Codex", "Claude", 4))
+        self.assertIn("Fix rejected source", task["next"])
+        self.assertNotIn("review_requeue_intent", task)
+        self.assertEqual(task["worker_recovery"], status["tasks"][0]["worker_recovery"])
+        self.assertEqual(latest["handoffs"][0]["status"], "done")
+        self.assertEqual([e["type"] for e in audit], ["task_reassigned"])
+        self.assertNotIn("review_independence_exception", audit[0])
+        self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        self.assertEqual(supervisor.queue_events(state), [])
+        for _ in range(2):
+            plan = supervisor.build_dispatch_plan(
+                self.config, state, latest, supervisor.queue_events(state), live_total=0)
+            supervisor.reserve_dispatch_plan(self.config, state, plan)
+            state = json.loads(json.dumps(state))
+        (event,) = supervisor.queue_events(state)
+        self.assertEqual((event["target_agent"], event["task_generation"], event["reason"]),
+                         ("Codex", 4, supervisor.REASON_OWNED_IN_PROGRESS))
+        self.assertNotIn("review_requeue_intent_id", event)
+        state["queue"]["events"][event["event_id"]]["status"] = "completed"
+        self._verify_changed_head_review(state, latest, source, push, original, audit)
+
+    def test_lost_owner_resumes_once_before_independent_review(self):
+        harness, state, task = self._lost_owner_replay()
+        worker = harness._worker(agent_id="claude2")
+        harness._store_started(state, worker)
+        audit = []
+
+        def drain(config):
+            audit.extend(supervisor.load_status(config)["status_activity_outbox"]["events"])
+            return harness._drain_status_outbox(config)
+
+        source, push = self._source_branch(harness)
         original = push("Claude2", "Codex")
         self.assertEqual(supervisor.task_branch_incumbent_pair(self.config, task), ("Claude2", "Codex"))
         with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain):
@@ -369,6 +430,9 @@ class SharedQuotaConfigTests(unittest.TestCase):
 
         (assignment,) = [e for e in audit if e["type"] == "task_reassigned"]
         self.assertNotIn("review_independence_exception", assignment)
+        self._verify_changed_head_review(state, latest, source, push, original, audit)
+
+    def _verify_changed_head_review(self, state, latest, source, push, original, audit):
         task = latest["tasks"][0]
         args = ["TASK-1", task["reviewer"], "review the replacement head"]
         # Only the external PR lookup and I/O are simulated. Check real git
@@ -401,7 +465,8 @@ class SharedQuotaConfigTests(unittest.TestCase):
 
         def plan():
             return supervisor.build_dispatch_plan(
-                self.config, state, latest, supervisor.queue_events(state), live_total=2)
+                self.config, state, latest, supervisor.queue_events(state), live_total=sum(
+                    worker["status"] == "running" for worker in state["workers"].values()))
 
         self.assertEqual(plan()["events"], [])
         self.now += timedelta(minutes=6)
