@@ -586,7 +586,7 @@ def bind_worker_sandbox(
                 raise RuntimeError(f"worker temp root contains a symlink: {base}")
             if base in (Path("/"), Path("/tmp"), Path("/var/tmp"), Path.home().resolve()):
                 raise RuntimeError(f"worker temp requires a dedicated root: {base}")
-            if base.is_dir():
+            if base == wt.parent or base.is_dir():
                 temp_mounts.extend(["--ro-bind", str(base), str(base)])
         if wt.parent == managed:
             temp_mounts.extend(["--bind", str(wt), str(wt)])

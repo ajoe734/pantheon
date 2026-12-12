@@ -2754,7 +2754,7 @@ def remove_worker_temp_dir(path: Path, root: Path | None = None) -> bool:
     base = Path(root) if root is not None else worker_temp_root()
     target = Path(path)
     try:
-        if target.parent.resolve() != base.resolve():
+        if first_symlink_component(base) is not None or target.parent.absolute() != base.absolute():
             return False
         if target.is_symlink():
             target.unlink()
@@ -2763,7 +2763,7 @@ def remove_worker_temp_dir(path: Path, root: Path | None = None) -> bool:
             return False
         shutil.rmtree(target, ignore_errors=True)
         return not target.exists()
-    except OSError:
+    except (OSError, RuntimeError):
         return False
 
 
@@ -2793,10 +2793,10 @@ def prune_orphan_worker_temp(
         # A worker's private /proc cannot establish host liveness. Even its
         # writable child would lose files to rmtree through the read-only
         # parent. Check the mount itself so aliases and env -i cannot bypass it.
-        if os.statvfs(base).f_flag & os.ST_RDONLY:
+        if first_symlink_component(base) is not None or os.statvfs(base).f_flag & os.ST_RDONLY:
             return removed
         entries = list(os.scandir(base))
-    except OSError:
+    except (OSError, RuntimeError):
         return removed
     for entry in entries:
         match = _WORKER_TEMP_NAME_RE.match(entry.name)

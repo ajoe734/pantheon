@@ -2076,7 +2076,16 @@ class WorkerTempDirTests(unittest.TestCase):
         alias.symlink_to(self.root)
         with self.assertRaises(RuntimeError):
             worker_workspace.create_worker_temp_dir("own", 333, alias)
+        self.assertFalse(worker_workspace.remove_worker_temp_dir(alias / live.name, alias))
+        self.assertEqual(worker_workspace.prune_orphan_worker_temp(alias, is_alive=lambda *_: False), [])
         self.assertTrue(live.is_dir())
+
+    def test_host_reclaims_a_reaped_process_without_a_liveness_stub(self) -> None:
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            dead = worker_workspace.create_worker_temp_dir("exited", child.pid)
+            self.assertEqual(child.wait(timeout=10), 0)
+        self.assertEqual(worker_workspace.prune_orphan_worker_temp(), [dead.name])
+        self.assertFalse(dead.exists())
 
     def test_readonly_or_unknown_mount_never_consults_private_pids(self) -> None:
         live = worker_workspace.create_worker_temp_dir("live", 222)

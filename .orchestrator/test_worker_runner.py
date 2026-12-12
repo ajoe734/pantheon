@@ -160,6 +160,7 @@ for root in (None, own.parent, own / "alias"):
     assert ww.prune_orphan_worker_temp(root, is_alive=lambda *_: False) == []
 for mutate in (
     lambda: (sibling / "marker").write_text("lost"),
+    lambda: (ww.worker_temp_root() / "222-live" / "marker").write_text("lost"),
     lambda: (own / "alias" / sibling.name / "marker").unlink(),
     lambda: sibling.rename(own.parent / "renamed"),
     lambda: (own.parent / "new").mkdir(),
