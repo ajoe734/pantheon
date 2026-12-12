@@ -7,6 +7,7 @@ market snapshots, and audit logging.
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 from fastapi import APIRouter, Header, HTTPException, Query
@@ -28,7 +29,9 @@ from ..api_models import (
 )
 from ..connectors import SourceEvidenceError
 from ..pg_store import SOURCE_RECORD_PAGE_MAX, read_source_records_page
-from ..daily_bars_reader import SNAPSHOT_CLOSES, DailyBarsReader, join_snapshot_with_daily_bars
+from ..daily_bars_reader import (
+    MAX_WINDOW_CLOSES, SNAPSHOT_CLOSES, DailyBarsReader, DailyBarsReadLimit, join_snapshot_with_daily_bars,
+)
 from ..requirement_state import (
     DAILY_SNAPSHOT_DATASET,
     MarketSnapshotStateError,
@@ -50,7 +53,10 @@ _JOBS_DEFAULT_PAGE_SIZE = 100
 _JOBS_MAX_PAGE_SIZE = 250
 
 
-def _source_read_tenant(authorization: str | None, requested: str | None, *, required_roles: Sequence[str] = _SOURCE_INGEST_READ_ROLES) -> str:
+def _source_read_tenant(
+    authorization: str | None, requested: str | None, *,
+    required_roles: Sequence[str] = _SOURCE_INGEST_READ_ROLES, required_source: str | None = None,
+) -> str:
     try:
         context: AuthContext = validate_request_auth(
             authorization=authorization,
@@ -60,6 +66,10 @@ def _source_read_tenant(authorization: str | None, requested: str | None, *, req
     except AuthError as exc:
         raise HTTPException(status_code=503 if exc.status_code >= 500 else exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
     claims = context.claims
+    if required_source is not None:
+        sources = claims.get("data_sources")
+        if context.token_kind != "jwt" or not isinstance(sources, list) or required_source not in sources:
+            raise HTTPException(status_code=403, detail={"code": "DATASET_NOT_ENTITLED"})
     primary = ("tenant_id", "tenantId", "tenant.id", "tid", "org_id", "organization.id", "organization_id")
 
     def collect(paths: tuple[str, ...]) -> list[str]:
@@ -298,6 +308,39 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
             else:
                 public["closes"] = joined["closes"]
         return public
+
+    @router.get("/api/source-ingest/history/daily-bars")
+    def get_daily_bars(
+        dataset_ref: Literal["tw_price_daily"], frequency: Literal["1d"],
+        symbol: str = Query(..., min_length=1, max_length=64),
+        start: str = Query(..., max_length=40), end: str = Query(..., max_length=40),
+        cutoff: str = Query(..., max_length=40),
+        warmup_bars: int = Query(..., ge=0, lt=MAX_WINDOW_CLOSES),
+        limit: int = Query(..., ge=1, le=MAX_WINDOW_CLOSES),
+        authorization: str | None = Header(default=None),
+        tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        """Read dated OHLCV only from the existing daily partitions, never a connector."""
+        _source_read_tenant(authorization, tenant_id, required_source="market.ohlcv")
+        try:
+            bounds = [datetime.fromisoformat(t.replace("Z", "+00:00")) for t in (start, end, cutoff)]
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail={"code": "invalid_daily_window"}) from exc
+        try:
+            reader = getattr(runtime, "_min_closes_reader", None)
+            if reader is None:
+                reader = runtime._min_closes_reader = DailyBarsReader(runtime.MARKET_DATA_STORAGE_ROOT)
+            window = reader.read_daily_window(symbol, *bounds, warmup_bars, limit)
+        except DailyBarsReadLimit as exc:
+            raise HTTPException(status_code=422, detail={"code": "invalid_daily_window"}) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail={"code": "daily_bars_unavailable"}) from exc
+        return {
+            "schema_version": "daily_bars.window.v1",
+            "query": {"dataset_ref": dataset_ref, "symbol": symbol, "frequency": frequency,
+                      "start": start, "end": end, "cutoff": cutoff, "warmup_bars": warmup_bars, "limit": limit},
+            **window,
+        }
 
     @router.get("/api/source-ingest/history/availability")
     def get_history_availability(symbols: str = Query(..., min_length=1)) -> dict[str, Any]:

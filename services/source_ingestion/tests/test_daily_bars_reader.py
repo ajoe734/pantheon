@@ -235,3 +235,42 @@ def test_cold_process_read_of_one_symbol_two_years_returns_every_bar(tmp_path):
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          cwd=str(__import__("pathlib").Path(__file__).resolve().parents[3]))
     assert __import__("json").loads(out.stdout) == [504, ds[0], ds[-1]]
+
+
+def test_dated_window_selects_before_read_and_masks_late_publications(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    store = DailyBarsStore(tmp_path)
+    dates = trading_days(6)
+    for day in dates:
+        row = make_rows(1, trade_date=day)[0]
+        if day != dates[0]:
+            row["available_time"] = datetime.fromisoformat(day + "T07:00:00+00:00")
+        store.write_day(day, [row], ingest_run_id=day)
+    reader = DailyBarsReader(tmp_path)
+    opened = []
+    read = reader._read_one_date
+
+    def record(day, *args):
+        opened.append(day)
+        return read(day, *args)
+
+    monkeypatch.setattr(reader, "_read_one_date", record)
+    start = datetime.fromisoformat(dates[3] + "T13:30:00+08:00")
+    end = datetime.fromisoformat(dates[4] + "T06:00:00+00:00")
+    with pytest.raises(DailyBarsReadLimit):
+        reader.read_daily_window("1000", start, end, end, 2, 3)
+    with pytest.raises(DailyBarsReadLimit):
+        reader.read_daily_window("1000", start, end, start, 2, 4)
+    with pytest.raises(DailyBarsReadLimit):
+        reader.read_daily_window("1000", start, end, end, 2, 505)
+    assert not opened
+    window = reader.read_daily_window("1000", start, end, end, 2, 4)
+    assert sorted(opened) == dates[1:5]
+    assert [b["close"] for b in window["bars"]] == [10.5, 10.5, 10.5, None]
+    assert window["bars"][-1]["available_time"] == dates[4] + "T07:00:00+00:00"
+    later = reader.read_daily_window("1000", start, end, end + timedelta(hours=2), 2, 4)
+    assert later["bars"][-1]["close"] == 10.5
+    assert later["dataset_version"] != window["dataset_version"]
+    assert later["calendar_version"] == window["calendar_version"]
+    assert reader.read_daily_window("1000", start, end, end, 3, 5) == {"reason": "pit_metadata_required"}
