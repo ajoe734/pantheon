@@ -107,6 +107,49 @@ def stable_ref(prefix: str, value: str) -> str:
     return f"{prefix}-{slug}-{digest}" if slug else f"{prefix}-{digest}"
 
 
+# Collector sources whose items are individual posts of one board page. The collector gives every
+# post a native item id and a "#article-"/"#reel-" URL fragment, but URL normalization drops the
+# fragment, so the page URL is not an identity. Other social sources (PTT, Threads, YouTube) have
+# one URL per post and keep their URL key.
+SOCIAL_BOARD_POST_SOURCES: Mapping[str, str] = {
+    "collector-tw-cmoney-forum": "cmoney-",
+    "collector-tw-instagram-popular": "ig-reel-",
+}
+
+
+def social_board_post_key(collector_source: str, post_id: Any) -> str | None:
+    """Per-post source dedupe key for a collector cmoney/Instagram native post id, else None."""
+    prefix = SOCIAL_BOARD_POST_SOURCES.get(str(collector_source or ""))
+    post = str(post_id or "").strip()
+    if not prefix or not post.startswith(prefix) or len(post) == len(prefix) or re.search(r"\s", post):
+        return None
+    return f"collector-post:{collector_source}:{post}"
+
+
+def social_board_post_dedupe_key(record: SourceRecord) -> str | None:
+    """Per-post source dedupe key of a collector cmoney/Instagram post record, else None (URL key stays)."""
+    if record.source_type.value != "social":
+        return None
+    collector = record.metadata.get("collector")
+    collector_source = str(collector.get("source_id") or "") if isinstance(collector, Mapping) else ""
+    return social_board_post_key(collector_source, record.metadata.get("post_id"))
+
+
+def adopt_stored_capture_identity(repository: Any, record: SourceRecord, page_keyed: SourceRecord, item: EvidenceItem) -> EvidenceItem:
+    """Reuse the evidence identity of this capture when it was first stored under the board-page key.
+
+    The re-key tool keeps evidence ids and evidence dedupe keys, so a replay of an old capture must
+    resolve to them; deriving a key from the per-post key would store the same capture twice.
+    """
+    legacy_key = (f"{page_keyed.metadata['source_dedupe_key']}#item:{item.item_type}:"
+                  f"{page_keyed.metadata['content_hash']}")
+    stored = repository.get_evidence_item_by_dedupe_key(legacy_key, tenant_id=page_keyed.tenant_id)
+    if stored is None or stored.metadata.get("post_id") != record.metadata.get("post_id"):
+        return item
+    return replace(item, metadata={**item.metadata, "evidence_dedupe_key": legacy_key,
+                                   "evidence_owner_id": stored.evidence_item_id})
+
+
 def list_metadata(value: Any, default: list[str]) -> list[str]:
     if isinstance(value, list):
         normalized = [str(item).strip() for item in value if str(item).strip()]
@@ -538,11 +581,16 @@ def persist_source_evidence_refs(
     connector_license_scope = connector.license_scope if connector else None
     for record in source_records:
         candidate_source = normalize_source_record(record, connector_license_scope=connector_license_scope)
+        delivered = isinstance(getattr(result, "collector_delivery", None), CollectorDelivery)
         verified_market = (
-            isinstance(getattr(result, "collector_delivery", None), CollectorDelivery)
+            delivered
             and record.source_type.value == "market"
             and isinstance(record.metadata.get("collector"), Mapping)
         )
+        # A verified cmoney article or Instagram reel keeps its own source identity; the
+        # normalized page URL (fragment dropped) is only the board and would merge every post.
+        social_post_key = social_board_post_dedupe_key(record) if delivered else None
+        page_keyed_source = candidate_source
         if verified_market:
             # One exchange URL describes thousands of distinct verified market
             # items. URL-only dedupe retained the first prefix's run forever,
@@ -552,6 +600,10 @@ def persist_source_evidence_refs(
                       "collector-bundle" if record.metadata.get("collector_market_bundle") else "collector-market")
             candidate_source = replace(candidate_source, metadata={
                 **candidate_source.metadata, "source_dedupe_key": f"{prefix}:{record.source_id}",
+            })
+        elif social_post_key:
+            candidate_source = replace(candidate_source, metadata={
+                **candidate_source.metadata, "source_dedupe_key": social_post_key,
             })
         source_dedupe_key = str(candidate_source.metadata["source_dedupe_key"])
         # Verified collector market dedupe keys contain the complete native source id
@@ -564,10 +616,14 @@ def persist_source_evidence_refs(
             or candidate_source
         )
         source_owner_by_dedupe_key[source_dedupe_key] = source_owner
-        if verified_market:
-            normalized_source = candidate_source
+        if verified_market or social_post_key:
+            # The evidence key is derived from the overridden source key, never the page URL.
+            normalized_source = candidate_source if source_owner.source_id == candidate_source.source_id else source_owner
+            raw_item = evidence_item_for_record(record, result.run)
+            if social_post_key:
+                raw_item = adopt_stored_capture_identity(evidence_repository, record, page_keyed_source, raw_item)
             normalized_item = normalize_evidence_item(
-                candidate_source, evidence_item_for_record(record, result.run),
+                candidate_source, raw_item,
                 source_owner_id=source_owner.source_id,
             )
         else:

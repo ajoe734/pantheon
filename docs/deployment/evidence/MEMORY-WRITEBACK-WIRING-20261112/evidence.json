@@ -1,12 +1,241 @@
 {
   "task_id": "MEMORY-WRITEBACK-WIRING-20261112",
-  "owner": "Codex",
-  "reviewer": "Claude",
-  "recorded_at": "2026-11-12",
-  "source_status": "implemented_pending_independent_review",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "recorded_at": "2026-12-12",
+  "source_status": "residual_implemented_pending_independent_review",
   "hosted_status": "external_wait",
-  "integration_base": "7b685a15d4804942c06279c6de4f22c4df1e3161",
+  "integration_base": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
   "review_decision": "pending_assigned_reviewer",
+  "prior_pr_7262_functional_receipt": {
+    "owner": "Codex",
+    "reviewer": "Claude",
+    "recorded_at": "2026-11-12",
+    "pr": "https://github.com/ajoe734/pantheon/pull/7262",
+    "head_sha": "7eef88170527a97aeb23217291e8f8ecfb246317",
+    "merge_commit": "caec3f40727c6bf7dd73c710625deff81b5fd4eb",
+    "integration_base": "7b685a15d4804942c06279c6de4f22c4df1e3161",
+    "review_url": "https://github.com/ajoe734/pantheon/pull/7262#pullrequestreview-5880432691",
+    "source_functional_record": "Preserved unchanged from canonical task completion_tracks.functional."
+  },
+  "prior_pr_8819_review_receipt": {
+    "owner": "Antigravity2",
+    "reviewer": "Codex",
+    "recorded_at": "2026-12-12T01:26:51Z",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8819",
+    "head_sha": "298ca5d1138891d322cbf0dcbba17703c8c48ea5",
+    "integration_base": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "review_url": "https://github.com/ajoe734/pantheon/pull/8819#pullrequestreview-6309340600",
+    "superseded_reason": "Branch CI Gate Smoke acceptance failed on pre-existing services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py 30-day retention expiration before PR #8818 landed on dev. Retained as genuine historical product-review evidence; old-head checks and approval do not approve the new composed head."
+  },
+  "prior_pr_8819_reopen_receipt": {
+    "owner": "Antigravity2",
+    "reviewer": "Codex",
+    "recorded_at": "2026-12-12T04:09:26Z",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8819",
+    "head_sha": "2f6f25d6a2c1921a1712b3a3b6d755df6cb0d063",
+    "integration_base": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+    "reason": "P2 missing AGENTS.md Runtime Budget / WP4.1 acceptance evidence for changed recurring job learning-feedback-bridge (no product logic defect found); resolved by adding runtime_budget_acceptance below and in services/memory/MEMORY_LAYER_DESIGN_NOTE.md."
+  },
+  "residual_20261212_postmortem_binding_owner": {
+    "scope": "Published postmortem learning_feedback_bridge must resolve the real Persona owner of persona_capital_binding_id via Capital GET /api/bindings/{binding_id}, never derive a persona ID by stripping pcb-.",
+    "dev_baseline_refresh_20261212": {
+      "merged_dev_commit": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+      "merge_commit_on_branch": "2c60436ce2e261c1b91d09c2948d7e1d3c494b91",
+      "source_pr": "https://github.com/ajoe734/pantheon/pull/8818",
+      "inherited_replay_test_path": "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+      "inherited_replay_test_blob": "0d199faff8c767c402a068df1c34c6e13f58b6f3",
+      "inherited_replay_test_check": "retention_days=0 verified on line 179; passed in composed batch 1.",
+      "product_diff_preserved": "Exact byte-for-byte product/test/compose diff preserved relative to 8795433fdc..298ca5d11; merged fixed dev baseline once without waiting for #8821. Fresh independent Codex review and full required CI remain required for the new exact head."
+    },
+    "offline_source_evidence": {
+      "path": "/tmp/pantheon-memory-owner-readback-c0lcugr0/offline-comparison.json",
+      "sha256": "ce86b8db5c5b6a509c67450b6cd5f52340a4a0df56c0847ca216fba2bede82e0",
+      "source_event_id": "pm-inc-drift-81c0a1940304",
+      "binding_id": "pcb-persona-paper-a81b4fd15944698341aa",
+      "runtime_id": "rt-3b65a843",
+      "previous_misattributed_sponsor": "persona-paper-a81b4fd15944698341aa",
+      "real_owner_persona_id": "persona-ee7112a829d38b9135ac",
+      "tenant_id": "tenant-dev"
+    },
+    "changes": [
+      "Removed parse_persona_id_from_pcb from services/persona/learning_feedback_bridge.py; added fail-closed resolve_persona_owner_for_binding calling Capital GET /api/bindings/{binding_id} with verified binding_id, tenant_id, capital_pool_id, and claimed persona_id checks.",
+      "Wired existing read-only dev-paper-capital-reader-tokens volume (/run/pantheon-capital-read/DEPLOYMENT_CAPITAL_SERVICE_TOKEN) and CAPITAL_API_URL=http://capital:8092 to learning-feedback-bridge in docker-compose.yml with zero new credentials, issuers, volumes, persistent writers, or jobs; retained 30s cadence and existing 256m container mem_limit (explicit cap/unbounded-sink accounting in runtime_budget_acceptance).",
+      "Documented the binding owner resolution contract and WP4.1 runtime budget in services/memory/MEMORY_LAYER_DESIGN_NOTE.md.",
+      "Added integration regressions in services/research/tests/test_memory_writeback_wiring.py (driving real learning_feedback_bridge, real Capital strict-JWT route, real Memory learn-feedback/retrieve, and real Governance authz with only urllib.request.urlopen faked) and updated services/postmortems/test_main_routes.py."
+    ],
+    "runtime_budget_acceptance": {
+      "policy_basis": "AGENTS.md Runtime Budget and docs/operations/remediation-plan-20261117.md WP4.1 for changed existing recurring job learning-feedback-bridge (zero new jobs, emitters, or persistent writers).",
+      "cadence": "Existing docker-compose.yml:2481 --poll 30 --skip-openclaw-sync (30s sleep between ticks => <=2880 ticks/day).",
+      "hosted_population_and_sizing_assumptions": {
+        "observed_hosted_dev_population": "3 active trading personas + 1 trader servant paper book = 4 active hosted paper bindings (rt-ad81501b, rt-3252fa75, rt-3b65a843 + 1 servant binding per docs/operations/storage-manifest.md:97); 1 published postmortem (pm-inc-drift-81c0a1940304, 1 binding) in offline source evidence.",
+        "sizing_scenarios": {
+          "D1_current_published_postmortem": "1 distinct (tenant_id, binding_id)",
+          "D4_active_hosted_paper_bindings": "4 distinct active bindings",
+          "D20_historical_accumulation_assumption": "20 distinct active+retired bindings across unarchived decisions/postmortems",
+          "D50_upper_historical_assumption": "50 distinct active+retired bindings across unarchived decisions/postmortems"
+        }
+      },
+      "capital_binding_reads_and_retry_behavior": {
+        "route": "GET /api/bindings/{binding_id} on http://capital:8092 (timeout=5.0s, read-only).",
+        "success_deduplication": "binding_cache keyed by (expected_tenant, binding_id) stores validated responses (binding_id, non-empty tenant_id, non-empty persona_id) within one tick only; N records sharing (tenant_id, binding_id) issue 1 GET/tick; pool/persona-claim mismatch reuses the cached row in that tick (0 extra GETs) and still fails closed.",
+        "steady_state_gets_per_tick_and_day": {
+          "D1": "1 GET/tick, <=2880 GETs/day (~2.01 MB/day JSON wire volume at 698 B/response)",
+          "D4": "4 GETs/tick, <=11520 GETs/day (~8.04 MB/day JSON wire volume)",
+          "D20": "20 GETs/tick, <=57600 GETs/day (~40.20 MB/day JSON wire volume)",
+          "D50": "50 GETs/tick, <=144000 GETs/day (~100.51 MB/day JSON wire volume)"
+        },
+        "failure_and_retry_behavior": "Missing/unreadable token fails locally in _capital_headers() with 0 HTTP GETs. Transport/HTTP/JSON/binding_id/tenant_id/empty-persona_id failures raise BindingOwnerResolutionError before cache insertion (not cached within a tick), so K failing records trigger K GETs/tick (<=K*2880 GETs/day) and retry every 30s tick until fixed."
+      },
+      "per_tick_binding_cache": {
+        "structure_and_lifetime": "Function-local dict in run_learning_feedback_bridge() (services/persona/learning_feedback_bridge.py:223); cleared/GC'd when tick returns (0 B retained during 30s sleep; no cross-tick/global cache).",
+        "measured_entry_size": "PersonaCapitalBindingBody sample: 698 B JSON wire payload; 2900 B Python deep sizeof (186 B key tuple + 2714 B parsed dict; scales with optional metadata).",
+        "projected_cache_footprint_per_tick": "D=1: 1 entry (~2.9 KiB); D=4: 4 entries (~11.6 KiB); D=20: 20 entries (~58.0 KiB); D=50: 50 entries (~145.0 KiB).",
+        "entry_count_cap": "No hard numeric cap in code; bounded per tick by distinct valid (tenant_id, binding_id) pairs returned by unpaginated Evolution/Postmortem list endpoints."
+      },
+      "incremental_persistent_bytes_per_day": {
+        "total": "0 bytes/day verified across local files, DB tables, queues, volumes, and temp directories.",
+        "verification": [
+          "learning-feedback-bridge: 0 file/DB/queue/temp writes (--skip-openclaw-sync; local file fallback unused when store paths are None).",
+          "dev-paper-capital-reader-tokens (/run/pantheon-capital-read/DEPLOYMENT_CAPITAL_SERVICE_TOKEN): mounted :ro in docker-compose.yml:2496 (0 bridge writes; existing single fixed-name file rotated in-place by dev-paper-principal-issuer, <=16384 B validated by services/service_token_file.py:36).",
+          "Capital GET /api/bindings/{binding_id} (services/capital/main.py:716-720,1697-1702; services/capital/pg_store.py:354; persona_capital_binding.py:314): read-only lookup, 0 persistent DB/file/audit writes.",
+          "Memory POST /api/memory/writebacks/learn-feedback (services/memory/learn_feedback_writeback.py:124-186): same 1 PersonaMemory + 1 InstitutionalMemoryEntry pair per source_event_id as pre-existing design (corrected persona_id string length ~28-36 B); replays return created=false with 0 persistent writes."
+        ]
+      },
+      "diagnostic_output_stdout_logs": {
+        "bridge_stdout_healthy": "0 new log lines/tick (0 B/day incremental).",
+        "bridge_stdout_on_resolution_error": "1 WARNING/failing record/tick (measured 240 B formatted for pm-inc-drift-81c0a1940304 HTTP 404); K=1 -> <=2880 lines/day (~691 KB/day); K=4 -> <=11520 lines/day (~2.76 MB/day). No rate-limit cap in code. report['errors'] is local to each tick and discarded in --poll daemon mode.",
+        "capital_uvicorn_access_log": "services/capital/Dockerfile:18 uses default uvicorn access logging (no --no-access-log): 1 line/GET (measured 105 B for GET /api/bindings/pcb-persona-paper-a81b4fd15944698341aa) => D=1: ~302 KB/day; D=4: ~1.21 MB/day; D=20: ~6.05 MB/day; D=50: ~15.12 MB/day, plus K*2880 lines/day on failing HTTP GETs."
+      },
+      "verified_caps_and_cleanup": [
+        "Per-tick binding_cache and report['errors'] freed on run_learning_feedback_bridge() return (zero cross-tick heap growth).",
+        "Token file <=16384 B enforced by services/service_token_file.py:36; mounted :ro.",
+        "Container RAM limits in docker-compose.yml:2476,2509,2665 and docs/deployment/dev-container-memory-budget.md:73-74,78: learning-feedback-bridge 256m (measured peak 25 MiB, 10.2x), capital 256m (peak 66 MiB, 3.9x), memory 256m (peak 63 MiB, 4.1x).",
+        "Memory institutional retention defaults to PANTHEON_MEMORY_RETENTION_DAYS=365 (archive on expiry, not delete)."
+      ],
+      "existing_unbounded_sinks_rc3_owned": [
+        "Docker json-file container stdout/stderr logs for learning-feedback-bridge (docker-compose.yml:2474-2505) and capital (docker-compose.yml:2663-2700): no Compose logging max-size/max-file cap and no verified hosted daemon.json rotation cap in repo evidence (matches docs/operations/storage-manifest.md:97; cleared only on container recreation). Owned by RC3 container-runtime hygiene; not claimed bounded here.",
+        "Unpaginated/uncapped upstream stores and lists (evolution.decisions, incident.postmortems, capital.persona_capital_bindings, memory.persona_memory_entries, memory.institutional_memory_entries) have no verified row/age cap in code and are already registered in docs/operations/storage-manifest.json under RC3 WP3.1/WP3.2; not expanded into unrelated cleanup here."
+      ]
+    },
+    "validation": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+        "exit_status": 0,
+        "result": "102 passed, 17 warnings in 29.58s",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06 (includes inherited replay test blob 0d199faff8c767c402a068df1c34c6e13f58b6f3)"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/research/tests/test_research_orchestrator_http_service.py services/persona/test_pool_autonomy_cycle.py -k \"not slow\"",
+        "exit_status": 0,
+        "result": "398 passed, 10 skipped, 3 deselected, 639 warnings, 2 subtests passed in 153.72s",
+        "skip_reason": "External Hindsight container/URL and PostgreSQL usefulness DSN not set in worker host",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings scripts/test_paper_runtime_topology_contract.py scripts/test_dev_paper_principal_renewal.py scripts/test_issue_dev_paper_principals.py scripts/test_persona_cycle_owner_ports_compose_contract.py",
+        "exit_status": 0,
+        "result": "172 passed, 1 warning in 137.47s",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings scripts/test_dev_release_artifacts.py -k \"learning_feedback or capital or compose or steady\"",
+        "exit_status": 0,
+        "result": "18 passed, 204 deselected in 90.86s",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": "docker compose --profile root config -q",
+        "exit_status": 0,
+        "result": "passed",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py",
+        "exit_status": 0,
+        "result": "passed",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_status": 0,
+        "result": "test inventory ok; test wall-clock check: ok",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      },
+      {
+        "command": "git diff --check origin/dev...HEAD && git diff --name-status origin/dev...HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status",
+        "exit_status": 0,
+        "result": "passed",
+        "scope": "Composed on fixed dev baseline 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06"
+      }
+    ],
+    "prior_head_298ca5d11_validation": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+        "exit_status": 0,
+        "result": "91 passed, 17 warnings in 16.32s"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py services/persona/test_pool_autonomy_cycle.py -k \"not slow\"",
+        "exit_status": 0,
+        "result": "345 passed, 10 skipped, 3 deselected, 97 warnings, 2 subtests passed in 72.07s",
+        "skip_reason": "External Hindsight container/URL and PostgreSQL usefulness DSN not set in worker host"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/postmortems",
+        "exit_status": 0,
+        "result": "67 passed, 7 warnings in 18.03s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/research/tests/test_research_orchestrator_http_service.py",
+        "exit_status": 0,
+        "result": "43 passed, 543 warnings in 30.33s"
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings scripts/test_paper_runtime_topology_contract.py scripts/test_dev_paper_principal_renewal.py scripts/test_issue_dev_paper_principals.py scripts/test_persona_cycle_owner_ports_compose_contract.py",
+        "exit_status": 0,
+        "result": "172 passed, 1 warning in 113.66s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings scripts/test_dev_release_artifacts.py -k \"learning_feedback or capital or compose or steady\"",
+        "exit_status": 0,
+        "result": "18 passed, 204 deselected in 73.56s"
+      },
+      {
+        "command": "docker compose --profile root config -q",
+        "exit_status": 0,
+        "result": "passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py",
+        "exit_status": 0,
+        "result": "passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_status": 0,
+        "result": "test inventory ok; test wall-clock check: ok"
+      },
+      {
+        "command": "git diff --check && git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status",
+        "exit_status": 0,
+        "result": "passed"
+      }
+    ],
+    "residual_findings": [
+      {
+        "register_class": "RC2 WP2.3",
+        "area": "tests/e2e/test_evoloop_011_learning_feedback.py",
+        "detail": "Outside task artifact contract and already listed in docs/operations/ci-test-inventory.json under domain:persona-e2e; imports removed parse_persona_id_from_pcb and expects pcb- prefix stripping without a Capital binding owner. Owning domain should update it to use a Capital binding owner when removing that inventory entry."
+      },
+      {
+        "register_class": "RC2 WP2.3",
+        "area": "services/control-plane/bff/tests/test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
+        "detail": "Outside task artifact contract and already listed in docs/operations/ci-test-inventory.json; calls run_learning_feedback_bridge without a Capital binding owner or live Evolution API. Owning domain should wire a Capital owner fixture when removing that inventory entry."
+      }
+    ],
+    "hosted_status_note": "Hosted track remains external_wait because Dev GCP billing is disabled and DNS returns SERVFAIL as separately verified by the release owner on 2026-12-12. No deploy, business POST, historical hosted Memory mutation, or remote quota reset was executed."
+  },
   "review_admission": {
     "pr": "https://github.com/ajoe734/pantheon/pull/7262",
     "result": "ready_for_fresh_exact_head_handoff",

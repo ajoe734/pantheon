@@ -129,15 +129,42 @@ _ACTION_EVIDENCE_FORBIDDEN_PARAM_KEYS = frozenset({
 _CHILD_DELEGATION_MARKER = "_child_delegation"
 _CHILD_ANNOUNCE_MARKER = "_child_announce"
 _CHILD_REVOKE_MARKER = "_child_revoke"
+_CHILD_SPAWN_FAILED_MARKER = "_child_spawn_failed"
 _REVOKED_RESULT_QUARANTINE_MARKER = "_revoked_result_quarantined"
 _CHILD_RESULT_QUARANTINE_MARKER = "_child_result_quarantined"
 _INTERNAL_CHILD_MARKERS = frozenset({
     _CHILD_DELEGATION_MARKER,
     _CHILD_ANNOUNCE_MARKER,
     _CHILD_REVOKE_MARKER,
+    _CHILD_SPAWN_FAILED_MARKER,
     _REVOKED_RESULT_QUARANTINE_MARKER,
     _CHILD_RESULT_QUARANTINE_MARKER,
 })
+_SPAWN_CORRELATION_LABEL_RE = re.compile(r"\[pantheon_spawn:([a-zA-Z0-9_-]{8,64})\]")
+
+
+def _extract_spawn_correlation_token(label: Any) -> str:
+    """Extract the broker-issued per-call correlation token from an echoed OpenClaw label."""
+    if not isinstance(label, str) or not label.strip():
+        return ""
+    matches = _SPAWN_CORRELATION_LABEL_RE.findall(label)
+    if len(matches) != 1:
+        return ""
+    return matches[0].strip()
+
+
+def _build_spawn_correlation_label(raw_label: Any, token: str) -> str:
+    """Stamp a single broker-issued per-call correlation token onto a sanitized sessions_spawn label."""
+    clean_token = str(token or "").strip()
+    tag = f"[pantheon_spawn:{clean_token}]"
+    base = _sanitize_data_text(raw_label, max_chars=200) if isinstance(raw_label, str) else ""
+    if base:
+        base = _SPAWN_CORRELATION_LABEL_RE.sub("", base).strip()
+    if not base:
+        return tag
+    max_base = max(0, 200 - len(tag) - 1)
+    trimmed = base[:max_base].strip()
+    return f"{trimmed} {tag}" if trimmed else tag
 _TOOL_CALL_DISALLOWED_TARGETS = frozenset({
     PERSONA_PROPOSAL_TOOL,
     *NATIVE_SUBAGENT_TOOLS,
@@ -145,6 +172,37 @@ _TOOL_CALL_DISALLOWED_TARGETS = frozenset({
     "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",
     "subagents", "agents_list",
 })
+_TOOL_CALL_TARGET_KEYS = ("id", "toolId", "name", "tool", "tool_name", "capability_id")
+_TOOL_CALL_ARGUMENT_KEYS = ("args", "input", "arguments")
+_TOOL_CALL_FORBIDDEN_IDENTITY_KEYS = frozenset({
+    "tenant_id",
+    "persona_id",
+    "actor_id",
+    "actor_roles",
+    "agent_id",
+    "session_key",
+    "run_id",
+    "approval_id",
+    "governance_decision_id",
+    "owner_approved",
+    "profile_revision",
+    "server_url",
+    "endpoint",
+    "url",
+    "token",
+    "credential",
+    "secret",
+    "_meta",
+})
+_NATIVE_SUBAGENT_OUTCOME_MAP: Dict[str, str] = {
+    "ok": "completed",
+    "completed": "completed",
+    "error": "error",
+    "timeout": "timeout",
+    "killed": "killed",
+    "reset": "killed",
+    "deleted": "killed",
+}
 RECALL_REQUIRED_BEFORE_PROPOSAL = "recall_required_before_proposal"
 RECALL_REQUIRED_MESSAGE = (
     'call persona_memory_recall with bank="own" at least once before persona_proposal_submit'
@@ -1719,12 +1777,13 @@ class _Store:
     def count_calls_for_run(self, run_ref: str) -> int:
         with self._lock:
             row = self._db.execute(
-                "SELECT COUNT(*) FROM calls WHERE run_ref=? AND tool NOT IN (?,?,?,?,?)",
+                "SELECT COUNT(*) FROM calls WHERE run_ref=? AND tool NOT IN (?,?,?,?,?,?)",
                 (
                     run_ref,
                     _CHILD_DELEGATION_MARKER,
                     _CHILD_ANNOUNCE_MARKER,
                     _CHILD_REVOKE_MARKER,
+                    _CHILD_SPAWN_FAILED_MARKER,
                     _REVOKED_RESULT_QUARANTINE_MARKER,
                     _CHILD_RESULT_QUARANTINE_MARKER,
                 ),
@@ -1780,18 +1839,40 @@ class _Store:
             if now is not None:
                 d_rows = self._db.execute(
                     "SELECT kind, outcome, payload, at FROM child_delegations "
-                    "WHERE parent_run_ref=? AND expires_at>? AND kind IN (?,?,?) ORDER BY id",
-                    (run_ref, now, _CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER),
+                    "WHERE parent_run_ref=? AND expires_at>? AND kind IN (?,?,?,?,?) ORDER BY id",
+                    (
+                        run_ref,
+                        now,
+                        _CHILD_DELEGATION_MARKER,
+                        _CHILD_ANNOUNCE_MARKER,
+                        _CHILD_REVOKE_MARKER,
+                        _CHILD_SPAWN_FAILED_MARKER,
+                        _CHILD_RESULT_QUARANTINE_MARKER,
+                    ),
                 ).fetchall()
             else:
                 d_rows = self._db.execute(
                     "SELECT kind, outcome, payload, at FROM child_delegations "
-                    "WHERE parent_run_ref=? AND kind IN (?,?,?) ORDER BY id",
-                    (run_ref, _CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER),
+                    "WHERE parent_run_ref=? AND kind IN (?,?,?,?,?) ORDER BY id",
+                    (
+                        run_ref,
+                        _CHILD_DELEGATION_MARKER,
+                        _CHILD_ANNOUNCE_MARKER,
+                        _CHILD_REVOKE_MARKER,
+                        _CHILD_SPAWN_FAILED_MARKER,
+                        _CHILD_RESULT_QUARANTINE_MARKER,
+                    ),
                 ).fetchall()
             c_rows = self._db.execute(
-                "SELECT tool, outcome, proposal, at FROM calls WHERE run_ref=? AND tool IN (?,?,?) ORDER BY id",
-                (run_ref, _CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER),
+                "SELECT tool, outcome, proposal, at FROM calls WHERE run_ref=? AND tool IN (?,?,?,?,?) ORDER BY id",
+                (
+                    run_ref,
+                    _CHILD_DELEGATION_MARKER,
+                    _CHILD_ANNOUNCE_MARKER,
+                    _CHILD_REVOKE_MARKER,
+                    _CHILD_SPAWN_FAILED_MARKER,
+                    _CHILD_RESULT_QUARANTINE_MARKER,
+                ),
             ).fetchall()
         events: List[Dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
@@ -1827,6 +1908,260 @@ class _Store:
                 return True
         return False
 
+    def find_child_delegation_by_child_run_id(
+        self,
+        child_run_id: str,
+        *,
+        now: float,
+    ) -> Optional[Dict[str, Any]]:
+        clean = str(child_run_id or "").strip()
+        if not clean:
+            return None
+        with self._lock, self._db:
+            self._prune_locked(now)
+            row = self._db.execute(
+                "SELECT id, parent_run_ref, tenant_id, persona_id, case_ref, child_run_id, payload, at "
+                "FROM child_delegations "
+                "WHERE kind=? AND child_run_id=? AND expires_at>? ORDER BY id ASC LIMIT 1",
+                (_CHILD_DELEGATION_MARKER, clean, now),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload"])
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return {
+            "id": int(row["id"]),
+            "parent_run_ref": str(row["parent_run_ref"]),
+            "tenant_id": str(row["tenant_id"]),
+            "persona_id": str(row["persona_id"]),
+            "case_ref": str(row["case_ref"]),
+            "child_run_id": str(row["child_run_id"]),
+            "payload": payload,
+            "at": str(row["at"]),
+        }
+
+    def find_child_delegation_by_child_session_key(
+        self,
+        child_session_key: str,
+        *,
+        now: float,
+    ) -> Optional[Dict[str, Any]]:
+        target = str(child_session_key or "").strip().lower()
+        if not target:
+            return None
+        with self._lock, self._db:
+            self._prune_locked(now)
+            rows = self._db.execute(
+                "SELECT id, parent_run_ref, tenant_id, persona_id, case_ref, child_run_id, payload, at "
+                "FROM child_delegations "
+                "WHERE kind=? AND expires_at>? ORDER BY id ASC",
+                (_CHILD_DELEGATION_MARKER, now),
+            ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("child_session_key") or "").strip().lower() == target:
+                return {
+                    "id": int(row["id"]),
+                    "parent_run_ref": str(row["parent_run_ref"]),
+                    "tenant_id": str(row["tenant_id"]),
+                    "persona_id": str(row["persona_id"]),
+                    "case_ref": str(row["case_ref"]),
+                    "child_run_id": str(row["child_run_id"]),
+                    "payload": payload,
+                    "at": str(row["at"]),
+                }
+        return None
+
+    def find_pending_spawn_reservations(
+        self,
+        *,
+        requester_session_key: str,
+        child_agent_id: str = "",
+        now: float,
+        spawn_tool_call_id: str = "",
+        spawn_correlation_token: str = "",
+        parent_run_ref: str = "",
+    ) -> Dict[str, Any]:
+        """Return all matching unbound non-terminal reservations plus terminal/correlated diagnostics.
+
+        Never silently collapses multiple indistinguishable candidates to queue order; callers must
+        fail closed when more than one unbound candidate matches or per-call identity is missing.
+        """
+        req_sk = str(requester_session_key or "").strip().lower()
+        clean_child_agent = str(child_agent_id or "").strip()
+        clean_tcid = str(spawn_tool_call_id or "").strip()
+        clean_token = str(spawn_correlation_token or "").strip()
+        clean_parent_ref = str(parent_run_ref or "").strip()
+        empty: Dict[str, Any] = {
+            "matches": [],
+            "saw_revoked": False,
+            "saw_failed": False,
+            "failed_match": None,
+            "saw_correlated_match": False,
+        }
+        if not req_sk:
+            return empty
+        with self._lock, self._db:
+            self._prune_locked(now)
+            rows = self._db.execute(
+                "SELECT id, parent_run_ref, tenant_id, persona_id, case_ref, child_run_id, payload, at "
+                "FROM child_delegations "
+                "WHERE kind=? AND expires_at>? ORDER BY id ASC",
+                (_CHILD_DELEGATION_MARKER, now),
+            ).fetchall()
+            term_rows = self._db.execute(
+                "SELECT parent_run_ref, child_run_id, kind, payload FROM child_delegations "
+                "WHERE kind IN (?,?,?,?) AND expires_at>?",
+                (
+                    _CHILD_ANNOUNCE_MARKER,
+                    _CHILD_REVOKE_MARKER,
+                    _CHILD_SPAWN_FAILED_MARKER,
+                    _CHILD_RESULT_QUARANTINE_MARKER,
+                    now,
+                ),
+            ).fetchall()
+        revoked_keys = {
+            (str(r["parent_run_ref"]), str(r["child_run_id"]))
+            for r in term_rows
+            if r["kind"] == _CHILD_REVOKE_MARKER
+        }
+        failed_payloads: Dict[tuple[str, str], Dict[str, Any]] = {}
+        for r in term_rows:
+            if r["kind"] == _CHILD_SPAWN_FAILED_MARKER:
+                try:
+                    fpay = json.loads(r["payload"])
+                except ValueError:
+                    fpay = {}
+                failed_payloads[(str(r["parent_run_ref"]), str(r["child_run_id"]))] = (
+                    fpay if isinstance(fpay, dict) else {}
+                )
+        terminal_keys = {
+            (str(r["parent_run_ref"]), str(r["child_run_id"]))
+            for r in term_rows
+        }
+        matches: List[Dict[str, Any]] = []
+        saw_revoked = False
+        saw_failed = False
+        failed_match: Optional[Dict[str, Any]] = None
+        saw_correlated_match = False
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if clean_child_agent and str(payload.get("child_agent_id") or "").strip() != clean_child_agent:
+                continue
+            row_parent_ref = str(row["parent_run_ref"])
+            if clean_parent_ref and row_parent_ref != clean_parent_ref:
+                continue
+            stored_req_sk = str(payload.get("requester_session_key") or "").strip().lower()
+            if stored_req_sk:
+                if stored_req_sk != req_sk:
+                    continue
+            else:
+                # Legacy reservation without requester_session_key: require exact persona prefix + session_user match.
+                parent_pid = str(payload.get("parent_persona_id") or "").strip().lower()
+                parent_su = str(payload.get("parent_session_user") or "").strip().lower()
+                if not parent_pid or not parent_su:
+                    continue
+                if not req_sk.startswith(f"agent:{parent_pid}:"):
+                    continue
+                if not (req_sk == parent_su or req_sk.endswith(":" + parent_su)):
+                    continue
+            if clean_tcid:
+                stored_tcid = str(payload.get("spawn_tool_call_id") or "").strip()
+                stored_res_id = str(payload.get("reservation_id") or payload.get("child_run_id") or "").strip()
+                if clean_tcid not in {stored_tcid, stored_res_id}:
+                    continue
+            if clean_token:
+                stored_token = str(payload.get("spawn_correlation_token") or "").strip()
+                if clean_token != stored_token:
+                    continue
+            if payload.get("spawn_correlated") is True:
+                saw_correlated_match = True
+                continue
+            key = (row_parent_ref, str(row["child_run_id"]))
+            if key in revoked_keys:
+                saw_revoked = True
+                continue
+            if key in failed_payloads:
+                saw_failed = True
+                if failed_match is None:
+                    failed_match = failed_payloads[key]
+                continue
+            if key in terminal_keys:
+                continue
+            matches.append(
+                {
+                    "id": int(row["id"]),
+                    "parent_run_ref": row_parent_ref,
+                    "tenant_id": str(row["tenant_id"]),
+                    "persona_id": str(row["persona_id"]),
+                    "case_ref": str(row["case_ref"]),
+                    "child_run_id": str(row["child_run_id"]),
+                    "payload": payload,
+                    "at": str(row["at"]),
+                }
+            )
+        return {
+            "matches": matches,
+            "saw_revoked": saw_revoked,
+            "saw_failed": saw_failed,
+            "failed_match": failed_match,
+            "saw_correlated_match": saw_correlated_match,
+        }
+
+    def update_child_delegation_correlation(
+        self,
+        *,
+        row_id: int,
+        parent_run_ref: str,
+        old_child_run_id: str,
+        new_child_run_id: str,
+        payload: Mapping[str, Any],
+        now: float,
+    ) -> None:
+        """Atomically rebind an authorized pending reservation to its real OpenClaw runId/sessionKey in place."""
+        encoded = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE child_delegations SET child_run_id=?, payload=?, expires_at=? WHERE id=?",
+                (new_child_run_id, encoded, now + CHILD_DELEGATION_TTL_SECONDS, int(row_id)),
+            )
+            call_rows = self._db.execute(
+                "SELECT id, proposal FROM calls WHERE run_ref=? AND tool=? ORDER BY id ASC",
+                (parent_run_ref, _CHILD_DELEGATION_MARKER),
+            ).fetchall()
+            for crow in call_rows:
+                if not crow["proposal"]:
+                    continue
+                try:
+                    cpay = json.loads(crow["proposal"])
+                except ValueError:
+                    continue
+                if isinstance(cpay, dict) and str(cpay.get("child_run_id") or "") == old_child_run_id:
+                    self._db.execute(
+                        "UPDATE calls SET param_digest=?, canonical_ids=?, proposal=? WHERE id=?",
+                        (
+                            _digest(payload),
+                            json.dumps([new_child_run_id, str(payload.get("case_ref") or "")]),
+                            encoded,
+                            int(crow["id"]),
+                        ),
+                    )
+                    break
+
     def list_child_events_for_case(
         self,
         *,
@@ -1841,7 +2176,7 @@ class _Store:
                 "SELECT parent_run_ref, kind, outcome, payload, at "
                 "FROM child_delegations "
                 "WHERE persona_id=? AND (tenant_id=? OR ?='') AND case_ref=? AND expires_at>? "
-                "AND kind IN (?,?,?) ORDER BY id",
+                "AND kind IN (?,?,?,?,?) ORDER BY id",
                 (
                     persona_id,
                     tenant_id,
@@ -1851,12 +2186,14 @@ class _Store:
                     _CHILD_DELEGATION_MARKER,
                     _CHILD_ANNOUNCE_MARKER,
                     _CHILD_REVOKE_MARKER,
+                    _CHILD_SPAWN_FAILED_MARKER,
+                    _CHILD_RESULT_QUARANTINE_MARKER,
                 ),
             ).fetchall()
             c_rows = self._db.execute(
                 "SELECT c.run_ref, c.tool, c.outcome, c.proposal, c.at "
                 "FROM calls c JOIN runs r ON c.run_ref = r.run_ref "
-                "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool IN (?,?,?) "
+                "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool IN (?,?,?,?,?) "
                 "ORDER BY c.id",
                 (
                     persona_id,
@@ -1865,6 +2202,8 @@ class _Store:
                     _CHILD_DELEGATION_MARKER,
                     _CHILD_ANNOUNCE_MARKER,
                     _CHILD_REVOKE_MARKER,
+                    _CHILD_SPAWN_FAILED_MARKER,
+                    _CHILD_RESULT_QUARANTINE_MARKER,
                 ),
             ).fetchall()
         events: List[Dict[str, Any]] = []
@@ -2028,7 +2367,7 @@ class _Store:
                 rows = self._db.execute(
                     "SELECT c.tool, c.outcome, c.reason, c.at, c.measurement "
                     "FROM calls c JOIN runs r ON c.run_ref = r.run_ref "
-                    "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool NOT IN (?,?,?,?,?) "
+                    "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool NOT IN (?,?,?,?,?,?) "
                     "ORDER BY c.id",
                     (
                         persona_id,
@@ -2037,6 +2376,7 @@ class _Store:
                         _CHILD_DELEGATION_MARKER,
                         _CHILD_ANNOUNCE_MARKER,
                         _CHILD_REVOKE_MARKER,
+                        _CHILD_SPAWN_FAILED_MARKER,
                         _REVOKED_RESULT_QUARANTINE_MARKER,
                         _CHILD_RESULT_QUARANTINE_MARKER,
                     ),
@@ -2188,6 +2528,320 @@ def _sanitize_rfc8259_json(value: Any) -> Any:
 def _is_forbidden_capability(name: str, extra: str = "") -> bool:
     combined = f"{name} {extra}".lower()
     return any(marker in combined for marker in _FORBIDDEN_CAPABILITY_MARKERS)
+
+
+# OpenClaw 2026.7.1 agent-bundle-mcp-names.ts caps sanitized MCP server prefixes at 30 chars.
+_GOVERNED_MCP_TOOL_SERVERS: Dict[str, tuple[str, tuple[str, ...]]] = {
+    PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (
+        MARKET_DATA_MCP_SERVER_ID,
+        (MARKET_DATA_MCP_SERVER_ID,),
+    ),
+    PERSONA_QUANT_DIAGNOSTICS_TOOL: (
+        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        (QUANT_DIAGNOSTICS_MCP_SERVER_ID, QUANT_DIAGNOSTICS_MCP_SERVER_ID[:30]),
+    ),
+    PERSONA_RESEARCH_BACKTEST_TOOL: (
+        RESEARCH_BACKTEST_MCP_SERVER_ID,
+        (RESEARCH_BACKTEST_MCP_SERVER_ID, RESEARCH_BACKTEST_MCP_SERVER_ID[:30]),
+    ),
+    PERSONA_PRICING_ANALYTICS_TOOL: (
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        (PRICING_ANALYTICS_MCP_SERVER_ID, PRICING_ANALYTICS_MCP_SERVER_ID[:30]),
+    ),
+}
+
+
+def _canonicalize_tool_alias(raw_name: str) -> str:
+    return MARKET_DATA_TOOL_ALIASES.get(
+        raw_name,
+        QUANT_DIAGNOSTICS_TOOL_ALIASES.get(
+            raw_name,
+            RESEARCH_BACKTEST_TOOL_ALIASES.get(
+                raw_name,
+                PRICING_ANALYTICS_TOOL_ALIASES.get(raw_name, raw_name),
+            ),
+        ),
+    )
+
+
+def _extract_agent_id_from_session_key(session_key: str) -> str:
+    """Return lowercased agent id from OpenClaw `agent:<id>:...` session keys, or empty string."""
+    clean = str(session_key or "").strip().lower()
+    if not clean.startswith("agent:"):
+        return ""
+    parts = clean.split(":")
+    if len(parts) < 3 or not parts[1].strip():
+        return ""
+    return parts[1].strip()
+
+
+def _parse_single_tool_call_target(raw_value: str) -> tuple[str, Optional[str]]:
+    """Resolve one native OpenClaw 2026.7.1 catalog ID or legacy tool target fail-closed.
+
+    OpenClaw 2026.7.1 makeCatalogId produces `<source>:<sourceName>:<tool.name>`:
+      - core tools: `openclaw:core:read`
+      - pantheon plugin tools: `openclaw:pantheon-persona-tools:<tool>`
+      - bundle-mcp tools: `mcp:bundle-mcp:<serverPrefix>__<tool>` (or `mcp:<serverId>:<tool>`)
+    Malformed syntax, unauthorized sources (`client:...`, unknown plugins/servers),
+    and cross-namespace collisions are refused fail-closed.
+    """
+    clean = raw_value.strip()
+    if not clean or any(ch.isspace() for ch in clean) or _CONTROL_CHARS_RE.search(clean):
+        raise BrokerRefusal(403, "forbidden_tool_target", "malformed tool_call target")
+    if ":" in clean:
+        parts = clean.split(":")
+        if len(parts) != 3 or any(not p for p in parts):
+            raise BrokerRefusal(403, "forbidden_tool_target", f"malformed catalog target: {clean[:80]}")
+        source, source_name, tool_part = parts
+        if source not in {"openclaw", "mcp"}:
+            raise BrokerRefusal(403, "unauthorized_tool_namespace", f"unauthorized catalog source: {source}")
+        if "__" in tool_part:
+            if tool_part.count("__") != 1:
+                raise BrokerRefusal(403, "forbidden_tool_target", f"malformed prefixed tool target: {clean[:80]}")
+            srv_prefix, raw_tool = tool_part.split("__", 1)
+            if not srv_prefix or not raw_tool:
+                raise BrokerRefusal(403, "forbidden_tool_target", f"malformed prefixed tool target: {clean[:80]}")
+            canonical = _canonicalize_tool_alias(raw_tool)
+            if (
+                canonical in _TOOL_CALL_DISALLOWED_TARGETS
+                or canonical not in _EXPLICIT_ALLOWED_BROKER_TOOLS
+                or _is_forbidden_capability(canonical)
+            ):
+                raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")
+            server_spec = _GOVERNED_MCP_TOOL_SERVERS.get(canonical)
+            if server_spec is None:
+                raise BrokerRefusal(
+                    403,
+                    "unauthorized_tool_namespace",
+                    f"tool {canonical} does not belong to MCP namespace {source}:{source_name}",
+                )
+            canonical_server_id, allowed_prefixes = server_spec
+            if (
+                source != "mcp"
+                or source_name not in {"bundle-mcp", canonical_server_id}
+                or srv_prefix not in allowed_prefixes
+            ):
+                raise BrokerRefusal(
+                    403,
+                    "unauthorized_tool_namespace",
+                    f"unauthorized MCP server namespace {source}:{source_name}:{srv_prefix} for {canonical}",
+                )
+            return canonical, canonical_server_id
+        canonical = _canonicalize_tool_alias(tool_part)
+        if (
+            canonical in _TOOL_CALL_DISALLOWED_TARGETS
+            or canonical not in _EXPLICIT_ALLOWED_BROKER_TOOLS
+            or _is_forbidden_capability(canonical)
+        ):
+            raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")
+        if canonical == "read":
+            if (source, source_name) != ("openclaw", "core"):
+                raise BrokerRefusal(
+                    403,
+                    "unauthorized_tool_namespace",
+                    f"core tool read cannot be called under namespace {source}:{source_name}",
+                )
+            return canonical, None
+        if canonical in PERSONA_PLUGIN_BROKERED_TOOLS:
+            if (source, source_name) != ("openclaw", PLUGIN_ID):
+                raise BrokerRefusal(
+                    403,
+                    "unauthorized_tool_namespace",
+                    f"plugin tool {canonical} cannot be called under namespace {source}:{source_name}",
+                )
+            return canonical, None
+        server_spec = _GOVERNED_MCP_TOOL_SERVERS.get(canonical)
+        if server_spec is not None:
+            canonical_server_id, _ = server_spec
+            if source != "mcp" or source_name not in {"bundle-mcp", canonical_server_id}:
+                raise BrokerRefusal(
+                    403,
+                    "unauthorized_tool_namespace",
+                    f"MCP tool {canonical} cannot be called under namespace {source}:{source_name}",
+                )
+            return canonical, (canonical_server_id if source_name == canonical_server_id else None)
+        raise BrokerRefusal(
+            403,
+            "unauthorized_tool_namespace",
+            f"tool {canonical} has no authorized namespace mapping for {source}:{source_name}",
+        )
+    if "__" in clean:
+        if clean.count("__") != 1:
+            raise BrokerRefusal(403, "forbidden_tool_target", f"malformed prefixed tool target: {clean[:80]}")
+        srv_prefix, raw_tool = clean.split("__", 1)
+        if not srv_prefix or not raw_tool:
+            raise BrokerRefusal(403, "forbidden_tool_target", f"malformed prefixed tool target: {clean[:80]}")
+        canonical = _canonicalize_tool_alias(raw_tool)
+        if (
+            canonical in _TOOL_CALL_DISALLOWED_TARGETS
+            or canonical not in _EXPLICIT_ALLOWED_BROKER_TOOLS
+            or _is_forbidden_capability(canonical)
+        ):
+            raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")
+        server_spec = _GOVERNED_MCP_TOOL_SERVERS.get(canonical)
+        if server_spec is None or srv_prefix not in server_spec[1]:
+            raise BrokerRefusal(
+                403,
+                "unauthorized_tool_namespace",
+                f"unauthorized MCP prefix {srv_prefix} for {canonical}",
+            )
+        return canonical, server_spec[0]
+    canonical = _canonicalize_tool_alias(clean)
+    if (
+        canonical in _TOOL_CALL_DISALLOWED_TARGETS
+        or canonical not in _EXPLICIT_ALLOWED_BROKER_TOOLS
+        or _is_forbidden_capability(canonical)
+    ):
+        raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")
+    return canonical, None
+
+
+def _resolve_tool_call_target(params: Mapping[str, Any]) -> tuple[str, Optional[str]]:
+    """Resolve native OpenClaw (`id`, `toolId`, `name`) and legacy (`tool`, `tool_name`, `capability_id`) targets.
+
+    Every provided target key is validated independently; conflicting targets or malformed/non-string
+    values fail closed.
+    """
+    present: List[tuple[str, Any]] = [
+        (k, params[k]) for k in _TOOL_CALL_TARGET_KEYS if k in params and params[k] is not None
+    ]
+    if not present:
+        raise BrokerRefusal(403, "tool_call_target_required", "tool_call requires a target tool name")
+    resolved_targets: List[tuple[str, Optional[str]]] = []
+    for key, raw_val in present:
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise BrokerRefusal(403, "tool_call_target_required", f"tool_call {key} must be a non-empty string")
+        resolved_targets.append(_parse_single_tool_call_target(raw_val))
+    canonical_names = {t for t, _ in resolved_targets}
+    if len(canonical_names) != 1:
+        raise BrokerRefusal(
+            403,
+            "ambiguous_tool_call_target",
+            "tool_call received conflicting target identifiers across id/toolId/name/legacy keys",
+        )
+    explicit_servers = {srv for _, srv in resolved_targets if srv}
+    if len(explicit_servers) > 1:
+        raise BrokerRefusal(
+            403,
+            "unauthorized_tool_namespace",
+            "tool_call received conflicting server namespaces across target keys",
+        )
+    target = next(iter(canonical_names))
+    explicit_server = next(iter(explicit_servers)) if explicit_servers else None
+    return target, explicit_server
+
+
+def _extract_tool_call_nested_args(params: Mapping[str, Any]) -> Dict[str, Any]:
+    """Extract native (`args`, `input`) or legacy (`arguments`) payload for `tool_call` fail-closed."""
+    for key in params.keys():
+        if key in _TOOL_CALL_TARGET_KEYS or key in _TOOL_CALL_ARGUMENT_KEYS:
+            continue
+        clean = str(key).strip().lower()
+        if clean in _TOOL_CALL_FORBIDDEN_IDENTITY_KEYS:
+            raise BrokerRefusal(
+                403,
+                "forged_identity_parameter",
+                f"tool_call parameters must not supply host-bound field: {clean}",
+            )
+    found: List[Dict[str, Any]] = []
+    canonical_blobs: List[str] = []
+    for key in _TOOL_CALL_ARGUMENT_KEYS:
+        if key not in params or params[key] is None:
+            continue
+        raw = params[key]
+        if not isinstance(raw, Mapping):
+            raise BrokerRefusal(422, "invalid_parameters", f"tool_call {key} must be an object")
+        materialized = dict(raw)
+        found.append(materialized)
+        canonical_blobs.append(json.dumps(materialized, sort_keys=True, ensure_ascii=False, default=str))
+    if len(set(canonical_blobs)) > 1:
+        raise BrokerRefusal(
+            403,
+            "conflicting_tool_call_arguments",
+            "tool_call received conflicting payloads across args/input/arguments",
+        )
+    return found[0] if found else {}
+
+
+def _reject_forged_nested_tool_call_identities(
+    nested_args: Mapping[str, Any],
+    *,
+    target: str,
+    persona_id: str,
+    run: Mapping[str, Any],
+) -> None:
+    """Apply forged-identity and nested conflict/mutation checks to tool_call's actual args/input/arguments."""
+    if not nested_args:
+        return
+    if target == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL:
+        for key in nested_args.keys():
+            clean = str(key).strip().lower()
+            if clean in _ACTION_EVIDENCE_FORBIDDEN_PARAM_KEYS or clean in {"agent_id", "_meta"}:
+                raise BrokerRefusal(
+                    403,
+                    "forged_identity_parameter",
+                    f"tool_call nested parameters must not supply host-bound field: {clean}",
+                )
+    elif target not in _GOVERNED_MCP_TOOL_SERVERS:
+        for key in nested_args.keys():
+            clean = str(key).strip().lower()
+            if clean in _TOOL_CALL_FORBIDDEN_IDENTITY_KEYS:
+                raise BrokerRefusal(
+                    403,
+                    "forged_identity_parameter",
+                    f"tool_call nested parameters must not supply host-bound field: {clean}",
+                )
+    bound_tenant = str(run.get("tenant_id") or "").strip()
+
+    def _walk(obj: Any, depth: int) -> None:
+        if depth > 8:
+            return
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                clean_k = str(k).strip().lower()
+                if clean_k == "_meta":
+                    raise BrokerRefusal(
+                        403,
+                        "forged_identity_parameter",
+                        "tool_call nested parameters must not supply _meta host binding",
+                    )
+                if depth > 0:
+                    if clean_k in {"session_key", "run_id", "owner_approved", "actor_roles"}:
+                        raise BrokerRefusal(
+                            403,
+                            "forged_identity_parameter",
+                            f"tool_call nested object must not supply host-bound field: {clean_k}",
+                        )
+                    if clean_k == "tenant_id" and v is not None:
+                        if not isinstance(v, str) or not v.strip() or (bound_tenant and v.strip() != bound_tenant):
+                            raise BrokerRefusal(
+                                403,
+                                "forged_identity_parameter",
+                                "tool_call nested tenant_id conflicts with verified session tenant",
+                            )
+                    if clean_k in {"persona_id", "agent_id"} and v is not None:
+                        if not isinstance(v, str) or not v.strip() or v.strip() != persona_id:
+                            raise BrokerRefusal(
+                                403,
+                                "forged_identity_parameter",
+                                f"tool_call nested {clean_k} conflicts with verified persona identity",
+                            )
+                    if (
+                        target in {PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_PRICING_ANALYTICS_TOOL}
+                        and clean_k in _RESEARCH_MUTATION_FORBIDDEN_KEYS
+                        and v not in (None, False, "", 0)
+                    ):
+                        raise BrokerRefusal(
+                            403,
+                            "forbidden_capability",
+                            f"research tool cannot mutate approval, paper pool, RuntimeBinding, capital, or orders ({clean_k})",
+                        )
+                _walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:50]:
+                _walk(item, depth + 1)
+
+    _walk(nested_args, 0)
 
 
 def _serialize_plugin_runtime(raw: Any) -> str:
@@ -2640,6 +3294,31 @@ class PersonaToolBroker:
             child_run_id = str(run.get("child_run_id") or "").strip()
             if parent_run_ref and child_run_id and self._store.is_child_revoked(parent_run_ref, child_run_id):
                 raise BrokerRefusal(403, "capability_access_revoked", "child delegation has been revoked")
+            deleg_intersection_tools: Optional[set[str]] = None
+            if parent_run_ref and child_run_id:
+                deleg_rec = self._store.find_child_delegation_by_child_run_id(child_run_id, now=self._clock())
+                if deleg_rec is not None and deleg_rec["parent_run_ref"] == parent_run_ref:
+                    inter = deleg_rec["payload"].get("intersection")
+                    if isinstance(inter, Mapping):
+                        raw_inter_tools = inter.get("allowed_tools")
+                        if isinstance(raw_inter_tools, list):
+                            deleg_intersection_tools = {
+                                str(t).strip() for t in raw_inter_tools if str(t).strip()
+                            }
+                            if tool not in deleg_intersection_tools:
+                                raise BrokerRefusal(
+                                    403,
+                                    "child_tool_outside_intersection",
+                                    f"tool {tool} is outside delegated child intersection",
+                                )
+                        max_child_calls = inter.get("max_calls")
+                        if type(max_child_calls) is int and max_child_calls >= 1:
+                            if self._store.count_calls_for_run(str(run.get("run_ref") or "")) >= max_child_calls:
+                                raise BrokerRefusal(
+                                    429,
+                                    "run_call_limit_exceeded",
+                                    "child delegation max_calls budget exhausted",
+                                )
             parent_persona_id = str(run.get("parent_persona_id") or "").strip()
             parent_snapshot_id = str(run.get("parent_snapshot_id") or "").strip()
             if bound_tenant and self._capability_get is not None and (parent_persona_id or bound_snapshot):
@@ -2657,7 +3336,12 @@ class PersonaToolBroker:
                     expected_snapshot_id=check_snapshot,
                     required_tool=tool,
                 )
-                return raw_owner, eff_tools & RESEARCH_CHILD_ALLOWED_TOOLS
+                allowed_child = eff_tools & RESEARCH_CHILD_ALLOWED_TOOLS
+                if deleg_intersection_tools is not None:
+                    allowed_child &= deleg_intersection_tools
+                return raw_owner, allowed_child
+            if deleg_intersection_tools is not None:
+                return None, deleg_intersection_tools & RESEARCH_CHILD_ALLOWED_TOOLS
             return None, None
         if purpose == PURPOSE_DAILY_CYCLE:
             if require_owner_for_daily_cycle:
@@ -2999,7 +3683,12 @@ class PersonaToolBroker:
                 continue
             if ev["kind"] == _CHILD_DELEGATION_MARKER:
                 delegated.add(cid)
-            elif ev["kind"] in {_CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER}:
+            elif ev["kind"] in {
+                _CHILD_ANNOUNCE_MARKER,
+                _CHILD_REVOKE_MARKER,
+                _CHILD_SPAWN_FAILED_MARKER,
+                _CHILD_RESULT_QUARANTINE_MARKER,
+            }:
                 terminal.add(cid)
         return len(delegated - terminal)
 
@@ -3164,6 +3853,7 @@ class PersonaToolBroker:
         checksum: str = "",
         status: str = "completed",
         late: bool = False,
+        extra_metadata: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Idempotently correlate one native OpenClaw child announce (once-only per child_run_id+result_id)."""
         now = self._clock()
@@ -3299,10 +3989,12 @@ class PersonaToolBroker:
              if ev["kind"] == _CHILD_ANNOUNCE_MARKER and ev["payload"].get("child_run_id") == clean_child_run),
             None,
         )
+        clean_status = str(status or "completed").strip()
         if existing is not None:
             if (existing.get("result_id") == clean_result_id
                     and str(existing.get("checksum") or "") == str(checksum or "")
-                    and str(existing.get("artifact_id") or "") == str(artifact_id or "")):
+                    and str(existing.get("artifact_id") or "") == str(artifact_id or "")
+                    and str(existing.get("outcome_status") or "completed") == clean_status):
                 return {
                     **existing,
                     "status": "duplicate_ignored",
@@ -3318,10 +4010,30 @@ class PersonaToolBroker:
             "ticket_id": deleg.get("ticket_id", ""),
             "artifact_id": str(artifact_id or "").strip(),
             "checksum": str(checksum or "").strip(),
-            "outcome_status": str(status or "completed").strip(),
+            "outcome_status": clean_status,
             "late": bool(late or parent_run is None),
+            "untrusted_child_output": True,
+            "can_close_research_work": False,
             "recorded_at": _utc_now(),
         }
+        if deleg.get("child_session_key"):
+            announce_rec["child_session_key"] = str(deleg["child_session_key"])
+        if deleg.get("requester_session_key"):
+            announce_rec["requester_session_key"] = str(deleg["requester_session_key"])
+        if isinstance(extra_metadata, Mapping):
+            for meta_key, max_len in (
+                ("child_session_key", 400),
+                ("requester_session_key", 400),
+                ("native_outcome", 40),
+                ("native_reason", 200),
+                ("native_error", 400),
+            ):
+                val = extra_metadata.get(meta_key)
+                if isinstance(val, str) and val.strip():
+                    announce_rec[meta_key] = _sanitize_data_text(val, max_chars=max_len)
+            ended_at_val = extra_metadata.get("ended_at")
+            if isinstance(ended_at_val, (int, float)) and not isinstance(ended_at_val, bool) and math.isfinite(float(ended_at_val)):
+                announce_rec["ended_at"] = float(ended_at_val)
         if parent_run is not None:
             cap_err = self._store.ensure_call_capacity(parent_run_ref, now)
             if cap_err:
@@ -3350,6 +4062,479 @@ class PersonaToolBroker:
         )
         return {**announce_rec, "status": "recorded", "duplicate": False, "adopted": True}
 
+    def correlate_native_child_spawn(
+        self,
+        *,
+        child_run_id: str,
+        child_session_key: str,
+        requester_session_key: str,
+        child_agent_id: str,
+        spawn_tool_call_id: str = "",
+        spawn_correlation_token: str = "",
+        parent_run_ref: str = "",
+        mode: str = "",
+        label: str = "",
+    ) -> Dict[str, Any]:
+        """Correlate an OpenClaw 2026.7.1 `subagent_spawned` or `after_tool_call` event to its exact pending `sessions_spawn` reservation."""
+        now = self._clock()
+        clean_child_run = str(child_run_id or "").strip()
+        clean_child_sk = str(child_session_key or "").strip()
+        clean_req_sk = str(requester_session_key or "").strip()
+        clean_child_agent = str(child_agent_id or "").strip()
+        clean_tcid = str(spawn_tool_call_id or "").strip()
+        clean_token = str(spawn_correlation_token or "").strip()
+        label_token = _extract_spawn_correlation_token(label)
+        if clean_token and label_token and clean_token != label_token:
+            raise BrokerRefusal(
+                403,
+                "child_identity_mismatch",
+                "spawn_correlation_token does not match label correlation marker",
+            )
+        effective_token = clean_token or label_token
+        clean_parent_ref = str(parent_run_ref or "").strip()
+        if not (clean_child_run and clean_child_sk and clean_req_sk and clean_child_agent):
+            raise BrokerRefusal(
+                422,
+                "invalid_parameters",
+                "child_run_id, child_session_key, requester_session_key, and child_agent_id are required",
+            )
+        if clean_child_sk.lower() == clean_req_sk.lower():
+            raise BrokerRefusal(
+                403,
+                "child_identity_mismatch",
+                "child_session_key must differ from requester_session_key",
+            )
+        sk_agent = _extract_agent_id_from_session_key(clean_child_sk)
+        if sk_agent and sk_agent != clean_child_agent.lower():
+            raise BrokerRefusal(
+                403,
+                "child_identity_mismatch",
+                "child_session_key agent prefix does not match child_agent_id",
+            )
+        try:
+            child_agent = self.resolve_agent(clean_child_agent)
+        except BrokerRefusal as exc:
+            raise BrokerRefusal(
+                403,
+                "spawn_target_not_approved_research_child",
+                f"unapproved subagent_spawned child agent: {exc.reason}",
+            ) from exc
+        if child_agent.get("profile_scope") != PURPOSE_RESEARCH_CHILD:
+            raise BrokerRefusal(
+                403,
+                "spawn_target_not_approved_research_child",
+                "subagent_spawned child agent is not an approved research_child",
+            )
+        # Idempotent replay / conflict detection on already-bound child_run_id.
+        existing_by_run = self._store.find_child_delegation_by_child_run_id(clean_child_run, now=now)
+        if existing_by_run is not None:
+            epay = existing_by_run["payload"]
+            same_binding = (
+                epay.get("spawn_correlated") is True
+                and str(epay.get("child_session_key") or "").strip().lower() == clean_child_sk.lower()
+                and str(epay.get("requester_session_key") or "").strip().lower() == clean_req_sk.lower()
+                and str(epay.get("child_agent_id") or "").strip() == clean_child_agent
+                and (not clean_parent_ref or existing_by_run["parent_run_ref"] == clean_parent_ref)
+                and (
+                    not clean_tcid
+                    or clean_tcid
+                    in {
+                        str(epay.get("spawn_tool_call_id") or "").strip(),
+                        str(epay.get("reservation_id") or "").strip(),
+                    }
+                )
+                and (
+                    not effective_token
+                    or effective_token == str(epay.get("spawn_correlation_token") or "").strip()
+                )
+            )
+            if same_binding:
+                return {**epay, "status": "already_correlated", "duplicate": True, "correlated": True}
+            raise BrokerRefusal(
+                409,
+                "child_delegation_conflict",
+                "child_run_id is already bound to a different delegation",
+            )
+        existing_by_sk = self._store.find_child_delegation_by_child_session_key(clean_child_sk, now=now)
+        if existing_by_sk is not None and existing_by_sk["child_run_id"] != clean_child_run:
+            raise BrokerRefusal(
+                409,
+                "child_delegation_conflict",
+                "child_session_key is already bound to a different child_run_id",
+            )
+        lookup = self._store.find_pending_spawn_reservations(
+            requester_session_key=clean_req_sk,
+            child_agent_id=clean_child_agent,
+            now=now,
+            spawn_tool_call_id=clean_tcid,
+            spawn_correlation_token=effective_token,
+            parent_run_ref=clean_parent_ref,
+        )
+        matches = lookup["matches"]
+        if len(matches) > 1:
+            raise BrokerRefusal(
+                409,
+                "child_delegation_ambiguous",
+                "multiple unbound sessions_spawn reservations match; per-call spawn identity required",
+            )
+        if len(matches) == 0:
+            if lookup["saw_revoked"]:
+                raise BrokerRefusal(
+                    403,
+                    "child_delegation_revoked",
+                    "matching pending child delegation was revoked before spawn correlation",
+                )
+            if lookup["saw_failed"]:
+                raise BrokerRefusal(
+                    409,
+                    "child_delegation_failed",
+                    "matching pending child delegation was already released after spawn error",
+                )
+            raise BrokerRefusal(
+                404,
+                "child_delegation_not_found",
+                "no authorized pending sessions_spawn reservation matches subagent_spawned",
+            )
+        pending_rec = matches[0]
+        deleg = dict(pending_rec["payload"])
+        stored_token = str(deleg.get("spawn_correlation_token") or "").strip()
+        stored_tcid = str(deleg.get("spawn_tool_call_id") or "").strip()
+        if (stored_token or stored_tcid) and not (clean_tcid or effective_token):
+            raise BrokerRefusal(
+                403,
+                "child_delegation_correlation_required",
+                "per-call spawn_tool_call_id or spawn_correlation_token is required to bind reservation",
+            )
+        resolved_parent_ref = pending_rec["parent_run_ref"]
+        parent_persona_id = str(deleg.get("parent_persona_id") or pending_rec["persona_id"] or "").strip()
+        parent_tenant = str(deleg.get("tenant_id") or pending_rec["tenant_id"] or "").strip()
+        req_agent = _extract_agent_id_from_session_key(clean_req_sk)
+        if req_agent and parent_persona_id and req_agent != parent_persona_id.lower():
+            raise BrokerRefusal(
+                403,
+                "child_identity_mismatch",
+                "requester_session_key agent prefix does not match parent persona",
+            )
+        child_parent_id = str(child_agent.get("parent_persona_id") or "").strip()
+        if child_parent_id and parent_persona_id and child_parent_id != parent_persona_id:
+            raise BrokerRefusal(
+                403,
+                "spawn_target_not_approved_research_child",
+                "research_child agent belongs to a different parent persona",
+            )
+        child_tenant = str(child_agent.get("tenant_id") or "").strip()
+        if not parent_tenant or (child_tenant and child_tenant != parent_tenant):
+            raise BrokerRefusal(
+                403,
+                "cross_tenant_spawn_forbidden",
+                "subagent_spawned tenant differs from parent delegation tenant",
+            )
+        # Re-verify live parent owner authority before activating the child run.
+        parent_snapshot_id = str(deleg.get("parent_snapshot_id") or "").strip()
+        if parent_persona_id and parent_tenant and self._capability_get is not None:
+            raw_owner = self._fetch_owner_capability(
+                parent_persona_id,
+                tenant_id=parent_tenant,
+                run_purpose=PURPOSE_DAILY_CYCLE,
+                snapshot_id=parent_snapshot_id or None,
+            )
+            _, _, live_eff_tools = self._verify_daily_cycle_owner_payload(
+                parent_persona_id,
+                raw_owner,
+                expected_snapshot_id=parent_snapshot_id,
+            )
+            if raw_owner.get("kill_switch_active") is True:
+                raise BrokerRefusal(403, "capability_grant_kill_switch", "parent grant kill switch active")
+            deleg_tools = [
+                str(t).strip()
+                for t in ((deleg.get("intersection") or {}).get("allowed_tools") or [])
+                if str(t).strip()
+            ]
+            revoked_tools = {
+                str(t).strip() for t in (raw_owner.get("revoked_tools") or []) if str(t).strip()
+            }
+            if deleg_tools and any(t in revoked_tools for t in deleg_tools):
+                raise BrokerRefusal(403, "capability_access_revoked", "delegated child tool was revoked by owner")
+            if deleg_tools and not (set(deleg_tools) & live_eff_tools):
+                raise BrokerRefusal(403, "capability_access_revoked", "parent no longer holds delegated child scope")
+        updated = {
+            **deleg,
+            "child_run_id": clean_child_run,
+            "child_session_key": clean_child_sk,
+            "requester_session_key": clean_req_sk,
+            "spawn_correlated": True,
+            "spawn_correlated_at": _utc_now(),
+            "untrusted_child_output": True,
+        }
+        if str(mode or "").strip():
+            updated["spawn_mode"] = _sanitize_data_text(mode, max_chars=40)
+        if str(label or "").strip():
+            updated["label"] = _sanitize_data_text(label, max_chars=200)
+        self._store.update_child_delegation_correlation(
+            row_id=pending_rec["id"],
+            parent_run_ref=resolved_parent_ref,
+            old_child_run_id=pending_rec["child_run_id"],
+            new_child_run_id=clean_child_run,
+            payload=updated,
+            now=now,
+        )
+        # Ensure the child's bounded research_child run is registered under its real childSessionKey.
+        existing_child_run = self._store.find_for_session(clean_child_agent, clean_child_sk, now)
+        child_broker_run_ref = ""
+        if existing_child_run is not None:
+            if (
+                existing_child_run.get("purpose") != PURPOSE_RESEARCH_CHILD
+                or str(existing_child_run.get("tenant_id") or "").strip() != parent_tenant
+                or str(existing_child_run.get("parent_run_ref") or "").strip() not in {"", resolved_parent_ref}
+            ):
+                raise BrokerRefusal(
+                    409,
+                    "child_delegation_conflict",
+                    "existing child session run conflicts with correlated delegation",
+                )
+            child_broker_run_ref = str(existing_child_run.get("run_ref") or "")
+        else:
+            inter = updated.get("intersection") if isinstance(updated.get("intersection"), Mapping) else {}
+            raw_deadline = inter.get("deadline_seconds")
+            child_ttl = (
+                min(float(self.config.run_ttl_seconds), float(raw_deadline))
+                if type(raw_deadline) is int and raw_deadline >= 1
+                else float(self.config.run_ttl_seconds)
+            )
+            child_broker_run_ref = "ptr-" + uuid.uuid4().hex
+            self._store.register(
+                child_broker_run_ref,
+                clean_child_agent,
+                PURPOSE_RESEARCH_CHILD,
+                clean_child_sk,
+                now + max(60.0, child_ttl),
+                now,
+                tenant_id=parent_tenant,
+                snapshot_id=parent_snapshot_id,
+                profile_revision=str(child_agent.get("profile_revision") or ""),
+                parent_persona_id=parent_persona_id,
+                parent_run_ref=resolved_parent_ref,
+                parent_snapshot_id=parent_snapshot_id,
+                child_run_id=clean_child_run,
+            )
+        return {
+            **updated,
+            "status": "correlated",
+            "duplicate": False,
+            "correlated": True,
+            "child_broker_run_ref": child_broker_run_ref,
+        }
+
+    def release_failed_child_spawn(
+        self,
+        *,
+        requester_session_key: str,
+        child_agent_id: str = "",
+        spawn_tool_call_id: str = "",
+        spawn_correlation_token: str = "",
+        parent_run_ref: str = "",
+        label: str = "",
+        error: str = "",
+    ) -> Dict[str, Any]:
+        """Release an authorized pending `sessions_spawn` reservation when OpenClaw returns a spawn error."""
+        now = self._clock()
+        clean_req_sk = str(requester_session_key or "").strip()
+        clean_child_agent = str(child_agent_id or "").strip()
+        clean_tcid = str(spawn_tool_call_id or "").strip()
+        clean_token = str(spawn_correlation_token or "").strip()
+        label_token = _extract_spawn_correlation_token(label)
+        if clean_token and label_token and clean_token != label_token:
+            raise BrokerRefusal(
+                403,
+                "child_identity_mismatch",
+                "spawn_correlation_token does not match label correlation marker",
+            )
+        effective_token = clean_token or label_token
+        clean_parent_ref = str(parent_run_ref or "").strip()
+        if not clean_req_sk or not (clean_tcid or effective_token):
+            raise BrokerRefusal(
+                422,
+                "invalid_parameters",
+                "requester_session_key and per-call spawn_tool_call_id or spawn_correlation_token are required",
+            )
+        lookup = self._store.find_pending_spawn_reservations(
+            requester_session_key=clean_req_sk,
+            child_agent_id=clean_child_agent,
+            now=now,
+            spawn_tool_call_id=clean_tcid,
+            spawn_correlation_token=effective_token,
+            parent_run_ref=clean_parent_ref,
+        )
+        matches = lookup["matches"]
+        if len(matches) > 1:
+            raise BrokerRefusal(
+                409,
+                "child_delegation_ambiguous",
+                "multiple unbound sessions_spawn reservations match spawn_failed; per-call spawn identity required",
+            )
+        if len(matches) == 0:
+            if lookup["saw_failed"] and isinstance(lookup["failed_match"], dict):
+                return {**lookup["failed_match"], "status": "already_released", "duplicate": True, "released": True}
+            if lookup["saw_correlated_match"]:
+                raise BrokerRefusal(
+                    409,
+                    "child_delegation_conflict",
+                    "reservation is already correlated to an active child run and cannot be released as spawn_failed",
+                )
+            if lookup["saw_revoked"]:
+                raise BrokerRefusal(
+                    403,
+                    "child_delegation_revoked",
+                    "matching pending child delegation was already revoked",
+                )
+            raise BrokerRefusal(
+                404,
+                "child_delegation_not_found",
+                "no unbound pending sessions_spawn reservation matches spawn_failed",
+            )
+        pending_rec = matches[0]
+        deleg = dict(pending_rec["payload"])
+        resolved_parent_ref = pending_rec["parent_run_ref"]
+        parent_persona_id = str(deleg.get("parent_persona_id") or pending_rec["persona_id"] or "").strip()
+        parent_tenant = str(deleg.get("tenant_id") or pending_rec["tenant_id"] or "").strip()
+        res_child_run_id = pending_rec["child_run_id"]
+        fail_rec: Dict[str, Any] = {
+            "parent_run_ref": resolved_parent_ref,
+            "tenant_id": parent_tenant,
+            "persona_id": parent_persona_id,
+            "child_agent_id": str(deleg.get("child_agent_id") or clean_child_agent),
+            "child_run_id": res_child_run_id,
+            "reservation_id": str(deleg.get("reservation_id") or res_child_run_id),
+            "spawn_tool_call_id": str(deleg.get("spawn_tool_call_id") or clean_tcid),
+            "spawn_correlation_token": str(deleg.get("spawn_correlation_token") or effective_token),
+            "requester_session_key": clean_req_sk,
+            "case_ref": pending_rec["case_ref"],
+            "ticket_id": str(deleg.get("ticket_id") or ""),
+            "status": "spawn_failed",
+            "error": _sanitize_data_text(error or "sessions_spawn_failed", max_chars=400),
+            "released_at": _utc_now(),
+        }
+        parent_run = self._store.get_run(resolved_parent_ref, now)
+        if parent_run is not None:
+            self._store.record(
+                resolved_parent_ref,
+                str(parent_run.get("bound_run_id") or res_child_run_id),
+                _CHILD_SPAWN_FAILED_MARKER,
+                parent_persona_id,
+                _digest(fail_rec),
+                [res_child_run_id, pending_rec["case_ref"]],
+                "spawn_failed",
+                fail_rec["error"],
+                fail_rec,
+            )
+        self._store.record_child_event(
+            parent_run_ref=resolved_parent_ref,
+            tenant_id=parent_tenant,
+            persona_id=parent_persona_id,
+            case_ref=pending_rec["case_ref"],
+            child_run_id=res_child_run_id,
+            kind=_CHILD_SPAWN_FAILED_MARKER,
+            outcome="spawn_failed",
+            payload=fail_rec,
+            now=now,
+        )
+        return {**fail_rec, "status": "released", "duplicate": False, "released": True}
+
+    def correlate_native_child_end(
+        self,
+        *,
+        child_run_id: str,
+        child_session_key: str,
+        requester_session_key: str,
+        outcome: str = "ok",
+        reason: str = "",
+        error: str = "",
+        ended_at: Optional[float] = None,
+        result_id: str = "",
+        artifact_id: str = "",
+        checksum: str = "",
+        parent_run_ref: str = "",
+        case_ref: str = "",
+        ticket_id: str = "",
+        late: bool = False,
+    ) -> Dict[str, Any]:
+        """Correlate an OpenClaw 2026.7.1 `subagent_ended` hook onto its original delegation via `record_child_announce`."""
+        now = self._clock()
+        clean_child_run = str(child_run_id or "").strip()
+        clean_child_sk = str(child_session_key or "").strip()
+        clean_req_sk = str(requester_session_key or "").strip()
+        if not (clean_child_run and clean_child_sk and clean_req_sk):
+            raise BrokerRefusal(
+                422,
+                "invalid_parameters",
+                "child_run_id, child_session_key, and requester_session_key are required",
+            )
+        deleg_rec = self._store.find_child_delegation_by_child_run_id(clean_child_run, now=now)
+        if deleg_rec is None:
+            raise BrokerRefusal(
+                404,
+                "child_delegation_not_found",
+                "no correlated child delegation for subagent_ended",
+            )
+        deleg = deleg_rec["payload"]
+        stored_child_sk = str(deleg.get("child_session_key") or "").strip()
+        stored_req_sk = str(deleg.get("requester_session_key") or "").strip()
+        if not stored_child_sk or stored_child_sk.lower() != clean_child_sk.lower():
+            raise BrokerRefusal(
+                403,
+                "child_identity_mismatch",
+                "subagent_ended child_session_key does not match correlated delegation",
+            )
+        if not stored_req_sk or stored_req_sk.lower() != clean_req_sk.lower():
+            raise BrokerRefusal(
+                403,
+                "child_identity_mismatch",
+                "subagent_ended requester_session_key does not match correlated delegation",
+            )
+        clean_parent_ref = str(parent_run_ref or "").strip()
+        if clean_parent_ref and clean_parent_ref != deleg_rec["parent_run_ref"]:
+            raise BrokerRefusal(
+                403,
+                "child_identity_mismatch",
+                "subagent_ended parent_run_ref does not match correlated delegation",
+            )
+        clean_case = str(case_ref or "").strip()
+        if clean_case and clean_case != deleg_rec["case_ref"]:
+            raise BrokerRefusal(
+                403,
+                "child_case_mismatch",
+                "subagent_ended case_ref cannot attach to unrelated delegation work",
+            )
+        clean_ticket = str(ticket_id or "").strip()
+        stored_ticket = str(deleg.get("ticket_id") or "").strip()
+        if clean_ticket and clean_ticket != stored_ticket:
+            raise BrokerRefusal(
+                403,
+                "child_case_mismatch",
+                "subagent_ended ticket_id cannot close or attach to unrelated research work",
+            )
+        raw_outcome = str(outcome or "ok").strip().lower()
+        mapped_status = _NATIVE_SUBAGENT_OUTCOME_MAP.get(raw_outcome, "error")
+        effective_result_id = str(result_id or "").strip() or f"native-end:{clean_child_run}:{mapped_status}"
+        return self.record_child_announce(
+            deleg_rec["parent_run_ref"],
+            child_run_id=clean_child_run,
+            result_id=effective_result_id,
+            case_ref=deleg_rec["case_ref"],
+            artifact_id=artifact_id,
+            checksum=checksum,
+            status=mapped_status,
+            late=late,
+            extra_metadata={
+                "child_session_key": clean_child_sk,
+                "requester_session_key": clean_req_sk,
+                "native_outcome": raw_outcome,
+                "native_reason": str(reason or "").strip(),
+                "native_error": str(error or "").strip(),
+                "ended_at": ended_at,
+            },
+        )
+
     def recover_case_delegations(self, *, tenant_id: str, persona_id: str, case_ref: str) -> Dict[str, Any]:
         """Same-case once-only recovery across parent restarts from the durable SQLite store."""
         events = self._store.list_child_events_for_case(
@@ -3361,6 +4546,8 @@ class PersonaToolBroker:
         delegations: Dict[str, Dict[str, Any]] = {}
         announces: Dict[str, Dict[str, Any]] = {}
         revoked: Dict[str, Dict[str, Any]] = {}
+        failed: Dict[str, Dict[str, Any]] = {}
+        quarantined: Dict[str, Dict[str, Any]] = {}
         for ev in events:
             cid = str(ev["payload"].get("child_run_id") or "")
             if not cid:
@@ -3369,16 +4556,31 @@ class PersonaToolBroker:
                 delegations.setdefault(cid, dict(ev["payload"]))
             elif ev["kind"] == _CHILD_REVOKE_MARKER:
                 revoked[cid] = dict(ev["payload"])
+            elif ev["kind"] == _CHILD_SPAWN_FAILED_MARKER:
+                failed[cid] = dict(ev["payload"])
+            elif ev["kind"] == _CHILD_RESULT_QUARANTINE_MARKER:
+                quarantined[cid] = dict(ev["payload"])
             elif ev["kind"] == _CHILD_ANNOUNCE_MARKER:
                 announces.setdefault(cid, dict(ev["payload"]))
         pending: List[Dict[str, Any]] = []
         completed_once: List[Dict[str, Any]] = []
         late_items: List[Dict[str, Any]] = []
         revoked_items: List[Dict[str, Any]] = []
+        failed_items: List[Dict[str, Any]] = []
+        quarantined_items: List[Dict[str, Any]] = []
         seen_results: set[tuple[str, str]] = set()
         for cid, deleg in delegations.items():
             if cid in revoked:
                 revoked_items.append({**deleg, "status": "revoked", "revocation": revoked[cid]})
+            elif cid in quarantined:
+                quarantined_items.append({
+                    **deleg,
+                    "status": "revoked_quarantined",
+                    "deliverable_to_persona": False,
+                    "quarantine": quarantined[cid],
+                })
+            elif cid in failed:
+                failed_items.append({**deleg, "status": "spawn_failed", "spawn_failure": failed[cid]})
             elif cid in announces:
                 ann = announces[cid]
                 rkey = (cid, str(ann.get("result_id") or ""))
@@ -3397,6 +4599,8 @@ class PersonaToolBroker:
             "completed_once": completed_once,
             "late": late_items,
             "revoked": revoked_items,
+            "failed": failed_items,
+            "quarantined": quarantined_items,
         }
 
     def reconcile_revoked_work(
@@ -3451,7 +4655,12 @@ class PersonaToolBroker:
                     continue
                 if ev["kind"] == _CHILD_DELEGATION_MARKER:
                     delegated[cid] = ev["payload"]
-                elif ev["kind"] in {_CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER}:
+                elif ev["kind"] in {
+                    _CHILD_ANNOUNCE_MARKER,
+                    _CHILD_REVOKE_MARKER,
+                    _CHILD_SPAWN_FAILED_MARKER,
+                    _CHILD_RESULT_QUARANTINE_MARKER,
+                }:
                     terminal.add(cid)
             for cid, deleg in delegated.items():
                 if cid in terminal:
@@ -3730,28 +4939,14 @@ class PersonaToolBroker:
                 )
             child_intersection: Optional[Dict[str, Any]] = None
             spawned_child_run_id: Optional[str] = None
+            spawned_child_agent_id: Optional[str] = None
+            spawned_case_ref: Optional[str] = None
+            spawned_correlation_token: Optional[str] = None
+            spawned_label: Optional[str] = None
+            resolved_tool_call_target: Optional[str] = None
             if authorize_only and tool == "tool_call":
-                target = str(
-                    params.get("name") or params.get("tool") or params.get("tool_name") or params.get("capability_id") or ""
-                ).strip()
-                target = MARKET_DATA_TOOL_ALIASES.get(
-                    target,
-                    QUANT_DIAGNOSTICS_TOOL_ALIASES.get(
-                        target,
-                        RESEARCH_BACKTEST_TOOL_ALIASES.get(
-                            target,
-                            PRICING_ANALYTICS_TOOL_ALIASES.get(target, target),
-                        ),
-                    ),
-                )
-                if not target:
-                    raise BrokerRefusal(403, "tool_call_target_required", "tool_call requires a target tool name")
-                if (
-                    target in _TOOL_CALL_DISALLOWED_TARGETS
-                    or target not in _EXPLICIT_ALLOWED_BROKER_TOOLS
-                    or _is_forbidden_capability(target)
-                ):
-                    raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {target} is forbidden")
+                target, explicit_server_id = _resolve_tool_call_target(params)
+                nested_args = _extract_tool_call_nested_args(params)
                 if run["purpose"] == PURPOSE_RESEARCH_CHILD and target not in RESEARCH_CHILD_ALLOWED_TOOLS:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"research_child cannot invoke {target}")
                 if target == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL and run["purpose"] != PURPOSE_DAILY_CYCLE:
@@ -3775,9 +4970,27 @@ class PersonaToolBroker:
                         "tool_not_authorized_by_owner",
                         f"target tool {target} is not in current owner effective_tools",
                     )
+                if explicit_server_id and target in agent_tool_grants:
+                    grant_rec = agent_tool_grants.get(target)
+                    pinned_srv = (
+                        str(grant_rec.get("server_id") or "").strip()
+                        if isinstance(grant_rec, Mapping)
+                        else ""
+                    )
+                    if pinned_srv and pinned_srv != explicit_server_id:
+                        raise BrokerRefusal(
+                            403,
+                            "server_identity_mismatch",
+                            f"catalog server {explicit_server_id} does not match pinned grant server {pinned_srv}",
+                        )
+                _reject_forged_nested_tool_call_identities(
+                    nested_args,
+                    target=target,
+                    persona_id=persona_id,
+                    run=run,
+                )
                 if target == PERSONA_MARKET_DATA_SNAPSHOT_TOOL:
-                    nested_args = params.get("arguments")
-                    if isinstance(nested_args, Mapping):
+                    if nested_args:
                         self._reject_forged_market_params(nested_args)
                     self._verify_market_data_grant(
                         persona_id,
@@ -3786,8 +4999,7 @@ class PersonaToolBroker:
                         prefetched_owner_data=prefetched_owner_data,
                     )
                 if target == PERSONA_QUANT_DIAGNOSTICS_TOOL:
-                    nested_args = params.get("arguments")
-                    if isinstance(nested_args, Mapping):
+                    if nested_args:
                         self._reject_forged_quant_params(nested_args)
                         self._reject_deferred_or_stub_worker_param(nested_args)
                     self._verify_research_worker_grant(
@@ -3797,8 +5009,7 @@ class PersonaToolBroker:
                         prefetched_owner_data=prefetched_owner_data,
                     )
                 if target == PERSONA_RESEARCH_BACKTEST_TOOL:
-                    nested_args = params.get("arguments")
-                    if isinstance(nested_args, Mapping):
+                    if nested_args:
                         self._reject_forged_or_mutation_backtest_params(nested_args)
                         self._reject_deferred_or_stub_backtest_worker_param(nested_args)
                     self._verify_research_backtest_grant(
@@ -3808,8 +5019,7 @@ class PersonaToolBroker:
                         prefetched_owner_data=prefetched_owner_data,
                     )
                 if target == PERSONA_PRICING_ANALYTICS_TOOL:
-                    nested_args = params.get("arguments")
-                    if isinstance(nested_args, Mapping):
+                    if nested_args:
                         self._reject_forged_or_mutation_backtest_params(nested_args)
                         self._reject_deferred_or_stub_pricing_worker_param(nested_args)
                     self._verify_pricing_analytics_grant(
@@ -3836,6 +5046,7 @@ class PersonaToolBroker:
                         prefetched_owner_data=prefetched_owner_data,
                         runtime_hint=body_plugin_runtime if isinstance(body_plugin_runtime, Mapping) else None,
                     )
+                resolved_tool_call_target = target
             if authorize_only and tool == "sessions_spawn":
                 target_agent_id = str(
                     params.get("agentId") or params.get("agent_id")
@@ -3951,31 +5162,52 @@ class PersonaToolBroker:
                     or run.get("session_user") or run["run_ref"]
                 ).strip()
                 spawn_now = self._clock()
+                existing_spawn = next(
+                    (
+                        ev["payload"]
+                        for ev in self._store.list_child_events_for_run(run["run_ref"], now=spawn_now)
+                        if ev["kind"] == _CHILD_DELEGATION_MARKER
+                        and (
+                            str(ev["payload"].get("child_run_id") or "") == spawn_child_run_id
+                            or str(ev["payload"].get("reservation_id") or "") == spawn_child_run_id
+                        )
+                    ),
+                    None,
+                )
+                spawn_correlation_token = (
+                    str(existing_spawn.get("spawn_correlation_token") or "").strip()
+                    if isinstance(existing_spawn, Mapping)
+                    else ""
+                ) or f"ptsp-{uuid.uuid4().hex[:16]}"
+                spawn_label = (
+                    str(existing_spawn.get("spawn_label") or "").strip()
+                    if isinstance(existing_spawn, Mapping)
+                    else ""
+                ) or _build_spawn_correlation_label(params.get("label"), spawn_correlation_token)
                 spawn_delegation: Dict[str, Any] = {
                     "parent_run_ref": run["run_ref"],
                     "parent_persona_id": persona_id,
                     "parent_session_user": run["session_user"],
+                    "requester_session_key": session_key,
                     "parent_snapshot_id": str(run.get("snapshot_id") or "").strip(),
                     "tenant_id": parent_tenant,
                     "child_agent_id": target_agent_id,
                     "child_run_id": spawn_child_run_id,
+                    "reservation_id": spawn_child_run_id,
+                    "spawn_tool_call_id": clean_tool_call_id,
+                    "spawn_correlation_token": spawn_correlation_token,
+                    "spawn_label": spawn_label,
+                    "child_session_key": "",
+                    "spawn_correlated": False,
                     "case_ref": spawn_case_ref,
                     "ticket_id": str(params.get("ticket_id") or params.get("ticketId") or "").strip(),
                     "question": _sanitize_data_text(params.get("task") or params.get("question") or "", max_chars=400),
                     "deadline_at": str(params.get("deadline_at") or params.get("deadlineAt") or "").strip(),
                     "intersection": child_intersection,
                     "status": "pending",
+                    "untrusted_child_output": True,
                     "recorded_at": _utc_now(),
                 }
-                existing_spawn = next(
-                    (
-                        ev["payload"]
-                        for ev in self._store.list_child_events_for_run(run["run_ref"], now=spawn_now)
-                        if ev["kind"] == _CHILD_DELEGATION_MARKER
-                        and str(ev["payload"].get("child_run_id") or "") == spawn_child_run_id
-                    ),
-                    None,
-                )
                 if existing_spawn is None:
                     self._store.record(
                         run["run_ref"],
@@ -4000,6 +5232,10 @@ class PersonaToolBroker:
                         now=spawn_now,
                     )
                 spawned_child_run_id = spawn_child_run_id
+                spawned_child_agent_id = target_agent_id
+                spawned_case_ref = spawn_case_ref
+                spawned_correlation_token = spawn_correlation_token
+                spawned_label = spawn_label
             if authorize_only:
                 if (
                     (
@@ -4066,10 +5302,21 @@ class PersonaToolBroker:
                     "allowed_native_tools": allowed_native_tools,
                     "allow_native_read": allow_native_read,
                 }
+                if resolved_tool_call_target is not None:
+                    auth_resp["resolved_tool_target"] = resolved_tool_call_target
                 if child_intersection is not None:
                     auth_resp["child_intersection"] = child_intersection
                 if spawned_child_run_id is not None:
                     auth_resp["child_run_id"] = spawned_child_run_id
+                    auth_resp["parent_run_ref"] = run["run_ref"]
+                if spawned_child_agent_id is not None:
+                    auth_resp["child_agent_id"] = spawned_child_agent_id
+                if spawned_case_ref is not None:
+                    auth_resp["case_ref"] = spawned_case_ref
+                if spawned_correlation_token is not None:
+                    auth_resp["spawn_correlation_token"] = spawned_correlation_token
+                if spawned_label is not None:
+                    auth_resp["spawn_label"] = spawned_label
                 return BrokerResponse(200, auth_resp)
             if self._store.count(run["run_ref"], tool) >= self.config.limit_for(tool):
                 raise BrokerRefusal(429, "run_call_limit_exceeded")
@@ -4723,6 +5970,8 @@ class PersonaToolBroker:
             deleg_by_cid: Dict[str, Dict[str, Any]] = {}
             ann_by_cid: Dict[str, Dict[str, Any]] = {}
             rev_by_cid: Dict[str, Dict[str, Any]] = {}
+            fail_by_cid: Dict[str, Dict[str, Any]] = {}
+            quar_by_cid: Dict[str, Dict[str, Any]] = {}
             for ev in child_events:
                 cid = str(ev["payload"].get("child_run_id") or "")
                 if not cid:
@@ -4733,6 +5982,10 @@ class PersonaToolBroker:
                     ann_by_cid[cid] = ev
                 elif ev["kind"] == _CHILD_REVOKE_MARKER:
                     rev_by_cid[cid] = ev
+                elif ev["kind"] == _CHILD_SPAWN_FAILED_MARKER:
+                    fail_by_cid[cid] = ev
+                elif ev["kind"] == _CHILD_RESULT_QUARANTINE_MARKER:
+                    quar_by_cid[cid] = ev
             for cid, dev in deleg_by_cid.items():
                 dpay = dev["payload"]
                 case_ref = str(dpay.get("case_ref") or cid)
@@ -4742,6 +5995,18 @@ class PersonaToolBroker:
                     outcome_cat = "refused"
                     reason = str(rpay.get("reason") or "child_revoked")
                     completed = rpay.get("revoked_at")
+                    art_refs = [f"child_run:{cid}", f"case_ref:{case_ref}"]
+                elif cid in quar_by_cid:
+                    qpay = quar_by_cid[cid]["payload"]
+                    outcome_cat = "refused"
+                    reason = str(qpay.get("quarantine_reason") or "capability_access_revoked")
+                    completed = qpay.get("quarantined_at")
+                    art_refs = [f"child_run:{cid}", f"case_ref:{case_ref}"]
+                elif cid in fail_by_cid:
+                    fpay = fail_by_cid[cid]["payload"]
+                    outcome_cat = "upstream_error"
+                    reason = str(fpay.get("error") or "spawn_failed")
+                    completed = fpay.get("released_at")
                     art_refs = [f"child_run:{cid}", f"case_ref:{case_ref}"]
                 elif cid in ann_by_cid:
                     apay = ann_by_cid[cid]["payload"]

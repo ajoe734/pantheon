@@ -2482,20 +2482,26 @@ services:
     environment:
       EVOLUTION_API_URL: http://evolution:8093
       POSTMORTEMS_API_URL: http://postmortems:8091
+      CAPITAL_API_URL: http://capital:8092
       MEMORY_API_URL: http://memory:8086
       EVOLUTION_AUTH_TOKEN: ${EVOLUTION_AUTH_TOKEN:-pantheon-local-evolution-service}
       EVOLUTION_DEFAULT_TENANT_ID: ${EVOLUTION_DEFAULT_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-pantheon-default}}
+      PANTHEON_CAPITAL_AUTH_TOKEN: ${PANTHEON_CAPITAL_AUTH_TOKEN:-}
+      PANTHEON_CAPITAL_AUTH_TOKEN_FILE: ${PANTHEON_CAPITAL_AUTH_TOKEN_FILE:-/run/pantheon-capital-read/DEPLOYMENT_CAPITAL_SERVICE_TOKEN}
       PANTHEON_MEMORY_AUTH_TOKEN: ${PANTHEON_MEMORY_AUTH_TOKEN:-}
       LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN_FILE: ${LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN_FILE:-/run/pantheon-principals/LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN}
       PANTHEON_MEMORY_AUTH_TOKEN_FILE: ${LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN_FILE:-/run/pantheon-principals/LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN}
     volumes:
       - dev-paper-learning-feedback-bridge-tokens:/run/pantheon-principals:ro
+      - dev-paper-capital-reader-tokens:/run/pantheon-capital-read:ro
     depends_on:
       memory:
         condition: service_healthy
       evolution:
         condition: service_healthy
       postmortems:
+        condition: service_healthy
+      capital:
         condition: service_healthy
 
   memory:

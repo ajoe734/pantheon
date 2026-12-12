@@ -1747,6 +1747,9 @@ EOF
         self.assertIn("--ephemeral", command)
         self.assertEqual(command[command.index("--model") + 1], "gpt-6-astra")
         self.assertIn('model_reasoning_effort="high"', command)
+        self.assertIn('approval_policy="never"', command)
+        self.assertFalse([arg for arg in command if arg.startswith("ask_for_approval")])
+        self.assertEqual(command[command.index("-s") + 1], "read-only")
         env = run_command.call_args.kwargs["env"]
         self.assertEqual(env["CODEX_HOME"], str(home))
         self.assertNotIn("CODEX_SESSION_ID", env)
