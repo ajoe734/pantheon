@@ -12,6 +12,7 @@ from ..models import AgoraEnvelope, AgoraMeta
 from pydantic import ValidationError
 
 from .factor_executor import CancellationToken
+from .factor_providers import factor_identity
 from .models import WidgetDataQueryRequest, WidgetDataQueryRequestV2, WidgetDataQueryResponse
 from .service import DataV2RequestError, TradingDataService
 
@@ -92,7 +93,13 @@ def create_trading_data_router(
         def _handle(token: CancellationToken) -> Dict[str, Any]:
             identity = extract_identity(authorization)
             require_read_role(identity)
+            binding = factor_identity.set(identity)
+            try:
+                return _query(identity, token)
+            finally:
+                factor_identity.reset(binding)
 
+        def _query(identity: Any, token: CancellationToken) -> Dict[str, Any]:
             try:
                 scope = resolve_agora_user_scope(
                     identity,

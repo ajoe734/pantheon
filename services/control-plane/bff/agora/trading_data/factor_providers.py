@@ -10,9 +10,14 @@ binding the authenticated principal, dataset, and active entitlement revision.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import hashlib
 import json
 from typing import Any, Callable, Dict, Mapping, Optional
+
+# Set only by the authenticated HTTP handler. TradingDataService copies this
+# request context into the bounded provider pool, including for cache checks.
+factor_identity: ContextVar[Any] = ContextVar("factor_identity", default=None)
 
 RuleLookup = Callable[..., Optional[Dict[str, Any]]]
 DatasetReader = Callable[..., Optional[Dict[str, Any]]]
@@ -53,6 +58,7 @@ class GovernedFactorRuleProvider:
         return {
             "rule_version": rule.get("rule_version"),
             "expression": rule["expression"],
+            **({"inputs": rule["inputs"]} if "inputs" in rule else {}),
             "parameters": dict(rule.get("parameters") or {}),
         }
 
@@ -129,9 +135,13 @@ class GovernedFactorDatasetProvider:
         instrument: str,
         frequency: str,
         cutoff: str,
+        expected_scope_hash: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Re-check entitlement and optionally resolve lightweight immutable snapshot identity."""
-        self.check_entitlement(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
+        principal = dict(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
+        revision = self.check_entitlement(**principal)
+        if expected_scope_hash is not None and revision != expected_scope_hash:
+            raise PermissionError(dataset_ref)
         if self._dataset_metadata is None:
             return None
         try:
@@ -145,6 +155,8 @@ class GovernedFactorDatasetProvider:
             )
         except Exception:
             return None
+        if self.check_entitlement(**principal) != revision:
+            raise PermissionError(dataset_ref)
         return dict(meta) if isinstance(meta, Mapping) else None
 
     def get_inputs(
@@ -153,12 +165,20 @@ class GovernedFactorDatasetProvider:
         tenant_id: str,
         user_id: str,
         dataset_ref: str,
+        expected_scope_hash: Optional[str] = None,
         **kw: Any,
     ) -> Optional[Dict[str, Any]]:
-        self.check_entitlement(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
+        principal = dict(tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref)
+        revision = self.check_entitlement(**principal)
+        if expected_scope_hash is not None and revision != expected_scope_hash:
+            raise PermissionError(dataset_ref)
         try:
-            return self._reader(
-                tenant_id=tenant_id, user_id=user_id, dataset_ref=dataset_ref, **kw
-            )
+            result = self._reader(**principal, **kw)
+            # The grant can be withdrawn while waiting on the Source owner.
+            if self.check_entitlement(**principal) != revision:
+                raise PermissionError(dataset_ref)
+            return result
+        except PermissionError:
+            raise
         except Exception:  # fail closed: reader errors mean unavailable
             return None
