@@ -26,10 +26,11 @@
     "cleanup": "none added; existing append-only journal retention/compaction remains open under RC3 WP3.1 and covers this field unchanged. Unchanged retries write 0 new events. Storage manifest entry for the writer is unchanged (no new writer registered; field growth recorded here)"
   },
   "baseline_refresh": {
-    "merged_dev_commit": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
-    "merge_commit": "4db9e6d6e46c694f68b9480e7e6c7e1eabc799c9",
+    "merged_dev_commit": "7e9e1850dfa10c797810737828a7ea5d20a5f5b3",
+    "merge_commit": "5e1b5c84b0afa25c943972ec9bf411ccd6045eec",
     "conflicts": "none; product diff against the merged baseline is unchanged (same six task files)",
-    "run": "at merge commit: 424 passed, 18 skipped (test_meeting_triggers.py, test_persona_meetings.py, test_persona_meeting_action_loop.py, test_consultation_meeting_rounds.py, test_ingest_schedule_incremental_replay.py)",
-    "skips": "skipped tests are not counted as verified; full required CI runs on the new head"
+    "run": "at merge commit: 559 passed, 19 skipped (test_meeting_triggers.py, test_persona_meetings.py, test_persona_meeting_action_loop.py, test_consultation_meeting_rounds.py, test_ingest_schedule_incremental_replay.py, test_meeting_action_execution.py); 101 passed, 202 deselected (test_ci_docs_only_change.py and test_auto_deploy_dev_pair.py, -k 'reader or inventory or audit')",
+    "skips": "skipped and deselected tests are not counted as verified; full required CI runs on the new head",
+    "prior_head": "0277eac1d results (424 passed, 18 skipped at 4db9e6d6e) are historical and do not approve this head"
   }
 }
