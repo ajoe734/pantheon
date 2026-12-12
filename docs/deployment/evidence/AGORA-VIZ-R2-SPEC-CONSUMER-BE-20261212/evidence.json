@@ -1,22 +1,19 @@
 {
   "task_id": "AGORA-VIZ-R2-SPEC-CONSUMER-BE-20261212",
   "delivery_state": "local tests only; not merged/deployed/accepted",
-  "base": "origin/dev 9d37dcf7db26d77805a6a84e4ca71864379087e8",
+  "base": "origin/dev 48d26252695219f3029ca995e28823672835c6e1 (merged into the task branch; code verified at 9ef65ec7b)",
   "change": {
     "widget_registry.py": "validate_widget_spec_any dispatches 2.2 to the 2.1 pinned validator parameterised with widget_v2_2 schema and ChartSpec 2.1; 2.0/2.1 paths unchanged (SUPPORTED_* constants untouched)",
     "routes/common.py": "_to_registry_widget_spec preserves an explicitly declared 2.1/2.2 spec_version instead of hard-coding 2.0; undeclared legacy items still project as 2.0",
     "library_service.py": "dependency lock chart_spec_version now reads chartSpec.spec_version (was the non-existent 'version' key) and records widget_spec_version (default 2.0)",
     "widget_registry.py (review fix)": "WidgetSpec 2.2 dispatch now requires exact vega_lite/vega/vega_interpreter pins when adapter is vega_lite or pins.vega is present; Vega pins under a non-vega_lite adapter are refused (PIN_MISMATCH). 2.0/2.1 readers unchanged.",
-    "routes/common.py (review fix)": "chartSpec.spec_version/version outside 1.0/2.0/2.1 (latest, *, 9.9) is refused (HTTP 422) before any dependency lock is written; legacy 1.0/2.0/2.1 reads unchanged."
+    "routes/common.py (review fix)": "chartSpec.spec_version/version outside 1.0/2.0/2.1 (latest, *, 9.9) is refused (HTTP 422) before any dependency lock is written, including legacy widgets with no WidgetSpec runtime fields (the earlier check sat after that early return and let them publish HTTP 201). 1.0/2.0/2.1 accepted as before."
   },
   "test_commands": [
     {
-      "cmd": "cd services/control-plane/bff && python -m pytest agora/trading_room tests/test_agora_widget_contracts_v2_1.py ../../../tests/contracts/test_agora_registry_v3_bundle.py -q -rs",
-      "result": "258 passed, 33 skipped (all skips: test_postgres_store.py, TEST_DATABASE_URL not set), 0 failed"
-    },
-    {
-      "cmd": ".venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/agora/trading_room tests/contracts/test_agora_registry_v3_bundle.py",
-      "result": "first run 1 failed (new test over-asserted PIN_MISMATCH code; missing key is refused by schema as SCHEMA_REQUIRED), 259 passed, 33 skipped; test fixed; test_agora_widget_contracts_v2_1.py rerun 57 passed. Combined: 260 passed, 33 skipped (TEST_DATABASE_URL unset), 0 failed"
+      "cmd": "python -m pytest -q -rs -p no:cacheprovider services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/agora/trading_room tests/contracts/test_agora_registry_v3_bundle.py",
+      "result": "260 passed, 33 skipped, 0 failed",
+      "skips": "TEST_DATABASE_URL not set: 25 test_library_normalized_pg.py, 3 test_library_persistence.py, 5 test_postgres_store.py"
     }
   ],
   "new_tests": {
@@ -37,10 +34,18 @@
     ]
   },
   "legacy_controls": "v2/v2.1 dispatcher tests and all pre-existing Library/Trading Room suites pass unchanged; ChartSpec 2.1 inside WidgetSpec 2.1 still refused",
-  "runtime_budget": "No new writer, job, table, queue, cache or dependency. Lock written per publish only (existing cadence); lock size ~<1 KiB per widget definition, unchanged by this fix; rejections happen before write so no growth; widget cap 128 KiB unchanged; cleanup via existing Library retention.",
+  "runtime_budget": {
+    "writers": "No new writer, job, table, queue, cache or dependency.",
+    "cadence": "Dependency lock is built on the existing Library writes only; existing limits 200 mutations and 20 payload writes per user per day.",
+    "lock_size": "Measured for one WidgetSpec 2.2 widget release: lock 1095 bytes (compact JSON), widget_definitions entry 127 bytes, of which widget_spec_version adds 28 bytes per widget definition.",
+    "caps": "Unchanged: widget 131072 bytes, package 262144 bytes, 20 revisions per asset, 50 assets and 32 MiB retained payload per user, 10000 releases per tenant.",
+    "cleanup": "Unchanged daily Library cleanup: superseded revisions and retired unreferenced non-revoked releases pruned after 30 days; revoked tombstones are permanent. Refused requests write no lock."
+  },
   "residual_findings": [
     "Library lock chart_spec_version previously always reported '1.0' because it read a non-existent key; existing locks are immutable and were not rewritten.",
-    "33 Postgres-backed tests skipped locally (no TEST_DATABASE_URL); covered by CI.",
+    "33 Postgres-backed tests did not run locally; this evidence does not claim they ran elsewhere.",
     "Hosted same-pair readback stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208."
-  ]
+  ],
+  "regression_repro": "Before the fix, a legacy vega-type widget without runtime fields and chartSpec.spec_version latest/*/9.9: create 201, publish 201, lock recorded the value. After: create 422. Covered by test_unsupported_explicit_chart_spec_version_refused_before_lock.",
+  "diff_budget": "scripts/git/diff_budget.py --base origin/dev at 9ef65ec7b: exit 0; production +42/-12 (net +30), test +215/-2, docs/evidence +46"
 }
