@@ -38,14 +38,11 @@ def isolated_search_memory(monkeypatch):
 
 
 @pytest.fixture
-def configured_owners(monkeypatch):
+def configured_owners(monkeypatch, template_search_memory):
     # Local transport fixtures only; never sent to hosted services.
     for name in ('RESEARCH_PERSONA_SERVICE_TOKEN', 'RESEARCH_REGISTRY_SERVICE_TOKEN'):
         monkeypatch.delenv(name + '_FILE', raising=False)
         monkeypatch.setenv(name, 'local-owner-recording-token')
-    # The pytest runner holds the whole service suite in one process; the 384 MiB container memory guard is tested
-    # directly on both sides in test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable_limit.
-    monkeypatch.setenv('RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES', str(2 * 1024**3))
 
 
 # The persona owner's recorded hosted shape: no marketScope symbols, one instrument in traits.

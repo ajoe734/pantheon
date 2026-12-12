@@ -33,6 +33,7 @@ from services.research.research_demand import ResearchDemandStore
 from services.research.template_demand_search import (
     TemplateDemandSearch, compile_template, market_from_dataset,
 )
+from services.research.tests.conftest import pin_template_search_memory
 from services.research.tests.test_persona_demand_routes_auth import (
     AUDIENCE,
     ISSUER,
@@ -243,7 +244,7 @@ class OwnerEnvironment:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         monkeypatch.setenv("ALPHA_REPLICATION_DATA_DIR", str(self.data_dir))
         monkeypatch.setenv("RESEARCH_REPLICATION_TRIAL_COUNTER_PATH", str(tmp_path / "trials.json"))
-        monkeypatch.setenv("RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES", str(2 * 1024**3))
+        pin_template_search_memory(monkeypatch)
         self.research = _load_service_module(data_dir=str(tmp_path / "research"))
         monkeypatch.setattr(self.research, "ALPHA_REPLICATION_DATA_DIR", self.data_dir)
 
