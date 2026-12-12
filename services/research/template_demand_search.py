@@ -40,7 +40,7 @@ RUN_BUDGET = 50
 # Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125, re-derived by
 # TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
 # 1. Template-search memory: cold bound covers the 563 MiB hosted-shape replay.
-#    Subsequent searches share the largest observed peak increase plus 32 MiB.
+#    Use the cold bound until a warm evaluation has been measured, then its maximum plus 32 MiB.
 #    Keep the original 448 MiB export for the independent revalidation worker.
 # 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
 #    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
@@ -511,6 +511,7 @@ class _SearchMemory:
 
     def __init__(self):
         self.pid = os.getpid()
+        self.completed = False
         self.largest = None
         self.valid = False
 
@@ -523,15 +524,18 @@ class _SearchMemory:
             baseline = _peak_bytes()
         except OSError:
             baseline = None
-        if baseline is not None and self.valid:
+        if baseline is not None and self.valid and self.largest is not None:
             return self.largest + SEARCH_MARGIN_BYTES, baseline
         return cold, baseline
 
     def finish(self, baseline: int | None) -> None:
         peak = _peak_bytes() if baseline is not None else None
         self.valid = peak is not None and peak >= baseline
-        if self.valid:
+        # The first evaluation loads libraries and allocator arenas already
+        # included in subsequent RSS. Only later evaluations are warm samples.
+        if self.completed and self.valid:
             self.largest = max(self.largest or 0, peak - baseline)
+        self.completed = True
 
 
 def _peak_bytes() -> int | None:

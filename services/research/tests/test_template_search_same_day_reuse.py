@@ -14,9 +14,13 @@ from services.research.tests.test_template_demand_search import BODY, entries, s
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 
 
-@pytest.fixture
-def pair(tmp_path, monkeypatch):
+@pytest.fixture(autouse=True)
+def isolated_search_memory(monkeypatch):
     monkeypatch.setattr(search_module, "_SEARCH_MEMORY", search_module._SearchMemory())
+
+
+@pytest.fixture
+def pair(tmp_path):
     search, store, first, context = setup_search(tmp_path, run_budget=1)
     other = store.open("tenant-a", {**BODY, "persona_id": "other"})
     return search, first, other, context
@@ -122,28 +126,62 @@ def test_peak_projection_and_failure_recovery(monkeypatch):
     mib = 1024**2
     cold = search_module.SEARCH_COLD_BYTES
     assert cold >= 563 * mib
-    readings = iter([100, 160, 150, 170, 160, 250, 230, None, 240])
+    readings = iter([100, 663, 150, 170, 160, 250, 230, 240, 240, None, 250, 260, 260])
     monkeypatch.setattr(search_module, "_peak_bytes", lambda: (next(readings) or 0) * mib or None)
     writes = []
     monkeypatch.setattr(Path, "write_text", lambda path, value: writes.append((path, value)))
     assert memory.begin(cold) == (cold, 100 * mib)
     memory.finish(100 * mib)
-    assert memory.begin(cold) == (92 * mib, 150 * mib)
+    assert memory.begin(cold) == (cold, 150 * mib)
     memory.finish(150 * mib)
-    assert memory.begin(cold) == (92 * mib, 160 * mib)
+    assert memory.begin(cold) == (52 * mib, 160 * mib)
     memory.finish(160 * mib)
     assert memory.begin(cold) == (122 * mib, 230 * mib)
     memory.finish(230 * mib)
-    assert memory.begin(cold) == (cold, 240 * mib)
-    assert writes == [(Path("/proc/self/clear_refs"), "5")] * 5
-    memory.finish(None)
+    assert memory.begin(cold) == (122 * mib, 240 * mib)
+    memory.finish(240 * mib)  # unreadable final peak
+    assert memory.begin(cold) == (cold, 250 * mib)
+    memory.finish(250 * mib)
+    assert memory.begin(cold) == (122 * mib, 260 * mib)
+    assert writes == [(Path("/proc/self/clear_refs"), "5")] * 7
 
     def denied(*args):
         raise PermissionError
 
     monkeypatch.setattr(Path, "write_text", denied)
-    memory.valid = True
     assert memory.begin(cold) == (cold, None)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_high_rss_needs_a_warm_sample(pair, monkeypatch, warm):
+    search, first, _, _ = pair
+    mib = 1024**2
+    memory = search_module._SEARCH_MEMORY
+    peaks = iter([663, 740, 950, 990] if warm else [663, 950])
+    monkeypatch.setattr(search_module, "_peak_bytes", lambda: next(peaks) * mib)
+    memory.finish(100 * mib)  # 563 MiB cold increase
+    if warm:
+        memory.finish(700 * mib)  # 40 MiB warm increase
+    write_text = Path.write_text
+
+    def write(path, data, *args, **kwargs):
+        if path == Path("/proc/self/clear_refs"):
+            assert data == "5"
+            return 1
+        return write_text(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write)
+    monkeypatch.setattr(search_module, "process_rss_bytes", lambda *_: 950 * mib)
+    monkeypatch.setattr(search_module, "container_memory_limit_bytes", lambda *_: 1536 * mib)
+    row = result(search.run(first))
+    if warm:
+        assert row["templates_attempted"] == 1
+        assert row["reason"] == "search_completed"
+    else:
+        assert not row["attempts"]
+        assert row["reason"] == (
+            f"template_search_unavailable:market_evaluation_over_memory:{950 * mib}+{640 * mib}:{1536 * mib}"
+        )
 
 
 @pytest.mark.parametrize("missing", ["rss", "limit", "over", "exact"])
