@@ -2,7 +2,7 @@
   "schema_version": "task_functional_evidence.v1",
   "task_id": "SOURCE-SOCIAL-BOARD-PER-POST-DEDUPE-KEY-20261211",
   "owner": "Claude2",
-  "reviewer": "Codex",
+  "reviewer": "Antigravity2",
   "root_cause_class": "problem register RC4 row on one search row per page (PR #8782): cmoney and Instagram posts share one board key",
   "evidence_level": "functional (source tests; live PostgreSQL + pgvector in a disposable container). Delivery states merged/deployed/accepted: only source is claimed here.",
   "hosted_access": "none. Nothing was run on hosted and no provider was called. The task brief's 2026-12-11 read-only facts (971 cmoney and 609 Instagram active rows, one key each) were taken as given.",
