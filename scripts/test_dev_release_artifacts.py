@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -2599,15 +2600,60 @@ def test_cleanup_removes_only_this_runs_file_and_never_another_runs(tmp_path):
     for field in artifacts.RESTORE_IDENTITY_KEYS:       # every identity field must match, not just the run
         assert artifacts.remove_restore_env(root, {**IDENTITY, field: "9" * 64 if field == "candidate_id" else "99"}) == "foreign"
     assert path.read_bytes() == before
-    (root / ".restore-leftover").mkdir(mode=0o700)
-    (root / ".restore-leftover" / "images.json").write_text("override with secrets")
+    images = private_root(root, "images")
+    for directory in (root, images):
+        stage = private_root(directory, ".restore-leftover")
+        artifacts.write_override(stage / "images.json", {BFF: {"environment": STEADY_BFF}})
     (root / ".restoreenv-tmp-leftover").write_text("partial")
     assert artifacts.remove_restore_env(root, IDENTITY) == "removed"
-    assert sorted(entry.name for entry in root.iterdir()) == []   # file, override stage and temp file all gone
+    assert list(root.iterdir()) == [images] and not list(images.iterdir())
     assert artifacts.remove_restore_env(root, IDENTITY) == "absent"
     # A file this run cannot parse (another writer, a crash) is not its own to delete.
     (root / artifacts.RESTORE_ENV_NAME).write_text("not json")
     assert artifacts.remove_restore_env(root, IDENTITY) == "foreign" and (root / artifacts.RESTORE_ENV_NAME).exists()
+
+
+def test_cleanup_serializes_replacement_from_identity_read_through_unlink(tmp_path, monkeypatch):
+    root = private_root(tmp_path)
+    artifacts.write_restore_env(root, {BFF: COMPOSE_BFF}, identity=IDENTITY)
+    read, unlink, flock = artifacts._read_restore_env, Path.unlink, fcntl.flock
+    attempts = []
+
+    def try_capture(step):
+        # A competing writer must contend on the same directory lock. Probe nonblocking
+        # to exercise this interleaving deterministically without waiting for ourselves.
+        with pytest.raises(BlockingIOError):
+            artifacts.write_restore_env(root, {BFF: STEADY_BFF}, identity=OTHER_IDENTITY)
+        attempts.append(step)
+
+    def after_read(*args, **kwargs):
+        document = read(*args, **kwargs)
+        try_capture("read")
+        return document
+
+    def before_unlink(path, **kwargs):
+        if path.name == artifacts.RESTORE_ENV_NAME:
+            try_capture("unlink")
+        return unlink(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fcntl, "flock", lambda fd, flags: flock(fd, flags | fcntl.LOCK_NB))
+        patch.setattr(artifacts, "_read_restore_env", after_read)
+        patch.setattr(Path, "unlink", before_unlink)
+        assert artifacts.remove_restore_env(root, IDENTITY) == "removed"
+    assert attempts == ["read", "unlink"]
+    artifacts.write_restore_env(root, {BFF: STEADY_BFF}, identity=OTHER_IDENTITY)
+    assert artifacts.remove_restore_env(root, IDENTITY) == "foreign"
+    assert artifacts.load_restore_env(root) == {BFF: STEADY_BFF}
+
+
+def test_stage_sweep_never_traverses_a_symlinked_archive(tmp_path):
+    root, outside = private_root(tmp_path), private_root(tmp_path, "outside")
+    stage = private_root(outside, ".restore-foreign")
+    (root / "images").symlink_to(outside)
+    with pytest.raises(artifacts.ArtifactError, match="symlink"):
+        artifacts.sweep_restore_stage(root)
+    assert stage.is_dir()
 
 
 def test_cleanup_command_validates_identity_and_reports_only_a_status(tmp_path, monkeypatch, capsys):
@@ -2627,10 +2673,20 @@ def test_cleanup_command_validates_identity_and_reports_only_a_status(tmp_path, 
 
 def test_cleanup_command_runs_from_stdin_as_the_workflow_pipes_it(tmp_path):
     """The workflow pipes this very file into a remote ``python3 -``: it must run as __main__ there."""
-    result = subprocess.run([sys.executable, "-", "remove-restore-env", "1", "1", "e" * 64],
-                            input=Path(artifacts.__file__).read_text(), text=True, capture_output=True, timeout=30,
-                            cwd=tmp_path, env={**os.environ, "PYTHONSAFEPATH": "1"})
-    assert result.returncode == 0 and result.stdout.strip() in ("absent", "foreign"), result.stderr
+    root = private_root(tmp_path)
+    source = Path(artifacts.__file__).read_text()
+    assignment = f'RELEASE_ARTIFACT_ROOT = Path("{artifacts.RELEASE_ARTIFACT_ROOT}")'
+    assert source.count(assignment) == 1
+    source = source.replace(assignment, f"RELEASE_ARTIFACT_ROOT = Path({str(root)!r})")
+    assert str(artifacts.RELEASE_ARTIFACT_ROOT) not in source
+    artifacts.write_restore_env(root, {BFF: STEADY_BFF}, identity=IDENTITY)
+    for identity, status in ((OTHER_IDENTITY, "foreign"), (IDENTITY, "removed"), (IDENTITY, "absent")):
+        result = subprocess.run([sys.executable, "-", "remove-restore-env",
+                                 *(identity[key] for key in artifacts.RESTORE_IDENTITY_KEYS)],
+                                input=source, text=True, capture_output=True, timeout=30,
+                                cwd=tmp_path, env={"PYTHONSAFEPATH": "1"})
+        assert result.returncode == 0 and result.stdout.strip() == status and not result.stderr
+    assert not list(root.iterdir())
 
 
 def test_restore_without_the_env_file_or_with_a_wrong_hash_fails_before_any_mutation(stack_case):

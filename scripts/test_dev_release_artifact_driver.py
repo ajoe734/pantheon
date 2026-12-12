@@ -21,7 +21,7 @@ import uuid
 import pytest
 
 from scripts import dev_release_artifact_driver as d
-from scripts.test_dev_release_artifacts import FakeDocker, IDS, run_local_source_probe
+from scripts.test_dev_release_artifacts import FakeDocker, IDS, STEADY_BFF, run_local_source_probe
 from scripts import dev_release_artifacts as primitive
 
 
@@ -1745,12 +1745,17 @@ def test_restore_refuses_another_runs_env_file_by_hash_before_any_mutation(case,
 def test_next_capture_overwrites_a_dead_runners_file_and_sweeps_its_stages(case):
     stale = {"run_id": "1", "attempt": "1", "candidate_id": "9" * 64}
     d.a.write_restore_env(d.ROOT, {"old-service": {"OLD_SECRET": "stale"}}, identity=stale)
-    (d.ROOT / ".restore-dead").mkdir(mode=0o700)
-    (d.ROOT / ".restore-dead" / "images.json").write_text("override left by a killed runner")
+    _, images, _ = d._layout(case.args)
+    stage = images / ".restore-dead"
+    images.mkdir(mode=0o700)
+    stage.mkdir(mode=0o700)
+    d.a.write_override(stage / "images.json", {"operator-bff": {"environment": STEADY_BFF}})
+    (d.ROOT / ".restoreenv-tmp-dead").write_text("partial capture")
     execute(case)
     document = json.loads((d.ROOT / d.a.RESTORE_ENV_NAME).read_text())
     assert document["identity"]["run_id"] == case.args.run_id and "old-service" not in document["services"]
     assert "OLD_SECRET" not in (d.ROOT / d.a.RESTORE_ENV_NAME).read_text()
+    assert not list(images.glob(".restore-*"))
     assert not list(d.ROOT.glob(".restore-*")) and not list(d.ROOT.glob(".restoreenv-tmp-*"))
 
 
@@ -1763,6 +1768,33 @@ def test_env_file_survives_a_successful_restore_for_a_later_compensation_in_the_
     execute(case, "restore")
     assert (d.ROOT / d.a.RESTORE_ENV_NAME).read_bytes() == before
     assert not list(d.ROOT.glob(".restore-*"))
+    assert not list(d._layout(case.args)[1].glob(".restore-*"))
+
+
+def test_switch_cleanup_removes_interrupted_driver_override(case, monkeypatch):
+    captured = seal(case)["manifest"]
+    _drifted_candidate(case)
+    _, images, _ = d._layout(case.args)
+    orphan = images / ".restore-interrupted"
+    write = d.a.write_override
+
+    def interrupt(path, services):
+        write(path, services)
+        assert path.parent.parent == images and path.name == "images.json"
+        assert "operator-bff" in services and services["operator-bff"]["environment"]
+        # Preserve the real private stage outside TemporaryDirectory's normal unwinding.
+        path.parent.rename(orphan)
+        raise InterruptedError("interrupted during restore")
+
+    monkeypatch.setattr(d.a, "write_override", interrupt)
+    with pytest.raises(InterruptedError, match="interrupted during restore"):
+        execute(case, "restore")
+    identity = captured["identity"]
+    assert d.a.remove_restore_env(d.ROOT, dict(identity, attempt="99")) == "foreign"
+    assert (orphan / "images.json").is_file()
+    assert d.a.remove_restore_env(d.ROOT, identity) == "removed"
+    assert not orphan.exists() and not (d.ROOT / d.a.RESTORE_ENV_NAME).exists()
+    assert d.a.sweep_restore_stage(d.ROOT) == 0
 
 
 def test_reproduction_run_42397678868_whole_stack_restore_validates_intended_owner_transitions(case):

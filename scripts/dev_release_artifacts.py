@@ -9,8 +9,10 @@ no Docker, no secrets read out). Docker diagnostics are not copied into public e
 """
 from __future__ import annotations
 
-import hashlib
 import base64
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import math
 import os
@@ -1344,6 +1346,17 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+@contextmanager
+def _restore_lock(root: Path):
+    """Serialize publication and cleanup on the stable parent, never the replaced inode."""
+    fd = os.open(_directory(root, private=True), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def write_restore_env(root: Path, env: Mapping[str, Mapping[str, str]], *, identity: Mapping[str, str],
                       now: float | None = None) -> int:
     """The ONE host file with every captured container's whole env: fixed path, mode 0600.
@@ -1352,7 +1365,6 @@ def write_restore_env(root: Path, env: Mapping[str, Mapping[str, str]], *, ident
     the fixed path, so a previous run's file (dead runner) is replaced whole, never merged.
     Returns the byte size only.
     """
-    root = _directory(root, private=True)
     for key in RESTORE_IDENTITY_KEYS:
         if not isinstance(identity.get(key), str) or not identity[key] or len(identity[key]) > 80:
             raise ArtifactError("invalid restore environment identity")
@@ -1367,18 +1379,19 @@ def write_restore_env(root: Path, env: Mapping[str, Mapping[str, str]], *, ident
         raise ArtifactError("restore environment is not representable") from exc
     if len(raw) > RESTORE_ENV_MAX_BYTES:
         raise ArtifactError("restore environment file exceeds its size cap")
-    descriptor, temporary = tempfile.mkstemp(prefix=".restoreenv-tmp-", dir=root)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, root / RESTORE_ENV_NAME)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
-    _fsync_directory(root)
+    with _restore_lock(root):
+        descriptor, temporary = tempfile.mkstemp(prefix=".restoreenv-tmp-", dir=root)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, root / RESTORE_ENV_NAME)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+        _fsync_directory(root)
     return len(raw)
 
 
@@ -1429,17 +1442,28 @@ def load_restore_env(root: Path, *, now: float | None = None) -> dict[str, dict[
 
 def sweep_restore_stage(root: Path) -> int:
     """Remove override stages and temporary env files a dead runner left (never the env file)."""
+    with _restore_lock(root):
+        return _sweep_restore_stage_locked(root)
+
+
+def _sweep_restore_stage_locked(root: Path) -> int:
     removed = 0
-    for entry in sorted(Path(root).iterdir(), key=lambda item: item.name):
-        info = entry.lstat()
-        if info.st_uid != os.geteuid():
+    # The driver passes ROOT/images to restore_images. Partial capture files
+    # live beside restore-env.json in ROOT. Also cover direct archive callers.
+    for directory in (root, root / "images"):
+        if not directory.exists():
             continue
-        if entry.name.startswith(".restore-") and stat.S_ISDIR(info.st_mode):
-            shutil.rmtree(entry)
-            removed += 1
-        elif entry.name.startswith(".restoreenv-tmp-") and stat.S_ISREG(info.st_mode):
-            entry.unlink()
-            removed += 1
+        for entry in _directory(directory, private=True).iterdir():
+            if entry.name.startswith(".restore-"):
+                info = entry.lstat()
+                if info.st_uid == os.geteuid() and stat.S_ISDIR(info.st_mode):
+                    shutil.rmtree(entry)
+                    removed += 1
+            elif directory == root and entry.name.startswith(".restoreenv-tmp-"):
+                info = entry.lstat()
+                if info.st_uid == os.geteuid() and stat.S_ISREG(info.st_mode):
+                    entry.unlink()
+                    removed += 1
     return removed
 
 
@@ -1451,18 +1475,21 @@ def remove_restore_env(root: Path, identity: Mapping[str, str]) -> str:
     """
     root = Path(root)
     path = root / RESTORE_ENV_NAME
-    if not path.is_symlink() and not path.exists():
+    if not root.exists():
         return "absent"
-    try:
-        document = _read_restore_env(path, private=False)
-    except ArtifactError:
-        return "foreign"
-    if document["identity"] != {key: identity.get(key) for key in RESTORE_IDENTITY_KEYS}:
-        return "foreign"
-    path.unlink(missing_ok=True)
-    sweep_restore_stage(root)
-    _fsync_directory(root)
-    return "removed"
+    with _restore_lock(root):
+        if not path.is_symlink() and not path.exists():
+            return "absent"
+        try:
+            document = _read_restore_env(path, private=False)
+        except ArtifactError:
+            return "foreign"
+        if document["identity"] != {key: identity.get(key) for key in RESTORE_IDENTITY_KEYS}:
+            return "foreign"
+        _sweep_restore_stage_locked(root)
+        path.unlink(missing_ok=True)
+        _fsync_directory(root)
+        return "removed"
 
 
 def main(argv=None) -> int:
