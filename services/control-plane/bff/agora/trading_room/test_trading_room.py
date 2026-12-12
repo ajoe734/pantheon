@@ -3155,3 +3155,20 @@ def test_workspace_proposal_forwards_lens_template_and_bindings(monkeypatch):
     assert captured["strategy_lens"] == "risk"
     assert captured["installed_template"] == {"template_id": "tpl-1"}
     assert captured["recipient_bindings"] == {"slot": "x"}
+
+
+def test_workspace_add_refuses_conflicting_or_malformed_chart_version_and_adapter():
+    from .test_library_entitlement import _conflicting_chart_payloads
+
+    client = _client(make_trading_room_store())
+    workspace, etag = _accept_workspace(client, _create_proposal(client))
+    view_id = workspace["views"][0]["id"]
+    for i, (patch, payload) in enumerate(_conflicting_chart_payloads()):
+        if patch is None:
+            continue
+        added = client.post(
+            f"/bff/agora/trading-room/workspaces/{workspace['id']}/widgets",
+            headers={"Authorization": "Bearer test", "If-Match": etag, "Idempotency-Key": f"idem-conflict-{i}"},
+            json={"viewId": view_id, "widgetSpec": {**payload, "id": f"conflict_{i}", "dataAvailability": "full"}},
+        )
+        assert added.status_code == 422, (patch, added.text)

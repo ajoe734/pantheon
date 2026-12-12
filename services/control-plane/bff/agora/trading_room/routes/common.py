@@ -988,12 +988,18 @@ def _validate_widget_runtime_fields(
 ) -> List[str]:
     """Fail closed on pin conflicts, unapproved plugins and unpinned Vega runtimes."""
     chart = widget.get("chartSpec")
-    # Checked before the legacy early return: an explicit chart version reaches the dependency lock.
-    errors: List[str] = [
-        f"{path}.chartSpec.{key} is unsupported"
-        for key in ("spec_version", "version")
-        if isinstance(chart, dict) and chart.get(key) is not None and str(chart[key]) not in ("1.0", "2.0", "2.1")
-    ]
+    # Checked before the legacy early return: explicit chart version/adapter reach the dependency lock.
+    errors: List[str] = []
+    if isinstance(chart, dict):
+        declared = [chart[k] for k in ("spec_version", "version") if chart.get(k) is not None]
+        if any(not isinstance(v, str) or v not in ("1.0", "2.0", "2.1") for v in declared):
+            errors.append(f"{path}.chartSpec.spec_version is unsupported")
+        elif len(set(declared)) > 1:
+            errors.append(f"{path}.chartSpec.spec_version aliases disagree")
+        chart_adapter = chart.get("adapter")
+        known = entry.get("allowed_renderer_adapters") or ["echarts", "vega_lite", "plugin"]
+        if chart_adapter is not None and (not isinstance(chart_adapter, str) or chart_adapter not in known):
+            errors.append(f"{path}.chartSpec.adapter {chart_adapter!r} is not allowed")
     if not (_WIDGET_RUNTIME_FIELDS & set(widget)) and not _is_vega_widget(widget):
         return errors
     for name, aliases in _WIDGET_RUNTIME_FIELD_ALIASES.items():

@@ -1,6 +1,8 @@
 """Governed Library entitlement: derived from verified identity claims, fail-closed, never allow-all."""
 from __future__ import annotations
 
+import copy
+
 from ..router import make_fail_closed_entitlement_fn  # noqa: F401  (agora.router)
 from .library_entitlement import claimed_data_sources, make_governed_library_entitlement_provider
 
@@ -571,3 +573,26 @@ def test_unsupported_explicit_chart_spec_version_refused_before_lock():
             payload["chartSpec"]["spec_version"] = bad
             r = _create(client, payload)
             assert r.status_code == 422, (bad, r.text)
+
+
+def _conflicting_chart_payloads():
+    plain = _vega_widget()  # legacy shape: no WidgetSpec runtime fields at all
+    for field in ("rendererAdapter", "renderer_adapter", "dependency_pins", "registryVersion",
+                  "registry_version", "registryChecksum"):
+        plain.pop(field)
+    for chart_patch in ({"version": "2.0"}, {"adapter": "bogus"}, {"spec_version": ["2.1"]},
+                        {"spec_version": {"a": 1}}):
+        for base in (_vega_widget, _widget22):
+            payload = copy.deepcopy(plain) if base is _vega_widget and chart_patch.get("version") else base()
+            payload["chartSpec"].update(chart_patch)
+            yield chart_patch, payload
+    legacy = copy.deepcopy(plain)
+    legacy["chartSpec"]["version"] = "2.1"  # agreeing aliases stay valid
+    yield None, legacy
+
+
+def test_conflicting_or_malformed_chart_version_and_adapter_refused_on_library_create():
+    client = _client()
+    for patch, payload in _conflicting_chart_payloads():
+        r = _create(client, payload)
+        assert r.status_code == (201 if patch is None else 422), (patch, r.text)

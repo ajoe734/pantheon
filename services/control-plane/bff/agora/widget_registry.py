@@ -514,6 +514,8 @@ def validate_chart_spec_v2(chart_spec: Any, entry: Optional[dict] = None, *, ver
     if not isinstance(chart_spec, dict):
         return [_err("SCHEMA_INVALID", "chart_spec", "chart_spec must be an object")]
     ver = chart_spec.get("spec_version")
+    if not isinstance(ver, str):
+        return [_err("SPEC_VERSION_UNSUPPORTED", "chart_spec.spec_version", "chart spec_version must be a string")]
     if ver not in SUPPORTED_CHART_SPEC_VERSIONS and ver != version:
         return [_err("SPEC_VERSION_UNSUPPORTED", "chart_spec.spec_version", f"unsupported chart spec_version {ver!r}")]
     if ver != version:
