@@ -17,3 +17,11 @@ def pin_template_search_memory(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def template_search_memory(monkeypatch):
     pin_template_search_memory(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def pin_isolated_search_readings(request):
+    # Both setup_search suites opt in via isolated_search_memory. The statm
+    # guard test needs the real reader for its files and its live RSS check.
+    if "isolated_search_memory" in request.fixturenames and "live_process_rss" not in request.fixturenames:
+        request.getfixturevalue("template_search_memory")
