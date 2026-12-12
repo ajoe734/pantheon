@@ -98,6 +98,7 @@ from evolution_decision import (  # type: ignore
     PAPER_OPERATOR_DECISION_MARKER,
     PaperOperatorConflictError,
     PaperOperatorScopeError,
+    is_paper_operator_decision_scope,
     ThresholdSnapshot,
     normalize_tenant_id,
     utc_now,
@@ -1756,27 +1757,31 @@ def _propose_internal(
     # lock with delivery admission, so omitting delivery_event is not a bypass
     # around replay ownership or an opportunity to reset review state.
     if delivery is None:
-        candidate = _build_proposed_decision(
-            body, require_local_postmortem=True, persona_id_override=persona_id_override,
+        policy = pool_request is not None and is_paper_operator_decision_scope(
+            action_type=body.action_type, created_by_id=body.created_by_id,
+            created_by_role=body.created_by_role, metadata=metadata, target_stage=body.target_stage,
         )
-        policy = pool_request is not None and candidate.is_paper_operator_decision()
         if policy:
-            if (candidate.target_type != EvolutionTargetType.PERSONA
-                    or not candidate.persona_id or candidate.persona_id != candidate.target_id):
+            if (body.target_type != EvolutionTargetType.PERSONA
+                    or not body.persona_id or body.persona_id != body.target_id):
                 raise HTTPException(status_code=403, detail="paper_policy_persona_mismatch")
             # The shared Evolution bearer alone cannot identify the pool cycle.
             # Authenticate before locking the inbox or reading the stored proposal.
-            _pool_publication_history(pool_request, candidate.tenant_id, candidate.persona_id)
+            _pool_publication_history(pool_request, _authorized_request_tenant(body.tenant_id), body.persona_id)
         with proposal_inbox.locked():
             if proposal_inbox.for_decision_unlocked(body.decision_id):
                 raise _delivery_conflict(
                     "evolution decision is bound to a durable delivery event"
                 )
             existing = store.get(body.decision_id)
+            if existing is not None and (not policy or existing.decision_state != EvolutionDecisionState.PROPOSED):
+                raise _delivery_conflict("decision_id is already occupied by an evolution decision")
+            candidate = _build_proposed_decision(
+                body, require_local_postmortem=True, persona_id_override=persona_id_override,
+            )
             if existing is not None:
-                if (not policy or existing.decision_state != EvolutionDecisionState.PROPOSED
-                        or _immutable_decision_fingerprint(existing) != _immutable_decision_fingerprint(candidate)):
-                    raise _delivery_conflict("decision_id is already occupied by an evolution decision")
+                if _immutable_decision_fingerprint(existing) != _immutable_decision_fingerprint(candidate):
+                    raise _delivery_conflict("paper operator proposal does not match the stored decision")
                 # A retry may settle an identical pre-policy proposal. Keep its
                 # creation time and snapshot so a racing operator always fences us.
                 candidate = existing

@@ -1593,3 +1593,35 @@ def test_unreadable_or_mismatched_trial_operator_decision_is_never_an_approval(m
     world.governance.get = lambda d: (_ for _ in ()).throw(_OwnerError(503, "down"))
     assert world.run("pk-3")[0]["operator_decision"]["status"] == "read_failed"
     assert world.decided == [] and len(world.governance.posts) == 1
+
+
+def test_refill_probe_checks_both_policy_receipts_against_owner(monkeypatch):
+    from acceptance.persona_pool_refill_day import _operator
+
+    trial = _trial_world(monkeypatch)
+    publication = _escalated_world(monkeypatch)
+    trial.governance.policy = publication.governance.policy = True
+    admission, = trial.run("pk-1")
+    published = publication.cycle._publish(PERSONA, "pk-1")
+    records = {}
+    for receipt in (admission, published):
+        did = receipt["operator_decision_id"]
+        note = (f"reason={receipt['consultation_reason']} consultation_request_id={receipt['consultation_request_id']} "
+                f"consultation_memo_id={receipt['consultation_memo_id']}")
+        records[did] = {"decision_id": did, "decision_state": "approved", "review_chain": [{
+            "step_type": "approved", "actor_role": "evolution_controller", "decision_mode": "paper_auto_policy",
+            "actor_id": "paper-pool-operator-policy-2026-12-12", "note": note}]}
+    latest = {"ref": "pk-1", "pool": {"act": {"receipts": [admission], "publication": published}}}
+    result = _operator(latest, {"status": "passed"}, records.get)
+    assert result["status"] == "passed"
+    assert {d["evidence_ref"] for d in result["values"]["decisions"]} == {"decision:" + did for did in records}
+    records[admission["operator_decision_id"]]["review_chain"][0]["note"] = "unbound"
+    assert _operator(latest, {"status": "passed"}, records.get)["reason"] == "paper_policy_evidence_mismatch"
+
+
+def test_policy_dispatch_without_owner_confirmation_stays_unconfirmed(monkeypatch):
+    world = _escalated_world(monkeypatch)
+    world.governance.policy = True
+    world.ports.publish_pool = lambda *args, **kwargs: {"status": "dispatched"}
+    receipt = world.cycle._publish(PERSONA, "pk-1")
+    assert receipt["decision_mode"] == "paper_auto_policy" and receipt["status"] == "unconfirmed"
