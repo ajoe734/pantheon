@@ -5,6 +5,10 @@
 - Original audit baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`; current correction pins appear in the revision 2.3 section
 - Status: documentation and implementation plan; source baselines do not prove feature implementation or hosted acceptance
 
+## Cross-system current status
+
+See [Pantheon System-wide Progress & Acceptance Baseline (2026-12-12)](../PANTHEON_SYSTEM_WIDE_PROGRESS_AND_ACCEPTANCE_2026-12-12.md) for the current exact FE/BFF hosted pair, merged/deployed/accepted distinctions, cross-domain residuals and next acceptance order. This snapshot does not supersede the Agora SA/SD, task-owned evidence or Problem Register.
+
 ## Documents
 
 | Document | Purpose |
