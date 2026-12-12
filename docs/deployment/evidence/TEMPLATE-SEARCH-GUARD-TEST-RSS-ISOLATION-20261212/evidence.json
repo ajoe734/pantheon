@@ -1,18 +1,20 @@
 {
   "task_id": "TEMPLATE-SEARCH-GUARD-TEST-RSS-ISOLATION-20261212",
   "owner": "Codex",
-  "reviewer": "Claude",
-  "tested_head": "c6306cf3a39cbaf79f84729ffa5e6378f2fe0b88",
-  "research_tree": "3b9a09e84d3fc3dbb437b35db97fb65d23ff6d08",
-  "pre_manifest_head": "46cd8c25121ee1f56cf159fdda209ce8bc23b042",
-  "base": "ed1abed38c225eb47b43bf3ca81f32fdaae9b581",
+  "reviewer": "Claude2",
+  "tested_head": "ae668b11d22a4f585b215b6bb66128262cc33a2b",
+  "research_tree": "28301919d4be1a52719f171f8641b2859d362536",
+  "pre_manifest_head": "ae668b11d22a4f585b215b6bb66128262cc33a2b",
+  "base": "0f854c87ab69aa4f1ce59ff29dbb6ac5880ade8d",
   "scope": "RC2 discovery, #8843 follow-up. Only Research tests and this evidence file changed.",
   "fixture": [
     "OwnerEnvironment and configured_owners use pin_template_search_memory. A fresh _SearchMemory prevents prior warm samples from influencing the first search. RSS and peak are 128 MiB, so the cold projection is 768 MiB under the existing 2 GiB fallback.",
+    "Both suites using setup_search request isolated_search_memory. The shared fixture also pins their RSS and peak before each test, including the same-day pair. The direct constructor still passes 2 GiB. The statm test requests live_process_rss to keep real file reads and its live check. Guard-specific monkeypatches still override fixture readings.",
     "The borrowed card World overrides RSS to 100 MiB and the limit to 768 MiB. Its cold projection of 740 MiB exceeds 90% of that limit. governance_world restores the real limit reader for both orchestrator tests, keeping the fixed RSS and peak. The original admission comparison and all assertions run.",
     "Tests that supply their own memory inputs retain precedence. No production changes, new skips, xfails or removed tests."
   ],
   "changed_test_functions": [
+    "test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable_limit",
     "test_orchestrator_compose_environment_registers_a_passed_template_through_real_owners",
     "test_governance_refuses_proposal_decided_by_its_own_proposer"
   ],
@@ -38,22 +40,77 @@
       "test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_admit_trial"
     ],
     "test_template_demand_search.py": [
+      "test_source_owner_attests_exact_screened_sessions",
+      "test_source_owner_true_for_different_window_fails_closed",
+      "test_survivorship_memo_binds_every_session_and_current_evidence_digest",
+      "test_owner_gaps_reach_one_bounded_search_refusal_before_any_trial",
+      "test_attested_owner_read_is_shared_by_multiple_template_gate_attempts",
+      "test_second_demand_reuses_source_memo_with_one_owner_call_per_search",
+      "test_owner_exception_and_missing_digest_preserve_fail_closed_diagnostics",
+      "test_owner_timeout_discards_late_true_and_bounds_outstanding_reads",
+      "test_busy_slot_is_typed_and_fast_and_normal_read_is_attested",
+      "test_consumer_imports_only_the_public_survivorship_reader",
+      "test_fixture_is_exactly_derived_from_recorded_ohlcv_without_synthetic_bars",
+      "test_compiler_preserves_every_registered_time_series_signal_on_recorded_inputs",
+      "test_missing_universe_fields_and_vwap_are_excluded_without_imputation",
+      "test_exhausted_family_is_tried_on_demand_and_persists_across_restart",
+      "test_template_receipts_survive_external_discovery_updates_and_are_tenant_scoped",
+      "test_unconfigured_authority_fails_closed_without_gate_or_market_fallback",
+      "test_registry_binding_mismatch_cannot_consume_a_trial",
+      "test_passing_candidates_are_durable_linked_untested_and_each_family_is_counted",
       "test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial",
       "test_template_runs_use_existing_resume_retry_capacity_and_cancel",
+      "test_stub_parameters_cannot_invoke_template_search",
       "test_real_worker_records_owner_failure_and_respects_cancel",
+      "test_unconfigured_search_keeps_collector_tasks_independent",
       "test_missing_or_stale_store_fails_closed_with_reason_recorded_on_demand",
       "test_search_loads_the_governed_market_from_an_empty_authority_directory",
+      "test_partial_boundary_evaluates_on_complete_symbols_and_names_the_rest_without_imputation",
+      "test_compiled_artifact_carries_the_shared_default_screen_and_the_unchanged_signal",
+      "test_a_new_daily_snapshot_never_reevaluates_a_template_and_the_trial_count_rises_once",
+      "test_failed_or_partial_runs_record_a_reason_and_never_satisfy_the_demand",
+      "test_closed_demand_attempts_are_compacted_after_the_retention_and_keep_their_receipts",
+      "test_evaluation_over_the_cost_limit_is_refused_before_any_trial_and_never_truncated",
+      "test_hosted_evaluated_template_reaches_real_gate_and_digest_survives_reevaluation",
+      "test_altered_definition_is_still_excluded_without_spending_trial",
+      "test_hosted_all_integrity_exclusions_are_failed_and_counted",
       "test_real_worker_marks_hosted_integrity_failure_on_run_and_task",
+      "test_dataset_refusal_precedes_every_template_guard_and_trial",
       "test_hosted_zero_attempt_refusals_fail_the_real_research_worker",
       "test_guard_after_an_attempt_keeps_the_existing_partial_run_reason",
+      "test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fails_closed",
+      "test_market_carries_the_per_session_non_traded_map_and_the_reader_halt_windows",
+      "test_missing_or_unreadable_status_is_unknown_never_traded",
+      "test_corporate_action_reader_timeout_fails_closed",
+      "test_template_search_window_ends_at_the_settled_end_day",
+      "test_template_search_refuses_a_stale_store_against_the_end_day",
+      "test_template_search_attests_exactly_the_trimmed_window",
       "test_template_search_records_the_end_day_next_to_the_survivorship_window",
+      "test_template_search_retrain_dataset_loader_override_is_unchanged",
       "test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_of",
-      "test_template_search_refuses_late_available_time_without_extra_reads_or_trial"
+      "test_template_search_keeps_default_symbol_read_cap_without_pit_rescan",
+      "test_template_search_excludes_three_short_high_liquidity_names_and_reads_at_most_60",
+      "test_template_search_refuses_late_available_time_without_extra_reads_or_trial",
+      "test_template_search_real_established_calendar_behavior_and_adjusted_prices",
+      "test_market_from_dataset_carries_split_adjusted_records_and_adjustment_block",
+      "test_real_source_projection_matches_full_status_on_the_exact_market",
+      "test_null_available_time_in_window_refuses_before_any_template_or_trial",
+      "test_history_captured_on_one_day_is_point_in_time_visible_after_restamp"
     ],
     "test_template_pass_governance_wiring.py": [
       "test_failed_registration_keeps_attempt_admitted_and_search_continues_then_retry_succeeds",
       "test_orchestrator_compose_environment_registers_a_passed_template_through_real_owners",
       "test_governance_refuses_proposal_decided_by_its_own_proposer"
+    ],
+    "test_template_search_same_day_reuse.py": [
+      "test_real_gate_reused_once_before_compile_and_compaction",
+      "test_reuse_does_not_spend_the_one_fresh_attempt",
+      "test_distinct_identity_requires_another_trial",
+      "test_only_terminal_negative_is_reused",
+      "test_peak_projection_and_failure_recovery",
+      "test_high_rss_needs_a_warm_sample",
+      "test_guard_boundary_and_unreadable_inputs",
+      "test_readers_and_utc_probe"
     ]
   },
   "reproduction": {
@@ -93,11 +150,11 @@
       ]
     },
     "after": {
-      "head": "c6306cf3a39cbaf79f84729ffa5e6378f2fe0b88",
+      "head": "ae668b11d22a4f585b215b6bb66128262cc33a2b",
       "exit": 0,
       "output_without_warnings": [
         "......                                                                   [100%]",
-        "6 passed, 77 warnings in 74.52s (0:01:14)"
+        "6 passed, 77 warnings in 69.37s (0:01:09)"
       ]
     },
     "isolated_cold_case": {
@@ -116,31 +173,22 @@
       ]
     }
   },
-  "post_rebase": {
-    "head": "46cd8c25121ee1f56cf159fdda209ce8bc23b042",
-    "verification": "Identical services/research Git tree to the three full runs. Repeated the same high-RSS reproduction and focused guard command.",
-    "reproduction": {
-      "exit": 0,
-      "output_without_warnings": [
-        "......                                                                   [100%]",
-        "6 passed, 77 warnings in 34.08s"
-      ]
-    },
-    "guard_checks": {
-      "exit": 0,
-      "summary": "19 passed, 87 deselected, 161 warnings in 10.93s"
-    }
-  },
   "intermediate_runs_excluded": {
     "head": "6a4e08a0844acb3d80ea9e8809e5263df4be9318",
     "reproduction": "2 failed, 4 passed, 53 warnings in 69.78s (0:01:09)",
-    "outcome": "Two cold card World failures exposed the 768 MiB override. Three obsolete suite collections were interrupted before any tests ran (exit 2 each)."
+    "outcome": "Two cold card World failures exposed the 768 MiB override. Three obsolete suite collections were interrupted before any tests ran (exit 2 each).",
+    "first_four_file_attempt": {
+      "head": "9711211403ad30bb1992febb2d4d9ada5e4bd96c",
+      "exit": 1,
+      "summary": "19 passed, 5 warnings, 97 errors in 32.12s",
+      "reason": "The worker temporary directory disappeared during setup. Repeated with a dedicated TMPDIR."
+    }
   },
   "memory_guard_checks": {
     "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_search_same_day_reuse.py services/research/tests/test_template_demand_search.py -k 'peak_projection or high_rss or guard_boundary or evaluation_memory_guard or hosted_zero_attempt_refusals or guard_after_an_attempt or hosted_sixty'",
-    "head": "c6306cf3a39cbaf79f84729ffa5e6378f2fe0b88",
+    "head": "ae668b11d22a4f585b215b6bb66128262cc33a2b",
     "exit": 0,
-    "summary": "19 passed, 87 deselected, 161 warnings in 19.43s"
+    "summary": "19 passed, 87 deselected, 161 warnings in 20.31s"
   },
   "research_suite": {
     "workflow": ".github/workflows/branch-ci.yml",
@@ -148,58 +196,94 @@
     "environment": "Provisioned worktree Python 3.12 with pytest-xdist 3.6.1 and MLflow dependencies. Retained the vectorbt NumPy and SciPy versions. Separate TMPDIR per concurrent invocation.",
     "runs": [
       {
-        "head": "c6306cf3a39cbaf79f84729ffa5e6378f2fe0b88",
+        "head": "ae668b11d22a4f585b215b6bb66128262cc33a2b",
         "exit": 0,
-        "failed": 0,
-        "summary": "1577 passed, 117 skipped, 5840 warnings, 10 subtests passed in 997.98s (0:16:37)",
+        "summary": "1577 passed, 117 skipped, 5840 warnings, 10 subtests passed in 1034.21s (0:17:14)",
         "passed": 1577,
         "skipped": 117,
         "warnings": 5840,
-        "subtests_passed": 10
+        "subtests_passed": 10,
+        "failed": 0
       },
       {
-        "head": "c6306cf3a39cbaf79f84729ffa5e6378f2fe0b88",
+        "head": "ae668b11d22a4f585b215b6bb66128262cc33a2b",
         "exit": 0,
-        "failed": 0,
-        "summary": "1577 passed, 117 skipped, 5840 warnings, 10 subtests passed in 990.15s (0:16:30)",
+        "summary": "1577 passed, 117 skipped, 5840 warnings, 10 subtests passed in 1010.04s (0:16:50)",
         "passed": 1577,
         "skipped": 117,
         "warnings": 5840,
-        "subtests_passed": 10
+        "subtests_passed": 10,
+        "failed": 0
       },
       {
-        "head": "c6306cf3a39cbaf79f84729ffa5e6378f2fe0b88",
+        "head": "ae668b11d22a4f585b215b6bb66128262cc33a2b",
         "exit": 0,
-        "failed": 0,
-        "summary": "1577 passed, 117 skipped, 5840 warnings, 10 subtests passed in 984.92s (0:16:24)",
+        "summary": "1577 passed, 117 skipped, 5840 warnings, 10 subtests passed in 1002.79s (0:16:42)",
         "passed": 1577,
         "skipped": 117,
         "warnings": 5840,
-        "subtests_passed": 10
+        "subtests_passed": 10,
+        "failed": 0
       }
     ]
   },
-  "residual_finding": {
-    "scope": "setup_search passes memory_limit_bytes directly without setting the environment variable. Its same-day reuse consumer is outside the declared test files. The following separate injected-RSS diagnostic gets an empty attempts map.",
-    "head": "c6306cf3a39cbaf79f84729ffa5e6378f2fe0b88",
-    "stdin": [
-      "from services.research import template_demand_search as search",
-      "import pytest",
-      "search.process_rss_bytes = lambda statm_path: 1225 * 1024**2",
-      "raise SystemExit(pytest.main([\"-q\", \"--tb=short\", \"services/research/tests/test_template_search_same_day_reuse.py::test_real_gate_reused_once_before_compile_and_compaction\"]))"
-    ],
-    "exit": 1,
-    "output_without_warnings": [
-      "F                                                                        [100%]",
-      "=================================== FAILURES ===================================",
-      "___________ test_real_gate_reused_once_before_compile_and_compaction ___________",
-      "services/research/tests/test_template_search_same_day_reuse.py:36: in test_real_gate_reused_once_before_compile_and_compaction",
-      "    (aid, fresh), = result(original)[\"attempts\"].items()",
-      "    ^^^^^^^^^^^^^",
-      "E   ValueError: not enough values to unpack (expected 1, got 0)",
-      "1 failed, 5 warnings in 3.20s"
-    ]
-  },
   "runtime_budget": "Tests only. No hosted jobs, emitters, persistent writers or storage growth.",
-  "dev_acceptance": "Pending coordinator verification of the next five post-merge dev push Branch CI Research runs for absence of market_evaluation_over_memory."
+  "dev_acceptance": "Pending coordinator verification of the next five post-merge dev push Branch CI Research runs for absence of market_evaluation_over_memory.",
+  "four_file_reproduction": {
+    "command": ".venv-pantheon/bin/python3 -",
+    "stdin": [
+      "import pytest",
+      "from services.research import template_demand_search as search",
+      "",
+      "read_rss = search.process_rss_bytes",
+      "def elevated_rss(statm_path=search.PROC_STATM_PATH):",
+      "    if statm_path == search.PROC_STATM_PATH:",
+      "        return 1225 * 1024**2",
+      "    return read_rss(statm_path)",
+      "",
+      "search.process_rss_bytes = elevated_rss",
+      "search._peak_bytes = lambda: 1225 * 1024**2",
+      "raise SystemExit(pytest.main([\"-q\", \"--tb=short\",",
+      "    \"services/research/tests/test_template_demand_search.py\",",
+      "    \"services/research/tests/test_template_search_same_day_reuse.py\",",
+      "    \"services/research/tests/test_candidate_registration.py\",",
+      "    \"services/research/tests/test_template_pass_governance_wiring.py\"]))"
+    ],
+    "method": "Inject 1225 MiB RSS and peak before fixtures. Delegate non-process statm paths to the original reader so the guard's test files retain their own values. Use a fresh TMPDIR for each run.",
+    "before": {
+      "head": "9711211403ad30bb1992febb2d4d9ada5e4bd96c",
+      "exit": 1,
+      "summary": "22 failed, 94 passed, 653 warnings in 262.74s (0:04:22)",
+      "failed_nodes": [
+        "test_template_demand_search.py::test_passing_candidates_are_durable_linked_untested_and_each_family_is_counted[1]",
+        "test_template_demand_search.py::test_passing_candidates_are_durable_linked_untested_and_each_family_is_counted[50]",
+        "test_template_demand_search.py::test_partial_boundary_evaluates_on_complete_symbols_and_names_the_rest_without_imputation",
+        "test_template_demand_search.py::test_a_new_daily_snapshot_never_reevaluates_a_template_and_the_trial_count_rises_once",
+        "test_template_demand_search.py::test_failed_or_partial_runs_record_a_reason_and_never_satisfy_the_demand",
+        "test_template_demand_search.py::test_closed_demand_attempts_are_compacted_after_the_retention_and_keep_their_receipts",
+        "test_template_demand_search.py::test_evaluation_over_the_cost_limit_is_refused_before_any_trial_and_never_truncated",
+        "test_template_demand_search.py::test_hosted_evaluated_template_reaches_real_gate_and_digest_survives_reevaluation",
+        "test_template_search_same_day_reuse.py::test_real_gate_reused_once_before_compile_and_compaction",
+        "test_template_search_same_day_reuse.py::test_reuse_does_not_spend_the_one_fresh_attempt",
+        "test_template_search_same_day_reuse.py::test_distinct_identity_requires_another_trial[day]",
+        "test_template_search_same_day_reuse.py::test_distinct_identity_requires_another_trial[dataset]",
+        "test_template_search_same_day_reuse.py::test_distinct_identity_requires_another_trial[symbols]",
+        "test_template_search_same_day_reuse.py::test_distinct_identity_requires_another_trial[checksum]",
+        "test_template_search_same_day_reuse.py::test_distinct_identity_requires_another_trial[config]",
+        "test_template_search_same_day_reuse.py::test_distinct_identity_requires_another_trial[compile]",
+        "test_template_search_same_day_reuse.py::test_distinct_identity_requires_another_trial[closed]",
+        "test_template_search_same_day_reuse.py::test_distinct_identity_requires_another_trial[tenant]",
+        "test_template_search_same_day_reuse.py::test_only_terminal_negative_is_reused[admitted]",
+        "test_template_search_same_day_reuse.py::test_only_terminal_negative_is_reused[needs_clarification]",
+        "test_template_search_same_day_reuse.py::test_only_terminal_negative_is_reused[rejected]",
+        "test_template_search_same_day_reuse.py::test_readers_and_utc_probe"
+      ],
+      "guard_error": "E   AssertionError: template_search_unavailable:market_evaluation_over_memory:1284505600+671088640:2147483648"
+    },
+    "after": {
+      "head": "ae668b11d22a4f585b215b6bb66128262cc33a2b",
+      "exit": 0,
+      "summary": "116 passed, 977 warnings in 586.58s (0:09:46)"
+    }
+  }
 }
