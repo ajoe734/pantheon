@@ -15,7 +15,8 @@ NOW = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 PAIR = {"backend_sha": BE, "frontend_sha": FE, "registry_release": "reg-2.2.0",
         "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]}
 OBSERVED = {"frontend_sha": FE, "backend_sha": BE, "bff_version_sha": BE, "deployment_state": "deployed",
-            "registry_release": "reg-2.2.0"}
+            "registry_release": "reg-2.2.0", "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}],
+            "identity_conflicts": []}
 PASS = lambda *keys: {k: {"passed": True} for k in keys}  # noqa: E731
 
 
@@ -190,7 +191,8 @@ CSP = ("default-src 'self'; script-src 'self' https://apis.google.com https://ww
 
 
 def _healthy_fetch(url):
-    return ({"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed", "registryRelease": "reg-2.2.0"}
+    return ({"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed", "registryRelease": "reg-2.2.0",
+             "pluginArtifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]}
             if url.endswith("deployment.json") else {"source_commit_sha": BE})
 
 
@@ -216,15 +218,69 @@ def test_main_end_to_end_with_fetch(tmp_path, capsys):
     assert all(x["status"] == "passed" for x in out["live_assertions"].values()) and len(out["live_assertions"]) == 5
 
 
-def test_evidence_survives_unrelated_deploy_via_ancestry():
-    newer = {**OBSERVED, "frontend_sha": "7" * 40, "backend_sha": "8" * 40, "bff_version_sha": "8" * 40,
-             "registry_release": "reg-9"}
-    r = run(good(), newer, ancestry=lambda t, l, k: True)
-    assert r["overall_status"] == "passed" and r["delivery_states"]["accepted"] == "yes"
-    r = run(good(), newer, ancestry=lambda t, l, k: False)
-    assert r["overall_status"] == "failed" and r["delivery_states"]["deployed"] == "no"
-    r = run(good(), newer, ancestry=lambda t, l, k: None)  # shallow clone: unknown fails closed
-    assert r["overall_status"] == "failed"
+@pytest.mark.parametrize("ancestor", [True, False, None])
+def test_descendant_or_unrelated_hosted_pair_is_never_accepted(ancestor):
+    newer = {**OBSERVED, "frontend_sha": "7" * 40, "backend_sha": "8" * 40, "bff_version_sha": "8" * 40}
+    r = run(good(), newer, ancestry=lambda t, l, k: ancestor)
+    assert r["overall_status"] == "failed" and r["delivery_states"]["accepted"] == "no"
+    assert r["delivery_states"]["deployed"] == "no"
+
+
+@pytest.mark.parametrize("side", ["frontend_sha", "backend_sha"])
+def test_one_sided_descendant_is_never_accepted_even_with_ancestry_true(side):
+    sha = "7" * 40
+    obs = {**OBSERVED, side: sha, **({"bff_version_sha": sha} if side == "backend_sha" else {})}
+    r = run(good(), obs, ancestry=lambda t, l, k: True)
+    assert r["overall_status"] == "failed" and r["delivery_states"]["accepted"] == "no"
+    assert any("not the tested" in p for p in r["problems"])
+
+
+def test_exact_same_pair_still_accepted():
+    r = run(good())
+    assert r["overall_status"] == "passed" and r["delivery_states"] == {"merged": "yes", "deployed": "yes", "accepted": "yes"}
+
+
+@pytest.mark.parametrize("registry", [None, "", "  ", "reg-other"])
+def test_registry_absent_or_drifted_is_never_accepted(registry):
+    r = run(good(), {**OBSERVED, "registry_release": registry})
+    assert r["overall_status"] == "failed" and r["delivery_states"]["accepted"] == "no"
+
+
+@pytest.mark.parametrize("plugins", [
+    None, [], [{"plugin_id": "p1", "digest_sha256": "d" * 64}], [{"plugin_id": "p2", "digest_sha256": "c" * 64}],
+    [{"plugin_id": "p1"}], [{"plugin_id": "p1", "digest_sha256": "c" * 64}, {"plugin_id": "p9", "digest_sha256": "c" * 64}],
+    [{"plugin_id": "p1", "digest_sha256": "c" * 64}, {"plugin_id": "p1", "digest_sha256": "d" * 64}]])
+def test_changed_missing_or_extra_plugin_identity_is_never_accepted(plugins):
+    r = run(good(), {**OBSERVED, "plugin_artifacts": plugins})
+    assert r["overall_status"] == "failed" and r["delivery_states"]["accepted"] == "no"
+
+
+def test_plugin_digest_shape_alone_is_not_identity():
+    e = good()
+    e["exact_pair"] = {**PAIR, "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "e" * 64}]}
+    assert run(e)["overall_status"] == "failed"
+
+
+def test_contradictory_served_manifests_are_recorded_and_fail():
+    fetch = lambda url: ({"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed", "registryRelease": "reg-2.2.0",  # noqa: E731
+                          "pluginArtifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]}
+                         if url.endswith("deployment.json") else
+                         {"source_commit_sha": BE, "registry_release": "reg-other",
+                          "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "d" * 64}]})
+    obs = v.observe_deployment("https://fe", "https://bff", fetch)
+    assert len(obs["identity_conflicts"]) == 2
+    assert run(good(), obs)["overall_status"] == "failed"
+
+
+def test_observed_facts_are_not_backfilled_from_evidence():
+    obs = v.observe_deployment("https://fe", "https://bff", lambda u: {"frontendSha": FE, "bffCommit": BE}
+                               if u.endswith("deployment.json") else {"source_commit_sha": BE})
+    assert obs["registry_release"] is None and obs["plugin_artifacts"] == []
+
+
+def test_ancestry_is_diagnostic_only():
+    r = run(good(), {**OBSERVED, "frontend_sha": "7" * 40}, ancestry=lambda t, l, k: True)
+    assert any("an ancestor of the hosted revision" in p for p in r["problems"])
 
 
 def test_live_csp_rejects_unsafe_and_missing_directives():

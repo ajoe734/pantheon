@@ -1,0 +1,20 @@
+{
+  "task": "AGORA-VIZ-R2-ACCEPTANCE-IDENTITY-BE-20261212",
+  "base": "9d37dcf7db26d77805a6a84e4ca71864379087e8",
+  "scope": "local source and local tests only; no hosted access, no deploy, no new writer/job/storage",
+  "change": {
+    "verifier": "accepted now requires tested FE+BFF SHAs EXACTLY equal to served ones, served /bff/version == bffCommit, observed Registry release == expected, observed plugin {plugin_id,digest_sha256} multiset == expected; contradictory FE manifest vs /bff/version recorded in observed.identity_conflicts and fail. Ancestry kept only as a diagnostic in the failure message. observe_deployment now reads plugin identities from the served documents; nothing is backfilled from evidence.",
+    "runner": "evidence.exact_pair is the EXPECTATION (CLI SHAs + static-evidence expected_identity{registry_release,plugin_artifacts}), no longer copied from served facts; undeclared expectation or mismatch stops before login.",
+    "legacy_removed": "ancestry-grants-deployed/accepted behaviour and registry check gated on exact-anchor; test_evidence_survives_unrelated_deploy_via_ancestry replaced by negative tests"
+  },
+  "tests": {
+    "command": "python -m pytest scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_run_agora_viz_v23_hosted_proof.py -q -p no:cacheprovider -rs",
+    "result": {"passed": 192, "failed": 0, "skipped": 1},
+    "skip": "FE node_modules checkout absent (set AGORA_VIZ_FE_REPO); pre-existing, unrelated to identity"
+  },
+  "residuals": [
+    "Owner AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208 must supply expected_identity {registry_release, plugin_artifacts} in the reviewed static evidence for the hosted run; committed static-evidence.json does not declare it, so the runner fails closed until provided. Verifier CLI evidence.exact_pair already carries these fields.",
+    "Runner duplicate observed plugin_id is legitimate (multiple versions per plugin); comparison is on (id,digest) multiset."
+  ],
+  "delivery_state": "local only; not merged, not deployed, not accepted"
+}

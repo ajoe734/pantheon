@@ -33,6 +33,12 @@ DOCS = {
 }
 
 
+EXPECTED_IDENTITY = {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]}
+
+
+EXP_PAIR = {"frontend_sha": FE, "backend_sha": BE, **EXPECTED_IDENTITY}
+
+
 def fetch(url):
     return DOCS[url]
 
@@ -108,9 +114,9 @@ class FakeBff:
         return 404, {}, {}
 
 
-def make_ctx(transport, fixtures=None):
+def make_ctx(transport, fixtures=None, expected=None):
     client = runner.Client(BFF_URL, transport)
-    return runner.Context(bff=BFF_URL, fe=FE_URL, expected_bff_sha=BE, expected_fe_sha=FE, tenant_id="tenant-dev",
+    return runner.Context(static={"expected_identity": expected or EXPECTED_IDENTITY}, bff=BFF_URL, fe=FE_URL, expected_bff_sha=BE, expected_fe_sha=FE, tenant_id="tenant-dev",
                           foreign_tenant_id="tenant-dev-forbidden-proof", client=client, fixtures=fixtures or {},
                           browser=lambda url: [])
 
@@ -128,7 +134,7 @@ ADMIN_CREDS = {**CREDS, "admin": ("pantheon-dev-admin-test", "a" * 8)}
 
 def run_execute(transport, fixtures=None, static=None, tmp=None, creds=ADMIN_CREDS):
     ctx = make_ctx(transport, fixtures)
-    return runner.execute(ctx, fetch=fetch, raw=raw, static=static or {}, creds=creds,
+    return runner.execute(ctx, fetch=fetch, raw=raw, static={"expected_identity": EXPECTED_IDENTITY, **(static or {})}, creds=creds,
                           manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc), ctx
 
 
@@ -379,7 +385,8 @@ def test_every_key_proven_yields_evidence_accepted_by_verifier(tmp_path):
                   **{row: {"disposition": "KEEP"} for row in verifier.KEEP_ROWS}}}
     budget = {"hosted_active_users": 3, "measured": {k: 0 for k in verifier.WRITER_CEILINGS}}
     evidence = runner.build_evidence(ledger, observed, static=static, writer_budget=budget,
-                                     manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE)
+                                     manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE,
+                                     expected={"frontend_sha": FE, "backend_sha": BE, **{k: observed[k] for k in ("registry_release", "plugin_artifacts")}})
     report = verifier.verify(evidence, observed, ancestry=anc)
     assert report["overall_status"] == "passed", report["problems"]
     assert evidence["unproven_keys"] == []
@@ -393,7 +400,7 @@ def test_one_unproven_key_fails_its_area_and_the_verifier():
     observed = {"frontend_sha": FE, "backend_sha": BE, "bff_version_sha": BE, "deployment_state": "deployed",
                 "registry_release": "r", "plugin_artifacts": [{"plugin_id": "p", "digest_sha256": "c" * 64}]}
     evidence = runner.build_evidence(ledger, observed, static={}, writer_budget={},
-                                     manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE)
+                                     manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, expected={**EXP_PAIR, "registry_release": "r", "plugin_artifacts": observed["plugin_artifacts"]})
     assert evidence["areas"]["vega_lite"]["result"] == "failed"
     assert evidence["areas"]["vega_lite"]["checks"]["adapter"] is False
     assert verifier.verify(evidence, observed, ancestry=anc)["overall_status"] == "failed"
@@ -876,7 +883,7 @@ def test_committed_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed
     ctx = make_ctx(DeskBff(), fx)
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
     ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))
-    evidence, report = runner.execute(ctx, fetch=fetch, raw=raw, static=static, creds=ADMIN_CREDS,
+    evidence, report = runner.execute(ctx, fetch=fetch, raw=raw, static={**static, "expected_identity": EXPECTED_IDENTITY}, creds=ADMIN_CREDS,
                                       manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
     assert evidence["merged"] == static["merged"] and evidence["retirement_ledger"] == static["retirement_ledger"]
     assert evidence["writer_budget"]["measured"].keys() == verifier.WRITER_CEILINGS.keys()
@@ -1354,6 +1361,11 @@ def _build_manifest():
             "host_api_version": "1.0.0", "artifacts": [artifact("1.0.0", "d" * 64), artifact("1.1.0", "e" * 64)]}
 
 
+BUILD_EXPECTED = {"registry_release": "reg-1", "plugin_artifacts": [
+    {"plugin_id": "candidate-funnel-bars", "digest_sha256": "d" * 64},
+    {"plugin_id": "candidate-funnel-bars", "digest_sha256": "e" * 64}]}
+
+
 def _docs_without_inline_plugins(plugin_manifest=None):
     deployment = {k: v for k, v in DOCS[f"{FE_URL}/deployment.json"].items() if k != "pluginArtifacts"}
     docs = {**DOCS, f"{FE_URL}/deployment.json": deployment}
@@ -1377,7 +1389,7 @@ def test_identity_reads_entry_digests_from_plugin_build_manifest():
     first = manifest["artifacts"][0]
     first["files"].insert(0, {"path": "assets/chunk.css", "kind": "css", "bytes": 1, "sha256": "f" * 64})
     manifest["artifacts"][1]["files"][0]["sha256"] = "sha256:" + "e" * 64
-    observed, problems = runner.check_identity(make_ctx(FakeBff()), _fetch_from(_docs_without_inline_plugins(manifest)))
+    observed, problems = runner.check_identity(make_ctx(FakeBff(), expected=BUILD_EXPECTED), _fetch_from(_docs_without_inline_plugins(manifest)))
     assert problems == []
     assert observed["plugin_artifacts"] == [
         {"plugin_id": "candidate-funnel-bars", "digest_sha256": "d" * 64},
@@ -1388,7 +1400,7 @@ def test_identity_reads_entry_digests_from_plugin_build_manifest():
 def test_identity_falls_back_when_inline_plugin_list_is_empty(empty):
     docs = _docs_without_inline_plugins(_build_manifest())
     docs[f"{BFF_URL}/bff/version"] = {**docs[f"{BFF_URL}/bff/version"], "plugin_artifacts": empty}
-    observed, problems = runner.check_identity(make_ctx(FakeBff()), _fetch_from(docs))
+    observed, problems = runner.check_identity(make_ctx(FakeBff(), expected=BUILD_EXPECTED), _fetch_from(docs))
     assert problems == [] and len(observed["plugin_artifacts"]) == 2
 
 
@@ -1565,3 +1577,25 @@ def test_workflow_swap_operator_peer_exchanges_only_operator_and_peer_credential
         assert seen[name] == env[name.replace(f"_{role}_", f"_{exchange.get(role, role)}_")], name
     assert "operator_secret" not in seen and "operator_id" not in seen
 
+
+
+@pytest.mark.parametrize("expected", [
+    {"registry_release": "reg-other", "plugin_artifacts": EXPECTED_IDENTITY["plugin_artifacts"]},
+    {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p1", "digest_sha256": "d" * 64}]},
+    {"registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p2", "digest_sha256": "c" * 64}]},
+    {"registry_release": None, "plugin_artifacts": []},
+])
+def test_served_registry_or_plugin_identity_must_match_declared_expectation_before_login(expected):
+    bff = FakeBff()
+    evidence, report = runner.execute(make_ctx(bff, expected=expected), fetch=fetch, raw=raw, static={}, creds=CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
+    assert report["overall_status"] == "failed"
+    assert not [c for c in bff.calls if c[1] == "/bff/auth/dev-login"]
+    assert evidence["areas"]["delivery_truth"]["result"] == "failed"
+
+
+def test_evidence_exact_pair_is_the_expectation_not_the_served_facts():
+    docs = {**DOCS, f"{FE_URL}/deployment.json": {**DOCS[f"{FE_URL}/deployment.json"], "registryRelease": "reg-served"}}
+    evidence, report = runner.execute(make_ctx(FakeBff()), fetch=_fetch_from(docs), raw=raw, static={}, creds=CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
+    assert evidence["exact_pair"]["registry_release"] == "reg-1" and report["overall_status"] == "failed"

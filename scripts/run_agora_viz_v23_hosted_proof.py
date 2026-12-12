@@ -318,6 +318,13 @@ def parse_plugin_manifest(document: Any) -> list[dict[str, str]]:
     return identities
 
 
+def expected_identity(ctx: Context) -> dict[str, Any]:
+    declared = (ctx.static or {}).get("expected_identity") if isinstance(ctx.static, Mapping) else None
+    declared = declared if isinstance(declared, Mapping) else {}
+    return {"registry_release": declared.get("registry_release"),
+            "plugin_artifacts": declared.get("plugin_artifacts") or []}
+
+
 def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
     problems: list[str] = []
     manifest = fetch(f"{ctx.fe}/deployment.json")
@@ -330,20 +337,23 @@ def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> t
             problems.append(f"{label} SHA {got!r} != expected {want!r}")
     if not str(observed.get("registry_release") or "").strip():
         problems.append("no registry release published by FE manifest or /bff/version")
-    plugins = manifest.get("pluginArtifacts") or version.get("plugin_artifacts") or []
-    if plugins:
-        observed["plugin_artifacts"] = [
-            {"plugin_id": p.get("plugin_id") or p.get("pluginId"),
-             "digest_sha256": p.get("digest_sha256") or p.get("digestSha256")}
-            for p in plugins if isinstance(p, Mapping)]
-        if not observed["plugin_artifacts"]:
-            problems.append("no plugin artifact identities published (pluginArtifacts / plugin_artifacts)")
-    else:
-        observed["plugin_artifacts"] = []
+    problems.extend(observed.get("identity_conflicts") or [])
+    if not observed.get("plugin_artifacts"):
         try:
             observed["plugin_artifacts"] = parse_plugin_manifest(fetch(f"{ctx.fe}/plugin-manifest.json"))
         except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
             problems.append(f"no plugin artifact identities: /plugin-manifest.json rejected: {exc}")
+    # Expected Registry release / plugin identities come from the reviewed static evidence, never from the
+    # served documents; the verifier compares the two and an undeclared expectation cannot be accepted.
+    expected = expected_identity(ctx)
+    if problems:
+        pass  # observation already failed; comparing an incomplete observation would only repeat the cause
+    elif not expected["registry_release"] or not expected["plugin_artifacts"]:
+        problems.append("static evidence expected_identity {registry_release, plugin_artifacts} not declared")
+    else:
+        problems.extend(verifier.identity_problems(
+            {"frontend_sha": ctx.expected_fe_sha, "backend_sha": ctx.expected_bff_sha, **expected},
+            observed, lambda *_: None))
     return observed, problems
 
 
@@ -1168,10 +1178,13 @@ def playwright_browser_check(fe_url: str) -> list[str]:
 # --------------------------------------------------------------------------- evidence assembly
 
 def build_evidence(ledger: Ledger, observed: Mapping[str, Any], *, static: Mapping[str, Any],
-                   writer_budget: Mapping[str, Any], manifest_path: Path, head_sha: str) -> dict[str, Any]:
+                   writer_budget: Mapping[str, Any], manifest_path: Path, head_sha: str,
+                   expected: Mapping[str, Any]) -> dict[str, Any]:
+    """``exact_pair`` is the EXPECTED identity (CLI SHAs + reviewed static evidence); served facts stay in
+    ``observed`` and are compared by the verifier, never copied into the expectation."""
     now = verifier._now().isoformat().replace("+00:00", "Z")
-    pair = {"backend_sha": observed.get("backend_sha"), "frontend_sha": observed.get("frontend_sha"),
-            "registry_release": observed.get("registry_release"), "plugin_artifacts": observed.get("plugin_artifacts") or []}
+    pair = {"backend_sha": expected.get("backend_sha"), "frontend_sha": expected.get("frontend_sha"),
+            "registry_release": expected.get("registry_release"), "plugin_artifacts": expected.get("plugin_artifacts") or []}
     areas: dict[str, Any] = {}
     unproven: list[str] = []
     for area, blocks in REQUIRED.items():
@@ -1261,7 +1274,9 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
             cleanup(ctx, ledger)
     budget = run_writer_budget(ctx, ledger) if not problems else {}
     evidence = build_evidence(ledger, observed, static=static, writer_budget=budget,
-                              manifest_path=manifest_path, head_sha=head_sha)
+                              manifest_path=manifest_path, head_sha=head_sha,
+                              expected={"frontend_sha": ctx.expected_fe_sha, "backend_sha": ctx.expected_bff_sha,
+                                        **expected_identity(ctx)})
     live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path) if observed else {}
     report = verifier.verify(evidence, observed, manifest_path=manifest_path, live=live, ancestry=ancestry) \
         if observed else {"overall_status": "failed", "problems": problems}

@@ -189,22 +189,50 @@ class Report:
 
 # --------------------------------------------------------------------------- identity / delivery states
 
+def plugin_identities(raw: Any) -> list[dict[str, Any]]:
+    """Normalise a published plugin list to ``{plugin_id, digest_sha256}`` rows (malformed rows keep ``None``)."""
+    rows: list[dict[str, Any]] = []
+    for p in raw if isinstance(raw, list) else []:
+        m = p if isinstance(p, Mapping) else {}
+        rows.append({"plugin_id": m.get("plugin_id") or m.get("pluginId"),
+                     "digest_sha256": m.get("digest_sha256") or m.get("digestSha256")})
+    return rows
+
+
 def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Mapping[str, Any] | None = None,
                        version: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Direct read-only observation of the deployed pair (pre-fetched documents are reused, not refetched)."""
+    """Direct read-only observation of the deployed pair (pre-fetched documents are reused, not refetched).
+
+    Facts come only from the two served documents.  Where both publish the same fact and disagree, the
+    disagreement is recorded in ``identity_conflicts`` instead of picking one."""
     manifest = manifest if manifest is not None else fetch(f"{fe_url.rstrip('/')}/deployment.json")
     version = version if version is not None else fetch(f"{bff_url.rstrip('/')}/bff/version")
+    conflicts: list[str] = []
+    m_rel, v_rel = manifest.get("registryRelease"), version.get("registry_release")
+    if m_rel and v_rel and m_rel != v_rel:
+        conflicts.append(f"FE manifest registryRelease {m_rel!r} contradicts /bff/version registry_release {v_rel!r}")
+    m_plug, v_plug = plugin_identities(manifest.get("pluginArtifacts")), plugin_identities(version.get("plugin_artifacts"))
+    if m_plug and v_plug and sorted(map(repr, map(sorted_items, m_plug))) != sorted(map(repr, map(sorted_items, v_plug))):
+        conflicts.append("FE manifest pluginArtifacts contradict /bff/version plugin_artifacts")
     return {
         "frontend_sha": manifest.get("frontendSha"),
         "backend_sha": manifest.get("bffCommit"),
         "bff_version_sha": version.get("source_commit_sha"),
         "deployment_state": manifest.get("deploymentState"),
-        "registry_release": manifest.get("registryRelease") or version.get("registry_release"),
+        "registry_release": m_rel or v_rel,
+        "plugin_artifacts": m_plug or v_plug,
+        "identity_conflicts": conflicts,
     }
 
 
+def sorted_items(row: Mapping[str, Any]) -> list[tuple[str, Any]]:
+    return sorted(row.items())
+
+
 def pair_anchor(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry) -> dict[str, Any]:
-    """Tested revisions must be the hosted revisions or their git ancestors (revision-anchored proof)."""
+    """Inclusion diagnostics only: is the tested revision the hosted revision or its git ancestor?
+
+    Ancestry never grants acceptance; ``exact`` (tested == hosted for both repos) is what acceptance requires."""
     out: dict[str, Any] = {}
     for key in ("frontend_sha", "backend_sha"):
         tested, live = str(pair.get(key) or ""), str(observed.get(key) or "")
@@ -212,6 +240,37 @@ def pair_anchor(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: 
     out["exact"] = (pair.get("frontend_sha") == observed.get("frontend_sha")
                     and pair.get("backend_sha") == observed.get("backend_sha"))
     return out
+
+
+def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry) -> list[str]:
+    """Every way the served identities differ from the expected pair; empty only for an exact same-pair match."""
+    problems: list[str] = []
+    anchor = pair_anchor(pair, observed, ancestry)
+    for key, label in (("frontend_sha", "FE"), ("backend_sha", "BFF")):
+        tested, live = pair.get(key), observed.get(key)
+        if tested != live:
+            diag = {True: "an ancestor of the hosted revision", False: "not an ancestor of the hosted revision",
+                    None: "ancestry unknown (commit not in the local git history)"}[anchor[key]]
+            problems.append(f"hosted {label} {key} {live!r} is not the tested {tested!r} ({diag}); "
+                            "descendants and ancestors are not the accepted pair")
+    if observed.get("bff_version_sha") != observed.get("backend_sha"):
+        problems.append("hosted /deployment.json bffCommit differs from /bff/version source_commit_sha")
+    expected_rel, live_rel = str(pair.get("registry_release") or "").strip(), str(observed.get("registry_release") or "").strip()
+    if not live_rel:
+        problems.append("no Registry release observed on the served pair")
+    elif live_rel != expected_rel:
+        problems.append(f"hosted Registry release {live_rel!r} differs from evidence exact_pair.registry_release {expected_rel!r}")
+    problems.extend(str(c) for c in observed.get("identity_conflicts") or [])
+    seen = plugin_identities(observed.get("plugin_artifacts"))
+    want = plugin_identities(pair.get("plugin_artifacts"))
+    if not seen:
+        problems.append("no plugin artifact identities observed on the served pair")
+    else:
+        if sorted(map(repr, map(sorted_items, seen))) != sorted(map(repr, map(sorted_items, want))):
+            problems.append("served plugin artifact identities/digests differ from evidence exact_pair.plugin_artifacts")
+    if observed.get("deployment_state") not in {"accepted", "functional-accepted", "deployed"}:
+        problems.append(f"deploymentState={observed.get('deployment_state')!r} is not a deployed state")
+    return problems
 
 
 def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[str, Any],
@@ -230,25 +289,16 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
             isinstance(p, Mapping) and SHA256.fullmatch(str(p.get("digest_sha256") or "")) and p.get("plugin_id")
             for p in plugins):
         rep.fail("delivery_truth", "exact_pair.plugin_artifacts needs >=1 {plugin_id, digest_sha256}")
-    anchor = pair_anchor(pair, observed, ancestry)
-    for key, label in (("frontend_sha", "FE"), ("backend_sha", "BFF")):
-        if anchor[key] is None:
-            rep.fail("delivery_truth", f"cannot establish git ancestry of tested {label} {key} to the hosted {label} "
-                                       f"(commit not in the {label} repo git history; fetch full history"
-                                       + (" / pass --fe-repo for the frontend checkout" if key == "frontend_sha" else "") + ")")
-        elif anchor[key] is False:
-            rep.fail("delivery_truth", f"tested {label} {key} is not an ancestor of (or equal to) the hosted {label} revision")
-    if observed.get("bff_version_sha") != observed.get("backend_sha"):
-        rep.fail("delivery_truth", "hosted /deployment.json bffCommit differs from /bff/version source_commit_sha")
-    if anchor["exact"] and observed.get("registry_release") and observed["registry_release"] != pair.get("registry_release"):
-        rep.fail("delivery_truth", "hosted Registry release differs from evidence exact_pair.registry_release")
-    if observed.get("deployment_state") not in {"accepted", "functional-accepted", "deployed"}:
-        rep.fail("delivery_truth", f"deploymentState={observed.get('deployment_state')!r} is not a deployed state")
+    for problem in identity_problems(pair, observed, ancestry):
+        rep.fail("delivery_truth", problem)
 
 
 def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], area_failed: bool,
                     ancestry: Ancestry = _git_ancestry) -> dict[str, str]:
-    """Merged / deployed / accepted are separate; none implies another."""
+    """Merged / deployed / accepted are separate; none implies another.
+
+    ``deployed`` = the served FE/BFF are exactly the tested pair; ``accepted`` additionally needs the Registry
+    release and plugin identities to match and every proof area to pass."""
     merged = evidence.get("merged") if isinstance(evidence.get("merged"), Mapping) else {}
     prs = merged.get("pull_requests")
     merged_ok = isinstance(prs, list) and bool(prs) and all(
@@ -256,12 +306,14 @@ def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], ar
         for p in prs)
     pair = evidence.get("exact_pair") if isinstance(evidence.get("exact_pair"), Mapping) else {}
     anchor = pair_anchor(pair, observed, ancestry) if pair else {}
-    deployed_ok = bool(pair) and anchor.get("frontend_sha") is True and anchor.get("backend_sha") is True \
+    deployed_ok = bool(pair) and anchor.get("exact") is True \
+        and bool(SHA40.fullmatch(str(observed.get("backend_sha") or ""))) \
         and observed.get("bff_version_sha") == observed.get("backend_sha")
+    identity_ok = deployed_ok and not identity_problems(pair, observed, ancestry)
     return {
         "merged": "yes" if merged_ok else "no",
         "deployed": "yes" if deployed_ok else "no",
-        "accepted": "yes" if (merged_ok and deployed_ok and not area_failed) else "no",
+        "accepted": "yes" if (merged_ok and identity_ok and not area_failed) else "no",
     }
 
 
