@@ -2881,3 +2881,23 @@ def test_http_proxy_detects_unchanged_wait_poll_so_executor_skips_sync(monkeypat
     assert proxy.unchanged_since_load(meeting)  # volatile execution_state alone never forces a /sync
     meeting["status"] = "round_2"
     assert not proxy.unchanged_since_load(meeting)
+
+
+def test_round2_wait_assignment_requires_real_visible_source_refs_and_never_invents():
+    """The formal Round-2 prompt now asks for source_refs; the owner validator requires them."""
+    from services.consultation import meetings as meetings_mod
+    meeting = {"tenant_id": TENANT, "meeting_series": dict(SERIES),
+               "participant_action_capabilities": [{
+                   "persona_id": "persona-1", "status": "allowed", "can_receive_persona_action": True,
+                   "allowed_deliverables": ["research_note"]}]}
+    base = _adopted("wait-r2-x", "persona-1", "persona")
+    visible = {"facts:gap-evidence"}
+    spec = {k: v for k, v in base.items() if k != "source_refs"}
+    ok, _r, rej = meetings_mod._validate_adopted_actions(
+        {"actions": [{**spec, "source_refs": ["facts:gap-evidence"]}]}, meeting, visible)
+    assert len(ok) == 1 and not rej
+    # Omitted refs (the pre-fix prompt shape) and invented refs are both refused.
+    for refs in (None, [], ["facts:invented"]):
+        item = dict(spec) if refs is None else {**spec, "source_refs": refs}
+        ok, _r, rej = meetings_mod._validate_adopted_actions({"actions": [item]}, meeting, visible)
+        assert not ok and rej[0]["reason"] == "invalid_action_source_refs"
