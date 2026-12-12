@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -73,9 +74,55 @@ _KO_EFFECTIVE_TIME_EXPR = (
     "COALESCE(NULLIF(payload->'metadata'->>'updated_at', ''), NULLIF(payload->'metadata'->>'indexed_at', ''), "
     "NULLIF(payload->'metadata'->>'created_at', ''), NULLIF(payload->>'created_at', ''), '')"
 )
+_ISO_TZ_TS_PG_REGEX = (
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?"
+    r"([Zz]|[+-][0-9]{2}(:?[0-9]{2}(:?[0-9]{2})?)?)$"
+)
+_ISO_NAIVE_TS_PG_REGEX = (
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}([Tt ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?)?$"
+)
+
+
+def _pg_safe_timestamptz_sql(expr: str) -> str:
+    """Normalize an ISO-8601 text timestamp expression to UTC timestamptz (NULL if invalid).
+
+    Explicit offsets/Z cast directly to ``timestamptz``; naive ISO timestamps/dates are anchored
+    to UTC (``AT TIME ZONE 'UTC'``) to match ``index_pipeline._as_utc`` regardless of the Postgres
+    session TimeZone. Non-ISO text (including Postgres keywords such as ``now``/``-infinity``) and
+    calendar-invalid dates (e.g. ``2026-02-30``) return NULL instead of raising.
+    """
+    return (
+        f"(CASE "
+        f"WHEN ({expr}) ~ '{_ISO_TZ_TS_PG_REGEX}' AND pg_input_is_valid({expr}, 'timestamptz') "
+        f"THEN ({expr})::timestamptz "
+        f"WHEN ({expr}) ~ '{_ISO_NAIVE_TS_PG_REGEX}' AND pg_input_is_valid({expr}, 'timestamp') "
+        f"THEN ({expr})::timestamp AT TIME ZONE 'UTC' "
+        f"ELSE NULL END)"
+    )
+
+
+_KO_EFFECTIVE_TIMESTAMPTZ_EXPR = (
+    "COALESCE("
+    + ", ".join(
+        _pg_safe_timestamptz_sql(expr)
+        for expr in (
+            "payload->'metadata'->>'updated_at'",
+            "payload->'metadata'->>'indexed_at'",
+            "payload->'metadata'->>'created_at'",
+            "payload->>'created_at'",
+        )
+    )
+    + ")"
+)
 _KO_NOT_COLLECTOR_BUNDLE = (
     "NOT (payload->>'source_type' = 'market' AND "
     "COALESCE(payload->'metadata'->>'collector_market_bundle', '') NOT IN ('', 'false', 'False', '0'))"
+)
+# Exclude all market knowledge objects (including numeric Collector bundles) from the research
+# search index; source records stay untouched in source_evidence for market-data readers.
+_KO_INDEXABLE_SQL = (
+    "COALESCE(lower(btrim(payload->>'source_type')), '') <> 'market' AND "
+    f"{_KO_NOT_COLLECTOR_BUNDLE}"
 )
 _STREAM_PAGE_SIZE = int(os.getenv("SEARCH_EVIDENCE_STREAM_PAGE_SIZE", "200") or 200)
 _STREAM_LIST_CAP = int(os.getenv("SEARCH_EVIDENCE_LIST_CAP", "2000") or 2000)
@@ -333,11 +380,14 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
         *,
         max_append_id: int | None = None,
         touched_since: str | None = None,
+        indexable_only: bool = False,
     ) -> list[tuple[int, KnowledgeObject]]:
         """At most ``limit`` (<= page size) knowledge objects above ``after_append_id``, append order.
 
         ``touched_since`` is a conservative SQL prefilter (date prefix of the effective time) for
         objects that were updated in place; callers still apply the exact timestamp comparison.
+        When ``indexable_only`` is true, non-indexable rows (``source_type = 'market'`` and
+        ``collector_market_bundle``) are skipped in SQL so scans pass over them in O(1) pages.
         """
         size = max(1, min(int(limit or _STREAM_PAGE_SIZE), _STREAM_PAGE_SIZE))
         where = "record_type = 'knowledge_object' AND append_id > %s"
@@ -345,6 +395,8 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
         if max_append_id is not None:
             where += " AND append_id <= %s"
             params.append(int(max_append_id))
+        if indexable_only:
+            where += f" AND {_KO_INDEXABLE_SQL}"
         if touched_since:
             where += (
                 f" AND ({_KO_EFFECTIVE_TIME_EXPR} !~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' "
@@ -373,9 +425,44 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
             where += " AND append_id <= %s"
             params.append(int(max_append_id))
         if indexable_only:
-            where += f" AND {_KO_NOT_COLLECTOR_BUNDLE}"
+            where += f" AND {_KO_INDEXABLE_SQL}"
         rows = self._query(f"SELECT count(*) FROM {self.table} WHERE {where}", tuple(params))
         return int(rows[0][0] if rows and isinstance(rows[0], tuple) else (list(rows[0].values())[0] if rows else 0))
+
+    def indexable_backlog_summary(self, after_append_id: int = 0) -> tuple[int, str | None]:
+        """Return (waiting_indexable_count, oldest_waiting_effective_time_iso) above after_append_id.
+
+        Uses one aggregate over knowledge objects above the Phase A cursor; market rows are
+        excluded so freshness reflects waiting research objects only. Effective timestamps are
+        normalized to UTC ``timestamptz`` before ``MIN`` so mixed timezone offsets order by true
+        instant while missing or malformed timestamps are ignored safely.
+        """
+        where = f"record_type = 'knowledge_object' AND append_id > %s AND {_KO_INDEXABLE_SQL}"
+        rows = self._query(
+            f"SELECT count(*), MIN({_KO_EFFECTIVE_TIMESTAMPTZ_EXPR}) "
+            f"FROM {self.table} WHERE {where}",
+            (int(after_append_id),),
+        )
+        if not rows:
+            return 0, None
+        row = rows[0]
+        if isinstance(row, tuple):
+            count, oldest = row[0], row[1]
+        else:
+            vals = list(row.values())
+            count, oldest = vals[0], vals[1]
+        if isinstance(oldest, datetime):
+            oldest_utc = (
+                oldest.replace(tzinfo=timezone.utc)
+                if oldest.tzinfo is None
+                else oldest.astimezone(timezone.utc)
+            )
+            oldest_iso: str | None = oldest_utc.isoformat().replace("+00:00", "Z")
+        elif oldest:
+            oldest_iso = str(oldest)
+        else:
+            oldest_iso = None
+        return int(count or 0), oldest_iso
 
     def _cached(self, key: str, compute: Any) -> Any:
         now = time.monotonic()
