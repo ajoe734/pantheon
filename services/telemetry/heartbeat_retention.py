@@ -2820,6 +2820,60 @@ def _build_14d_delete_sql() -> str:
     """
 
 
+# TELEMETRY-STATE-SNAPSHOT-RETENTION-BOUNDED-20261212: rank every snapshot once
+# per batch. The correlated EXISTS form this replaces re-read the large JSONB
+# payload for each compared pair of one runtime's rows and exceeded the 15s
+# statement timeout.
+#
+# Kept: the newest and the oldest snapshot per runtime by (created_at,
+# ingested_seq) over ALL snapshot rows (the summary's binding first-event
+# bookkeeping reads the oldest) and any snapshot the runtime summary keeps as
+# quarter-equity history. ``payload || '{}'`` behind OFFSET 0 decompresses each
+# stored payload once instead of once per extracted field.
+STATE_SNAPSHOT_PRUNE_SQL = """
+WITH snapshots AS MATERIALIZED (
+    SELECT e.event_id,
+           e.created_at,
+           e.ingested_seq,
+           COALESCE(
+               NULLIF(trim(d.payload->>'runtime_id'), ''),
+               NULLIF(trim(d.payload->'metadata'->>'runtime_id'), ''),
+               'unknown') AS runtime_id,
+           COALESCE(d.payload->'metadata'->'performance_telemetry'->>'status', '') AS status
+    FROM public.telemetry_events e
+    CROSS JOIN LATERAL (SELECT e.payload || '{}'::jsonb AS payload OFFSET 0) d
+    WHERE e.event_type = 'runtime_state_snapshot'
+),
+ranked AS (
+    SELECT event_id,
+           created_at,
+           ingested_seq,
+           status,
+           row_number() OVER (
+               PARTITION BY runtime_id ORDER BY created_at, ingested_seq) AS from_oldest,
+           row_number() OVER (
+               PARTITION BY runtime_id ORDER BY created_at DESC, ingested_seq DESC) AS from_newest
+    FROM snapshots
+),
+candidates AS (
+    SELECT event_id
+    FROM ranked
+    WHERE from_oldest > 1
+      AND from_newest > 1
+      AND created_at < $1
+      AND ingested_seq <= $2
+      AND status <> ALL($4::text[])
+    ORDER BY ingested_seq ASC
+    LIMIT $3
+)
+DELETE FROM public.telemetry_events d
+USING candidates c
+WHERE d.event_id = c.event_id
+  AND d.event_type = 'runtime_state_snapshot'
+RETURNING d.event_id
+"""
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -3700,10 +3754,6 @@ async def run_heartbeat_retention_on_connection(
     snapshot_batches_run = 0
     snapshot_error: str | None = None
     t_snap = time.monotonic()
-    snapshot_runtime_expr = """COALESCE(
-                           NULLIF(trim({a}.payload->>'runtime_id'), ''),
-                           NULLIF(trim({a}.payload->'metadata'->>'runtime_id'), ''),
-                           'unknown')"""
     try:
         while max_batches is None or snapshot_batches_run < max_batches:
             async with conn.transaction():
@@ -3712,42 +3762,8 @@ async def run_heartbeat_retention_on_connection(
                     f"{effective_timeout_ms}ms",
                     timeout=query_timeout,
                 )
-                # Keep: the newest and the oldest snapshot per runtime (the summary's
-                # binding first-event bookkeeping reads the oldest) and any
-                # snapshot the runtime summary keeps as quarter-equity history.
                 snapshot_deleted_rows = await conn.fetch(
-                    f"""
-                    WITH candidates AS (
-                        SELECT e.event_id
-                        FROM public.telemetry_events e
-                        WHERE e.event_type = 'runtime_state_snapshot'
-                          AND e.created_at < $1
-                          AND e.ingested_seq <= $2
-                          AND COALESCE(e.payload->'metadata'->'performance_telemetry'->>'status', '')
-                              <> ALL($4::text[])
-                          AND EXISTS (
-                              SELECT 1 FROM public.telemetry_events n
-                              WHERE n.event_type = 'runtime_state_snapshot'
-                                AND {snapshot_runtime_expr.format(a="n")}
-                                    = {snapshot_runtime_expr.format(a="e")}
-                                AND (n.created_at, n.ingested_seq) > (e.created_at, e.ingested_seq)
-                          )
-                          AND EXISTS (
-                              SELECT 1 FROM public.telemetry_events o
-                              WHERE o.event_type = 'runtime_state_snapshot'
-                                AND {snapshot_runtime_expr.format(a="o")}
-                                    = {snapshot_runtime_expr.format(a="e")}
-                                AND (o.created_at, o.ingested_seq) < (e.created_at, e.ingested_seq)
-                          )
-                        ORDER BY e.ingested_seq ASC
-                        LIMIT $3
-                    )
-                    DELETE FROM public.telemetry_events d
-                    USING candidates c
-                    WHERE d.event_id = c.event_id
-                      AND d.event_type = 'runtime_state_snapshot'
-                    RETURNING d.event_id
-                    """,
+                    STATE_SNAPSHOT_PRUNE_SQL,
                     snapshot_cutoff_dt,
                     safe_seq,
                     effective_batch_size,
