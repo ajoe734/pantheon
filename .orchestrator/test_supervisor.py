@@ -2306,6 +2306,39 @@ class HostStorageDispatchGateTests(unittest.TestCase):
                 ["host_storage_low", "host_storage_recovered"],
             )
 
+    def test_low_disk_pause_survives_the_runtime_state_save_and_reload(self) -> None:
+        gib = worker_workspace.host_storage.GIB
+        readings = iter([(12 * gib, "/"), (13 * gib, "/"), (40 * gib, "/")])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".orchestrator").mkdir()
+            config = self._config(root, 30)
+            runtime_state.save_runtime_state(config, runtime_state.default_state())
+
+            def cycle() -> bool:
+                # One supervisor cycle: load the cache, refresh, persist.
+                state = runtime_state.load_runtime_state(config)
+                changed = supervisor.refresh_host_storage(config, state)
+                runtime_state.save_runtime_state(config, state)
+                return changed
+
+            with (
+                mock.patch.object(
+                    worker_workspace.host_storage, "free_bytes", side_effect=lambda _paths: next(readings)
+                ),
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+            ):
+                self.assertTrue(cycle())
+                self.assertTrue(dispatch_policy.host_storage_dispatch_blocked(runtime_state.load_runtime_state(config)))
+                self.assertFalse(cycle())
+                self.assertTrue(dispatch_policy.host_storage_dispatch_blocked(runtime_state.load_runtime_state(config)))
+                self.assertTrue(cycle())
+                self.assertFalse(dispatch_policy.host_storage_dispatch_blocked(runtime_state.load_runtime_state(config)))
+            self.assertEqual(
+                [call.args[1]["type"] for call in activity.call_args_list],
+                ["host_storage_low", "host_storage_recovered"],
+            )
+
     def test_disabled_floor_clears_a_previous_pause(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = self._config(Path(directory), 0)
