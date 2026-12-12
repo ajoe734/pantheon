@@ -11962,14 +11962,18 @@ def _source_owner_pair(
         for endpoint in _configured_delivery_endpoints(config)
         if account_concurrency_limit(config, endpoint.endpoint_id)
     }
-    return plan_task_assignment_pair(
-        config, task, state=state, owner_candidates=[candidate_owner],
-        allowed_reviewers=[
-            name for name in configured if agent_family(name) not in (None, family)
-        ],
-        excluded_reviewers=excluded_reviewers,
-        require_reviewer_ready=False,
-    )
+    allowed = [name for name in configured if agent_family(name) not in (None, family)]
+    # Lost-lease recovery already tried ready pairs for every owner. The
+    # rejecting reviewer is a new owner candidate here, so try ready first.
+    for require_ready in ((True, False) if excluded_reviewers else (False,)):
+        pair = plan_task_assignment_pair(
+            config, task, state=state, owner_candidates=[candidate_owner],
+            allowed_reviewers=allowed, excluded_reviewers=excluded_reviewers,
+            require_reviewer_ready=require_ready,
+        )
+        if pair:
+            return pair
+    return None
 
 
 def _task_source_authors(
@@ -11994,19 +11998,24 @@ def _task_source_authors(
         else:
             # A reopen clears delivery_binding. Never infer authorship from
             # a newer local branch, or from the head trailer alone.
+            if binding.get("repository") != repository_slug(config, repository):
+                return None
             local, _ = _git_resolve_commit(source, f"refs/heads/{branch}")
             if local != head:
                 return None
+        if subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=source, capture_output=True, text=True, timeout=5, check=True,
+        ).stdout.strip() != "false":
+            return None
         history = subprocess.run(
-            ["git", "log", "-z", "--format=%B", f"{base}..{head}", "--"],
+            ["git", "--no-replace-objects", "log", "-z", "--format=%B", f"{base}..{head}", "--"],
             cwd=source, capture_output=True, text=True, timeout=10, check=True,
         ).stdout
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
     authors = set()
-    for body in history.split("\x00"):
-        if not body:
-            continue
+    for body in history.removesuffix("\x00").split("\x00"):
         trailers = _BRANCH_TRAILER_RE.findall(body)
         agents = [value for key, value in trailers if key == "LLM-Agent"]
         if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
@@ -12027,12 +12036,16 @@ def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]
         or not isinstance(bridge, Mapping)
         or bridge.get("decision") != "reopen"
         or bridge.get("actor") != task["reviewer"]
+        or bridge.get("mode") != "pull_request_review"
         or not bridge.get("pr")
         or not bridge.get("github_review_id")
+        or intent["task_generation"] != task_generation(task)
+        or not task_generation(task)
         or task.get("status") != "in_progress"
         or intent["reopened_by"] != task["reviewer"]
         or not re.fullmatch(r"review-requeue-[0-9a-f]{64}", str(intent["intent_id"]))
-        or not str(intent["reason"] or "").strip()
+        or not isinstance(intent["reason"], str)
+        or not intent["reason"].strip()
         or not _parse_iso_utc(str(intent["reopened_at"]))
         or task.get("execution_resources", []) != []
         or "hosted" in (task.get("completion_tracks") or {})
@@ -12253,7 +12266,10 @@ def reconcile_unavailable_assignments(
                 authors = _task_source_authors(config, task, binding)
                 if not authors:
                     continue
-                candidates = [name for name in candidates if name not in authors]
+                candidates = [
+                    name for name in candidates if name not in authors
+                    and (len(authors) == 1 or agent_family(name) not in (None, agent_family(owner)))
+                ]
             pair = plan_task_assignment_pair(
                 config,
                 task,
@@ -12312,7 +12328,7 @@ def reconcile_unavailable_assignments(
             accounts = queued_account_counts(config, state, queue_events(state), task_map)
             for action in actions:
                 target = action[action["role"]]
-                account = agent_account_id(config, normalize_agent_id(target))
+                account = action["account"] or agent_account_id(config, normalize_agent_id(target))
                 accounts[account] = accounts.get(account, 0) + 1
             replacement = evaluate_task_delivery_admission(
                 config, state, candidate, reviewer, task_resolver_for_config(config, task_map),
@@ -12402,6 +12418,7 @@ def reconcile_unavailable_assignments(
                 "owner": new_owner,
                 "reviewer": new_reviewer,
                 "reason": unavailable_reason,
+                "account": replacement.account_id if replacement else None,
                 "trigger": "load_balance" if is_load_balance else "durable_unavailable",
             }
         )

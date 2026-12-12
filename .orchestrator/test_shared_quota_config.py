@@ -339,7 +339,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         status = {"tasks": [task], "blockers": [], "handoffs": []}
         bridge = {key: original[key] for key in ("pr", "head_sha", "head_branch", "base")}
         bridge.update(actor="Codex", decision="reopen", mode="pull_request_review",
-                      github_review_id=123)
+                      github_review_id=123, repository=supervisor.repository_slug(self.config, "pantheon"))
         with (
             mock.patch.object(ai_status, "append_log"),
             mock.patch.object(ai_status, "current_actor", return_value="Codex"),
@@ -382,6 +382,11 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertEqual((event["target_agent"], event["task_generation"], event["reason"]),
                          ("codex", 4, supervisor.REASON_OWNED_IN_PROGRESS))
         self.assertNotIn("review_requeue_intent_id", event)
+        old = status["tasks"][0]
+        stale = supervisor.build_dispatch_event(
+            old, old["owner"], supervisor.REASON_OWNED_IN_PROGRESS, {old["id"]: old})
+        self.assertIn("generation changed", supervisor.stale_dispatch_skip_message(
+            self.config, stale, {task["id"]: task}))
         state["queue"]["events"][event["event_id"]]["status"] = "completed"
         self._verify_changed_head_review(state, latest, source, push, original, audit)
 
@@ -409,7 +414,8 @@ class SharedQuotaConfigTests(unittest.TestCase):
                          "queue_event_id": "old", "materialized_at": intent["reopened_at"]}):
             cases.append({"review_requeue_intent": {**intent, **changes}})
         for changes in ({"decision": "approve"}, {"actor": "Claude"}, {"head_sha": "f" * 40},
-                        {"head_branch": "task/OTHER"}):
+                        {"head_branch": "task/OTHER"}, {"repository": "other/repository"},
+                        {"mode": "operator_exact_head"}, {"github_review_id": None}):
             cases.append({"github_review_bridge": {**bridge, **changes}})
         for changes in cases:
             with self.subTest(changes=changes):
@@ -464,8 +470,20 @@ class SharedQuotaConfigTests(unittest.TestCase):
         task = supervisor.load_status(self.config)["tasks"][0]
         self.assertEqual((task["owner"], task["reviewer"]), ("Antigravity", "Codex"))
 
-    def test_reopened_owner_excludes_all_authors_and_unknown_history(self):
-        state, status, source, push, _, audit = self._reopened_owner_replay()
+    def test_reopened_owner_prefers_ready_independent_reviewer(self):
+        state, _, _, _, _, _ = self._reopened_owner_replay(previous="Antigravity2")
+        policy = self.config["worker_reassignment"]
+        policy["owner_fallbacks"] = {"Claude2": ["Codex"]}
+        policy["reviewer_fallbacks"] = {"Codex": ["Claude", "Antigravity2", "Antigravity"]}
+        fresh = self.healthy(("antigravity", "antigravity2"))["delivery_health"]
+        for bucket in ("accounts", "endpoints"):
+            state["delivery_health"][bucket].update(fresh[bucket])
+        self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        task = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Antigravity"))
+
+    def test_reopened_owner_excludes_unknown_history(self):
+        state, status, source, _, _, audit = self._reopened_owner_replay()
         task = status["tasks"][0]
         git = fixtures.LostLeaseWorkspaceRecoveryTests._git
         git(source, "commit", "--allow-empty", "-m", "unattributed")
@@ -517,7 +535,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertEqual(audit, [])
 
     def test_reopened_owner_prior_author_stays_excluded_at_review(self):
-        state, status, _, push, _, audit = self._reopened_owner_replay()
+        state, _, _, push, _, audit = self._reopened_owner_replay()
         self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
         latest = supervisor.load_status(self.config)
         task = latest["tasks"][0]
@@ -529,6 +547,17 @@ class SharedQuotaConfigTests(unittest.TestCase):
             state["delivery_health"][bucket].update(fresh[bucket])
         self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
         self.assertEqual(len(audit), 1)
+        # Even if every other family is terminal, no exception for the
+        # replacement's sibling. A ready independent non-author can take it.
+        self.fail_quota(state, supervisor.delivery_lane_for_agent(self.config, "claude2"))
+        self.config["worker_reassignment"]["reviewer_fallbacks"]["Claude"].append("Antigravity")
+        for lane in ("codex2", "antigravity"):
+            fresh = self.healthy((lane,))["delivery_health"]
+            for bucket in ("accounts", "endpoints"):
+                state["delivery_health"][bucket].update(fresh[bucket])
+            self.assertEqual(supervisor.reconcile_unavailable_assignments(self.config, state),
+                             lane == "antigravity")
+        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["reviewer"], "Antigravity")
 
     def test_lost_owner_resumes_once_before_independent_review(self):
         harness, state, task = self._lost_owner_replay()
