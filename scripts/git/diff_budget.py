@@ -116,6 +116,8 @@ def parse_numstat(out: str) -> list[dict[str, Any]]:
 
 def promote_snapshot(head: str) -> str | None:
     """Resolve the immutable publish parent from the checked-out Actions SHA."""
+    if os.environ.get("GITHUB_SHA", head) != head:
+        return None  # A separate local comparison inside an Actions job.
     event = os.environ.get("GITHUB_EVENT_NAME")
     if (
         event == "pull_request"
@@ -134,8 +136,10 @@ def promote_violations(base: str, snapshot: str, config: Mapping[str, Any]) -> l
     # Walk dev only, but exclude everything reachable from master (all parents).
     # Ask Git for each change against its first parent in a single invocation.
     out = subprocess.run(
-        ["git", "log", "--first-parent", "--diff-merges=first-parent",
-         "--numstat", "-z", "--no-renames", "--format=%x00%H %s", f"{base}..{snapshot}"],
+        [
+            "git", "log", "--first-parent", "--diff-merges=first-parent",
+            "--numstat", "-z", "--no-renames", "--format=%x00%H %s", f"{base}..{snapshot}",
+        ],
         check=True,
         stdout=subprocess.PIPE,
     ).stdout.decode("utf-8", "surrogateescape")
