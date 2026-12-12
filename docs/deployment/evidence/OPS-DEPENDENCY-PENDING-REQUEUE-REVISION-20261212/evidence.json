@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "task_id": "OPS-DEPENDENCY-PENDING-REQUEUE-REVISION-20261212",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "scope": "Let the existing dependency-contract path correct dependencies of an unschedulable in_progress task whose pending review_requeue_intent was never materialized",
+  "source_base": "28a595b3d2bae3e90e89ffc57811878521933062",
+  "lifecycle_stages": {
+    "source": "committed on task branch (code commit b9e90a35a64aa7f53af84216c4f7dedaea80dd5f); tooling only, no product runtime change",
+    "tested": "isolated fixtures only (see validation); not a live #8816 mutation",
+    "merged": "pending: supervisor integrator after exact-head Codex approval",
+    "command_runtime_activated": "pending: existing governed runtime promotion owner/entrypoint with rollback and promoted-source-hash readback; no live monkey patch or second supervisor"
+  },
+  "implementation": {
+    "ingress": "unchanged: dependency-contract <absolute-request.json>, explicit local Human/Ops only",
+    "admission": "in_progress task with >=1 unsatisfied dependency and a canonical pending review_requeue_intent for the current generation (strict int generation/schema, review-requeue-<64hex> id, matching owner/reviewer/reopener) that no runtime worker, queue event, event key or seen_event_keys entry references; blocked+materialized path unchanged",
+    "atomicity": "same transaction bumps task generation and rebinds intent task_generation; intent_id, owner, reviewer, reopener, reason, timestamp preserved; previous/current intent recorded in contract_revision and the dependency_contract_revised audit event",
+    "unchanged_fences": "CAS, active worker, queue event, worktree lease, off-lock reservation, worker_recovery, review_decision_intent/resume, finalize_intent, privileged/catalog authority, Human/Ops/approval holds, remaining dependencies and tracks",
+    "idempotency": "exact request retry replays with zero writes, before and after materialization; stale generation-2 queued event is skipped as stale_dispatch_event and fails the launch fence; one generation-3 event is planned, reserved and acknowledged once; no duplicate after queue/seen-key loss"
+  },
+  "validation": [
+    {
+      "command": "scripts/test_ai_status.py -k DependencyContract (tests added only, source unfixed)",
+      "result": "2 failed (exit 75 busy: has pending review_requeue_intent), 29 passed",
+      "note": "Reproduces the deadlock on current dev"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k DependencyContract",
+      "result": "31 passed, 123 subtests passed"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py",
+      "result": "555 passed, 3 failed",
+      "note": "The 3 failures (ReviewApprovedWorkflowTests x2, TaskBriefLifecycleAndRecoveryTests x1) raise task_archive.py git-probe RuntimeError and fail identically on an export of the pre-change commit; unrelated to this change"
+    }
+  ],
+  "regression_tests": [
+    "test_unschedulable_pending_reopen_revises_rebinds_generation_and_dispatches_once",
+    "test_pending_reopen_rejects_stale_cas_stale_or_mismatched_intent_and_schedulable_task",
+    "test_pending_reopen_rejects_active_runtime_fences_and_prior_intent_dispatch",
+    "test_pending_reopen_preserves_genuine_holds_and_remaining_unsatisfied_dependencies"
+  ],
+  "activation_handoff": {
+    "required": "Existing runtime promotion owner after merge, with rollback target and readback of the promoted source hash",
+    "forbidden": "Mutating CASE-FILE-EVIDENCE-REAL-QUESTION-CONTINUATION-20261211, executing the stale /tmp/pantheon-8816-dependency-contract-bdnwwvo1.json request, in-place command-runtime patching"
+  }
+}
