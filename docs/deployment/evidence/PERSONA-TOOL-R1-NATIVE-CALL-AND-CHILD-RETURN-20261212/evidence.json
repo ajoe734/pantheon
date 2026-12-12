@@ -13,14 +13,46 @@
   },
   "git_identity": {
     "base_ref": "origin/dev",
-    "base_commit": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "base_commit": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+    "previous_base_commit": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "dev_merge_commit": "6c7b60450646753bf69c7c41f75a77bfa5446e06",
+    "inherited_ci_replay_fix": {
+      "file": "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+      "blob_sha": "0d199faff8c767c402a068df1c34c6e13f58b6f3",
+      "retention_days": 0,
+      "source_pr": 8818
+    },
     "implementation_anchor_commit": "a8f358b5c220944dfe1fbbfec1fadfa8765125cb",
+    "implementation_commits": [
+      "a8f358b5c220944dfe1fbbfec1fadfa8765125cb",
+      "c638f760d149a7eed0bb489e6a175e75aff2e76a",
+      "3f5bbc30c9276bee9a90b6fa9d639af033fac5dc",
+      "6c7b60450646753bf69c7c41f75a77bfa5446e06"
+    ],
     "branch": "task/PERSONA-TOOL-R1-NATIVE-CALL-AND-CHILD-RETURN-20261212",
+    "pr_number": 8820,
     "prerequisite_terminal_tasks": [
       "PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208",
       "PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208",
       "PERSONA-TOOL-R1-P1B-OPENCLAW-SCHEMA-AND-V3-20261209"
     ]
+  },
+  "historical_product_review_evidence": {
+    "prior_reopen": {
+      "reviewer": "Claude2",
+      "head_commit": "c638f760d149a7eed0bb489e6a175e75aff2e76a",
+      "submitted_at": "2026-12-12T01:39:52Z",
+      "summary": "AC3 FIFO spawn attribution blocker raised and resolved in 3f5bbc30c9276bee9a90b6fa9d639af033fac5dc."
+    },
+    "prior_approval": {
+      "reviewer": "Claude2",
+      "head_commit": "3f5bbc30c9276bee9a90b6fa9d639af033fac5dc",
+      "base_commit": "8795433fdc84697dd6b24d63337e264bc23dc250",
+      "submitted_at": "2026-12-12T02:06:16Z",
+      "proof_tag": "pantheon-review/approve/3f5bbc30c9276bee9a90b6fa9d639af033fac5dc",
+      "approves_new_head": false,
+      "note": "Preserved historical product review on old head 3f5bbc30c; old-head checks and approval do not approve the refreshed head on base 76d5e430c6b5613e0ca465913d7bfb64fdd6ef06. Fresh independent review and full required CI are required before canonical integration."
+    }
   },
   "pinned_openclaw_contract_verified_locally": {
     "image": "ghcr.io/openclaw/openclaw:2026.7.1",
@@ -94,10 +126,11 @@
     "cleanup": "Expired rows (>TTL) and oldest rows above cap pruned deterministically by _Store._prune_locked and record_child_event; in-place spawn correlation updates the existing reservation row without adding a second row."
   },
   "local_verification": {
+    "verified_on_commit": "6c7b60450646753bf69c7c41f75a77bfa5446e06",
     "external_http_and_models": "doubled locally; zero hosted/external POSTs or deployments",
     "commands": [
       {
-        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test",
+        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm_config_cache=/tmp/npm-cache-agy2 npm ci && npm run typecheck && npm test",
         "exit_code": 0,
         "result": "41 passed, 0 failed, 0 skipped (including R1-20261212 native tool_call scoped refusal, 30-char MCP prefix, per-call label/after_tool_call spawn correlation, failed-spawn release, and reversed-order concurrent spawn tests)"
       },
@@ -110,6 +143,16 @@
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py",
         "exit_code": 0,
         "result": "143 passed, 35 subtests passed, 0 failed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
+        "exit_code": 0,
+        "result": "70 passed, 0 failed (verifies inherited PR #8818 retention_days=0 replay fix blob 0d199faff8c767c402a068df1c34c6e13f58b6f3 and consultation meeting rounds tests on the merged branch)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "test inventory ok; test wall-clock check: ok; diff_budget production +1816 / test +1954 / docs/evidence +124 (all original R1 product changes preserved without scope widening)"
       }
     ]
   },
