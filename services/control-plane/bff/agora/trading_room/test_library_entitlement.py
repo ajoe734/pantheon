@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import copy
 
+import pytest
+
 from ..router import make_fail_closed_entitlement_fn  # noqa: F401  (agora.router)
 from .library_entitlement import claimed_data_sources, make_governed_library_entitlement_provider
 
@@ -619,3 +621,59 @@ def test_conflicting_or_malformed_chart_version_and_adapter_refused_on_library_c
         assert r.status_code == (201 if patch is None else 422), (patch, r.text)
         if patch is not None:
             assert client.get(f"{_LIB}/search?scope=mine&page_size=50", headers=h()).json()["data"] == before, patch  # no write
+
+
+_BAD_CONTAINERS22 = [(field, value) for field, values in (("query", ([], False, None, "", 0)),
+                     ("interactions", ({}, False, None, "", 0, 1))) for value in values]
+
+
+@pytest.mark.parametrize("field,value", _BAD_CONTAINERS22)
+def test_widget22_malformed_containers_refused_without_library_write(field, value):
+    from .library_test_support import h
+    client = _client()
+    r = _create(client, _widget22(**{field: value}))
+    assert r.status_code == 422, r.text
+    assert client.get(f"{_LIB}/search?scope=mine", headers=h()).json()["data"]["total"] == 0
+
+
+def test_widget22_empty_interactions_and_legacy_empty_containers_stay_valid():
+    client = _client()
+    for payload in (_widget22(interactions=[]), _vega_widget(query=None), _vega_widget(interactions=None)):
+        created = _create(client, payload)
+        assert created.status_code == 201, created.text
+        assert _publish(client, created).status_code == 201
+
+
+def _template(*widgets):
+    view = {"id": "view-1", "title": "v", "purpose": "p", "order": 1, "layoutTemplate": "grid",
+            "widgets": [{**w, "id": f"{w['id']}_{i}"} for i, w in enumerate(widgets)]}
+    return {"views": [view]}
+
+
+def _factor22(**query):
+    return {**_factor_widget(), "specVersion": "2.2", "renderMode": "chart_spec", "query": {**_FACTOR_QUERY, **query}}
+
+
+@pytest.mark.parametrize("first,second", [
+    (_factor22(), _factor22(rule_digest="8" * 64)),
+    (_factor22(rule_digest="8" * 64), _factor22()),
+    (_plugin_widget("1.0.0"), _plugin_widget("1.1.0")),
+    (_plugin_widget("1.1.0"), _plugin_widget("1.0.0")),
+], ids=["factor-7-8", "factor-8-7", "plugin-old-new", "plugin-new-old"])
+def test_template_conflicting_dependency_pins_refused_without_write(first, second):
+    from .library_test_support import h
+    client = _client()
+    r = _create(client, _template(first, second), kind="workspace_template")
+    assert r.status_code == 422, r.text
+    assert "conflicting" in r.text
+    assert client.get(f"{_LIB}/search?scope=mine", headers=h()).json()["data"]["total"] == 0
+
+
+@pytest.mark.parametrize("widget,lock_key", [(_factor22(), "factor_rules"), (_plugin_widget(), "plugins")])
+def test_template_identical_dependency_pins_lock_once(widget, lock_key):
+    client = _client()
+    created = _create(client, _template(widget, widget), kind="workspace_template")
+    assert created.status_code == 201, created.text
+    release = _publish(client, created)
+    assert release.status_code == 201, release.text
+    assert len(release.json()["data"]["release"]["dependencyLock"][lock_key]) == 1

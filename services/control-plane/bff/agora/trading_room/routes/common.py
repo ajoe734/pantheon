@@ -1071,20 +1071,26 @@ def _to_registry_widget_spec(
         for name in ("registry_checksum", "dependency_pins", "render_mode", "renderer_adapter", "plugin")
     }
     declared_spec = _widget_runtime_value(widget, "spec_version")
+    successor = declared_spec in ("2.1", "2.2")
+    # Successor specs are validated exactly as submitted; only legacy 2.0 projections default empty containers.
+    containers = {
+        target: widget.get(source) if successor else widget.get(source) or empty()
+        for target, source, empty in (
+            ("query", "query", dict), ("chart_spec", "chartSpec", dict), ("interactions", "interactions", list)
+        )
+    }
     return {
         **{name: value for name, value in runtime.items() if value is not None},
         # Preserve an explicitly declared WidgetSpec version (2.1 / 2.2); undeclared legacy
         # items stay 2.0 and are never silently relabelled.
-        "spec_version": declared_spec if declared_spec in ("2.1", "2.2") else "2.0",
+        "spec_version": declared_spec if successor else "2.0",
         "widget_id": widget.get("id"),
         "widget_type": widget.get("widgetType"),
         "title": widget.get("title"),
         "description": widget.get("purpose"),
         "why_this_widget": widget.get("whyIncluded"),
         "data_source_id": widget.get("dataSource"),
-        "query": widget.get("query") or {},
-        "chart_spec": widget.get("chartSpec") or {},
-        "interactions": widget.get("interactions") or [],
+        **containers,
         "sensitivity": widget.get("sensitivity"),
         "can_export": False,
         "registry_version": registry_version,
@@ -1178,7 +1184,8 @@ def _validate_widget(
     errors.extend(_validate_size_object(widget.get("minSize"), path=f"{path}.minSize"))
     errors.extend(_validate_size_object(widget.get("maxSize"), path=f"{path}.maxSize"))
 
-    for interaction in widget.get("interactions") or []:
+    interactions = widget.get("interactions")
+    for interaction in interactions if isinstance(interactions, list) else []:
         kind = interaction.get("kind") if isinstance(interaction, dict) else None
         if kind in _FORBIDDEN_INTERACTIONS:
             errors.append(f"{path}.interactions contains forbidden interaction {kind!r}")

@@ -12,12 +12,14 @@
     "widget_registry.py (review fix 2)": "validate_chart_spec_v2 returns SPEC_VERSION_UNSUPPORTED for non-string spec_version (list/object) instead of raising TypeError (was HTTP 500).",
     "widget_registry.py (review fix 3)": "WidgetSpec 2.2 dispatch requires the query type to match data_source_id (agora.factor.series <=> FactorSeriesQueryV2) and a 64-hex rule_digest (latest/*/short refused with PIN_MISMATCH); non-string registry_version is refused in the 2.0/2.1/2.2 dispatcher instead of raising TypeError.",
     "routes/common.py (review fix 3)": "Before the legacy early return, explicit chartSpec.adapter and widget rendererAdapter/renderer_adapter must agree (HTTP 422 otherwise); a chart declaring 2.0/2.1 via either spec_version or version is chart-validated, so a version-only alias cannot skip checks.",
-    "library_service.py (review fix 3)": "_resolve_version refuses non-string registry_version declarations with HTTP 422 before hashing (was a TypeError/HTTP 500)."
+    "library_service.py (review fix 3)": "_resolve_version refuses non-string registry_version declarations with HTTP 422 before hashing (was a TypeError/HTTP 500).",
+    "routes/common.py (review fix 4)": "_to_registry_widget_spec passes query/chartSpec/interactions of an explicitly declared 2.1/2.2 widget to the versioned validator exactly as submitted (no {} / [] substitution); only undeclared legacy 2.0 projections keep the empty-container defaults. _validate_widget no longer iterates a non-list interactions value (was TypeError/HTTP 500).",
+    "library_service.py (review fix 4)": "_validate_payload now runs _factor_rule_pins and _plugin_pins at create/update/publish/import, and both reject two widgets that pin the same rule_ref (or widget_type+plugin_id) with different pins (library_unpinned_dependency_rejected, HTTP 422) instead of keeping the last one; identical pins still lock once."
   },
   "test_commands": [
     {
       "cmd": "python -m pytest -q -rs -p no:cacheprovider services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/agora/trading_room tests/contracts/test_agora_registry_v3_bundle.py",
-      "result": "263 passed, 33 skipped, 0 failed (213s)",
+      "result": "282 passed, 33 skipped, 0 failed (206s)",
       "skips": "TEST_DATABASE_URL not set: 25 test_library_normalized_pg.py, 3 test_library_persistence.py, 5 test_postgres_store.py"
     }
   ],
@@ -35,17 +37,22 @@
       "test_widget22_negative_controls_are_refused_and_legacy_lock_unchanged",
       "test_unsupported_explicit_chart_spec_version_refused_before_lock (latest/*/9.9 -> 422 for legacy vega and 2.2 widgets)",
       "test_conflicting_or_malformed_chart_version_and_adapter_refused_on_library_create (version+spec_version conflict, adapter bogus, list/object spec_version -> 422; agreeing aliases -> 201)",
-      "_conflicting_chart_payloads (shared with Workspace add): adapter_conflict, version_only_chart, factor_source_trading_query, factor_digest latest/*, trading_source_factor_query, registry_version_list -> 422 with no private asset written; valid 64-hex factor 2.2 control -> 201"
+      "_conflicting_chart_payloads (shared with Workspace add): adapter_conflict, version_only_chart, factor_source_trading_query, factor_digest latest/*, trading_source_factor_query, registry_version_list -> 422 with no private asset written; valid 64-hex factor 2.2 control -> 201",
+      "test_widget22_malformed_containers_refused_without_library_write (query []/false/null/''/0, interactions {}/false/null/''/0/1 -> 422, search total unchanged)",
+      "test_widget22_empty_interactions_and_legacy_empty_containers_stay_valid (interactions [] on 2.2 and legacy null query/interactions -> 201/201)",
+      "test_template_conflicting_dependency_pins_refused_without_write (factor digest 7x64/8x64 both orders, plugin 1.0.0/1.1.0 both orders -> 422, no write)",
+      "test_template_identical_dependency_pins_lock_once (identical factor/plugin pins -> one lock entry)"
     ],
     "agora/trading_room/test_trading_room.py": [
       "test_workspace_widget_spec_22_round_trips_through_add_reload_and_rollback (HTTP add/reload/rollback + contradictory-alias/unknown-version refusal)",
-      "test_workspace_add_refuses_conflicting_or_malformed_chart_version_and_adapter (same payloads, HTTP 422 on workspace widget add)"
+      "test_workspace_add_refuses_conflicting_or_malformed_chart_version_and_adapter (same payloads, HTTP 422 on workspace widget add)",
+      "test_workspace_add_refuses_malformed_widget22_containers_without_write (HTTP 422, workspace GET unchanged)"
     ]
   },
   "legacy_controls": "v2/v2.1 dispatcher tests and all pre-existing Library/Trading Room suites pass unchanged; ChartSpec 2.1 inside WidgetSpec 2.1 still refused",
   "runtime_budget": {
     "writers": "No new writer, job, table, queue, cache or dependency.",
-    "cadence": "Dependency lock is built on the existing Library writes only; existing limits 200 mutations and 20 payload writes per user per day. No new writer: refused requests add no lock or revision; daily lock growth unchanged (one ~1.1 KB lock per accepted release within the existing 200 mutations/day and 20 payload writes/day). The new checks are pure in-memory validation; no extra lock bytes (lock still 1095 bytes for the measured 2.2 widget).",
+    "cadence": "Dependency lock is built on the existing Library writes only; existing limits 200 mutations and 20 payload writes per user per day. No new writer: refused requests add no lock or revision; daily lock growth unchanged (one ~1.1 KB lock per accepted release within the existing 200 mutations/day and 20 payload writes/day). The new checks are pure in-memory validation; no extra lock bytes (lock still 1095 bytes for the measured 2.2 widget). Review fix 4 adds only in-memory checks; refused requests write nothing.",
     "lock_size": "Measured for one WidgetSpec 2.2 widget release: lock 1095 bytes (compact JSON), widget_definitions entry 127 bytes, of which widget_spec_version adds 28 bytes per widget definition.",
     "caps": "Unchanged: widget 131072 bytes, package 262144 bytes, 20 revisions per asset, 50 assets and 32 MiB retained payload per user, 10000 releases per tenant.",
     "cleanup": "Unchanged daily Library cleanup: superseded revisions and retired unreferenced non-revoked releases pruned after 30 days; revoked tombstones are permanent. Refused requests write no lock."
@@ -57,5 +64,5 @@
     "Legacy widget with ChartSpec 2.0 and vega_lite publishes widget_definitions.chart_spec_version 2.0 beside vega_runtime.chart_spec_version 2.1. Kept deliberately: definitions record the widget's actual pin (SD_FREEZE_LIBRARY_PERSISTENCE: old pins retained by actual version) and vega_runtime.chart_spec_version is the frozen runtime contract constant 2.1; not relabelled."
   ],
   "regression_repro": "Before the fix, a legacy vega-type widget without runtime fields and chartSpec.spec_version latest/*/9.9: create 201, publish 201, lock recorded the value. After: create 422. Covered by test_unsupported_explicit_chart_spec_version_refused_before_lock.",
-  "diff_budget": "scripts/git/diff_budget.py --base origin/dev at 42ea95fdb plus working-tree fix: production +50/-12 (net +38), test +257/-2, docs/evidence +55 before this evidence refresh; exit 0"
+  "diff_budget": "scripts/git/diff_budget.py --base origin/dev (exit 0) before this commit: production +72/-17 (net +55), test +296, docs/evidence +61; refreshed at commit"
 }

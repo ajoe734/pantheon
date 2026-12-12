@@ -541,7 +541,10 @@ class LibraryService:
         else:
             for index, view in enumerate(views):
                 errors.extend(_validate_view(view, now=now, path=f"payload.views[{index}]", registry_version=version))
-        self._vega_runtime(widgets)  # exact vega pins, with the dedicated unpinned-dependency code
+        # Exact and mutually consistent pins, refused before any write with the dedicated unpinned-dependency code.
+        self._vega_runtime(widgets)
+        self._factor_rule_pins(widgets)
+        self._plugin_pins(widgets, entries)
         for widget in widgets:
             if json_bytes(widget) > B.LIBRARY_MAX_WIDGET_CONFIG_BYTES:
                 raise LibraryError(413, "REQUEST_TOO_LARGE", "library_package_too_large",
@@ -619,7 +622,8 @@ class LibraryService:
                    ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")}}
             if not all(pin[k] for k in ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")):
                 raise validation("library_unpinned_dependency_rejected", "Plugin pin is incomplete")
-            pins[(wtype, pin["plugin_id"])] = pin
+            if pins.setdefault((wtype, pin["plugin_id"]), pin) != pin:
+                raise validation("library_unpinned_dependency_rejected", "Widgets pin conflicting plugin releases")
         return [pins[k] for k in sorted(pins)]
 
     def _vega_runtime(self, widgets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -656,13 +660,15 @@ class LibraryService:
             digest = str(self._pick(q, "rule_digest") or "")
             if not re.fullmatch(r"[a-f0-9]{64}", digest):
                 raise validation("library_unpinned_dependency_rejected", "Factor rule requires a 64-hex rule_digest")
-            rules[str(ref)] = {
+            pin = {
                 "rule_ref": str(ref),
                 "rule_version": str(self._pick(q, "rule_version") or digest),
                 "rule_digest": digest,
                 "evaluator_semantics_version": str(self._pick(q, "evaluator_semantics_version") or "factor_rule_eval.v2"),
                 "parameter_schema_digest": sha256_hex(self._pick(q, "parameters") or {}),
             }
+            if rules.setdefault(str(ref), pin) != pin:
+                raise validation("library_unpinned_dependency_rejected", "Widgets pin conflicting factor rules")
         return [rules[k] for k in sorted(rules)]
 
     @staticmethod

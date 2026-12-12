@@ -488,4 +488,3 @@ def test_widget22_source_query_and_factor_digest_must_match():
     for spec in ("2.0", "2.1", "2.2"):  # unhashable registry_version is refused, not a TypeError
         res = wr.validate_widget_spec_any({**_widget22(), "spec_version": spec, "registry_version": [V3]})
         assert not res["valid"], spec
-

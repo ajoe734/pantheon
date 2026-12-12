@@ -3172,3 +3172,22 @@ def test_workspace_add_refuses_conflicting_or_malformed_chart_version_and_adapte
             json={"viewId": view_id, "widgetSpec": {**payload, "id": f"conflict_{i}", "dataAvailability": "full"}},
         )
         assert added.status_code == 422, (patch, added.text)
+
+
+def test_workspace_add_refuses_malformed_widget22_containers_without_write():
+    from .test_library_entitlement import _BAD_CONTAINERS22, _widget22
+
+    client = _client(make_trading_room_store())
+    workspace, etag = _accept_workspace(client, _create_proposal(client))
+    url = f"/bff/agora/trading-room/workspaces/{workspace['id']}"
+    auth = {"Authorization": "Bearer test"}
+    before = client.get(url, headers=auth).json()["data"]
+    for i, (field, value) in enumerate(_BAD_CONTAINERS22):
+        added = client.post(
+            f"{url}/widgets",
+            headers={**auth, "If-Match": etag, "Idempotency-Key": f"idem-container-{i}"},
+            json={"viewId": workspace["views"][0]["id"], "widgetSpec": {
+                **_widget22(**{field: value}), "id": f"container_{i}", "dataAvailability": "full"}},
+        )
+        assert added.status_code == 422, (field, value, added.text)
+    assert client.get(url, headers=auth).json()["data"] == before
