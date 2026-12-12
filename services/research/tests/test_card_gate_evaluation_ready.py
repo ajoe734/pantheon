@@ -193,7 +193,7 @@ def test_card_gate_and_template_search_read_through_the_one_shared_loader(tmp_pa
                 "market_boundary": {"end_day": "2026-12-09"}}
 
     with mock.patch.object(gmd, "load_settled_market_dataset", loader), \
-         mock.patch("services.research.template_demand_search.market_from_dataset", lambda ds, root=None: {"symbols": []}):
+         mock.patch("services.research.template_demand_search.market_from_dataset", lambda ds, **_: {"symbols": []}):
         wiring.build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(tmp_path)}, now=lambda: AS_OF)(
             {"dataset_id": PIN, "scope": "all_governed_tw"})
     assert [k["as_of"] for k in seen] == [AS_OF]
