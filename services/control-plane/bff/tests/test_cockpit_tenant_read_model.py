@@ -677,3 +677,40 @@ def test_max_serve_age_and_stale_wait_are_bounded(monkeypatch):
         assert crm.stale_wait_seconds(20.0) == expected
     monkeypatch.delenv(crm.STALE_WAIT_ENV)
     assert crm.stale_wait_seconds(2.0) == 2.0
+
+
+def test_over_age_read_refreshes_its_lru_position_before_waiting(
+    calibrated_control_room_client, clock, monkeypatch
+):
+    """A key inserted during the wait must not evict the key being rebuilt."""
+    client, _ = calibrated_control_room_client
+    first = get(client)
+    ex = _Inline()
+
+    def insert(name):
+        COCKPIT_READ_MODEL.read(
+            (name, ("operator",), "overview"), executor=ex, compose=_compose,
+            build=lambda snap: {section: _ok(section, snap) for section in crm.SECTION_SURFACES},
+        )
+
+    for i in range(crm.MAX_KEYS - 1):                        # full, the target read longest ago
+        insert(f"k{i}")
+    clock["offset"] = HOSTED_IDLE_SECONDS
+    gate = gate_builds(monkeypatch, fail=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(get, client)
+        try:
+            end = time.monotonic() + 10
+            while not COCKPIT_READ_MODEL.stats()["rebuilding"] and time.monotonic() < end:
+                time.sleep(0.02)
+            assert COCKPIT_READ_MODEL.stats()["rebuilding"] == 1
+            insert("new")                                    # second slot; evicts one key
+        finally:
+            gate.set()
+        waiting = pending.result(30)
+    rankings = first["data"]["trading_pulse"]["rankings"]
+    assert len(rankings) == 3
+    for answer in (waiting, get(client)):
+        assert answer["data"]["trading_pulse"]["rankings"] == rankings
+        assert read_model(answer)["built_at"] == read_model(first)["built_at"]
+        assert set(read_model(answer)["section_errors"]) == set(SECTIONS)

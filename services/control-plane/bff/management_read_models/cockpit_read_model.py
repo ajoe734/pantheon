@@ -244,6 +244,7 @@ class CockpitReadModel:
             while True:
                 entry = self.entries.get(key)
                 if entry is not None:
+                    self.entries.move_to_end(key)  # a read counts for eviction even if it then waits
                     since = self.clock() - max(entry.built_mono, entry.attempt_mono)
                     if since < max_age:
                         if since >= interval and key not in self.inflight and len(self.inflight) < MAX_REBUILDS:

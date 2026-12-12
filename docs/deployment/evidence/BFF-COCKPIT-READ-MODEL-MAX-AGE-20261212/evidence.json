@@ -1,18 +1,19 @@
 {
   "task": "BFF-COCKPIT-READ-MODEL-MAX-AGE-20261212",
   "owner": "Claude2",
-  "reviewer": "Antigravity",
+  "reviewer": "Codex",
   "kind": "functional evidence (no hosted access; hosted verification is the cockpit coordinator's after release)",
-  "base": "dev 3fae8db75",
+  "base": "dev 19cddf0a2",
   "design": {
     "change": "read path of CockpitReadModel only; _start, _run_build and _store are unchanged and service.py is unchanged",
     "over_age": "copy whose later of last build and last attempt is >= PANTHEON_BFF_COCKPIT_READ_MODEL_MAX_SERVE_AGE_SECONDS (default 300, refresh interval..3600) starts or joins the rebuild, or waits on the existing condition for a slot, up to PANTHEON_BFF_COCKPIT_READ_MODEL_STALE_WAIT_SECONDS (default 8, 0..cold wait)",
     "fallback": "stored copy with status refreshing and meta.read_model.rebuild_wait_exhausted true; the copy held before waiting is used even if the key was evicted meanwhile",
-    "event_loop": "the router already calls the overview composer through asyncio.to_thread (management_read_models/router.py), so the wait does not block the event loop"
+    "event_loop": "the router already calls the overview composer through asyncio.to_thread (management_read_models/router.py), so the wait does not block the event loop",
+    "lru": "read() touches the key's least-recently-read position (move_to_end) on every cache hit under the condition, before any rebuild start or slot wait, as on dev; answer() touches again"
   },
   "acceptance": {
     "1": "test_first_read_after_hosted_idle_period_returns_a_copy_built_during_that_read; test_max_serve_age_and_stale_wait_are_bounded",
-    "2": "test_exhausted_stale_wait_returns_the_stored_copy_with_every_section (data and surfaces equal the stored copy)",
+    "2": "test_exhausted_stale_wait_returns_the_stored_copy_with_every_section (data and surfaces equal the stored copy); test_over_age_read_refreshes_its_lru_position_before_waiting (32 calibrated-shape keys, target read longest ago, 29737 s idle, one key inserted through the second slot while the target rebuild is gated then fails: the waiting reply and the next reply both keep all 3 trading_pulse.rankings rows, the old built_at and 5 section_errors; before the fix both lost the rows)",
     "3": "test_copy_younger_than_max_serve_age_is_returned_without_waiting (31 s: returned while the build is gated, one rebuild)",
     "4": "waited_seconds asserted present on cold and over-age reads and absent on others; status values unchanged; execute-plans not edited",
     "5": "test_failing_rebuild_makes_only_one_read_wait_per_max_serve_age (one waiting read, three immediate with section_errors, a second wait only after 301 s more)",
@@ -32,19 +33,18 @@
   "verification": {
     "python": ".venv-pantheon provisioned by scripts/dev/provision_python_distribution.py",
     "passed": [
-      "tests/test_cockpit_tenant_read_model.py: 37 passed",
-      "tests/test_control_room_slim_views.py, test_bff_management_cockpit.py, test_cockpit_trading_overview.py, test_bff_test_architecture.py: 95 passed, 1 skipped",
-      "tests/test_cockpit_hosted_scale_routes.py, test_control_room_cpu_inventory.py, test_cockpit_fanout_cpu.py, test_cockpit_idle_and_routes_cpu.py, test_cockpit_data_sources_exclude_test_connectors.py, test_cockpit_directory_timeout_roster.py, test_cockpit_shared_read_deadline.py, test_cockpit_section_start_order.py, test_control_room_borrowed_reads.py: 80 passed, 3 skipped, 1 failed (below)",
+      "tests/test_cockpit_tenant_read_model.py (38 tests incl. the new LRU regression), test_bff_test_architecture.py, test_control_room_slim_views.py, test_bff_management_cockpit.py, test_cockpit_trading_overview.py: 132 passed, 1 skipped, 1 failed in 391 s (below)",
       "scripts/check_storage_manifest.py"
     ],
-    "failing_on_base_too": [
-      "test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds (default view /bff/management/cockpit differs in round 4; same assertion with cockpit_read_model.py restored to 3fae8db75)"
+    "flaky_under_load": [
+      "test_bff_management_cockpit.py::test_cockpit_timeout_keeps_completed_owner_sections[anomalies] failed once inside the 391 s batch; passes alone (2 passed)"
     ]
   },
   "residual_findings": [
     "When owners fail for every section, the rebuild still completes and records section_errors: the waiting read returns the old values with status current, an old age_seconds and no rebuild_wait_exhausted. Hosted check 10 (age under 60 or exhausted) would not hold during such an outage; section_errors names the cause.",
     "While a slow rebuild is still in flight (up to the 30 s build deadline) each new over-age read joins it and waits up to the stale wait; the once-per-max-serve-age limit starts when the attempt is recorded.",
     "A read that gives up waiting for a rebuild slot records no attempt, so the next read of that key waits again.",
-    "docs/operations/problem-register.md is updated by the remediation coordinator."
+    "docs/operations/problem-register.md is updated by the remediation coordinator.",
+    "A key evicted by 32 other keys read while its own rebuild is in flight still has no previous entry in _store, so a failed rebuild publishes empty sections (same on dev); fixing it is outside the read path."
   ]
 }
