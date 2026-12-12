@@ -244,6 +244,11 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
     m_plug, v_plug = plugin_identities(manifest.get("pluginArtifacts")), plugin_identities(version.get("plugin_artifacts"))
     if m_plug and v_plug and sorted(map(repr, map(sorted_items, m_plug))) != sorted(map(repr, map(sorted_items, v_plug))):
         conflicts.append("FE manifest pluginArtifacts contradict /bff/version plugin_artifacts")
+    for label, values in (("pair_id", (manifest.get("pairId"), version.get("pair_id"))),
+                          ("profile", (manifest.get("profile"), manifest.get("deploymentProfile"), version.get("profile")))):
+        supplied = sorted({str(x) for x in values if x not in (None, "")})
+        if len(supplied) > 1:  # every supplied value is compared; none silently wins
+            conflicts.append(f"served documents publish contradictory {label} values {supplied!r}")
     plugins = m_plug or v_plug
     if not plugins:  # no inline identities: the served FE build manifest is the remaining existing source
         try:
@@ -335,6 +340,14 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
         return
     for problem in identity_problems(pair, record, ancestry):
         rep.fail("delivery_truth", f"recorded observation: {problem}")
+    drift = record.get("drift")
+    if drift not in (None, []):  # recorded repeat-read drift is contradictory evidence whatever the summary flags say
+        rows = drift if isinstance(drift, list) else [drift]
+        rep.fail("delivery_truth", f"recorded observation carries {len(rows)} drifted repeat read(s); "
+                                   "served identities were not stable across reads")
+        for row in rows:
+            for problem in identity_problems(pair, row, ancestry) if isinstance(row, Mapping) else ["malformed drift entry"]:
+                rep.fail("delivery_truth", f"recorded drift: {problem}")
     for key in ("pair_id", "profile"):
         if record.get(key) != observed.get(key):
             rep.fail("delivery_truth", f"recorded observation {key} {record.get(key)!r} "
@@ -706,6 +719,7 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
         return 1
     live_problems = [f"{k}: {m}" for k, v in live.items() for m in v["problems"]]
     pending_reason = None
+    held_status = "pending"
     evidence: Any = None
     if not args.evidence.is_file():
         pending_reason = f"evidence file absent: {args.evidence}"
@@ -715,14 +729,15 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
         except (OSError, json.JSONDecodeError) as exc:
             print(f"cannot read evidence: {exc}", file=sys.stderr)
             return 1
-        if isinstance(evidence, Mapping) and evidence.get("status") == "pending":
-            pending_reason = evidence.get("reason", "evidence pending")
+        if isinstance(evidence, Mapping) and evidence.get("status") in ("pending", "blocked"):
+            held_status = evidence["status"]  # branch on status alone; a missing reason never grants acceptance
+            pending_reason = evidence.get("reason") or f"evidence {held_status}"
     if pending_reason is not None:
         # Live assertions still ran: a hosted regression is a hard failure; absent evidence only withholds acceptance.
-        print(json.dumps({"overall_status": "failed" if live_problems else "pending", "reason": pending_reason,
+        print(json.dumps({"overall_status": "failed" if live_problems else held_status, "reason": pending_reason,
                           "live_assertions": live, "problems": live_problems,
                           "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"}}))
-        return 1 if live_problems else SKIP_EXIT
+        return 1 if live_problems or held_status == "blocked" else SKIP_EXIT
     if not isinstance(evidence, Mapping):
         print("evidence must be a JSON object", file=sys.stderr)
         return 1

@@ -423,3 +423,65 @@ def test_cli_rejects_contradictory_or_missing_recorded_observation(tmp_path, cap
     out = json.loads(capsys.readouterr().out)
     assert code == 1 and out["delivery_states"]["accepted"] == "no"
     assert any(("observed_identity record missing" if change is None else "recorded observation") in m for m in out["problems"])
+
+
+def _cli(tmp_path, evidence, fetch=_healthy_fetch):
+    p = tmp_path / "e.json"
+    p.write_text(json.dumps(evidence))
+    return v.main(["--fe-url", "https://fe", "--bff-url", "https://bff", "--evidence", str(p)],
+                  fetch=fetch, raw=_healthy_raw, ancestry=ANC)
+
+
+def _fetch_with(**extra):
+    def fetch(url):
+        doc = dict(_healthy_fetch(url))
+        doc.update(extra.get("fe" if url.endswith("deployment.json") else "bff", {}))
+        return doc
+    return fetch
+
+
+@pytest.mark.parametrize("fe,bff", [
+    ({"pairId": "pair-A"}, {"pair_id": "pair-B"}), ({"profile": "dev"}, {"profile": "staging"}),
+    ({"deploymentProfile": "dev"}, {"profile": "staging"}), ({"profile": "dev", "deploymentProfile": "prod"}, {})])
+def test_cli_contradictory_pair_or_profile_between_served_documents_is_never_accepted(tmp_path, capsys, fe, bff):
+    evidence = good()
+    evidence["observed_identity"].update(pair_id=fe.get("pairId"), profile=fe.get("profile") or fe.get("deploymentProfile"))
+    assert _cli(tmp_path, evidence, _fetch_with(fe=fe, bff=bff)) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no"
+    assert any("contradictory" in m for m in out["problems"])
+
+
+def test_cli_agreeing_pair_and_profile_keep_the_positive_control(tmp_path, capsys):
+    evidence = good()
+    evidence["observed_identity"].update(pair_id="pair-A", profile="dev")
+    assert _cli(tmp_path, evidence, _fetch_with(fe={"pairId": "pair-A", "profile": "dev"},
+                                                bff={"pair_id": "pair-A", "profile": "dev"})) == 0
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
+
+
+@pytest.mark.parametrize("drift", [[{**OBSERVED, "registry_release": "changed"}], [{**OBSERVED}], ["x"], "bad"])
+def test_cli_recorded_drift_is_rejected_independently_of_summary_flags(tmp_path, capsys, drift):
+    evidence = good()
+    evidence["observed_identity"].update(drift=drift, identity_conflicts=[])
+    assert _cli(tmp_path, evidence) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no" and any("drift" in m for m in out["problems"])
+
+
+def test_cli_empty_recorded_drift_is_the_positive_control(tmp_path, capsys):
+    evidence = good()
+    evidence["observed_identity"]["drift"] = []
+    assert _cli(tmp_path, evidence) == 0
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
+
+
+@pytest.mark.parametrize("held,reason,code", [("blocked", None, 1), ("blocked", "why", 1),
+                                              ("pending", None, v.SKIP_EXIT), ("pending", "why", v.SKIP_EXIT)])
+def test_cli_status_is_branched_independently_of_reason(tmp_path, capsys, held, reason, code):
+    evidence = good()
+    evidence["status"] = held
+    evidence["reason"] = reason
+    assert _cli(tmp_path, evidence) == code
+    out = json.loads(capsys.readouterr().out)
+    assert out["overall_status"] == held and out["delivery_states"]["accepted"] == "no" and out["reason"]

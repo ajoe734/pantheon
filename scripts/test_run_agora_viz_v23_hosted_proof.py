@@ -1675,6 +1675,8 @@ DRIFTS = {
     "fe_sha": _fe(frontendSha="7" * 40), "registry": _fe(registryRelease="other"),
     "plugin": _fe(pluginArtifacts=[{"plugin_id": "p1", "digest_sha256": "d" * 64}]),
     "bff_sha": _both_bff, "pair_id": _fe(pairId="other"), "profile": _fe(profile="other"),
+    "bff_pair_id": lambda url, doc: None if url.endswith("deployment.json") else doc.update(pair_id="other"),
+    "bff_profile": lambda url, doc: None if url.endswith("deployment.json") else doc.update(profile="other"),
 }
 
 
