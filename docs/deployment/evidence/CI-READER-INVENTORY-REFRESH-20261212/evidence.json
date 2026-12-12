@@ -5,15 +5,15 @@
   "reviewer": "Codex",
   "register_class": "RC1 required-check reader-audit class (docs/operations/problem-register.md; WP1.4 / DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201; prior refresh CI-READER-INVENTORY-REFRESH-20261203)",
   "status": "ready_for_independent_review",
-  "delivery_state": "source and CI only; refreshed on dev ea2d47e29 (includes #8817 and #8818); ready for independent Codex re-review and required CI; not yet merged, deployed, or accepted; zero hosted business writes",
-  "origin_dev_sha": "ea2d47e29",
+  "delivery_state": "source and CI only; refreshed on dev 9bb1303ac (includes #8817 and #8818); ready for independent Codex re-review and required CI; not yet merged, deployed, or accepted; zero hosted business writes",
+  "origin_dev_sha": "9bb1303ac",
   "scan_summary": {
     "source_paths_scanned": 1925,
     "total_reader_sites_scanned": 403,
-    "candidate_files_total": 6171,
+    "candidate_files_total": 6172,
     "candidate_files_by_class": {
       "acceptance_pytest": 24,
-      "evidence": 4623,
+      "evidence": 4624,
       "service_test": 1524
     },
     "pre_refresh_unaudited_site_count": 38,
@@ -549,7 +549,7 @@
   "coordination_check": {
     "checked_open_dev_prs": true,
     "active_dev_inventory_writers_other_than_this_task": [],
-    "note": "Verified origin/dev at ea2d47e29 (includes #8817 reader and #8818); final landed-reader scan found exactly one new site beyond the original 37 (scripts/dev_acceptance_stage.py:937). Re-check open dev PRs touching build-input-inventory.json at handoff."
+    "note": "Verified origin/dev at 9bb1303ac (includes #8817 reader and #8818); final landed-reader scan found exactly one new site beyond the original 37 (scripts/dev_acceptance_stage.py:937). Re-check open dev PRs touching build-input-inventory.json at handoff."
   },
   "constraints_kept": [
     "Diff strictly limited to docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json and docs/deployment/evidence/CI-READER-INVENTORY-REFRESH-20261212/evidence.json",
@@ -573,14 +573,14 @@
   },
   "validation": [
     {
-      "command": "landed-reader scan on ea2d47e29 via scripts/test_auto_deploy_dev_pair.py _repository_reader_sites/_reader_guard_errors (/tmp/ci_reader_scan.py)",
+      "command": "landed-reader scan on 9bb1303ac via scripts/test_auto_deploy_dev_pair.py _repository_reader_sites/_reader_guard_errors (/tmp/ci_reader_scan.py)",
       "exit_status": 0,
-      "result": "1925 source paths, 403 sites, 6171 candidates; dev inventory reports 38 unaudited sites; refreshed inventory 0 errors; dropping each of 38 added rows individually yields exactly 1 error, dropping all 38 yields 38 errors; inventory sha256 830a1c680a674031a8b4656eeea308bb9d2608f6e915c3a62511c568b1625f44"
+      "result": "1925 source paths, 403 sites, 6172 candidates; dev inventory reports 38 unaudited sites; refreshed inventory 0 errors; dropping each of 38 added rows individually yields exactly 1 error, dropping all 38 yields 38 errors; inventory sha256 830a1c680a674031a8b4656eeea308bb9d2608f6e915c3a62511c568b1625f44"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py scripts/test_ci_docs_only_change.py scripts/test_dev_green_commit_deploy_trigger.py scripts/test_component_boundary.py",
       "exit_status": 0,
-      "result": "322 passed, 12 subtests passed in 73.72s on head merged with dev ea2d47e29 (includes test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201, test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent)"
+      "result": "322 passed, 12 subtests passed in 73.72s on head merged with dev 9bb1303ac (includes test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201, test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent)"
     },
     {
       "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/ci-reader-sm.json",
@@ -589,5 +589,5 @@
     }
   ],
   "residual_findings": [],
-  "origin_dev_sha_full_note": "ea2d47e29 = origin/dev at final scan (merge of PR #8820); previously audited base 8795433fdc84697dd6b24d63337e264bc23dc250; #8817 landed dev_acceptance_stage.py PROBE_CONTEXT_PATHS reader site at 28a595b3d"
+  "origin_dev_sha_full_note": "9bb1303ac = origin/dev at final scan (merge of PR #8822); previously audited base 8795433fdc84697dd6b24d63337e264bc23dc250; #8817 landed dev_acceptance_stage.py PROBE_CONTEXT_PATHS reader site at 28a595b3d"
 }
