@@ -1,0 +1,48 @@
+{
+  "task_id": "BFF-TRADING-PULSE-MONITORING-SESSION-SCOPE-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "problem_register": "RC6 Management cockpit, WP6.1 to WP6.5",
+  "base_dev_sha": "a96fe48e94d1df5e173f9e08cf5bdddfe5e02939",
+  "implementation_commit": "e2f67c831983d5925377bd4df7edcc637d35c5af",
+  "scope": "Only Trading Pulse accepts reconciler sessions without tenant_id. The binding ID must be in the operator scope before session preference. Explicit tenant claims must match at indexing and row projection. Binding, stage and business period checks remain in place. Telemetry and drift still require tenant equality on scoped bindings.",
+  "validation": [
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trading_pulse_monitoring_session_scope.py --tb=short --disable-warnings",
+      "baseline": "5 failed, 7 passed on 994d007cf with the new tests. Both binding key variants and both terminal cases lost sessions. The source index retained an excluded binding.",
+      "fixed": "12 passed, 2 warnings. Repeated after rebase with a 60 second limit, 12 passed."
+    },
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q --tb=short --disable-warnings services/control-plane/bff/management_read_models services/control-plane/bff/tests/test_management*read*.py services/control-plane/bff/tests/test_*trading_pulse*.py services/control-plane/bff/tests/test_trading_performance*.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "passed": 383,
+      "warnings": 425,
+      "seconds": 220.66,
+      "revision": "03bc0cf927650a5f85f0bc9104fbb112f458e0ef before a register-only base update. git diff --exit-code confirmed identical services/control-plane/bff contents after rebase."
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit_code": 0
+    }
+  ],
+  "local_http_replay": {
+    "method": "FastAPI TestClient mounted management router with extract_identity_stub, in-memory read ports, and a simulated fleet transport. Synthetic data used the three expected runtime names plus one foreign binding. The default identity extractor initially rejected the local test token with HTTP 401. The test stub was used only in the local replay.",
+    "path": "GET /bff/management/trading-pulse",
+    "http_status": 200,
+    "monitoring_coverage_count": 3,
+    "missing_monitoring_runtime_ids": [],
+    "rows_with_active_session_and_ok_health": [
+      "rt-3b65a843",
+      "rt-ad81501b",
+      "rt-3252fa75"
+    ],
+    "fleet_state_requests": 1
+  },
+  "runtime_budget": "At most one existing bounded fleet state GET per source snapshot. The temporary ID set scales with admitted bindings and is released after indexing. No new job, writer, cache or owner read. Zero additional persistent bytes per day.",
+  "hosted_acceptance": {
+    "owner": "cockpit coordinator",
+    "status": "pending release containing the fix",
+    "check": "GET /bff/management/trading-pulse must show monitoring_coverage_count 3, missing_monitoring_runtime_ids [] and active paper_runtime_monitoring sessions for rt-3b65a843, rt-ad81501b and rt-3252fa75."
+  },
+  "residual_findings": []
+}
