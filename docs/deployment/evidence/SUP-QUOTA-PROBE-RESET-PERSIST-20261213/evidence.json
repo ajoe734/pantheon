@@ -1,0 +1,44 @@
+{
+  "task_id": "SUP-QUOTA-PROBE-RESET-PERSIST-20261213",
+  "problem_register_class": "RC4 WP4.3 quota recovery",
+  "scope": "Development tooling source only. All provider responses were simulated and cache I/O used temporary directories. Runtime activation and live verification remain with the coordinator after merge.",
+  "replay_evidence_sha256": "776edc91386e1ba028b41b8ed55956a411a39469b0ecde00f15cfb4249bdef6e",
+  "before": {
+    "dev": "577e522d3c28f55b2ab4881905ac3d3b0c65c619",
+    "tests_only_commit": "030eee97cc455a878089f4d8cdb02004939977ec",
+    "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_provider_permissions.py .orchestrator/test_runtime_state.py -k 'capacity_rejection_survives or refresh_authority' --tb=short",
+    "exit": 1,
+    "observations": [
+      "Both simulated denials at 2026-12-12T18:15:26Z used the yearless legacy CLI response. apply_probe scheduled 2026-12-12T18:16:26Z for both.",
+      "Normalization lost delivery_health_refresh_authority. After save and load, startup targeted claude again, the pending Human/Ops request was absent, and the changed topology repeatedly targeted both endpoints."
+    ]
+  },
+  "after": {
+    "same_regression_command": "Exit 0, 3 tests and 11 subtests passed.",
+    "seven_day": {"resetsAt": 1797249600, "quota_reset_at": "2026-12-14T12:00:00Z", "retry_at": "2026-12-14T12:00:00Z"},
+    "five_hour": {"resetsAt": 1797106200, "quota_reset_at": "2026-12-12T20:10:00Z", "retry_at": "2026-12-12T20:10:00Z"},
+    "classification": "The exact endpoint is healthy and its shared account is quota_terminal. A rejected event wins over nested windows, allowed warnings and a generic result. Legacy reset text remains supported. Missing or malformed epochs do not supply a date. A new denial with no usable deadline falls back to 60 seconds.",
+    "readiness": "Only a successful prompt with the exact expected final text can establish capacity. Assistant text, stderr, nonzero exits and error results cannot. The auth-only branch is unchanged. No stream payload is placed in the probe record.",
+    "cache": "Startup, pending Human/Ops request and topology change each authorize one bypass across actual locked save/load cycles. Invalid and extra fields are discarded.",
+    "scheduler": "At reset minus one second, the ordinary and authorized scans produce no demands even with expired endpoint evidence. At reset, active demand checks capacity once. A successful observation clears the shared hold without minting credentials for the alias or modifying a separate account."
+  },
+  "validation": [
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_provider_permissions.py .orchestrator/test_runtime_state.py .orchestrator/rewrite/test_provider_health.py --tb=short",
+      "exit": 0,
+      "result": "204 tests and 74 subtests passed"
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k 'ClaudeQuotaResetEnvelopeTests or authorized_refresh or human_ops_request_bypasses or auth_only_success or idle_health_refresh or probe_demanded_delivery_health or idle_delivery_health_refresh_targets' --tb=short",
+      "exit": 0,
+      "result": "17 tests passed"
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Existing supervisor and state.json write cadence. Repository defaults are 30 seconds per cycle, up to 4 demanded refreshes per cycle, 300 seconds evidence TTL and 60 seconds fallback. One non-persistent prompt per Claude capacity check. No extra probes, timers, jobs, writers, queues or logs.",
+    "scale_and_cap": "One object per supervisor regardless of fleet size. At most a 64-character SHA-256 fingerprint and a 20-character UTC request or null. Maximum added size is 211 bytes with the V2 writer's indentation. The existing quota_reset_at field uses 50 bytes per affected account, at most one value per account. At the source configuration scale of 16 providers even 16 distinct denied accounts would use 800 bytes for those fields.",
+    "growth_bytes_per_day": 0,
+    "cleanup": "The existing ephemeral cache is overwritten in place. A topology change replaces the fingerprint, consumption clears the request and a capacity success replaces the account entry. No history accumulates."
+  },
+  "residual_findings": []
+}
