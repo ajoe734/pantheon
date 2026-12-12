@@ -236,6 +236,31 @@ SELECT (SELECT count(*) FROM retired) AS retired,
        (SELECT count(*) FROM ranked WHERE rn > 1) AS total_duplicates
 """
 
+# Market rows are excluded from the research search index (source records stay in source_evidence).
+# Existing market rows are retired through the same bounded Phase D step: deactivated and stripped
+# of their embedding while keeping their id/content for audit.
+_RETIRE_MARKET_SQL = """
+WITH candidates AS (
+    SELECT id
+    FROM search_retrieval_index
+    WHERE tenant_id = %(tenant_id)s
+      AND source_type = 'market'
+      AND (is_active OR embedding IS NOT NULL)
+    ORDER BY id COLLATE "C" ASC
+), targets AS (
+    SELECT id FROM candidates LIMIT %(limit)s
+), retired AS (
+    UPDATE search_retrieval_index s
+    SET is_active = FALSE, embedding = NULL, superseded_by = NULL, updated_at = NOW()
+    FROM targets
+    WHERE s.tenant_id = %(tenant_id)s AND s.id = targets.id
+      AND (s.is_active OR s.embedding IS NOT NULL)
+    RETURNING s.id
+)
+SELECT (SELECT count(*) FROM retired) AS retired,
+       (SELECT count(*) FROM candidates) AS total_market
+"""
+
 
 def _parse_iso(value: Any) -> datetime | None:
     if value in (None, ""):
@@ -762,11 +787,14 @@ class PostgresRetrievalBackend:
     def retire_superseded_duplicates(
         self, tenant_id: str = "default", limit: int = DEFAULT_RETIRE_BATCH_SIZE
     ) -> dict[str, int]:
-        """Retire at most ``limit`` older captures of pages that still have several active rows.
+        """Retire at most ``limit`` non-kept index rows in one bounded transaction.
 
-        Used by the index pipeline to drain the backlog of duplicates in bounded batches: each
-        retired row keeps its id and content, becomes inactive, loses its embedding and records
-        the kept row in ``superseded_by``. Returns ``{"retired": n, "remaining": m}``.
+        Used by the index pipeline (Phase D) to drain two backlogs in bounded batches:
+        (1) older captures of news/social/paper pages that still have several active rows, and
+        (2) existing ``source_type = 'market'`` rows excluded from the research search index.
+        Each retired row keeps its id and content, becomes inactive and loses its embedding;
+        duplicate captures record the kept row in ``superseded_by`` while retired market rows
+        leave ``superseded_by = NULL``. Returns ``{"retired": n, "remaining": m}``.
         """
         tenant = tenant_id or "default"
         limit = max(0, int(limit))
@@ -775,10 +803,19 @@ class PostgresRetrievalBackend:
                 cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (tenant,))
                 cur.execute("SELECT pg_advisory_xact_lock(%s)", (_page_lock_id(tenant),))
                 cur.execute(_RETIRE_SQL, {"tenant_id": tenant, "limit": limit})
-                row = cur.fetchone() or {}
+                dup_row = cur.fetchone() or {}
+                dup_retired = int(dup_row.get("retired") or 0)
+                dup_remaining = max(0, int(dup_row.get("total_duplicates") or 0) - dup_retired)
+                market_limit = max(0, limit - dup_retired)
+                cur.execute(_RETIRE_MARKET_SQL, {"tenant_id": tenant, "limit": market_limit})
+                mkt_row = cur.fetchone() or {}
+                mkt_retired = int(mkt_row.get("retired") or 0)
+                mkt_remaining = max(0, int(mkt_row.get("total_market") or 0) - mkt_retired)
             conn.commit()
-        retired = int(row.get("retired") or 0)
-        return {"retired": retired, "remaining": max(0, int(row.get("total_duplicates") or 0) - retired)}
+        return {
+            "retired": dup_retired + mkt_retired,
+            "remaining": dup_remaining + mkt_remaining,
+        }
 
     def indexed_document_page_keys(
         self, tenant_id: str, document_ids: Sequence[str]

@@ -125,9 +125,14 @@ export const GOVERNED_MCP_TOOLS = new Set<string>([
   TOOL_QUANT_DIAGNOSTICS,
 ]);
 
+const RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID = "pantheon-research-worker-gateway-mcp";
+
 const GOVERNED_MCP_SERVER_PREFIXES = [
   `${MARKET_DATA_MCP_SERVER_ID}__`,
   `${RESEARCH_AUTHORITY_MCP_SERVER_ID}__`,
+  `${RESEARCH_AUTHORITY_MCP_SERVER_ID.slice(0, 30)}__`,
+  `${RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID}__`,
+  `${RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID.slice(0, 30)}__`,
 ] as const;
 
 const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
@@ -214,12 +219,24 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "persona_mismatch",
   "tool_call_target_required",
   "forbidden_tool_target",
+  "ambiguous_tool_call_target",
+  "unauthorized_tool_namespace",
+  "conflicting_tool_call_arguments",
   "spawn_target_not_approved_research_child",
   "cross_tenant_spawn_forbidden",
   "child_depth_limit_exceeded",
   "child_concurrency_limit_exceeded",
   "child_tool_outside_intersection",
   "child_scope_intersection_empty",
+  "child_delegation_not_found",
+  "child_delegation_conflict",
+  "child_delegation_ambiguous",
+  "child_delegation_correlation_required",
+  "child_delegation_failed",
+  "child_delegation_revoked",
+  "child_identity_mismatch",
+  "child_case_mismatch",
+  "child_announce_conflict",
   "data_entitlement_denied",
   "forged_identity_parameter",
   "source_gap_missing_fields",
@@ -584,6 +601,59 @@ interface HookContext {
   runId?: string;
 }
 
+interface AfterToolCallEvent {
+  toolName: string;
+  params?: Json;
+  runId?: string;
+  toolCallId?: string;
+  result?: unknown;
+  error?: string;
+  durationMs?: number;
+}
+
+interface AfterToolCallContext {
+  toolName?: string;
+  agentId?: string;
+  sessionKey?: string;
+  sessionId?: string;
+  runId?: string;
+  channelId?: string;
+  toolCallId?: string;
+}
+
+interface SubagentSpawnedEvent {
+  runId?: string;
+  childSessionKey?: string;
+  agentId?: string;
+  label?: string;
+  mode?: string;
+  requester?: {
+    channel?: string;
+    accountId?: string;
+    to?: string;
+    threadId?: string | number;
+  };
+  threadRequested?: boolean;
+}
+
+interface SubagentEndedEvent {
+  targetSessionKey?: string;
+  targetKind?: string;
+  reason?: string;
+  sendFarewell?: boolean;
+  accountId?: string;
+  runId?: string;
+  endedAt?: number;
+  outcome?: string;
+  error?: string;
+}
+
+interface SubagentHookContext {
+  runId?: string;
+  childSessionKey?: string;
+  requesterSessionKey?: string;
+}
+
 interface ObservedToolRuntime {
   name: PantheonTool;
   description?: string;
@@ -626,6 +696,21 @@ export interface PluginApi {
     handler: (event: LlmInputEvent, ctx: LlmInputContext) => Promise<void> | void,
     options?: { priority?: number },
   ): void;
+  on(
+    name: "after_tool_call",
+    handler: (event: AfterToolCallEvent, ctx: AfterToolCallContext) => Promise<void> | void,
+    options?: { priority?: number },
+  ): void;
+  on(
+    name: "subagent_spawned",
+    handler: (event: SubagentSpawnedEvent, ctx: SubagentHookContext) => Promise<void> | void,
+    options?: { priority?: number },
+  ): void;
+  on(
+    name: "subagent_ended",
+    handler: (event: SubagentEndedEvent, ctx: SubagentHookContext) => Promise<void> | void,
+    options?: { priority?: number },
+  ): void;
 }
 
 export interface PluginDeps {
@@ -654,14 +739,88 @@ function addBoundedKey(target: Set<string>, key: string | null): void {
   }
 }
 
+const SPAWN_CORRELATION_LABEL_RE = /\[pantheon_spawn:([a-zA-Z0-9_-]{8,64})\]/g;
+
+function extractSpawnCorrelationToken(label: unknown): string {
+  if (typeof label !== "string" || !label.trim()) return "";
+  const matches = [...label.matchAll(SPAWN_CORRELATION_LABEL_RE)];
+  if (matches.length !== 1) return "";
+  return (matches[0]?.[1] ?? "").trim();
+}
+
+function asPlainRecord(value: unknown): Json | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Json;
+}
+
+function extractSpawnToolOutcome(
+  event: AfterToolCallEvent,
+): { ok: true; runId: string; childSessionKey: string; mode: string } | { ok: false; error: string } {
+  if (typeof event?.error === "string" && event.error.trim()) {
+    return { ok: false, error: event.error.trim().slice(0, 400) };
+  }
+  const resObj = asPlainRecord(event?.result);
+  let details: Json | null = null;
+  if (resObj) {
+    const inner = asPlainRecord(resObj["details"]);
+    if (inner) {
+      details = inner;
+    } else if ("status" in resObj || "runId" in resObj || "childSessionKey" in resObj || "error" in resObj) {
+      details = resObj;
+    } else if (Array.isArray(resObj["content"])) {
+      for (const item of resObj["content"] as unknown[]) {
+        const rec = asPlainRecord(item);
+        if (rec && rec["type"] === "text" && typeof rec["text"] === "string") {
+          try {
+            const parsed = asPlainRecord(JSON.parse(rec["text"]));
+            if (parsed) {
+              details = parsed;
+              break;
+            }
+          } catch {
+            // ignore non-JSON text blocks
+          }
+        }
+      }
+    }
+  }
+  if (!details) {
+    return { ok: false, error: "sessions_spawn_missing_result" };
+  }
+  const status = typeof details["status"] === "string" ? details["status"].trim().toLowerCase() : "";
+  const runId = typeof details["runId"] === "string" ? details["runId"].trim() : "";
+  const childSessionKey = typeof details["childSessionKey"] === "string" ? details["childSessionKey"].trim() : "";
+  const mode = typeof details["mode"] === "string" ? details["mode"].trim().slice(0, 40) : "";
+  if (status === "accepted" && runId && childSessionKey) {
+    return { ok: true, runId, childSessionKey, mode };
+  }
+  const errMsg =
+    typeof details["error"] === "string" && details["error"].trim()
+      ? details["error"].trim()
+      : status
+        ? `sessions_spawn_${status}`
+        : "sessions_spawn_failed";
+  return { ok: false, error: errMsg.slice(0, 400) };
+}
+
+interface PendingPersonaSpawn {
+  toolCallId: string;
+  parentRunRef: string;
+  requesterSessionKey: string;
+  childAgentId: string;
+  correlationToken: string;
+  spawnLabel: string;
+  at: number;
+}
+
 export function createPlugin(deps: PluginDeps = {}) {
   const doFetch: FetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<FetchLike>);
   const now = deps.now ?? Date.now;
   const env = deps.env ?? process.env;
   // Shared across register(api) calls on this plugin module (OpenClaw may invoke llm_input,
-  // before_tool_call, and tool execute across boot vs pre-warmed runtime registries), keyed by
-  // host plugin id+version plus session/run identity so different versions, sessions, or runs
-  // never cross-contaminate while call-time revocations reach the active hook registry.
+  // before_tool_call, after_tool_call, subagent_spawned/ended, and tool execute across boot vs
+  // pre-warmed runtime registries), keyed by host plugin id+version plus session/run/call identity
+  // so different versions, sessions, runs, or sibling spawns never cross-contaminate.
   const observedLlmTools = new Map<string, ObservedLlmRuntime>();
   // Session/identity Persona classification kept strictly separate from schema-observation TTL
   // (PLUGIN_RUNTIME_TTL_MS) and run-specific lookup so cold llm_input-observed Persona sessions
@@ -669,6 +828,8 @@ export function createPlugin(deps: PluginDeps = {}) {
   const observedPersonaSessions = new Set<string>();
   const observedPersonaAgents = new Set<string>();
   const observedPersonaSessionKeys = new Set<string>();
+  const pendingSpawnsByToken = new Map<string, PendingPersonaSpawn>();
+  const pendingSpawnsByToolCallId = new Map<string, PendingPersonaSpawn>();
   const personaSessions = new Map<
     string,
     {
@@ -868,7 +1029,7 @@ export function createPlugin(deps: PluginDeps = {}) {
         }
       }
 
-      async function post(path: "authorize" | "call", body: Json, timeoutMs: number): Promise<Json> {
+      async function post(path: "authorize" | "call" | "child-announce", body: Json, timeoutMs: number): Promise<Json> {
         if (!config) throw new BrokerRefused(503, "plugin_config_invalid");
         const response = await doFetch(`${config.brokerUrl}/${path}`, {
           method: "POST",
@@ -888,8 +1049,90 @@ export function createPlugin(deps: PluginDeps = {}) {
         return payload;
       }
 
-      // Register llm_input before before_tool_call so legacy single-hook test doubles that capture
-      // the last api.on() callback still receive before_tool_call.
+      function pendingSpawnTokenKey(correlationToken: string): string | null {
+        const cleanToken = correlationToken.trim();
+        if (!cleanToken) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanToken}`;
+      }
+
+      function pendingSpawnToolCallKey(requesterSessionKey: string, toolCallId: string): string | null {
+        const cleanReq = requesterSessionKey.trim().toLowerCase();
+        const cleanTcid = toolCallId.trim();
+        if (!cleanReq || !cleanTcid) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanReq}|${cleanTcid}`;
+      }
+
+      function rememberPendingSpawn(entry: PendingPersonaSpawn): void {
+        const tokKey = pendingSpawnTokenKey(entry.correlationToken);
+        if (tokKey) {
+          pendingSpawnsByToken.delete(tokKey);
+          pendingSpawnsByToken.set(tokKey, entry);
+          while (pendingSpawnsByToken.size > PERSONA_SESSION_CACHE_MAX) {
+            const oldest = pendingSpawnsByToken.keys().next().value;
+            if (oldest === undefined) break;
+            pendingSpawnsByToken.delete(oldest);
+          }
+        }
+        const tcKey = pendingSpawnToolCallKey(entry.requesterSessionKey, entry.toolCallId);
+        if (tcKey) {
+          pendingSpawnsByToolCallId.delete(tcKey);
+          pendingSpawnsByToolCallId.set(tcKey, entry);
+          while (pendingSpawnsByToolCallId.size > PERSONA_SESSION_CACHE_MAX) {
+            const oldest = pendingSpawnsByToolCallId.keys().next().value;
+            if (oldest === undefined) break;
+            pendingSpawnsByToolCallId.delete(oldest);
+          }
+        }
+      }
+
+      function lookupPendingSpawnByToken(
+        correlationToken: string,
+        requesterSessionKey: string,
+        childAgentId: string,
+      ): PendingPersonaSpawn | undefined {
+        const tokKey = pendingSpawnTokenKey(correlationToken);
+        if (!tokKey) return undefined;
+        const entry = pendingSpawnsByToken.get(tokKey);
+        if (!entry) return undefined;
+        if (now() - entry.at > PLUGIN_RUNTIME_TTL_MS) {
+          pendingSpawnsByToken.delete(tokKey);
+          return undefined;
+        }
+        if (entry.requesterSessionKey.toLowerCase() !== requesterSessionKey.trim().toLowerCase()) {
+          return undefined;
+        }
+        if (entry.childAgentId !== childAgentId.trim()) {
+          return undefined;
+        }
+        return entry;
+      }
+
+      function consumePendingSpawnByToolCallId(
+        requesterSessionKey: string,
+        toolCallId: string,
+      ): PendingPersonaSpawn | undefined {
+        const tcKey = pendingSpawnToolCallKey(requesterSessionKey, toolCallId);
+        if (!tcKey) return undefined;
+        const entry = pendingSpawnsByToolCallId.get(tcKey);
+        if (!entry) return undefined;
+        pendingSpawnsByToolCallId.delete(tcKey);
+        const tokKey = pendingSpawnTokenKey(entry.correlationToken);
+        if (tokKey) pendingSpawnsByToken.delete(tokKey);
+        if (now() - entry.at > PLUGIN_RUNTIME_TTL_MS) {
+          return undefined;
+        }
+        return entry;
+      }
+
+      function agentIdFromSessionKey(sessionKey: string): string {
+        const clean = sessionKey.trim();
+        if (!clean.toLowerCase().startsWith("agent:")) return "";
+        const parts = clean.split(":");
+        return parts.length >= 3 ? (parts[1] ?? "").trim() : "";
+      }
+
+      // Register llm_input, after_tool_call, subagent_spawned, and subagent_ended BEFORE before_tool_call
+      // so legacy single-hook test doubles that capture the last api.on() callback still receive before_tool_call.
       api.on(
         "llm_input",
         (event, ctx) => {
@@ -945,6 +1188,203 @@ export function createPlugin(deps: PluginDeps = {}) {
             ...(model ? { model } : {}),
             tools: observedTools,
           });
+        },
+        { priority: 100 },
+      );
+
+      api.on(
+        "after_tool_call",
+        async (event, ctx) => {
+          if (event?.toolName !== "sessions_spawn") {
+            return;
+          }
+          if (!config) {
+            api.logger?.error?.(`${PLUGIN_ID}: after_tool_call(sessions_spawn) ignored, plugin config invalid`);
+            return;
+          }
+          const sessionKey = typeof ctx?.sessionKey === "string" ? ctx.sessionKey.trim() : "";
+          const agentId = typeof ctx?.agentId === "string" ? ctx.agentId.trim() : agentIdFromSessionKey(sessionKey);
+          const toolCallId =
+            typeof event?.toolCallId === "string" && event.toolCallId.trim()
+              ? event.toolCallId.trim()
+              : (typeof ctx?.toolCallId === "string" ? ctx.toolCallId.trim() : "");
+          if (!sessionKey) {
+            return;
+          }
+          const pending = toolCallId ? consumePendingSpawnByToolCallId(sessionKey, toolCallId) : undefined;
+          const cacheKey = sessionCacheKey(agentId, sessionKey);
+          const isKnownPersona = Boolean(
+            pending ||
+              (cacheKey && (personaSessions.has(cacheKey) || observedPersonaSessions.has(cacheKey))),
+          );
+          if (!isKnownPersona) {
+            return;
+          }
+          const rawParams = asPlainRecord(event?.params) ?? {};
+          const rawLabel =
+            typeof rawParams["label"] === "string" && rawParams["label"].trim()
+              ? rawParams["label"].trim().slice(0, 200)
+              : (pending?.spawnLabel ?? "");
+          const labelToken = extractSpawnCorrelationToken(rawLabel);
+          const correlationToken = labelToken || pending?.correlationToken || "";
+          const outcome = extractSpawnToolOutcome(event);
+          if (outcome.ok) {
+            const childAgentId =
+              pending?.childAgentId ||
+              agentIdFromSessionKey(outcome.childSessionKey) ||
+              (typeof rawParams["agentId"] === "string" ? rawParams["agentId"].trim() : "") ||
+              (typeof rawParams["agent_id"] === "string" ? rawParams["agent_id"].trim() : "");
+            if (!childAgentId || (!toolCallId && !correlationToken)) {
+              api.logger?.warn?.(`${PLUGIN_ID}: after_tool_call(sessions_spawn) missing child/correlation identity; ignoring`);
+              return;
+            }
+            const body: Json = {
+              event_type: "subagent_spawned",
+              child_run_id: outcome.runId,
+              child_session_key: outcome.childSessionKey,
+              requester_session_key: sessionKey,
+              child_agent_id: childAgentId,
+              ...(toolCallId ? { spawn_tool_call_id: toolCallId } : {}),
+              ...(correlationToken ? { spawn_correlation_token: correlationToken } : {}),
+              ...(pending?.parentRunRef ? { parent_run_ref: pending.parentRunRef } : {}),
+              ...(outcome.mode ? { mode: outcome.mode } : {}),
+              ...(rawLabel ? { label: rawLabel } : {}),
+            };
+            try {
+              await post("child-announce", body, config.authorizeTimeoutMs);
+              rememberObservedPersona(childAgentId, outcome.childSessionKey);
+            } catch (error) {
+              const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+              api.logger?.warn?.(`${PLUGIN_ID}: after_tool_call(sessions_spawn) correlation refused (${reason}) for tool_call_id=${toolCallId}`);
+            }
+            return;
+          }
+          if (!toolCallId && !correlationToken) {
+            api.logger?.warn?.(`${PLUGIN_ID}: after_tool_call(sessions_spawn) error missing per-call identity; ignoring`);
+            return;
+          }
+          const childAgentId =
+            pending?.childAgentId ||
+            (typeof rawParams["agentId"] === "string" ? rawParams["agentId"].trim() : "") ||
+            (typeof rawParams["agent_id"] === "string" ? rawParams["agent_id"].trim() : "");
+          const failBody: Json = {
+            event_type: "spawn_failed",
+            requester_session_key: sessionKey,
+            ...(childAgentId ? { child_agent_id: childAgentId } : {}),
+            ...(toolCallId ? { spawn_tool_call_id: toolCallId } : {}),
+            ...(correlationToken ? { spawn_correlation_token: correlationToken } : {}),
+            ...(pending?.parentRunRef ? { parent_run_ref: pending.parentRunRef } : {}),
+            ...(rawLabel ? { label: rawLabel } : {}),
+            error: outcome.error,
+          };
+          try {
+            await post("child-announce", failBody, config.authorizeTimeoutMs);
+          } catch (error) {
+            const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+            api.logger?.warn?.(`${PLUGIN_ID}: after_tool_call(sessions_spawn) release refused (${reason}) for tool_call_id=${toolCallId}`);
+          }
+        },
+        { priority: 100 },
+      );
+
+      api.on(
+        "subagent_spawned",
+        async (event, ctx) => {
+          if (!config) {
+            api.logger?.error?.(`${PLUGIN_ID}: subagent_spawned ignored, plugin config invalid`);
+            return;
+          }
+          const runId = typeof event?.runId === "string" && event.runId.trim()
+            ? event.runId.trim()
+            : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
+          const childSessionKey = typeof event?.childSessionKey === "string" && event.childSessionKey.trim()
+            ? event.childSessionKey.trim()
+            : (typeof ctx?.childSessionKey === "string" ? ctx.childSessionKey.trim() : "");
+          const requesterSessionKey = typeof ctx?.requesterSessionKey === "string"
+            ? ctx.requesterSessionKey.trim()
+            : "";
+          const childAgentId = typeof event?.agentId === "string" && event.agentId.trim()
+            ? event.agentId.trim()
+            : agentIdFromSessionKey(childSessionKey);
+          if (!runId || !childSessionKey || !requesterSessionKey || !childAgentId) {
+            api.logger?.warn?.(`${PLUGIN_ID}: subagent_spawned missing required host identity; ignoring`);
+            return;
+          }
+          const mode = typeof event?.mode === "string" && event.mode.trim() ? event.mode.trim().slice(0, 40) : "";
+          const label = typeof event?.label === "string" && event.label.trim() ? event.label.trim().slice(0, 200) : "";
+          // Bind strictly by per-call correlation token echoed in OpenClaw label — NEVER queue order.
+          const correlationToken = extractSpawnCorrelationToken(label);
+          const hint = correlationToken
+            ? lookupPendingSpawnByToken(correlationToken, requesterSessionKey, childAgentId)
+            : undefined;
+          const body: Json = {
+            event_type: "subagent_spawned",
+            child_run_id: runId,
+            child_session_key: childSessionKey,
+            requester_session_key: requesterSessionKey,
+            child_agent_id: childAgentId,
+            ...(hint?.toolCallId ? { spawn_tool_call_id: hint.toolCallId } : {}),
+            ...(correlationToken ? { spawn_correlation_token: correlationToken } : {}),
+            ...(hint?.parentRunRef ? { parent_run_ref: hint.parentRunRef } : {}),
+            ...(mode ? { mode } : {}),
+            ...(label ? { label } : {}),
+          };
+          try {
+            await post("child-announce", body, config.authorizeTimeoutMs);
+            if (correlationToken) {
+              const tokKey = pendingSpawnTokenKey(correlationToken);
+              if (tokKey) pendingSpawnsByToken.delete(tokKey);
+            }
+            rememberObservedPersona(childAgentId, childSessionKey);
+          } catch (error) {
+            const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+            api.logger?.warn?.(`${PLUGIN_ID}: subagent_spawned correlation refused (${reason}) for child_run_id=${runId}`);
+          }
+        },
+        { priority: 100 },
+      );
+
+      api.on(
+        "subagent_ended",
+        async (event, ctx) => {
+          if (!config) {
+            api.logger?.error?.(`${PLUGIN_ID}: subagent_ended ignored, plugin config invalid`);
+            return;
+          }
+          const runId = typeof event?.runId === "string" && event.runId.trim()
+            ? event.runId.trim()
+            : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
+          const childSessionKey = typeof event?.targetSessionKey === "string" && event.targetSessionKey.trim()
+            ? event.targetSessionKey.trim()
+            : (typeof ctx?.childSessionKey === "string" ? ctx.childSessionKey.trim() : "");
+          const requesterSessionKey = typeof ctx?.requesterSessionKey === "string"
+            ? ctx.requesterSessionKey.trim()
+            : "";
+          if (!runId || !childSessionKey || !requesterSessionKey) {
+            api.logger?.warn?.(`${PLUGIN_ID}: subagent_ended missing required host identity; ignoring`);
+            return;
+          }
+          const outcome = typeof event?.outcome === "string" && event.outcome.trim() ? event.outcome.trim().slice(0, 40) : "ok";
+          const reason = typeof event?.reason === "string" && event.reason.trim() ? event.reason.trim().slice(0, 200) : "";
+          const errorText = typeof event?.error === "string" && event.error.trim() ? event.error.trim().slice(0, 400) : "";
+          const endedAt =
+            typeof event?.endedAt === "number" && Number.isFinite(event.endedAt) ? event.endedAt : undefined;
+          const body: Json = {
+            event_type: "subagent_ended",
+            child_run_id: runId,
+            child_session_key: childSessionKey,
+            requester_session_key: requesterSessionKey,
+            outcome,
+            ...(reason ? { reason } : {}),
+            ...(errorText ? { error: errorText } : {}),
+            ...(endedAt !== undefined ? { ended_at: endedAt } : {}),
+          };
+          try {
+            await post("child-announce", body, config.authorizeTimeoutMs);
+          } catch (error) {
+            const failReason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+            api.logger?.warn?.(`${PLUGIN_ID}: subagent_ended announce refused (${failReason}) for child_run_id=${runId}`);
+          }
         },
         { priority: 100 },
       );
@@ -1067,6 +1507,43 @@ export function createPlugin(deps: PluginDeps = {}) {
                 }
                 if (!isNativeGoverned && (revokedSet.has(canonicalTool) || !allowedTools.includes(canonicalTool))) {
                   return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
+                }
+                if (tool === "sessions_spawn") {
+                  const spawnedChildAgent =
+                    typeof result["child_agent_id"] === "string" && result["child_agent_id"].trim()
+                      ? result["child_agent_id"].trim()
+                      : typeof sanitizedParams["agentId"] === "string" && sanitizedParams["agentId"].trim()
+                        ? sanitizedParams["agentId"].trim()
+                        : typeof sanitizedParams["agent_id"] === "string" && sanitizedParams["agent_id"].trim()
+                          ? sanitizedParams["agent_id"].trim()
+                          : "";
+                  const spawnedParentRef =
+                    typeof result["parent_run_ref"] === "string" ? result["parent_run_ref"].trim() : "";
+                  const spawnCorrelationToken =
+                    typeof result["spawn_correlation_token"] === "string"
+                      ? result["spawn_correlation_token"].trim()
+                      : "";
+                  const spawnLabel =
+                    typeof result["spawn_label"] === "string" ? result["spawn_label"].trim() : "";
+                  if (spawnedChildAgent && (toolCallId || spawnCorrelationToken)) {
+                    rememberPendingSpawn({
+                      toolCallId,
+                      parentRunRef: spawnedParentRef,
+                      requesterSessionKey: sessionKey,
+                      childAgentId: spawnedChildAgent,
+                      correlationToken: spawnCorrelationToken,
+                      spawnLabel,
+                      at: now(),
+                    });
+                  }
+                  if (spawnLabel) {
+                    return {
+                      params: {
+                        ...sanitizedParams,
+                        label: spawnLabel,
+                      },
+                    };
+                  }
                 }
                 if (isGovernedMcpTool) {
                   if (!config?.brokerToken) {
