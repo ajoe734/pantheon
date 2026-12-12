@@ -620,6 +620,64 @@ class DependencyContractBatchTests(unittest.TestCase):
         self.assertEqual(self._run(batch)[0], 75)
         self.assertEqual(self._snapshot(), before)
 
+    def test_pending_review_requeue_carries_generation_for_unschedulable_dependency_revision(self):
+        dep = self.state['tasks'][0]
+        dep.update(
+            status='in_progress',
+            review_requeue_intent={
+                'schema_version': ai_status.REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+                'intent_id': 'review-requeue-' + 'b' * 64,
+                'status': 'pending',
+                'task_id': 'DEP',
+                'task_generation': 1,
+                'owner': 'Codex',
+                'reviewer': 'Claude',
+                'reopened_at': '2026-12-12T00:00:00Z',
+                'reopened_by': 'Claude',
+                'reason': 'Resume after the exact review rejection.',
+            },
+        )
+        self._seed()
+
+        code, result = self._run(
+            self._request([('DEP', ['COVERAGE']), ('STRICT', ['READ', 'DEP'])])
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'committed')
+
+        updated = ai_status.get_task(self._snapshot()['state'], 'DEP')
+        self.assertEqual(updated['generation'], 2)
+        self.assertEqual(updated['review_requeue_intent']['status'], 'pending')
+        self.assertEqual(updated['review_requeue_intent']['task_generation'], 2)
+        self.assertEqual(updated['review_requeue_intent']['intent_id'], 'review-requeue-' + 'b' * 64)
+        change = self._snapshot()['state'][ai_status.STATUS_ACTIVITY_OUTBOX_KEY]['events'][-1]['changes'][0]
+        self.assertEqual(change['previous']['review_requeue_task_generation'], 1)
+        self.assertEqual(change['current']['review_requeue_task_generation'], 2)
+
+    def test_pending_review_requeue_with_satisfied_dependencies_remains_busy(self):
+        dep = self.state['tasks'][0]
+        dep.update(
+            status='in_progress',
+            depends_on=['COVERAGE'],
+            review_requeue_intent={
+                'schema_version': ai_status.REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+                'intent_id': 'review-requeue-' + 'c' * 64,
+                'status': 'pending',
+                'task_id': 'DEP',
+                'task_generation': 1,
+                'owner': 'Codex',
+                'reviewer': 'Claude',
+                'reopened_at': '2026-12-12T00:00:00Z',
+                'reopened_by': 'Claude',
+                'reason': 'Must not bypass a runnable task.',
+            },
+        )
+        self._seed()
+
+        before = self._snapshot()
+        self.assertEqual(self._run(self._request([('DEP', ['READ'])]))[0], 75)
+        self.assertEqual(self._snapshot(), before)
+
     def test_stale_second_row_or_protected_field_changes_commit_nothing(self):
         for field, value in [('generation', 2), ('owner', 'Codex2'), ('status', 'blocked'), ('acceptance', ['changed'])]:
             with self.subTest(field=field):
