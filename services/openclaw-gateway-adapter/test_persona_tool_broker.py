@@ -11777,3 +11777,561 @@ def test_r1_p1b_adapter_direct_readback_merges_verified_sidecar_and_fails_closed
         bad = client.get("/api/openclaw-adapter/agents/persona/persona-r1/tool-profile", headers=hdr)
         assert bad.status_code == 503 and "digest_mismatch" in bad.text
         assert "pantheon_tool_grants" not in adapter_main._persona_agent_registry_lookup("persona-r1")
+
+
+def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrictions(tmp_path):
+    """AC1 + AC2: pinned OpenClaw 2026.7.1 id/toolId/catalog targets and args/input payload restrictions."""
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+    )
+    from persona_tool_broker import (
+        BrokerConfig,
+        MARKET_DATA_MCP_SERVER_ID,
+        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+        PERSONA_PRICING_ANALYTICS_TOOL,
+        PERSONA_QUANT_DIAGNOSTICS_TOOL,
+        PERSONA_RESEARCH_BACKTEST_TOOL,
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        PURPOSE_RESEARCH_CHILD,
+        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        RESEARCH_BACKTEST_MCP_SERVER_ID,
+        PersonaToolBroker,
+    )
+
+    pid = "persona-ee7112a829d38b9135ac"
+    child_id = f"{pid}--research-child"
+    granted_tools = [
+        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+        PERSONA_QUANT_DIAGNOSTICS_TOOL,
+        PERSONA_RESEARCH_BACKTEST_TOOL,
+        PERSONA_PRICING_ANALYTICS_TOOL,
+    ]
+    ordinary_profile = copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)
+    ordinary_profile["allow"] = list(ordinary_profile["allow"]) + granted_tools
+    agents = {
+        pid: {
+            "id": pid,
+            "tenant_id": "tenant-dev",
+            "profile_revision": "ptp-hengyue-r3:11223344",
+            "tools": ordinary_profile,
+            "pantheon_tool_grants": {
+                PERSONA_MARKET_DATA_SNAPSHOT_TOOL: {
+                    "governance_decision_id": "dec-md-1",
+                    "server_id": MARKET_DATA_MCP_SERVER_ID,
+                    "tool_version": "1.0.0",
+                    "data_classes": ["market_daily", "tw_price_daily", "official_reference"],
+                },
+                PERSONA_QUANT_DIAGNOSTICS_TOOL: {
+                    "governance_decision_id": "dec-qd-1",
+                    "server_id": QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+                    "tool_version": "1.0.0",
+                    "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "econometrics_diagnostics"],
+                },
+                PERSONA_RESEARCH_BACKTEST_TOOL: {
+                    "governance_decision_id": "dec-bt-1",
+                    "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
+                    "tool_version": "1.0.0",
+                    "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "backtest_research"],
+                },
+                PERSONA_PRICING_ANALYTICS_TOOL: {
+                    "governance_decision_id": "dec-pr-1",
+                    "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+                    "tool_version": "1.0.0",
+                    "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "derivatives_pricing"],
+                },
+            },
+        },
+        child_id: {
+            "id": child_id,
+            "tenant_id": "tenant-dev",
+            "parent_persona_id": pid,
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+        f"consult-mtg-1-{pid}": {
+            "id": f"consult-mtg-1-{pid}",
+            "tools": {"allow": [], "deny": ["*"]},
+        },
+    }
+    owner_state = {
+        "effective_tools": list(ordinary_profile["allow"]),
+        "revoked_tools": [],
+        "kill_switch_active": False,
+        "snapshot_id": "snap-r1-1",
+        "tool_pins": {},
+    }
+
+    def cap_get(persona_id_arg: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None):
+        return {
+            "persona_id": persona_id_arg,
+            "tenant_id": tenant_id,
+            "run_purpose": run_purpose,
+            "status": "allowed",
+            "executable": True,
+            "access_status": "active",
+            "can_mutate_trading_state": False,
+            "can_be_assigned": False,
+            "can_receive_persona_action": False,
+            "snapshot_id": owner_state["snapshot_id"],
+            "profile_revision": "ptp-hengyue-r3:11223344",
+            "effective_tools": list(owner_state["effective_tools"]),
+            "revoked_tools": list(owner_state["revoked_tools"]),
+            "kill_switch_active": owner_state["kill_switch_active"],
+            "tool_pins": dict(owner_state["tool_pins"]),
+            "tool_grants": copy.deepcopy(agents[pid]["pantheon_tool_grants"]),
+        }
+
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="tok-r1-native",
+            state_path=str(tmp_path / "r1_native.sqlite3"),
+            market_data_connector_enabled=True,
+            research_worker_mcp_enabled=True,
+            research_backtest_connector_enabled=True,
+            quantlib_pricing_connector_enabled=True,
+        ),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda *a, **k: {},
+        capability_get=cap_get,
+    )
+    auth = "Bearer tok-r1-native"
+    daily = broker.register_run(pid, PURPOSE_DAILY_CYCLE, "daily-native-1", tenant_id="tenant-dev", snapshot_id="snap-r1-1")
+    panel = broker.register_run(pid, PURPOSE_PANEL_INTERPRETATION, "panel-native-1", tenant_id="tenant-dev")
+    child_run = broker.register_run(
+        child_id,
+        PURPOSE_RESEARCH_CHILD,
+        "child-native-1",
+        tenant_id="tenant-dev",
+        parent_persona_id=pid,
+        parent_run_ref=daily["run_ref"],
+        parent_snapshot_id="snap-r1-1",
+    )
+    daily_sk = f"agent:{pid}:openresponses-user:daily-native-1"
+    panel_sk = f"agent:{pid}:openresponses-user:panel-native-1"
+    child_sk = f"agent:{child_id}:openresponses-user:child-native-1"
+
+    # 1. All valid native OpenClaw 2026.7.1 id/toolId/catalog shapes + legacy shapes succeed.
+    valid_cases = [
+        ({"id": "openclaw:pantheon-persona-tools:persona_memory_recall", "args": {"query": "momentum"}}, "persona_memory_recall"),
+        ({"toolId": "openclaw:pantheon-persona-tools:persona_mental_model_read", "input": {}}, "persona_mental_model_read"),
+        ({"id": "openclaw:pantheon-persona-tools:persona_capability_snapshot", "args": {"limit": 5}}, "persona_capability_snapshot"),
+        ({"id": "openclaw:pantheon-persona-tools:read_action_evidence_segment", "args": {"ticket_id": "rt-1", "artifact_id": "a-1"}}, "read_action_evidence_segment"),
+        ({"id": "openclaw:core:read", "args": {"path": "SOUL.md"}}, "read"),
+        ({"id": "persona_memory_recall", "args": {"query": "bare-id"}}, "persona_memory_recall"),
+        ({"id": f"mcp:bundle-mcp:{MARKET_DATA_MCP_SERVER_ID}__market_data_get_snapshot", "args": {"instruments": ["2330"], "purpose": "check"}}, PERSONA_MARKET_DATA_SNAPSHOT_TOOL),
+        ({"toolId": f"mcp:{MARKET_DATA_MCP_SERVER_ID}:market_data_get_snapshot", "input": {"instruments": ["2330"], "purpose": "check"}}, PERSONA_MARKET_DATA_SNAPSHOT_TOOL),
+        ({"id": f"mcp:bundle-mcp:{RESEARCH_BACKTEST_MCP_SERVER_ID[:30]}__research_run_backtest", "args": {"research_mode": "exploratory", "purpose": "check", "dataset": {"tenant_id": "tenant-dev"}}}, PERSONA_RESEARCH_BACKTEST_TOOL),
+        ({"id": f"mcp:bundle-mcp:{PRICING_ANALYTICS_MCP_SERVER_ID}__pricing_run_analytics", "input": {"purpose": "check"}}, PERSONA_PRICING_ANALYTICS_TOOL),
+        ({"id": f"mcp:bundle-mcp:{QUANT_DIAGNOSTICS_MCP_SERVER_ID[:30]}__quant_research_run_diagnostics", "args": {"worker": "statsmodels", "purpose": "check"}}, PERSONA_QUANT_DIAGNOSTICS_TOOL),
+        # Legacy compatibility preserved
+        ({"name": "persona_capability_snapshot", "arguments": {}}, "persona_capability_snapshot"),
+        ({"tool": "persona_memory_recall", "arguments": {"query": "legacy"}}, "persona_memory_recall"),
+        ({"tool_name": "market_data.get_snapshot", "arguments": {"instruments": ["2330"], "purpose": "legacy"}}, PERSONA_MARKET_DATA_SNAPSHOT_TOOL),
+        ({"capability_id": "backtest.run", "arguments": {"research_mode": "exploratory", "purpose": "legacy", "dataset": {}}}, PERSONA_RESEARCH_BACKTEST_TOOL),
+    ]
+    for params, expected_target in valid_cases:
+        resp = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": "tool_call", "agent_id": pid, "run_id": "run-nat-1", "session_key": daily_sk, "params": params},
+        )
+        assert resp.status_code == 200 and resp.body["allowed"] is True, (params, resp.body)
+        assert resp.body["resolved_tool_target"] == expected_target
+
+    # 2. Malformed, ambiguous, disallowed, and unauthorized namespace collision targets stay refused (403).
+    refused_target_cases = [
+        ({}, "tool_call_target_required"),
+        ({"id": ""}, "tool_call_target_required"),
+        ({"id": "   "}, "tool_call_target_required"),
+        ({"id": 123}, "tool_call_target_required"),
+        ({"toolId": ["read"]}, "tool_call_target_required"),
+        ({"id": "", "name": "persona_memory_recall"}, "tool_call_target_required"),
+        ({"id": "openclaw:core"}, "forbidden_tool_target"),
+        ({"id": "openclaw:core:read:extra"}, "forbidden_tool_target"),
+        ({"id": ":core:read"}, "forbidden_tool_target"),
+        ({"id": "openclaw::read"}, "forbidden_tool_target"),
+        ({"id": "openclaw:core: read"}, "forbidden_tool_target"),
+        ({"id": "openclaw:pantheon-persona-tools:persona_proposal_submit"}, "forbidden_tool_target"),
+        ({"id": "openclaw:core:sessions_spawn"}, "forbidden_tool_target"),
+        ({"id": "openclaw:core:tool_call"}, "forbidden_tool_target"),
+        ({"id": "openclaw:core:exec"}, "forbidden_tool_target"),
+        ({"id": "client:client:persona_memory_recall"}, "unauthorized_tool_namespace"),
+        ({"id": "client:client:read"}, "unauthorized_tool_namespace"),
+        ({"id": "openclaw:evil-plugin:persona_memory_recall"}, "unauthorized_tool_namespace"),
+        ({"id": "openclaw:core:persona_memory_recall"}, "unauthorized_tool_namespace"),
+        ({"id": "openclaw:pantheon-persona-tools:read"}, "unauthorized_tool_namespace"),
+        ({"id": "mcp:bundle-mcp:persona_memory_recall"}, "unauthorized_tool_namespace"),
+        ({"id": "mcp:bundle-mcp:read"}, "unauthorized_tool_namespace"),
+        ({"id": "mcp:evil-server:market_data_get_snapshot"}, "unauthorized_tool_namespace"),
+        ({"id": "mcp:bundle-mcp:evil-server__market_data_get_snapshot"}, "unauthorized_tool_namespace"),
+        ({"id": f"mcp:bundle-mcp:{MARKET_DATA_MCP_SERVER_ID}__research_run_backtest"}, "unauthorized_tool_namespace"),
+        ({"id": f"mcp:{MARKET_DATA_MCP_SERVER_ID}:research_run_backtest"}, "unauthorized_tool_namespace"),
+        ({"id": "openclaw:core:market_data_get_snapshot"}, "unauthorized_tool_namespace"),
+        ({"id": "openclaw:core:read", "name": "persona_memory_recall"}, "ambiguous_tool_call_target"),
+        ({"id": "openclaw:pantheon-persona-tools:persona_memory_recall", "toolId": "openclaw:pantheon-persona-tools:persona_capability_snapshot"}, "ambiguous_tool_call_target"),
+        ({"id": "openclaw:evil:persona_memory_recall", "name": "persona_memory_recall"}, "unauthorized_tool_namespace"),
+    ]
+    for bad_params, expected_reason in refused_target_cases:
+        bad = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": "tool_call", "agent_id": pid, "run_id": "run-nat-1", "session_key": daily_sk, "params": bad_params},
+        )
+        assert bad.status_code == 403 and bad.body["reason"] == expected_reason, (bad_params, bad.body)
+
+    # 3. AC2: Native args/input payload enforces the same forged-owner, mutation, and deferred/stub checks as arguments.
+    payload_refusal_cases = [
+        ({"id": f"mcp:bundle-mcp:{MARKET_DATA_MCP_SERVER_ID}__market_data_get_snapshot", "args": {"instruments": ["2330"], "tenant_id": "tenant-evil"}}, 403, "forged_identity_parameter"),
+        ({"id": f"mcp:bundle-mcp:{MARKET_DATA_MCP_SERVER_ID}__market_data_get_snapshot", "input": {"instruments": ["2330"], "owner_approved": True}}, 403, "forged_identity_parameter"),
+        ({"id": f"mcp:bundle-mcp:{MARKET_DATA_MCP_SERVER_ID}__market_data_get_snapshot", "args": {"instruments": ["2330"], "_meta": {"pantheon.dev/host": {"agent_id": "other"}}}}, 403, "forged_identity_parameter"),
+        ({"id": f"mcp:bundle-mcp:{QUANT_DIAGNOSTICS_MCP_SERVER_ID[:30]}__quant_research_run_diagnostics", "args": {"worker": "qlib", "purpose": "p"}}, 403, "activation_deferred"),
+        ({"id": f"mcp:bundle-mcp:{QUANT_DIAGNOSTICS_MCP_SERVER_ID[:30]}__quant_research_run_diagnostics", "input": {"worker": "stub_statsmodels", "purpose": "p"}}, 403, "stub_worker_forbidden"),
+        ({"id": f"mcp:bundle-mcp:{RESEARCH_BACKTEST_MCP_SERVER_ID[:30]}__research_run_backtest", "args": {"promote_to_live": True, "purpose": "p"}}, 403, "forbidden_capability"),
+        ({"id": f"mcp:bundle-mcp:{RESEARCH_BACKTEST_MCP_SERVER_ID[:30]}__research_run_backtest", "input": {"dataset": {"tenant_id": "tenant-other"}, "purpose": "p"}}, 403, "forged_identity_parameter"),
+        ({"id": f"mcp:bundle-mcp:{RESEARCH_BACKTEST_MCP_SERVER_ID[:30]}__research_run_backtest", "args": {"strategy_params": {"place_order": True}, "purpose": "p"}}, 403, "forbidden_capability"),
+        ({"id": f"mcp:bundle-mcp:{PRICING_ANALYTICS_MCP_SERVER_ID}__pricing_run_analytics", "args": {"worker": "qlib", "purpose": "p"}}, 403, "activation_deferred"),
+        ({"id": "openclaw:pantheon-persona-tools:read_action_evidence_segment", "args": {"ticket_id": "rt-1", "artifact_id": "a-1", "tenant_id": "tenant-other"}}, 403, "forged_identity_parameter"),
+        ({"id": "openclaw:pantheon-persona-tools:persona_memory_recall", "args": {"query": "q", "persona_id": "persona-other"}}, 403, "forged_identity_parameter"),
+        ({"id": "openclaw:pantheon-persona-tools:persona_memory_recall", "args": {"query": "q"}, "input": {"query": "other"}}, 403, "conflicting_tool_call_arguments"),
+        ({"id": "openclaw:pantheon-persona-tools:persona_memory_recall", "args": "not-an-object"}, 422, "invalid_parameters"),
+        ({"id": "openclaw:pantheon-persona-tools:persona_memory_recall", "tenant_id": "tenant-other", "args": {"query": "q"}}, 403, "forged_identity_parameter"),
+    ]
+    for bad_params, expected_status, expected_reason in payload_refusal_cases:
+        bad = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": "tool_call", "agent_id": pid, "run_id": "run-nat-1", "session_key": daily_sk, "params": bad_params},
+        )
+        assert bad.status_code == expected_status and bad.body["reason"] == expected_reason, (bad_params, bad.body)
+
+    # 4. Research child, panel_interpretation, Consultation deny-all, and stale/revoked owner scope stay enforced.
+    assert broker.handle(
+        authorization=auth, authorize_only=True,
+        body={"tool": "tool_call", "agent_id": child_id, "run_id": "run-ch-1", "session_key": child_sk,
+              "params": {"id": "openclaw:pantheon-persona-tools:persona_capability_snapshot", "args": {}}},
+    ).status_code == 200
+    assert broker.handle(
+        authorization=auth, authorize_only=True,
+        body={"tool": "tool_call", "agent_id": child_id, "run_id": "run-ch-1", "session_key": child_sk,
+              "params": {"id": "openclaw:core:read", "args": {"path": "SOUL.md"}}},
+    ).status_code == 403
+    assert broker.handle(
+        authorization=auth, authorize_only=True,
+        body={"tool": "tool_call", "agent_id": pid, "run_id": "run-p-1", "session_key": panel_sk,
+              "params": {"id": "openclaw:pantheon-persona-tools:persona_memory_recall", "args": {"query": "q"}}},
+    ).status_code == 403
+    assert broker.handle(
+        authorization=auth, authorize_only=True,
+        body={"tool": "tool_call", "agent_id": f"consult-mtg-1-{pid}", "run_id": "run-c-1",
+              "session_key": f"agent:consult-mtg-1-{pid}:user:c1",
+              "params": {"id": "openclaw:core:read", "args": {"path": "SOUL.md"}}},
+    ).status_code == 403
+    # Owner revokes market_data_get_snapshot -> native catalog tool_call immediately refuses.
+    owner_state["revoked_tools"] = [PERSONA_MARKET_DATA_SNAPSHOT_TOOL]
+    owner_state["effective_tools"] = [t for t in owner_state["effective_tools"] if t != PERSONA_MARKET_DATA_SNAPSHOT_TOOL]
+    revoked_resp = broker.handle(
+        authorization=auth, authorize_only=True,
+        body={"tool": "tool_call", "agent_id": pid, "run_id": "run-nat-1", "session_key": daily_sk,
+              "params": {"id": f"mcp:bundle-mcp:{MARKET_DATA_MCP_SERVER_ID}__market_data_get_snapshot", "args": {"instruments": ["2330"], "purpose": "check"}}},
+    )
+    assert revoked_resp.status_code == 403 and revoked_resp.body["reason"] == "tool_not_authorized_by_owner"
+    # Stale snapshot mismatch refuses immediately.
+    owner_state["snapshot_id"] = "snap-r1-stale-mismatch"
+    stale_resp = broker.handle(
+        authorization=auth, authorize_only=True,
+        body={"tool": "tool_call", "agent_id": pid, "run_id": "run-nat-1", "session_key": daily_sk,
+              "params": {"id": "openclaw:pantheon-persona-tools:persona_memory_recall", "args": {"query": "q"}}},
+    )
+    assert stale_resp.status_code == 403
+
+
+def test_r1_native_subagent_spawned_and_ended_correlation_once_only_and_fail_closed(tmp_path):
+    """AC3: sessions_spawn -> subagent_spawned -> child execution -> subagent_ended -> once-only recovery & fail-closed checks."""
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+    )
+    from persona_tool_broker import (
+        BrokerConfig,
+        BrokerRefusal,
+        PURPOSE_DAILY_CYCLE,
+        PersonaToolBroker,
+    )
+
+    now_box = [1_765_500_000.0]
+    pid = "persona-ee7112a829d38b9135ac"
+    child_id = f"{pid}--research-child"
+    other_child_id = "persona-other--research-child"
+    cross_tenant_child_id = "persona-beta--research-child"
+    agents = {
+        pid: {
+            "id": pid,
+            "tenant_id": "tenant-dev",
+            "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE),
+        },
+        child_id: {
+            "id": child_id,
+            "tenant_id": "tenant-dev",
+            "parent_persona_id": pid,
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+        other_child_id: {
+            "id": other_child_id,
+            "tenant_id": "tenant-dev",
+            "parent_persona_id": "persona-other",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+        cross_tenant_child_id: {
+            "id": cross_tenant_child_id,
+            "tenant_id": "tenant-beta",
+            "parent_persona_id": pid,
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+    }
+    owner_control = {"kill_switch": False, "snapshot_id": "snap-child-1"}
+
+    def cap_get(persona_id_arg: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None):
+        return {
+            "persona_id": persona_id_arg,
+            "tenant_id": tenant_id,
+            "run_purpose": run_purpose,
+            "status": "allowed",
+            "executable": True,
+            "access_status": "active",
+            "can_mutate_trading_state": False,
+            "can_be_assigned": False,
+            "can_receive_persona_action": False,
+            "snapshot_id": owner_control["snapshot_id"],
+            "effective_tools": list(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]),
+            "revoked_tools": [],
+            "kill_switch_active": owner_control["kill_switch"],
+        }
+
+    state_db = str(tmp_path / "r1_child_corr.sqlite3")
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="tok-child", state_path=state_db, run_ttl_seconds=3600),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda *a, **k: {},
+        capability_get=cap_get,
+        clock=lambda: now_box[0],
+    )
+    auth = "Bearer tok-child"
+    parent_run = broker.register_run(pid, PURPOSE_DAILY_CYCLE, "daily-ch-1", tenant_id="tenant-dev", snapshot_id="snap-child-1")
+    parent_sk = f"agent:{pid}:openresponses-user:daily-ch-1"
+
+    # 1. Authorize native sessions_spawn -> creates 1 pending reservation with narrowed allowedTools + maxCalls=2.
+    sp = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "sessions_spawn",
+            "agent_id": pid,
+            "run_id": "gw-parent-run-1",
+            "session_key": parent_sk,
+            "tool_call_id": "tc-spawn-orig-1",
+            "params": {
+                "agentId": child_id,
+                "caseRef": "case:rt-orig-42",
+                "ticketId": "rt-orig-42",
+                "task": "Verify baseline coverage",
+                "allowedTools": ["persona_capability_snapshot", "tool_call"],
+                "maxCalls": 2,
+                "deadlineSeconds": 120,
+            },
+        },
+    )
+    assert sp.status_code == 200 and sp.body["allowed"] is True
+    assert sp.body["parent_run_ref"] == parent_run["run_ref"]
+    assert sp.body["child_run_id"] == "tc-spawn-orig-1"
+    assert broker._active_child_count(parent_run["run_ref"]) == 1
+
+    # 2. Unrelated / forged subagent_spawned events fail closed BEFORE real correlation.
+    for bad_kwargs, expected_reason in (
+        (
+            dict(child_run_id="real-run-bad-1", child_session_key=f"agent:{child_id}:subagent:u1",
+                 requester_session_key=f"agent:{pid}:openresponses-user:wrong-session", child_agent_id=child_id),
+            "child_delegation_not_found",
+        ),
+        (
+            dict(child_run_id="real-run-bad-2", child_session_key=f"agent:{other_child_id}:subagent:u2",
+                 requester_session_key=parent_sk, child_agent_id=child_id),
+            "child_identity_mismatch",
+        ),
+        (
+            dict(child_run_id="real-run-bad-3", child_session_key=parent_sk,
+                 requester_session_key=parent_sk, child_agent_id=child_id),
+            "child_identity_mismatch",
+        ),
+        (
+            dict(child_run_id="real-run-bad-4", child_session_key=f"agent:{cross_tenant_child_id}:subagent:u4",
+                 requester_session_key=parent_sk, child_agent_id=cross_tenant_child_id),
+            "child_delegation_not_found",
+        ),
+    ):
+        with pytest.raises(BrokerRefusal) as exc_info:
+            broker.correlate_native_child_spawn(**bad_kwargs)
+        assert exc_info.value.reason == expected_reason
+
+    # 3. Real OpenClaw subagent_spawned binds real runId/childSessionKey/requesterSessionKey in place (no duplicate row!).
+    real_child_run_id = "subrun-uuid-real-001"
+    real_child_sk = f"agent:{child_id}:subagent:uuid-real-001"
+    corr = broker.correlate_native_child_spawn(
+        child_run_id=real_child_run_id,
+        child_session_key=real_child_sk,
+        requester_session_key=parent_sk,
+        child_agent_id=child_id,
+        spawn_tool_call_id="tc-spawn-orig-1",
+        mode="run",
+        label="baseline-slice",
+    )
+    assert corr["status"] == "correlated" and corr["duplicate"] is False
+    assert corr["child_run_id"] == real_child_run_id
+    assert corr["child_session_key"] == real_child_sk
+    assert corr["requester_session_key"] == parent_sk
+    assert corr["reservation_id"] == "tc-spawn-orig-1"
+    assert corr["case_ref"] == "case:rt-orig-42" and corr["ticket_id"] == "rt-orig-42"
+    assert broker._active_child_count(parent_run["run_ref"]) == 1  # in-place correlation does NOT double count!
+
+    # Replay of exact same subagent_spawned is idempotent; conflicting reuse fails closed (409).
+    corr_dup = broker.correlate_native_child_spawn(
+        child_run_id=real_child_run_id,
+        child_session_key=real_child_sk,
+        requester_session_key=parent_sk,
+        child_agent_id=child_id,
+        spawn_tool_call_id="tc-spawn-orig-1",
+    )
+    assert corr_dup["status"] == "already_correlated" and corr_dup["duplicate"] is True
+    with pytest.raises(BrokerRefusal) as conf_exc:
+        broker.correlate_native_child_spawn(
+            child_run_id=real_child_run_id,
+            child_session_key=f"agent:{child_id}:subagent:hijack",
+            requester_session_key=parent_sk,
+            child_agent_id=child_id,
+        )
+    assert conf_exc.value.status_code == 409 and conf_exc.value.reason == "child_delegation_conflict"
+
+    # 4. Child executes inside its correlated research_child run: allowed tool passes, tool outside intersection refused, nested spawn refused.
+    ch_ok = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "tool_call", "agent_id": child_id, "run_id": real_child_run_id, "session_key": real_child_sk,
+              "params": {"id": "openclaw:pantheon-persona-tools:persona_capability_snapshot", "args": {}}},
+    )
+    assert ch_ok.status_code == 200 and ch_ok.body["allowed"] is True
+    # tool_search was excluded by parent's narrowed allowedTools=["persona_capability_snapshot", "tool_call"]!
+    ch_outside = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "tool_search", "agent_id": child_id, "run_id": real_child_run_id, "session_key": real_child_sk,
+              "params": {"query": "anything"}},
+    )
+    assert ch_outside.status_code == 403 and ch_outside.body["reason"] == "child_tool_outside_intersection"
+    ch_nested_spawn = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "sessions_spawn", "agent_id": child_id, "run_id": real_child_run_id, "session_key": real_child_sk,
+              "params": {"agentId": child_id}},
+    )
+    assert ch_nested_spawn.status_code == 403
+
+    # 5. Forged / unrelated subagent_ended events fail closed and cannot attach to or close unrelated work.
+    for bad_end, expected_reason in (
+        (dict(child_run_id="unknown-run", child_session_key=real_child_sk, requester_session_key=parent_sk), "child_delegation_not_found"),
+        (dict(child_run_id=real_child_run_id, child_session_key=f"agent:{child_id}:subagent:wrong", requester_session_key=parent_sk), "child_identity_mismatch"),
+        (dict(child_run_id=real_child_run_id, child_session_key=real_child_sk, requester_session_key=f"agent:{pid}:openresponses-user:other"), "child_identity_mismatch"),
+        (dict(child_run_id=real_child_run_id, child_session_key=real_child_sk, requester_session_key=parent_sk, case_ref="case:unrelated-99"), "child_case_mismatch"),
+        (dict(child_run_id=real_child_run_id, child_session_key=real_child_sk, requester_session_key=parent_sk, ticket_id="rt-unrelated-99"), "child_case_mismatch"),
+    ):
+        with pytest.raises(BrokerRefusal) as end_exc:
+            broker.correlate_native_child_end(**bad_end)
+        assert end_exc.value.reason == expected_reason
+
+    # 6. Real subagent_ended attaches once to original delegation, marks untrusted output, and frees concurrency slot.
+    end_res = broker.correlate_native_child_end(
+        child_run_id=real_child_run_id,
+        child_session_key=real_child_sk,
+        requester_session_key=parent_sk,
+        outcome="ok",
+        reason="subagent-complete",
+        ended_at=1765500100.0,
+    )
+    assert end_res["status"] == "recorded" and end_res["adopted"] is True and end_res["duplicate"] is False
+    assert end_res["case_ref"] == "case:rt-orig-42" and end_res["ticket_id"] == "rt-orig-42"
+    assert end_res["untrusted_child_output"] is True and end_res["can_close_research_work"] is False
+    assert broker._active_child_count(parent_run["run_ref"]) == 0
+
+    # Replay of exact same subagent_ended is deduplicated once-only; conflicting outcome fails closed (409).
+    end_dup = broker.correlate_native_child_end(
+        child_run_id=real_child_run_id,
+        child_session_key=real_child_sk,
+        requester_session_key=parent_sk,
+        outcome="ok",
+        reason="subagent-complete",
+    )
+    assert end_dup["status"] == "duplicate_ignored" and end_dup["duplicate"] is True and end_dup["adopted"] is False
+    with pytest.raises(BrokerRefusal) as end_conf:
+        broker.correlate_native_child_end(
+            child_run_id=real_child_run_id,
+            child_session_key=real_child_sk,
+            requester_session_key=parent_sk,
+            outcome="error",
+            reason="subagent-error",
+        )
+    assert end_conf.value.status_code == 409 and end_conf.value.reason == "child_announce_conflict"
+
+    # Parent readback via recover_case_delegations + collect_measurement_receipts sees exact 1 delegation + 1 return.
+    recovered = broker.recover_case_delegations(tenant_id="tenant-dev", persona_id=pid, case_ref="case:rt-orig-42")
+    assert recovered["pending"] == []
+    assert len(recovered["completed_once"]) == 1
+    entry = recovered["completed_once"][0]
+    assert entry["child_run_id"] == real_child_run_id
+    assert entry["child_session_key"] == real_child_sk
+    assert entry["ticket_id"] == "rt-orig-42"
+    assert entry["announce"]["untrusted_child_output"] is True
+    assert entry["announce"]["can_close_research_work"] is False
+    # Cross-tenant recovery returns empty.
+    other_tenant_rec = broker.recover_case_delegations(tenant_id="tenant-beta", persona_id=pid, case_ref="case:rt-orig-42")
+    assert other_tenant_rec["completed_once"] == [] and other_tenant_rec["pending"] == []
+    # Measurement receipts reflect real correlated child_run_id.
+    receipts = broker.extract_receipt_measurements(
+        parent_run["run_ref"], tenant_id="tenant-dev", persona_id=pid, include_child_receipts=True
+    )
+    child_receipts = [r for r in receipts if r["source_kind"] == "child_announce_receipt"]
+    assert len(child_receipts) == 1 and child_receipts[0]["attempt_id"] == real_child_run_id and child_receipts[0]["outcome"] == "success"
+
+    # 7. Kill-switch / revocation after spawn quarantines subagent_ended (never delivered to completed_once).
+    sp2 = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "sessions_spawn",
+            "agent_id": pid,
+            "run_id": "gw-parent-run-1",
+            "session_key": parent_sk,
+            "tool_call_id": "tc-spawn-orig-2",
+            "params": {"agentId": child_id, "caseRef": "case:rt-quar-99", "ticketId": "rt-quar-99"},
+        },
+    )
+    assert sp2.status_code == 200
+    real_child_run_2 = "subrun-uuid-real-002"
+    real_child_sk_2 = f"agent:{child_id}:subagent:uuid-real-002"
+    broker.correlate_native_child_spawn(
+        child_run_id=real_child_run_2,
+        child_session_key=real_child_sk_2,
+        requester_session_key=parent_sk,
+        child_agent_id=child_id,
+    )
+    owner_control["kill_switch"] = True
+    quar_end = broker.correlate_native_child_end(
+        child_run_id=real_child_run_2,
+        child_session_key=real_child_sk_2,
+        requester_session_key=parent_sk,
+        outcome="ok",
+    )
+    assert quar_end["status"] == "revoked_quarantined" and quar_end["adopted"] is False and quar_end["deliverable_to_persona"] is False
+    rec_q = broker.recover_case_delegations(tenant_id="tenant-dev", persona_id=pid, case_ref="case:rt-quar-99")
+    assert rec_q["completed_once"] == [] and rec_q["pending"] == [] and len(rec_q["quarantined"]) == 1
+    assert rec_q["quarantined"][0]["deliverable_to_persona"] is False

@@ -66,10 +66,19 @@ function harness(opts: {
   const instance = createPlugin({ fetchImpl: fetchImpl as any, env: {}, ...(opts.now ? { now: opts.now } : {}) });
   let hook: Handler | undefined;
   let llmInputHook: Handler | undefined;
+  let subagentSpawnedHook: Handler | undefined;
+  let subagentEndedHook: Handler | undefined;
   let factory: ((ctx: any) => any) | undefined;
   let toolOptions: any;
   const registerOn = (
-    target: { hook?: Handler; llmInputHook?: Handler; factory?: (ctx: any) => any; options?: any },
+    target: {
+      hook?: Handler;
+      llmInputHook?: Handler;
+      subagentSpawnedHook?: Handler;
+      subagentEndedHook?: Handler;
+      factory?: (ctx: any) => any;
+      options?: any;
+    },
     override?: { apiId?: string; apiVersion?: string },
   ) =>
     instance.register({
@@ -87,27 +96,48 @@ function harness(opts: {
       on(name: string, handler: Handler) {
         if (name === "llm_input") {
           target.llmInputHook = handler;
+        } else if (name === "subagent_spawned") {
+          target.subagentSpawnedHook = handler;
+        } else if (name === "subagent_ended") {
+          target.subagentEndedHook = handler;
         } else {
           target.hook = handler;
         }
       },
     } as any);
-  const first: { hook?: Handler; llmInputHook?: Handler; factory?: (ctx: any) => any; options?: any } = {};
+  const first: {
+    hook?: Handler;
+    llmInputHook?: Handler;
+    subagentSpawnedHook?: Handler;
+    subagentEndedHook?: Handler;
+    factory?: (ctx: any) => any;
+    options?: any;
+  } = {};
   registerOn(first);
   hook = first.hook;
   llmInputHook = first.llmInputHook;
+  subagentSpawnedHook = first.subagentSpawnedHook;
+  subagentEndedHook = first.subagentEndedHook;
   factory = first.factory;
   toolOptions = first.options;
   return {
     calls,
     hook: hook!,
     llmInputHook: llmInputHook!,
+    subagentSpawnedHook: subagentSpawnedHook!,
+    subagentEndedHook: subagentEndedHook!,
     factory: factory!,
     toolOptions,
     registerAgain: (override?: { apiId?: string; apiVersion?: string }) => {
       const t: any = {};
       registerOn(t, override);
-      return t as { hook: Handler; llmInputHook: Handler; factory: (ctx: any) => any };
+      return t as {
+        hook: Handler;
+        llmInputHook: Handler;
+        subagentSpawnedHook: Handler;
+        subagentEndedHook: Handler;
+        factory: (ctx: any) => any;
+      };
     },
   };
 }
@@ -2623,4 +2653,274 @@ test("R1: before_tool_call strips model _meta and injects HMAC-SHA256 host bindi
     assert.equal((badRa?.result as any).structuredContent.reason, "invalid_host_signature");
   }
   assert.equal(raPosted.length, 1);
+});
+
+test("R1-20261212: native tool_call id/toolId/args/input refusals stay scoped and 30-char MCP prefixes normalize", async () => {
+  const { calls, hook, llmInputHook } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.0.3",
+    respond: (call) => {
+      const tool = String(call.body.tool ?? "");
+      const params = (call.body.params ?? {}) as Record<string, unknown>;
+      if (tool === "tool_call") {
+        const rawId = String(params["id"] ?? params["toolId"] ?? params["name"] ?? "");
+        if (rawId === "openclaw:evil:persona_memory_recall") {
+          return { status: 403, body: { error: "refused", reason: "unauthorized_tool_namespace" } };
+        }
+        if ("id" in params && "name" in params && params["id"] !== params["name"]) {
+          return { status: 403, body: { error: "refused", reason: "ambiguous_tool_call_target" } };
+        }
+        if ("args" in params && "input" in params) {
+          return { status: 403, body: { error: "refused", reason: "conflicting_tool_call_arguments" } };
+        }
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha",
+            purpose: "daily_cycle",
+            allowed_tools: [...PANTHEON_TOOLS, "research_run_backtest", "quant_research_run_diagnostics"],
+            allowed_native_tools: ["tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield"],
+            allow_native_read: true,
+          },
+        };
+      }
+      if (tool === "research_run_backtest" || tool === "quant_research_run_diagnostics") {
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha",
+            purpose: "daily_cycle",
+            allowed_tools: [...PANTHEON_TOOLS, "research_run_backtest", "quant_research_run_diagnostics"],
+            allowed_native_tools: ["tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield"],
+            allow_native_read: true,
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          persona_id: "persona-alpha",
+          purpose: "daily_cycle",
+          allowed_tools: [...PANTHEON_TOOLS, "research_run_backtest", "quant_research_run_diagnostics"],
+          allowed_native_tools: ["tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+
+  await llmInputHook(
+    {
+      runId: HOOK_CTX.runId,
+      tools: [{ name: TOOL_RECALL, description: "Recall", parameters: TOOL_SPECS[0]!.parameters }],
+    },
+    HOOK_CTX,
+  );
+
+  // 1. Valid native catalog tool_call succeeds and preserves params.id + params.args.
+  assert.equal(
+    await hook(
+      {
+        toolName: "tool_call",
+        params: { id: "openclaw:pantheon-persona-tools:persona_memory_recall", args: { query: "tw" } },
+        toolCallId: "tc-native-1",
+      },
+      HOOK_CTX,
+    ),
+    undefined,
+  );
+  assert.equal(calls[0]?.body.tool, "tool_call");
+  assert.equal(calls[0]?.body.params.id, "openclaw:pantheon-persona-tools:persona_memory_recall");
+  assert.deepEqual(calls[0]?.body.params.args, { query: "tw" });
+
+  // 2. Single-tool refusals (unauthorized namespace, ambiguous target, conflicting args/input) block
+  //    the bad call WITHOUT poisoning the warm persona session.
+  for (const [badParams, expectedReason] of [
+    [{ id: "openclaw:evil:persona_memory_recall", args: {} }, /unauthorized_tool_namespace/],
+    [{ id: "openclaw:core:read", name: "persona_memory_recall" }, /ambiguous_tool_call_target/],
+    [{ id: "openclaw:core:read", args: { path: "SOUL.md" }, input: { path: "OTHER.md" } }, /conflicting_tool_call_arguments/],
+  ] as const) {
+    const refused = await hook({ toolName: "tool_call", params: badParams, toolCallId: "tc-bad" }, HOOK_CTX);
+    assert.equal(refused?.block, true);
+    assert.match(refused?.blockReason ?? "", expectedReason);
+  }
+  // Session remains healthy for subsequent valid tool_call and native read.
+  assert.equal(
+    await hook(
+      { toolName: "tool_call", params: { toolId: "openclaw:core:read", input: { path: "SOUL.md" } }, toolCallId: "tc-native-2" },
+      HOOK_CTX,
+    ),
+    undefined,
+  );
+  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-read-ok" }, HOOK_CTX), undefined);
+
+  // 3. OpenClaw 2026.7.1 30-char truncated MCP prefixes normalize cleanly and inject signed _meta.
+  const btOut = await hook(
+    { toolName: "pantheon-research-authority-mc__research_run_backtest", params: { purpose: "p" }, toolCallId: "tc-bt-30" },
+    HOOK_CTX,
+  );
+  assert.ok(btOut?.params?._meta);
+  assert.equal(calls.at(-1)?.body.tool, "research_run_backtest");
+  const qdOut = await hook(
+    { toolName: "pantheon-research-worker-gatew__quant_research_run_diagnostics", params: { purpose: "p" }, toolCallId: "tc-qd-30" },
+    HOOK_CTX,
+  );
+  assert.ok(qdOut?.params?._meta);
+  assert.equal(calls.at(-1)?.body.tool, "quant_research_run_diagnostics");
+});
+
+test("R1-20261212: subagent_spawned and subagent_ended hooks post authenticated correlation to /child-announce and fail closed on missing identity or refusals", async () => {
+  const { calls, hook, llmInputHook, subagentSpawnedHook, subagentEndedHook, registerAgain } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.0.3",
+    respond: (call) => {
+      if (call.url.endsWith("/authorize") && call.body.tool === "sessions_spawn") {
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha",
+            purpose: "daily_cycle",
+            parent_run_ref: "ptr-parent-1",
+            child_run_id: call.body.tool_call_id,
+            child_agent_id: "persona-alpha--research-child",
+            case_ref: "case:rt-101",
+            allowed_tools: [...PANTHEON_TOOLS],
+            allowed_native_tools: ["tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield"],
+            allow_native_read: true,
+          },
+        };
+      }
+      if (call.url.endsWith("/child-announce")) {
+        if (call.body.requester_session_key === "agent:main:user:unrelated") {
+          return { status: 404, body: { error: "refused", reason: "child_delegation_not_found" } };
+        }
+        return { status: 200, body: { status: "ok" } };
+      }
+      if (call.url.endsWith("/authorize") && call.body.agent_id === "persona-alpha--research-child") {
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha--research-child",
+            purpose: "research_child",
+            allowed_tools: [TOOL_CAPABILITY_SNAPSHOT],
+            allowed_native_tools: ["tool_search", "tool_describe", "tool_call"],
+            allow_native_read: false,
+          },
+        };
+      }
+      return { status: 403, body: { error: "refused", reason: "tool_outside_profile" } };
+    },
+  });
+
+  const parentCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:daily-child-1",
+    runId: "gw-run-parent-1",
+  };
+  await llmInputHook(
+    { runId: parentCtx.runId, tools: [{ name: TOOL_RECALL, description: "Recall", parameters: TOOL_SPECS[0]!.parameters }] },
+    parentCtx,
+  );
+
+  // 1. Authorize sessions_spawn via before_tool_call -> plugin caches pending spawn hint.
+  assert.equal(
+    await hook(
+      {
+        toolName: "sessions_spawn",
+        params: { agentId: "persona-alpha--research-child", task: "Check baseline", caseRef: "case:rt-101" },
+        toolCallId: "tc-spawn-1",
+      },
+      parentCtx,
+    ),
+    undefined,
+  );
+
+  // 2. OpenClaw emits subagent_spawned with real runId/childSessionKey/requesterSessionKey (even on a second register() instance).
+  const second = registerAgain({ apiId: PLUGIN_ID, apiVersion: "1.0.3" });
+  const childSessionKey = "agent:persona-alpha--research-child:subagent:uuid-real-1";
+  await second.subagentSpawnedHook(
+    {
+      runId: "child-real-run-1",
+      childSessionKey,
+      agentId: "persona-alpha--research-child",
+      label: "baseline-check",
+      mode: "run",
+    },
+    {
+      runId: "child-real-run-1",
+      childSessionKey,
+      requesterSessionKey: parentCtx.sessionKey,
+    },
+  );
+  const spawnPost = calls.find((c) => c.url.endsWith("/child-announce") && c.body.event_type === "subagent_spawned");
+  assert.ok(spawnPost, "expected subagent_spawned POST to /child-announce");
+  assert.equal(spawnPost!.headers["Authorization"], "Bearer secret-1");
+  assert.deepEqual(spawnPost!.body, {
+    event_type: "subagent_spawned",
+    child_run_id: "child-real-run-1",
+    child_session_key: childSessionKey,
+    requester_session_key: parentCtx.sessionKey,
+    child_agent_id: "persona-alpha--research-child",
+    spawn_tool_call_id: "tc-spawn-1",
+    parent_run_ref: "ptr-parent-1",
+    mode: "run",
+    label: "baseline-check",
+  });
+
+  // Child session is immediately observed as a persona session even before llm_input, so native read is blocked.
+  const childReadBlocked = await hook(
+    { toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-ch-rd" },
+    { agentId: "persona-alpha--research-child", sessionKey: childSessionKey, runId: "child-real-run-1" },
+  );
+  assert.equal(childReadBlocked?.block, true);
+
+  // 3. OpenClaw emits subagent_ended -> plugin forwards authenticated event_type=subagent_ended to /child-announce.
+  await subagentEndedHook(
+    {
+      targetSessionKey: childSessionKey,
+      targetKind: "subagent",
+      reason: "subagent-complete",
+      runId: "child-real-run-1",
+      endedAt: 1733965200000,
+      outcome: "ok",
+    },
+    {
+      runId: "child-real-run-1",
+      childSessionKey,
+      requesterSessionKey: parentCtx.sessionKey,
+    },
+  );
+  const endPost = calls.find((c) => c.url.endsWith("/child-announce") && c.body.event_type === "subagent_ended");
+  assert.ok(endPost, "expected subagent_ended POST to /child-announce");
+  assert.equal(endPost!.headers["Authorization"], "Bearer secret-1");
+  assert.deepEqual(endPost!.body, {
+    event_type: "subagent_ended",
+    child_run_id: "child-real-run-1",
+    child_session_key: childSessionKey,
+    requester_session_key: parentCtx.sessionKey,
+    outcome: "ok",
+    reason: "subagent-complete",
+    ended_at: 1733965200000,
+  });
+
+  // 4. Missing identity in subagent_spawned / subagent_ended fails closed with 0 broker calls.
+  const beforeMissing = calls.length;
+  await subagentSpawnedHook({ runId: "r-missing", agentId: "persona-alpha--research-child" }, {});
+  await subagentEndedHook({ runId: "r-missing", outcome: "ok" }, {});
+  assert.equal(calls.length, beforeMissing);
+
+  // 5. Unrelated / refused subagent_spawned does not throw and does not poison unrelated non-persona sessions.
+  await subagentSpawnedHook(
+    { runId: "main-child-1", childSessionKey: "agent:main:subagent:1", agentId: "main" },
+    { runId: "main-child-1", childSessionKey: "agent:main:subagent:1", requesterSessionKey: "agent:main:user:unrelated" },
+  );
+  assert.equal(
+    await hook({ toolName: "exec", params: {} }, { agentId: "main", sessionKey: "agent:main:user:unrelated", runId: "r-m" }),
+    undefined,
+  );
 });
