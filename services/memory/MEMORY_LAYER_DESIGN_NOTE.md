@@ -125,7 +125,15 @@ Write-back is the process by which platform lifecycle events cause new memory en
 `learning-feedback-bridge` polls the Evolution and Postmortem owner APIs every
 30 seconds. Evolution reads carry the existing service bearer and tenant header.
 Only terminal executed decisions with an outcome and published postmortems are
-written. Source or attribution failures are reported, never replaced with invented
+written. When a published postmortem (or decision) carries a
+`persona_capital_binding_id`, the bridge resolves the real Persona owner through
+the existing Capital binding owner route (`GET /api/bindings/{binding_id}`)
+using the existing read-only Capital reader credential
+(`PANTHEON_CAPITAL_AUTH_TOKEN` / `_FILE`, `DEPLOYMENT_CAPITAL_SERVICE_TOKEN` /
+`_FILE`, or `AUTO_CONSUMER_CAPITAL_TOKEN` / `_FILE`) and tenant header; it never
+derives a persona ID by stripping `pcb-` and fails closed on missing credentials,
+lookup failures, or mismatched binding, tenant, capital pool, or claimed persona.
+Source or attribution failures are reported, never replaced with invented
 events. Local-file fallback is available only when explicitly supplied by a caller;
 the deployed worker reads owner APIs and does not sync OpenClaw workspaces.
 

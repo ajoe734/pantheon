@@ -1,12 +1,108 @@
 {
   "task_id": "MEMORY-WRITEBACK-WIRING-20261112",
-  "owner": "Codex",
-  "reviewer": "Claude",
-  "recorded_at": "2026-11-12",
-  "source_status": "implemented_pending_independent_review",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "recorded_at": "2026-12-12",
+  "source_status": "residual_implemented_pending_independent_review",
   "hosted_status": "external_wait",
-  "integration_base": "7b685a15d4804942c06279c6de4f22c4df1e3161",
+  "integration_base": "8795433fd",
   "review_decision": "pending_assigned_reviewer",
+  "prior_pr_7262_functional_receipt": {
+    "owner": "Codex",
+    "reviewer": "Claude",
+    "recorded_at": "2026-11-12",
+    "pr": "https://github.com/ajoe734/pantheon/pull/7262",
+    "head_sha": "7eef88170527a97aeb23217291e8f8ecfb246317",
+    "merge_commit": "caec3f40727c6bf7dd73c710625deff81b5fd4eb",
+    "integration_base": "7b685a15d4804942c06279c6de4f22c4df1e3161",
+    "review_url": "https://github.com/ajoe734/pantheon/pull/7262#pullrequestreview-5880432691",
+    "source_functional_record": "Preserved unchanged from canonical task completion_tracks.functional."
+  },
+  "residual_20261212_postmortem_binding_owner": {
+    "scope": "Published postmortem learning_feedback_bridge must resolve the real Persona owner of persona_capital_binding_id via Capital GET /api/bindings/{binding_id}, never derive a persona ID by stripping pcb-.",
+    "offline_source_evidence": {
+      "path": "/tmp/pantheon-memory-owner-readback-c0lcugr0/offline-comparison.json",
+      "sha256": "ce86b8db5c5b6a509c67450b6cd5f52340a4a0df56c0847ca216fba2bede82e0",
+      "source_event_id": "pm-inc-drift-81c0a1940304",
+      "binding_id": "pcb-persona-paper-a81b4fd15944698341aa",
+      "runtime_id": "rt-3b65a843",
+      "previous_misattributed_sponsor": "persona-paper-a81b4fd15944698341aa",
+      "real_owner_persona_id": "persona-ee7112a829d38b9135ac",
+      "tenant_id": "tenant-dev"
+    },
+    "changes": [
+      "Removed parse_persona_id_from_pcb from services/persona/learning_feedback_bridge.py; added fail-closed resolve_persona_owner_for_binding calling Capital GET /api/bindings/{binding_id} with verified binding_id, tenant_id, capital_pool_id, and claimed persona_id checks.",
+      "Wired existing read-only dev-paper-capital-reader-tokens volume (/run/pantheon-capital-read/DEPLOYMENT_CAPITAL_SERVICE_TOKEN) and CAPITAL_API_URL=http://capital:8092 to learning-feedback-bridge in docker-compose.yml with zero new credentials, issuers, volumes, writers, or jobs; retained 30s cadence and caps.",
+      "Documented the binding owner resolution contract in services/memory/MEMORY_LAYER_DESIGN_NOTE.md.",
+      "Added integration regressions in services/research/tests/test_memory_writeback_wiring.py (driving real learning_feedback_bridge, real Capital strict-JWT route, real Memory learn-feedback/retrieve, and real Governance authz with only urllib.request.urlopen faked) and updated services/postmortems/test_main_routes.py."
+    ],
+    "validation": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+        "exit_status": 0,
+        "result": "91 passed, 17 warnings in 16.32s"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py services/persona/test_pool_autonomy_cycle.py -k \"not slow\"",
+        "exit_status": 0,
+        "result": "345 passed, 10 skipped, 3 deselected, 97 warnings, 2 subtests passed in 72.07s",
+        "skip_reason": "External Hindsight container/URL and PostgreSQL usefulness DSN not set in worker host"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/postmortems",
+        "exit_status": 0,
+        "result": "67 passed, 7 warnings in 18.03s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/research/tests/test_research_orchestrator_http_service.py",
+        "exit_status": 0,
+        "result": "43 passed, 543 warnings in 30.33s"
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings scripts/test_paper_runtime_topology_contract.py scripts/test_dev_paper_principal_renewal.py scripts/test_issue_dev_paper_principals.py scripts/test_persona_cycle_owner_ports_compose_contract.py",
+        "exit_status": 0,
+        "result": "172 passed, 1 warning in 113.66s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings scripts/test_dev_release_artifacts.py -k \"learning_feedback or capital or compose or steady\"",
+        "exit_status": 0,
+        "result": "18 passed, 204 deselected in 73.56s"
+      },
+      {
+        "command": "docker compose --profile root config -q",
+        "exit_status": 0,
+        "result": "passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py",
+        "exit_status": 0,
+        "result": "passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_status": 0,
+        "result": "test inventory ok; test wall-clock check: ok"
+      },
+      {
+        "command": "git diff --check && git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status",
+        "exit_status": 0,
+        "result": "passed"
+      }
+    ],
+    "residual_findings": [
+      {
+        "register_class": "RC2 WP2.3",
+        "area": "tests/e2e/test_evoloop_011_learning_feedback.py",
+        "detail": "Outside task artifact contract and already listed in docs/operations/ci-test-inventory.json under domain:persona-e2e; imports removed parse_persona_id_from_pcb and expects pcb- prefix stripping without a Capital binding owner. Owning domain should update it to use a Capital binding owner when removing that inventory entry."
+      },
+      {
+        "register_class": "RC2 WP2.3",
+        "area": "services/control-plane/bff/tests/test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
+        "detail": "Outside task artifact contract and already listed in docs/operations/ci-test-inventory.json; calls run_learning_feedback_bridge without a Capital binding owner or live Evolution API. Owning domain should wire a Capital owner fixture when removing that inventory entry."
+      }
+    ],
+    "hosted_status_note": "Hosted track remains external_wait because Dev GCP billing is disabled and DNS returns SERVFAIL as separately verified by the release owner on 2026-12-12. No deploy, business POST, historical hosted Memory mutation, or remote quota reset was executed."
+  },
   "review_admission": {
     "pr": "https://github.com/ajoe734/pantheon/pull/7262",
     "result": "ready_for_fresh_exact_head_handoff",
