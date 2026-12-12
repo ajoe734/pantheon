@@ -5,9 +5,11 @@ credential. The runner owns lease verification and must keep that channel open
 and pulsing for the complete SSH command. Parent PID checks alone are not proof
 of containment. No GitHub token, lease acquisition or FE switching lives here.
 
-Compose secrets come only from the caller's approved process environment. This
-driver filters only the runtime path/actor, historical auth booleans and baked
-GIT_SHA from Config.Env. Historical auth flags are restored only from the seal;
+Compose secrets come only from the caller's approved process environment. Capture
+reads each running container's whole Config.Env once into memory: the uploaded baseline
+keeps one env hash per service, and the values go only to one private (0600) host file
+at a fixed path, which the restore applies as an exact Compose override and the workflow
+removes when the switch job ends. Historical auth flags are restored only from the seal;
 they never configure new candidate token issuance.
 No environment dump or expanded Compose configuration is retained or emitted.
 """
@@ -881,12 +883,14 @@ def _baseline_running(outer):
 
 
 def _roundtrip_stack(services, sha):
-    return a.validate_stack({"schema_version": a.STACK_SCHEMA, "source_sha": sha, "services": services}, source_sha=sha)
+    return a.validate_stack({"schema_version": a.STACK_SCHEMA, "source_sha": sha, "services": services},
+                            source_sha=sha, env_required=False)
 
 
 def _sealed_entry(image_id):
+    # The roundtrip candidate expectation is never captured from a baseline: no env hash.
     return {"image_id": image_id, "state": "running", "has_healthcheck": True, "healthy_at_capture": True,
-            "env": {"PANTHEON_TENANT_ID": None, "GIT_SHA": None}}
+            "env_sha256": None}
 
 
 def _seal_roundtrip_stack(outer, candidate_images, candidate_sha, compose_file, docker, barrier, seal_path):
@@ -908,16 +912,16 @@ def _seal_roundtrip_stack(outer, candidate_images, candidate_sha, compose_file, 
         has_hc = bool((base_row and base_row["has_healthcheck"]) or (single and a._has_healthcheck(single)))
         entry = {"image_id": single["image_id"] if single else base_row["image_id"] if base_row else rows[0]["image_id"],
                  "state": "running", "has_healthcheck": has_hc, "healthy_at_capture": has_hc,
-                 "env": {"PANTHEON_TENANT_ID": None, "GIT_SHA": None}}
-        if service in a.CONTROL_POSTURE:
+                 "env_sha256": None}
+        if service in a.RESTART_SERVICES:
             if single:
-                entry["control"] = a._stack_control(docker, service, single["container_id"])
-            elif base_row and "control" in base_row:
-                entry["control"] = base_row["control"]
+                entry["restart"] = a._stack_restart(docker, single["container_id"])
+            elif base_row and "restart" in base_row:
+                entry["restart"] = base_row["restart"]
         services[service] = entry
     services.update({service: _sealed_entry(candidate_images[service]) for service in a.SERVICES})
     stack = _roundtrip_stack(services, candidate_sha)
-    a.readback_stack(stack, docker=_ScopedDocker(docker, legacy), check_lease=barrier.check, recreated=(), budget_seconds=0,
+    a.readback_stack(stack, docker=_ScopedDocker(docker, legacy), check_lease=barrier.check, budget_seconds=0,
                      tolerate_residual=False)
     _publish(seal_path, a.manifest_bytes(stack))
     barrier.check()
@@ -927,7 +931,7 @@ def _roundtrip_leg_readback(outer, seal_path, target_images, target_sha, candida
     """Strict steady readback after a component-only leg against the sealed candidate expectation."""
     if not (seal_path.exists() or seal_path.is_symlink()):
         raise a.ArtifactError("roundtrip steady seal is missing; the final verify must seal it with scope images")
-    sealed = a.validate_stack(a._json(a._document_bytes(seal_path)), source_sha=candidate_sha)
+    sealed = a.validate_stack(a._json(a._document_bytes(seal_path)), source_sha=candidate_sha, env_required=False)
     declared = _declared_services(compose_file, docker)
     base = _baseline_running(outer)
     # Baseline services the candidate Compose retired are absent from the seal by design. They are
@@ -942,7 +946,7 @@ def _roundtrip_leg_readback(outer, seal_path, target_images, target_sha, candida
     services = {s: dict(r) for s, r in sealed["services"].items()}
     services.update({service: _sealed_entry(target_images[service]) for service in a.SERVICES})
     a.readback_stack(_roundtrip_stack(services, target_sha), docker=_ScopedDocker(docker, legacy), check_lease=barrier.check,
-                     recreated=(), budget_seconds=0, tolerate_residual=False)
+                     budget_seconds=0, tolerate_residual=False)
 
 
 def resolve_scope(requested, command, return_final, outer):
@@ -978,9 +982,13 @@ def run(args, *, docker, http, barrier):
             a._directory(directory, private=True)
         if manifest_path.exists():
             raise a.ArtifactError("capture already sealed; use verify with its trusted digest")
+        # A dead runner may have left an override stage or a temporary env file: this capture owns them now.
+        a.sweep_restore_stage(ROOT)
         bundle = a.capture_images(docker=docker, archive_root=images, source_sha=args.previous_backend_sha,
                                   check_lease=barrier.check)
-        stack = a.capture_stack(docker=docker, source_sha=args.previous_backend_sha, check_lease=barrier.check)
+        captured_env = {}
+        stack = a.capture_stack(docker=docker, source_sha=args.previous_backend_sha, check_lease=barrier.check,
+                                env_out=captured_env)
         a.validate_stack(stack, bundle=bundle, source_sha=args.previous_backend_sha)
         _validate_stack_owners(stack, owners_before)
         a.verify_frontend(frontend, release_store=args.fe_release_store, live_link=args.fe_live_link)
@@ -989,6 +997,10 @@ def run(args, *, docker, http, barrier):
         if _compose_bytes(args.compose_file, args.previous_backend_sha) != compose:
             raise a.ArtifactError("Compose changed during capture")
         bundle_raw = a.manifest_bytes(bundle)
+        # The whole env of every running container goes to ONE private host file (fixed path,
+        # 0600, replaced whole) before the manifest exists; the manifest keeps hashes only.
+        a.write_restore_env(ROOT, captured_env, identity=identity)
+        del captured_env
         outer = {"schema_version": OUTER_SCHEMA_V2, "environment": "dev", "project_id": PROJECT, "vm": VM,
                  "identity": identity, "capture_lease_id": lease_id, "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                  "image_bundle": bundle, "image_bundle_sha256": hashlib.sha256(bundle_raw).hexdigest(),
@@ -1061,7 +1073,8 @@ def run(args, *, docker, http, barrier):
         restored = a.restore_images(bundle_raw, expected_sha256=bundle_sha, expected_source_sha=target_sha,
                          archive_root=images, compose_files=compose_files, docker=cas,
                          check_lease=cas.check, environment="dev",
-                         stack=outer["stack_baseline"] if scope == "stack" else None)
+                         stack=outer["stack_baseline"] if scope == "stack" else None,
+                         restore_env=a.load_restore_env(ROOT) if scope == "stack" else None)
         stack_readback = restored.get("stack")
     observed = {service: a._current(docker, service)["image_id"] for service in a.SERVICES}
     if any(observed[service] != target_images[service] for service in a.SERVICES):

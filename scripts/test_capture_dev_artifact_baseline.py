@@ -565,10 +565,11 @@ def v2_result(mutate=None):
     bundle = outer["image_bundle"]
     stack = {"schema_version": primitive.STACK_SCHEMA, "source_sha": IDENTITY["previous_backend_sha"],
              "services": {**{s: {"image_id": r["image_id"], "state": "running", "has_healthcheck": True,
-                                 "env": {"PANTHEON_TENANT_ID": "tenant-a", "GIT_SHA": IDENTITY["previous_backend_sha"]}}
+                                 "env_sha256": primitive.env_digest({"PANTHEON_TENANT_ID": "tenant-a",
+                                                                     "GIT_SHA": IDENTITY["previous_backend_sha"]})}
                              for s, r in bundle["services"].items()},
                           "minio-init": {"image_id": "sha256:" + "5" * 64, "state": "completed",
-                                         "has_healthcheck": False, "env": {"PANTHEON_TENANT_ID": None, "GIT_SHA": None}}}}
+                                         "has_healthcheck": False, "env_sha256": primitive.env_digest({})}}}
     outer.update(schema_version="pantheon.dev-release-artifact-baseline.v2", stack_baseline=stack)
     if mutate:
         mutate(outer)
@@ -582,10 +583,16 @@ def test_v2_baseline_seals_with_stack_and_v1_remains_sealable():
     c.seal_result(json.dumps(result()).encode(), IDENTITY)
 
 
-@pytest.mark.parametrize("change", ["missing_stack", "sealed_image_differs", "extra_stack_field", "v1_with_stack"])
+@pytest.mark.parametrize("change", ["missing_stack", "sealed_image_differs", "extra_stack_field", "v1_with_stack",
+                                    "env_values_uploaded", "legacy_env_shape"])
 def test_v2_baseline_rejects_partial_or_inconsistent_stack(change):
     def mutate(outer):
-        if change == "missing_stack": del outer["stack_baseline"]
+        service = outer["stack_baseline"]["services"]["operator-bff"] if "stack_baseline" in outer else None
+        if change == "env_values_uploaded": service["env"] = {"PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID": "x"}
+        elif change == "legacy_env_shape":
+            del service["env_sha256"]
+            service["env"] = {"PANTHEON_TENANT_ID": "tenant-a", "GIT_SHA": IDENTITY["previous_backend_sha"]}
+        elif change == "missing_stack": del outer["stack_baseline"]
         elif change == "sealed_image_differs": outer["stack_baseline"]["services"]["operator-bff"]["image_id"] = "sha256:" + "d" * 64
         elif change == "extra_stack_field": outer["stack_baseline"]["services"]["operator-bff"]["secret"] = "x"
         else: outer["schema_version"] = "pantheon.dev-release-artifact-baseline.v1"

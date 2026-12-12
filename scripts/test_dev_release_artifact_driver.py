@@ -75,12 +75,10 @@ class Docker(FakeDocker):
                                    "status": "running", "exit_code": 0, "health_test": ["CMD", "true"], "health": "healthy"})
             if args[2] == d.a.SOURCE_PATH_FORMAT:
                 return json.dumps("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH=" + str(self.source_journal)) + "\n"
-            if args[2] == d.a.API_ENV_FORMAT:
-                return ""
             if args[2] == d.a.RESTART_FORMAT:
                 return json.dumps("unless-stopped")
-            if args[2] == d.a.STACK_ENV_FORMAT:
-                return ""
+            if args[2] == d.a.ENV_FORMAT:
+                return "[]"
         if args[0] == "ps" and len(args) == 5:
             self.calls.append(args)
             cids = [f"{index + 1:064x}" for index in range(len(d.a.SERVICES))]
@@ -2249,9 +2247,9 @@ def _attach_steady_memory(case):
                     "health_test": ["CMD", "true"],
                     "health": docker.memory["health"],
                 })
-            if args[2] == d.a.STACK_ENV_FORMAT:
+            if args[2] == d.a.ENV_FORMAT:
                 rev = docker.images.get(docker.memory["image_id"], {}).get("revision", case.args.previous_backend_sha)
-                return json.dumps("GIT_SHA=" + rev) + "\n"
+                return json.dumps(["GIT_SHA=" + rev])
         if args[0] == "inspect" and args[-1] == STRAY_CID:
             docker.calls.append(args)
             if args[2] == d.a.STACK_FORMAT:
@@ -2264,8 +2262,8 @@ def _attach_steady_memory(case):
                     "health_test": ["CMD", "true"],
                     "health": "healthy",
                 })
-            if args[2] == d.a.STACK_ENV_FORMAT:
-                return ""
+            if args[2] == d.a.ENV_FORMAT:
+                return "[]"
         res = original_call(*args, **kwargs)
         if args[0] == "compose" and "up" in args and docker.memory["on_compose_up"] is not None:
             hook = docker.memory["on_compose_up"]
@@ -2690,8 +2688,8 @@ def _attach_retired(case):
             if args[2] == d.a.STACK_FORMAT:
                 return json.dumps({"service": "minio", "oneoff": "False", "image_id": MINIO_IMG, "status": "running",
                                    "exit_code": 0, "health_test": ["NONE"], "health": ""})
-            if args[2] == d.a.STACK_ENV_FORMAT:
-                return ""
+            if args[2] == d.a.ENV_FORMAT:
+                return "[]"
         return original_call(*args, **kwargs)
 
     docker.call = wrapped

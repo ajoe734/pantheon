@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,8 +42,13 @@ class FakeDocker:
             return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
                                "status": row["status"], "exit_code": 0, "health_test": ["CMD", "true"],
                                "health": row["health"]})
-        if args[0] == "inspect" and args[2] == artifacts.STACK_ENV_FORMAT:
-            return json.dumps("GIT_SHA=" + SOURCE) + "\n"
+        if args[0] == "inspect" and args[2] == artifacts.ENV_FORMAT:
+            if int(args[-1], 16) > len(artifacts.SERVICES):
+                # Owner containers (e.g. the existing issuer) outside the sealed set: their whole env.
+                return json.dumps([f"{k}={v}" for k, v in getattr(self, "issuer_env", {
+                    "PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": "tenant-dev",
+                    "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true"}).items()])
+            return json.dumps(["GIT_SHA=" + SOURCE])
         if args[0] == "tag":
             self.tags = getattr(self, "tags", {})
             self.tags[args[2]] = args[1]
@@ -51,14 +57,8 @@ class FakeDocker:
             service = args[-1].rsplit("=", 1)[1]
             index = artifacts.SERVICES.index(service) + 1
             return f"{index:064x}\n"
-        if args[0] == "inspect" and int(args[-1], 16) > len(artifacts.SERVICES) and args[2] in (
-                artifacts.ISSUER_ENV_FORMAT, artifacts.RESTART_FORMAT):
-            # Owner containers (e.g. the existing issuer) outside the sealed set: posture capture only.
-            if args[2] == artifacts.RESTART_FORMAT:
-                return json.dumps("unless-stopped")
-            return "".join(json.dumps(f"{k}={v}") + "\n" for k, v in getattr(self, "issuer_env", {
-                "PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": "tenant-dev",
-                "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true"}).items())
+        if args[0] == "inspect" and int(args[-1], 16) > len(artifacts.SERVICES) and args[2] == artifacts.RESTART_FORMAT:
+            return json.dumps("unless-stopped")
         if args[0] == "inspect":
             return json.dumps(self.containers[artifacts.SERVICES[int(args[-1], 16) - 1]])
         if args[:2] == ("image", "inspect"):
@@ -87,7 +87,7 @@ class FakeDocker:
             if self.fail_up:
                 raise artifacts.ArtifactError("fixture recreate failure")
             paths = [args[i + 1] for i, value in enumerate(args) if value == "-f"]
-            self.override = json.loads(Path(paths[-1]).read_text())
+            self.override = json.loads(Path(paths[-1]).read_text().replace("!reset null", "null"))
             for service, row in self.override["services"].items():
                 if service in self.containers:
                     self.containers[service]["image_id"] = row["image"]
@@ -551,8 +551,7 @@ API = artifacts.API_SERVICE
 STEADY_API = {"PANTHEON_EXTERNAL_EGRESS": "allowlist", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": ""}
 BOUNDED_API = {"PANTHEON_EXTERNAL_EGRESS": "allowlist",
                "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": "openapi.twse.com.tw,www.tpex.org.tw"}
-# Paper producer capital reader reference: the mounted credential file path is recorded,
-# never its value; a restoring caller carries an empty file reference and expression off.
+# Paper producer capital reader reference: a restoring caller carries an empty file reference and expression off.
 PAPER = artifacts.PAPER_SERVICE
 STEADY_PAPER = {"PANTHEON_PAPER_EXPRESSION_LAYER": "on", "PANTHEON_CAPITAL_API_URL": "http://capital:8092",
                 "DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE": "/run/pantheon-principals/DEPLOYMENT_CAPITAL_SERVICE_TOKEN"}
@@ -563,8 +562,33 @@ STEADY_ISSUER = {"PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": "tenant-de
                  "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true"}
 # Compose default a restoring caller without the original value produces.
 FALSE_ISSUER_CALLER = {**STEADY_ISSUER, "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"}
-STEADY = {SCHEDULER: STEADY_CONTROL, API: STEADY_API, PAPER: STEADY_PAPER, ISSUER: STEADY_ISSUER}
-CALLER = {SCHEDULER: BOUNDED_CALLER, API: BOUNDED_API, PAPER: EMPTY_PAPER_CALLER, ISSUER: FALSE_ISSUER_CALLER}
+# The real row shape that stopped the 12-11 paper risk renewals (Root 110 / Root 113): the enrollment
+# proposer id and token file on operator-bff, and the dev paper approval switch, were set at deploy time;
+# a Compose restore falls back to empty / false. One value (the passphrase hash) contains dollar signs.
+BFF = "operator-bff"
+PROPOSER_ID = "pantheon-dev-persona-enrollment-proposer"
+PROPOSER_TOKEN_FILE = "/run/pantheon-principals/PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN"
+DOLLAR_HASH = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$aGFzaGhhc2hoYXNo"
+STEADY_BFF = {"PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID": PROPOSER_ID,
+              "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN": "",
+              "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE": PROPOSER_TOKEN_FILE,
+              "GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED": "true",
+              "PANTHEON_ASSISTANT_CONTROL_PASSPHRASE_HASH": DOLLAR_HASH}
+COMPOSE_BFF = {"PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID": "", "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN": "",
+               "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE": "",
+               "GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED": "false",
+               "PANTHEON_ASSISTANT_CONTROL_PASSPHRASE_HASH": "",
+               # Set by Compose for the candidate but absent from the baseline container: must be reset.
+               "PANTHEON_CANDIDATE_ONLY_FLAG": "on"}
+# Broker env that the interim fix used to re-source from host files (adapter service, set at deploy time).
+ADAPTER = "svc-05"
+STEADY_ADAPTER = {"PERSONA_TOOL_BROKER_ENABLED": "true", "PERSONA_TOOL_BROKER_TOKEN": "broker-" + "b" * 40}
+COMPOSE_ADAPTER = {"PERSONA_TOOL_BROKER_ENABLED": "false", "PERSONA_TOOL_BROKER_TOKEN": ""}
+STEADY = {SCHEDULER: STEADY_CONTROL, API: STEADY_API, PAPER: STEADY_PAPER, ISSUER: STEADY_ISSUER,
+          BFF: STEADY_BFF, ADAPTER: STEADY_ADAPTER}
+CALLER = {SCHEDULER: BOUNDED_CALLER, API: BOUNDED_API, PAPER: EMPTY_PAPER_CALLER, ISSUER: FALSE_ISSUER_CALLER,
+          BFF: COMPOSE_BFF, ADAPTER: COMPOSE_ADAPTER}
+IMAGE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHON_VERSION": "3.12.7"}
 ONE_SHOT = "minio-init"
 TENANT = "tenant-recorded-at-baseline"
 
@@ -574,7 +598,13 @@ def _sid(prefix: str, index: int) -> str:
 
 
 class StackDocker:
-    """54 Compose services, a one-shot init container, shared-image semantics."""
+    """54 Compose services, a one-shot init container, shared-image semantics.
+
+    Every container keeps its WHOLE environment (``env``). A Compose "up" builds the new
+    container's environment the way Compose does: image env, then the values Compose derives
+    from the restoring caller (``compose_defaults``), then the override's ``environment``
+    (``"!reset null"`` removes a Compose-derived key; ``$$`` is a literal dollar).
+    """
 
     def __init__(self):
         self.calls = []
@@ -591,6 +621,7 @@ class StackDocker:
         self.wait_fails = False     # "compose up --wait" exits 1 after recreating (health budget)
         self.oom = set()            # services whose container reports OOMKilled
         self.pinned = {}            # service -> digest-pinned Compose image reference
+        self.captured_env = {}      # what the driver would have written to the private host file
         self.source_scratch = tempfile.TemporaryDirectory(prefix="source-codec-test-")
         self.source_journal = Path(self.source_scratch.name) / "journal.jsonl"
         from services.source_ingestion.requirement_state import market_snapshot_writer_samples
@@ -605,15 +636,16 @@ class StackDocker:
                 "status": "exited" if one_shot else "running", "exit_code": 0,
                 "health_test": None if one_shot else ["CMD", "true"],
                 "health": None if one_shot else "healthy",
-                "env": {"PANTHEON_TENANT_ID": TENANT if service == "source-ingest" else "tenant-" + service,
-                        "GIT_SHA": SOURCE}}
+                "env": {**IMAGE_ENV,
+                        "PANTHEON_TENANT_ID": TENANT if service == "source-ingest" else "tenant-" + service,
+                        "GIT_SHA": SOURCE, **STEADY.get(service, {})}}
             # What Compose would apply without the override: the failure mode
             # seen on source-ingest (tenant reset by a default).
-            self.compose_defaults[service] = {"PANTHEON_TENANT_ID": "compose-default", "GIT_SHA": "f" * 40}
+            self.compose_defaults[service] = {"PANTHEON_TENANT_ID": "compose-default", "GIT_SHA": "f" * 40,
+                                              **CALLER.get(service, {})}
             self.tags["pantheon-" + service] = image   # what a plain "compose up" would start
-            if service in STEADY:
-                self.containers[service].update(control_env=dict(STEADY[service]), restart="unless-stopped")
-                self.compose_defaults[service]["control"] = dict(CALLER[service])
+            if service in artifacts.RESTART_SERVICES:
+                self.containers[service]["restart"] = "unless-stopped"
 
     def add_image(self, image):
         self.images[image] = {"id": image, "revision": SOURCE, "repo_digests": None}
@@ -631,12 +663,21 @@ class StackDocker:
             self.tags["pantheon-" + service] = image   # the candidate build moved the names
             row.update(image_id=image, status="running" if service != ONE_SHOT else "exited",
                        health=None if service == ONE_SHOT else "healthy",
-                       env={"PANTHEON_TENANT_ID": "compose-default", "GIT_SHA": "f" * 40})
+                       env={**IMAGE_ENV, **self.compose_defaults[service]})
+            if service in artifacts.RESTART_SERVICES:
+                row["restart"] = "no"
         index = len(self.containers)
         self.containers["candidate-only"] = {
             "cid": f"{index + 1:064x}", "image_id": _sid("c", 99), "status": "running", "exit_code": 0,
             "health_test": ["CMD", "true"], "health": "healthy", "env": {"PANTHEON_TENANT_ID": "x", "GIT_SHA": "f" * 40}}
         self.add_image(_sid("c", 99))
+
+    def rendered_environment(self, name, override):
+        """What Compose renders for ``name`` with this override: caller-derived values, reset keys removed."""
+        requested = override.get(name, {}).get("environment", {})
+        resets = {k for k, v in requested.items() if v is None}
+        explicit = {k: v.replace("$$", "$") for k, v in requested.items() if v is not None}
+        return {**{k: v for k, v in self.compose_defaults[name].items() if k not in resets}, **explicit}
 
     def call(self, *args, **kwargs):
         self.calls.append(args)
@@ -656,14 +697,11 @@ class StackDocker:
                 return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
                                    "status": row["status"], "exit_code": row["exit_code"],
                                    "health_test": row["health_test"], "health": row["health"]})
-            if args[2] == artifacts.STACK_ENV_FORMAT:
-                return "".join(json.dumps(f"{k}={v}") + "\n" for k, v in row["env"].items())
+            if args[2] == artifacts.ENV_FORMAT:
+                # Docker lists Config.Env in creation order: shuffle by key to prove the hash ignores order.
+                return json.dumps([f"{k}={v}" for k, v in sorted(row["env"].items(), reverse=True)])
             if args[2] == artifacts.SOURCE_PATH_FORMAT:
                 return json.dumps("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH=" + str(self.source_journal)) + "\n"
-            if args[2] in (artifacts.CONTROL_ENV_FORMAT, artifacts.API_ENV_FORMAT, artifacts.PAPER_ENV_FORMAT,
-                           artifacts.ISSUER_ENV_FORMAT):
-                keys = artifacts.CONTROL_POSTURE[service][0]
-                return "".join(json.dumps(f"{k}={v}") + "\n" for k, v in row.get("control_env", {}).items() if k in keys)
             if args[2] == artifacts.RESTART_FORMAT:
                 return json.dumps(row.get("restart", ""))
             if args[2] == artifacts.CONTAINER_FORMAT:
@@ -695,34 +733,32 @@ class StackDocker:
         if args[0] == "compose" and "config" in args:
             if "--profile" not in args:
                 return json.dumps({"name": "pantheon"})   # profiled services render only on request
-            return json.dumps({"services": {name: ({"image": self.pinned[name]} if name in self.pinned else
-                                                   {"build": {"context": "."}, "image": "pantheon-" + name})
-                                            for name in self.names}})
+            paths = [args[i + 1] for i, value in enumerate(args) if value == "-f"]
+            override = {}
+            if Path(paths[-1]).name == "images.json":
+                override = json.loads(Path(paths[-1]).read_text().replace("!reset null", "null"))["services"]
+            return json.dumps({"services": {
+                name: {**({"image": self.pinned[name]} if name in self.pinned else
+                          {"build": {"context": "."}, "image": "pantheon-" + name}),
+                       "environment": self.rendered_environment(name, override)}
+                for name in self.names}})
         if args[0] == "compose":
             paths = [args[i + 1] for i, value in enumerate(args) if value == "-f"]
             text = Path(paths[-1]).read_text()
             override = json.loads(text.replace("!reset null", "null"))["services"]
             names = [n for n in args[args.index("up") + 1:] if n in self.containers]
-            self.up_calls.append({"names": names, "wait": "--wait" in args, "override": override, "text": text})
+            self.up_calls.append({"names": names, "wait": "--wait" in args, "override": override, "text": text,
+                                  "mode": stat.S_IMODE(Path(paths[-1]).stat().st_mode)})
             for name in names:
                 if name in self.stuck:
                     continue
                 row = self.containers[name]
-                env = dict(self.compose_defaults[name])
-                control = env.pop("control", None)
-                requested = dict(override[name].get("environment", {}))
-                if control is not None:
-                    keys = artifacts.CONTROL_POSTURE[name][0]
-                    # "!reset" (parsed as null here) removes the key; a caller value never refills it.
-                    merged = {**control, **requested}
-                    row["control_env"] = {k: v for k, v in merged.items()
-                                          if k in keys and (k not in requested or requested[k] is not None)}
-                    row["restart"] = override[name].get("restart", "no")
-                    requested = {k: v for k, v in requested.items() if k not in keys}
-                env.update(requested)
-                row.update(image_id=override[name]["image"], env=env,
+                row.update(image_id=override[name]["image"],
+                           env={**IMAGE_ENV, **self.rendered_environment(name, override)},
                            status="exited" if name == ONE_SHOT else "running",
                            health=None if name == ONE_SHOT else ("unhealthy" if name in self.unhealthy else "healthy"))
+                if name in artifacts.RESTART_SERVICES:
+                    row["restart"] = override[name].get("restart", "no")
             if self.wait_fails and "--wait" in args:
                 raise artifacts.ArtifactError("Docker artifact operation failed") from \
                     subprocess.CalledProcessError(1, ["docker", *args], stderr="container is unhealthy")
@@ -774,7 +810,7 @@ def stack_case(tmp_path):
     docker = StackDocker()
     lease = lambda: None
     bundle = artifacts.capture_images(docker=docker, archive_root=root, source_sha=SOURCE, check_lease=lease)
-    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease)
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease, env_out=docker.captured_env)
     compose = tmp_path / "compose.json"
     compose.write_text(json.dumps({"services": {s: {"build": "."} for s in docker.names}}))
     baseline = {service: dict(row) for service, row in docker.containers.items()}
@@ -788,9 +824,17 @@ def restore_stack(case, **overrides):
     params = dict(expected_sha256=hashlib.sha256(raw).hexdigest(), expected_source_sha=SOURCE,
                   archive_root=root, compose_files=((compose, hashlib.sha256(compose.read_bytes()).hexdigest()),),
                   docker=docker, check_lease=lease, environment="dev", stack=stack,
-                  sleep=clock.sleep, monotonic=clock.monotonic)
+                  sleep=clock.sleep, monotonic=clock.monotonic, restore_env=docker.captured_env)
     params.update(overrides)
     return artifacts.restore_images(raw, **params), clock
+
+
+def recapture(case, **kwargs):
+    """Capture a fresh baseline from the running fake, refreshing the private-file stand-in."""
+    docker = case[1]
+    docker.captured_env = {}
+    return artifacts.capture_stack(docker=docker, source_sha=case[4]["source_sha"], check_lease=lambda: None,
+                                   env_out=docker.captured_env, **kwargs)
 
 
 def test_stack_baseline_records_every_service_and_adds_no_archive(stack_case):
@@ -798,7 +842,16 @@ def test_stack_baseline_records_every_service_and_adds_no_archive(stack_case):
     assert set(stack["services"]) == set(docker.names) and len(stack["services"]) == STACK_SIZE
     assert stack["schema_version"] == artifacts.STACK_SCHEMA
     assert stack["services"][ONE_SHOT]["state"] == "completed"
-    assert stack["services"]["source-ingest"]["env"]["PANTHEON_TENANT_ID"] == TENANT
+    # One env hash per service; no value, name or list of names is uploaded (AC1).
+    for service, row in stack["services"].items():
+        assert "env" not in row and row["env_sha256"] == artifacts.env_digest(docker.containers[service]["env"])
+    text = json.dumps(stack)
+    for secret in (TENANT, PROPOSER_ID, PROPOSER_TOKEN_FILE, DOLLAR_HASH, STEADY_ADAPTER["PERSONA_TOOL_BROKER_TOKEN"]):
+        assert secret not in text
+    assert "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID" not in text and "GIT_SHA" not in text
+    # The captured whole env (the private file's content) is the full Config.Env of every service.
+    assert set(docker.captured_env) == set(docker.names)
+    assert docker.captured_env[BFF] == docker.containers[BFF]["env"] and docker.captured_env[BFF]["PATH"]
     # The sealed bundle is unchanged: three services, three archives, original schema.
     assert bundle["schema_version"] == artifacts.SCHEMA and set(bundle["services"]) == set(SEALED)
     assert len(list(root.glob("*.tar"))) == len(bundle["archives"]) == 3
@@ -839,6 +892,27 @@ def test_whole_stack_success_restores_all_54_and_keeps_tenant(stack_case):
     assert sealed["override"]["operator-bff"]["environment"]["GIT_SHA"] == SOURCE
     ingest = next(call for call in docker.up_calls if "source-ingest" in call["names"])
     assert ingest["override"]["source-ingest"]["environment"]["PANTHEON_TENANT_ID"] == TENANT
+    # The Root 110 / 113 row: the credential id, token file and boolean switch Compose would default away
+    # come back exactly; a dollar sign is doubled in the override and literal once restored (AC2, AC8).
+    bff = docker.containers[BFF]["env"]
+    assert bff["PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID"] == PROPOSER_ID
+    assert bff["PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN_FILE"] == PROPOSER_TOKEN_FILE
+    assert bff["GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED"] == "true"
+    assert bff["PANTHEON_ASSISTANT_CONTROL_PASSPHRASE_HASH"] == DOLLAR_HASH
+    assert sealed["override"][BFF]["environment"]["PANTHEON_ASSISTANT_CONTROL_PASSPHRASE_HASH"] == DOLLAR_HASH.replace("$", "$$")
+    # A key Compose sets for the candidate but the baseline container lacked is reset, not left behind.
+    assert "PANTHEON_CANDIDATE_ONLY_FLAG" not in bff
+    assert sealed["override"][BFF]["environment"]["PANTHEON_CANDIDATE_ONLY_FLAG"] is None
+    assert "!reset null" in sealed["text"]
+    # The broker env the interim fix re-sourced from host files is now just part of the whole env.
+    assert docker.containers[ADAPTER]["env"]["PERSONA_TOOL_BROKER_ENABLED"] == "true"
+    assert docker.containers[ADAPTER]["env"]["PERSONA_TOOL_BROKER_TOKEN"] == STEADY_ADAPTER["PERSONA_TOOL_BROKER_TOKEN"]
+    # Readback compared one env hash per service and every one equals its baseline hash (AC9 shape).
+    assert all(artifacts.env_digest(docker.containers[s]["env"]) == stack["services"][s]["env_sha256"]
+               for s in docker.names if s != "candidate-only")
+    # Every override file was private while it existed and none is left behind (AC5).
+    assert {call["mode"] for call in docker.up_calls} == {0o600}
+    assert not list(stack_case[0].glob(".restore-*"))
 
 
 def test_missing_recorded_image_is_named_and_nothing_is_mutated(stack_case):
@@ -944,12 +1018,15 @@ def test_baseline_without_capture_health_field_still_requires_healthy(stack_case
     assert result["residual_unhealthy"] == {"svc-20": "not_healthy"}  # still not silently healthy
 
 
-def test_previous_version_baseline_shape_is_the_new_shape_minus_one_optional_key(stack_case):
-    # A reader at the previous script version validates exactly the old key set; the
-    # new field is the only difference, and it is optional for the current reader.
+def test_previous_version_reader_fails_closed_on_the_new_baseline_shape(stack_case):
+    # The row shape changed on purpose (one env_sha256 replaces the name lists), so the stack schema
+    # moved to v2: a reader of the previous shape rejects it by schema instead of misreading it, and
+    # the current reader rejects the previous shape (see the legacy_env_shape tamper case).
     _, _, _, _, stack, _, _ = stack_case
+    assert stack["schema_version"] == "pantheon.dev-stack-image-baseline.v2"
     for row in stack["services"].values():
-        assert set(row) - {"healthy_at_capture"} <= {"image_id", "state", "has_healthcheck", "env", "control", "source_snapshot"}
+        assert set(row) - {"healthy_at_capture", "restart", "source_snapshot"} == {
+            "image_id", "state", "has_healthcheck", "env_sha256"}
 
 
 def test_slow_service_that_becomes_healthy_within_budget_passes(stack_case):
@@ -988,6 +1065,12 @@ def test_recreated_service_with_compose_default_environment_fails_the_proof(stac
     with pytest.raises(artifacts.StackMixedError) as error:
         restore_stack(stack_case)
     assert error.value.services == ("source-ingest",)
+    # AC3: only the service and the key NAME are reported, never a value.
+    assert error.value.env_keys == {"source-ingest": ["PANTHEON_TENANT_ID"]}
+    assert "compose-default" not in str(error.value) and TENANT not in str(error.value)
+    record = artifacts.failure_record(error.value, "restore")
+    assert record["env_keys"] == {"source-ingest": ["PANTHEON_TENANT_ID"]}
+    assert artifacts.remote_failure_record(json.dumps(record).encode()) == record
 
 
 def test_stopped_service_on_recorded_image_is_started_not_recreated(stack_case):
@@ -1017,7 +1100,8 @@ def test_three_image_restore_without_stack_leaves_the_rest_alone(stack_case):
     assert "environment" not in docker.up_calls[0]["override"]["operator-bff"]
 
 
-@pytest.mark.parametrize("change", ["extra_field", "bad_image", "sealed_mismatch", "oneshot_health", "bad_env"])
+@pytest.mark.parametrize("change", ["extra_field", "bad_image", "sealed_mismatch", "oneshot_health", "bad_env",
+                                    "env_values", "missing_hash", "legacy_env_shape"])
 def test_stack_validation_rejects_tampering(stack_case, change):
     _, _, _, bundle, stack, _, _ = stack_case
     value = copy.deepcopy(stack)
@@ -1029,8 +1113,15 @@ def test_stack_validation_rejects_tampering(stack_case, change):
         value["services"]["operator-bff"]["image_id"] = _sid("d", 1)
     elif change == "oneshot_health":
         value["services"][ONE_SHOT]["has_healthcheck"] = True
+    elif change == "bad_env":
+        value["services"]["svc-01"]["env_sha256"] = "not-a-digest"
+    elif change == "env_values":
+        value["services"]["svc-01"]["env"] = {"EXTRA": "x"}      # values never belong in the baseline
+    elif change == "missing_hash":
+        value["services"]["svc-01"]["env_sha256"] = None          # only the roundtrip expectation may omit it
     else:
-        value["services"]["svc-01"]["env"]["EXTRA"] = "x"
+        del value["services"]["svc-01"]["env_sha256"]
+        value["services"]["svc-01"]["env"] = {"PANTHEON_TENANT_ID": None, "GIT_SHA": None}
     with pytest.raises(artifacts.ArtifactError):
         artifacts.validate_stack(value, bundle=bundle)
 
@@ -1039,12 +1130,12 @@ def test_unlabeled_third_party_services_are_recorded_and_restored_without_invent
     root, docker, lease, _, _, compose, _ = stack_case
     third_party = ("svc-10", ONE_SHOT)
     for service in third_party:
-        docker.containers[service]["env"] = {}
+        docker.containers[service]["env"] = dict(IMAGE_ENV)   # no tenant, no GIT_SHA, nothing from Compose
         docker.compose_defaults[service] = {}
         docker.images[docker.containers[service]["image_id"]]["revision"] = None
-    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease)
+    stack = recapture(stack_case)
     for service in third_party:
-        assert stack["services"][service]["env"] == {"PANTHEON_TENANT_ID": None, "GIT_SHA": None}
+        assert stack["services"][service]["env_sha256"] == artifacts.env_digest(IMAGE_ENV)
     artifacts.validate_stack(stack)
     case = (root, docker, lease, stack_case[3], stack, compose, None)
     docker.mutate_to_candidate()
@@ -1053,10 +1144,11 @@ def test_unlabeled_third_party_services_are_recorded_and_restored_without_invent
     restore_stack(case)
     for service in third_party:
         assert docker.containers[service]["image_id"] == stack["services"][service]["image_id"]
-        assert docker.containers[service]["env"] == {}
+        assert docker.containers[service]["env"] == IMAGE_ENV
         for call in docker.up_calls:
             if service in call["override"]:
-                assert "environment" not in call["override"][service]
+                # Exactly the recorded env: nothing invented, nothing Compose-derived added.
+                assert call["override"][service]["environment"] == IMAGE_ENV
 
 
 def _docker_daemon():
@@ -1202,46 +1294,55 @@ def test_malformed_compose_reference_still_fails_closed(stack_case, bad):
 
 def test_restore_preserves_source_scheduler_and_api_posture_against_a_bounded_caller(stack_case):
     _, docker, _, _, stack, _, baseline = stack_case
-    recorded = stack["services"][SCHEDULER]["control"]
-    assert recorded["restart"] == "unless-stopped"
-    # Absent stays null, empty stays empty; nothing outside the named keys (no token) is recorded.
-    assert recorded["env"]["SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS"] is None
-    assert recorded["env"]["SOURCE_INGEST_CONTROLLER_FORCE_CONNECTOR_IDS"] == ""
-    assert set(stack["services"][API]["control"]["env"]) == set(artifacts.API_ENV_KEYS)
+    assert stack["services"][SCHEDULER]["restart"] == "unless-stopped"
+    # Absent stays absent (the bounded caller would fill EXCLUSIVE), empty stays empty: the baseline env
+    # is exact, so the Compose-derived key is reset rather than defaulted.
+    assert "SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS" not in baseline[SCHEDULER]["env"]
+    assert baseline[SCHEDULER]["env"]["SOURCE_INGEST_CONTROLLER_FORCE_CONNECTOR_IDS"] == ""
     docker.mutate_to_candidate()
     for service in (SCHEDULER, API, PAPER, ISSUER):
-        docker.containers[service]["control_env"] = dict(CALLER[service])
+        assert docker.containers[service]["env"]["PANTHEON_TENANT_ID"] == "compose-default"
+        assert all(docker.containers[service]["env"][k] == v for k, v in CALLER[service].items())
         docker.containers[service].update(restart="no")
     docker.containers[SCHEDULER].update(status="exited", exit_code=1, health=None)
     result, _ = restore_stack(stack_case)
     for service in (SCHEDULER, API, PAPER, ISSUER):
         row = docker.containers[service]
-        assert row["control_env"] == baseline[service]["control_env"] == STEADY[service]
+        assert row["env"] == baseline[service]["env"]
+        assert all(row["env"][k] == v for k, v in STEADY[service].items())
         assert row["restart"] == "unless-stopped" and row["status"] == "running"
         assert service in result["recreated_services"]
+    assert "SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS" not in docker.containers[SCHEDULER]["env"]
+    scheduler_override = next(c for c in docker.up_calls if SCHEDULER in c["names"])["override"][SCHEDULER]
+    assert scheduler_override["environment"]["SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS"] is None
 
 
-def test_paper_reader_reference_is_recorded_without_any_credential(stack_case):
+def test_paper_reader_reference_is_hashed_not_uploaded_and_no_credential_name_leaks(stack_case):
     _, docker, _, _, stack, _, _ = stack_case
-    recorded = stack["services"][PAPER]["control"]["env"]
-    assert recorded == STEADY_PAPER and set(recorded) == set(artifacts.PAPER_ENV_KEYS)
-    assert "DEPLOYMENT_CAPITAL_SERVICE_TOKEN" not in recorded
-    assert "DEPLOYMENT_CAPITAL_SERVICE_TOKEN=" not in json.dumps(stack)
+    text = json.dumps(stack)
+    assert STEADY_PAPER["DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE"] not in text
+    assert "DEPLOYMENT_CAPITAL_SERVICE_TOKEN" not in text
+    assert docker.captured_env[PAPER] == docker.containers[PAPER]["env"]
 
 
 def test_paper_producer_absent_reference_stays_absent(stack_case):
-    stack = json.loads(json.dumps(stack_case[4]))
-    stack["services"][PAPER]["control"]["env"]["DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE"] = None
-    assert artifacts.validate_stack(stack) is stack
+    _, docker, _, _, _, _, _ = stack_case
+    docker.containers[PAPER]["env"].pop("DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE")
+    stack = recapture(stack_case)                      # baseline: the reference is absent
+    docker.mutate_to_candidate()                       # Compose would set it (empty) for the candidate
+    assert docker.containers[PAPER]["env"]["DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE"] == ""
+    restore_stack((*stack_case[:4], stack, *stack_case[5:]))
+    assert "DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE" not in docker.containers[PAPER]["env"]
 
 
 def test_exited_scheduler_on_recorded_image_with_bounded_posture_is_recreated_not_started(stack_case):
     _, docker, _, _, stack, _, _ = stack_case
-    docker.containers[SCHEDULER]["control_env"] = dict(BOUNDED_CALLER)
+    docker.containers[SCHEDULER]["env"].update(BOUNDED_CALLER)
     docker.containers[SCHEDULER].update(status="exited", exit_code=1, health=None)
     result, _ = restore_stack(stack_case)
     assert SCHEDULER in result["recreated_services"] and SCHEDULER not in result["started_services"]
-    assert docker.containers[SCHEDULER]["control_env"] == STEADY_CONTROL
+    assert all(docker.containers[SCHEDULER]["env"][k] == v for k, v in STEADY_CONTROL.items())
+    assert "SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS" not in docker.containers[SCHEDULER]["env"]
 
 
 def test_matching_scheduler_posture_is_left_alone(stack_case):
@@ -1249,58 +1350,43 @@ def test_matching_scheduler_posture_is_left_alone(stack_case):
     assert SCHEDULER not in result["recreated_services"] and API not in result["recreated_services"]
 
 
+def test_unchanged_image_with_different_whole_env_is_recreated_not_skipped(stack_case):
+    """AC3: the same image is skipped only when the whole env hash equals the baseline."""
+    _, docker, _, _, stack, _, baseline = stack_case
+    docker.containers[BFF]["env"]["GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED"] = "false"   # one boolean switch
+    docker.containers["svc-06"]["env"]["EXTRA_AT_DEPLOY"] = "x"                       # one extra key
+    result, _ = restore_stack(stack_case)
+    assert docker.containers[BFF]["env"] == docker.captured_env[BFF]
+    assert "svc-06" in result["recreated_services"] and "EXTRA_AT_DEPLOY" not in docker.containers["svc-06"]["env"]
+    assert "svc-07" not in result["recreated_services"]    # equal env and image: untouched
+
+
 @pytest.mark.parametrize("service", [SCHEDULER, API, PAPER, ISSUER])
 def test_readback_fails_closed_on_source_posture_drift(stack_case, service):
     _, docker, _, _, stack, _, _ = stack_case
-    docker.containers[service]["control_env"] = dict(CALLER[service])
+    docker.containers[service]["env"].update(CALLER[service])
     docker.stuck.add(service)
     with pytest.raises(artifacts.StackMixedError) as caught:
         restore_stack(stack_case)
     assert service in caught.value.services
+    assert caught.value.env_keys[service] and all(isinstance(k, str) for k in caught.value.env_keys[service])
 
 
 @pytest.mark.parametrize("service", [SCHEDULER, API, PAPER, ISSUER])
-def test_running_source_service_without_control_posture_is_invalid(stack_case, service):
-    # No legacy shim: a capture lacking the required posture cannot prove restoration.
+def test_running_source_service_without_restart_posture_is_invalid(stack_case, service):
+    # No legacy shim: a capture lacking the required restart policy cannot prove restoration.
     stack = json.loads(json.dumps(stack_case[4]))
-    del stack["services"][service]["control"]
+    del stack["services"][service]["restart"]
     with pytest.raises(artifacts.ArtifactError):
         artifacts.validate_stack(stack)
 
 
-@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
-def test_real_compose_render_ignores_a_bounded_caller_for_every_recorded_key(stack_case, tmp_path):
-    # Fake Docker cannot prove Compose semantics: render the real file with the real override.
-    _, docker, _, _, stack, _, _ = stack_case
-    docker.mutate_to_candidate()
-    restore_stack(stack_case)
-    text = next(c for c in docker.up_calls if SCHEDULER in c["names"])["text"]
-    override = tmp_path / "override.yml"
-    override.write_text(text)
-    caller = {**BOUNDED_CALLER, **BOUNDED_API, "SOURCE_INGEST_CONTROLLER_RESTART_POLICY": "no",
-              "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"}
-    repo = Path(__file__).resolve().parent.parent
-    run = subprocess.run(["docker", "compose", "-f", str(repo / "docker-compose.yml"), "-f", str(override),
-                          "--profile", "root", "--profile", "dev-paper-principals", "config", "--format", "json"],
-                         capture_output=True, text=True, env={**os.environ, **caller}, cwd=repo)
-    if run.returncode:
-        pytest.skip("docker compose cannot render the repository file in this environment")
-    rendered = json.loads(run.stdout)["services"]
-    for service in (SCHEDULER, API, PAPER, ISSUER):
-        recorded = stack["services"][service]["control"]
-        env = rendered[service]["environment"]
-        for key, value in recorded["env"].items():
-            assert (env.get(key) if value is not None else env.get(key, "<absent>")) == (
-                value if value is not None else "<absent>"), key
-        assert rendered[service]["restart"] == recorded["restart"]
-
-
 def test_control_posture_validation_rejects_tampering(stack_case):
     stack = stack_case[4]
-    for mutate in (lambda v: v["services"]["svc-01"].update(control={"env": {}, "restart": "no"}),
-                   lambda v: v["services"][SCHEDULER]["control"].update(restart="sometimes"),
-                   lambda v: v["services"][API]["control"]["env"].update(TOKEN="x"),
-                   lambda v: v["services"][SCHEDULER]["control"]["env"].update(TOKEN="x")):
+    for mutate in (lambda v: v["services"]["svc-01"].update(restart="no"),
+                   lambda v: v["services"][SCHEDULER].update(restart="sometimes"),
+                   lambda v: v["services"][API].update(env={"TOKEN": "x"}),
+                   lambda v: v["services"][SCHEDULER].update(env_sha256="x")):
         value = json.loads(json.dumps(stack))
         mutate(value)
         with pytest.raises(artifacts.ArtifactError):
@@ -1418,77 +1504,76 @@ def test_half_memory_index_cannot_become_a_rollback_baseline(stack_case, remaini
 
 def _recapture_issuer(stack_case, value):
     """Re-capture the baseline after setting the running issuer's recorded flag (None = absent)."""
-    root, docker, source_sha = stack_case[0], stack_case[1], None
-    env = docker.containers[ISSUER]["control_env"]
+    docker = stack_case[1]
+    env = docker.containers[ISSUER]["env"]
     if value is None:
         env.pop("PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED")
     else:
         env["PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED"] = value
-    stack = artifacts.capture_stack(docker=docker, source_sha=stack_case[4]["source_sha"], check_lease=lambda: None)
-    return stack
+    return recapture(stack_case)
 
 
 @pytest.mark.parametrize("caller", [FALSE_ISSUER_CALLER, {"PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": "tenant-dev"}])
 def test_captured_true_issuer_flag_survives_caller_false_or_absent(stack_case, caller):
     _, docker, _, _, stack, _, _ = stack_case
-    assert stack["services"][ISSUER]["control"]["env"] == STEADY_ISSUER
+    assert docker.captured_env[ISSUER]["PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED"] == "true"
+    docker.compose_defaults[ISSUER] = dict(caller)
     docker.mutate_to_candidate()
-    docker.containers[ISSUER]["control_env"] = dict(caller)
-    docker.compose_defaults[ISSUER]["control"] = dict(caller)
     restore_stack(stack_case)
-    assert docker.containers[ISSUER]["control_env"] == STEADY_ISSUER
+    assert docker.containers[ISSUER]["env"] == docker.captured_env[ISSUER]
+    assert all(docker.containers[ISSUER]["env"][k] == v for k, v in STEADY_ISSUER.items())
 
 
 @pytest.mark.parametrize("flag", ["false", None])
 def test_captured_false_or_absent_issuer_flag_never_becomes_true(stack_case, flag):
     _, docker, _, _, _, _, _ = stack_case
     stack = _recapture_issuer(stack_case, flag)
-    assert stack["services"][ISSUER]["control"]["env"]["PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED"] == flag
-    docker.compose_defaults[ISSUER]["control"] = dict(STEADY_ISSUER)  # a true caller must not leak in
+    docker.compose_defaults[ISSUER] = dict(STEADY_ISSUER)  # a true caller must not leak in
     docker.mutate_to_candidate()
     stack_case = (*stack_case[:4], stack, *stack_case[5:])
     restore_stack(stack_case)
-    assert docker.containers[ISSUER]["control_env"].get("PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED") == flag
+    assert docker.containers[ISSUER]["env"].get("PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED") == flag
 
 
 def test_mismatched_restored_issuer_posture_is_rejected(stack_case):
     _, docker, _, _, _, _, _ = stack_case
-    docker.containers[ISSUER]["control_env"] = dict(FALSE_ISSUER_CALLER)
+    docker.containers[ISSUER]["env"].update(FALSE_ISSUER_CALLER)
     docker.stuck.add(ISSUER)
     with pytest.raises(artifacts.StackMixedError) as caught:
         restore_stack(stack_case)
     assert ISSUER in caught.value.services
+    assert caught.value.env_keys == {ISSUER: ["PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED"]}
 
 
-def test_issuer_baseline_records_no_jwt_secret_or_token(stack_case, capsys):
+def test_issuer_secret_values_never_reach_the_baseline_or_any_diagnostic(stack_case, capsys):
     _, docker, _, _, _, _, _ = stack_case
     secret, token = "s" * 40, "t" * 40
-    # The fake filters control_env by the allowed keys exactly as the Docker inspect format does.
-    docker.containers[ISSUER]["control_env"].update(
-        PANTHEON_DEV_BFF_JWT_SECRET=secret, PANTHEON_DEV_PAPER_PRINCIPAL_TOKEN=token)
-    stack = artifacts.capture_stack(docker=docker, source_sha=stack_case[4]["source_sha"], check_lease=lambda: None)
+    docker.containers[ISSUER]["env"].update(PANTHEON_DEV_BFF_JWT_SECRET=secret, PANTHEON_DEV_PAPER_PRINCIPAL_TOKEN=token)
+    stack = recapture(stack_case)
     text = json.dumps(stack)
     names = ("PANTHEON_DEV_BFF_JWT_SECRET", "PANTHEON_DEV_PAPER_PRINCIPAL_TOKEN")
     assert not any(n in text for n in names) and secret not in text and token not in text
-    assert set(stack["services"][ISSUER]["control"]["env"]) == set(artifacts.ISSUER_ENV_KEYS)
-    # Successful restore and failing diagnostic output must also exclude the names and values.
+    # The whole env (secret included) is carried exactly by a successful restore ...
     docker.mutate_to_candidate()
-    docker.containers[ISSUER]["control_env"].update(PANTHEON_DEV_BFF_JWT_SECRET=secret)
     restore_stack((*stack_case[:4], stack, *stack_case[5:]))
-    docker.containers[ISSUER]["control_env"] = dict(FALSE_ISSUER_CALLER, PANTHEON_DEV_BFF_JWT_SECRET=secret)
+    assert docker.containers[ISSUER]["env"]["PANTHEON_DEV_BFF_JWT_SECRET"] == secret
+    # ... and a failing readback names the service and key names, never a value.
+    docker.containers[ISSUER]["env"].update(FALSE_ISSUER_CALLER, PANTHEON_DEV_BFF_JWT_SECRET="x" * 40)
     docker.stuck.add(ISSUER)
     with pytest.raises(artifacts.StackMixedError) as caught:
         restore_stack((*stack_case[:4], stack, *stack_case[5:]))
     out = capsys.readouterr()
-    diagnostic = str(caught.value) + repr(caught.value.services) + out.out + out.err
-    assert secret not in diagnostic and token not in diagnostic and not any(n in diagnostic for n in names)
+    record = json.dumps(artifacts.failure_record(caught.value, "restore"))
+    diagnostic = str(caught.value) + repr(caught.value.services) + repr(caught.value.env_keys) + record + out.out + out.err
+    assert secret not in diagnostic and token not in diagnostic and "x" * 40 not in diagnostic
+    assert "PANTHEON_DEV_BFF_JWT_SECRET" in caught.value.env_keys[ISSUER]
 
 
 def test_legacy_issuer_baseline_without_posture_is_rejected_not_migrated(stack_case):
     # Explicit limitation: a sealed baseline taken before this posture existed is never
     # upgraded or given invented values; it recovers through its original pinned controller.
     stack = json.loads(json.dumps(stack_case[4]))
-    del stack["services"][ISSUER]["control"]
+    del stack["services"][ISSUER]["restart"]
     with pytest.raises(artifacts.ArtifactError):
         artifacts.validate_stack(stack)
 
@@ -1917,8 +2002,8 @@ class LeftoverDocker:
         if args[0] == "inspect" and args[2] == artifacts.CONTAINER_FORMAT:
             row = self.containers[args[-1]]
             return json.dumps({"image_id": self.image, "status": row["status"], "health": "healthy"})
-        if args[0] == "inspect" and args[2] == artifacts.STACK_ENV_FORMAT:
-            return json.dumps("GIT_SHA=" + SOURCE) + "\n"
+        if args[0] == "inspect" and args[2] == artifacts.ENV_FORMAT:
+            return json.dumps(["GIT_SHA=" + SOURCE])
         if args[:2] == ("image", "inspect"):
             return json.dumps({"id": self.image, "revision": SOURCE, "repo_digests": None})
         if args[0] == "tag":
@@ -2284,6 +2369,9 @@ class RealComposeConfigDocker(StackDocker):
     def __init__(self):
         super().__init__()
         self.deadlines = {}
+        # The real Compose file is the only source of Compose-derived keys here; the fake's own are not.
+        for name in self.names:
+            self.compose_defaults[name] = {"PANTHEON_TENANT_ID": "compose-default", "GIT_SHA": "f" * 40}
 
     def call(self, *args, **kwargs):
         if args[0] == "compose" and "config" in args:
@@ -2314,7 +2402,7 @@ def test_restore_up_deadline_reads_the_repository_compose_with_empty_profiles(tm
     docker = RealComposeConfigDocker()
     lease = lambda: None
     bundle = artifacts.capture_images(docker=docker, archive_root=root, source_sha=SOURCE, check_lease=lease)
-    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease)
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease, env_out=docker.captured_env)
     docker.mutate_to_candidate()
     raw = artifacts.manifest_bytes(bundle)
     clock = Clock()
@@ -2322,13 +2410,67 @@ def test_restore_up_deadline_reads_the_repository_compose_with_empty_profiles(tm
         raw, expected_sha256=hashlib.sha256(raw).hexdigest(), expected_source_sha=SOURCE, archive_root=root,
         compose_files=((REPOSITORY_COMPOSE, hashlib.sha256(REPOSITORY_COMPOSE.read_bytes()).hexdigest()),),
         docker=docker, check_lease=lease, environment="dev", stack=stack,
-        sleep=clock.sleep, monotonic=clock.monotonic)
+        sleep=clock.sleep, monotonic=clock.monotonic, restore_env=docker.captured_env)
     running = docker.deadlines[tuple(sorted(ROOT_48490847004_RUNNING))]
     assert 300 < running <= 900
     assert all(300 <= seconds <= 900 for seconds in docker.deadlines.values())
     # The compose up command itself still names the same services and adds no profile.
     ups = [c for c in docker.calls if c[0] == "compose" and "up" in c]
     assert ups and all("--profile" not in c for c in ups)
+
+
+def test_real_compose_applies_the_whole_baseline_env_and_resets_every_key_the_baseline_lacks(tmp_path, monkeypatch):
+    """Real Docker Compose, real repository file, real override produced by the restore.
+
+    The fake Docker cannot prove Compose semantics, so the override the restore wrote for every
+    group is rendered again by Compose with a caller that carries bounded refresh values: each
+    service must render exactly the baseline env (every key, same value) and not one key more.
+    """
+    if not _docker_compose_present():
+        pytest.skip("docker compose command is absent")
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "STACK_SIZE", len(SEALED) + len(ROOT_48490847004_RUNNING) + 1)
+    monkeypatch.setattr(module, "OTHERS", ROOT_48490847004_RUNNING)
+    monkeypatch.setattr(module, "ONE_SHOT", "source-ingest-controller-migrate")
+    root = tmp_path / "archives"
+    root.mkdir(mode=0o700)
+    docker = RealComposeConfigDocker()
+    lease = lambda: None
+    bundle = artifacts.capture_images(docker=docker, archive_root=root, source_sha=SOURCE, check_lease=lease)
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease, env_out=docker.captured_env)
+    docker.mutate_to_candidate()
+    raw = artifacts.manifest_bytes(bundle)
+    clock = Clock()
+    artifacts.restore_images(
+        raw, expected_sha256=hashlib.sha256(raw).hexdigest(), expected_source_sha=SOURCE, archive_root=root,
+        compose_files=((REPOSITORY_COMPOSE, hashlib.sha256(REPOSITORY_COMPOSE.read_bytes()).hexdigest()),),
+        docker=docker, check_lease=lease, environment="dev", stack=stack,
+        sleep=clock.sleep, monotonic=clock.monotonic, restore_env=docker.captured_env)
+    caller = {**BOUNDED_CALLER, **BOUNDED_API, "SOURCE_INGEST_CONTROLLER_RESTART_POLICY": "no",
+              "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"}
+    checked = set()
+    for call in docker.up_calls:
+        override = tmp_path / ("override-" + call["names"][0] + ".yml")
+        override.write_text(call["text"])
+        run = subprocess.run(
+            ["docker", "compose", "-f", str(REPOSITORY_COMPOSE), "-f", str(override), "--profile", "*",
+             "config", "--format", "json"],
+            capture_output=True, text=True, cwd=REPOSITORY_COMPOSE.parent,
+            env={**os.environ, **caller, "COMPOSE_PROFILES": ""})
+        assert run.returncode == 0, run.stderr[:500]
+        rendered = json.loads(run.stdout)["services"]
+        for service in call["names"]:
+            # "compose config" prints a literal dollar as "$$" (so its output can be fed back in); the
+            # container receives the single dollar, so un-escape exactly that before comparing.
+            env = {k: v.replace("$$", "$") if isinstance(v, str) else v
+                   for k, v in rendered[service]["environment"].items()}
+            recorded = docker.captured_env[service]
+            assert {k: env[k] for k in recorded} == recorded, service
+            assert set(env) == set(recorded), (service, sorted(set(env) - set(recorded)))
+            if service in artifacts.RESTART_SERVICES:
+                assert rendered[service]["restart"] == stack["services"][service]["restart"] == "unless-stopped"
+            checked.add(service)
+    assert {SCHEDULER, API, PAPER, ISSUER, *SEALED} <= checked
 
 
 def test_restore_up_deadline_names_services_missing_from_the_rendered_config():
