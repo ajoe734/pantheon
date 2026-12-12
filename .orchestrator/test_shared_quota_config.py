@@ -214,6 +214,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         harness.config = self.config
         source = harness.root.parent / "source"
         source.mkdir()
+        self.source, self.push = self._source_branch(harness)
         self.enterContext(mock.patch.object(supervisor, "worker_worktree_source_root", return_value=source))
         task = fixtures.task_fixture(owner="Claude2", reviewer="Codex", status="in_progress")
         supervisor.write_status(self.config, {"tasks": [task], "blockers": [], "handoffs": []},
@@ -326,13 +327,61 @@ class SharedQuotaConfigTests(unittest.TestCase):
 
         return source, push
 
-    def _reopened_owner_replay(self, previous=None):
+    def _refresh_dev(self, binding, *, extra_change=False):
+        git = fixtures.LostLeaseWorkspaceRecoveryTests._git
+        source = self.source
+        git(source, "checkout", "dev")
+        (source / "upstream").write_text("from dev")
+        git(source, "add", "upstream")
+        git(source, "commit", "-m", "advance dev")
+        git(source, "push", "origin", "dev")
+        git(source, "checkout", "task/TASK-1")
+        git(source, "merge", "--no-ff", "--no-commit", "dev")
+        if extra_change:
+            # Even reverting a cleanly merged file to one parent's version
+            # is a source change, invisible to a combined diff.
+            git(source, "rm", "-f", "upstream")
+        git(source, "commit", "-m", "Merge dev")
+        git(source, "push", "origin", "HEAD")
+        binding.update(base_sha=git(source, "rev-parse", "origin/dev"),
+                       head_sha=git(source, "rev-parse", "HEAD"))
+
+    def test_reviewer_only_after_dev_refresh(self):
+        harness, state, task = self._lost_owner_replay()
+        binding = self.push("Codex", "Claude")
+        self._refresh_dev(binding)
+        task.update(owner="Codex", reviewer="Claude", generation=2, status="review",
+                    delivery_binding=binding)
+        supervisor.write_status(self.config, {"tasks": [task]}, source="test-review-refresh")
+        self.config["worker_reassignment"]["reviewer_fallbacks"]["Claude"] = ["Antigravity"]
+        fresh = self.healthy(("antigravity",))["delivery_health"]
+        for bucket in ("accounts", "endpoints"):
+            state["delivery_health"][bucket].update(fresh[bucket])
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=harness._drain_status_outbox):
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        latest = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual((latest["owner"], latest["reviewer"]), ("Codex", "Antigravity"))
+        self.assertEqual(latest["delivery_binding"], binding)
+
+    def test_lost_owner_excludes_pushed_authors(self):
+        _, state, task = self._lost_owner_replay()
+        receipt = {"status": "pending", "recovery_role": "owner",
+                   "reason_kind": "worker_process_missing", "worker": {"agent": "Claude2"}}
+        self.push("Claude", "Codex")
+        self.push("Claude2", "Codex")
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Codex": ["Claude2", "Claude"]}
+        self.assertIsNone(supervisor.worker_recovery_assignment_pair(
+            self.config, state, {"tasks": [task]}, task, receipt))
+
+    def _reopened_owner_replay(self, previous=None, *, refresh=False, extra_change=False):
         harness, state, task = self._lost_owner_replay()
         state["workers"].clear()
-        source, push = self._source_branch(harness)
+        source, push = self.source, self.push
         if previous:
             push(previous, "Codex")
         original = push("Claude2", "Codex")
+        if refresh:
+            self._refresh_dev(original, extra_change=extra_change)
         task.update(status="review", generation=3, delivery_binding=original,
                     worker_recovery={"receipt_id": "old", "status": "materialized",
                                      "replacement_generation": 3})
@@ -357,6 +406,18 @@ class SharedQuotaConfigTests(unittest.TestCase):
 
         self.enterContext(mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain))
         return state, status, source, push, original, audit
+
+    def test_reopened_owner_after_dev_refresh(self):
+        state, _, _, _, _, _ = self._reopened_owner_replay(refresh=True)
+        self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        task = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Claude"))
+
+    def test_reopened_owner_rejects_modified_dev_refresh(self):
+        state, status, _, _, _, audit = self._reopened_owner_replay(refresh=True, extra_change=True)
+        self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        self.assertEqual(supervisor.load_status(self.config), status)
+        self.assertEqual(audit, [])
 
     def test_reopened_owner_requeues_once_and_needs_fresh_review(self):
         state, status, source, push, original, audit = self._reopened_owner_replay()
@@ -569,7 +630,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
             audit.extend(supervisor.load_status(config)["status_activity_outbox"]["events"])
             return harness._drain_status_outbox(config)
 
-        source, push = self._source_branch(harness)
+        source, push = self.source, self.push
         original = push("Claude2", "Codex")
         self.assertEqual(supervisor.task_branch_incumbent_pair(self.config, task), ("Claude2", "Codex"))
         with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain):
