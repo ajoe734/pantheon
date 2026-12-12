@@ -417,6 +417,41 @@ last revision returns `replayed` and performs zero commits; other stale
 expected rows fail CAS. Pre-append interruption changes no rows; after append,
 readback observes the complete batch even if view refresh was interrupted.
 
+### Unscheduled pending reopen (`OPS-DEPENDENCY-PENDING-REQUEUE-REVISION-20261212`)
+
+A Human/Ops reopen leaves `in_progress` plus a canonical `review_requeue_intent`
+with `status: pending` until the supervisor materializes it into the runtime
+queue. When a dependency is still unsatisfied, the planner never dispatches the
+task, so the intent stays pending with no worker, lease or queue event. That
+state used to be an unfixable `busy` (exit 75) for a legitimate dependency
+correction. The existing `dependency-contract` path now admits it only when
+**all** of the following hold; every other case remains exit 75:
+
+- the task is `in_progress` with at least one currently unsatisfied dependency
+  (a schedulable `in_progress`, `todo` or `blocked` task with a pending intent
+  stays busy);
+- the intent is exactly the canonical `task_review_requeue_record` shape for the
+  current generation, strict integer generation and schema version, a
+  `review-requeue-<64 hex>` id, and an owner/reviewer/reopener that still match;
+- no runtime worker (settled or not), queue event, event key or
+  `seen_event_keys` entry mentions that `intent_id`, and the usual
+  worker/queue/lease/off-lock fences pass;
+- the request's `expected_sha256` still matches the complete current row.
+
+In the same transaction the task generation is incremented and the intent's
+`task_generation` is rebound to it. `intent_id`, owner, reviewer, reopener,
+reason and timestamp are unchanged, so the one existing outbox record still
+yields exactly one dispatch, at the corrected generation and dependency set;
+any event built from the earlier generation fails the existing stale-dispatch
+and launch fences. Holds (`waiting_for`, blockers, execution authorization) and
+remaining dependencies are untouched, so the task stays undispatchable until
+those clear. An exact retry replays with zero writes. This does not grant
+permission from `next` or message text, and adds no scheduler, queue or
+authority.
+
+Activation of this behaviour requires the existing governed command-runtime
+promotion after merge; a source merge or isolated test is not live activation.
+
 For OPS-DEPENDENCY-CONTRACT-001, root/operator coordination must re-read the
 actual FE graph, scopes, current source and launch reservations **after runtime
 activation** before considering the DEP/STRICTLIVE reversal. The original plan

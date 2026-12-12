@@ -5870,23 +5870,129 @@ def _dependency_contract_validate_worker_recovery(
         raise DependencyContractBusy(f"{task_id} has pending {WORKER_RECOVERY_TASK_KEY}")
 
 
-def _dependency_contract_validate_materialized_review_requeue(
-    task_id: str, task: Mapping[str, Any]
-) -> None:
-    """Allow only a settled reopen outbox record on an operator-held task.
+def _dependency_contract_review_requeue_touched_runtime(
+    runtime: Mapping[str, Any], intent_id: str
+) -> bool:
+    """Return True if runtime workers, queue events, or seen keys observed ``intent_id``."""
+    workers = runtime.get("workers")
+    if not isinstance(workers, Mapping):
+        raise DependencyContractBusy("runtime workers is unavailable or malformed")
+    for worker in workers.values():
+        if not isinstance(worker, Mapping):
+            raise DependencyContractBusy("runtime workers record is malformed")
+        snapshot = worker.get("request_snapshot")
+        if isinstance(snapshot, Mapping):
+            if str(snapshot.get("review_requeue_intent_id") or "") == intent_id:
+                return True
+            metadata = snapshot.get("metadata")
+            embedded_task = metadata.get("task") if isinstance(metadata, Mapping) else None
+            embedded_intent = (
+                embedded_task.get(REVIEW_REQUEUE_INTENT_KEY)
+                if isinstance(embedded_task, Mapping)
+                else None
+            )
+            if isinstance(embedded_intent, Mapping) and str(embedded_intent.get("intent_id") or "") == intent_id:
+                return True
+    queue = runtime.get("queue")
+    if not isinstance(queue, Mapping):
+        raise DependencyContractBusy("runtime queue is malformed")
+    queue_events = queue.get("events")
+    if not isinstance(queue_events, Mapping):
+        raise DependencyContractBusy("runtime queue.events is unavailable or malformed")
+    for event in queue_events.values():
+        if not isinstance(event, Mapping):
+            raise DependencyContractBusy("runtime queue.events record is malformed")
+        queued = event.get("intent")
+        if not isinstance(queued, Mapping):
+            raise DependencyContractBusy("runtime queue intent is malformed")
+        if str(queued.get("review_requeue_intent_id") or "") == intent_id:
+            return True
+        metadata = queued.get("metadata")
+        embedded_task = metadata.get("task") if isinstance(metadata, Mapping) else None
+        embedded_intent = (
+            embedded_task.get(REVIEW_REQUEUE_INTENT_KEY)
+            if isinstance(embedded_task, Mapping)
+            else None
+        )
+        if isinstance(embedded_intent, Mapping) and str(embedded_intent.get("intent_id") or "") == intent_id:
+            return True
+        event_key = str(queued.get("event_key") or event.get("event_key") or "")
+        if intent_id in event_key:
+            return True
+    seen_keys = runtime.get("seen_event_keys")
+    if seen_keys is not None:
+        if not isinstance(seen_keys, Mapping):
+            raise DependencyContractBusy("runtime seen_event_keys is malformed")
+        if any(isinstance(key, str) and intent_id in key for key in seen_keys):
+            return True
+    return False
 
-    A review reopen is materialized before the owner receives the queue event.
-    When that owner later records a real blocker, the completed outbox record is
-    historical state rather than live dispatch authority.  The runtime fence
-    above still rejects active workers, queued events, leases, and off-lock
-    reservations; this narrow exception only lets Human/Ops revise the blocked
-    task's dependency contract.
+
+def _dependency_contract_validate_review_requeue(
+    task_id: str,
+    task: Mapping[str, Any],
+    runtime: Mapping[str, Any],
+    *,
+    unschedulable_in_progress: bool,
+) -> dict[str, Any] | None:
+    """Validate an existing reopen outbox record for dependency-contract revision.
+
+    Two narrow pre-dispatch shapes are admitted under the existing runtime fence:
+
+    1. A ``blocked`` task carrying a settled ``materialized`` reopen record
+       (historical state after the owner already recorded a blocker). Returns
+       ``None`` so the historical record stays untouched.
+    2. An unschedulable ``in_progress`` task (at least one current dependency
+       is unsatisfied) carrying a valid current-generation ``pending`` reopen
+       record that has never entered runtime workers, queue events, or seen
+       event keys. Returns the validated pending record so the caller atomically
+       rebinds its ``task_generation`` alongside the task's generation bump
+       while preserving ``intent_id`` and reopen provenance.
     """
-    if task.get("status") != "blocked":
-        raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+    raw = task.get(REVIEW_REQUEUE_INTENT_KEY)
     record = task_review_requeue_record(task)
-    if record is None or record.get("status") != "materialized":
+    if not isinstance(raw, Mapping) or record is None:
         raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+    try:
+        current_generation = task_assignment_generation(task)
+    except (TypeError, ValueError, RuntimeError):
+        raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+    raw_schema = raw.get("schema_version")
+    raw_gen = raw.get("task_generation")
+    if (
+        isinstance(raw_schema, bool)
+        or raw_schema != REVIEW_REQUEUE_INTENT_SCHEMA_VERSION
+        or isinstance(raw_gen, bool)
+        or not isinstance(raw_gen, int)
+        or raw_gen != current_generation
+    ):
+        raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+    if task.get("status") == "blocked":
+        if record.get("status") != "materialized":
+            raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+        return None
+    if not unschedulable_in_progress or record.get("status") != "pending":
+        raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+    intent_id = raw.get("intent_id")
+    owner = raw.get("owner")
+    reviewer = raw.get("reviewer")
+    reopened_at = raw.get("reopened_at")
+    reopened_by = raw.get("reopened_by")
+    reason = raw.get("reason")
+    if (
+        not isinstance(intent_id, str)
+        or not re.fullmatch(r"review-requeue-[0-9a-f]{64}", intent_id)
+        or not isinstance(owner, str) or not owner.strip()
+        or not isinstance(reviewer, str) or not reviewer.strip()
+        or not isinstance(reopened_at, str) or not reopened_at.strip()
+        or not isinstance(reopened_by, str)
+        or reopened_by not in {owner, reviewer, "Human/Ops"}
+        or not isinstance(reason, str) or not reason.strip()
+    ):
+        raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+    if _dependency_contract_review_requeue_touched_runtime(runtime, intent_id):
+        raise DependencyContractBusy(f"{task_id} has queued or materialized {REVIEW_REQUEUE_INTENT_KEY}")
+    return record
 
 
 
@@ -5921,6 +6027,7 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
             raise SystemExit(f"dependency-contract requires admitted nonterminal task: {task_id}")
         if task_mutation_cas_digest(task) != row["expected_sha256"]:
             raise SystemExit(f"dependency-contract expected-state CAS failed: {task_id}")
+        unschedulable_in_progress = False
         if task.get("status") == "in_progress":
             # Unschedulable in_progress: at least one current dependency is
             # unsatisfied/superseded. Runtime fence and pending-intent checks
@@ -5931,8 +6038,10 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
                 dependency_is_satisfied(resolver, dep, task) for dep in current_deps
             ):
                 raise DependencyContractBusy(f"{task_id} is in_progress with all dependencies satisfied")
+            unschedulable_in_progress = True
         elif task.get("status") not in {"todo", "blocked"}:
             raise DependencyContractBusy(f"{task_id} is not pre-dispatch todo/blocked")
+        pending_requeue: dict[str, Any] | None = None
         for field in ("review_decision_intent", "review_decision_intent_recovery", "review_decision_resume", "review_requeue_intent", "worker_recovery", "finalize_intent"):
             value = task.get(field)
             if value not in (None, {}, []):
@@ -5940,7 +6049,12 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
                     _dependency_contract_validate_worker_recovery(task_id, task)
                     continue
                 if field == REVIEW_REQUEUE_INTENT_KEY:
-                    _dependency_contract_validate_materialized_review_requeue(task_id, task)
+                    pending_requeue = _dependency_contract_validate_review_requeue(
+                        task_id,
+                        task,
+                        runtime,
+                        unschedulable_in_progress=unschedulable_in_progress,
+                    )
                     continue
                 raise DependencyContractBusy(f"{task_id} has pending {field}")
         bridge = task.get("dev_bridge")
@@ -5972,10 +6086,25 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
         revised["depends_on"] = list(row["depends_on"])
         revised["dependency_tracks"] = {dep: track for dep, track in tracks.items() if dep in row["depends_on"]}
         revised["generation"] = task_assignment_generation(task) + 1
+        previous_snapshot: dict[str, Any] = {
+            "depends_on": old_deps,
+            "dependency_tracks": tracks,
+            "generation": task_assignment_generation(task),
+        }
+        current_snapshot: dict[str, Any] = {
+            key: deepcopy(revised[key]) for key in ("depends_on", "dependency_tracks", "generation")
+        }
+        if pending_requeue is not None:
+            previous_snapshot[REVIEW_REQUEUE_INTENT_KEY] = deepcopy(pending_requeue)
+            revised[REVIEW_REQUEUE_INTENT_KEY] = {
+                **deepcopy(pending_requeue),
+                "task_generation": revised["generation"],
+            }
+            current_snapshot[REVIEW_REQUEUE_INTENT_KEY] = deepcopy(revised[REVIEW_REQUEUE_INTENT_KEY])
         change = {
             "task_id": task_id, "expected_sha256": row["expected_sha256"],
-            "previous": {"depends_on": old_deps, "dependency_tracks": tracks, "generation": task_assignment_generation(task)},
-            "current": {key: deepcopy(revised[key]) for key in ("depends_on", "dependency_tracks", "generation")},
+            "previous": previous_snapshot,
+            "current": current_snapshot,
         }
         revised["contract_revision"] = {
             "kind": "dependency_contract", "request_sha256": digest,

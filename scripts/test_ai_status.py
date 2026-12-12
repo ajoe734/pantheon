@@ -1339,6 +1339,522 @@ class DependencyContractBatchTests(unittest.TestCase):
             self._run(self._request())
         self.assertEqual(self._snapshot(), before)
 
+    def _seed_pending_reopen_case(self, *, waiting_for=None, blockers=None, extra_unsatisfied=False):
+        intent_id = 'review-requeue-' + 'b' * 64
+        pending_intent = {
+            'schema_version': ai_status.REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+            'intent_id': intent_id,
+            'status': 'pending',
+            'task_id': 'CASE-CONT',
+            'task_generation': 2,
+            'owner': 'Codex',
+            'reviewer': 'Claude',
+            'reopened_at': '2026-12-12T03:52:18Z',
+            'reopened_by': 'Human/Ops',
+            'reason': 'Resume original task after prerequisite landed.',
+        }
+        template = deepcopy(self.state['tasks'][0])
+
+        def make_task(task_id, **overrides):
+            row = deepcopy(template)
+            row.update(
+                id=task_id,
+                owner='Codex',
+                reviewer='Claude',
+                status='in_progress',
+                generation=1,
+                depends_on=[],
+                dependency_tracks={},
+                artifacts=[f'services/{task_id.lower()}.py'],
+                target_repo='pantheon',
+                acceptance=['Keep original acceptance'],
+                next='Original next note',
+            )
+            row.pop('waiting_for', None)
+            row.update(overrides)
+            return row
+
+        deps = ['TERMINAL-DONE', 'CHAIR-FUNC', 'ADVISORY-OPEN']
+        if extra_unsatisfied:
+            deps.insert(2, 'PROD-OPEN')
+        case_task = make_task(
+            'CASE-CONT',
+            generation=2,
+            depends_on=deps,
+            dependency_tracks={'CHAIR-FUNC': 'functional'},
+            artifacts=['services/consultation/meetings.py'],
+            next='Resume original PR after PR #8818 merged.',
+            review_requeue_intent=deepcopy(pending_intent),
+        )
+        if waiting_for is not None:
+            case_task['waiting_for'] = waiting_for
+        tasks = [
+            make_task(
+                'CHAIR-FUNC',
+                status='blocked',
+                waiting_for='Human/Ops',
+                artifacts=['services/consultation/chair.py'],
+                completion_tracks={
+                    'functional': {'status': 'done', 'evidence': ['docs/deployment/evidence/chair/evidence.json']},
+                },
+            ),
+            make_task('ADVISORY-OPEN', status='blocked', waiting_for='Human/Ops', artifacts=['scripts/reader_inventory.py']),
+            case_task,
+        ]
+        if extra_unsatisfied:
+            tasks.insert(1, make_task('PROD-OPEN', status='blocked', waiting_for='Human/Ops', artifacts=['services/consultation/models.py']))
+        self.state['tasks'] = tasks
+        self.state[ai_status.TERMINAL_FACTS_KEY] = {
+            'TERMINAL-DONE': {
+                'id': 'TERMINAL-DONE',
+                'status': 'done',
+                'terminal_outcome': 'completed',
+                'generation': 1,
+                'recorded_at': '2026-12-10T00:00:00Z',
+            },
+        }
+        parked = [
+            {'task_id': t['id'], 'owner': 'Codex', 'waiting_for': 'Human/Ops',
+             'message': 'fixture prerequisite parked', 'status': 'open',
+             'created_at': '2026-12-12T03:00:00Z'}
+            for t in tasks if t.get('status') == 'blocked'
+        ]
+        self.state['blockers'] = parked + (deepcopy(blockers) if blockers is not None else [])
+        if self.journal.parent.exists():
+            shutil.rmtree(self.journal.parent)
+        self.runtime = self.runtime_module.default_state()
+        self._seed()
+        return case_task, pending_intent
+
+    def _supervisor_config_for_taskstore(self):
+        import supervisor
+        fixtures = _supervisor_fixtures()
+        ai_status.configure_status_root_paths(self._test_root)
+        config = fixtures.config_fixture(self._test_root)
+        config['paths'].update(self.config['paths'])
+        config['task_state_store'] = {
+            'mode': 'authoritative',
+            'event_log': str(self.journal),
+        }
+        config.setdefault('ready_dispatch', {})['unchanged_task_cooldown_seconds'] = 0
+        return supervisor, fixtures, config
+
+    def test_unschedulable_pending_reopen_revises_rebinds_generation_and_dispatches_once(self):
+        case_task, pending_intent = self._seed_pending_reopen_case()
+        supervisor, fixtures, config = self._supervisor_config_for_taskstore()
+        healthy_runtime = self.runtime_module.load_runtime_state(config)
+        # Force (not setdefault) healthy endpoints so a zero-event plan can
+        # only mean the task is unschedulable, never an unhealthy fixture.
+        healthy_runtime['delivery_health'] = fixtures.healthy_delivery_health(config)
+        self.runtime_module.save_runtime_state(config, healthy_runtime)
+
+        # Before correction: unschedulable due to ADVISORY-OPEN, zero dispatches.
+        pre_status = ai_status.load_state()
+        pre_plan = supervisor.build_dispatch_plan(
+            config, healthy_runtime, pre_status, [], live_total=0
+        )
+        self.assertEqual(pre_plan['events'], [])
+        self.assertEqual(pre_plan.get('health_refresh_targets') or [], [])
+
+        # Construct a stale pre-revision generation-2 event with obsolete deps
+        # to prove old intents/queued events cannot materialize or launch later.
+        stale_task = deepcopy(ai_status.get_task(pre_status, 'CASE-CONT'))
+        stale_event = supervisor.build_dispatch_event(
+            stale_task,
+            'Codex',
+            supervisor.REASON_OWNED_IN_PROGRESS,
+            supervisor.task_index_from_status(config, pre_status),
+        )
+        stale_event.update(
+            event_id='evt-stale-gen2',
+            event_key=stale_event['key'],
+            created_at='2026-12-12T03:53:00Z',
+            target_agent='codex',
+            target_display_name='Codex',
+            delivery_endpoint_id='codex',
+            message='stale pre-revision event',
+            metadata={'task': deepcopy(stale_event['task'])},
+        )
+
+        # Apply the atomic dependency-contract revision removing ADVISORY-OPEN.
+        batch = self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC'])])
+        before = self._snapshot()
+        code, result = self._run(batch)
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'committed')
+
+        after = self._snapshot()
+        self.assertEqual(after['event_count'], before['event_count'] + 1)
+        updated = ai_status.get_task(after['state'], 'CASE-CONT')
+        self.assertEqual(updated['status'], 'in_progress')
+        self.assertEqual(updated['generation'], 3)
+        self.assertEqual(updated['depends_on'], ['TERMINAL-DONE', 'CHAIR-FUNC'])
+        self.assertEqual(updated['dependency_tracks'], {'CHAIR-FUNC': 'functional'})
+        self.assertEqual(updated['next'], case_task['next'])
+        self.assertEqual(updated['owner'], 'Codex')
+        self.assertEqual(updated['reviewer'], 'Claude')
+        expected_rebound = {**pending_intent, 'task_generation': 3}
+        self.assertEqual(updated[ai_status.REVIEW_REQUEUE_INTENT_KEY], expected_rebound)
+        self.assertEqual(
+            updated['contract_revision']['previous'][ai_status.REVIEW_REQUEUE_INTENT_KEY],
+            pending_intent,
+        )
+        self.assertEqual(
+            updated['contract_revision']['current'][ai_status.REVIEW_REQUEUE_INTENT_KEY],
+            expected_rebound,
+        )
+
+        # Exact retry is idempotent and performs zero writes.
+        replay_code, replay_result = self._run(batch)
+        self.assertEqual(replay_code, 0)
+        self.assertEqual(replay_result['status'], 'replayed')
+        self.assertEqual(self._snapshot(), after)
+
+        # A stale generation-2 queued event with obsolete dependencies must not
+        # materialize generation 3, must be skipped by process_queue, and must
+        # fail closed at the final spawn boundary.
+        def drain_outbox(recover_config):
+            latest = supervisor.load_status(recover_config)
+            latest.pop(ai_status.STATUS_ACTIVITY_OUTBOX_KEY, None)
+            supervisor.write_status(recover_config, latest, source='test-outbox-drain')
+            return True
+
+        # Publish the correction's activity outbox first, so the reconciler
+        # below actually scans the stale event instead of returning early.
+        drain_outbox(config)
+        stale_runtime = deepcopy(healthy_runtime)
+        fixtures.with_queue_intents(stale_runtime, stale_event)
+        stale_runtime['seen_event_keys'][stale_event['event_key']] = '2026-12-12T03:53:00Z'
+        self.runtime_module.save_runtime_state(config, stale_runtime)
+        with mock.patch.object(supervisor, 'load_status', side_effect=lambda *a, **k: ai_status.load_state()):
+            self.assertFalse(supervisor.reconcile_review_requeue_materializations(config, stale_runtime))
+        self.assertEqual(
+            ai_status.get_task(self._snapshot()['state'], 'CASE-CONT')[ai_status.REVIEW_REQUEUE_INTENT_KEY]['status'],
+            'pending',
+        )
+        with (
+            mock.patch.object(supervisor, 'load_status', side_effect=lambda *a, **k: ai_status.load_state()),
+            mock.patch.object(supervisor, 'start_worker_for_request') as launch,
+            mock.patch.object(supervisor, 'write_activity_log'),
+        ):
+            supervisor.process_queue(config, stale_runtime)
+        launch.assert_not_called()
+        self.assertEqual(stale_runtime['queue']['events']['evt-stale-gen2']['skip_reason'], 'stale_dispatch_event')
+
+        stale_request = supervisor.DeliveryRequest(
+            agent_id='codex',
+            provider='codex',
+            delivery_mode='codex',
+            task_id='CASE-CONT',
+            reason=supervisor.REASON_OWNED_IN_PROGRESS,
+            message='stale gen2 launch',
+            metadata={'task_generation': 2, 'task': deepcopy(stale_event['task'])},
+        )
+        adapter = mock.Mock()
+        with (
+            mock.patch.object(supervisor, 'load_status', side_effect=lambda *a, **k: ai_status.load_state()),
+            mock.patch.object(supervisor, 'build_adapter', return_value=adapter),
+            mock.patch.object(supervisor, 'worker_commit_progress_snapshot', return_value={}),
+            mock.patch.object(supervisor, 'status_command_runtime_env', return_value={}),
+            mock.patch.object(supervisor, 'status_command_runtime_record_from_env', return_value={}),
+            self.assertRaises(supervisor.StaleDispatchBeforeLaunch),
+        ):
+            supervisor.start_worker_for_request(
+                config,
+                stale_runtime,
+                stale_request,
+                dispatch_event=stale_event,
+                queue_event_id='evt-stale-gen2',
+                attempt_count=1,
+                event_id_for_log='evt-stale-gen2',
+            )
+        adapter.deliver.assert_not_called()
+
+        # On clean runtime, the existing outbox/planner path dispatches exactly
+        # once at generation 3 with the corrected dependencies, materializes the
+        # intent, and suppresses duplicate dispatches even if caches clear.
+        clean_runtime = deepcopy(healthy_runtime)
+        self.runtime_module.save_runtime_state(config, clean_runtime)
+        post_status = ai_status.load_state()
+        post_plan = supervisor.build_dispatch_plan(
+            config, clean_runtime, post_status, [], live_total=0
+        )
+        self.assertEqual(len(post_plan['events']), 1)
+        planned = post_plan['events'][0]
+        self.assertEqual(planned['task_id'], 'CASE-CONT')
+        self.assertEqual(planned['task_generation'], 3)
+        self.assertEqual(planned['review_requeue_intent_id'], pending_intent['intent_id'])
+        self.assertEqual(planned['task']['depends_on'], ['TERMINAL-DONE', 'CHAIR-FUNC'])
+        self.assertEqual(
+            planned['task'][ai_status.REVIEW_REQUEUE_INTENT_KEY],
+            expected_rebound,
+        )
+
+        with (
+            mock.patch.object(supervisor, 'load_status', side_effect=lambda *a, **k: ai_status.load_state()),
+            mock.patch.object(supervisor, 'write_activity_log'),
+            mock.patch('watch_events.write_activity_log'),
+        ):
+            self.assertTrue(supervisor.reserve_dispatch_plan(config, clean_runtime, post_plan))
+        self.runtime_module.save_runtime_state(config, clean_runtime)
+
+        with mock.patch.object(supervisor, 'sync_status_pipeline', side_effect=drain_outbox):
+            self.assertTrue(supervisor.reconcile_review_requeue_materializations(config))
+
+        materialized_status = ai_status.load_state()
+        materialized_task = ai_status.get_task(materialized_status, 'CASE-CONT')
+        materialized_intent = materialized_task[ai_status.REVIEW_REQUEUE_INTENT_KEY]
+        queued = supervisor.queue_events(clean_runtime)
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(materialized_intent['status'], 'materialized')
+        self.assertEqual(materialized_intent['intent_id'], pending_intent['intent_id'])
+        self.assertEqual(materialized_intent['task_generation'], 3)
+        self.assertEqual(materialized_intent['queue_event_id'], queued[0]['event_id'])
+        self.assertEqual(materialized_intent['event_key'], queued[0]['event_key'])
+
+        # The one reserved generation-3 event stays valid for late delivery.
+        task_map = supervisor.task_index_from_status(config, materialized_status)
+        self.assertIsNone(supervisor.stale_dispatch_skip_message(config, queued[0], task_map))
+        admission = supervisor.evaluate_queued_delivery_admission(
+            config, clean_runtime, queued[0], task_map, queued
+        )
+        self.assertIsNotNone(admission)
+        self.assertTrue(admission.eligible)
+
+        # Even after clearing queue history and seen_event_keys with cooldown=0,
+        # the canonical materialized ack prevents any duplicate dispatch.
+        restarted_runtime = deepcopy(clean_runtime)
+        restarted_runtime['queue']['events'] = {}
+        restarted_runtime['seen_event_keys'] = {}
+        dup_plan = supervisor.build_dispatch_plan(
+            config, restarted_runtime, materialized_status, [], live_total=0
+        )
+        self.assertEqual(dup_plan['events'], [])
+
+        # Exact dependency-contract retry after materialization still replays safely.
+        post_mat_snapshot = self._snapshot()
+        post_replay_code, post_replay = self._run(batch)
+        self.assertEqual(post_replay_code, 0)
+        self.assertEqual(post_replay['status'], 'replayed')
+        self.assertEqual(self._snapshot(), post_mat_snapshot)
+
+    def test_pending_reopen_rejects_stale_cas_stale_or_mismatched_intent_and_schedulable_task(self):
+        _, pending_intent = self._seed_pending_reopen_case()
+
+        # 1. Stale CAS must fail without append.
+        stale_batch = self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC'])])
+        stale_batch['tasks'][0]['expected_sha256'] = '0' * 64
+        before = self._snapshot()
+        with self.assertRaisesRegex(SystemExit, 'CAS failed'):
+            self._run(stale_batch)
+        self.assertEqual(self._snapshot(), before)
+
+        # 2. Stale, mismatched, malformed, or wrong-status intents fail closed (exit 75).
+        bad_intents = [
+            ('stale_generation', {**pending_intent, 'task_generation': 1}),
+            ('future_generation', {**pending_intent, 'task_generation': 3}),
+            ('bool_generation', {**pending_intent, 'task_generation': True}),
+            ('float_generation', {**pending_intent, 'task_generation': 2.0}),
+            ('str_generation', {**pending_intent, 'task_generation': '2'}),
+            ('bool_schema_version', {**pending_intent, 'schema_version': True}),
+            ('wrong_schema_version', {**pending_intent, 'schema_version': 2}),
+            ('mismatched_task_id', {**pending_intent, 'task_id': 'OTHER-TASK'}),
+            ('mismatched_owner', {**pending_intent, 'owner': 'Codex2'}),
+            ('mismatched_reviewer', {**pending_intent, 'reviewer': 'Gemini'}),
+            ('short_intent_id', {**pending_intent, 'intent_id': 'review-requeue-short'}),
+            ('bad_prefix_intent_id', {**pending_intent, 'intent_id': 'other-' + 'b' * 64}),
+            ('extra_key', {**pending_intent, 'unexpected': 'field'}),
+            ('missing_reason', {k: v for k, v in pending_intent.items() if k != 'reason'}),
+            ('blank_reason', {**pending_intent, 'reason': '   '}),
+            ('blank_reopened_at', {**pending_intent, 'reopened_at': ''}),
+            ('unauthorized_reopened_by', {**pending_intent, 'reopened_by': 'Codex2'}),
+            ('materialized_while_in_progress', {
+                **pending_intent,
+                'status': 'materialized',
+                'queue_event_id': 'evt-1',
+                'event_key': 'key-1',
+                'materialized_at': '2026-12-12T03:53:00Z',
+            }),
+        ]
+        for label, bad_intent in bad_intents:
+            with self.subTest(bad_intent=label):
+                current = ai_status.load_state()
+                task = ai_status.get_task(current, 'CASE-CONT')
+                task['status'] = 'in_progress'
+                task['generation'] = 2
+                task['depends_on'] = ['TERMINAL-DONE', 'CHAIR-FUNC', 'ADVISORY-OPEN']
+                task[ai_status.REVIEW_REQUEUE_INTENT_KEY] = deepcopy(bad_intent)
+                ai_status.append_state_commit(self.journal, current, source=f'bad-intent-{label}')
+                before = self._snapshot()
+                code, _ = self._run(self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC'])]))
+                self.assertEqual(code, 75)
+                self.assertEqual(self._snapshot(), before)
+
+        # 3. Pending review_requeue_intent on blocked or todo stays busy (exit 75).
+        for status in ('blocked', 'todo'):
+            with self.subTest(disallowed_status=status):
+                current = ai_status.load_state()
+                task = ai_status.get_task(current, 'CASE-CONT')
+                task['status'] = status
+                task['waiting_for'] = 'Human/Ops' if status == 'blocked' else ''
+                task['next'] = 'Operator says unblock immediately'
+                task['depends_on'] = ['TERMINAL-DONE', 'CHAIR-FUNC', 'ADVISORY-OPEN']
+                task[ai_status.REVIEW_REQUEUE_INTENT_KEY] = deepcopy(pending_intent)
+                ai_status.append_state_commit(self.journal, current, source=f'status-{status}')
+                before = self._snapshot()
+                code, _ = self._run(self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC'])]))
+                self.assertEqual(code, 75)
+                self.assertEqual(self._snapshot(), before)
+
+        # 4. Schedulable in_progress (all dependencies satisfied) with valid
+        # pending reopen stays busy (exit 75).
+        current = ai_status.load_state()
+        task = ai_status.get_task(current, 'CASE-CONT')
+        task['status'] = 'in_progress'
+        task.pop('waiting_for', None)
+        task['depends_on'] = ['TERMINAL-DONE', 'CHAIR-FUNC']
+        task[ai_status.REVIEW_REQUEUE_INTENT_KEY] = deepcopy(pending_intent)
+        ai_status.append_state_commit(self.journal, current, source='schedulable-in-progress')
+        before = self._snapshot()
+        code, _ = self._run(self._request([('CASE-CONT', ['TERMINAL-DONE'])]))
+        self.assertEqual(code, 75)
+        self.assertEqual(self._snapshot(), before)
+
+    def test_pending_reopen_rejects_active_runtime_fences_and_prior_intent_dispatch(self):
+        _, pending_intent = self._seed_pending_reopen_case()
+        intent_id = pending_intent['intent_id']
+        batch = self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC'])])
+
+        busy_runtimes = []
+        # Active worker
+        rt = deepcopy(self.runtime)
+        rt['workers']['run-active'] = {'task_id': 'CASE-CONT', 'status': 'running', 'queue_event_id': 'evt-1'}
+        busy_runtimes.append(('active_worker', rt))
+        # Queued launch event
+        rt = deepcopy(self.runtime)
+        rt['queue']['events']['evt-queued'] = {'status': 'pending', 'intent': {'task_id': 'CASE-CONT'}}
+        busy_runtimes.append(('queued_event', rt))
+        # Active / uncorrelated worktree lease
+        rt = deepcopy(self.runtime)
+        rt['worker_worktrees'] = {'leases': {'lease-1': {'task_id': 'CASE-CONT'}}}
+        busy_runtimes.append(('worktree_lease', rt))
+        # Off-lock phase reservation
+        rt = deepcopy(self.runtime)
+        rt['supervisor']['runtime_phase_reservations'] = {'process_queue': {'token': 'off-lock'}}
+        busy_runtimes.append(('offlock_reservation', rt))
+        # Completed queue event that already observed this exact pending intent_id
+        rt = deepcopy(self.runtime)
+        rt['queue']['events']['evt-already-reserved'] = {
+            'status': 'completed',
+            'event_key': f'dispatcher:Codex:CASE-CONT:owned_in_progress_dispatch:{intent_id}',
+            'intent': {'task_id': 'CASE-CONT', 'review_requeue_intent_id': intent_id},
+        }
+        busy_runtimes.append(('settled_queue_event_matching_intent', rt))
+        # Seen event key referencing this exact pending intent_id
+        rt = deepcopy(self.runtime)
+        rt['seen_event_keys'] = {f'dispatcher:Codex:CASE-CONT:{intent_id}': '2026-12-12T03:53:00Z'}
+        busy_runtimes.append(('seen_event_key_matching_intent', rt))
+        # Completed worker whose snapshot references this exact pending intent_id
+        rt = deepcopy(self.runtime)
+        rt['workers']['run-settled'] = {
+            'task_id': 'CASE-CONT',
+            'status': 'completed',
+            'request_snapshot': {'review_requeue_intent_id': intent_id},
+        }
+        busy_runtimes.append(('settled_worker_matching_intent', rt))
+        # Malformed seen_event_keys
+        rt = deepcopy(self.runtime)
+        rt['seen_event_keys'] = ['not-a-mapping']
+        busy_runtimes.append(('malformed_seen_event_keys', rt))
+
+        for label, rt in busy_runtimes:
+            with self.subTest(fence=label):
+                Path(self.config['paths']['state_file']).write_text(json.dumps(rt))
+                before = self._snapshot()
+                code, _ = self._run(batch)
+                self.assertEqual(code, 75)
+                self.assertEqual(self._snapshot(), before)
+
+    def test_pending_reopen_preserves_genuine_holds_and_remaining_unsatisfied_dependencies(self):
+        # 1. Human/Ops hold + open blocker on unschedulable in_progress with pending reopen:
+        # dependency revision succeeds without clearing the hold, and planner emits 0 events.
+        blockers = [{
+            'task_id': 'CASE-CONT',
+            'owner': 'Codex',
+            'waiting_for': 'Human/Ops',
+            'message': 'External approval hold must remain intact',
+            'status': 'open',
+            'created_at': '2026-12-12T03:50:00Z',
+        }]
+        self._seed_pending_reopen_case(waiting_for='Human/Ops', blockers=blockers)
+        supervisor, fixtures, config = self._supervisor_config_for_taskstore()
+        healthy_runtime = self.runtime_module.load_runtime_state(config)
+        # Force (not setdefault) healthy endpoints so a zero-event plan can
+        # only mean the task is unschedulable, never an unhealthy fixture.
+        healthy_runtime['delivery_health'] = fixtures.healthy_delivery_health(config)
+        self.runtime_module.save_runtime_state(config, healthy_runtime)
+
+        batch = self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC'])])
+        code, result = self._run(batch)
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'committed')
+        held_state = ai_status.load_state()
+        held_task = ai_status.get_task(held_state, 'CASE-CONT')
+        self.assertEqual(held_task['waiting_for'], 'Human/Ops')
+        self.assertEqual([b for b in held_state['blockers'] if b['task_id'] == 'CASE-CONT'], blockers)
+        self.assertEqual(
+            supervisor.build_dispatch_plan(config, healthy_runtime, held_state, [], live_total=0)['events'],
+            [],
+        )
+
+        # 2. Hosted task with execution_authorization + waiting_for preserves both and never dispatches.
+        self._seed_pending_reopen_case(waiting_for='Human/Ops')
+        current = ai_status.load_state()
+        hosted = ai_status.get_task(current, 'CASE-CONT')
+        hosted['dev_bridge'] = {'work_class': 'hosted', 'task_spec_hash': 'a' * 64}
+        hosted['execution_authorization'] = {'status': 'pending_authorization'}
+        hosted['execution_authorization_policy'] = {'requires_execution_authorization': True}
+        ai_status.append_state_commit(self.journal, current, source='hosted-hold-pending-reopen')
+        self.runtime_module.save_runtime_state(config, healthy_runtime)
+        code, _ = self._run(self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC'])]))
+        self.assertEqual(code, 0)
+        hosted_after = ai_status.load_state()
+        hosted_task = ai_status.get_task(hosted_after, 'CASE-CONT')
+        self.assertEqual(hosted_task['waiting_for'], 'Human/Ops')
+        self.assertEqual(hosted_task['execution_authorization'], {'status': 'pending_authorization'})
+        self.assertEqual(
+            supervisor.build_dispatch_plan(config, healthy_runtime, hosted_after, [], live_total=0)['events'],
+            [],
+        )
+
+        # 3. Privileged security/live work_class remains rejected even with valid pending reopen.
+        for work_class in ('security', 'live'):
+            with self.subTest(work_class=work_class):
+                self._seed_pending_reopen_case()
+                current = ai_status.load_state()
+                ai_status.get_task(current, 'CASE-CONT')['dev_bridge'] = {'work_class': work_class}
+                ai_status.append_state_commit(self.journal, current, source=f'priv-{work_class}')
+                before = self._snapshot()
+                with self.assertRaisesRegex(SystemExit, 'privileged/catalog'):
+                    self._run(self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC'])]))
+                self.assertEqual(self._snapshot(), before)
+
+        # 4. Removing only the advisory dependency while a real product dependency
+        # (PROD-OPEN) remains unsatisfied keeps the task unschedulable (0 dispatches).
+        self._seed_pending_reopen_case(extra_unsatisfied=True)
+        self.runtime_module.save_runtime_state(config, healthy_runtime)
+        code, _ = self._run(self._request([('CASE-CONT', ['TERMINAL-DONE', 'CHAIR-FUNC', 'PROD-OPEN'])]))
+        self.assertEqual(code, 0)
+        remaining_state = ai_status.load_state()
+        remaining_task = ai_status.get_task(remaining_state, 'CASE-CONT')
+        self.assertEqual(remaining_task['depends_on'], ['TERMINAL-DONE', 'CHAIR-FUNC', 'PROD-OPEN'])
+        self.assertEqual(remaining_task['dependency_tracks'], {'CHAIR-FUNC': 'functional'})
+        self.assertEqual(remaining_task[ai_status.REVIEW_REQUEUE_INTENT_KEY]['task_generation'], 3)
+        self.assertEqual(
+            supervisor.build_dispatch_plan(config, healthy_runtime, remaining_state, [], live_total=0)['events'],
+            [],
+        )
+
 
 class HumanOpsStatusWrapperTests(unittest.TestCase):
     def test_wrapper_selects_explicit_local_human_ops_mode(self) -> None:
