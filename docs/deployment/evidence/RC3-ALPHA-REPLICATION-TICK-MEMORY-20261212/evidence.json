@@ -5,7 +5,7 @@
  "source_base": "origin/dev 76d5e430c (== HEAD at task start); served ea4eb09fc is an ancestor of origin/dev",
  "stage_status": {
   "source": "done: 3 files changed (see changes)",
-  "tested": "done: new tests fail on the unfixed controller (5 failed, 1 passed); final-source batch 51 passed; earlier full batches 63 + 151 + 6 passed (before the _due/_run_batch wrapping refinement; schedule and integration suites not re-run after it)",
+  "tested": "done: new tests fail on the unfixed controller (5 failed, 1 passed); after the final source edit test_replication_controller + test_card_gate_evaluation_ready 51 passed and test_alpha_template_schedule (all but test_cycle_directories_beyond_keep_are_removed, untouched code) + test_card_gate_evaluation_ready 37 passed; earlier full batches (alpha_replication 151, card admission integration 6) were run before the final _due/_run_batch refinement and not re-run",
   "merged": "not done: no PR yet",
   "deployed": "not done: nothing deployed; no Dev container touched, restarted or re-limited",
   "accepted": "not done: AC6 (>=10 min 1 s cgroup sampling on the exact Dev deployment) and AC7 (independent review) are open"
@@ -46,8 +46,9 @@
   ],
   "adjusted": "none: the existing test_card_gate_evaluation_ready.py is unchanged and passes",
   "runs": [
-   "test_replication_controller.py + tests/test_card_gate_evaluation_ready.py: 51 passed after the final source edit",
-   "before that edit: alpha_replication remaining files 151 passed, test_alpha_template_schedule 12 files-run included in a 63-pass batch, test_card_admission_production_integration 6 passed"
+   "test_replication_controller.py + tests/test_card_gate_evaluation_ready.py: 51 passed (final source)",
+   "test_alpha_template_schedule.py minus one slow test + test_card_gate_evaluation_ready.py: 37 passed (final source)",
+   "before the final refinement: remaining alpha_replication files 151 passed; test_card_admission_production_integration.py 6 passed"
   ]
  },
  "not_changed": "card_production_wiring.py and test_card_production_wiring.py untouched",
