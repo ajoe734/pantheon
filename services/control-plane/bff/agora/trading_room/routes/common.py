@@ -987,9 +987,15 @@ def _validate_widget_runtime_fields(
     widget: Dict[str, Any], entry: Dict[str, Any], *, checksum: str, path: str
 ) -> List[str]:
     """Fail closed on pin conflicts, unapproved plugins and unpinned Vega runtimes."""
+    chart = widget.get("chartSpec")
+    # Checked before the legacy early return: an explicit chart version reaches the dependency lock.
+    errors: List[str] = [
+        f"{path}.chartSpec.{key} is unsupported"
+        for key in ("spec_version", "version")
+        if isinstance(chart, dict) and chart.get(key) is not None and str(chart[key]) not in ("1.0", "2.0", "2.1")
+    ]
     if not (_WIDGET_RUNTIME_FIELDS & set(widget)) and not _is_vega_widget(widget):
-        return []
-    errors: List[str] = []
+        return errors
     for name, aliases in _WIDGET_RUNTIME_FIELD_ALIASES.items():
         present = [widget[a] for a in aliases if widget.get(a) is not None]
         if any(value != present[0] for value in present[1:]):
@@ -1037,11 +1043,6 @@ def _validate_widget_runtime_fields(
         ):
             errors.append(f"{path}: vega_lite widget requires exact vega pins")
 
-    chart = widget.get("chartSpec")
-    if isinstance(chart, dict):
-        for _key in ("spec_version", "version"):
-            if _key in chart and chart[_key] is not None and str(chart[_key]) not in ("1.0", "2.0", "2.1"):
-                errors.append(f"{path}.chartSpec.{_key} is unsupported")
     if isinstance(chart, dict) and chart.get("spec_version") in ("2.0", "2.1"):
         errors.extend(
             f"{path}.chartSpec: {e['message']}"

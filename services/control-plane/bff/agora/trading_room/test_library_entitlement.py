@@ -563,7 +563,11 @@ def test_widget22_negative_controls_are_refused_and_legacy_lock_unchanged():
 def test_unsupported_explicit_chart_spec_version_refused_before_lock():
     client = _client()
     for bad in ("latest", "*", "9.9"):
-        for payload in (_vega_widget(), _widget22()):
+        plain = _vega_widget()  # legacy shape: no WidgetSpec runtime fields at all
+        for field in ("rendererAdapter", "renderer_adapter", "dependency_pins", "registryVersion",
+                      "registry_version", "registryChecksum"):
+            plain.pop(field)
+        for payload in (plain, _vega_widget(), _widget22()):
             payload["chartSpec"]["spec_version"] = bad
             r = _create(client, payload)
             assert r.status_code == 422, (bad, r.text)
