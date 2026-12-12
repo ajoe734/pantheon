@@ -17,6 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import supervisor
 import test_supervisor as fixtures
+from scripts import ai_status
 from rewrite import dispatch_admission as admission
 from rewrite import provider_health as health
 
@@ -211,6 +212,9 @@ class SharedQuotaConfigTests(unittest.TestCase):
         for key in ("paths", "task_state_store"):
             self.config[key] = harness.config[key]
         harness.config = self.config
+        source = harness.root.parent / "source"
+        source.mkdir()
+        self.enterContext(mock.patch.object(supervisor, "worker_worktree_source_root", return_value=source))
         task = fixtures.task_fixture(owner="Claude2", reviewer="Codex", status="in_progress")
         supervisor.write_status(self.config, {"tasks": [task], "blockers": [], "handoffs": []},
                                 source="test-owner-quota-seed")
@@ -229,13 +233,105 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertEqual([name for name in (*exhausted, "codex", "codex2")
                           if supervisor.agent_can_take_task(self.config, name, task, state=state)],
                          ["codex"])
-        worker = harness._worker(agent_id="claude2")
-        harness._store_started(state, worker)
-        return harness, state, worker
+        return harness, state, task
+
+    def test_lost_owner_deferred_reviewer_requires_configured_independence(self):
+        _, state, task = self._lost_owner_replay()
+        receipt = {"status": "pending", "recovery_role": "owner",
+                   "reason_kind": "worker_process_missing", "worker": {"agent": "Claude2"}}
+
+        def pair(config, **changes):
+            candidate = {**task, **changes}
+            return supervisor.worker_recovery_assignment_pair(
+                config, state, {"tasks": [candidate]}, candidate, receipt)
+
+        self.assertEqual(pair(self.config, reviewer="Human/Ops"), ("Codex", "Human/Ops"))
+        for changes in ({"waiting_for": "Human/Ops"}, {"status": "todo"},
+                        {"status": "review_approved"}, {"execution_resources": ["pantheon-dev"]},
+                        {"completion_tracks": {"hosted": {"status": "pending"}}}):
+            with self.subTest(changes=changes):
+                self.assertIsNone(pair(self.config, **changes))
+        # Neither an implementation-only lane nor a same-family, self,
+        # missing or disabled identity can become a deferred reviewer.
+        config = copy.deepcopy(self.config)
+        policy = config["worker_reassignment"]
+        policy["reviewer_fallbacks"] = {"Codex": ["Codex", "Codex2", "Unknown", "PiAstra"]}
+        self.assertIsNone(pair(config))
+        policy["reviewer_fallbacks"]["Codex"].append("Claude2")
+        self.assertEqual(pair(config), ("Codex", "Claude2"))
+        config["agents"]["claude2"]["max_parallel"] = 0
+        self.assertIsNone(pair(config))
+        policy["reviewer_fallbacks"]["Codex"].append("Claude")
+        del config["providers"]["claude"]
+        self.assertIsNone(pair(config))
+
+    def test_lost_owner_capacity_and_ready_pair_priority(self):
+        _, state, task = self._lost_owner_replay()
+        receipt = {"status": "pending", "recovery_role": "owner",
+                   "reason_kind": "worker_process_missing", "worker": {"agent": "Claude2"}}
+
+        def pair(snapshot):
+            return supervisor.worker_recovery_assignment_pair(
+                self.config, snapshot, {"tasks": [task]}, task, receipt)
+
+        down = copy.deepcopy(state)
+        lane = supervisor.delivery_lane_for_agent(self.config, "codex")
+        self.fail_quota(down, lane)
+        self.assertIsNone(pair(down))
+        full = copy.deepcopy(state)
+        for i, slot in enumerate(lane.endpoints[2:], 2):
+            full["workers"][f"busy-{i}"] = {
+                "agent_id": slot.endpoint_id, "logical_agent_id": "codex",
+                "provider": slot.provider_id, "status": "running", "task_id": f"OTHER-{i}"}
+        self.assertIsNone(pair(full))
+        transient = copy.deepcopy(state)
+        transient["delivery_health"]["accounts"].clear()
+        account = lane.endpoints[0].account_id
+        transient["delivery_health"]["accounts"][account] = state["delivery_health"]["accounts"][account]
+        self.assertIsNone(pair(transient))
+        # A later ready pair must beat the first owner's deferred pair.
+        policy = self.config["worker_reassignment"]
+        policy["owner_fallbacks"] = {"Claude2": ["Codex", "Antigravity"]}
+        self.assertEqual(pair(state), ("Codex", "Claude"))
+        fresh = self.healthy(("antigravity",))["delivery_health"]
+        for bucket in ("accounts", "endpoints"):
+            state["delivery_health"][bucket].update(fresh[bucket])
+        self.assertEqual(pair(state), ("Antigravity", "Codex"))
 
     def test_lost_owner_resumes_once_before_independent_review(self):
-        harness, state, worker = self._lost_owner_replay()
-        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=harness._drain_status_outbox):
+        harness, state, task = self._lost_owner_replay()
+        worker = harness._worker(agent_id="claude2")
+        harness._store_started(state, worker)
+        audit = []
+
+        def drain(config):
+            audit.extend(supervisor.load_status(config)["status_activity_outbox"]["events"])
+            return harness._drain_status_outbox(config)
+
+        source = harness.root.parent / "source"
+        git = fixtures.LostLeaseWorkspaceRecoveryTests._git
+        git(source, "init", "-b", "dev")
+        git(source, "config", "user.name", "Test")
+        git(source, "config", "user.email", "test@example.com")
+        git(source, "init", "--bare", "../remote.git")
+        git(source, "remote", "add", "origin", "../remote.git")
+        git(source, "commit", "--allow-empty", "-m", "base")
+        git(source, "push", "origin", "dev")
+        git(source, "checkout", "-b", "task/TASK-1")
+
+        def push(owner, reviewer):
+            (source / "source.txt").write_text(owner)
+            git(source, "add", "source.txt")
+            git(source, "commit", "-m", "source", "-m",
+                f"LLM-Agent: {owner}\nTask-ID: TASK-1\nReviewer: {reviewer}")
+            git(source, "push", "origin", "HEAD")
+            binding = fixtures.review_admission_binding(head_sha=git(source, "rev-parse", "HEAD"))
+            binding["base_sha"] = git(source, "rev-parse", "origin/dev")
+            return binding
+
+        original = push("Claude2", "Codex")
+        self.assertEqual(supervisor.task_branch_incumbent_pair(self.config, task), ("Claude2", "Codex"))
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain):
             self.assertTrue(supervisor.recover_lost_worker_lease(
                 self.config, state, worker, reason_kind="worker_process_missing",
                 reason="synthetic terminal quota"))
@@ -254,6 +350,80 @@ class SharedQuotaConfigTests(unittest.TestCase):
             self.assertEqual([(e["target_agent"], e["task_generation"]) for e in events],
                              [("codex", 3)])
             self.assertEqual(len(state["workers"]), 3)
+            # Restart after launch, before lineage backfill.
+            event_id = events[0]["event_id"]
+            state["workers"]["replacement"] = {
+                "run_id": "replacement", "queue_event_id": event_id, "task_id": "TASK-1",
+                "task_generation": 3, "status": "running", "recovery_receipt_id": receipt_id,
+            }
+            supervisor.reconcile_pending_worker_recoveries(self.config, state)
+            latest = supervisor.load_status(self.config)
+            self.assertEqual(latest[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_id]["status"],
+                             "materialized")
+            state["workers"]["replacement"]["status"] = "completed"
+            state["queue"]["events"][event_id]["status"] = "completed"
+
+        (assignment,) = [e for e in audit if e["type"] == "task_reassigned"]
+        self.assertNotIn("review_independence_exception", assignment)
+        task = latest["tasks"][0]
+        args = ["TASK-1", task["reviewer"], "review the replacement head"]
+        # Only the external PR lookup and I/O are simulated. Check real git
+        # trailers and the supervisor's generation-bound reassignment event.
+        with (
+            mock.patch.object(Path, "cwd", return_value=source),
+            mock.patch.object(ai_status, "_activity_events_across_sources", return_value=audit),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch.object(ai_status, "consume_external_mutation_preflight",
+                              return_value={"delivery_binding": original}) as preflight,
+            mock.patch.object(ai_status, "current_actor", return_value="Claude2") as actor,
+        ):
+            with self.assertRaisesRegex(SystemExit, "Only the owner"):
+                ai_status.command_handoff(latest, args)
+            actor.return_value = "Codex"
+            with self.assertRaisesRegex(SystemExit, "Reviewer: Codex"):
+                ai_status.command_handoff(latest, args)
+            changed = push("Codex", task["reviewer"])
+            self.assertEqual(supervisor.task_branch_incumbent_pair(self.config, task),
+                             ("Codex", task["reviewer"]))
+            preflight.return_value = {"delivery_binding": changed}
+            with mock.patch.object(ai_status, "_activity_events_across_sources", return_value=[]):
+                with self.assertRaisesRegex(SystemExit, "LLM-Agent: Claude2"):
+                    ai_status.command_handoff(latest, args)
+            ai_status.command_handoff(latest, args)
+        self.assertEqual(task["status"], "review")
+        self.assertEqual(task["delivery_binding"], changed)
+        self.assertNotIn("review_binding", task)
+        supervisor.write_status(self.config, latest, source="test-replacement-handoff")
+
+        def plan():
+            return supervisor.build_dispatch_plan(
+                self.config, state, latest, supervisor.queue_events(state), live_total=2)
+
+        self.assertEqual(plan()["events"], [])
+        self.now += timedelta(minutes=6)
+        self.assertEqual(plan()["events"], [])
+        endpoint = supervisor.delivery_lane_for_agent(self.config, "claude").endpoints[0]
+        state["delivery_health"] = health.apply_probe(
+            state["delivery_health"], endpoint_id=endpoint.endpoint_id, account_id=endpoint.account_id,
+            probe={"source": "live", "ready": True}, observed_at=self.now)
+        review = plan()
+        self.assertEqual([(e["target_agent"], e["reason"]) for e in review["events"]],
+                         [("Claude", supervisor.REASON_REVIEW_READY)])
+        self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, review))
+        self.assertFalse(supervisor.reserve_dispatch_plan(self.config, state, review))
+        with (
+            mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+            mock.patch.object(supervisor, "check_worker_tree_clean", return_value=(True, None)),
+            mock.patch.object(supervisor, "sync_dispatched_task_status"),
+            mock.patch.object(supervisor, "start_worker_for_request",
+                              return_value=(True, "review-run", {"auto_delivered": True})) as launch,
+        ):
+            supervisor.process_queue(self.config, state)
+            supervisor.process_queue(self.config, state)
+        launch.assert_called_once()
+        request = launch.call_args.args[2]
+        self.assertEqual((request.agent_id, request.reason), ("claude", supervisor.REASON_REVIEW_READY))
+        self.assertEqual(request.metadata["task"]["delivery_binding"], changed)
 
     def test_canonical_recovery_holds_then_reserves_one_fallback(self):
         # Reuse the existing isolated authoritative TaskStore harness, retaining
