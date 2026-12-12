@@ -460,6 +460,31 @@ def test_cli_agreeing_pair_and_profile_keep_the_positive_control(tmp_path, capsy
     assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
 
 
+ROW = PAIR["plugin_artifacts"][0]
+CONFLICTING_CLAIMS = {
+    "commit": {"commit": "9" * 40}, "frontend.commitSha": {"frontend": {"commitSha": "9" * 40}},
+    "bffSourceCommitSha": {"bffSourceCommitSha": "9" * 40}, "bff.sourceCommitSha": {"bff": {"sourceCommitSha": "9" * 40}},
+    "pluginId": {"pluginArtifacts": [{**ROW, "pluginId": "other"}]},
+    "digestSha256": {"pluginArtifacts": [{**ROW, "digestSha256": "d" * 64}]},
+}
+AGREEING_CLAIMS = {
+    "commit": FE, "frontend": {"commitSha": FE}, "bffSourceCommitSha": BE, "bff": {"sourceCommitSha": BE},
+    "pluginArtifacts": [{**ROW, "pluginId": ROW["plugin_id"], "digestSha256": ROW["digest_sha256"]}],
+}
+
+
+@pytest.mark.parametrize("kind", sorted(CONFLICTING_CLAIMS))
+def test_cli_conflicting_release_or_plugin_alias_is_never_accepted(tmp_path, capsys, kind):
+    assert _cli(tmp_path, good(), _fetch_with(fe=CONFLICTING_CLAIMS[kind])) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivery_states"]["accepted"] == "no" and any("contradictory" in m for m in out["problems"])
+
+
+def test_cli_agreeing_release_and_plugin_aliases_are_the_positive_control(tmp_path, capsys):
+    assert _cli(tmp_path, good(), _fetch_with(fe=AGREEING_CLAIMS)) == 0
+    assert json.loads(capsys.readouterr().out)["delivery_states"]["accepted"] == "yes"
+
+
 @pytest.mark.parametrize("drift", [[{**OBSERVED, "registry_release": "changed"}], [{**OBSERVED}], ["x"], "bad"])
 def test_cli_recorded_drift_is_rejected_independently_of_summary_flags(tmp_path, capsys, drift):
     evidence = good()

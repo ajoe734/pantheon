@@ -189,13 +189,26 @@ class Report:
 
 # --------------------------------------------------------------------------- identity / delivery states
 
-def plugin_identities(raw: Any) -> list[dict[str, Any]]:
-    """Normalise a published plugin list to ``{plugin_id, digest_sha256}`` rows (malformed rows keep ``None``)."""
+def one_claim(conflicts: list[str], label: str, *values: Any) -> Any:
+    """First supplied value of one fact published under several names; disagreement is recorded, never dropped."""
+    supplied = [x for x in values if x not in (None, "")]
+    distinct = sorted({str(x) for x in supplied})
+    if len(distinct) > 1:
+        conflicts.append(f"served documents publish contradictory {label} values {distinct!r}")
+    return supplied[0] if supplied else None
+
+
+def plugin_identities(raw: Any, conflicts: list[str] | None = None) -> list[dict[str, Any]]:
+    """Normalise a published plugin list to ``{plugin_id, digest_sha256}`` rows (malformed rows keep ``None``).
+
+    Disagreeing spellings of one field are appended to ``conflicts``."""
+    conflicts = [] if conflicts is None else conflicts
     rows: list[dict[str, Any]] = []
     for p in raw if isinstance(raw, list) else []:
         m = p if isinstance(p, Mapping) else {}
-        rows.append({"plugin_id": m.get("plugin_id") or m.get("pluginId"),
-                     "digest_sha256": m.get("digest_sha256") or m.get("digestSha256")})
+        rows.append({"plugin_id": one_claim(conflicts, "plugin_id/pluginId", m.get("plugin_id"), m.get("pluginId")),
+                     "digest_sha256": one_claim(conflicts, "digest_sha256/digestSha256",
+                                                m.get("digest_sha256"), m.get("digestSha256"))})
     return rows
 
 
@@ -241,14 +254,18 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
     m_rel, v_rel = manifest.get("registryRelease"), version.get("registry_release")
     if m_rel and v_rel and m_rel != v_rel:
         conflicts.append(f"FE manifest registryRelease {m_rel!r} contradicts /bff/version registry_release {v_rel!r}")
-    m_plug, v_plug = plugin_identities(manifest.get("pluginArtifacts")), plugin_identities(version.get("plugin_artifacts"))
+    m_plug = plugin_identities(manifest.get("pluginArtifacts"), conflicts)
+    v_plug = plugin_identities(version.get("plugin_artifacts"), conflicts)
     if m_plug and v_plug and sorted(map(repr, map(sorted_items, m_plug))) != sorted(map(repr, map(sorted_items, v_plug))):
         conflicts.append("FE manifest pluginArtifacts contradict /bff/version plugin_artifacts")
-    for label, values in (("pair_id", (manifest.get("pairId"), version.get("pair_id"))),
-                          ("profile", (manifest.get("profile"), manifest.get("deploymentProfile"), version.get("profile")))):
-        supplied = sorted({str(x) for x in values if x not in (None, "")})
-        if len(supplied) > 1:  # every supplied value is compared; none silently wins
-            conflicts.append(f"served documents publish contradictory {label} values {supplied!r}")
+    fe_block, bff_block = (manifest.get(k) if isinstance(manifest.get(k), Mapping) else {} for k in ("frontend", "bff"))
+    # The release claim sets the nonprod deploy workflow requires to agree; the observed SHA stays the primary field.
+    one_claim(conflicts, "FE release SHA", manifest.get("frontendSha"), manifest.get("commit"), fe_block.get("commitSha"))
+    one_claim(conflicts, "BFF release SHA", manifest.get("bffCommit"), manifest.get("bffSourceCommitSha"),
+              bff_block.get("sourceCommitSha"))
+    pair_id = one_claim(conflicts, "pair_id", manifest.get("pairId"), version.get("pair_id"))
+    profile = one_claim(conflicts, "profile", manifest.get("profile"), manifest.get("deploymentProfile"),
+                        version.get("profile"))
     plugins = m_plug or v_plug
     if not plugins:  # no inline identities: the served FE build manifest is the remaining existing source
         try:
@@ -262,8 +279,8 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
         "deployment_state": manifest.get("deploymentState"),
         "registry_release": m_rel or v_rel,
         "plugin_artifacts": plugins,
-        "pair_id": manifest.get("pairId") or version.get("pair_id"),
-        "profile": manifest.get("profile") or manifest.get("deploymentProfile") or version.get("profile"),
+        "pair_id": pair_id,
+        "profile": profile,
         "identity_conflicts": conflicts,
     }
 
@@ -304,8 +321,8 @@ def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ance
     elif live_rel != expected_rel:
         problems.append(f"hosted Registry release {live_rel!r} differs from evidence exact_pair.registry_release {expected_rel!r}")
     problems.extend(str(c) for c in observed.get("identity_conflicts") or [])
-    seen = plugin_identities(observed.get("plugin_artifacts"))
-    want = plugin_identities(pair.get("plugin_artifacts"))
+    seen = plugin_identities(observed.get("plugin_artifacts"), problems)
+    want = plugin_identities(pair.get("plugin_artifacts"), problems)
     if not seen:
         problems.append("no plugin artifact identities observed on the served pair")
     else:

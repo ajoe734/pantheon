@@ -1695,3 +1695,29 @@ def test_main_fails_and_records_drift_on_repeat_reads(tmp_path, monkeypatch, rea
     assert evidence["observed_identity"]["identity_conflicts"]
     assert evidence["areas"]["delivery_truth"]["checks"]["complete"] is False
     assert verifier.verify(evidence, evidence["observed_identity"], ancestry=anc)["delivery_states"]["accepted"] == "no"
+
+
+_ROW = EXPECTED_IDENTITY["plugin_artifacts"][0]
+ALIAS_DRIFTS = {
+    "commit": _fe(commit="9" * 40), "frontend.commitSha": _fe(frontend={"commitSha": "9" * 40}),
+    "bffSourceCommitSha": _fe(bffSourceCommitSha="9" * 40), "bff.sourceCommitSha": _fe(bff={"sourceCommitSha": "9" * 40}),
+    "pluginId": _fe(pluginArtifacts=[{**_ROW, "pluginId": "other"}]),
+    "digestSha256": _fe(pluginArtifacts=[{**_ROW, "digestSha256": "d" * 64}]),
+}
+
+
+@pytest.mark.parametrize("read", [1, 2, 3])
+@pytest.mark.parametrize("kind", sorted(ALIAS_DRIFTS))
+def test_main_conflicting_release_or_plugin_alias_fails_on_any_read(tmp_path, monkeypatch, read, kind):
+    rc, evidence = _run_main(tmp_path, monkeypatch, read=read, change=ALIAS_DRIFTS[kind])
+    assert rc == 1
+    assert any("contradictory" in m for m in evidence["observed_identity"]["identity_conflicts"])
+    assert verifier.verify(evidence, evidence["observed_identity"], ancestry=anc)["delivery_states"]["accepted"] == "no"
+
+
+def test_main_agreeing_release_and_plugin_aliases_pass(tmp_path, monkeypatch):
+    agreeing = _fe(commit=FE, frontend={"commitSha": FE}, bffSourceCommitSha=BE, bff={"sourceCommitSha": BE},
+                   pluginArtifacts=[{**_ROW, "pluginId": _ROW["plugin_id"], "digestSha256": _ROW["digest_sha256"]}])
+    for read in (1, 2, 3):
+        rc, evidence = _run_main(tmp_path, monkeypatch, read=read, change=agreeing)
+        assert rc == 0, evidence["observed_identity"]
