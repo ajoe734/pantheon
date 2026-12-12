@@ -1,7 +1,7 @@
 {
   "task_id": "AGORA-VIZ-R2-SPEC-CONSUMER-BE-20261212",
   "delivery_state": "local tests only; not merged/deployed/accepted",
-  "base": "origin/dev 9132103d5 (merged into task branch at 4a37ade5e)",
+  "base": "origin/dev 577e522d3 (merged into task branch at 71b40382a; merge touched no task file)",
   "change": {
     "widget_registry.py": "validate_widget_spec_any dispatches 2.2 to the 2.1 pinned validator parameterised with widget_v2_2 schema and ChartSpec 2.1; 2.0/2.1 paths unchanged (SUPPORTED_* constants untouched)",
     "routes/common.py": "_to_registry_widget_spec preserves an explicitly declared 2.1/2.2 spec_version instead of hard-coding 2.0; undeclared legacy items still project as 2.0",
