@@ -69,6 +69,8 @@ class Diagnosis(unittest.TestCase):
         self.revision = HEAD
         self.reproduced = True
         self.bad = ""
+        self.error = "FileNotFoundError: '/tmp/acceptance-served-source-001/tree/services/source_ingestion/hypothesis_card.py'"
+        self.script = b"offline verifier"
         h._checked.clear()
         self.addCleanup(h._checked.clear)
         for context in (patch.dict(h.CASES), patch.object(h, "RECEIPTS", self.root),
@@ -96,7 +98,8 @@ class Diagnosis(unittest.TestCase):
             sha = hashlib.sha1(f"blob {len(blob)}\0".encode()+blob).hexdigest()
             row["review_file"] = path = h.evidence_path(key)
             row["delivery_binding"]["evidence_manifest"] = dict(path=path, blob_sha=sha)
-            self.enterContext(patch.object(h, "bounded", return_value=blob))
+            self.enterContext(patch.object(h, "bounded", side_effect=lambda cmd, *args:
+                self.script if cmd[-1].endswith(":" + h.VERIFY) else blob))
         snapshot = {"task_id": key, "task": row}
         directory = task_archive.archive_tasks_dir_for_status_root(self.root)
         directory.mkdir(parents=True, exist_ok=True)
@@ -149,16 +152,18 @@ class Diagnosis(unittest.TestCase):
                 reason="KBar preflight execution failed: " if bad else "refreshed")
         if self.source == h.MEMBER:
             detail = dict(books_expected=3, books_checked=3, failed=[], pending=[])
+            refill = dict(id="probe:persona-pool-refill", owner="PROBE-PERSONA-POOL-REFILL-CHAIN-20261209",
+                          status="failed" if bad else "passed", exit_code=int(bad),
+                          detail=self.error if bad else "")
             return f"acceptance-state-verdict-{self.rid}-1", "acceptance-state-verdict.json", dict(
                 generatedAt=at(30), checkoutRevision=HEAD, evidenceRun=dict(runId=str(self.rid), runAttempt="1"),
                 schemaVersion="pantheon.dev-acceptance-state-verdict.v1", mode="state", pendingReason="",
                 servedPair=dict(backendSha=HEAD, frontendSha=FE), probeSource="served-revision",
-                probeRevision=self.revision, probes=[
+                probeRevision=self.revision, acceptance="failed" if bad else "passed",
+                failed=[refill] if bad else [], probes=[
                     dict(id="probe:persona-member-book-official-open", owner=h.MEMBER,
                          status="skipped" if bad else "passed", exit_code=77 if bad else 0, detail=json.dumps(detail)),
-                    dict(id="probe:persona-pool-refill", owner="PROBE-PERSONA-POOL-REFILL-CHAIN-20261209",
-                         status="failed" if bad else "passed", exit_code=int(bad),
-                         detail="FileNotFoundError: '/tmp/tree/services/source_ingestion/hypothesis_card.py'")])
+                    refill])
         pair = dict(backend_sha=HEAD, frontend_sha=FE, registry_release="r1", plugin_artifacts=["digest"])
         return f"agora-viz-v23-hosted-proof-{self.rid}-1", "evidence.json", dict(
             schema_version="pantheon.agora.viz-v22-hosted-evidence.v1",
@@ -176,7 +181,7 @@ class Diagnosis(unittest.TestCase):
                 repository=repo, head_repository=repo, id=self.rid, run_attempt=1,
                 head_sha=HEAD, head_branch="master" if self.bad == "branch" else "dev",
                 path=".github/workflows/"+workflow, event="workflow_dispatch", status="completed",
-                conclusion="failure" if self.reproduced else "success", updated_at=at(10),
+                conclusion="failure" if self.reproduced and workflow != h.STATE else "success", updated_at=at(10),
                 run_started_at=at(200 if self.bad == "stale" else 50))]))
         if endpoint == f"runs/{self.rid}/artifacts?per_page=30":
             name, path, doc = self.artifact()
@@ -215,20 +220,57 @@ class Diagnosis(unittest.TestCase):
         record["status"] = "completed"
         return event["event_id"]
 
+    def telemetry(self, offset):
+        failed = self.reproduced
+        result = dict(coverage_errors=1) if failed else dict(
+            coverage_errors=0, sync_errors=0, source_rows=200, legacy_ids=3, stored_ids=3, missing=0, extra=0)
+        data = dict(commit=HEAD, stable=True, script_sha256=h.digest(self.script),
+                    service=dict(health="healthy", sha=FE),
+                    audit=dict(at=at(offset), end=at(offset-1), exit=2 if failed else 0, queries=31,
+                               seen=dict(cp=10, last=14), result=result))
+        path = self.root / ("telemetry-official-" + h.digest(encode(data))[:10] + ".json")
+        path.write_bytes(encode(data))
+        self.hosted["evidence"].append(str(path))
+        self.hosted.update(updated_at=at(offset-2), message="latest official comparison")
+        self.task.update(last_update=self.hosted["updated_at"], next=self.hosted["message"])
+        self.save()
+        return path
+
     def journey(self, source, verified):
-        self.seed(source)
+        updated = source in (h.AGORA, h.TELEMETRY)
+        self.seed(source, active=updated)
+        if updated:
+            with patch.object(h.time, "time", return_value=NOW-65):
+                self.assertFalse(self.cycle())
+            self.assertIn("track existing", self.log[-1])
+            self.assertFalse(self.calls)
+            upstream = self.status["tasks"][-1]
+            upstream["status"] = "done"
+            self.save()
+            self.status["tasks"].pop()
+            self.archive(upstream["id"])
+            # Same actor, wait, generation and roles. A milestone replaces both
+            # progress fields and adds references after the observation.
+            self.hosted.update(updated_at=at(5), message="additional reviewed hosted evidence")
+            self.hosted["evidence"].append("https://github.com/ajoe734/pantheon/pull/" +
+                                           ("8891" if source == h.AGORA else "8892"))
+            self.task.update(last_update=at(5), next=self.hosted["message"])
+            if source == h.TELEMETRY:
+                self.enterContext(patch.object(h, "bounded", return_value=self.script))
+                self.telemetry(20)
+            self.save()
         before = self.journal.stat().st_size
         start = time.monotonic()
-        self.assertTrue(self.tick(), self.log)
+        self.assertTrue(self.cycle(), self.log)
         elapsed = time.monotonic() - start
         self.status = h.load_status(self.config)
         parent, diagnosis = self.status["tasks"]
         self.assertEqual(parent, self.task)
         self.assertEqual(diagnosis["artifacts"], [h.evidence_path(h.child_id(source))])
         self.assertTrue(h.independent(diagnosis["owner"], diagnosis["reviewer"]))
-        self.assertFalse(self.tick())
+        self.assertFalse(self.cycle())
         h._checked.clear()
-        self.assertFalse(self.tick())
+        self.assertFalse(self.cycle())
         event = self.deliver(diagnosis["id"])
         print(source, event, "offline-run", round(elapsed*1000, 2), self.times[0],
               len(encode(diagnosis)), self.journal.stat().st_size - before)
@@ -242,11 +284,27 @@ class Diagnosis(unittest.TestCase):
                         file=h.CASES[source].path, defect=proof["defect"], receipt_sha256=proof["sha256"],
                         reproduction="isolated fixture", root_cause="offline defect", minimal_fix="fix",
                         negative_test="original regression")
+        if source == h.MEMBER:
+            self.assertNotIn(self.error, str(diagnosis))
+            self.assertIn("probe:persona-pool-refill failed exit 1", diagnosis["brief"])
+            self.assertIn(proof["diagnostic"], diagnosis["brief"])
+            document.update(diagnostic=proof["diagnostic"])
         self.archive(diagnosis["id"], diagnosis, document)
         self.save()
         h._checked.clear()
         self.rid += 1
-        self.assertTrue(self.tick(), self.log)
+        if source == h.MEMBER:
+            original = self.error
+            self.error = "ModuleNotFoundError: No module named 'other'"
+            self.assertFalse(self.cycle())
+            self.assertIn("no reviewed", self.log[-1])
+            self.error = original
+            h._checked.clear()
+        if source == h.TELEMETRY:
+            self.task = parent
+            self.hosted = parent["completion_tracks"]["hosted"]
+            self.telemetry(15)
+        self.assertTrue(self.cycle(), self.log)
         self.status = h.load_status(self.config)
         repair = self.status["tasks"][1]
         self.assertEqual(repair["depends_on"], [diagnosis["id"]])
@@ -261,12 +319,19 @@ class Diagnosis(unittest.TestCase):
         h._checked.clear()
         self.rid += 1
         self.reproduced = False
-        self.git.side_effect = h.Gap("waiting for deployment")
-        self.assertFalse(self.tick())
+        if source == h.TELEMETRY:
+            self.task = parent = self.status["tasks"][0]
+            self.hosted = parent["completion_tracks"]["hosted"]
+            self.telemetry(10)
+        def undeployed(repo, older, newer, deadline):
+            if newer == "origin/dev":
+                raise h.Gap("waiting for deployment")
+        self.git.side_effect = undeployed
+        self.assertFalse(self.cycle())
         self.assertIn("waiting for deployment", self.log[-1])
         h._checked.clear()
         self.git.side_effect = None
-        self.assertFalse(self.tick())
+        self.assertFalse(self.cycle())
         self.assertIn(verified, self.log[-1])
         self.assertEqual(h.load_status(self.config)["tasks"], [parent])
 
@@ -275,6 +340,13 @@ class Diagnosis(unittest.TestCase):
 
     def test_member(self):
         self.journey(h.MEMBER, "AC9 nonempty")
+
+    def test_new_dependency_failure(self):
+        self.error = "ModuleNotFoundError: No module named 'services.discovery.unseen_adapter'"
+        self.journey(h.MEMBER, "AC9 nonempty")
+
+    def test_updated_telemetry(self):
+        self.journey(h.TELEMETRY, "official comparison observed")
 
     def test_agora(self):
         self.journey(h.AGORA, "13 journeys observed")
@@ -337,16 +409,8 @@ class Diagnosis(unittest.TestCase):
 
     def test_telemetry_exit_two_is_never_a_pass(self):
         self.seed(h.TELEMETRY)
-        script = b"offline verifier"
-        data = dict(commit=HEAD, stable=True, script_sha256=h.digest(script),
-                    service=dict(health="healthy", sha=FE),
-                    audit=dict(at=at(20), end=at(19), exit=2, queries=31, seen=dict(cp=10, last=14),
-                               result=dict(coverage_errors=1)))
-        path = self.root / ("telemetry-official-" + h.digest(encode(data))[:10] + ".json")
-        path.write_bytes(encode(data))
-        self.hosted["evidence"] = [str(path)]
-        self.save()
-        with patch.object(h, "bounded", return_value=script):
+        path = self.telemetry(20)
+        with patch.object(h, "bounded", return_value=self.script):
             self.assertTrue(self.tick(), self.log)
         parent, child = h.load_status(self.config)["tasks"]
         self.assertIn("exit-2", child["title"])
@@ -457,13 +521,14 @@ class Diagnosis(unittest.TestCase):
         with self.assertRaisesRegex(h.Gap, "timeout"):
             h.bounded([sys.executable, "-c", "import time; time.sleep(1)"], time.monotonic()+0.1)
 
-    def test_postlock_caller_and_rollback(self):
-        self.seed(h.KBAR)
+    def cycle(self):
+        """Real run_once hook with unrelated maintenance and live effects isolated."""
+        safe_phase = sup._safe_phase
         phases = []
         def phase(name, fn, *args, **kw):
             phases.append(name)
             if name == "hosted_blocker_diagnosis":
-                return fn(*args)
+                return safe_phase(name, fn, *args, **kw)
             if name == "load_dispatch_status_snapshot":
                 return h.load_status(self.config)
             if name == "load_postlock_runtime_snapshot":
@@ -476,14 +541,19 @@ class Diagnosis(unittest.TestCase):
               patch.object(sup, "_run_with_deferred_dispatch_status_syncs", return_value=False),
               patch.object(sup, "write_supervisor_pid"),
               patch.object(sup, "probe_demanded_delivery_health", return_value=[])):
-            self.state["promotion"]["phase"] = "rolled_back"
-            self.state["promotion"]["admitted_runtime"]["source_sha"] = FE
-            self.assertFalse(sup.run_once(self.config))
-            self.assertFalse(self.calls)
-            self.state["promotion"]["admitted_runtime"]["source_sha"] = HEAD
-            self.state["promotion"]["phase"] = "ready"
-            self.assertTrue(sup.run_once(self.config))
+            changed = sup.run_once(self.config)
         self.assertLess(phases.index("finalize_runtime_cycle"), phases.index("hosted_blocker_diagnosis"))
+        return changed
+
+    def test_postlock_caller_and_rollback(self):
+        self.seed(h.KBAR)
+        self.state["promotion"]["phase"] = "rolled_back"
+        self.state["promotion"]["admitted_runtime"]["source_sha"] = FE
+        self.assertFalse(self.cycle())
+        self.assertFalse(self.calls)
+        self.state["promotion"]["admitted_runtime"]["source_sha"] = HEAD
+        self.state["promotion"]["phase"] = "ready"
+        self.assertTrue(self.cycle())
         self.assertEqual(len(h.load_status(self.config)["tasks"]), 2)
 
     def test_weekend_no_github(self):
