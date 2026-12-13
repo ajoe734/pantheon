@@ -13,6 +13,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from services.capital import main as capital
+from services.evolution import main as evolution_main
 from services.memory import main as memory
 from services.memory.learn_feedback_writeback import plan_attribution_reconciliation
 from services.governance import main as governance
@@ -888,3 +889,1061 @@ def test_one_source_outage_does_not_retain_the_other_sources_dropped_holds(runti
     source["postmortems"] = []
     _tick(held)
     assert held == {}
+
+
+def _dump_decision_response(decision: evolution_main.EvolutionDecision) -> dict:
+    resp = evolution_main._decision_to_response(decision)
+    return resp.model_dump() if hasattr(resp, "model_dump") else resp.dict()
+
+
+def _make_executed_freeze_decision(
+    *,
+    decision_id: str,
+    tenant_id: str = "tenant-alpha",
+    persona_id: str | None = None,
+    capital_pool_id: str | None = "pool-alpha-1",
+    linked_incident_id: str | None = "inc-freeze-1",
+    linked_postmortem_id: str | None = "pm-freeze-1",
+    exec_status: str = "succeeded",
+    outcome_summary: str = "Freeze applied to candidate artifact",
+    metadata: dict | None = None,
+) -> evolution_main.EvolutionDecision:
+    return evolution_main.EvolutionDecision(
+        decision_id=decision_id,
+        tenant_id=tenant_id,
+        target_type="candidate_artifact",
+        target_id="artifact-freeze-1",
+        target_version="1.0.0",
+        action_type="freeze",
+        decision_state="executed",
+        risk_level="high",
+        created_at="2026-10-26T10:00:00Z",
+        created_by_role="incident_postmortem_bridge",
+        created_by_id="postmortem-bridge",
+        rationale="Freeze after paper drawdown breach",
+        persona_id=persona_id,
+        capital_pool_id=capital_pool_id,
+        linked_incident_id=linked_incident_id,
+        linked_postmortem_id=linked_postmortem_id,
+        execution_result=evolution_main.ExecutionResult(
+            status=exec_status,
+            plane="research",
+            executed_at="2026-10-26T10:05:00Z",
+            execution_ref_id=f"exec-{decision_id}",
+            outcome_summary=outcome_summary,
+        ),
+        metadata=metadata,
+    )
+
+
+def test_executed_evolution_decision_response_metadata_binding_resolves_and_replays_idempotently(runtime):
+    mc, _, _, source = runtime
+    source["seed_binding"](
+        "pcb-opaque-freeze-active",
+        persona_id="persona-owner-alpha-1",
+        capital_pool_id="pool-alpha-1",
+        tenant_id="tenant-alpha",
+        status="active",
+    )
+    source["seed_binding"](
+        "pcb-persona-paper-a81b4fd15944698341aa",
+        persona_id="persona-ee7112a829d38b9135ac",
+        capital_pool_id="pool-alpha-2",
+        tenant_id="tenant-alpha",
+        status="suspended",
+    )
+    source["seed_binding"](
+        "pcb-opaque-freeze-claimed",
+        persona_id="persona-owner-alpha-3",
+        capital_pool_id="pool-alpha-3",
+        tenant_id="tenant-alpha",
+        status="active",
+    )
+
+    decisions = [
+        _make_executed_freeze_decision(
+            decision_id="evd-freeze-meta-1",
+            capital_pool_id="pool-alpha-1",
+            linked_incident_id="inc-freeze-1",
+            linked_postmortem_id="pm-freeze-1",
+            exec_status="succeeded",
+            metadata={
+                "persona_capital_binding_id": "pcb-opaque-freeze-active",
+                "binding_id": "rb-runtime-ignored-1",
+                "source": "incident_postmortem",
+            },
+        ),
+        _make_executed_freeze_decision(
+            decision_id="evd-freeze-meta-2",
+            capital_pool_id="pool-alpha-2",
+            linked_incident_id="inc-freeze-2",
+            linked_postmortem_id=None,
+            exec_status="failed",
+            outcome_summary="Freeze target already retired",
+            metadata={
+                "persona_capital_binding_id": "pcb-persona-paper-a81b4fd15944698341aa",
+                "binding_id": "rb-runtime-ignored-2",
+                "source": "incident_postmortem",
+            },
+        ),
+        _make_executed_freeze_decision(
+            decision_id="evd-freeze-meta-3",
+            capital_pool_id="pool-alpha-3",
+            linked_incident_id="inc-freeze-3",
+            linked_postmortem_id=None,
+            exec_status="noop",
+            outcome_summary="Freeze noop",
+            metadata={
+                "persona_capital_binding_id": "pcb-opaque-freeze-claimed",
+                "persona_id": "persona-owner-alpha-3",
+                "binding_id": "rb-runtime-ignored-3",
+            },
+        ),
+    ]
+    rows = [_dump_decision_response(dec) for dec in decisions]
+    for row in rows:
+        assert "persona_capital_binding_id" not in row
+        assert row["persona_id"] is None
+        assert row["metadata"]["persona_capital_binding_id"]
+    source["decisions"] = rows
+
+    source["lose_response"] = True
+    first = _tick({})
+    assert len(first["errors"]) == 1
+    assert "evd-freeze-meta-1" in first["errors"][0]
+    assert first["processed_decisions"] == 2
+    assert first["written_decisions"] == ["evd-freeze-meta-2", "evd-freeze-meta-3"]
+
+    second = _tick({})
+    assert second["errors"] == []
+    assert second["processed_decisions"] == 3
+    assert second["written_decisions"] == []
+
+    third = _tick({})
+    assert third["errors"] == []
+    assert third["processed_decisions"] == 3
+    assert third["written_decisions"] == []
+
+    persona_entries = {e.source_event_id: e for e in memory._persona_store().list()}
+    inst_entries = {e.source_event_id: e for e in memory._store().list()}
+    assert set(persona_entries) == {"evd-freeze-meta-1", "evd-freeze-meta-2", "evd-freeze-meta-3"}
+    assert set(inst_entries) == {"evd-freeze-meta-1", "evd-freeze-meta-2", "evd-freeze-meta-3"}
+    assert len(memory._persona_store().list()) == 3
+    assert len(memory._store().list()) == 3
+
+    expected_owners = {
+        "evd-freeze-meta-1": "persona-owner-alpha-1",
+        "evd-freeze-meta-2": "persona-ee7112a829d38b9135ac",
+        "evd-freeze-meta-3": "persona-owner-alpha-3",
+    }
+    for decision_id, expected_owner in expected_owners.items():
+        p_entry = persona_entries[decision_id]
+        i_entry = inst_entries[decision_id]
+        assert p_entry.persona_id == expected_owner
+        assert p_entry.write_authority == "evolution-svc"
+        assert p_entry.tenant_id == "tenant-alpha"
+        assert i_entry.write_authority == "evolution-svc"
+        assert i_entry.tenant_id == "tenant-alpha"
+        assert i_entry.contributing_persona_ids == [expected_owner]
+    assert persona_entries["evd-freeze-meta-2"].persona_id != "persona-paper-a81b4fd15944698341aa"
+
+    op_headers = {"Authorization": f"Bearer {_make_jwt(tenant_id='tenant-alpha')}"}
+    real_resp = mc.get(
+        "/api/memory/retrieve",
+        params={
+            "scope": "persona",
+            "persona_id": "persona-ee7112a829d38b9135ac",
+            "query": "",
+            "actor_id": "memory-operator-1",
+            "actor_roles": "operator",
+            "session_id": "op-alpha-1",
+        },
+        headers=op_headers,
+    )
+    assert real_resp.status_code == 200, real_resp.text
+    assert real_resp.json()["count"] == 1
+    assert real_resp.json()["hits"][0]["entry"]["source_event_id"] == "evd-freeze-meta-2"
+
+    stripped_resp = mc.get(
+        "/api/memory/retrieve",
+        params={
+            "scope": "persona",
+            "persona_id": "persona-paper-a81b4fd15944698341aa",
+            "query": "",
+            "actor_id": "memory-operator-1",
+            "actor_roles": "operator",
+            "session_id": "op-alpha-2",
+        },
+        headers=op_headers,
+    )
+    assert stripped_resp.status_code == 200, stripped_resp.text
+    assert stripped_resp.json()["count"] == 0
+
+
+def test_executed_evolution_decision_metadata_binding_rejects_malformed_conflicting_and_unverified(
+    runtime, monkeypatch
+):
+    _, _, requests, source = runtime
+    source["seed_binding"](
+        "pcb-valid-alpha",
+        persona_id="persona-real-alpha",
+        capital_pool_id="pool-real",
+        tenant_id="tenant-alpha",
+    )
+    source["seed_binding"](
+        "pcb-other-tenant",
+        persona_id="persona-beta",
+        capital_pool_id="pool-beta",
+        tenant_id="tenant-beta",
+    )
+
+    base_row = _dump_decision_response(
+        _make_executed_freeze_decision(
+            decision_id="evd-neg-base",
+            capital_pool_id="pool-real",
+            metadata={"persona_capital_binding_id": "pcb-valid-alpha"},
+        )
+    )
+
+    def _row(decision_id: str, **overrides) -> dict:
+        row = {**base_row, "decision_id": decision_id}
+        row.update(overrides)
+        return row
+
+    negative_cases = [
+        _row("evd-missing-attr", metadata={}),
+        _row("evd-meta-only-persona", metadata={"persona_id": "persona-real-alpha"}),
+        _row("evd-missing-pool", capital_pool_id=None),
+        _row("evd-malformed-meta-str", metadata="bad"),
+        _row("evd-malformed-meta-list", metadata=["pcb-valid-alpha"]),
+        _row("evd-malformed-pcb-int", metadata={"persona_capital_binding_id": 123}),
+        _row("evd-malformed-pcb-space", metadata={"persona_capital_binding_id": "pcb invalid"}),
+        _row(
+            "evd-conflict-pcb",
+            persona_capital_binding_id="pcb-valid-alpha",
+            metadata={"persona_capital_binding_id": "pcb-other"},
+        ),
+        _row(
+            "evd-conflict-pool",
+            capital_pool_id="pool-real",
+            metadata={"persona_capital_binding_id": "pcb-valid-alpha", "capital_pool_id": "pool-other"},
+        ),
+        _row(
+            "evd-conflict-persona",
+            persona_id="persona-real-alpha",
+            metadata={"persona_capital_binding_id": "pcb-valid-alpha", "persona_id": "persona-other"},
+        ),
+        _row(
+            "evd-conflict-tenant",
+            tenant_id="tenant-alpha",
+            metadata={"persona_capital_binding_id": "pcb-valid-alpha", "tenant_id": "tenant-beta"},
+        ),
+        _row("evd-cross-tenant-decision", tenant_id="tenant-beta"),
+        _row(
+            "evd-cross-tenant-binding",
+            capital_pool_id="pool-beta",
+            metadata={"persona_capital_binding_id": "pcb-other-tenant"},
+        ),
+        _row("evd-pool-mismatch", capital_pool_id="pool-wrong"),
+        _row(
+            "evd-persona-mismatch",
+            metadata={"persona_capital_binding_id": "pcb-valid-alpha", "persona_id": "persona-wrong"},
+        ),
+        _row(
+            "evd-unknown-pcb",
+            metadata={"persona_capital_binding_id": "pcb-persona-alpha-paper"},
+        ),
+    ]
+    source["decisions"] = negative_cases
+    neg_report = _tick({})
+    assert len(neg_report["errors"]) == len(negative_cases)
+    assert neg_report["processed_decisions"] == 0
+    assert neg_report["written_decisions"] == []
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
+
+    # Missing tenant_id (both top-level and EVOLUTION_DEFAULT_TENANT_ID empty), including metadata.tenant_id alone.
+    orig_urlopen = urllib.request.urlopen
+    with monkeypatch.context() as no_tenant:
+        no_tenant.setenv("EVOLUTION_DEFAULT_TENANT_ID", "")
+
+        def no_tenant_http(req, timeout=10):
+            if req.full_url.startswith("http://evolution:8093"):
+                return io.BytesIO(json.dumps(source["decisions"]).encode())
+            return orig_urlopen(req, timeout=timeout)
+
+        no_tenant.setattr(urllib.request, "urlopen", no_tenant_http)
+        source["decisions"] = [
+            _row("evd-no-tenant-1", tenant_id=""),
+            _row(
+                "evd-no-tenant-2",
+                tenant_id="",
+                metadata={"persona_capital_binding_id": "pcb-valid-alpha", "tenant_id": "tenant-alpha"},
+            ),
+        ]
+        no_tenant_report = _tick({})
+        assert len(no_tenant_report["errors"]) == 2
+        assert no_tenant_report["processed_decisions"] == 0
+        assert memory._persona_store().list() == []
+
+    # Transient Capital HTTP 503 fails closed with retryable error, then succeeds on recovery.
+    source["decisions"] = [_row("evd-retry-503")]
+    with monkeypatch.context() as cap_outage:
+        def outage_http(req, timeout=10):
+            if req.full_url.startswith("http://capital:8092"):
+                raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"{}"))
+            return orig_urlopen(req, timeout=timeout)
+
+        cap_outage.setattr(urllib.request, "urlopen", outage_http)
+        outage_report = _tick({})
+        assert len(outage_report["errors"]) == 1
+        assert "503" in outage_report["errors"][0]
+        assert outage_report["processed_decisions"] == 0
+        assert memory._persona_store().list() == []
+
+    # Missing Capital credential fails closed with 0 Capital HTTP calls for that tick.
+    with monkeypatch.context() as no_cred:
+        no_cred.delenv("PANTHEON_CAPITAL_AUTH_TOKEN", raising=False)
+        cap_calls_before = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+        no_cred_report = _tick({})
+        assert len(no_cred_report["errors"]) == 1
+        assert "credential unavailable" in no_cred_report["errors"][0]
+        assert sum(1 for r in requests if r.full_url.startswith("http://capital:8092")) == cap_calls_before
+        assert memory._persona_store().list() == []
+
+    # Once Capital recovers, the exact same decision delivers once into each store.
+    recovered = _tick({})
+    assert recovered["errors"] == []
+    assert recovered["written_decisions"] == ["evd-retry-503"]
+    assert len(memory._persona_store().list()) == 1
+    assert len(memory._store().list()) == 1
+    assert memory._persona_store().list()[0].persona_id == "persona-real-alpha"
+
+
+def test_executed_evolution_decision_metadata_binding_preserves_409_attribution_conflict_protection(
+    runtime, monkeypatch
+):
+    mc, _, requests, source = runtime
+    source["seed_binding"](
+        "pcb-persona-paper-legacy",
+        persona_id="persona-owner",
+        capital_pool_id="pool-alpha",
+        tenant_id="tenant-alpha",
+    )
+    source["seed_binding"](
+        "pcb-top-legacy",
+        persona_id="persona-top-owner",
+        capital_pool_id="pool-alpha",
+        tenant_id="tenant-alpha",
+    )
+    seed_resp = mc.post(
+        "/api/memory/writebacks/learn-feedback",
+        headers={"Authorization": f"Bearer {_make_jwt(roles=['memory-writer'])}"},
+        json={
+            "source_event_type": "evolution_decision_approved",
+            "source_event_id": "evd-meta-conflict",
+            "write_authority": "evolution-svc",
+            "sponsor_persona_id": "persona-paper-legacy",
+            "contributing_persona_ids": ["persona-paper-legacy"],
+            "tenant_id": "tenant-alpha",
+            "summary": "Legacy evolution receipt",
+            "evidence_refs": ["event:evd-meta-conflict"],
+        },
+    )
+    assert seed_resp.status_code == 201, seed_resp.text
+    before = _store_bytes()
+
+    conflict_row = _dump_decision_response(
+        _make_executed_freeze_decision(
+            decision_id="evd-meta-conflict",
+            capital_pool_id="pool-alpha",
+            metadata={"persona_capital_binding_id": "pcb-persona-paper-legacy"},
+        )
+    )
+    assert "persona_capital_binding_id" not in conflict_row
+    assert conflict_row["persona_id"] is None
+
+    clock = [2000.0]
+    monkeypatch.setattr(bridge_mod.time, "monotonic", lambda: clock[0])
+    held = {}
+    source["decisions"] = [conflict_row]
+
+    for _ in range(2):
+        report = _tick(held)
+        assert [p["source_event_id"] for p in report["pending_conflicts"]] == ["evd-meta-conflict"]
+        assert len(report["errors"]) == 1
+        assert report["processed_decisions"] == 0
+        assert report["written_decisions"] == []
+    assert len(_memory_posts(requests)) == 1
+    assert _store_bytes() == before
+
+    # Top-level legacy persona_capital_binding_id remains compatible without weakening the 409 hold.
+    top_legacy_row = {
+        **_dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-top-legacy",
+                capital_pool_id="pool-alpha",
+                metadata={},
+            )
+        ),
+        "persona_capital_binding_id": "pcb-top-legacy",
+    }
+    source["decisions"] = [conflict_row, top_legacy_row]
+    mixed_report = _tick(held)
+    assert mixed_report["written_decisions"] == ["evd-top-legacy"]
+    assert mixed_report["processed_decisions"] == 1
+    assert [p["source_event_id"] for p in mixed_report["pending_conflicts"]] == ["evd-meta-conflict"]
+    persona_entries = {e.source_event_id: e for e in memory._persona_store().list()}
+    assert persona_entries["evd-top-legacy"].persona_id == "persona-top-owner"
+    assert persona_entries["evd-meta-conflict"].persona_id == "persona-paper-legacy"
+
+
+def test_mixed_top_persona_and_metadata_binding_verifies_capital_and_retries_cleanly(runtime):
+    mc, _, requests, source = runtime
+    source["seed_binding"](
+        "pcb-local",
+        persona_id="persona-real",
+        capital_pool_id="pool-real",
+        tenant_id="tenant-alpha",
+    )
+    source["seed_binding"](
+        "pcb-other-tenant",
+        persona_id="persona-beta",
+        capital_pool_id="pool-beta",
+        tenant_id="tenant-beta",
+    )
+    source["seed_binding"](
+        "pcb-persona-paper-legacy",
+        persona_id="persona-owner",
+        capital_pool_id="pool-alpha",
+        tenant_id="tenant-alpha",
+    )
+
+    # Exact repro: top-level persona_id conflicts with Capital owner of metadata.persona_capital_binding_id.
+    held = {}
+    repro_row = _dump_decision_response(
+        _make_executed_freeze_decision(
+            decision_id="evd-mixed-repro",
+            tenant_id="tenant-alpha",
+            persona_id="persona-other",
+            capital_pool_id="pool-real",
+            metadata={"persona_capital_binding_id": "pcb-local"},
+        )
+    )
+    source["decisions"] = [repro_row]
+    cap_before = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+    repro_report = _tick(held)
+    cap_after = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+    assert cap_after == cap_before + 1
+    assert len(repro_report["errors"]) == 1
+    assert "persona mismatch" in repro_report["errors"][0]
+    assert repro_report["pending_conflicts"] == []
+    assert repro_report["processed_decisions"] == 0
+    assert repro_report["written_decisions"] == []
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
+
+    # Mixed top-level persona_id + metadata binding with unknown binding, wrong pool, missing pool, or cross-tenant.
+    mixed_negatives = [
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-mixed-unknown-pcb",
+                tenant_id="tenant-alpha",
+                persona_id="persona-real",
+                capital_pool_id="pool-real",
+                metadata={"persona_capital_binding_id": "pcb-unknown"},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-mixed-wrong-pool",
+                tenant_id="tenant-alpha",
+                persona_id="persona-real",
+                capital_pool_id="pool-wrong",
+                metadata={"persona_capital_binding_id": "pcb-local"},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-mixed-missing-pool",
+                tenant_id="tenant-alpha",
+                persona_id="persona-real",
+                capital_pool_id=None,
+                metadata={"persona_capital_binding_id": "pcb-local"},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-mixed-cross-tenant",
+                tenant_id="tenant-alpha",
+                persona_id="persona-beta",
+                capital_pool_id="pool-beta",
+                metadata={"persona_capital_binding_id": "pcb-other-tenant"},
+            )
+        ),
+    ]
+    source["decisions"] = mixed_negatives
+    neg_report = _tick(held)
+    assert len(neg_report["errors"]) == len(mixed_negatives)
+    assert neg_report["pending_conflicts"] == []
+    assert neg_report["processed_decisions"] == 0
+    assert neg_report["written_decisions"] == []
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
+
+    # Correcting the same source decision to persona-real succeeds and replays idempotently.
+    corrected_row = _dump_decision_response(
+        _make_executed_freeze_decision(
+            decision_id="evd-mixed-repro",
+            tenant_id="tenant-alpha",
+            persona_id="persona-real",
+            capital_pool_id="pool-real",
+            metadata={"persona_capital_binding_id": "pcb-local"},
+        )
+    )
+    source["decisions"] = [corrected_row]
+    ok_report = _tick(held)
+    assert ok_report["errors"] == []
+    assert ok_report["pending_conflicts"] == []
+    assert ok_report["processed_decisions"] == 1
+    assert ok_report["written_decisions"] == ["evd-mixed-repro"]
+    replay_report = _tick(held)
+    assert replay_report["errors"] == []
+    assert replay_report["processed_decisions"] == 1
+    assert replay_report["written_decisions"] == []
+    assert len(memory._persona_store().list()) == 1
+    assert len(memory._store().list()) == 1
+    assert memory._persona_store().list()[0].persona_id == "persona-real"
+    assert memory._store().list()[0].contributing_persona_ids == ["persona-real"]
+
+    # Legacy top-level persona_id with NO binding anywhere keeps direct path (0 Capital GETs).
+    legacy_direct_row = _dump_decision_response(
+        _make_executed_freeze_decision(
+            decision_id="evd-legacy-direct",
+            tenant_id="tenant-alpha",
+            persona_id="persona-legacy-direct",
+            capital_pool_id=None,
+            metadata={},
+        )
+    )
+    source["decisions"] = [legacy_direct_row]
+    cap_before_legacy = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+    legacy_report = _tick(held)
+    cap_after_legacy = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+    assert cap_after_legacy == cap_before_legacy
+    assert legacy_report["errors"] == []
+    assert legacy_report["written_decisions"] == ["evd-legacy-direct"]
+
+    # Preserves #8875 409 conflict hold when both top-level persona_id and metadata binding exist.
+    assert _writeback(
+        mc, "evd-mixed-conflict", "evolution-svc", "evolution_decision_approved",
+        "persona-paper-legacy", ["persona-paper-legacy"],
+    ).status_code == 201
+    mixed_conflict_row = _dump_decision_response(
+        _make_executed_freeze_decision(
+            decision_id="evd-mixed-conflict",
+            tenant_id="tenant-alpha",
+            persona_id="persona-owner",
+            capital_pool_id="pool-alpha",
+            metadata={"persona_capital_binding_id": "pcb-persona-paper-legacy"},
+        )
+    )
+    source["decisions"] = [mixed_conflict_row]
+    conflict_report = _tick(held)
+    assert [p["source_event_id"] for p in conflict_report["pending_conflicts"]] == ["evd-mixed-conflict"]
+    assert len(conflict_report["errors"]) == 1
+    assert conflict_report["processed_decisions"] == 0
+    assert {
+        e.source_event_id: e.persona_id for e in memory._persona_store().list()
+    }["evd-mixed-conflict"] == "persona-paper-legacy"
+
+
+def test_malformed_control_chars_whitespace_and_non_object_pool_member_fail_closed(runtime):
+    _, _, requests, source = runtime
+    source["seed_binding"](
+        "pcb-valid-alpha",
+        persona_id="persona-real-alpha",
+        capital_pool_id="pool-real",
+        tenant_id="tenant-alpha",
+    )
+
+    decision_negatives = [
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-pcb-newline",
+                capital_pool_id="pool-real",
+                metadata={"persona_capital_binding_id": "pcb-valid-alpha\n"},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-pcb-tab",
+                capital_pool_id="pool-real",
+                metadata={"persona_capital_binding_id": "\tpcb-valid-alpha"},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-pcb-space",
+                capital_pool_id="pool-real",
+                metadata={"persona_capital_binding_id": "pcb-valid-alpha "},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-persona-newline",
+                persona_id="persona-real-alpha\n",
+                capital_pool_id="pool-real",
+                metadata={"persona_capital_binding_id": "pcb-valid-alpha"},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-pool-newline",
+                capital_pool_id="pool-real\n",
+                metadata={"persona_capital_binding_id": "pcb-valid-alpha"},
+            )
+        ),
+        {
+            **_dump_decision_response(
+                _make_executed_freeze_decision(
+                    decision_id="evd-tenant-newline",
+                    capital_pool_id="pool-real",
+                    metadata={"persona_capital_binding_id": "pcb-valid-alpha"},
+                )
+            ),
+            "tenant_id": "tenant-alpha\n",
+        },
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-meta-tenant-newline",
+                capital_pool_id="pool-real",
+                metadata={
+                    "persona_capital_binding_id": "pcb-valid-alpha",
+                    "tenant_id": "tenant-alpha\n",
+                },
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-pool-member-list",
+                capital_pool_id="pool-real",
+                metadata={
+                    "persona_capital_binding_id": "pcb-valid-alpha",
+                    "pool_member": ["persona-real-alpha"],
+                },
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-pool-member-str",
+                capital_pool_id="pool-real",
+                metadata={
+                    "persona_capital_binding_id": "pcb-valid-alpha",
+                    "pool_member": "persona-real-alpha",
+                },
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-pool-member-int",
+                capital_pool_id="pool-real",
+                metadata={
+                    "persona_capital_binding_id": "pcb-valid-alpha",
+                    "pool_member": 123,
+                },
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="evd-legacy-pool-member-list",
+                persona_id="persona-legacy",
+                capital_pool_id=None,
+                metadata={"pool_member": ["persona-legacy"]},
+            )
+        ),
+    ]
+    postmortem_negatives = [
+        {
+            "postmortem_id": "pm-pcb-newline",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-real",
+            "persona_capital_binding_id": "pcb-valid-alpha\n",
+            "root_cause": "Trailing newline in binding must fail closed.",
+        },
+        {
+            "postmortem_id": "pm-pcb-space",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-real",
+            "persona_capital_binding_id": "pcb-valid-alpha ",
+            "root_cause": "Trailing space in binding must fail closed.",
+        },
+        {
+            "postmortem_id": "pm-persona-newline",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "persona_id": "persona-real-alpha\n",
+            "root_cause": "Control char in postmortem persona_id must fail closed.",
+        },
+    ]
+
+    source["decisions"] = decision_negatives
+    source["postmortems"] = postmortem_negatives
+    report = _tick({})
+    assert len(report["errors"]) == len(decision_negatives) + len(postmortem_negatives)
+    assert report["processed_decisions"] == 0
+    assert report["processed_postmortems"] == 0
+    assert report["written_decisions"] == []
+    assert report["written_postmortems"] == []
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
+    assert not any(r.full_url.startswith("http://capital:8092") for r in requests)
+
+
+def test_capital_binding_whitespace_identifiers_fail_closed_and_corrected_retry_writes_once(
+    runtime, monkeypatch
+):
+    _, _, _, source = runtime
+    source["seed_binding"](
+        "pcb-other",
+        persona_id="owner-other",
+        capital_pool_id="pool-A ",
+        tenant_id="tenant-alpha",
+    )
+    source["seed_binding"](
+        "pcb-correct",
+        persona_id="owner-correct",
+        capital_pool_id="pool-A",
+        tenant_id="tenant-alpha",
+    )
+
+    held = {}
+    dec_pool = _dump_decision_response(
+        _make_executed_freeze_decision(
+            decision_id="dec-pool",
+            tenant_id="tenant-alpha",
+            capital_pool_id="pool-A",
+            metadata={"persona_capital_binding_id": "pcb-other"},
+        )
+    )
+    source["decisions"] = [dec_pool]
+    repro_report = _tick(held)
+    assert len(repro_report["errors"]) == 1
+    assert "dec-pool" in repro_report["errors"][0]
+    assert "capital_pool_id" in repro_report["errors"][0]
+    assert "whitespace" in repro_report["errors"][0]
+    assert repro_report["pending_conflicts"] == []
+    assert repro_report["processed_decisions"] == 0
+    assert repro_report["written_decisions"] == []
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
+
+    cache = {}
+    with pytest.raises(bridge_mod.BindingOwnerResolutionError, match="whitespace"):
+        bridge_mod.resolve_persona_owner_for_binding(
+            "pcb-other",
+            capital_api_url="http://capital:8092",
+            tenant_id="tenant-alpha",
+            capital_pool_id="pool-A",
+            cache=cache,
+        )
+    assert cache == {}
+
+    # Simulated Capital responses with padded binding_id, tenant_id, or persona_id fail before caching.
+    simulated_rows = {
+        "pcb-padded-binding": {
+            "binding_id": "pcb-padded-binding ",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-A",
+            "persona_id": "owner-other",
+        },
+        "pcb-padded-tenant": {
+            "binding_id": "pcb-padded-tenant",
+            "tenant_id": "tenant-alpha ",
+            "capital_pool_id": "pool-A",
+            "persona_id": "owner-other",
+        },
+        "pcb-padded-persona": {
+            "binding_id": "pcb-padded-persona",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-A",
+            "persona_id": "owner-other ",
+        },
+    }
+    orig_urlopen = urllib.request.urlopen
+    with monkeypatch.context() as padded_cap:
+        def padded_http(req, timeout=10):
+            prefix = "http://capital:8092/api/bindings/"
+            if req.full_url.startswith(prefix):
+                bid = req.full_url[len(prefix):]
+                if bid in simulated_rows:
+                    return io.BytesIO(json.dumps(simulated_rows[bid]).encode("utf-8"))
+            return orig_urlopen(req, timeout=timeout)
+
+        padded_cap.setattr(urllib.request, "urlopen", padded_http)
+        source["decisions"] = [
+            _dump_decision_response(
+                _make_executed_freeze_decision(
+                    decision_id=f"dec-{bid}",
+                    tenant_id="tenant-alpha",
+                    capital_pool_id="pool-A",
+                    metadata={"persona_capital_binding_id": bid},
+                )
+            )
+            for bid in simulated_rows
+        ]
+        sim_report = _tick(held)
+        assert len(sim_report["errors"]) == len(simulated_rows)
+        assert all("whitespace" in err for err in sim_report["errors"])
+        assert sim_report["pending_conflicts"] == []
+        assert sim_report["processed_decisions"] == 0
+        assert sim_report["written_decisions"] == []
+        assert memory._persona_store().list() == []
+        assert memory._store().list() == []
+
+        sim_cache = {}
+        with pytest.raises(bridge_mod.BindingOwnerResolutionError, match="whitespace"):
+            bridge_mod.resolve_persona_owner_for_binding(
+                "pcb-padded-binding",
+                capital_api_url="http://capital:8092",
+                tenant_id="tenant-alpha",
+                capital_pool_id="pool-A",
+                cache=sim_cache,
+            )
+        assert sim_cache == {}
+
+    # Input decision/postmortem leading or trailing whitespace is rejected with zero writes.
+    source["decisions"] = [
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-input-pool-space",
+                tenant_id="tenant-alpha",
+                capital_pool_id="pool-A ",
+                metadata={"persona_capital_binding_id": "pcb-correct"},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-input-persona-space",
+                tenant_id="tenant-alpha",
+                persona_id="owner-correct ",
+                capital_pool_id="pool-A",
+                metadata={"persona_capital_binding_id": "pcb-correct"},
+            )
+        ),
+        {
+            **_dump_decision_response(
+                _make_executed_freeze_decision(
+                    decision_id="dec-input-tenant-space",
+                    tenant_id="tenant-alpha",
+                    capital_pool_id="pool-A",
+                    metadata={"persona_capital_binding_id": "pcb-correct"},
+                )
+            ),
+            "tenant_id": "tenant-alpha ",
+        },
+    ]
+    source["postmortems"] = [
+        {
+            "postmortem_id": "pm-input-pool-space",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-A ",
+            "persona_capital_binding_id": "pcb-correct",
+            "root_cause": "Trailing space in pool id must fail closed.",
+        }
+    ]
+    input_report = _tick(held)
+    assert len(input_report["errors"]) == 4
+    assert all("whitespace" in err for err in input_report["errors"])
+    assert input_report["processed_decisions"] == 0
+    assert input_report["processed_postmortems"] == 0
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
+
+    # Correcting the same dec-pool source to pcb-correct delivers once into each store without 409.
+    source["postmortems"] = []
+    source["decisions"] = [
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-pool",
+                tenant_id="tenant-alpha",
+                capital_pool_id="pool-A",
+                metadata={"persona_capital_binding_id": "pcb-correct"},
+            )
+        )
+    ]
+    ok_report = _tick(held)
+    assert ok_report["errors"] == []
+    assert ok_report["pending_conflicts"] == []
+    assert ok_report["processed_decisions"] == 1
+    assert ok_report["written_decisions"] == ["dec-pool"]
+    replay_report = _tick(held)
+    assert replay_report["errors"] == []
+    assert replay_report["written_decisions"] == []
+    assert len(memory._persona_store().list()) == 1
+    assert len(memory._store().list()) == 1
+    assert memory._persona_store().list()[0].source_event_id == "dec-pool"
+    assert memory._persona_store().list()[0].persona_id == "owner-correct"
+    assert memory._store().list()[0].source_event_id == "dec-pool"
+    assert memory._store().list()[0].contributing_persona_ids == ["owner-correct"]
+
+
+def test_explicit_empty_binding_id_fails_closed_while_legacy_absent_and_409_preserved(runtime):
+    mc, _, requests, source = runtime
+    source["seed_binding"](
+        "pcb-good",
+        persona_id="persona-real",
+        capital_pool_id="pool-good",
+        tenant_id="tenant-alpha",
+    )
+    source["seed_binding"](
+        "pcb-persona-paper-legacy",
+        persona_id="persona-owner",
+        capital_pool_id="pool-alpha",
+        tenant_id="tenant-alpha",
+    )
+
+    held = {}
+    cap_before = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+    source["decisions"] = [
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-retry",
+                tenant_id="tenant-alpha",
+                persona_id="persona-other",
+                capital_pool_id="pool-good",
+                metadata={"persona_capital_binding_id": ""},
+            )
+        ),
+        {
+            **_dump_decision_response(
+                _make_executed_freeze_decision(
+                    decision_id="dec-top-empty-pcb",
+                    tenant_id="tenant-alpha",
+                    persona_id="persona-other",
+                    capital_pool_id="pool-good",
+                    metadata={},
+                )
+            ),
+            "persona_capital_binding_id": "",
+        },
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-meta-whitespace-pcb",
+                tenant_id="tenant-alpha",
+                persona_id="persona-other",
+                capital_pool_id="pool-good",
+                metadata={"persona_capital_binding_id": "   "},
+            )
+        ),
+    ]
+    source["postmortems"] = [
+        {
+            "postmortem_id": "pm-empty-pcb",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "persona_id": "persona-other",
+            "capital_pool_id": "pool-good",
+            "persona_capital_binding_id": "",
+            "root_cause": "Explicit empty binding must fail closed.",
+        }
+    ]
+    neg_report = _tick(held)
+    cap_after = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+    assert cap_after == cap_before
+    assert len(neg_report["errors"]) == 4
+    assert any("dec-retry" in err and "empty" in err for err in neg_report["errors"])
+    assert any("dec-top-empty-pcb" in err and "empty" in err for err in neg_report["errors"])
+    assert any("dec-meta-whitespace-pcb" in err and "whitespace" in err for err in neg_report["errors"])
+    assert any("pm-empty-pcb" in err and "empty" in err for err in neg_report["errors"])
+    assert neg_report["pending_conflicts"] == []
+    assert neg_report["processed_decisions"] == 0
+    assert neg_report["processed_postmortems"] == 0
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
+
+    # Correcting the same source dec-retry to pcb-good / persona-real delivers once without 409.
+    source["postmortems"] = []
+    source["decisions"] = [
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-retry",
+                tenant_id="tenant-alpha",
+                persona_id="persona-real",
+                capital_pool_id="pool-good",
+                metadata={"persona_capital_binding_id": "pcb-good"},
+            )
+        )
+    ]
+    ok_report = _tick(held)
+    assert ok_report["errors"] == []
+    assert ok_report["pending_conflicts"] == []
+    assert ok_report["processed_decisions"] == 1
+    assert ok_report["written_decisions"] == ["dec-retry"]
+    replay_report = _tick(held)
+    assert replay_report["errors"] == []
+    assert replay_report["written_decisions"] == []
+    assert len(memory._persona_store().list()) == 1
+    assert len(memory._store().list()) == 1
+    assert memory._persona_store().list()[0].source_event_id == "dec-retry"
+    assert memory._persona_store().list()[0].persona_id == "persona-real"
+    assert memory._store().list()[0].contributing_persona_ids == ["persona-real"]
+
+    # Legitimate legacy unprovided binding (absent key or explicit None) keeps direct path (0 Capital GETs).
+    source["decisions"] = [
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-legacy-absent",
+                tenant_id="tenant-alpha",
+                persona_id="persona-legacy-1",
+                capital_pool_id=None,
+                metadata={},
+            )
+        ),
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-legacy-none",
+                tenant_id="tenant-alpha",
+                persona_id="persona-legacy-2",
+                capital_pool_id=None,
+                metadata={"persona_capital_binding_id": None},
+            )
+        ),
+    ]
+    cap_before_legacy = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+    legacy_report = _tick(held)
+    cap_after_legacy = sum(1 for r in requests if r.full_url.startswith("http://capital:8092"))
+    assert cap_after_legacy == cap_before_legacy
+    assert legacy_report["errors"] == []
+    assert legacy_report["written_decisions"] == ["dec-legacy-absent", "dec-legacy-none"]
+    assert len(memory._persona_store().list()) == 3
+    assert len(memory._store().list()) == 3
+
+    # #8875 409 attribution conflict protection remains intact.
+    assert _writeback(
+        mc, "dec-409-keep", "evolution-svc", "evolution_decision_approved",
+        "persona-paper-legacy", ["persona-paper-legacy"],
+    ).status_code == 201
+    source["decisions"] = [
+        _dump_decision_response(
+            _make_executed_freeze_decision(
+                decision_id="dec-409-keep",
+                tenant_id="tenant-alpha",
+                capital_pool_id="pool-alpha",
+                metadata={"persona_capital_binding_id": "pcb-persona-paper-legacy"},
+            )
+        )
+    ]
+    conflict_report = _tick(held)
+    assert [p["source_event_id"] for p in conflict_report["pending_conflicts"]] == ["dec-409-keep"]
+    assert len(conflict_report["errors"]) == 1
+    assert conflict_report["processed_decisions"] == 0
+    assert {
+        e.source_event_id: e.persona_id for e in memory._persona_store().list()
+    }["dec-409-keep"] == "persona-paper-legacy"
+    assert {
+        e.source_event_id: e.contributing_persona_ids for e in memory._store().list()
+    }["dec-409-keep"] == ["persona-paper-legacy"]
