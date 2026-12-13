@@ -2765,6 +2765,187 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
             ("runtime_admission", "task_state", "activity_audit"),
         )
 
+    def test_payload_parser_validates_optional_authority_binding_fields(self) -> None:
+        valid_row = dict(self.mutations[0])
+        valid_row.update(
+            {
+                "queue_event_id": "evt-1",
+                "task_generation": 1,
+                "recovery_receipt_id": "rcpt-1",
+            }
+        )
+        payload = self._test_root / "batch-auth.json"
+        payload.write_text(
+            json.dumps(
+                {
+                    "schema_version": ai_status.SUPERVISOR_DISPATCH_BATCH_SCHEMA_VERSION,
+                    "mutations": [valid_row],
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = ai_status.load_supervisor_dispatch_batch(str(payload))
+        self.assertEqual(loaded[0]["queue_event_id"], "evt-1")
+        self.assertEqual(loaded[0]["task_generation"], 1)
+        self.assertEqual(loaded[0]["recovery_receipt_id"], "rcpt-1")
+
+        for bad_label, override in (
+            ("bool_generation", {"task_generation": True}),
+            ("string_generation", {"task_generation": "invalid"}),
+            ("unknown_key", {"extra_key": "nope"}),
+        ):
+            with self.subTest(case=bad_label):
+                bad_row = {**valid_row, **override}
+                payload.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": ai_status.SUPERVISOR_DISPATCH_BATCH_SCHEMA_VERSION,
+                            "mutations": [bad_row],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(SystemExit):
+                    ai_status.load_supervisor_dispatch_batch(str(payload))
+
+    def test_batch_authority_revalidation_rejects_raced_queue_and_receipt_bindings(self) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        past_iso = (
+            (datetime.now(timezone.utc) - timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        def _fixture():
+            st = deepcopy(self.state)
+            st["tasks"][0]["generation"] = 1
+            st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": "rcpt-one",
+                "status": "materialized",
+                "task_generation": 1,
+                "fence_generation": 1,
+                "replacement_generation": 1,
+            }
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY] = {
+                "rcpt-one": {
+                    "receipt_id": "rcpt-one",
+                    "task_id": "BATCH-ONE",
+                    "task_generation": 1,
+                    "status": "materialized",
+                    "replacement": {
+                        "task_generation": 1,
+                        "agent": "Codex",
+                        "owner": "Codex",
+                        "reviewer": "Human/Ops",
+                        "queue_event_id": "evt-one",
+                        "worker_run_id": "run-one",
+                    },
+                }
+            }
+            mutation = {
+                **self.mutations[0],
+                "queue_event_id": "evt-one",
+                "task_generation": 1,
+                "recovery_receipt_id": "rcpt-one",
+            }
+            runtime = {
+                "workers": {
+                    "run-one": {
+                        "run_id": "run-one",
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-one",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "recovery_receipt_id": "rcpt-one",
+                    }
+                },
+                "queue": {
+                    "events": {
+                        "evt-one": {
+                            "status": "started",
+                            "run_id": "run-one",
+                            "lease_owner": "run-one",
+                            "lease_expires_at": future_iso,
+                            "recovery_receipt_id": "rcpt-one",
+                            "intent": {
+                                "event_id": "evt-one",
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 1,
+                                "target_agent": "Codex",
+                                "target_display_name": "Codex",
+                                "recovery_receipt_id": "rcpt-one",
+                            },
+                        }
+                    }
+                },
+            }
+            return st, mutation, runtime
+
+        commands = {
+            "start": ai_status.command_start,
+            "progress": ai_status.command_progress,
+            "note": ai_status.command_note,
+        }
+
+        def _mut_queue_reset(_st, _mut, rt):
+            q = rt["queue"]["events"]["evt-one"]
+            q["status"] = "queued"
+            q.pop("run_id", None)
+            q.pop("lease_owner", None)
+
+        def _mut_queue_expired(_st, _mut, rt):
+            rt["queue"]["events"]["evt-one"]["lease_expires_at"] = past_iso
+
+        def _mut_receipt_run(st, _mut, _rt):
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"]["worker_run_id"] = "run-other"
+
+        def _mut_receipt_queue(st, _mut, _rt):
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"]["queue_event_id"] = "evt-other"
+
+        def _mut_generation(st, _mut, _rt):
+            st["tasks"][0]["generation"] = 2
+
+        def _mut_dual_active(_st, _mut, rt):
+            rt["queue"]["events"]["evt-dup"] = deepcopy(rt["queue"]["events"]["evt-one"])
+            rt["queue"]["events"]["evt-dup"]["intent"]["event_id"] = "evt-dup"
+            rt["queue"]["events"]["evt-dup"]["run_id"] = "run-dup"
+            rt["queue"]["events"]["evt-dup"]["lease_owner"] = "run-dup"
+
+        for label, mutator in (
+            ("queue_reset", _mut_queue_reset),
+            ("queue_expired", _mut_queue_expired),
+            ("receipt_run_mismatch", _mut_receipt_run),
+            ("receipt_queue_mismatch", _mut_receipt_queue),
+            ("generation_mismatch", _mut_generation),
+            ("ambiguous_dual_started_leases", _mut_dual_active),
+        ):
+            with self.subTest(case=label):
+                st, mutation, rt = _fixture()
+                mutator(st, mutation, rt)
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaises(RuntimeError),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st, [mutation], commands=commands, runtime_snapshot=rt, config={}
+                    )
+
+        st_ok, mutation_ok, rt_ok = _fixture()
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_ok, [mutation_ok], commands=commands, runtime_snapshot=rt_ok, config={}
+            )
+        self.assertEqual(ai_status.get_task(st_ok, "BATCH-ONE")["status"], "in_progress")
+
 
 class TerminalFactRepairTests(unittest.TestCase):
     def test_local_human_ops_records_missing_historical_terminal_dependency(self) -> None:

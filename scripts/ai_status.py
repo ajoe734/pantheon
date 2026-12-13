@@ -264,6 +264,7 @@ ARCHIVE_RECEIPT_SCHEMA_VERSION = 1
 REVIEW_REQUEUE_INTENT_KEY = "review_requeue_intent"
 REVIEW_REQUEUE_INTENT_SCHEMA_VERSION = 1
 WORKER_RECOVERY_TASK_KEY = "worker_recovery"
+WORKER_RECOVERY_RECEIPTS_KEY = "worker_recovery_receipts"
 RECOGNIZED_WORKER_RECOVERY_STATUSES = frozenset(
     {"pending", "held", "resolved", "reassigned", "materialized"}
 )
@@ -11472,7 +11473,7 @@ def load_supervisor_dispatch_batch(path_value: str) -> list[dict[str, Any]]:
     allowed_commands = {"start", "progress", "note"}
     normalized: list[dict[str, Any]] = []
     seen_task_ids: set[str] = set()
-    exact_keys = {
+    required_keys = {
         "actor",
         "command",
         "expected_statuses",
@@ -11481,10 +11482,19 @@ def load_supervisor_dispatch_batch(path_value: str) -> list[dict[str, Any]]:
         "task_id",
         "workspace_path",
     }
+    optional_keys = {
+        "queue_event_id",
+        "task_generation",
+        "recovery_receipt_id",
+    }
+    allowed_keys = required_keys | optional_keys
     for index, mutation in enumerate(mutations):
-        if not isinstance(mutation, dict) or set(mutation) != exact_keys:
+        if not isinstance(mutation, dict):
             raise SystemExit(f"Supervisor dispatch batch row {index} schema is not exact")
-        row = {key: mutation.get(key) for key in exact_keys}
+        keys = set(mutation)
+        if not required_keys.issubset(keys) or not keys.issubset(allowed_keys):
+            raise SystemExit(f"Supervisor dispatch batch row {index} schema is not exact")
+        row = {key: mutation.get(key) for key in required_keys}
         for field, limit in (
             ("actor", 80),
             ("command", 32),
@@ -11499,6 +11509,21 @@ def load_supervisor_dispatch_batch(path_value: str) -> list[dict[str, Any]]:
                     f"Supervisor dispatch batch row {index} has invalid {field}"
                 )
             row[field] = value.strip()
+        for opt_field in ("queue_event_id", "recovery_receipt_id"):
+            if opt_field in mutation:
+                opt_val = mutation.get(opt_field)
+                if not isinstance(opt_val, str) or not opt_val.strip() or len(opt_val) > 256:
+                    raise SystemExit(
+                        f"Supervisor dispatch batch row {index} has invalid {opt_field}"
+                    )
+                row[opt_field] = opt_val.strip()
+        if "task_generation" in mutation:
+            gen_val = mutation.get("task_generation")
+            if isinstance(gen_val, bool) or not isinstance(gen_val, int) or gen_val < 1:
+                raise SystemExit(
+                    f"Supervisor dispatch batch row {index} has invalid task_generation"
+                )
+            row["task_generation"] = gen_val
         if row["command"] not in allowed_commands:
             raise SystemExit(
                 f"Supervisor dispatch batch row {index} command is not dispatch-safe"
@@ -11555,6 +11580,248 @@ def supervisor_dispatch_mutation_environment(mutation: Mapping[str, Any]):
         _clear_status_command_lease_binding()
 
 
+def _canonical_worker_recovery_receipt_in_state(
+    state: Mapping[str, Any],
+    task: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    pointer = task.get(WORKER_RECOVERY_TASK_KEY)
+    receipts = state.get(WORKER_RECOVERY_RECEIPTS_KEY)
+    if not isinstance(pointer, Mapping) or not isinstance(receipts, Mapping):
+        return None
+    receipt_id = str(pointer.get("receipt_id") or "").strip()
+    receipt = receipts.get(receipt_id)
+    if not receipt_id or not isinstance(receipt, Mapping):
+        return None
+    if (
+        str(receipt.get("receipt_id") or "").strip() != receipt_id
+        or str(receipt.get("task_id") or "").strip() != str(task.get("id") or "").strip()
+        or str(pointer.get("status") or "").strip() != str(receipt.get("status") or "").strip()
+    ):
+        return None
+    return receipt
+
+
+def _validate_supervisor_dispatch_batch_authority(
+    state: Mapping[str, Any],
+    task: Mapping[str, Any],
+    mutation: Mapping[str, Any],
+    runtime_snapshot: Mapping[str, Any],
+) -> None:
+    """Revalidate exact queue, run, lease, generation, and recovery receipt authority."""
+
+    task_id = str(mutation["task_id"])
+    actor = str(mutation["actor"])
+    expected_run_id = str(mutation["run_id"]).strip()
+    current_generation = task_assignment_generation(dict(task))
+    if "task_generation" in mutation:
+        mutation_generation = mutation["task_generation"]
+        if (
+            isinstance(mutation_generation, bool)
+            or not isinstance(mutation_generation, int)
+            or mutation_generation != current_generation
+        ):
+            raise RuntimeError(
+                f"Supervisor dispatch batch generation mismatch for {task_id}: "
+                f"{mutation_generation!r} != {current_generation}"
+            )
+
+    binding = getattr(_STATUS_COMMAND_LEASE_LOCAL, "binding", None)
+    mutation_queue_event_id = str(mutation.get("queue_event_id") or "").strip()
+    mutation_receipt_id = str(mutation.get("recovery_receipt_id") or "").strip()
+    has_runtime_binding = (
+        isinstance(binding, Mapping)
+        or bool(mutation_queue_event_id)
+        or bool(mutation_receipt_id)
+    )
+
+    intent_receipt_id = ""
+    worker_receipt_id = ""
+    record_receipt_id = ""
+    queue_event_id = mutation_queue_event_id
+
+    if has_runtime_binding:
+        binding_queue_event_id = (
+            str(binding.get("queue_event_id") or "").strip()
+            if isinstance(binding, Mapping)
+            else ""
+        )
+        if (
+            mutation_queue_event_id
+            and binding_queue_event_id
+            and mutation_queue_event_id != binding_queue_event_id
+        ):
+            raise RuntimeError(
+                f"Supervisor dispatch batch queue binding mismatch for {task_id}: "
+                f"{mutation_queue_event_id} != {binding_queue_event_id}"
+            )
+        queue_event_id = mutation_queue_event_id or binding_queue_event_id
+        if not queue_event_id:
+            raise RuntimeError(
+                f"Supervisor dispatch batch missing queue_event_id for {task_id}"
+            )
+
+        workers = runtime_snapshot.get("workers")
+        worker = workers.get(expected_run_id) if isinstance(workers, Mapping) else None
+        if not isinstance(worker, Mapping):
+            raise RuntimeError(
+                f"Supervisor dispatch batch missing worker {expected_run_id} for {task_id}"
+            )
+        if (
+            str(worker.get("run_id") or "").strip() != expected_run_id
+            or str(worker.get("task_id") or "").strip() != task_id
+            or str(worker.get("queue_event_id") or "").strip() != queue_event_id
+            or str(worker.get("status") or "").strip() not in ACTIVE_WORKER_LEASE_STATUSES
+        ):
+            raise RuntimeError(
+                f"Supervisor dispatch batch stale worker lease {expected_run_id} for {task_id}"
+            )
+        now = datetime.now(timezone.utc)
+        w_exp = _parse_utc_timestamp(worker.get("lease_expires_at"))
+        if w_exp is None or now > w_exp:
+            raise RuntimeError(
+                f"Supervisor dispatch batch expired worker lease {expected_run_id} for {task_id}"
+            )
+        w_gen = worker.get("task_generation")
+        if isinstance(w_gen, bool) or not isinstance(w_gen, int) or w_gen != current_generation:
+            raise RuntimeError(
+                f"Supervisor dispatch batch worker generation mismatch for {task_id}: "
+                f"{w_gen!r} != {current_generation}"
+            )
+
+        queue_obj = runtime_snapshot.get("queue")
+        queue_events_map = (
+            queue_obj.get("events") if isinstance(queue_obj, Mapping) else None
+        )
+        queue_record = (
+            queue_events_map.get(queue_event_id)
+            if isinstance(queue_events_map, Mapping)
+            else None
+        )
+        if not isinstance(queue_record, Mapping):
+            raise RuntimeError(
+                f"Supervisor dispatch batch missing queue record {queue_event_id} for {task_id}"
+            )
+        if (
+            str(queue_record.get("status") or "").strip() not in {"started", "waiting_approval"}
+            or str(queue_record.get("run_id") or "").strip() != expected_run_id
+            or str(queue_record.get("lease_owner") or "").strip() != expected_run_id
+        ):
+            raise RuntimeError(
+                f"Supervisor dispatch batch stale queue lease {queue_event_id} for {task_id}"
+            )
+        q_exp = _parse_utc_timestamp(queue_record.get("lease_expires_at"))
+        if q_exp is None or now > q_exp:
+            raise RuntimeError(
+                f"Supervisor dispatch batch expired queue lease {queue_event_id} for {task_id}"
+            )
+
+        intent = queue_record.get("intent")
+        if not isinstance(intent, Mapping):
+            raise RuntimeError(
+                f"Supervisor dispatch batch missing queue intent {queue_event_id} for {task_id}"
+            )
+        intent_event_id = str(intent.get("event_id") or "").strip()
+        if intent_event_id and intent_event_id != queue_event_id:
+            raise RuntimeError(
+                f"Supervisor dispatch batch intent event_id mismatch for {task_id}"
+            )
+        if str(intent.get("task_id") or "").strip() != task_id:
+            raise RuntimeError(
+                f"Supervisor dispatch batch intent task mismatch for {task_id}"
+            )
+        i_gen = intent.get("task_generation")
+        if isinstance(i_gen, bool) or not isinstance(i_gen, int) or i_gen != current_generation:
+            raise RuntimeError(
+                f"Supervisor dispatch batch intent generation mismatch for {task_id}: "
+                f"{i_gen!r} != {current_generation}"
+            )
+        intent_target = str(
+            intent.get("target_display_name") or intent.get("target_agent") or ""
+        ).strip()
+        if not intent_target or normalize_logical_actor(intent_target) != normalize_logical_actor(actor):
+            raise RuntimeError(
+                f"Supervisor dispatch batch intent actor mismatch for {task_id}"
+            )
+
+        for other_id, other_record in queue_events_map.items():
+            if str(other_id or "").strip() == queue_event_id or not isinstance(other_record, Mapping):
+                continue
+            if str(other_record.get("status") or "").strip() not in {"started", "waiting_approval"}:
+                continue
+            other_intent = other_record.get("intent")
+            if isinstance(other_intent, Mapping) and str(other_intent.get("task_id") or "").strip() == task_id:
+                raise RuntimeError(
+                    f"Supervisor dispatch batch found ambiguous active queue lease {other_id} for {task_id}"
+                )
+
+        intent_meta = intent.get("metadata") if isinstance(intent.get("metadata"), Mapping) else {}
+        intent_receipt_id = str(
+            intent.get("recovery_receipt_id") or intent_meta.get("recovery_receipt_id") or ""
+        ).strip()
+        worker_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
+        record_receipt_id = str(queue_record.get("recovery_receipt_id") or "").strip()
+
+    canonical_receipt = _canonical_worker_recovery_receipt_in_state(state, task)
+    if task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, []) and canonical_receipt is None:
+        raise RuntimeError(
+            f"Supervisor dispatch batch canonical recovery pointer mismatch for {task_id}"
+        )
+    any_runtime_receipt = any(
+        (mutation_receipt_id, intent_receipt_id, worker_receipt_id, record_receipt_id)
+    )
+    if any_runtime_receipt or canonical_receipt is not None:
+        if not isinstance(canonical_receipt, Mapping):
+            raise RuntimeError(
+                f"Supervisor dispatch batch missing canonical recovery receipt for {task_id}"
+            )
+        receipt_id = str(canonical_receipt.get("receipt_id") or "").strip()
+        if not receipt_id or str(canonical_receipt.get("status") or "").strip() != "materialized":
+            raise RuntimeError(
+                f"Supervisor dispatch batch recovery receipt {receipt_id or '?'} is not materialized for {task_id}"
+            )
+        replacement = canonical_receipt.get("replacement")
+        if not isinstance(replacement, Mapping):
+            raise RuntimeError(
+                f"Supervisor dispatch batch recovery receipt {receipt_id} missing replacement for {task_id}"
+            )
+        rep_gen = replacement.get("task_generation")
+        if isinstance(rep_gen, bool) or not isinstance(rep_gen, int):
+            raise RuntimeError(
+                f"Supervisor dispatch batch recovery receipt {receipt_id} has invalid replacement generation for {task_id}"
+            )
+        if rep_gen != current_generation:
+            if any_runtime_receipt or not (1 <= rep_gen < current_generation):
+                raise RuntimeError(
+                    f"Supervisor dispatch batch recovery receipt {receipt_id} generation mismatch for {task_id}: "
+                    f"{rep_gen} != {current_generation}"
+                )
+        else:
+            if mutation_receipt_id and mutation_receipt_id != receipt_id:
+                raise RuntimeError(
+                    f"Supervisor dispatch batch mutation receipt mismatch for {task_id}: "
+                    f"{mutation_receipt_id} != {receipt_id}"
+                )
+            if has_runtime_binding:
+                if intent_receipt_id != receipt_id or worker_receipt_id != receipt_id:
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch runtime receipt mismatch for {task_id}"
+                    )
+                if record_receipt_id and record_receipt_id != receipt_id:
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch queue record receipt mismatch for {task_id}"
+                    )
+                if str(replacement.get("queue_event_id") or "").strip() != queue_event_id:
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch receipt queue mismatch for {task_id}: "
+                        f"{replacement.get('queue_event_id')!r} != {queue_event_id!r}"
+                    )
+            if str(replacement.get("worker_run_id") or "").strip() != expected_run_id:
+                raise RuntimeError(
+                    f"Supervisor dispatch batch receipt run mismatch for {task_id}: "
+                    f"{replacement.get('worker_run_id')!r} != {expected_run_id!r}"
+                )
+
+
 def run_supervisor_dispatch_batch(
     state: dict[str, Any],
     mutations: list[dict[str, Any]],
@@ -11598,6 +11865,12 @@ def run_supervisor_dispatch_batch(
             )
             validate_bound_status_command_task_authority(
                 state, command, command_args
+            )
+            _validate_supervisor_dispatch_batch_authority(
+                state,
+                task,
+                mutation,
+                runtime_snapshot,
             )
             commands[command](state, command_args)
 
