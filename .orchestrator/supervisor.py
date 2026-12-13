@@ -45,6 +45,7 @@ import model_rotation
 import pi_runtime
 import runtime_state as promotion_state
 import auto_integrator_unblock_contract as unblock_contract
+import hosted_blocker_diagnosis
 from approval_queue import prune_stale_approvals
 from adapters import ADAPTERS, build_adapter
 from adapters.base import DeliveryRequest
@@ -18358,6 +18359,11 @@ def run_once(
             quiet=quiet,
         )
         if isinstance(postlock_state, dict):
+            if not cycle_metrics["critical_phase_errors"]:
+                changed = bool(_safe_phase(
+                    "hosted_blocker_diagnosis", hosted_blocker_diagnosis.run,
+                    sys.modules[__name__], config, dispatch_status_snapshot, postlock_state, quiet=quiet,
+                )) or changed
             _safe_phase(
                 "log_runtime_summary",
                 lambda: log_runtime_summary(
