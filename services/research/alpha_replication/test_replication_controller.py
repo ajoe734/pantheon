@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -31,6 +33,7 @@ from services.research.alpha_replication.replication_controller import (
     run_controller_tick,
 )
 from services.research.alpha_replication.revalidation_worker import (
+    CARD_MARKET_READ,
     MARKET_READ_REFUSED,
     MARKET_EVALUATION_LOCK,
     TEMPLATE_BATCH_RUNNING_REASON,
@@ -875,12 +878,28 @@ def test_failed_and_successful_ticks_leave_the_market_lock_free(tmp_path):
 _OVER_MEMORY = "market_evaluation_over_memory:709439488+469762048:805306368"
 
 
+def _reset_image():
+    """What a fresh process image starts with."""
+    replication_controller.MARKET_WORK_DONE.clear()
+    replication_controller.TEMPLATE_WAITING.clear()
+    replication_controller.TEMPLATE_STEP_DONE.clear()
+    MARKET_READ_REFUSED.clear()
+    CARD_MARKET_READ.clear()
+    os.environ.pop(replication_controller._REPLACED_FOR_REFUSED_READ_ENV, None)
+    os.environ.pop(replication_controller._TEMPLATE_TURN_ENV, None)
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_image_state():
+    _reset_image()
+    yield
+    _reset_image()
+
+
 @pytest.fixture
 def fresh_image():
     def reset():
-        replication_controller.MARKET_WORK_DONE.clear()
-        MARKET_READ_REFUSED.clear()
-        os.environ.pop(replication_controller._REPLACED_FOR_REFUSED_READ_ENV, None)
+        _reset_image()
 
     reset()
     yield replication_controller.MARKET_WORK_DONE
@@ -1004,3 +1023,134 @@ def test_the_image_really_is_replaced_in_place_and_resumes_from_disk(tmp_path):
     assert lines[0].startswith("first ") and lines[1] == "alpha_replication_process_replaced reason=card_memory_deferred_after_market_work"
     assert lines[2].split()[0] == "second" and lines[2].split()[1] == lines[0].split()[1]  # same PID
     assert lines[2].endswith("queue-on-disk") and "not replaced" not in done.stdout
+
+
+# --- template reads and card turns: retention without an exception, and a card that ran before a template read ----
+
+_MIB = 1024 ** 2
+
+
+def _boundary_that_retains(image, mib, reads):
+    def build(**_kwargs):
+        reads.append(MARKET_EVALUATION_LOCK.locked())
+        image["rss"] = mib * _MIB
+        return SimpleNamespace(window_end="2026-12-09")
+
+    return build
+
+
+def _completed_cycle(scheduler, *, days_ago, cycle=None):
+    from services.research.alpha_templates import schedule
+
+    now = datetime(2026, 12, 12, 6, tzinfo=timezone.utc)
+    scheduler._clock = lambda: now
+    scheduler.save_state({"schema": schedule.SCHEMA, "cycle": cycle, "last_check": None, "last_completed": {
+        "started_at": (now - timedelta(days=days_ago)).isoformat(), "window_end": "2026-12-09"}})
+
+
+def _card_image(image):
+    return mock.Mock(memory_probe=lambda: (image["rss"], 768 * _MIB), dataset_resolver=lambda _b: {"records": [1]})
+
+
+def test_a_due_check_that_keeps_its_read_and_finds_nothing_to_do_lets_the_next_card_start(tmp_path, monkeypatch):
+    image, reads = {"rss": 100 * _MIB}, []
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains(image, 350, reads),
+                                   probe=lambda: (image["rss"], 768 * _MIB))
+    _completed_cycle(scheduler, days_ago=30)
+    assert scheduler.step()["reason"].startswith("no_new_trading_day") and reads == [True]
+    reason = replication_controller.card_evaluation_readiness(_card_image(image))({}, {})
+    assert reason.startswith("market_evaluation_over_memory:")
+    with mock.patch.object(replication_controller.os, "execv") as execv:
+        replication_controller.replace_process_image_for_card(_tick(admissions=[reason]))
+    execv.assert_called_once_with(sys.executable, sys.orig_argv)
+    assert replication_controller._TEMPLATE_TURN_ENV not in os.environ  # the card goes first in the new image
+
+
+def test_a_weekly_limit_check_reads_nothing_and_asks_for_no_replacement(tmp_path, monkeypatch):
+    for card_ran, rss in ((False, 100), (True, 700)):
+        _reset_image()
+        image, reads = {"rss": rss * _MIB}, []
+        scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains(image, 350, reads),
+                                       probe=lambda: (image["rss"], 768 * _MIB))
+        _completed_cycle(scheduler, days_ago=1)
+        if card_ran:
+            CARD_MARKET_READ.set()
+        assert scheduler.step()["reason"].startswith("weekly_limit:")
+        assert reads == [] and not replication_controller.TEMPLATE_WAITING.is_set()
+        assert card_ran or not MARKET_READ_REFUSED.is_set()
+
+
+@pytest.mark.parametrize("cycle", [None, {
+    "cycle_id": "c1", "window_end": "2026-12-09", "done_batches": [], "batches": [{"index": 0}]}])
+def test_a_template_step_does_not_read_or_evaluate_on_top_of_card_memory(tmp_path, monkeypatch, cycle):
+    """A card evaluation left 700 MiB: neither the due check's boundary read nor a resumed cycle's batch may start."""
+    image, reads = {"rss": 700 * _MIB}, []
+    batch = mock.Mock()
+    from services.research.alpha_templates import schedule
+
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch)
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains(image, 750, reads),
+                                   probe=lambda: (image["rss"], 768 * _MIB))
+    _completed_cycle(scheduler, days_ago=30, cycle=cycle)
+    CARD_MARKET_READ.set()
+    replication_controller.MARKET_WORK_DONE.set()
+    outcome = scheduler.step()
+    assert outcome["action"] == "governed_data_refused"
+    assert outcome["reason"].startswith("market_evaluation_over_memory:")
+    assert reads == [] and batch.call_count == 0 and scheduler.load_state()["cycle"] == cycle
+    assert not MARKET_EVALUATION_LOCK.locked()
+    with mock.patch.object(replication_controller.os, "execv") as execv:
+        replication_controller.replace_process_image_for_card(_tick())  # no card is waiting: the templates are
+    execv.assert_called_once_with(sys.executable, sys.orig_argv)
+    assert os.environ[replication_controller._TEMPLATE_TURN_ENV] == "1"
+
+
+def test_memory_the_template_itself_retains_does_not_stop_its_due_cycle(tmp_path, monkeypatch):
+    image, reads = {"rss": 100 * _MIB}, []
+    from services.research.alpha_templates import schedule
+
+    batch = mock.Mock(return_value={"action": "batch_evaluated"})
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch)
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_start_cycle",
+                        lambda self, state, boundary, now: {"done_batches": [], "batches": [{"index": 0}]})
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains(image, 350, reads),
+                                   probe=lambda: (image["rss"], 768 * _MIB))
+    _completed_cycle(scheduler, days_ago=30)
+    scheduler._boundary_builder = lambda **kw: SimpleNamespace(window_end="2026-12-10", rss=image.update(rss=350 * _MIB))
+    assert scheduler.step() == {"action": "batch_evaluated"}
+    assert batch.call_count == 1 and not replication_controller.TEMPLATE_WAITING.is_set()
+
+
+@pytest.mark.parametrize("template_turn", [False, True])
+def test_the_card_gets_the_first_tick_unless_a_template_step_is_owed_a_turn(monkeypatch, template_turn):
+    order: list[str] = []
+
+    def start(_config):
+        order.append("templates")
+        replication_controller.TEMPLATE_STEP_DONE.set()
+        return threading.Event()
+
+    config = mock.Mock(max_ticks=2, interval_seconds=0, database_url=None)
+    monkeypatch.setattr(replication_controller, "build_production_config", lambda: config)
+    monkeypatch.setattr(replication_controller, "ControllerStateStore", mock.Mock())
+    monkeypatch.setattr(replication_controller, "initialize_controller_state", mock.Mock())
+    monkeypatch.setattr(replication_controller, "start_template_evaluation", start)
+    monkeypatch.setattr(replication_controller, "run_controller_tick", lambda **kw: order.append("tick"))
+    if template_turn:
+        monkeypatch.setenv(replication_controller._TEMPLATE_TURN_ENV, "1")
+    assert replication_controller.main() == 0
+    assert order == (["templates", "tick", "tick"] if template_turn else ["tick", "templates", "tick"])
+    assert replication_controller._TEMPLATE_TURN_ENV not in os.environ
+
+
+@pytest.mark.parametrize("due", [False, True])
+def test_a_template_turn_ends_after_a_finished_step_not_between_the_due_check_and_its_batch(tmp_path, monkeypatch, due):
+    from services.research.alpha_templates import schedule
+
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", lambda self, *a: {"action": "batch_evaluated"})
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_due", lambda self, *a: (due, "r", None))
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: None)
+    scheduler._due(None, None)
+    assert replication_controller.TEMPLATE_STEP_DONE.is_set() is not due
+    scheduler._run_batch(None, None, None)
+    assert replication_controller.TEMPLATE_STEP_DONE.is_set()

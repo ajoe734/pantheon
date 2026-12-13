@@ -180,8 +180,12 @@ MAX_CARD_EVALUATIONS_PER_TICK = 1
 MARKET_EVALUATION_LOCK = threading.Lock()
 TEMPLATE_BATCH_RUNNING_REASON = "template_evaluation_batch_running"
 # A whole-market read that started with the memory guard open and ended refused or failed can leave the guard closed:
-# late refusals (survivorship) come after the full load. Set by ``note_refused_market_read``, read by the controller.
+# late refusals (survivorship) come after the full load, and a template due check keeps what its boundary read built.
+# Set by ``note_refused_market_read``, read by the controller.
 MARKET_READ_REFUSED = threading.Event()
+# Set once a card gate has read the market in this process image. A template step must not add its own read on top of
+# what a card left behind; what a template step itself retains does not hold back the rest of its cycle.
+CARD_MARKET_READ = threading.Event()
 
 
 def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = None,
@@ -809,6 +813,7 @@ class AlphaRevalidationWorker:
             raise
         finally:
             if holds_market_lock:
+                CARD_MARKET_READ.set()
                 # Counted here, not on success: a failed receipt, lease or gate has loaded the market all the same.
                 if not deferred:
                     self._card_evaluations += 1

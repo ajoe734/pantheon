@@ -833,11 +833,56 @@ def test_memory_retained_by_a_gate_whose_receipt_failed_still_replaces_the_image
 
 @pytest.fixture(autouse=True)
 def _no_leaked_market_flags():
-    from services.research.alpha_replication.revalidation_worker import MARKET_READ_REFUSED
+    from services.research.alpha_replication.revalidation_worker import CARD_MARKET_READ, MARKET_READ_REFUSED
 
     yield
+    CARD_MARKET_READ.clear()
     MARKET_READ_REFUSED.clear()
     replication_controller.MARKET_WORK_DONE.clear()
+    replication_controller.TEMPLATE_WAITING.clear()
+
+
+# --- the real backtest protocol is reached only for an artifact bound to the card's own strategy -----------------
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_a_screened_card_runs_the_backtest_protocol_only_for_its_own_strategy_artifact(tmp_path, bound):
+    """The sealed replay fixtures used ``screen_artifact()`` unchanged: its own strategy_id is not the card's, so the
+    worker reached the gate without ever running the protocol."""
+    from services.registry.test_candidate_pool import screen_artifact
+
+    payload, entry = _card(tmp_path)
+    artifact = screen_artifact()
+    if bound:
+        artifact["strategy_id"] = payload["strategy_id"]
+    spec = _card_spec(payload["strategy_id"])
+    spec["metadata"]["strategy_artifact"] = artifact
+    queue, worker = _worker(tmp_path, FakeAuthority())
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: _registry_entry(payload, spec)})
+    assert probe.run(worker)["card_evaluations"] == 1
+    assert len(probe.gate_requests) == 1
+    assert probe.protocol_datasets == ([CURRENT] if bound else [])
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_every_card_market_read_marks_the_image_for_the_templates(tmp_path, refused):
+    from services.research.alpha_replication.revalidation_worker import CARD_MARKET_READ
+
+    def resolver(binding):
+        if refused:
+            raise gmd.GovernedMarketDatasetError("survivorship_unattested", "after the load")
+        return _current_dataset(binding)
+
+    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    Probe(tmp_path, {payload["strategy_spec_id"]: entry}).run(worker)
+    assert CARD_MARKET_READ.is_set()
+    CARD_MARKET_READ.clear()
+    replication_controller.card_evaluation_readiness(
+        SimpleNamespace(memory_probe=lambda: (100 * MIB, 768 * MIB), dataset_resolver=resolver))({}, {})
+    assert CARD_MARKET_READ.is_set()
 
 
 # --- a refusal that comes after the full load (CARD read retained, nothing spent) ------------------------------

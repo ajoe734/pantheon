@@ -280,6 +280,13 @@ REFUSED_READ_REPLACE_SECONDS = 900
 _REPLACED_FOR_REFUSED_READ_ENV = "ALPHA_REPLICATION_REPLACED_FOR_REFUSED_READ"
 _IMAGE_STARTED = time.monotonic()
 
+# A card keeps the first turn of every process image (the template thread starts after the first tick), except after a
+# replacement asked for by a template step that met card memory: then one template step finishes before the first tick.
+TEMPLATE_WAITING = threading.Event()
+TEMPLATE_STEP_DONE = threading.Event()
+TEMPLATE_TURN_WAIT_SECONDS = 300
+_TEMPLATE_TURN_ENV = "ALPHA_REPLICATION_TEMPLATE_TURN"
+
 
 def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
     """``readiness(entry, demand)`` for the admission owner: None when a card can be evaluated now, else the reason.
@@ -292,6 +299,7 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
         WHOLE_MARKET_SCOPE,
     )
     from services.research.alpha_replication.revalidation_worker import (
+        CARD_MARKET_READ,
         MARKET_EVALUATION_LOCK,
         TEMPLATE_BATCH_RUNNING_REASON,
         memory_refusal,
@@ -307,6 +315,7 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
             if over:
                 return over
             reason = load()
+            CARD_MARKET_READ.set()
             if reason is None:
                 MARKET_WORK_DONE.set()  # the dataset was loaded: its heap stays behind
             else:
@@ -816,30 +825,52 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
     Every whole-market read of the scheduler (the due check's market boundary and each batch) holds
     ``MARKET_EVALUATION_LOCK``, so none of it runs beside a hypothesis-card readiness load or gate evaluation (they
     would not fit the 768 MB container together); a card that finds the lock taken is deferred, nothing spent.
+    Nor does it start on top of what a card left resident: the step is refused, nothing read or recorded as done,
+    until ``replace_process_image_for_card`` gives it a new image. A weekly-limit check reads nothing and still runs.
     Same thread and ``ALPHA_TEMPLATE_EVAL_ENABLED`` switch as ``alpha_templates.schedule.start_background``.
     A failure to start is reported and never stops the controller."""
     try:
         from services.research.alpha_replication.revalidation_worker import (
+            CARD_MARKET_READ,
             MARKET_EVALUATION_LOCK,
+            memory_refusal,
             note_refused_market_read,
         )
         from services.research.alpha_templates.schedule import build_production_scheduler
+        from services.research.governed_market_dataset import GovernedMarketDatasetError
 
         if os.getenv("ALPHA_TEMPLATE_EVAL_ENABLED", "1").strip().lower() in ("0", "false", "no"):
             return None
         scheduler = build_production_scheduler(config.data_dir)
 
+        def refuse_on_card_memory() -> None:
+            reason = memory_refusal(config.memory_probe) if CARD_MARKET_READ.is_set() else None
+            if reason:
+                TEMPLATE_WAITING.set()
+                raise GovernedMarketDatasetError(*reason.split(":", 1))
+
         def exclusive(unit: Any, *, batch: bool) -> Any:
             def locked_unit(*args: Any, **kwargs: Any) -> Any:
-                with MARKET_EVALUATION_LOCK:
-                    try:
-                        result = unit(*args, **kwargs)
-                    except BaseException:
-                        note_refused_market_read(config.memory_probe)  # a failed read may have left its heap
-                        raise
-                    if batch:
-                        MARKET_WORK_DONE.set()  # a finished batch leaves its heap behind (see card_blocked_by_...)
-                    return result
+                finished = True
+                try:
+                    with MARKET_EVALUATION_LOCK:
+                        try:
+                            if batch:
+                                refuse_on_card_memory()  # evaluates a cached universe without a boundary read
+                            result = unit(*args, **kwargs)
+                        except BaseException:
+                            note_refused_market_read(config.memory_probe)  # a failed read may have left its heap
+                            raise
+                        if batch:
+                            MARKET_WORK_DONE.set()  # a finished batch leaves its heap behind (see card_blocked_by_...)
+                        else:
+                            # A due check keeps its boundary read too, also when it finds nothing to do.
+                            note_refused_market_read(config.memory_probe)
+                            finished = not result[0]  # a due cycle goes straight on to its first batch
+                        return result
+                finally:
+                    if finished:
+                        TEMPLATE_STEP_DONE.set()
 
             return locked_unit
 
@@ -849,6 +880,13 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
             unit = getattr(scheduler, name, None)
             if unit is not None:
                 setattr(scheduler, name, exclusive(unit, batch=name == "_run_batch"))
+        read_boundary = getattr(scheduler, "_boundary", None)  # called inside both units, never by a weekly-limit check
+        if read_boundary is not None:
+            def guarded_boundary(*args: Any, **kwargs: Any) -> Any:
+                refuse_on_card_memory()
+                return read_boundary(*args, **kwargs)
+
+            scheduler._boundary = guarded_boundary
         stop = threading.Event()
         threading.Thread(target=scheduler.run_forever, args=(stop, print), name="alpha-template-evaluation",
                          daemon=True).start()
@@ -877,12 +915,14 @@ def card_blocked_by_retained_memory(tick: Mapping[str, Any]) -> bool:
 
 
 def replace_process_image_for_card(tick: Mapping[str, Any]) -> None:
-    """Exec this same worker again (same PID, container and state files) so a memory-deferred card can start.
+    """Exec this same worker again (same PID, container and state files) so a memory-deferred card can start, or a
+    template step refused on card memory.
 
     Only between ticks and only while no template read or batch holds ``MARKET_EVALUATION_LOCK``; the queue, the
     controller state and the template cycle (a finished batch is never repeated) are all on disk. The memory guard
     is unchanged and checks again in the new image."""
-    if not card_blocked_by_retained_memory(tick):
+    card_blocked = card_blocked_by_retained_memory(tick)  # first: it also records this tick's card work
+    if not (card_blocked or TEMPLATE_WAITING.is_set()):
         return
     from services.research.alpha_replication.revalidation_worker import MARKET_EVALUATION_LOCK
 
@@ -896,7 +936,13 @@ def replace_process_image_for_card(tick: Mapping[str, Any]) -> None:
             return
         else:
             os.environ[_REPLACED_FOR_REFUSED_READ_ENV] = "1"
-        print("alpha_replication_process_replaced reason=card_memory_deferred_after_market_work", flush=True)
+        if TEMPLATE_WAITING.is_set():
+            os.environ[_TEMPLATE_TURN_ENV] = "1"
+            reason = "template_step_refused_on_card_memory"
+        else:
+            os.environ.pop(_TEMPLATE_TURN_ENV, None)
+            reason = "card_memory_deferred_after_market_work"
+        print(f"alpha_replication_process_replaced reason={reason}", flush=True)
         sys.stderr.flush()
         os.execv(sys.executable, sys.orig_argv)
     except OSError as exc:  # the controller keeps running in this image; the next tick tries again
@@ -915,7 +961,9 @@ def main() -> int:
         writer = build_loop_writer(dsn=config.database_url, state=state)
         
     print(f"Starting Alpha Replication Controller loop, interval={config.interval_seconds}s")
-    start_template_evaluation(config)
+    templates_started = bool(os.environ.pop(_TEMPLATE_TURN_ENV, None))
+    if templates_started and start_template_evaluation(config) is not None:
+        TEMPLATE_STEP_DONE.wait(TEMPLATE_TURN_WAIT_SECONDS)
     
     tick_count = 0
     while True:
@@ -924,6 +972,9 @@ def main() -> int:
             tick = run_controller_tick(config=config, state=state, store=store, writer=writer)
         except Exception as exc:
             print(f"Error in controller tick: {exc}", file=sys.stderr)
+        if not templates_started:  # after the first tick: a waiting card reads before the templates do
+            templates_started = True
+            start_template_evaluation(config)
             
         tick_count += 1
         if config.max_ticks > 0 and tick_count >= config.max_ticks:
