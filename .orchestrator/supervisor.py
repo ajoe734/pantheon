@@ -8604,10 +8604,33 @@ def _worker_record_from_runtime_launch_marker(
     task_id = binding["task_id"] or ""
     queue_event_id = binding["queue_event_id"]
     raw_pid = marker.get("pid")
-    pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
-    pid_start_ticks = worker_pid_start_ticks(pid) if pid_is_alive(pid) else None
-    if pid_start_ticks is None:
-        pid = None
+    pid = (
+        raw_pid
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+        else None
+    )
+    raw_marker_ticks = marker.get("pid_start_ticks")
+    marker_pid_start_ticks = (
+        raw_marker_ticks
+        if isinstance(raw_marker_ticks, int)
+        and not isinstance(raw_marker_ticks, bool)
+        and raw_marker_ticks > 0
+        else None
+    )
+    pid_start_ticks: int | None = None
+    if pid is not None:
+        if pid_is_alive(pid):
+            reread_ticks = worker_pid_start_ticks(pid)
+            if reread_ticks is None:
+                if pid_is_alive(pid):
+                    return None
+                pid = None
+            elif marker_pid_start_ticks is not None and reread_ticks != marker_pid_start_ticks:
+                pid = None
+            else:
+                pid_start_ticks = reread_ticks
+        else:
+            pid = None
     marker_status = str(marker.get("status") or "").lower()
     if marker_status == "completed":
         worker_status = "completed"
@@ -8808,6 +8831,22 @@ def _runtime_launch_worker_is_conclusively_exited(
                 return not pid_is_alive(raw_pid)
             return current_ticks != raw_ticks
         return False
+    if isinstance(adopted_marker, Mapping):
+        marker_pid = adopted_marker.get("pid")
+        if isinstance(marker_pid, int) and not isinstance(marker_pid, bool) and marker_pid > 0:
+            if not pid_is_alive(marker_pid):
+                return True
+            marker_ticks = adopted_marker.get("pid_start_ticks")
+            if (
+                isinstance(marker_ticks, int)
+                and not isinstance(marker_ticks, bool)
+                and marker_ticks > 0
+            ):
+                current_ticks = worker_pid_start_ticks(marker_pid)
+                if current_ticks is None:
+                    return not pid_is_alive(marker_pid)
+                return current_ticks != marker_ticks
+            return False
     terminal_statuses = {"completed", "failed", "terminated", "cancelled"}
     for raw_status in (
         worker.get("status"),
@@ -9019,6 +9058,7 @@ def _recover_runtime_phase_reservation(
     adopted = False
     allow_post_adoption_sync = False
     reconciled_obsolete_info: dict[str, Any] | None = None
+    adopted_worker_snapshot: dict[str, Any] | None = None
     lock = (
         nullcontext()
         if runtime_admission_locked
@@ -9180,20 +9220,41 @@ def _recover_runtime_phase_reservation(
             ):
                 return False
             bound_task_id = str(binding.get("task_id") or "").strip()
+            if run_id in workers_map:
+                if not isinstance(existing_self, dict):
+                    return False
+                if str(existing_self.get("run_id") or "").strip() != run_id:
+                    return False
+                persisted_binding = _validate_launch_intent_binding(
+                    intent=intent,
+                    marker=adopted_marker,
+                    worker=existing_self,
+                    queue_record=queue_record,
+                    event_id=event_id,
+                )
+                if (
+                    not _launch_binding_matches_identity(
+                        persisted_binding,
+                        intent=intent,
+                        worker=existing_self,
+                        expected_event_id=event_id,
+                    )
+                    or persisted_binding["task_id"] != binding["task_id"]
+                    or persisted_binding["queue_event_id"] != binding["queue_event_id"]
+                    or persisted_binding["task_generation"] != binding["task_generation"]
+                    or persisted_binding["receipt_conflict"]
+                ):
+                    return False
             for existing_run_id, existing_worker in workers_map.items():
                 if not isinstance(existing_worker, Mapping):
                     continue
-                norm_existing_run_id = str(
-                    existing_run_id or existing_worker.get("run_id") or ""
-                ).strip()
+                norm_existing_key = str(existing_run_id or "").strip()
+                if norm_existing_key == run_id:
+                    continue
+                if str(existing_worker.get("run_id") or "").strip() == run_id:
+                    return False
                 existing_qid = str(existing_worker.get("queue_event_id") or "").strip()
                 existing_tid = str(existing_worker.get("task_id") or "").strip()
-                if norm_existing_run_id == run_id:
-                    if (existing_qid and existing_qid != event_id) or (
-                        existing_tid and bound_task_id and existing_tid != bound_task_id
-                    ):
-                        return False
-                    continue
                 if str(existing_worker.get("status") or "").strip() in active_statuses and (
                     existing_qid == event_id
                     or (bound_task_id and existing_tid == bound_task_id)
@@ -9207,6 +9268,33 @@ def _recover_runtime_phase_reservation(
                 marker=adopted_marker,
                 adopted_from_marker=adopted_from_marker,
             )
+            if run_id in workers_map:
+                existing_worker_binding = _validate_launch_intent_binding(
+                    intent={},
+                    worker=existing_self,
+                )
+                if (
+                    existing_worker_binding["identity_conflict"]
+                    or existing_worker_binding["receipt_conflict"]
+                ):
+                    return False
+                existing_receipt = existing_worker_binding["recovery_receipt_id"]
+                if existing_worker_binding["has_any_receipt"] and (
+                    not existing_receipt
+                    or verified_receipt_id is None
+                    or existing_receipt != verified_receipt_id
+                ):
+                    return False
+                persisted_verified_receipt_id = _verified_adopted_recovery_receipt_id(
+                    worker=existing_self,
+                    intent=intent,
+                    queue_record=queue_record,
+                    event_id=event_id,
+                    marker=adopted_marker,
+                    adopted_from_marker=False,
+                )
+                if persisted_verified_receipt_id != verified_receipt_id:
+                    return False
             adopted_worker["recovery_receipt_id"] = verified_receipt_id
             allow_post_adoption_sync = (
                 not binding["identity_conflict"]
@@ -9258,6 +9346,7 @@ def _recover_runtime_phase_reservation(
             reservations.pop(phase_name, None)
             if not reservations:
                 current["supervisor"].pop("runtime_phase_reservations", None)
+            adopted_worker_snapshot = deepcopy(persisted_worker)
             save_runtime_state(config, current)
             adopted = True
 
@@ -9266,22 +9355,23 @@ def _recover_runtime_phase_reservation(
         return None
 
     if adopted:
+        log_worker = adopted_worker_snapshot or worker
         write_activity_log(
             config,
             {
                 "type": "worker_launch_recovered",
-                "task_id": worker.get("task_id"),
-                "target_agent": display_name_for(config, str(worker.get("agent_id") or "")),
-                "provider": worker.get("provider"),
+                "task_id": log_worker.get("task_id"),
+                "target_agent": display_name_for(config, str(log_worker.get("agent_id") or "")),
+                "provider": log_worker.get("provider"),
                 "message": (
                     "Adopted the exact worker process/queue lease from a durable "
                     "reserved-phase launch intent after supervisor interruption."
                 ),
                 "queue_event_id": event_id,
                 "worker_run_id": run_id,
-                "pid": worker.get("pid"),
-                "pid_start_ticks": worker.get("pid_start_ticks"),
-                "process_generation": worker.get("process_generation"),
+                "pid": log_worker.get("pid"),
+                "pid_start_ticks": log_worker.get("pid_start_ticks"),
+                "process_generation": log_worker.get("process_generation"),
             },
         )
         event = intent.get("event")
@@ -9290,7 +9380,7 @@ def _recover_runtime_phase_reservation(
                 config,
                 event,
                 run_id=run_id,
-                workspace_path=worker.get("workspace_path")
+                workspace_path=log_worker.get("workspace_path")
                 or config_path(config, "status_file").parent,
             )
     return adopted
