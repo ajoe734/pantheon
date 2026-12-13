@@ -1328,7 +1328,11 @@ def _lookup_raw_feature(
     ds_entry = features.get(dataset)
     if isinstance(ds_entry, Mapping) and ds_entry.get(field) is not None:
         return ds_entry[field]
-    return features.get(field) if daily else alias
+    # AlphaTemplate binds the symbol's aligned daily columns by their exact
+    # names. This panel label does not register a new governed dataset.
+    if daily or (dataset == "TWSE_Normalized" and name == field and field in BUILT_IN_PRICE_VOLUME_FIELDS):
+        return features.get(field)
+    return alias
 
 
 def _derive_vwap_series(

@@ -642,6 +642,8 @@ def test_vwap_derivation_and_feature_catalogue() -> None:
     ("tw_quarterly_statements", "eps", "revenue", "revenue"),
     ("tw_institutional_flows", "foreign_net_shares", "foreign_net_shares", "foreign_net_shares"),
     ("tw_price_1m", "close", "close", "close"),
+    ("TWSE_Normalized", "eps", "eps", "eps"),
+    ("TWSE_Normalized", "close", "volume", "volume"),
 ])
 def test_non_daily_input_cannot_borrow_a_bare_field(dataset, field, name, key):
     rows = [{"event_time": "2026-03-31T08:00:00Z", "available_time": "2026-04-01T08:00:00Z", "value": 99}]
@@ -718,6 +720,20 @@ def test_daily_price_aliases_keep_field_close_and_vwap_fallbacks(dataset):
         {"inputs": inputs}, [101], features={"open": [98], "TradeValue": [500], "TradeVolume": [10]}
     )
     assert (env["stock_open"], env["stock_close"], env["stock_vwap"]) == ((98,), (101,), (50,))
+
+
+def test_normalized_daily_panel_resolves_aligned_price_columns_together():
+    fields = ("open", "high", "low", "close", "volume", "vwap")
+    inputs = [{"name": field, "dataset": "TWSE_Normalized", "field": field} for field in fields]
+    features = {
+        field: [{"event_time": day, "available_time": day, "value": i + offset}
+                for day, offset in (("2026-05-18", 0), ("2026-05-19", 10))]
+        for i, field in enumerate(fields, 1)
+    }
+    env = resolve_point_in_time_inputs(
+        {"inputs": inputs}, None, features=features, decision_time="2026-05-18"
+    )
+    assert env == {field: (float(i),) for i, field in enumerate(fields, 1)}
 
 
 def test_daily_vwap_cannot_come_from_a_preceding_fundamental_alias():
