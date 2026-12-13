@@ -77,11 +77,14 @@ class Counting:
     """Real runner that records every git fetch so round trips and depth stay bounded."""
     def __init__(self):
         self.fetches = []
+        self.fetch_codes = []
 
     def __call__(self, argv, env, timeout):
+        code, out = stage._run(argv, env, timeout)
         if "fetch" in argv:
             self.fetches.append(argv)
-        return stage._run(argv, env, timeout)
+            self.fetch_codes.append(code)
+        return code, out
 
 
 def test_unchanged_tip_shallow_checkout_supplies_served_probes(world):
@@ -158,15 +161,15 @@ def test_invalid_identity_fails_closed_before_any_git(world):
 
 
 def test_unreachable_origin_is_inconclusive_not_a_pass(world):
-    repo = shallow_checkout(world)
+    repo, runner = shallow_checkout(world), Counting()
     git(repo, "remote", "set-url", "origin", f"file://{world['tmp']}/missing.git")
     outcome = stage.run_state(
         state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ),
-        fetch=lambda url: ({"bffCommit": world["served"], "frontendCommit": "f" * 40}
-                           if url.endswith("deployment.json") else {"backend_sha": world["served"],
-                                                                    "sha": world["served"]}),
-        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=world["tmp"] / "w"))
-    assert outcome["status"] == "pending" and outcome["reason"] in ("probe_source_unavailable", "identity_unreadable")
+        fetch=lambda url: ({"bffCommit": world["served"], "frontendSha": "f" * 40}
+                           if url.endswith("deployment.json") else {"source_commit_sha": world["served"]}),
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=world["tmp"] / "w", runner=runner))
+    assert len(runner.fetches) == 1 and runner.fetch_codes[0] != 0  # one real fetch, and it failed
+    assert outcome["status"] == "pending" and outcome["reason"] == "probe_source_unavailable"
     assert outcome["results"] == []
 
 

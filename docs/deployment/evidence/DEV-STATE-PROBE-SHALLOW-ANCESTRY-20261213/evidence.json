@@ -18,6 +18,7 @@
   "verification": {
     "command": "pytest scripts/test_dev_state_probe_shallow_ancestry.py scripts/test_dev_acceptance_stage.py scripts/test_acceptance_workflows_truthful.py",
     "result": "145 passed, 1 warning in 32.95s",
-    "newTestsFailOnOldCode": "test_unchanged_tip_shallow_checkout_supplies_served_probes"},
+    "newTestsFailOnOldCode": "test_unchanged_tip_shallow_checkout_supplies_served_probes",
+    "missingOriginRegression": "test_unreachable_origin_is_inconclusive_not_a_pass reads a valid pair (frontendSha, bffCommit, source_commit_sha), passes the counting runner through load_served_probes, and asserts exactly one real failed fetch, status pending, reason probe_source_unavailable, empty results"},
   "hostedFollowUp": "After merge an operator must verify a later official state workflow: probeRevision equals served backend and state probes are nonempty. Not accepted on source or job success alone."
 }
