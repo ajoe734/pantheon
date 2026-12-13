@@ -31010,6 +31010,7 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             expected_rep_skip_reason: str | None = None,
             expected_receipt_id: str | None = None,
             expected_receipt_snapshot: dict[str, Any] | None = None,
+            evict_active_before_finalize: bool = False,
         ) -> None:
             rt_done = runtime_state.load_runtime_state(self.config)
             w_done = rt_done["workers"][active_run_id]
@@ -31083,6 +31084,15 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                 "source": "canonical_auto_integrator",
             }
             self._seed_canonical(st_landed)
+            if evict_active_before_finalize:
+                rt_evict = runtime_state.load_runtime_state(self.config)
+                rt_evict["queue"]["events"].pop(active_qid, None)
+                runtime_state.prune_worker_records(
+                    rt_evict,
+                    {t["id"]: t["status"] for t in st_landed["tasks"]},
+                )
+                self.assertNotIn(active_run_id, rt_evict["workers"])
+                runtime_state.save_runtime_state(self.config, rt_evict)
 
             fin_launches = _run_cycles_with_adapter_spy([finalize_run_id], cycles=5)
             self.assertEqual(fin_launches, [("TASK-A", "codex", finalize_run_id)])
@@ -31144,29 +31154,49 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             expected_receipt_snapshot=rcpt_nr,
         )
 
-        # Control 1: recovered g3 in_progress + post-start retry + finalize
-        receipt_ip = _seed_g3_reassigned_case(task_status="in_progress", with_receipt=True)
-        first_ip = _run_cycles_with_adapter_spy(["run-ip-1"], cycles=1)
-        self.assertEqual(first_ip, [("TASK-A", "codex", "run-ip-1")])
-        st_ip_1 = supervisor.load_status(self.config)
-        rcpt_ip_1 = st_ip_1[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_ip]
-        self.assertEqual(rcpt_ip_1["status"], "materialized")
-        ip_qid = str(rcpt_ip_1["replacement"]["queue_event_id"])
-        _retry_worker_and_save("run-ip-1")
-        post_retry_ip = _run_cycles_with_adapter_spy(["run-ip-2"], cycles=5)
-        self.assertEqual(post_retry_ip, [("TASK-A", "codex", "run-ip-2")])
-        rt_ip_2 = runtime_state.load_runtime_state(self.config)
-        self._assert_no_poll_errors(rt_ip_2)
-        self.assertEqual(rt_ip_2["queue"]["events"][ip_qid]["status"], "started")
-        self.assertEqual(rt_ip_2["queue"]["events"][ip_qid]["run_id"], "run-ip-2")
-        self.assertEqual(rt_ip_2["workers"]["run-ip-2"]["status"], "running")
-        self.assertEqual(rt_ip_2["workers"]["run-ip-2"]["parent_run_id"], "run-ip-1")
-        self.assertEqual(
-            supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_ip],
-            rcpt_ip_1,
-        )
-        events_ip = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        self.assertEqual(len([e for e in events_ip if e.get("type") == "worker_lost_lease_recovery_materialized"]), 1)
+        # Control 1: recovered g3 in_progress + post-start retry -> finalize (retained vs evicted ancestor/queue)
+        for ip_mode in (
+            "retained_retry_ancestor",
+            "evicted_retry_ancestor",
+            "evicted_rep_queue_retained_ancestor",
+        ):
+            with self.subTest(control1_in_progress_finalize=ip_mode):
+                receipt_ip = _seed_g3_reassigned_case(task_status="in_progress", with_receipt=True)
+                first_ip = _run_cycles_with_adapter_spy(["run-ip-1"], cycles=1)
+                self.assertEqual(first_ip, [("TASK-A", "codex", "run-ip-1")])
+                st_ip_1 = supervisor.load_status(self.config)
+                rcpt_ip_1 = st_ip_1[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_ip]
+                self.assertEqual(rcpt_ip_1["status"], "materialized")
+                ip_qid = str(rcpt_ip_1["replacement"]["queue_event_id"])
+                _retry_worker_and_save("run-ip-1")
+                post_retry_ip = _run_cycles_with_adapter_spy(["run-ip-2"], cycles=5)
+                self.assertEqual(post_retry_ip, [("TASK-A", "codex", "run-ip-2")])
+                rt_ip_2 = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_ip_2)
+                self.assertEqual(rt_ip_2["queue"]["events"][ip_qid]["status"], "started")
+                self.assertEqual(rt_ip_2["queue"]["events"][ip_qid]["run_id"], "run-ip-2")
+                self.assertEqual(rt_ip_2["workers"]["run-ip-2"]["status"], "running")
+                self.assertEqual(rt_ip_2["workers"]["run-ip-2"]["parent_run_id"], "run-ip-1")
+                self.assertEqual(
+                    supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_ip],
+                    rcpt_ip_1,
+                )
+                events_ip = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len([e for e in events_ip if e.get("type") == "worker_lost_lease_recovery_materialized"]), 1)
+                if ip_mode == "evicted_retry_ancestor":
+                    rt_ip_2["workers"].pop("run-ip-1", None)
+                    runtime_state.save_runtime_state(self.config, rt_ip_2)
+                _advance_cont_to_finalize_and_verify(
+                    active_run_id="run-ip-2",
+                    active_qid=ip_qid,
+                    review_run_id="run-ip-rev",
+                    finalize_run_id="run-ip-fin",
+                    expected_receipt_id=receipt_ip,
+                    expected_receipt_snapshot=rcpt_ip_1,
+                    evict_active_before_finalize=(ip_mode == "evicted_rep_queue_retained_ancestor"),
+                )
+                events_ip_fin = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual([e for e in events_ip_fin if e.get("type") == "runtime_phase_cas_conflict"], [])
 
         # Control 2: ordinary todo (no recovery receipt) + post-start retry -> finalize once
         _seed_g3_reassigned_case(task_status="todo", with_receipt=False)
@@ -31488,6 +31518,307 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                 neg_rec = rt_after["queue"]["events"][kwargs["evt2_id"]]
                 self.assertNotEqual(neg_rec.get("status"), "started")
                 self.assertEqual(neg_rec.get("last_wait_reason"), "inconsistent_queue_intent_binding")
+
+        # 4. Control 1 (in_progress recovery -> retry -> finalize) fail-closed negatives
+        def _seed_ip_finalize_neg_base() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], str, str, str]:
+            rcpt_n = _seed_g3_reassigned_case(task_status="in_progress", with_receipt=True)
+            self.assertEqual(_run_cycles_with_adapter_spy(["run-ip-1"], cycles=1), [("TASK-A", "codex", "run-ip-1")])
+            st_1 = supervisor.load_status(self.config)
+            ip_qid_n = str(st_1[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_n]["replacement"]["queue_event_id"])
+            _retry_worker_and_save("run-ip-1")
+            self.assertEqual(_run_cycles_with_adapter_spy(["run-ip-2"], cycles=3), [("TASK-A", "codex", "run-ip-2")])
+            rt_2 = runtime_state.load_runtime_state(self.config)
+            w2 = rt_2["workers"]["run-ip-2"]
+            self._mark_worker_exited(w2)
+            w2["status"] = "completed"
+            w2["last_event_at"] = "2026-12-13T00:20:00Z"
+            rt_2["queue"]["events"][ip_qid_n]["status"] = "completed"
+            rt_2["queue"]["events"][ip_qid_n]["processed_at"] = "2026-12-13T00:20:00Z"
+            runtime_state.save_runtime_state(self.config, rt_2)
+
+            head_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+            st_rev = supervisor.load_status(self.config)
+            st_rev["tasks"][0]["status"] = "review"
+            st_rev["tasks"][0]["delivery_binding"] = {
+                "kind": "pull_request",
+                "pr": 9001,
+                "head_sha": head_sha,
+                "head_branch": "task/TASK-A",
+                "base": "dev",
+                "base_sha": "c" * 40,
+                "required_merge_method": "MERGE",
+                "repository": "ajoe734/pantheon",
+                "evidence_manifest": {
+                    "path": "docs/deployment/evidence/TASK-A/evidence.json",
+                    "blob_sha": "d" * 40,
+                },
+            }
+            self._seed_canonical(st_rev)
+            self.assertEqual(_run_cycles_with_adapter_spy(["run-ip-rev"], cycles=2), [("TASK-A", "codex2", "run-ip-rev")])
+
+            rt_rev = runtime_state.load_runtime_state(self.config)
+            w_rev = rt_rev["workers"]["run-ip-rev"]
+            rev_qid_n = str(w_rev["queue_event_id"])
+            self._mark_worker_exited(w_rev)
+            w_rev["status"] = "completed"
+            w_rev["last_event_at"] = "2026-12-13T00:25:00Z"
+            rt_rev["queue"]["events"][rev_qid_n]["status"] = "completed"
+            rt_rev["queue"]["events"][rev_qid_n]["processed_at"] = "2026-12-13T00:25:00Z"
+            runtime_state.save_runtime_state(self.config, rt_rev)
+
+            st_fin = supervisor.load_status(self.config)
+            st_fin["tasks"][0]["status"] = "review_approved"
+            st_fin["tasks"][0]["review_binding"] = {
+                "pr": 9001,
+                "head_sha": head_sha,
+                "head_branch": "task/TASK-A",
+                "base": "dev",
+            }
+            st_fin["tasks"][0]["integration_receipt"] = {
+                "version": 1,
+                "result": "landed",
+                "observation": "performed_merge",
+                "task_generation": 3,
+                "repository": "ajoe734/pantheon",
+                "target_branch": "dev",
+                "pr": 9001,
+                "head_sha": head_sha,
+                "merge_commit_sha": "b" * 40,
+                "observed_at": "2026-12-13T00:30:00Z",
+                "source": "canonical_auto_integrator",
+            }
+            st_fin["tasks"].append(task_fixture("TASK-B", status="todo", owner="Codex2", reviewer="Codex"))
+            self._seed_canonical(st_fin)
+            t_fin = st_fin["tasks"][0]
+            ev_fin = supervisor.build_dispatch_event(
+                t_fin, "Codex", supervisor.REASON_OWNED_FINALIZE, {t["id"]: t for t in st_fin["tasks"]}, config=self.config
+            )
+            ev_fin_payload = {
+                "event_id": "evt-ip-fin-neg",
+                "event_key": ev_fin["key"],
+                "created_at": "2026-12-13T00:31:00Z",
+                "task_id": "TASK-A",
+                "task_generation": 3,
+                "target_agent": "Codex",
+                "delivery_endpoint_id": "codex",
+                "reason": supervisor.REASON_OWNED_FINALIZE,
+                "message": ev_fin.get("message") or "finalize TASK-A",
+                "metadata": {"task_generation": 3, "task": dict(t_fin)},
+            }
+            return st_fin, rt_2_reload(self.config), ev_fin_payload, {"event_id": "evt-ip-fin-neg", "event_key": ev_fin["key"], "status": "queued", "intent": ev_fin_payload}, str(rcpt_n), ip_qid_n, rev_qid_n
+
+        def rt_2_reload(cfg_arg: dict[str, Any]) -> dict[str, Any]:
+            return runtime_state.load_runtime_state(cfg_arg)
+
+        def _set_ip_worker(
+            rt_target: dict[str, Any],
+            run_id_val: str,
+            qid_val: str,
+            rcpt_val: str,
+            *,
+            parent_run_id: str | None = None,
+            live: bool = False,
+            **overrides: Any,
+        ) -> None:
+            row: dict[str, Any] = {
+                "run_id": run_id_val,
+                "task_id": "TASK-A",
+                "task_generation": 3,
+                "agent_id": "codex",
+                "logical_agent_id": "codex",
+                "queue_event_id": qid_val,
+                "recovery_receipt_id": rcpt_val,
+                "status": "completed",
+                "request_snapshot": {
+                    "task_id": "TASK-A",
+                    "task_generation": 3,
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "metadata": {
+                        "task_id": "TASK-A",
+                        "task_generation": 3,
+                        "queue_event_id": qid_val,
+                        "recovery_receipt_id": rcpt_val,
+                    },
+                },
+            }
+            if parent_run_id:
+                row["parent_run_id"] = parent_run_id
+            if live:
+                live_pid = os.getpid()
+                live_ticks = supervisor.worker_pid_start_ticks(live_pid)
+                row["pid"] = live_pid
+                row["pid_start_ticks"] = live_ticks
+                if live_ticks is not None:
+                    row["process_generation"] = supervisor.worker_process_generation_id(
+                        task_id="TASK-A",
+                        worker_run_id=run_id_val,
+                        queue_event_id=str(row["queue_event_id"]),
+                        pid=live_pid,
+                        pid_start_ticks=live_ticks,
+                    )
+                row["lease_expires_at"] = (
+                    (datetime.now(timezone.utc) + timedelta(minutes=10))
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+            row.update(overrides)
+            rt_target.setdefault("workers", {})[run_id_val] = row
+
+        ip_fin_neg_cases: list[tuple[str, bool, bool, Any]] = [
+            (
+                "no_completed_descendant_run_ip1_only",
+                True,
+                True,
+                lambda st, rt, qid, rev_qid, rcpt: (
+                    rt["workers"].pop("run-ip-2", None),
+                    rt["queue"]["events"][qid].__setitem__("run_id", "run-ip-1"),
+                    rt["queue"]["events"][qid].__setitem__("lease_owner", "run-ip-1"),
+                    rt["queue"]["events"][qid].pop("retry_parent_run_id", None),
+                    rt["queue"]["events"][qid].pop(common.RECOVERY_RETRY_LINEAGE_KEY, None),
+                ),
+            ),
+            (
+                "rogue_extra_retry_queued_worker",
+                True,
+                True,
+                lambda st, rt, qid, rev_qid, rcpt: _set_ip_worker(
+                    rt, "run-ip-rogue", qid, rcpt, parent_run_id="run-ip-1", status="retry_queued"
+                ),
+            ),
+            (
+                "rogue_failed_recovery_worker",
+                False,
+                False,
+                lambda st, rt, qid, rev_qid, rcpt: _set_ip_worker(
+                    rt, "run-ip-rogue", qid, rcpt, parent_run_id="run-ip-1", status="failed"
+                ),
+            ),
+            (
+                "released_run_ip2_worker_failed_contradicts_completed_queue",
+                False,
+                False,
+                lambda st, rt, qid, rev_qid, rcpt: _set_ip_worker(
+                    rt, "run-ip-2", qid, rcpt, parent_run_id="run-ip-1", status="failed"
+                ),
+            ),
+            (
+                "released_run_ip2_worker_retry_queued_contradicts_completed_queue",
+                True,
+                True,
+                lambda st, rt, qid, rev_qid, rcpt: _set_ip_worker(
+                    rt, "run-ip-2", qid, rcpt, parent_run_id="run-ip-1", status="retry_queued"
+                ),
+            ),
+            (
+                "active_recovery_worker_running",
+                True,
+                False,
+                lambda st, rt, qid, rev_qid, rcpt: _set_ip_worker(
+                    rt, "run-ip-1", qid, rcpt, live=True, status="running"
+                ),
+            ),
+            (
+                "suspended_approval_recovery_worker",
+                False,
+                False,
+                lambda st, rt, qid, rev_qid, rcpt: _set_ip_worker(
+                    rt, "run-ip-1", qid, rcpt, status="suspended_approval"
+                ),
+            ),
+            (
+                "held_waiting_for",
+                True,
+                False,
+                lambda st, rt, qid, rev_qid, rcpt: st["tasks"][0].__setitem__("waiting_for", "Human/Ops"),
+            ),
+            (
+                "held_open_blocker",
+                True,
+                False,
+                lambda st, rt, qid, rev_qid, rcpt: st["blockers"].append({"task_id": "TASK-A", "status": "open", "waiting_for": "Human/Ops", "message": "hold"}),
+            ),
+            (
+                "held_review_requeue_intent",
+                True,
+                False,
+                lambda st, rt, qid, rev_qid, rcpt: st["tasks"][0].__setitem__(
+                    "review_requeue_intent",
+                    {
+                        "schema_version": 1,
+                        "intent_id": "review-requeue-" + "a" * 64,
+                        "status": "pending",
+                        "task_id": "TASK-A",
+                        "task_generation": 3,
+                        "owner": "Codex",
+                        "reviewer": "Codex2",
+                        "reopened_at": "2026-12-13T00:30:30Z",
+                        "reopened_by": "Codex2",
+                        "reason": "reopen hold",
+                    },
+                ),
+            ),
+            (
+                "held_review_decision_intent",
+                True,
+                False,
+                lambda st, rt, qid, rev_qid, rcpt: st["tasks"][0].__setitem__(
+                    "review_decision_intent",
+                    {"nonce": "nonce-ip-fin", "decision": "approve"},
+                ),
+            ),
+            (
+                "evicted_ip_qid_retained_retry_without_descendant_or_successor",
+                True,
+                True,
+                lambda st, rt, qid, rev_qid, rcpt: (
+                    rt["queue"]["events"].pop(qid, None),
+                    rt["workers"].pop("run-ip-2", None),
+                    rt["queue"]["events"].pop(rev_qid, None),
+                    rt["workers"].pop("run-ip-rev", None),
+                ),
+            ),
+        ]
+        ip_fin_base = _seed_ip_finalize_neg_base()
+        for label, run_cycles, expect_wait_reason, mutator in ip_fin_neg_cases:
+            with self.subTest(control1_finalize_negative=label):
+                st_n, rt_n, ev_n, rec_n, rcpt_n, qid_n, rev_qid_n = copy.deepcopy(ip_fin_base)
+                mutator(st_n, rt_n, qid_n, rev_qid_n, rcpt_n)
+                self.assertEqual(
+                    supervisor._validate_queue_launch_binding(
+                        record=rec_n,
+                        event=ev_n,
+                        event_id="evt-ip-fin-neg",
+                        task_id="TASK-A",
+                        expected_task_generation=3,
+                        canonical_status=st_n,
+                        task=st_n["tasks"][0],
+                        runtime_state=rt_n,
+                        config=self.config,
+                    ),
+                    (False, ""),
+                )
+                if not run_cycles:
+                    continue
+                self._seed_canonical(st_n)
+                runtime_state.save_runtime_state(self.config, rt_n)
+                delivered_n = _run_cycles_with_adapter_spy(["run-ip-neg-1", "run-ip-neg-2"], cycles=3)
+                self.assertNotIn("TASK-A", [tid for tid, _ag, _rid in delivered_n], delivered_n)
+                self.assertIn("TASK-B", [tid for tid, _ag, _rid in delivered_n], delivered_n)
+                rt_n_end = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_n_end)
+                if expect_wait_reason:
+                    fin_qids = [
+                        q
+                        for q, qr in (rt_n_end.get("queue", {}).get("events") or {}).items()
+                        if isinstance(qr, dict)
+                        and str((qr.get("intent") or {}).get("task_id") or "") == "TASK-A"
+                        and str((qr.get("intent") or {}).get("reason") or "") == supervisor.REASON_OWNED_FINALIZE
+                    ]
+                    self.assertTrue(fin_qids)
+                    self.assertEqual(
+                        rt_n_end["queue"]["events"][fin_qids[-1]].get("last_wait_reason"),
+                        "inconsistent_queue_intent_binding",
+                    )
 
     def test_p1_recovery_retry_lineage_survives_worker_history_rollover(self) -> None:
         def _seed_g3_task(*, task_status: str = "in_progress", with_receipt: bool = True) -> str | None:
@@ -32983,12 +33314,141 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             self._seed_canonical(st)
             return intent
 
-        # 1. Paired positives: with_receipt (retired retained, evicted predecessor) vs no-receipt control, plus multi-hop replacement
-        for label, with_receipt, evict_predecessor, multihop in (
-            ("receipt_retired_predecessor", True, False, False),
-            ("no_receipt_control", False, False, False),
-            ("receipt_evicted_predecessor", True, True, False),
-            ("receipt_multihop_retired_predecessor", True, False, True),
+        def _advance_requeue_to_finalize_and_verify(
+            *,
+            active_run_id: str,
+            active_qid: str,
+            rep_qid: str,
+            with_receipt: bool,
+            evict_predecessor: bool,
+            receipt_id: str | None,
+            expected_receipt_snapshot: dict[str, Any] | None,
+            review_run_id: str,
+            finalize_run_id: str,
+            pre_finalize_log_len: int,
+        ) -> None:
+            rt_done = runtime_state.load_runtime_state(self.config)
+            w_done = rt_done["workers"][active_run_id]
+            self._mark_worker_exited(w_done)
+            w_done["status"] = "completed"
+            w_done["last_event_at"] = "2026-12-13T00:20:00Z"
+            rt_done["queue"]["events"][active_qid]["status"] = "completed"
+            rt_done["queue"]["events"][active_qid]["processed_at"] = "2026-12-13T00:20:00Z"
+            runtime_state.save_runtime_state(self.config, rt_done)
+
+            head_sha = "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b"
+            st_rev = supervisor.load_status(self.config)
+            t_rev = st_rev["tasks"][0]
+            t_rev["status"] = "review"
+            t_rev.pop("review_requeue_intent", None)
+            t_rev["delivery_binding"] = {
+                "kind": "pull_request",
+                "pr": 9005,
+                "head_sha": head_sha,
+                "head_branch": "task/TASK-A",
+                "base": "dev",
+                "base_sha": "c" * 40,
+                "required_merge_method": "MERGE",
+                "repository": "ajoe734/pantheon",
+                "evidence_manifest": {
+                    "path": "docs/deployment/evidence/TASK-A/evidence.json",
+                    "blob_sha": "d" * 40,
+                },
+            }
+            self._seed_canonical(st_rev)
+
+            self.assertEqual(
+                _run_spy([review_run_id], cycles=2),
+                [("TASK-A", "codex2", review_run_id)],
+            )
+            rt_rev = runtime_state.load_runtime_state(self.config)
+            self._assert_no_poll_errors(rt_rev)
+            w_rev = rt_rev["workers"][review_run_id]
+            rev_qid = str(w_rev["queue_event_id"])
+            self._mark_worker_exited(w_rev)
+            w_rev["status"] = "completed"
+            w_rev["last_event_at"] = "2026-12-13T00:25:00Z"
+            rt_rev["queue"]["events"][rev_qid]["status"] = "completed"
+            rt_rev["queue"]["events"][rev_qid]["processed_at"] = "2026-12-13T00:25:00Z"
+            runtime_state.save_runtime_state(self.config, rt_rev)
+
+            st_app = supervisor.load_status(self.config)
+            t_app = st_app["tasks"][0]
+            t_app["status"] = "review_approved"
+            t_app["review_binding"] = {
+                "pr": 9005,
+                "head_sha": head_sha,
+                "head_branch": "task/TASK-A",
+                "base": "dev",
+            }
+            self._seed_canonical(st_app)
+
+            # Hold check: without landed integration_receipt, finalize must stay blocked.
+            self.assertEqual(_run_spy(["run-mh-blocked-fin"], cycles=2), [])
+
+            st_landed = supervisor.load_status(self.config)
+            st_landed["tasks"][0]["integration_receipt"] = {
+                "version": 1,
+                "result": "landed",
+                "observation": "performed_merge",
+                "task_generation": 3,
+                "repository": "ajoe734/pantheon",
+                "target_branch": "dev",
+                "pr": 9005,
+                "head_sha": head_sha,
+                "merge_commit_sha": "b" * 40,
+                "observed_at": "2026-12-13T00:30:00Z",
+                "source": "canonical_auto_integrator",
+            }
+            self._seed_canonical(st_landed)
+
+            fin_launches = _run_spy([finalize_run_id], cycles=5)
+            self.assertEqual(fin_launches, [("TASK-A", "codex", finalize_run_id)])
+
+            rt_fin = runtime_state.load_runtime_state(self.config)
+            self._assert_no_poll_errors(rt_fin)
+            fin_worker = rt_fin["workers"][finalize_run_id]
+            fin_qid = str(fin_worker["queue_event_id"])
+            fin_qrec = rt_fin["queue"]["events"][fin_qid]
+            self.assertEqual(fin_qrec["status"], "started")
+            self.assertEqual(fin_qrec["run_id"], finalize_run_id)
+            self.assertEqual(fin_qrec["intent"]["reason"], supervisor.REASON_OWNED_FINALIZE)
+            self.assertEqual(fin_qrec["intent"]["task_generation"], 3)
+            self.assertNotIn("recovery_receipt_id", fin_qrec["intent"])
+            self.assertNotEqual(fin_qrec.get("last_wait_reason"), "inconsistent_queue_intent_binding")
+            self.assertEqual(fin_worker["status"], "running")
+            self.assertIsNone(fin_worker.get("recovery_receipt_id"))
+            if with_receipt and receipt_id is not None:
+                if evict_predecessor:
+                    self.assertNotIn(rep_qid, rt_fin["queue"]["events"])
+                else:
+                    self.assertEqual(rt_fin["queue"]["events"][rep_qid]["status"], "completed")
+                    self.assertEqual(
+                        rt_fin["queue"]["events"][rep_qid].get("skip_reason"),
+                        "stale_dispatch_event",
+                    )
+                if expected_receipt_snapshot is not None:
+                    self.assertEqual(
+                        supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_id],
+                        expected_receipt_snapshot,
+                    )
+            fin_events = [
+                json.loads(line)
+                for line in self.log_path.read_text(encoding="utf-8").splitlines()[pre_finalize_log_len:]
+                if line.strip()
+            ]
+            self.assertEqual([e for e in fin_events if e.get("type") == "runtime_phase_cas_conflict"], [])
+
+        # 1. Paired positives: with_receipt (retired retained, evicted predecessor) vs no-receipt control,
+        #    plus multi-hop replacement, verified through fresh handoff, review, and landed finalize.
+        for label, with_receipt, evict_predecessor, multihop, retry_before_finalize in (
+            ("receipt_retired_predecessor", True, False, False, False),
+            ("receipt_evicted_predecessor", True, True, False, False),
+            ("receipt_retired_predecessor_retried", True, False, False, True),
+            ("no_receipt_control", False, False, False, True),
+            ("receipt_evicted_predecessor_retried", True, True, False, True),
+            ("receipt_multihop_retired_predecessor", True, False, True, True),
+            ("receipt_multihop_evicted_predecessor", True, True, True, True),
         ):
             with self.subTest(case=label):
                 rcpt = _seed_g3_owner_reassigned(with_receipt=with_receipt)
@@ -33039,28 +33499,46 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                     st_end["tasks"][0]["review_requeue_intent"]["intent_id"],
                     reopen_intent["intent_id"],
                 )
+                rcpt_snapshot = None
                 if with_receipt:
                     imm = st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt]
                     self.assertEqual(imm["status"], "materialized")
                     self.assertEqual(imm["replacement"]["queue_event_id"], rep_qid)
                     self.assertEqual(imm["replacement"]["worker_run_id"], "run-mh-1")
+                    rcpt_snapshot = copy.deepcopy(imm)
                 events_log = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
                 checked_events = events_log[pre_reopen_log_len:] if multihop else events_log
                 self.assertEqual([e for e in checked_events if e.get("type") == "runtime_phase_cas_conflict"], [])
 
-                # Follow-on retry on Q_requeue also launches cleanly
-                supervisor.schedule_worker_retry(self.config, rt_end["workers"]["run-mh-2"], "transient requeue retry")
-                self._mark_worker_exited(rt_end["workers"]["run-mh-2"])
-                self.assertTrue(
-                    supervisor.retry_due_workers(
-                        self.config, rt_end, datetime.now(timezone.utc) + timedelta(minutes=10)
+                finalize_run_source = "run-mh-2"
+                if retry_before_finalize:
+                    # Follow-on retry on Q_requeue also launches cleanly
+                    supervisor.schedule_worker_retry(self.config, rt_end["workers"]["run-mh-2"], "transient requeue retry")
+                    self._mark_worker_exited(rt_end["workers"]["run-mh-2"])
+                    self.assertTrue(
+                        supervisor.retry_due_workers(
+                            self.config, rt_end, datetime.now(timezone.utc) + timedelta(minutes=10)
+                        )
                     )
+                    runtime_state.save_runtime_state(self.config, rt_end)
+                    self.assertEqual(_run_spy(["run-mh-4"], cycles=2), [("TASK-A", "codex", "run-mh-4")])
+                    rt_retried = runtime_state.load_runtime_state(self.config)
+                    self.assertEqual(rt_retried["workers"]["run-mh-4"]["status"], "running")
+                    self.assertEqual(rt_retried["workers"]["run-mh-4"]["parent_run_id"], "run-mh-2")
+                    finalize_run_source = "run-mh-4"
+
+                _advance_requeue_to_finalize_and_verify(
+                    active_run_id=finalize_run_source,
+                    active_qid=req_qid,
+                    rep_qid=rep_qid,
+                    with_receipt=with_receipt,
+                    evict_predecessor=evict_predecessor,
+                    receipt_id=rcpt,
+                    expected_receipt_snapshot=rcpt_snapshot,
+                    review_run_id="run-mh-rev",
+                    finalize_run_id="run-mh-fin",
+                    pre_finalize_log_len=pre_reopen_log_len,
                 )
-                runtime_state.save_runtime_state(self.config, rt_end)
-                self.assertEqual(_run_spy(["run-mh-4"], cycles=2), [("TASK-A", "codex", "run-mh-4")])
-                rt_retried = runtime_state.load_runtime_state(self.config)
-                self.assertEqual(rt_retried["workers"]["run-mh-4"]["status"], "running")
-                self.assertEqual(rt_retried["workers"]["run-mh-4"]["parent_run_id"], "run-mh-2")
 
         # 2. Fail-closed negatives (direct _validate_queue_launch_binding + multi-cycle run_once with TASK-B)
         def _seed_direct_reopen_state(*, rep_skip_reason: str = "stale_dispatch_event") -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], str, str]:
@@ -33214,6 +33692,321 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         delivered_f = _run_spy(["run-neg-2"], cycles=3)
         self.assertNotIn("TASK-A", [tid for tid, _ag, _rid in delivered_f])
         self.assertIn("TASK-B", [tid for tid, _ag, _rid in delivered_f])
+
+        # 3. Finalize-stage negatives after retired stale_dispatch_event predecessor
+        def _seed_mh_finalize_neg_base() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], str, str, str, str]:
+            rcpt_f = _seed_g3_owner_reassigned(with_receipt=True)
+            self.assertEqual(_run_spy(["run-mh-1"], cycles=1), [("TASK-A", "codex", "run-mh-1")])
+            rep_qid_f = _trigger_missing_handoff_and_block("run-mh-1")
+            self.assertEqual(_run_spy(["unused"], cycles=3), [])
+            _reopen_same_generation("e")
+            self.assertEqual(_run_spy(["run-mh-2"], cycles=3), [("TASK-A", "codex", "run-mh-2")])
+            rt_2 = runtime_state.load_runtime_state(self.config)
+            w2 = rt_2["workers"]["run-mh-2"]
+            req_qid_f = str(w2["queue_event_id"])
+            self._mark_worker_exited(w2)
+            w2["status"] = "completed"
+            w2["last_event_at"] = "2026-12-13T00:20:00Z"
+            rt_2["queue"]["events"][req_qid_f]["status"] = "completed"
+            rt_2["queue"]["events"][req_qid_f]["processed_at"] = "2026-12-13T00:20:00Z"
+            runtime_state.save_runtime_state(self.config, rt_2)
+
+            head_sha = "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b"
+            st_rev = supervisor.load_status(self.config)
+            st_rev["tasks"][0]["status"] = "review"
+            st_rev["tasks"][0].pop("review_requeue_intent", None)
+            st_rev["tasks"][0]["delivery_binding"] = {
+                "kind": "pull_request",
+                "pr": 9005,
+                "head_sha": head_sha,
+                "head_branch": "task/TASK-A",
+                "base": "dev",
+                "base_sha": "c" * 40,
+                "required_merge_method": "MERGE",
+                "repository": "ajoe734/pantheon",
+                "evidence_manifest": {
+                    "path": "docs/deployment/evidence/TASK-A/evidence.json",
+                    "blob_sha": "d" * 40,
+                },
+            }
+            self._seed_canonical(st_rev)
+            self.assertEqual(_run_spy(["run-mh-rev"], cycles=2), [("TASK-A", "codex2", "run-mh-rev")])
+            rt_rev = runtime_state.load_runtime_state(self.config)
+            w_rev = rt_rev["workers"]["run-mh-rev"]
+            rev_qid_f = str(w_rev["queue_event_id"])
+            self._mark_worker_exited(w_rev)
+            w_rev["status"] = "completed"
+            w_rev["last_event_at"] = "2026-12-13T00:25:00Z"
+            rt_rev["queue"]["events"][rev_qid_f]["status"] = "completed"
+            rt_rev["queue"]["events"][rev_qid_f]["processed_at"] = "2026-12-13T00:25:00Z"
+            runtime_state.save_runtime_state(self.config, rt_rev)
+
+            st_fin = supervisor.load_status(self.config)
+            st_fin["tasks"][0]["status"] = "review_approved"
+            st_fin["tasks"][0]["review_binding"] = {
+                "pr": 9005,
+                "head_sha": head_sha,
+                "head_branch": "task/TASK-A",
+                "base": "dev",
+            }
+            st_fin["tasks"][0]["integration_receipt"] = {
+                "version": 1,
+                "result": "landed",
+                "observation": "performed_merge",
+                "task_generation": 3,
+                "repository": "ajoe734/pantheon",
+                "target_branch": "dev",
+                "pr": 9005,
+                "head_sha": head_sha,
+                "merge_commit_sha": "b" * 40,
+                "observed_at": "2026-12-13T00:30:00Z",
+                "source": "canonical_auto_integrator",
+            }
+            st_fin["tasks"].append(task_fixture("TASK-B", status="todo", owner="Codex2", reviewer="Codex"))
+            self._seed_canonical(st_fin)
+            t_fin = st_fin["tasks"][0]
+            ev_fin = supervisor.build_dispatch_event(
+                t_fin, "Codex", supervisor.REASON_OWNED_FINALIZE, {t["id"]: t for t in st_fin["tasks"]}, config=self.config
+            )
+            ev_fin_payload = {
+                "event_id": "evt-mh-fin-neg",
+                "event_key": ev_fin["key"],
+                "created_at": "2026-12-13T00:31:00Z",
+                "task_id": "TASK-A",
+                "task_generation": 3,
+                "target_agent": "Codex",
+                "delivery_endpoint_id": "codex",
+                "reason": supervisor.REASON_OWNED_FINALIZE,
+                "message": ev_fin.get("message") or "finalize TASK-A",
+                "metadata": {"task_generation": 3, "task": dict(t_fin)},
+            }
+            rec_fin = {"event_id": "evt-mh-fin-neg", "event_key": ev_fin["key"], "status": "queued", "intent": ev_fin_payload}
+            return st_fin, rt_rev, ev_fin_payload, rec_fin, str(rcpt_f), rep_qid_f, req_qid_f, rev_qid_f
+
+        def _set_mh_rep_worker(
+            rt_target: dict[str, Any],
+            run_id_val: str,
+            rep_q_val: str,
+            rcpt_val: str,
+            *,
+            live: bool = False,
+            **overrides: Any,
+        ) -> None:
+            row: dict[str, Any] = {
+                "run_id": run_id_val,
+                "task_id": "TASK-A",
+                "task_generation": 3,
+                "agent_id": "codex",
+                "logical_agent_id": "codex",
+                "queue_event_id": rep_q_val,
+                "recovery_receipt_id": rcpt_val,
+                "status": "failed",
+                "request_snapshot": {
+                    "task_id": "TASK-A",
+                    "task_generation": 3,
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "metadata": {
+                        "task_id": "TASK-A",
+                        "task_generation": 3,
+                        "queue_event_id": rep_q_val,
+                        "recovery_receipt_id": rcpt_val,
+                    },
+                },
+            }
+            if live:
+                live_pid = os.getpid()
+                live_ticks = supervisor.worker_pid_start_ticks(live_pid)
+                row["pid"] = live_pid
+                row["pid_start_ticks"] = live_ticks
+                if live_ticks is not None:
+                    row["process_generation"] = supervisor.worker_process_generation_id(
+                        task_id="TASK-A",
+                        worker_run_id=run_id_val,
+                        queue_event_id=str(row["queue_event_id"]),
+                        pid=live_pid,
+                        pid_start_ticks=live_ticks,
+                    )
+                row["lease_expires_at"] = (
+                    (datetime.now(timezone.utc) + timedelta(minutes=10))
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+            row.update(overrides)
+            rt_target.setdefault("workers", {})[run_id_val] = row
+
+        mh_fin_neg_cases: list[tuple[str, bool, bool, Any]] = [
+            (
+                "without_completed_successor",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: (
+                    rt["queue"]["events"].pop(req_q, None),
+                    rt["workers"].pop("run-mh-2", None),
+                    rt["queue"]["events"].pop(rev_q, None),
+                    rt["workers"].pop("run-mh-rev", None),
+                ),
+            ),
+            (
+                "only_skipped_successor_row",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: (
+                    rt["queue"]["events"][req_q].__setitem__("skip_reason", "stale_dispatch_event"),
+                    rt["workers"].pop("run-mh-2", None),
+                    rt["queue"]["events"].pop(rev_q, None),
+                    rt["workers"].pop("run-mh-rev", None),
+                ),
+            ),
+            (
+                "only_recovery_tagged_successor_row",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: (
+                    rt["queue"]["events"][req_q].__setitem__("recovery_receipt_id", rcpt),
+                    rt["workers"].pop("run-mh-2", None),
+                    rt["queue"]["events"].pop(rev_q, None),
+                    rt["workers"].pop("run-mh-rev", None),
+                ),
+            ),
+            (
+                "missing_lease_released_at",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: rt["queue"]["events"][rep_q].pop("lease_released_at", None),
+            ),
+            (
+                "skip_reason_human_hold",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: rt["queue"]["events"][rep_q].__setitem__("skip_reason", "human_hold"),
+            ),
+            (
+                "lost_lease_receipt_id",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: rt["queue"]["events"][rep_q].__setitem__("lost_lease_receipt_id", "rcpt-lost"),
+            ),
+            (
+                "forged_rep_run_id",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: (
+                    rt["queue"]["events"][rep_q].__setitem__("run_id", "run-forged"),
+                    rt["queue"]["events"][rep_q].__setitem__("lease_owner", "run-forged"),
+                ),
+            ),
+            (
+                "lease_owner_mismatch",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: rt["queue"]["events"][rep_q].__setitem__("lease_owner", "run-other"),
+            ),
+            (
+                "active_recovery_worker_running",
+                True,
+                False,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: _set_mh_rep_worker(
+                    rt, "run-mh-1", rep_q, rcpt, live=True, status="running"
+                ),
+            ),
+            (
+                "suspended_approval_worker",
+                False,
+                False,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: _set_mh_rep_worker(
+                    rt, "run-mh-1", rep_q, rcpt, status="suspended_approval"
+                ),
+            ),
+            (
+                "rogue_conflicting_failed_recovery_worker",
+                False,
+                False,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: _set_mh_rep_worker(
+                    rt, "run-mh-rogue", rep_q, rcpt, status="failed"
+                ),
+            ),
+            (
+                "rogue_conflicting_retry_queued_recovery_worker",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: _set_mh_rep_worker(
+                    rt, "run-mh-rogue", rep_q, rcpt, parent_run_id="run-mh-1", status="retry_queued"
+                ),
+            ),
+            (
+                "leftover_review_requeue_intent",
+                True,
+                False,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: st["tasks"][0].__setitem__(
+                    "review_requeue_intent",
+                    {
+                        "schema_version": 1,
+                        "intent_id": "review-requeue-" + "7" * 64,
+                        "status": "pending",
+                        "task_id": "TASK-A",
+                        "task_generation": 3,
+                        "owner": "Codex",
+                        "reviewer": "Codex2",
+                        "reopened_at": "2026-12-13T00:30:30Z",
+                        "reopened_by": "Codex2",
+                        "reason": "leftover intent",
+                    },
+                ),
+            ),
+            (
+                "held_waiting_for",
+                True,
+                False,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: st["tasks"][0].__setitem__("waiting_for", "Human/Ops"),
+            ),
+            (
+                "previous_status_review_approved",
+                True,
+                True,
+                lambda st, rt, rep_q, req_q, rev_q, rcpt: st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt]["previous"].__setitem__("status", "review_approved"),
+            ),
+        ]
+        mh_fin_base = _seed_mh_finalize_neg_base()
+        for label, run_cycles, expect_wait_reason, mutator in mh_fin_neg_cases:
+            with self.subTest(mh_finalize_negative=label):
+                st_m, rt_m, ev_m, rec_m, rcpt_m, rep_qm, req_qm, rev_qm = copy.deepcopy(mh_fin_base)
+                mutator(st_m, rt_m, rep_qm, req_qm, rev_qm, rcpt_m)
+                self.assertEqual(
+                    supervisor._validate_queue_launch_binding(
+                        record=rec_m,
+                        event=ev_m,
+                        event_id="evt-mh-fin-neg",
+                        task_id="TASK-A",
+                        expected_task_generation=3,
+                        canonical_status=st_m,
+                        task=st_m["tasks"][0],
+                        runtime_state=rt_m,
+                        config=self.config,
+                    ),
+                    (False, ""),
+                )
+                if not run_cycles:
+                    continue
+                self._seed_canonical(st_m)
+                runtime_state.save_runtime_state(self.config, rt_m)
+                delivered_m = _run_spy(["run-mh-neg-1", "run-mh-neg-2"], cycles=3)
+                self.assertNotIn("TASK-A", [tid for tid, _ag, _rid in delivered_m], delivered_m)
+                self.assertIn("TASK-B", [tid for tid, _ag, _rid in delivered_m], delivered_m)
+                rt_m_end = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_m_end)
+                if expect_wait_reason:
+                    fin_qids = [
+                        q
+                        for q, qr in (rt_m_end.get("queue", {}).get("events") or {}).items()
+                        if isinstance(qr, dict)
+                        and str((qr.get("intent") or {}).get("task_id") or "") == "TASK-A"
+                        and str((qr.get("intent") or {}).get("reason") or "") == supervisor.REASON_OWNED_FINALIZE
+                    ]
+                    self.assertTrue(fin_qids)
+                    self.assertEqual(
+                        rt_m_end["queue"]["events"][fin_qids[-1]].get("last_wait_reason"),
+                        "inconsistent_queue_intent_binding",
+                    )
 
     def test_p1_queue_order_preserves_inter_task_fifo_and_narrows_receipt_tie_breaker(self) -> None:
         def _seed_inter_task_tie(*, recovery_event_id: str, normal_event_id: str) -> None:
