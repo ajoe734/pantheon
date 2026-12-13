@@ -3,9 +3,7 @@
   "step": "RC4 WP4.4 3b-1 (continuation; AC3 uses the real emitter contract)",
   "owner": "Claude2",
   "reviewer": "Codex",
-  "source_files": [
-    "services/telemetry/runtime_summary.py"
-  ],
+  "source_files": ["services/telemetry/runtime_summary.py"],
   "emitter_contract_used": {
     "reference": "paper_runtime._maybe_emit_heartbeat_locked and _maybe_emit_runtime_state_snapshot; test_heartbeat_is_liveness_only_and_state_snapshot_sent_on_change",
     "heartbeat": "liveness only: never carries account_facts; counted only as a clock for the wait",
@@ -68,9 +66,7 @@
     },
     "AC5": {
       "what": "row margin_reserved of a stock future is the latest valuation position_facts initial_margin_reserved (_valuation_margins, per binding, ordered by valuation_as_of, replaced by each valuation); a row without it falls back to the fill metadata margin.",
-      "tests": [
-        "MarginFromTheValuation.*"
-      ],
+      "tests": ["MarginFromTheValuation.*"],
       "fallback_removed_by": "the 3b-2 release (deletes the recompute and its fill maps) removes the fill-metadata fallback; it must follow a hosted release in which every runtime sends position_facts margins (PAPER-RUNTIME-PRE-EX-MARK-ADJUST-20261212, 3b-0)"
     },
     "AC6": {
@@ -112,9 +108,7 @@
               "ledger_cash_as_of",
               "projection_updated_at"
             ],
-            "holder_only_additionally": [
-              "positions"
-            ]
+            "holder_only_additionally": ["positions"]
           },
           "why": {
             "recompute_and_recovery_state_not_carried_by_design": [
@@ -130,11 +124,7 @@
               "_positions_by_symbol",
               "initial_cash"
             ],
-            "new_identity_state": [
-              "_counted_fill_ahead",
-              "_counted_fill_ids",
-              "_counted_fill_through"
-            ],
+            "new_identity_state": ["_counted_fill_ahead", "_counted_fill_ids", "_counted_fill_through"],
             "_decision_by_key": "differs on all four accounts: the base commit loses the reason_code long_cash (carried only by trade_decision.expression_decision) when the recovery rebuilds the maps from fills at h3; the candidate keeps it (AC4, _keep_proven_labels), so decision_id dec-<fills> now carries reason_code long_cash",
             "positions": "differs on the holder rt-persona-paper-9a93b9d77c9fb6cbafb8 only: its open row gains reason_code long_cash for the same reason; the flat accounts have no rows. quantity, average_price, currency, broker_id and decision_id are equal",
             "ledger_book": "only the paper_account field differs (the recovery supplied it at the base commit)",
@@ -165,47 +155,21 @@
               "ledger_book",
               "projection_updated_at"
             ],
-            "holder_only_additionally": [
-              "positions"
-            ],
+            "holder_only_additionally": ["positions"],
             "note": "the control (current code, recovery connected) shows the differences are the intended label retention and new identity state, not the removed recompute"
           },
           "calls": {
             "frozen_base_recovery_on": {
-              "rt-3252fa75": {
-                "recovery": 2,
-                "fold": 12
-              },
-              "rt-3b65a843": {
-                "recovery": 2,
-                "fold": 16
-              },
-              "rt-ad81501b": {
-                "recovery": 2,
-                "fold": 16
-              },
-              "rt-persona-paper-9a93b9d77c9fb6cbafb8": {
-                "recovery": 2,
-                "fold": 2
-              }
+              "rt-3252fa75": {"recovery": 2, "fold": 12},
+              "rt-3b65a843": {"recovery": 2, "fold": 16},
+              "rt-ad81501b": {"recovery": 2, "fold": 16},
+              "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"recovery": 2, "fold": 2}
             },
             "current_recovery_on_control_including_h3": {
-              "rt-3252fa75": {
-                "recovery": 3,
-                "fold": 18
-              },
-              "rt-3b65a843": {
-                "recovery": 3,
-                "fold": 24
-              },
-              "rt-ad81501b": {
-                "recovery": 3,
-                "fold": 24
-              },
-              "rt-persona-paper-9a93b9d77c9fb6cbafb8": {
-                "recovery": 3,
-                "fold": 3
-              }
+              "rt-3252fa75": {"recovery": 3, "fold": 18},
+              "rt-3b65a843": {"recovery": 3, "fold": 24},
+              "rt-ad81501b": {"recovery": 3, "fold": 24},
+              "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"recovery": 3, "fold": 3}
             },
             "candidate": "recovery 0, fold 0, corporate_action_recompute 0 for all four"
           },
@@ -215,11 +179,7 @@
       "per_account": {
         "rt-3252fa75": {
           "fills": 6,
-          "candidate_calls": {
-            "recovery": 0,
-            "fold": 0,
-            "corporate_action_recompute": 0
-          },
+          "candidate_calls": {"recovery": 0, "fold": 0, "corporate_action_recompute": 0},
           "fill_rate_with_recovery": 1.0,
           "fill_rate_without_recovery": 1.0,
           "quarter_rows": 2,
@@ -230,11 +190,7 @@
         },
         "rt-3b65a843": {
           "fills": 8,
-          "candidate_calls": {
-            "recovery": 0,
-            "fold": 0,
-            "corporate_action_recompute": 0
-          },
+          "candidate_calls": {"recovery": 0, "fold": 0, "corporate_action_recompute": 0},
           "fill_rate_with_recovery": 1.0,
           "fill_rate_without_recovery": 1.0,
           "quarter_rows": 2,
@@ -245,11 +201,7 @@
         },
         "rt-ad81501b": {
           "fills": 8,
-          "candidate_calls": {
-            "recovery": 0,
-            "fold": 0,
-            "corporate_action_recompute": 0
-          },
+          "candidate_calls": {"recovery": 0, "fold": 0, "corporate_action_recompute": 0},
           "fill_rate_with_recovery": 1.0,
           "fill_rate_without_recovery": 1.0,
           "quarter_rows": 2,
@@ -260,11 +212,7 @@
         },
         "rt-persona-paper-9a93b9d77c9fb6cbafb8": {
           "fills": 1,
-          "candidate_calls": {
-            "recovery": 0,
-            "fold": 0,
-            "corporate_action_recompute": 0
-          },
+          "candidate_calls": {"recovery": 0, "fold": 0, "corporate_action_recompute": 0},
           "fill_rate_with_recovery": 1.0,
           "fill_rate_without_recovery": 1.0,
           "quarter_rows": 2,
@@ -277,42 +225,18 @@
       "fill_rate_note": "fill rate is the lineage fill rate on the replay (1.0 on all three: baseline, base commit and candidate). Hosted numeric fill rates were not read (no hosted access); the operator acceptance task records them.",
       "full_run_calls": {
         "baseline": {
-          "rt-3252fa75": {
-            "recovery": 2,
-            "fold": 12
-          },
-          "rt-3b65a843": {
-            "recovery": 2,
-            "fold": 16
-          },
-          "rt-ad81501b": {
-            "recovery": 2,
-            "fold": 16
-          },
-          "rt-persona-paper-9a93b9d77c9fb6cbafb8": {
-            "recovery": 2,
-            "fold": 2
-          }
+          "rt-3252fa75": {"recovery": 2, "fold": 12},
+          "rt-3b65a843": {"recovery": 2, "fold": 16},
+          "rt-ad81501b": {"recovery": 2, "fold": 16},
+          "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"recovery": 2, "fold": 2}
         },
         "candidate": "recovery 0, fold 0, corporate_action_recompute 0 for all four accounts",
         "baseline_note": "frozen base c4a92200 with recovery; the current recovery-on control (including h3) is 3 recoveries and folds 18/24/24/3",
         "current_recovery_on_control": {
-          "rt-3252fa75": {
-            "recovery": 3,
-            "fold": 18
-          },
-          "rt-3b65a843": {
-            "recovery": 3,
-            "fold": 24
-          },
-          "rt-ad81501b": {
-            "recovery": 3,
-            "fold": 24
-          },
-          "rt-persona-paper-9a93b9d77c9fb6cbafb8": {
-            "recovery": 3,
-            "fold": 3
-          }
+          "rt-3252fa75": {"recovery": 3, "fold": 18},
+          "rt-3b65a843": {"recovery": 3, "fold": 24},
+          "rt-ad81501b": {"recovery": 3, "fold": 24},
+          "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"recovery": 3, "fold": 3}
         }
       }
     },
@@ -322,9 +246,7 @@
     },
     "AC9": {
       "what": "acceptance/probes/paper-ledger-published-positions also judges summary_ledger_cash and summary_ledger_cash_fill_count against the ledger file cash and fill_count (1e-6) and summary_row_currency for every open row; no new probe id.",
-      "tests": [
-        "acceptance/test_paper_ledger_published_positions.py::test_ledger_cash_and_row_currency_are_judged"
-      ]
+      "tests": ["acceptance/test_paper_ledger_published_positions.py::test_ledger_cash_and_row_currency_are_judged"]
     },
     "AC10": {
       "budget": {
@@ -394,9 +316,7 @@
     "addresses": "PR #8876 review of 351325c5 (2 findings)",
     "finding_1_AC4_AC9": "_open_label_keys now ranks keys (2 the published book's open rows, 1 rows only the recompute shows open); _trim_label_map evicts unprotected keys first, then recompute-only keys, then book rows, so a stale recompute-only phantom (2199.TW=-10 after a rollover) no longer evicts a still-open published row under the 200 cap. Test: OpenRowLabelsSurviveEviction.test_published_open_rows_outrank_a_stale_recompute_only_key_under_the_cap (fails on 351325c5).",
     "finding_2_AC7": "evidence keys, equal list, calls and reason code re-derived by replaying the current stream against the frozen base and a recovery-on control",
-    "verification": [
-      "pytest the four telemetry runtime_summary test files -> 238 passed (exit 0)"
-    ]
+    "verification": ["pytest the four telemetry runtime_summary test files -> 238 passed (exit 0)"]
   },
   "review_round_6": {
     "addresses": "Codex review of PR #8876 head 5176dd37a (AC4/AC9: a still-open row lost its labels when several fills fell between state snapshots)",
