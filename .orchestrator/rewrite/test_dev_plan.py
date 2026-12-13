@@ -1,0 +1,717 @@
+"""Real ai_status + V2 integration using only temporary state and runtime paths."""
+from __future__ import annotations
+
+from contextlib import contextmanager, ExitStack
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import ai_status as api
+import common
+from rewrite import task_state_store as store
+from rewrite.dev_plan import apply_dev_plan
+
+
+def row(key, **kwargs):
+    return dict(id=key, title="Deliver import", owner="Codex", reviewer="Antigravity",
+                status="todo", artifacts=["src/import.py"], depends_on=[],
+                brief="Original goal.\n", acceptance=["preserve data"], next="investigate") | kwargs
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    for name in list(os.environ):
+        if name.startswith(("PANTHEON_", "ORCH_", "AI_", "TASK_", "GIT_")):
+            monkeypatch.delenv(name)
+    root = tmp_path / "status"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    subprocess.run(["git", "init", "-q", "-b", "dev"], check=True, timeout=10)
+    previous = api.STATUS_ROOT
+    api.configure_status_root_paths(root)
+    try:
+        runtime_path = api.ORCHESTRATOR_STATE_FILE
+        runtime_path.parent.mkdir(parents=True)
+        journal = tmp_path / "journal.jsonl"
+        config = {
+            "paths": api.load_config()["paths"],
+            "task_state_store": {"mode": "authoritative", "event_log": str(journal)},
+            "watchdog": {"supervisor_command": [sys.executable, str(ROOT / ".orchestrator/supervisor.py")]},
+            "branch_workflow": {"dev_branch": "dev"},
+        }
+        live = tmp_path / "config.json"
+        live.write_text(json.dumps(config))
+        for name, value in {
+            "AI_NAME": "Orchestrator", "PANTHEON_STATUS_ROOT": str(root),
+            "AI_STATUS_ROOT": str(root), "ORCH_STATUS_ROOT": str(root),
+            "PANTHEON_LIVE_SUPERVISOR_CONFIG": str(live),
+            "PANTHEON_TASK_STATE_STORE_MODE": "authoritative",
+            "PANTHEON_TASK_STATE_EVENT_LOG": str(journal),
+            "PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON": json.dumps(common.canonical_task_state_identity(config)),
+        }.items():
+            monkeypatch.setenv(name, value)
+
+        def seed(*rows, runtime=None, **extra):
+            state = api.default_state() | {"tasks": list(rows), "blockers": [], "handoffs": []} | extra
+            store.append_state_commit(journal, state, source="isolated-test")
+            api.STATUS_FILE.write_text(json.dumps(state))
+            runtime_path.write_text(json.dumps(
+                {"version": 2, "workers": {}, "queue": {"events": {}}} | (runtime or {})
+            ))
+            return journal
+        yield seed
+    finally:
+        api.configure_status_root_paths(previous)
+
+
+@contextmanager
+def transaction(skip=None):
+    with ExitStack() as stack:
+        if skip != "runtime":
+            stack.enter_context(api.runtime_state_lock(api.load_config(), shared=True))
+        if skip != "task":
+            stack.enter_context(api.canonical_task_state_lock(shared=skip == "exclusive"))
+        if skip != "store":
+            stack.enter_context(api.authoritative_task_state_transaction())
+        state = api.load_state()
+        events = stack.enter_context(api.buffer_activity_events()) if skip != "buffer" else []
+        yield state, events
+
+
+def revise(state, changes, **overrides):
+    task = state["tasks"][0]
+    args = dict(task_id=task["id"], expected_sha256=api.task_mutation_cas_digest(task),
+                changes=changes, reason="split import work")
+    apply_dev_plan(api, state, **(args | overrides))
+
+
+def refused(journal, changes, *, skip=None, **kwargs):
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE)
+    def contents():
+        return [p.read_bytes() if p.exists() else None for p in files]
+
+    initial = contents()
+    with transaction(skip) as (state, events):
+        before = deepcopy(state)
+        with pytest.raises((ValueError, SystemExit)):
+            revise(state, changes, **kwargs)
+        assert state == before and events == []
+    assert contents() == initial
+
+
+def test_revision_readback_and_audit(sandbox):
+    target = row("legacy", status="blocked", waiting_for="Human/Ops",
+                 depends_on=["retained", "old"], dependency_tracks={"retained": "hosted"},
+                 external_acceptance={"check": "hosted"}, completion_tracks={"hosted": {"status": "pending"}})
+    blocker = dict(task_id="legacy", status="open", owner="Codex", waiting_for="Human/Ops",
+                   message="arbitrary old blocker")
+    journal = sandbox(target, row("retained", artifacts=[]), row("new", artifacts=[]),
+                      blockers=[blocker], terminal_facts={
+                          "old": dict(status="done", generation=1, terminal_outcome="completed", recorded_at=api.iso_now())
+                      })
+    changes = dict(artifacts=["src/new.py"], depends_on=["new", "retained"],
+                   brief="分段載入", next="Measure latency")
+    with transaction() as (state, events):
+        original = state["tasks"][0]
+        revise(state, changes)
+        assert len(events) == 1 and not api.LOG_FILE.exists()
+        assert original is state["tasks"][0]
+        assert original["brief"].startswith(target["brief"]) and original["brief"].endswith("分段載入")
+        assert original["generation"] == 2 and original["dependency_tracks"] == {"retained": "hosted"}
+        for field in ("acceptance", "external_acceptance", "completion_tracks", "title", "status", "waiting_for"):
+            assert original[field] == target[field]
+        changes["artifacts"].clear()
+        assert original["artifacts"] == ["src/new.py"]
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved == json.loads(api.STATUS_FILE.read_text())
+    assert saved["blockers"] == [blocker]
+    event, = api.load_logs()
+    assert event["agent"] == "Orchestrator" and event["message"] == "split import work"
+    assert event["expected_sha256"] == api.task_mutation_cas_digest(target)
+    assert event["changes"]["depends_on"] == [target["depends_on"], ["new", "retained"]]
+    assert event["result_sha256"] == api.task_mutation_cas_digest(saved["tasks"][0])
+
+
+@pytest.mark.parametrize("skip", ["runtime", "task", "exclusive", "store", "buffer"])
+def test_requires_transaction(sandbox, skip):
+    refused(sandbox(row("a")), {"next": "edit"}, skip=skip)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("AI_NAME", "Codex"), ("AI_NAME", "Human/Ops"), ("ORCH_RUN_ID", "worker"),
+    ("ORCH_AGENT_ID", "worker"), ("PANTHEON_WORKTREE_ROOT", "/tmp"),
+    (api.LOCAL_HUMAN_OPS_ENV, "1"),
+])
+def test_actor_binding(sandbox, monkeypatch, field, value):
+    journal = sandbox(row("test"))
+    monkeypatch.setenv(field, value)
+    refused(journal, {"next": "edit"})
+
+
+def test_wrong_binding_and_stale_input(sandbox):
+    journal = sandbox(row("A"))
+    refused(journal, {"brief": "extra"}, expected_sha256="0" * 64)
+    refused(journal, {"next": "changed"}, reason=" ")
+    with transaction() as (state, events):
+        state["tasks"][0]["title"] = "forged"
+        with pytest.raises(ValueError, match="snapshot"):
+            revise(state, {"next": "edit"})
+        assert not events
+    path = api._live_supervisor_config_path()
+    config = json.loads(path.read_text())
+    config["branch_workflow"]["dev_branch"] = "master"
+    path.write_text(json.dumps(config))
+    refused(journal, {"next": "edit"})
+
+
+@pytest.mark.parametrize("fields", [
+    {"status": "in_progress"}, {"status": "review"}, {"status": "review_approved"}, {"status": "done"},
+    {"owner": "Human/Ops"}, {"target_repo": "execute-plans"}, {"environment": "prod"},
+    {"execution_authorization": {"grant": "bound"}}, {"dev_bridge": {"work_class": "live"}},
+    {"review_binding": {"pr": 1}}, {"review_decision_intent": {"pending": True}},
+    {"operator_hold": True}, {"worker_recovery": {"status": "pending"}}, {"delivery": {"commit": "old"}},
+])
+def test_reserved(sandbox, fields):
+    refused(sandbox(row("t", **fields)), {"brief": "supplement"})
+
+
+@pytest.mark.parametrize("runtime", [
+    {"workers": {"w": {"task_id": "a", "status": "running"}}},
+    {"queue": {"events": {"e": {"intent": {"task_id": "a"}, "status": "queued"}}}},
+    {"worker_worktrees": {"leases": {"a": {"task_id": "a"}}}},
+    {"supervisor": {"runtime_phase_reservations": {"r": {"task_id": "a"}}}},
+    {"workers": None}, {"version": 1},
+])
+def test_dispatch_fences(sandbox, runtime):
+    refused(sandbox(row("a"), runtime=runtime), {"next": "edit"})
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"actor": "Orchestrator"}, {"owner": "Claude"}, {"status": "todo"}, {"resume": True},
+    {"acceptance": []}, {"waiting_for": ""}, {"execution_authorization": {}}, {"dependency_tracks": {}},
+    {"next": "investigate"}, {"brief": "字" * 6000}, {"next": "  "}, {"artifacts": []},
+    {"artifacts": ["src/a", "src/a"]}, {"depends_on": ["none"]}, {"depends_on": ["a"]},
+    {"artifacts": ["safe.py"], "depends_on": ["missing"]},
+])
+def test_invalid_changes(sandbox, changes):
+    refused(sandbox(row("a")), changes)
+
+
+@pytest.mark.parametrize("path", [
+    "/tmp/path", "../outside", "x/../y", ".", "x//y", "a\\b", "x/*", "x\nfoo", ":/root",
+    "execute-plans/a", "frontend-checkout:a", "ai-status.json", ".git/config", ".env", "link/a", "folder",
+])
+def test_invalid_scope(sandbox, path):
+    journal = sandbox(row("a"))
+    Path("link").symlink_to(api.STATUS_ROOT.parent, target_is_directory=True)
+    Path("folder").mkdir()
+    refused(journal, {"artifacts": [path]})
+
+
+def test_graph_and_contract(sandbox):
+    journal = sandbox(row("a", depends_on=["b"], dependency_tracks={"b": "hosted"}),
+                      row("b", artifacts=["src/b"], completion_tracks={"hosted": {"status": "pending"}}),
+                      row("c", depends_on=["a"], artifacts=["src/c"]))
+    for changes in ({"depends_on": []}, {"depends_on": ["b", "c"]}, {"artifacts": ["src/b"]}):
+        refused(journal, changes)
+
+
+def test_conflicts_and_required_evidence(sandbox):
+    evidence = api._default_evidence_manifest_artifact("a")
+    journal = sandbox(row("a", artifacts=[evidence]), row("b", artifacts=["src/**"], status="in_progress"))
+    refused(journal, {"artifacts": ["src/new", evidence], "depends_on": ["b"]})
+    refused(journal, {"artifacts": ["safe.py"]})
+
+
+def test_external_board_transaction(sandbox, monkeypatch, tmp_path):
+    """Optional adapter smoke against the coordinator's unmodified board.py."""
+    directory = os.getenv("DEV_PLAN_BOARD_DIR")
+    if not directory:
+        pytest.skip("set DEV_PLAN_BOARD_DIR to exercise a local shared supervisor install")
+    monkeypatch.syspath_prepend(directory)
+    import board
+
+    journal = sandbox(row("external"))
+    cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
+               live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE))
+    def operation(bound, state, active):
+        from rewrite.dev_plan import apply_dev_plan as apply
+        task = state["tasks"][0]
+        assert not active
+        apply(bound, state, task_id=task["id"], expected_sha256=bound.task_mutation_cas_digest(task),
+              changes={"next": "adapter integration"}, reason="verify contract")
+
+    result = board.transaction(cfg, "external", operation)
+    assert result["external"]["next"] == "adapter integration"
+    assert result["external"] == store.load_snapshot(journal)["state"]["tasks"][0]
+
+
+def test_ordered_writer_with_assignment_in_same_generation(sandbox):
+    journal = sandbox(row("child", generation=5), row("parent", artifacts=["src/lib/"]))
+    with transaction() as (state, events):
+        task = state["tasks"][0]
+        generation = api.task_assignment_generation(task)
+        revise(state, {"artifacts": ["src/lib/parser.py"], "depends_on": ["parent"]})
+        assignment = api.task_machine.assignment_transition(
+            task["owner"], task["reviewer"], "Claude", task["reviewer"],
+            actor="Orchestrator", reason="balance workload",
+        )
+        task.update(owner="Claude", generation=generation + 1)
+        api.append_log(api.task_machine.build_assignment_activity_event(
+            task_id=task["id"], timestamp=task["last_update"], assignment=assignment,
+            old_generation=generation, new_generation=generation + 1,
+        ))
+        assert len(events) == 2
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]["tasks"][0]
+    assert saved["owner"] == "Claude" and saved["generation"] == 6
+    assert saved["depends_on"] == ["parent"] and saved["artifacts"] == ["src/lib/parser.py"]
+
+
+def test_queued_overlapping_writer(sandbox):
+    runtime = {"queue": {"events": {"e": {"intent": {"task_id": "other"}, "status": "queued"}}}}
+    journal = sandbox(row("a"), row("other", artifacts=["src/lib/"]), runtime=runtime)
+    refused(journal, {"artifacts": ["src/lib/file.py"], "depends_on": ["other"]})
+
+
+def awaiting_hosted(key="prior"):
+    """Synthetic native handoff, peer approval, landed receipt and hosted hold."""
+    binding = dict(pr=37, head_sha="a" * 40, head_branch=f"task/{key}", base="dev")
+    manifest = api._default_evidence_manifest_artifact(key)
+    receipt = api.integration_receipt.IntegrationReceipt(
+        observation="performed_merge", task_generation=4, repository="ajoe734/pantheon",
+        target_branch="dev", pr=binding["pr"], head_sha=binding["head_sha"],
+        merge_commit_sha="b" * 40, observed_at=api.iso_now(),
+    )
+    return row(
+        key, status="blocked", waiting_for="Human/Ops", generation=4,
+        artifacts=["tests/", "tests/test_previous.py", manifest], review_file=manifest,
+        delivery_binding=dict(binding, kind="pull_request", base_sha="c" * 40,
+                              required_merge_method="MERGE",
+                              evidence_manifest=dict(path=manifest, blob_sha="d" * 40)),
+        review_binding=binding,
+        github_review_bridge=dict(binding, actor="Antigravity", repository=receipt.repository,
+                                  mode="pull_request_review", decision="approve", github_review_id=51,
+                                  review_proof_ref=f"refs/tags/pantheon-review/approve/{binding['head_sha']}"),
+        integration_receipt=receipt.as_dict(),
+        completion_tracks=dict(functional=dict(status="done", evidence=[manifest]),
+                               hosted=dict(status="external_wait")),
+    )
+
+
+def test_directory_handoff_keeps_real_hosted_dependency(sandbox):
+    prior = awaiting_hosted("upstream")
+    task = row("consumer", depends_on=["upstream"], dependency_tracks={"upstream": "hosted"})
+    journal = sandbox(task, prior)
+    changes = {"artifacts": ["tests/test_new.py"]}
+    refused(journal, changes | {"depends_on": []})
+    with transaction() as (state, events):
+        revise(state, changes)
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    saved, unchanged = store.load_snapshot(journal)["state"]["tasks"]
+    assert unchanged == prior
+    assert saved["depends_on"] == ["upstream"] and saved["dependency_tracks"] == {"upstream": "hosted"}
+    assert saved["artifacts"] == changes["artifacts"]
+
+
+def test_directory_handoff_respects_canonical_review_mode(sandbox):
+    prior = awaiting_hosted()
+    del prior["github_review_bridge"]
+    changes = {"artifacts": ["tests/test_new.py"]}
+    journal = sandbox(row("a"), prior)
+    refused(journal, changes)
+    path = api._live_supervisor_config_path()
+    config = json.loads(path.read_text())
+    config["review_gate"] = {"github_review_bridge_required": False}
+    config["branch_workflow"]["task_pr"] = {"required_status_checks": []}
+    path.write_text(json.dumps(config))
+    with transaction() as (state, events):
+        revise(state, changes)
+        assert len(events) == 1
+    del prior["review_binding"]
+    refused(sandbox(row("a"), prior), changes)
+
+
+@pytest.mark.parametrize("path,value", [
+    ("status", "todo"), ("status", "in_progress"), ("status", "review_approved"),
+    ("status", "unknown"), ("waiting_for", ""), ("generation", 5),
+    ("completion_tracks.functional.status", "in_progress"),
+    ("completion_tracks.functional.evidence", []), ("completion_tracks.functional.evidence", [" "]),
+    ("completion_tracks.hosted.status", "pending"), ("completion_tracks.hosted.status", "done"),
+    ("completion_tracks.hosted.status", "in_progress"), ("completion_tracks.other", {}),
+    ("delivery_binding", None), ("delivery_binding.base_sha", ""),
+    ("delivery_binding.evidence_manifest.blob_sha", ""), ("review_file", "unbound.json"),
+    ("delivery_binding.task_generation", 3), ("review_binding.generation", 3),
+    ("delivery_binding.repository", "another/project"), ("review_binding.task_id", "another"),
+    ("review_binding", None), ("review_binding.pr", 84), ("review_binding.head_sha", "e" * 40),
+    ("review_binding.head_branch", "task/foreign"), ("review_binding.base", "master"),
+    ("github_review_bridge", None), ("github_review_bridge.actor", "Codex"),
+    ("github_review_bridge.decision", "reopen"), ("operator_acceptance", {"pr": 37}),
+    ("integration_receipt", None), ("integration_receipt.task_generation", 3),
+    ("integration_receipt.task_generation", 5), ("integration_receipt.pr", 84),
+    ("integration_receipt.head_sha", "e" * 40), ("integration_receipt.merge_commit_sha", ""),
+    ("integration_receipt.merge_commit_sha", "a" * 40),
+    ("integration_receipt.result", "unknown"), ("integration_receipt.source", "other"),
+    ("integration_receipt.repository", "another/project"), ("integration_receipt.target_branch", "main"),
+    ("review_decision_intent", {"status": "pending"}), ("review_requeue_intent", {"status": "pending"}),
+    ("worker_recovery", {"status": "pending"}), ("finalize_intent", {"status": "pending"}),
+    ("merge_sha", "e" * 40), ("terminal_outcome", "superseded"),
+])
+def test_directory_handoff_rejects_uncertain_peer(sandbox, path, value):
+    prior = awaiting_hosted()
+    fields = path.split(".")
+    record = prior
+    for field in fields[:-1]:
+        record = record[field]
+    record[fields[-1]] = value
+    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py"]})
+
+
+@pytest.mark.parametrize("runtime", [
+    {"workers": {"w": {"task_id": "prior", "status": "running"}}},
+    {"workers": {"w": {"task_id": "prior", "status": "expired"}}},
+    {"queue": {"events": {"e": {"intent": {"task_id": "prior"}, "status": "queued"}}}},
+    {"worker_worktrees": {"leases": {"w": {"task_id": "prior"}}}},
+    {"worker_worktrees": {"leases": {"prior": {"task_id": "helper", "workspace_task_id": "prior"}}}},
+    {"supervisor": {"runtime_phase_reservations": {"r": {"launch_intent": {"task_id": "prior"}}}}},
+])
+def test_directory_handoff_fences_peer_runtime(sandbox, runtime):
+    refused(sandbox(row("a"), awaiting_hosted(), runtime=runtime), {"artifacts": ["tests/test_new.py"]})
+
+
+def test_directory_handoff_requires_settled_matching_allocation(sandbox):
+    lease = dict(task_id="prior", workspace_task_id="prior", branch="task/prior", path="/tmp/fixture",
+                 source_root=str(api.STATUS_ROOT), status_root=str(api.STATUS_ROOT), repository_id="pantheon",
+                 base_ref="origin/dev", base_sha="c" * 40, last_used_at=api.iso_now(), last_queue_event_id="e")
+    event = dict(intent={"task_id": "another"}, status="completed")
+    runtime = {"worker_worktrees": {"leases": {"prior": lease}}, "queue": {"events": {"e": event}}}
+    changes = {"artifacts": ["tests/test_new.py"]}
+    refused(sandbox(row("a"), awaiting_hosted(), runtime=runtime), changes)
+    event["intent"]["task_id"] = "prior"
+    lease["active"] = True
+    refused(sandbox(row("a"), awaiting_hosted(), runtime=runtime), changes)
+    del lease["active"]
+    sandbox(row("a"), awaiting_hosted(), runtime=runtime)
+    with transaction() as (state, events):
+        revise(state, changes)
+        assert len(events) == 1
+
+
+def test_directory_handoff_keeps_other_conflicts(sandbox):
+    prior = awaiting_hosted()
+    changes = {"artifacts": ["tests/test_new.py"]}
+    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py", "tests/test_previous.py"]})
+    refused(sandbox(row("a"), prior, handoffs=[{"task_id": "prior", "status": "pending",
+                                                "from": "Codex", "to": "Antigravity"}]), changes)
+    refused(sandbox(row("a"), prior, blockers=[dict(task_id="prior", status="open", owner="Codex",
+                    waiting_for="Human/Ops", blocker_kind="task_dependency", dependency_id="dep")]), changes)
+    refused(sandbox(row("a"), prior, row("writer", artifacts=["tests/"])), changes)
+
+
+def test_directory_handoff_rejects_wildcard(sandbox):
+    prior = awaiting_hosted()
+    prior["artifacts"].append("tests/*.py")
+    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py"]})
+
+
+@pytest.mark.parametrize("grant", ["tests/", "pantheon/tests/"])
+def test_directory_handoff_respects_catalog_veto(sandbox, grant):
+    prior = awaiting_hosted()
+    prior["artifacts"][0] = grant
+    scope = [dict(repo=r, path=p) for r, p in sorted(api._normalized_task_artifact_scope(prior))]
+    prior["artifact_conflict_guard"] = dict(
+        schema_version=1, program_id="suite", task_id=prior["id"], catalog_sha256="a" * 64,
+        artifact_scope=scope, allowed_overlap_task_ids=[],
+    )
+    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py"]})
+
+
+def test_catalog_veto_even_when_ordered(sandbox):
+    guard = dict(schema_version=1, program_id="suite", task_id="other", catalog_sha256="a" * 64,
+                 artifact_scope=[dict(repo="pantheon", path="src/lib")], allowed_overlap_task_ids=[])
+    journal = sandbox(row("a"), row("other", artifacts=["src/lib/"], artifact_conflict_guard=guard))
+    refused(journal, {"artifacts": ["src/lib/file.py"], "depends_on": ["other"]})
+
+
+def test_reject_loss_of_transitive_writer_ordering(sandbox):
+    # A closed intermediate task is satisfied but its own parent is still active.
+    journal = sandbox(row("a", depends_on=["closed"], artifacts=["a.py"]),
+                      row("closed", status="done", depends_on=["parent"], artifacts=[]),
+                      row("downstream", depends_on=["a"]), row("parent"))
+    refused(journal, {"depends_on": []})
+
+
+@pytest.mark.parametrize("track", [None, "functional", "hosted"])
+def test_cannot_replace_open_dependency(sandbox, track):
+    journal = sandbox(row("a", depends_on=["b"], dependency_tracks={"b": track} if track else {}),
+                      row("b", artifacts=[]), row("replacement", artifacts=[]))
+    refused(journal, {"depends_on": ["replacement"]})
+
+
+def test_abort_before_sync_and_reject_stale_replay(sandbox):
+    journal = sandbox(row("a"))
+    original = store.load_snapshot(journal)
+    with pytest.raises(ValueError, match="outer abort"):
+        with transaction() as (state, events):
+            digest = api.task_mutation_cas_digest(state["tasks"][0])
+            revise(state, {"next": "draft"})
+            assert len(events) == 1
+            raise ValueError("outer abort")
+    assert not api.LOG_FILE.exists() and store.load_snapshot(journal) == original
+    with transaction() as (state, events):
+        revise(state, {"next": "draft"})
+        api.sync_all(state, refresh_views=False)
+    refused(journal, {"next": "replay"}, expected_sha256=digest)
+
+
+def test_operator_wait_kept_without_blocking_engineering(sandbox):
+    journal = sandbox(row("a", waiting_for="Human/Ops", next="operator paused"))
+    with transaction() as (state, events):
+        revise(state, {"brief": "check integration"})
+        assert state["tasks"][0]["next"] == "operator paused"
+        api.sync_all(state, refresh_views=False)
+    assert store.load_snapshot(journal)["state"]["tasks"][0]["waiting_for"] == "Human/Ops"
+
+
+def test_cannot_overwrite_hold_instructions(sandbox):
+    journal = sandbox(row("a", waiting_for="Human/Ops", next="operator paused"))
+    refused(journal, {"next": "go"})
+
+
+def test_foreign_or_superseded_dependency(sandbox):
+    journal = sandbox(row("a"), row("b", target_repo="execute-plans"),
+                      row("c", status="done", terminal_outcome="superseded"))
+    refused(journal, {"depends_on": ["b"]})
+    refused(journal, {"depends_on": ["c"]})
+
+
+@pytest.mark.parametrize("key", ["state_file", "event_log", "supervisor_command"])
+def test_wrong_live_source(sandbox, key):
+    journal = sandbox(row("a"))
+    path = api._live_supervisor_config_path()
+    config = json.loads(path.read_text())
+    if key == "state_file":
+        config["paths"][key] = str(path.parent / "other-state")
+    elif key == "event_log":
+        config["task_state_store"][key] = str(path.parent / "other-journal")
+    else:
+        config["watchdog"][key] = [str(path.parent / ".orchestrator/supervisor.py")]
+    path.write_text(json.dumps(config))
+    refused(journal, {"next": "edit"})
+
+
+def test_terminal_fact_prevents_revising_active_twin(sandbox):
+    journal = sandbox(row("a"), terminal_facts={
+        "a": dict(status="done", generation=1, terminal_outcome="completed", recorded_at=api.iso_now())
+    })
+    refused(journal, {"next": "edit"})
+
+
+def test_log_failure_leaves_original_untouched(sandbox, monkeypatch):
+    journal = sandbox(row("a"))
+
+    def unavailable(event):
+        raise OSError("fixture audit failure")
+
+    monkeypatch.setattr(api, "append_log", unavailable)
+    refused(journal, {"brief": "extra"})
+
+
+def admitted_task(monkeypatch, *, work="functional", persist=True, tool=False):
+    """Exercise the native signed intake and its durable admission with test-only keys."""
+    from development_bridge import dev_bridge_dispatcher as dispatcher
+    from development_bridge import dev_bridge_signer as signer
+    from development_bridge.dev_bridge_models import DevTaskPacket, TaskDispatchRecord
+
+    packet = DevTaskPacket(
+        packetId="fixture-ingress", emittedAt=api.iso_now(), workClass=work, mode="dev",
+        actor={"id": "fixture-source", "capabilities": ["assistant.dev.dispatch"]},
+        sourceConversationId="isolated", sourceTurnIds=["source"],
+        documents=[{"path": "docs/design.md", "sourceRefs": ["design"]}],
+        tasks=[dict(id="source", owner="Codex", reviewer="Antigravity", title="Add search filter",
+                    targetRepo="pantheon", artifacts=["services/search/filter.py"],
+                    acceptance=["preserve defaults"], summary="Filter", phase="Development")],
+        **({"tool_capability_intake": {"request_id": "sample"}} if tool else {}),
+    )
+    keys = {"fixture": os.urandom(32)}
+    signed = signer.sign_packet(packet, key_id="fixture", key_store=keys)
+    signer.verify_packet(signed, key_store=keys)
+    monkeypatch.setenv(signer.PUBLIC_KEYS_ENV, signer.public_key_environment(keys))
+    state = api.default_state() | {"tasks": [], "blockers": [], "handoffs": []}
+    batch = dispatcher._materialization_batch_payload(signed)
+    api.verify_signed_dev_bridge_packet(batch, state=state)
+    api.validate_dev_bridge_batch_dependency_closure(state, batch)
+    with api.buffer_activity_events():
+        api.run_dev_bridge_materialize_batch(state, batch, commands={"assign": api.command_assign})
+    api.read_dev_bridge_materialized_batch(state, batch)
+    if persist:
+        provenance = dispatcher._admission_provenance(signed)
+        # V1 admission stores provenance and spec hashes, without work_class.
+        del provenance["work_class"], provenance["operator_authorization_required"]
+        records = [TaskDispatchRecord(taskId=t.id, owner=t.owner, reviewer=t.reviewer)
+                   .model_dump(mode="json", by_alias=True) for t in signed.tasks]
+        dispatcher.persist_admission_record(
+            repo_root=str(api.STATUS_ROOT), packet_id=signed.packet_id,
+            packet_digest=signer.packet_digest(signed), admitted_at=api.iso_now(),
+            dispatch_records=records, **provenance,
+        )
+    return state["tasks"][0]
+
+
+def test_admitted_bridge_plan_and_followup(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch)
+    original = deepcopy(task["dev_bridge"])
+    task.update(status="blocked", waiting_for="Human/Ops", owner="Claude")
+    journal = sandbox(task, row("parent", artifacts=[]))
+    for changes in [
+        {"artifacts": task["artifacts"] + ["tests/test_filter.py"], "depends_on": ["parent"]},
+        {"brief": "add regression coverage", "next": "check default behavior"},
+    ]:
+        with transaction() as (state, events):
+            revise(state, changes)
+            api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]["tasks"][0]
+    assert saved["dev_bridge"] == original and saved["owner"] == "Claude"
+    assert saved["generation"] == 3 and saved["status"] == "blocked"
+    assert saved["artifacts"][-1] == "tests/test_filter.py" and saved["depends_on"] == ["parent"]
+    assert saved["brief"].endswith("add regression coverage")
+    assert saved["acceptance"] == original["task_spec"]["acceptance"]
+
+
+@pytest.mark.parametrize("work", ["paper", "hosted", "live", "security"])
+def test_sensitive_bridge(sandbox, monkeypatch, work):
+    task = admitted_task(monkeypatch, work=work)
+    refused(sandbox(task), {"next": "edit"})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("operator_authorization_required", True), ("work_class", "ci"), ("task_spec_hash", "0" * 64),
+    ("packet_id", "another"), ("packet_digest", "0" * 64), ("actor", {"id": "other"}),
+    ("tool_capability_intake", {"request_id": "different"}),
+])
+def test_misbound_bridge(sandbox, monkeypatch, field, value):
+    task = admitted_task(monkeypatch)
+    task["dev_bridge"][field] = value
+    refused(sandbox(task), {"brief": "supplement"})
+
+
+@pytest.mark.parametrize("fields", [
+    {"target_repo": "execute-plans"}, {"acceptance": ["changed"]}, {"execution_resources": ["new"]},
+    {"execution_authorization_policy": {"kind": "reserved"}}, {"id": "another"},
+])
+def test_wrong_admitted_obligation(sandbox, monkeypatch, fields):
+    task = admitted_task(monkeypatch)
+    refused(sandbox(task | fields), {"next": "edit"})
+
+
+def test_missing_admission(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch, persist=False)
+    refused(sandbox(task), {"brief": "supplement"})
+
+
+@pytest.mark.parametrize("path", [
+    "scripts/ai_status.py", "scripts/human-ops-status.sh", "scripts/git/worker_commit.py",
+    ".github/workflows/deploy.yml", ".orchestrator/rewrite/task_state_store.py", "deploy/run.sh",
+    "docs/operations/storage-manifest.json", "pantheon/scripts/ai_status.py", "AGENTS.md", ".githooks/commit-msg", "services/capital/writer.py",
+    "services/runtime_auth.py", "scripts/promote_supervisor_runtime.py",
+])
+def test_no_control_plane_expansion(sandbox, path):
+    refused(sandbox(row("a")), {"artifacts": [path]})
+
+
+@pytest.mark.parametrize("resume,deny", [(False, None), (True, None), (True, "receipt"), (True, "queue")])
+def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path, resume, deny):
+    directory = os.getenv("DEV_PLAN_BOARD_DIR")
+    if not directory:
+        pytest.skip("set DEV_PLAN_BOARD_DIR to exercise the installed plan adapter")
+    monkeypatch.syspath_prepend(directory)
+    import board
+    from plan import digest, revision
+
+    source = admitted_task(monkeypatch)
+    blockers = []
+    if resume:
+        source.update(status="blocked", waiting_for="Human/Ops", next="missing test scope")
+        blockers.append(dict(task_id=source["id"], owner=source["owner"], status="open",
+                             waiting_for=source["waiting_for"], created_at=source["last_update"],
+                             message=source["next"]))
+    prior = awaiting_hosted()
+    runtime = {}
+    if deny == "receipt":
+        del prior["integration_receipt"]
+    if deny == "queue":
+        runtime = {"queue": {"events": {"e": {"intent": {"task_id": prior["id"]}, "status": "queued"}}}}
+    held = dict(task_id=prior["id"], owner=prior["owner"], status="open",
+                waiting_for=prior["waiting_for"], message="collect external evidence")
+    journal = sandbox(source, row("parent", artifacts=[], status="done" if resume else "todo"),
+                      prior, blockers=blockers + [held], runtime=runtime)
+    cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
+               live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
+               scope="artifacts", work=str(api.STATUS_ROOT))
+    base = revision(api.load_state(), "source")
+    plan = dict(id="source", next="verify", reason="add coverage", brief="test the filter",
+                include=["src/query.py", "src/index.py", "tests/test_filter.py"],
+                depends_on=["parent"], resume=resume)
+    if resume:
+        before = store.load_snapshot(journal)
+        with pytest.raises(ValueError):
+            board.commit(cfg, {"source": base}, [plan])
+        assert store.load_snapshot(journal) == before and not api.LOG_FILE.exists()
+        proof = "added tests/test_filter.py to the engineering scope"
+        plan["cleared"] = {"1-" + digest(blockers[0])[:12]: proof}
+    if deny:
+        files = (journal, store._head_path(journal), api.STATUS_FILE, api.ORCHESTRATOR_STATE_FILE)
+        initial = [p.read_bytes() for p in files]
+        with pytest.raises((ValueError, SystemExit)):
+            board.commit(cfg, {"source": base}, [plan])
+        assert [p.read_bytes() for p in files] == initial and not api.LOG_FILE.exists()
+        return
+    result = board.commit(cfg, {"source": base}, [plan])
+    state = store.load_snapshot(journal)["state"]
+    saved = state["tasks"][0]
+    assert result["source"] == saved and saved["dev_bridge"] == source["dev_bridge"]
+    assert state["tasks"][-1] == prior and state["blockers"][-1] == held
+    assert saved["generation"] == 2 and saved["artifacts"][-3:] == plan["include"]
+    assert saved["brief"].endswith("test the filter") and saved["depends_on"] == ["parent"]
+    if resume:
+        assert saved["status"] == "in_progress" and "waiting_for" not in saved
+        blocker = state["blockers"][0]
+        assert blocker["status"] == "resolved" and blocker["resolution"] == proof
+        native, shared = api.load_logs()
+        assert native["type"] == "dev_plan_revised" and "status" not in native["changes"]
+        assert shared["type"] == "supervisor_plan_revised" and shared["applied_generation"] == 2
+
+
+def test_signed_tool_scope_cannot_be_widened(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch, tool=True)
+    journal = sandbox(task)
+    refused(journal, {"artifacts": task["artifacts"] + ["tests/outside_grant.py"]})
+    with transaction() as (state, events):
+        revise(state, {"brief": "clarify existing implementation"})
+        assert len(events) == 1
+
+
+def test_original_materialization_readback_is_still_strict(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch)
+    sandbox(task)
+    batch = {"tasks": [{"task_id": task["id"], "title": task["title"], "owner": task["owner"],
+                        "reviewer": task["reviewer"], "task_metadata": {"dev_bridge": task["dev_bridge"]}}]}
+    with transaction() as (state, events):
+        api.read_dev_bridge_materialized_batch(state, batch)
+        revise(state, {"artifacts": task["artifacts"] + ["services/search/test_filter.py"]})
+        with pytest.raises(SystemExit, match="immutable task-spec mismatch"):
+            api.read_dev_bridge_materialized_batch(state, batch)
+
+
+def test_registered_slash_alias_still_conflicts(sandbox):
+    journal = sandbox(row("a"), row("other", artifacts=["pantheon/src/other.py"]))
+    refused(journal, {"artifacts": ["src/other.py"]})
