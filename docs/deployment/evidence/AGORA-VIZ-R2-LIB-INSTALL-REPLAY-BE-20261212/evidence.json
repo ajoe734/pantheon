@@ -2,7 +2,7 @@
   "task_id": "AGORA-VIZ-R2-LIB-INSTALL-REPLAY-BE-20261212",
   "delivery_state": "Local verification ready for independent Codex PR review. No hosted actions, deployments, or hosted claims.",
   "base": {
-    "target_dev": "origin/dev c4a92200e94a999d5b741ea06291c2b37dd48770",
+    "target_dev": "origin/dev 44f824d7d047387f22e5768f0e8e30f6d4acca08",
     "verified_dev_baselines": {
       "pantheon": "9d37dcf7db26d77805a6a84e4ca71864379087e8",
       "execute_plans": "53a0df641a175eee5bae795a2d539153d8aff79a"
@@ -56,19 +56,19 @@
   "tests_and_verification": [
     {
       "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-pg16-full\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/trading_room/\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
-      "result": "288 passed, 0 failed, 0 skipped, 4 warnings in 394.08s (exit 0)"
+      "result": "288 passed, 0 failed, 0 skipped, 4 warnings in 416.83s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py tests/agora_write_owner/ tests/contracts/test_agora_registry_v3_bundle.py services/control-plane/bff/agora/trading_data/test_p0_wiring.py",
-      "result": "165 passed, 0 failed, 0 skipped, 3 warnings in 82.61s (exit 0)"
+      "result": "165 passed, 0 failed, 0 skipped, 3 warnings in 142.87s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-wrs-pg16\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/test_widget_runtime_status.py\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
-      "result": "12 passed, 0 failed, 0 skipped, 3 warnings in 7.69s (exit 0)"
+      "result": "12 passed, 0 failed, 0 skipped, 3 warnings in 8.46s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
-      "result": "179 passed, 0 failed, 1 skipped, 3 warnings in 178.56s (exit 0)"
+      "result": "179 passed, 0 failed, 1 skipped, 3 warnings in 194.40s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
