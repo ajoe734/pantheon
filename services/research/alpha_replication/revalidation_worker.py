@@ -182,9 +182,15 @@ MAX_CARD_EVALUATIONS_PER_TICK = 1
 MARKET_EVALUATION_LOCK = threading.Lock()
 TEMPLATE_BATCH_RUNNING_REASON = "template_evaluation_batch_running"
 SURVIVORSHIP_READ_IN_FLIGHT_REASON = "survivorship_read_in_flight"
-# Set when a refused/failed read exits while an abandoned survivorship daemon thread still holds
-# ``template_demand_search._SURVIVORSHIP_READ_SLOT``. That daemon may retain heap only after the market lock
-# was released, so the next admission/memory check promotes this to ``MARKET_READ_REFUSED`` once the guard closes.
+CORPORATE_ACTION_READ_IN_FLIGHT_REASON = "corporate_action_read_in_flight"
+_SURVIVORSHIP_READ_THREAD_NAME = "discovery-survivorship-read"
+_CORPORATE_ACTION_READ_THREAD_NAMES = frozenset({
+    "discovery-corporate-action-read",
+    "price-adjustment-ca-read",
+})
+# Set when a refused/failed read exits while an abandoned survivorship or corporate-action daemon thread still
+# runs in the background. That daemon may retain heap only after the market lock was released, so the next
+# admission/memory check promotes this to ``MARKET_READ_REFUSED`` once the guard closes.
 MARKET_READ_RETENTION_PENDING = threading.Event()
 # A whole-market read that started with the memory guard open and ended refused or failed can leave the guard closed:
 # late refusals (survivorship) come after the full load, and a template due check keeps what its boundary read built.
@@ -216,34 +222,61 @@ def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = N
     return reason
 
 
-def survivorship_read_in_flight() -> bool:
-    """True when an abandoned ``template_demand_search._read_survivorship`` daemon thread still holds its slot.
+def _live_named_thread(names: Collection[str]) -> bool:
+    """True when any other live thread in this process has a name in ``names``."""
+    current = threading.current_thread()
+    return any(
+        thread is not current and thread.is_alive() and thread.name in names
+        for thread in threading.enumerate()
+    )
 
-    Non-blocking probe: acquires and immediately releases the single-slot semaphore. Never waits on the daemon."""
+
+def survivorship_read_in_flight() -> bool:
+    """True when an abandoned ``template_demand_search._read_survivorship`` daemon thread is still in flight.
+
+    Non-blocking probe: checks the single-slot semaphore and any live ``discovery-survivorship-read`` thread.
+    Never waits on the daemon."""
     from services.research import template_demand_search as tds
 
     slot = getattr(tds, "_SURVIVORSHIP_READ_SLOT", None)
-    if slot is None:
-        return False
-    if slot.acquire(blocking=False):
-        slot.release()
-        return False
-    return True
+    if slot is not None:
+        if slot.acquire(blocking=False):
+            slot.release()
+        else:
+            return True
+    return _live_named_thread((_SURVIVORSHIP_READ_THREAD_NAME,))
+
+
+def corporate_action_read_in_flight() -> bool:
+    """True when an abandoned corporate-action reader daemon thread is still alive after timeout.
+
+    Non-blocking probe covering both ``discovery-corporate-action-read`` and ``price-adjustment-ca-read``."""
+    return _live_named_thread(_CORPORATE_ACTION_READ_THREAD_NAMES)
+
+
+def market_read_in_flight_reason() -> str | None:
+    """Return the named deferral reason when an abandoned market/corporate-action reader daemon is still alive."""
+    if survivorship_read_in_flight():
+        return SURVIVORSHIP_READ_IN_FLIGHT_REASON
+    if corporate_action_read_in_flight():
+        return CORPORATE_ACTION_READ_IN_FLIGHT_REASON
+    return None
 
 
 def check_market_memory_or_in_flight(
     probe: Callable[[], tuple[int | None, int | None]] | None = None,
     increment_bytes: int | None = None,
 ) -> str | None:
-    """Admission guard under ``MARKET_EVALUATION_LOCK``: refuse while an abandoned survivorship read is in flight,
-    or when RSS + increment exceeds the unchanged 90% / 448 MiB memory guard.
+    """Admission guard under ``MARKET_EVALUATION_LOCK``: refuse while an abandoned survivorship or corporate-action
+    read is in flight, or when RSS + increment exceeds the unchanged 90% / 448 MiB memory guard.
 
-    Also reconciles delayed retention from a prior timed-out survivorship read: once the daemon releases its slot,
+    Also reconciles delayed retention from a prior timed-out market read: once the daemon exits,
     if the guard is now closed ``MARKET_READ_REFUSED`` is set so throttled replacement can recover; otherwise the
     pending marker is cleared."""
-    if survivorship_read_in_flight():
+    in_flight = market_read_in_flight_reason()
+    if in_flight:
         MARKET_READ_RETENTION_PENDING.set()
-        return SURVIVORSHIP_READ_IN_FLIGHT_REASON
+        return in_flight
     reason = memory_refusal(probe, increment_bytes)
     if MARKET_READ_RETENTION_PENDING.is_set():
         if reason:
@@ -255,11 +288,11 @@ def check_market_memory_or_in_flight(
 def note_refused_market_read(probe: Callable[[], tuple[int | None, int | None]] | None = None,
                              increment_bytes: int | None = None) -> None:
     """After a refused or failed read that began with the guard open: remember it if its heap now closes the guard,
-    or if an abandoned survivorship reader is still in flight and may retain heap after unlock.
+    or if an abandoned survivorship or corporate-action reader is still in flight and may retain heap after unlock.
 
-    Checks the survivorship slot BEFORE sampling RSS so a daemon that finishes allocating and releases its slot
+    Checks the in-flight readers BEFORE sampling RSS so a daemon that finishes allocating and exits
     concurrently is observed either as in-flight (pending) or in the immediately following RSS sample."""
-    if survivorship_read_in_flight():
+    if market_read_in_flight_reason():
         MARKET_READ_RETENTION_PENDING.set()
     if memory_refusal(probe, increment_bytes):
         MARKET_READ_REFUSED.set()

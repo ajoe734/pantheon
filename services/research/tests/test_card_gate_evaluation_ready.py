@@ -1908,3 +1908,308 @@ def test_timed_out_survivorship_read_delayed_retention_recovers_small_card_with_
                 if not survivorship_read_in_flight():
                     break
                 time.sleep(0.01)
+
+
+def test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_retention(tmp_path, monkeypatch):
+    """A timed-out ``discovery-corporate-action-read`` daemon leaves ``_SURVIVORSHIP_READ_SLOT`` free.
+    Without tracking it, subsequent ticks spawn 1/2/3/... parallel corporate-action reads and full market
+    loads on both failed attestation and valid attestation. Bounding it through ``check_market_memory_or_in_flight``
+    keeps live readers and loads at 1, preserves ``corporate_action_halts.status == 'unknown'``, recovers delayed
+    350 MiB retention with 900s refusal throttling, and evaluates 100 MiB controls directly."""
+    from services.research import template_demand_search as tds
+    from services.research.alpha_replication.revalidation_worker import (
+        CORPORATE_ACTION_READ_IN_FLIGHT_REASON,
+        MARKET_READ_RETENTION_PENDING,
+        corporate_action_read_in_flight,
+        survivorship_read_in_flight,
+    )
+
+    assert tds.CORPORATE_ACTION_READ_TIMEOUT_SECONDS == 10.0
+    sim: dict[str, Any] = {
+        "rss": 100 * MIB,
+        "delayed_rss": 350 * MIB,
+        "replaced": 0,
+        "clock": 0.0,
+        "loads": 0,
+        "ca_calls": 0,
+        "attested": False,
+        "block_ca": True,
+    }
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    observed_halts: list[dict[str, Any]] = []
+
+    def stub_settled_dataset(**_kwargs: Any) -> dict[str, Any]:
+        sim["loads"] += 1
+        return {
+            "dataset_id": CURRENT,
+            "records": [{
+                "date": "2026-12-09",
+                "instrument": "2330.TW",
+                "close": 100.0,
+                "open": 99.0,
+                "high": 101.0,
+                "low": 98.0,
+                "volume": 1000.0,
+                "available_time": "2026-12-09T06:00:00Z",
+            }],
+        }
+
+    def fast_attest(_root: Any, sessions: list[str], **_kwargs: Any) -> dict[str, Any]:
+        attested = bool(sim["attested"])
+        return {
+            "schema_version": "survivorship_attestation.v1",
+            "store": "daily_bars",
+            "evidence_digest": "digest-ca-1",
+            "includes_delisted": attested,
+            "includes_suspended": attested,
+            "window": {"first": sessions[0], "last": sessions[-1], "sessions": len(sessions)},
+            "delisted": {"attested": attested, "reasons": [] if attested else ["unattested"], "gaps": []},
+            "suspended": {"attested": attested, "reasons": [] if attested else ["unattested"], "gaps": []},
+        }
+
+    def blocked_or_fast_ca(_root: Any, _symbols: Any, _start: str, _end: str, **_kwargs: Any) -> dict[str, Any]:
+        sim["ca_calls"] += 1
+        if not sim["block_ca"]:
+            return {"actions": [], "halt_windows": []}
+        entered.set()
+        try:
+            release.wait(5)
+            return {"actions": [], "halt_windows": []}
+        finally:
+            finished.set()
+
+    real_market_from_dataset = tds.market_from_dataset
+
+    def tracked_market_from_dataset(dataset: Any, **kwargs: Any) -> dict[str, Any]:
+        market = real_market_from_dataset(dataset, **kwargs)
+        observed_halts.append(dict(market["corporate_action_halts"]))
+        return market
+
+    monkeypatch.setattr(gmd, "load_settled_market_dataset", stub_settled_dataset)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", fast_attest)
+    monkeypatch.setattr(tds._corporate_action_halts, "__defaults__", (0.05,))
+    monkeypatch.setattr(tds, "market_from_dataset", tracked_market_from_dataset)
+    monkeypatch.setattr("services.source_ingestion.corporate_action_reader.read_corporate_actions",
+                        blocked_or_fast_ca)
+    from services.registry.candidate_pool import missing_survivorship_attestations
+
+    monkeypatch.setattr("services.registry.candidate_pool.market_survivorship_attested",
+                        lambda market: not missing_survivorship_attestations(market))
+
+    marker = replication_controller._REPLACED_FOR_REFUSED_READ_ENV
+    monkeypatch.setenv(marker, "")
+    monkeypatch.delenv(marker)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: sim["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        sim.update(rss=100 * MIB, replaced=sim["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", sim["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        revalidation_worker.MARKET_READ_REFUSED.clear()
+        MARKET_READ_RETENTION_PENDING.clear()
+        revalidation_worker.CARD_MARKET_READ.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+
+    real_resolver = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)
+    use_healthy = {"enabled": False}
+
+    def switched_resolver(binding: dict[str, Any]) -> dict[str, Any]:
+        if use_healthy["enabled"]:
+            return _current_dataset(binding)
+        return real_resolver(binding)
+
+    def live_ca_threads() -> int:
+        return sum(1 for t in threading.enumerate() if t.is_alive() and t.name == "discovery-corporate-action-read")
+
+    def wait_ca_daemon_exit() -> None:
+        assert finished.wait(5)
+        for _ in range(200):
+            if not corporate_action_read_in_flight():
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("corporate-action reader thread remained alive")
+
+    try:
+        # Part A: failed attestation + 1 pending card + 1 plain spec -> no 1/2/3 growth, then 350 MiB retention
+        # recovery with 900s refusal throttle.
+        dir_a = tmp_path / "part_a"
+        dir_a.mkdir()
+        slow_p, slow_e = _card(dir_a, "slow-ca")
+        plain_spec = _strategy_spec(strategy_id="strat-plain-ca")
+        plain_p = _queue_payload(strategy_spec_id="reg-plain-ca-1.0.0", strategy_id="strat-plain-ca")
+        plain_e = _registry_entry(plain_p, plain_spec)
+        queue_a, worker_a = _worker(dir_a, FakeAuthority(), resolver=switched_resolver,
+                                    probe=lambda: (sim["rss"], 768 * MIB))
+        for e in (slow_e, plain_e):
+            queue_a.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+        pr_a = Probe(dir_a, {
+            slow_p["strategy_spec_id"]: slow_e,
+            plain_p["strategy_spec_id"]: plain_e,
+        })
+
+        t1 = pr_a.run(worker_a)
+        assert entered.is_set() and corporate_action_read_in_flight() and not survivorship_read_in_flight()
+        assert live_ca_threads() == 1 and sim["loads"] == 1 and sim["ca_calls"] == 1
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        assert not revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        assert "survivorship_unattested" in t1["deferred"][0]["reason"]
+        assert queue_a.get_entry("tenant-a", plain_p["strategy_spec_id"])["status"] == "rejected"
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 0
+        _replace_after(t1)
+        assert sim["replaced"] == 0
+
+        for _ in (2, 3):
+            tn = pr_a.run(worker_a)
+            assert [d["reason"] for d in tn["deferred"]] == [CORPORATE_ACTION_READ_IN_FLIGHT_REASON]
+            assert live_ca_threads() == 1 and sim["loads"] == 1 and sim["ca_calls"] == 1
+            assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 0
+            _replace_after(tn)
+            assert sim["replaced"] == 0
+
+        sim["rss"] = sim["delayed_rss"]
+        release.set()
+        wait_ca_daemon_exit()
+        use_healthy["enabled"] = True
+
+        t4 = pr_a.run(worker_a)
+        assert [d["reason"] for d in t4["deferred"]] == [
+            f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        ]
+        assert revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        _replace_after(t4)
+        assert sim["replaced"] == 1 and os.environ.get(marker) == "1"
+
+        t5 = pr_a.run(worker_a)
+        assert t5["card_evaluations"] == 1
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["status"] == "rejected"
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 1
+
+        # Second delayed CA timeout within 900s preserves refusal throttling.
+        retry_p, retry_e = _card(dir_a, "slow-ca-2")
+        queue_a.enqueue(replication_controller._queue_payload_from_registry_entry(retry_e, tenant_id="tenant-a"))
+        pr_a.entries[retry_p["strategy_spec_id"]] = retry_e
+        entered.clear()
+        release.clear()
+        finished.clear()
+        use_healthy["enabled"] = False
+        revalidation_worker.CARD_MARKET_READ.clear()
+        replication_controller.MARKET_WORK_DONE.clear()
+        sim["clock"] += 60.0
+
+        t6 = pr_a.run(worker_a)
+        assert "survivorship_unattested" in t6["deferred"][0]["reason"]
+        sim["rss"] = 350 * MIB
+        release.set()
+        wait_ca_daemon_exit()
+        use_healthy["enabled"] = True
+
+        t7 = pr_a.run(worker_a)
+        assert t7["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        _replace_after(t7)
+        assert sim["replaced"] == 1
+        sim["clock"] += replication_controller.REFUSED_READ_REPLACE_SECONDS
+        _replace_after(t7)
+        assert sim["replaced"] == 2
+        t8 = pr_a.run(worker_a)
+        assert t8["card_evaluations"] == 1
+        assert queue_a.get_entry("tenant-a", retry_p["strategy_spec_id"])["attempt_count"] == 1
+        assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
+        assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+
+        # Part B: valid attestation + 3 cards -> tick 1 evaluates card 1 with unknown corporate_action_halts,
+        # ticks 2-3 bound live CA readers and loads to 1, release lets cards 2 & 3 evaluate cleanly.
+        exec_again()
+        os.environ.pop(marker, None)
+        sim.update(rss=100 * MIB, replaced=0, loads=0, ca_calls=0, attested=True, block_ca=True)
+        entered.clear()
+        release.clear()
+        finished.clear()
+        use_healthy["enabled"] = False
+        observed_halts.clear()
+
+        dir_b = tmp_path / "part_b"
+        dir_b.mkdir()
+        cards_b = [_card(dir_b, f"valid-{i}") for i in (1, 2, 3)]
+        queue_b, worker_b = _worker(dir_b, FakeAuthority(), resolver=switched_resolver,
+                                    probe=lambda: (sim["rss"], 768 * MIB))
+        for _p, e in cards_b:
+            queue_b.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+        pr_b = Probe(dir_b, {p["strategy_spec_id"]: e for p, e in cards_b})
+
+        b1 = pr_b.run(worker_b)
+        assert b1["card_evaluations"] == 1
+        assert len(pr_b.protocol_datasets) == 1
+        assert entered.is_set() and corporate_action_read_in_flight()
+        assert live_ca_threads() == 1 and sim["loads"] == 1 and sim["ca_calls"] == 1
+        assert observed_halts == [{
+            "schema_version": "corporate_action_halts.v1",
+            "status": "unknown",
+            "windows": [],
+            "reason": "corporate_action_read_timeout",
+        }]
+
+        for _ in (2, 3):
+            bn = pr_b.run(worker_b)
+            assert [d["reason"] for d in bn["deferred"]] == [CORPORATE_ACTION_READ_IN_FLIGHT_REASON]
+            assert live_ca_threads() == 1 and sim["loads"] == 1 and sim["ca_calls"] == 1
+            assert len(pr_b.protocol_datasets) == 1
+            assert sim["replaced"] == 0
+
+        release.set()
+        wait_ca_daemon_exit()
+        sim["block_ca"] = False
+
+        b4 = pr_b.run(worker_b)
+        assert b4["card_evaluations"] == 1 and len(pr_b.protocol_datasets) == 2
+        b5 = pr_b.run(worker_b)
+        assert b5["card_evaluations"] == 1 and len(pr_b.protocol_datasets) == 3
+        assert sim["replaced"] == 0
+        for p, _e in cards_b:
+            row = queue_b.get_entry("tenant-a", p["strategy_spec_id"])
+            assert row["status"] == "rejected" and row["attempt_count"] == 1
+
+        # Part C: 100 MiB control after failed-attestation CA timeout evaluates directly with 0 execv.
+        exec_again()
+        os.environ.pop(marker, None)
+        sim.update(rss=100 * MIB, replaced=0, loads=0, ca_calls=0, attested=False, block_ca=True)
+        entered.clear()
+        release.clear()
+        finished.clear()
+        use_healthy["enabled"] = False
+
+        dir_c = tmp_path / "part_c"
+        dir_c.mkdir()
+        c_p, c_e = _card(dir_c, "ctrl-ca")
+        queue_c, worker_c = _worker(dir_c, FakeAuthority(), resolver=switched_resolver,
+                                    probe=lambda: (sim["rss"], 768 * MIB))
+        queue_c.enqueue(replication_controller._queue_payload_from_registry_entry(c_e, tenant_id="tenant-a"))
+        pr_c = Probe(dir_c, {c_p["strategy_spec_id"]: c_e})
+
+        c1 = pr_c.run(worker_c)
+        assert "survivorship_unattested" in c1["deferred"][0]["reason"]
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        release.set()
+        wait_ca_daemon_exit()
+        use_healthy["enabled"] = True
+
+        c2 = pr_c.run(worker_c)
+        assert c2["card_evaluations"] == 1 and sim["replaced"] == 0
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert queue_c.get_entry("tenant-a", c_p["strategy_spec_id"])["attempt_count"] == 1
+    finally:
+        release.set()
+        if entered.is_set():
+            finished.wait(5)
+            for _ in range(200):
+                if not corporate_action_read_in_flight():
+                    break
+                time.sleep(0.01)

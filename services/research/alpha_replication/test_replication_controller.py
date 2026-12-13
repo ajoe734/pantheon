@@ -1568,3 +1568,203 @@ def test_timed_out_survivorship_read_excludes_template_and_card_reads_until_safe
                 if not survivorship_read_in_flight():
                     break
                 time.sleep(0.01)
+
+
+def test_timed_out_corporate_action_read_excludes_template_and_card_reads_until_safe_and_recovers(tmp_path, monkeypatch):
+    """A timed-out ``discovery-corporate-action-read`` (or ``price-adjustment-ca-read``) daemon leaves
+    ``_SURVIVORSHIP_READ_SLOT`` free after ``card_evaluation_readiness`` returns and releases ``MARKET_EVALUATION_LOCK``.
+    While alive, template boundary/batch steps and card readiness loads are excluded with 0 work (``weekly_limit``
+    still runs with 0 reads), and delayed 350 MiB retention after exit promotes to ``MARKET_READ_REFUSED``."""
+    from services.research import template_demand_search as tds
+    from services.research.alpha_replication import card_production_wiring as wiring
+    from services.research.alpha_replication.revalidation_worker import (
+        CORPORATE_ACTION_READ_IN_FLIGHT_REASON,
+        check_market_memory_or_in_flight,
+        corporate_action_read_in_flight,
+        survivorship_read_in_flight,
+    )
+    from services.research.alpha_templates import schedule
+
+    assert tds.CORPORATE_ACTION_READ_TIMEOUT_SECONDS == 10.0
+    image: dict[str, Any] = {"rss": 100 * _MIB, "delayed_rss": 350 * _MIB, "replaced": 0, "clock": 0.0}
+    loader_calls = 0
+    boundary_calls = 0
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def stub_settled_dataset(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal loader_calls
+        loader_calls += 1
+        return {
+            "dataset_id": "gmd-2026-12-09-bbbbbbbbbbbb",
+            "records": [{
+                "date": "2026-12-09",
+                "instrument": "2330.TW",
+                "close": 100.0,
+                "open": 99.0,
+                "high": 101.0,
+                "low": 98.0,
+                "volume": 1000.0,
+                "available_time": "2026-12-09T06:00:00Z",
+            }],
+        }
+
+    def unattested_fast(_root: Any, sessions: list[str], **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "schema_version": "survivorship_attestation.v1",
+            "store": "daily_bars",
+            "evidence_digest": "digest-ca-ctrl",
+            "includes_delisted": False,
+            "includes_suspended": False,
+            "window": {"first": sessions[0], "last": sessions[-1], "sessions": len(sessions)},
+            "delisted": {"attested": False, "reasons": ["unattested"], "gaps": []},
+            "suspended": {"attested": False, "reasons": ["unattested"], "gaps": []},
+        }
+
+    def blocked_read_ca(_root: Any, _symbols: Any, _start: str, _end: str, **_kwargs: Any) -> dict[str, Any]:
+        entered.set()
+        try:
+            release.wait(5)
+            image["rss"] = image["delayed_rss"]
+            return {"actions": [], "halt_windows": []}
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(governed, "load_settled_market_dataset", stub_settled_dataset)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", unattested_fast)
+    monkeypatch.setattr(tds._corporate_action_halts, "__defaults__", (0.05,))
+    monkeypatch.setattr("services.source_ingestion.corporate_action_reader.read_corporate_actions", blocked_read_ca)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: image["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        image.update(rss=100 * _MIB, replaced=image["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", image["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        replication_controller.TEMPLATE_WAITING.clear()
+        replication_controller.TEMPLATE_STEP_DONE.clear()
+        MARKET_READ_REFUSED.clear()
+        MARKET_READ_RETENTION_PENDING.clear()
+        CARD_MARKET_READ.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+
+    real_resolver = wiring.build_gate_dataset_resolver({governed.STORE_ROOT_ENV: str(tmp_path / "store")})
+    use_healthy = {"enabled": False}
+
+    def switched_resolver(binding: Any) -> dict[str, Any]:
+        if use_healthy["enabled"]:
+            return {"records": [1]}
+        return real_resolver(binding)
+
+    def counting_boundary(**_kwargs: Any) -> Any:
+        nonlocal boundary_calls
+        boundary_calls += 1
+        return SimpleNamespace(window_end="2026-12-09")
+
+    batch_mock = mock.Mock(return_value={"action": "batch_evaluated"})
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch_mock)
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, counting_boundary,
+                                   probe=lambda: (image["rss"], 768 * _MIB))
+    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 768 * _MIB), dataset_resolver=switched_resolver)
+    readiness = replication_controller.card_evaluation_readiness(config)
+
+    try:
+        # 1. Tick 1 readiness fails attestation while discovery-corporate-action-read stays blocked.
+        reason1 = readiness({}, {})
+        assert reason1.startswith("evaluation_data_unavailable:GovernedMarketDatasetError:")
+        assert entered.is_set()
+        assert corporate_action_read_in_flight()
+        assert not survivorship_read_in_flight()
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        assert not MARKET_READ_REFUSED.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        # 2. While daemon is alive: due check, resumed batch, and 2nd card readiness are excluded with 0 work;
+        #    weekly_limit still runs with 0 boundary reads and no TEMPLATE_WAITING.
+        _completed_cycle(scheduler, days_ago=30)
+        due_outcome = scheduler.step()
+        assert due_outcome["action"] == "governed_data_refused"
+        assert CORPORATE_ACTION_READ_IN_FLIGHT_REASON in due_outcome["reason"]
+        assert boundary_calls == 0
+        assert not replication_controller.TEMPLATE_WAITING.is_set()
+        assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        resumed_cycle = {"cycle_id": "c1", "window_end": "2026-12-09", "done_batches": [], "batches": [{"index": 0}]}
+        _completed_cycle(scheduler, days_ago=30, cycle=resumed_cycle)
+        replication_controller.TEMPLATE_STEP_DONE.clear()
+        batch_outcome = scheduler.step()
+        assert batch_outcome["action"] == "governed_data_refused"
+        assert CORPORATE_ACTION_READ_IN_FLIGHT_REASON in batch_outcome["reason"]
+        assert batch_mock.call_count == 0
+        assert scheduler.load_state()["cycle"] == resumed_cycle
+        assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        _completed_cycle(scheduler, days_ago=1)
+        weekly_outcome = scheduler.step()
+        assert weekly_outcome["action"] == "not_due" and weekly_outcome["reason"].startswith("weekly_limit:")
+        assert boundary_calls == 0
+        assert not replication_controller.TEMPLATE_WAITING.is_set()
+        assert not MARKET_READ_REFUSED.is_set()
+
+        assert readiness({}, {}) == CORPORATE_ACTION_READ_IN_FLIGHT_REASON
+        assert loader_calls == 1
+        replication_controller.replace_process_image_for_card(_tick(admissions=[reason1]))
+        assert image["replaced"] == 0
+
+        # 3. Release daemon -> delayed RSS becomes 350 MiB, thread exits. Switch resolver to healthy.
+        release.set()
+        assert finished.wait(5)
+        for _ in range(200):
+            if not corporate_action_read_in_flight():
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("corporate-action reader thread remained alive")
+        use_healthy["enabled"] = True
+
+        # 4. Next readiness detects 350 MiB > 243.2 MiB, promotes MARKET_READ_RETENTION_PENDING -> MARKET_READ_REFUSED.
+        reason2 = readiness({}, {})
+        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{448 * _MIB}:{768 * _MIB}"
+        assert MARKET_READ_REFUSED.is_set()
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+
+        # 5. Image replacement recovers and fresh 100 MiB readiness passes.
+        replication_controller.replace_process_image_for_card(_tick(admissions=[reason2]))
+        assert image["replaced"] == 1
+        assert os.environ.get(replication_controller._REPLACED_FOR_REFUSED_READ_ENV) == "1"
+        assert readiness({}, {}) is None
+
+        # 6. Also covers price_adjustment.read_corporate_actions_for_window thread name.
+        pa_entered = threading.Event()
+        pa_release = threading.Event()
+
+        def hold_pa() -> None:
+            pa_entered.set()
+            pa_release.wait(5)
+
+        pa_thread = threading.Thread(target=hold_pa, name="price-adjustment-ca-read", daemon=True)
+        pa_thread.start()
+        try:
+            assert pa_entered.wait(5)
+            assert corporate_action_read_in_flight()
+            assert check_market_memory_or_in_flight(lambda: (100 * _MIB, 768 * _MIB)) == (
+                CORPORATE_ACTION_READ_IN_FLIGHT_REASON
+            )
+        finally:
+            pa_release.set()
+            pa_thread.join(timeout=5)
+        assert not corporate_action_read_in_flight()
+    finally:
+        release.set()
+        if entered.is_set():
+            finished.wait(5)
+            for _ in range(200):
+                if not corporate_action_read_in_flight():
+                    break
+                time.sleep(0.01)
