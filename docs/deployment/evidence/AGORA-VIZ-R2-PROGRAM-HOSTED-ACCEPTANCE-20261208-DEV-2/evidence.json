@@ -1,0 +1,64 @@
+{
+  "task_id": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV-2",
+  "parent": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "RC4 Agora R2 offline proof runner and regressions only. No hosted login, write, deployment, plugin approval or activation.",
+  "baseline": {
+    "dev": "e180af574962ebb4a7f8be6f80840a3a1d1f91ab",
+    "release_evidence": "docs/deployment/evidence/AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV/evidence.json",
+    "frontend_sha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+    "backend_sha": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
+    "inputs": "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/",
+    "fixtures_sha256": "fa7058b46724744eaf3e9f0e2973ad82e0b379c0d2e516aad90990f68d794eb7",
+    "static_evidence_sha256": "d1f9c4f99c9c03d943befbcbfbdf908858d8f7aa47cb2a2e88d60ea695c89a47",
+    "registry": "widget_registry.v4",
+    "registry_checksum": "sha256:6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc",
+    "registry_release_manifest_sha256": "623f8d519efd4e83bb0f65ce1f2397e7889703d730d2bd84633e079ba49d8a2b",
+    "finding": "At #8891 the exact pair and complete two-version inventory passed check_identity. Registry plugin_pin_errors also returned no errors. Journey 5 sent the fixture without comparing its pins to the selected graph. Registry bytes and the release index match at the pinned backend, frontend mirror and runner checkout."
+  },
+  "mismatch": {
+    "widget_type": "candidate_funnel",
+    "plugin_id": "candidate-funnel-bars",
+    "plugin_version": "1.1.0",
+    "host_api_version": "1.0.0",
+    "pins": [
+      "plugin_widget_payload.plugin",
+      "plugin_widget_payload.dependencyPins.plugin",
+      "widget_registry.v4 candidate_funnel plugin and approved_versions 1.1.0"
+    ],
+    "pinned_source_digest": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f",
+    "entry_sha256": "fb3e18b7c88a7c336de31ef31968f3d276c503598993b46518281b9d4ed33db8",
+    "canonical_artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
+    "result": "The v4 fixture fails before login with both digests in the diagnostic. Mock BFF calls are empty. Journey 5 and pinned_artifacts fail. The exact_pair and observed deployment facts remain separate."
+  },
+  "contract": [
+    "Keep CLI SHAs and static expected_identity authoritative. Verify the complete manifest via parse_plugin_manifest and identity_problems, including when inline rows omit ABI. Share the first observation only and keep subsequent drift reads independent.",
+    "Resolve the fixture's checksummed Registry release and active widget via resolve_registry_pin and plugin_pin_errors. Compare both plugin pins, version, ABI and the unique selected graph. Only the selected release needs Registry admission. No successful preflight grants D1 evidence.",
+    "The isolated v99 test descriptor admits only 1.1.0 while the build contains 1.0.0 and 1.1.0. Its temporary files and fake transport are test inputs only. The actual v4 case remains a required negative regression."
+  ],
+  "parent_handoff": {
+    "resume_at": ".github/workflows/agora-viz-v23-hosted-proof.yml via scripts/run_agora_viz_v23_hosted_proof.py before dev-login and Library journey 5",
+    "residual_findings": [
+      "WP7 needs independent D1 proposal, review, CI, loader, host ABI and release-state evidence for the intended emitted graph. Historical modules use the retired interaction shape. The isolated 1.2.0 candidate is absent from the #8891 production inventory.",
+      "WP2 needs an immutable successor Registry and FE mirror binding the selected approved graph, version and ABI. Preserve v4 and its historical checksum. Update the reviewed sample and both pins together, and rederive the complete static inventory from the reviewed production build for the exact candidate."
+    ],
+    "hosted": "The parent retains exact pair and steady-service health verification, all 13 hosted journeys including activation, revocation and lease expiry, and independent verifier replay. Offline tests establish no hosted delivery state."
+  },
+  "runtime_budget": "No new recurring job or persistent writer. First-read reuse is limited to three in-memory responses per execution. No hosted storage growth.",
+  "validation": {
+    "tested_commit": "35faa06e7136b09ac352db62dd04c664de1c5cf6",
+    "setup": [
+      "python3 scripts/dev/provision_python_distribution.py",
+      "D=$(mktemp -d) && mkdir \"$D/test-tmp\"",
+      "git clone --quiet --shared --no-checkout \"$HOME/code/execute-plans\" \"$D/front\" && git -C \"$D/front\" checkout --quiet --detach ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+      "(cd \"$D/front\" && timeout 90 env -i HOME=\"$HOME\" PATH=\"$PATH\" npm ci --offline --ignore-scripts --no-audit --no-fund --userconfig=/dev/null)"
+    ],
+    "focused": "timeout 60 .venv-pantheon/bin/python -m pytest -q -p no:cacheprovider --tb=short -k 'committed_identity or plugin_fixture or journeys_3_to_9' scripts/test_run_agora_viz_v23_hosted_proof.py",
+    "focused_result": "34 passed. Covers the original v4 mismatch, isolated candidate, missing or duplicate graph, missing release, ABI, version, checksum, digest substitution and conflicting pins.",
+    "suite": "timeout 480 env -i HOME=\"$HOME\" PATH=\"$PATH\" TMPDIR=\"$D/test-tmp\" AGORA_VIZ_FE_REPO=\"$D/front\" npm_config_offline=true npm_config_userconfig=/dev/null .venv-pantheon/bin/python -m pytest -q -p no:cacheprovider --tb=short -rs scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+    "suite_result": "425 passed, 0 failed, 0 skipped in 168.42s. The earlier 403-pass baseline skipped the real checkout test until AGORA_VIZ_FE_REPO was set.",
+    "local_vite_manifest_sha256": "db2e1019c7f49fcfeb5799b825bee6c94d1f25c832cbbb72a57837cd11b2913e",
+    "build_check": "Local plugin-manifest.json matches both the recorded #8891 push build SHA-256 and its full JSON document. Hosted endpoints, browser sessions and database responses were simulated."
+  }
+}
