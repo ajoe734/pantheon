@@ -5,7 +5,7 @@
   "recorded_at": "2026-12-13",
   "source_status": "residual_implemented_pending_independent_review",
   "hosted_status": "external_wait",
-  "integration_base": "020fa3c94fb6322376a6d24e8aea44ff535bf44e",
+  "integration_base": "82c035e38171602021251bd99c7b452cda9b28b4",
   "review_decision": "pending_assigned_reviewer",
   "prior_pr_7262_functional_receipt": {
     "owner": "Codex",
@@ -482,9 +482,10 @@
       "Resolved metadata.persona_capital_binding_id via Capital GET /api/bindings/{binding_id} when top-level persona_id is absent (or top-level persona_capital_binding_id is present), enforcing same-tenant tenant_id, consistent capital_pool_id, and any claimed persona_id while refusing metadata-only persona claims, malformed fields, cross-field conflicts, and cross-tenant rows with retryable errors.",
       "Guarded non-mapping execution_result and non-string tenant_id in held_conflicts source pruning; preserved #8875 409 learn_feedback_attribution_conflict hold and top-level persona_capital_binding_id compatibility.",
       "Added real _decision_to_response serialization positive/idempotency/retrieval, negative fail-closed/retryable-503/missing-cred, and 409 conflict-preservation regressions in services/research/tests/test_memory_writeback_wiring.py.",
-      "Documented the executed-decision metadata binding contract and runtime budget delta in services/memory/MEMORY_LAYER_DESIGN_NOTE.md."
+      "Documented the executed-decision metadata binding contract and runtime budget delta in services/memory/MEMORY_LAYER_DESIGN_NOTE.md.",
+      "Updated admitted services/evolution/tests/test_postmortem_evolution_decision_e2e.py (_run_bridge_with_decisions fake_urlopen) to clear host Capital override env vars, strictly serve Capital GET /api/bindings/pcb-opaque-outbox-001 from verified_binding_owner_env with tenant/auth/source verification, reject unexpected URLs/methods, and assert zero writes on missing Capital credentials and conflicting persona claims."
     ],
-    "contract_boundary": "Whenever persona_capital_binding_id is present at top-level or inside metadata, learning_feedback_bridge verifies Capital GET /api/bindings/{binding_id} against tenant_id, capital_pool_id, and any claimed persona_id. The direct legacy top-level persona_id path (0 Capital GETs) applies only when no persona_capital_binding_id is present anywhere. Raw control characters (<0x20/0x7f) are checked before strip(), whitespace in binding IDs is rejected, and non-object metadata.pool_member fails closed with zero writes. Out-of-scope Evolution E2E test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only carries both top-level persona_id and metadata.persona_capital_binding_id, and its fake_urlopen (line 1066) lacks a GET /api/bindings/{binding_id} handler.",
+    "contract_boundary": "Whenever persona_capital_binding_id is present at top-level or inside metadata, learning_feedback_bridge verifies Capital GET /api/bindings/{binding_id} against tenant_id, capital_pool_id, and any claimed persona_id. The direct legacy top-level persona_id path (0 Capital GETs) applies only when no persona_capital_binding_id is present anywhere. Raw control characters (<0x20/0x7f) are checked before strip(), whitespace in binding IDs is rejected, and non-object metadata.pool_member fails closed with zero writes. Admitted Evolution E2E test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only keeps the real serialized _decision_to_response payload and fake_urlopen interface while strictly mocking Capital GET /api/bindings/pcb-opaque-outbox-001 from verified_binding_owner_env.",
     "runtime_budget": {
       "cadence": "Unchanged --poll 30",
       "persisted_bytes_per_day": 0,
@@ -517,31 +518,40 @@
     ],
     "review_round_2_reopen": {
       "reopened_head": "8b574b1ccab0ff059571fdb3e0022f1972bac4e5",
+      "anchor_continuation_head": "82a552d5aa0fa69245a4a1facaac3697a73ece85",
+      "composed_origin_dev": "82c035e38171602021251bd99c7b452cda9b28b4",
+      "merge_commit_on_branch": "228890c4892fdb13ceabcf87d9e827e2663429b8",
       "findings_addressed": [
         "P1: _resolve_decision_attribution now verifies Capital whenever persona_capital_binding_id is present at top-level or in metadata; direct top-level persona_id path runs only when no binding exists anywhere.",
         "P2: _clean_optional_str checks raw control chars before strip(), _clean_binding_id rejects whitespace on raw input, non-object metadata.pool_member raises BindingOwnerResolutionError, and postmortem attribution fields run under the fail-closed try/except.",
-        "Added mixed-field P1 repro/negatives/corrected-retry/409-preservation and P2 malformed-input tests in services/research/tests/test_memory_writeback_wiring.py; updated services/memory/MEMORY_LAYER_DESIGN_NOTE.md §4.1.1."
+        "Added mixed-field P1 repro/negatives/corrected-retry/409-preservation and P2 malformed-input tests in services/research/tests/test_memory_writeback_wiring.py; updated services/memory/MEMORY_LAYER_DESIGN_NOTE.md §4.1.1.",
+        "After Human/Ops admitted services/evolution/tests/test_postmortem_evolution_decision_e2e.py into task artifacts, updated _run_bridge_with_decisions fake_urlopen in test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only to mock Capital GET /api/bindings/pcb-opaque-outbox-001 from verified_binding_owner_env, verify tenant/auth/source, reject unexpected URLs/methods, and prove zero writes on missing Capital credentials and conflicting persona claims."
       ],
       "validation": [
         {
-          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py",
+          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py",
           "exit_status": 0,
-          "result": "74 passed, 17 warnings in 14.09s"
+          "result": "108 passed, 17 warnings in 32.92s",
+          "scope": "Composed on origin/dev 82c035e38171602021251bd99c7b452cda9b28b4"
+        },
+        {
+          "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/evolution",
+          "exit_status": 0,
+          "result": "730 passed, 3 skipped, 316 warnings, 18 subtests passed in 134.04s",
+          "skip_reason": "TEST_DATABASE_URL not set for real Postgres program-owner proof in services/evolution/test_program_owner.py",
+          "scope": "Composed on origin/dev 82c035e38171602021251bd99c7b452cda9b28b4"
         },
         {
           "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/persona/test_tool_experience.py services/persona/test_pool_autonomy_cycle.py",
           "exit_status": 0,
-          "result": "369 passed, 10 skipped, 99 warnings, 2 subtests passed in 91.66s"
+          "result": "369 passed, 10 skipped, 99 warnings, 2 subtests passed in 95.30s",
+          "skip_reason": "External Hindsight container/URL (8) and PostgreSQL usefulness DSN (2) not set in worker host",
+          "scope": "Composed on origin/dev 82c035e38171602021251bd99c7b452cda9b28b4"
         },
         {
-          "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && docker compose --profile root config -q && git diff --check",
+          "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && docker compose --profile root config -q && git diff --check origin/dev...HEAD",
           "exit_status": 0,
-          "result": "passed"
-        },
-        {
-          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/evolution",
-          "exit_status": 1,
-          "result": "4 failed, 726 passed, 3 skipped, 316 warnings, 18 subtests passed in 133.65s; all 4 failures are the parametrized cases of test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only raising Unexpected bridge HTTP call: http://capital.test/api/bindings/pcb-opaque-outbox-001 at fake_urlopen (outside task artifact contract)"
+          "result": "passed (compileall, ci_test_inventory ok, check_test_wall_clock ok, compose config ok, git diff --check ok)"
         }
       ]
     },
@@ -549,17 +559,16 @@
       {
         "register_class": "RC2 WP2.3",
         "area": "tests/e2e/test_evoloop_011_learning_feedback.py",
-        "detail": "Pre-existing outside task artifact contract and listed in docs/operations/ci-test-inventory.json; still imports removed parse_persona_id_from_pcb."
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings tests/e2e/test_evoloop_011_learning_feedback.py",
+        "exit_status": 2,
+        "detail": "Pre-existing outside task artifact contract and listed in docs/operations/ci-test-inventory.json (domain:persona-e2e). Concrete collection error: tests/e2e/test_evoloop_011_learning_feedback.py:11 ImportError: cannot import name 'parse_persona_id_from_pcb' from 'services.persona.learning_feedback_bridge' (removed by merged PR #8819)."
       },
       {
         "register_class": "RC2 WP2.3",
         "area": "services/control-plane/bff/tests/test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
-        "detail": "Pre-existing outside task artifact contract and listed in docs/operations/ci-test-inventory.json; calls run_learning_feedback_bridge without a Capital binding owner or live Evolution API."
-      },
-      {
-        "register_class": "RC2 WP2.3",
-        "area": "services/evolution/tests/test_postmortem_evolution_decision_e2e.py::test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only",
-        "detail": "Outside task artifact contract; line 1066 fake_urlopen rejects GET /api/bindings/pcb-opaque-outbox-001 even though verified_binding_owner_env['bindings'] already seeds it. Requires Human/Ops artifact-contract admission or Evolution owner update before PR #8894 handoff/CI."
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings services/control-plane/bff/tests/test_postmortem_owner_read.py -k test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
+        "exit_status": 1,
+        "detail": "Pre-existing outside task artifact contract and listed in docs/operations/ci-test-inventory.json (domain:bff). Concrete failure: AssertionError: assert 0 == 2 at services/control-plane/bff/tests/test_postmortem_owner_read.py:471 (assert bridge_res['processed_postmortems'] == 2) because pm-new-pub and pm-mid-pub fail binding owner resolution with 'Capital binding reader credential unavailable (PANTHEON_CAPITAL_AUTH_TOKEN / DEPLOYMENT_CAPITAL_SERVICE_TOKEN / AUTO_CONSUMER_CAPITAL_TOKEN)'."
       }
     ],
     "hosted": "external_wait; offline fix and tests only — hosted acceptance awaits merge, existing deploy flow, and natural-tick verification by the original evidence collector"
