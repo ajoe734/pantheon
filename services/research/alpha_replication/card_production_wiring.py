@@ -429,7 +429,7 @@ def build_gate_dataset_resolver(env: Mapping[str, str],
         strategy_inputs = binding.get("strategy_inputs")
         if isinstance(strategy_inputs, Sequence) and not isinstance(strategy_inputs, (str, bytes)):
             cov_reason = format_fundamental_coverage_reason(
-                gate_market_fundamental_coverage_gaps(strategy_inputs, market)
+                gate_market_fundamental_coverage_gaps(strategy_inputs, market, dataset=resolved)
             )
             if cov_reason:
                 raise governed.GovernedMarketDatasetError("needs_data", cov_reason)

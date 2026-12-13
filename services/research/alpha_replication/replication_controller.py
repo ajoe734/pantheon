@@ -313,8 +313,9 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig", *,
 
     def readiness(entry: Mapping[str, Any], demand: Mapping[str, Any]) -> str | None:
         if reuse_loaded_market and "resolved" in loaded:
-            market = loaded["resolved"].get("candidate_pool_market")
-            return card_fundamental_coverage_reason(entry, market)
+            resolved_cached = loaded["resolved"]
+            market = resolved_cached.get("candidate_pool_market") if isinstance(resolved_cached, Mapping) else None
+            return card_fundamental_coverage_reason(entry, market, dataset=resolved_cached)
         # Held, not just looked at: the dataset load below is itself a whole-market allocation.
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
             return TEMPLATE_BATCH_RUNNING_REASON
@@ -329,7 +330,7 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig", *,
                 if reuse_loaded_market and isinstance(resolved, Mapping):
                     loaded["resolved"] = resolved
                 market = resolved.get("candidate_pool_market") if isinstance(resolved, Mapping) else None
-                return card_fundamental_coverage_reason(entry, market)
+                return card_fundamental_coverage_reason(entry, market, dataset=resolved)
             else:
                 note_refused_market_read(config.memory_probe)
             return reason
@@ -348,10 +349,15 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig", *,
             return "evaluation_data_unavailable:no_records", None
         return None, resolved
 
+    def _loaded_resolved() -> Mapping[str, Any] | None:
+        resolved = loaded.get("resolved")
+        return resolved if isinstance(resolved, Mapping) else None
+
     def _loaded_market() -> Mapping[str, Any] | None:
         resolved = loaded.get("resolved")
         return resolved.get("candidate_pool_market") if isinstance(resolved, Mapping) else None
 
+    readiness._loaded_resolved = _loaded_resolved  # type: ignore[attr-defined]
     readiness._loaded_market = _loaded_market  # type: ignore[attr-defined]
     return readiness
 
@@ -421,9 +427,12 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
             ):
                 missing = card_unserved_datasets(entry)
                 if not missing:
+                    loaded_resolved = readiness._loaded_resolved()
                     loaded_market = readiness._loaded_market()
-                    if loaded_market is not None:
-                        cov_reason = card_fundamental_coverage_reason(entry, loaded_market)
+                    if loaded_resolved is not None or loaded_market is not None:
+                        cov_reason = card_fundamental_coverage_reason(
+                            entry, loaded_market, dataset=loaded_resolved
+                        )
                         if cov_reason:
                             missing = tuple(needs_data_missing_datasets(cov_reason))
                 if missing and holds is not None:

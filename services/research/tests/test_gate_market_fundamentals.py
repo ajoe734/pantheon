@@ -1387,7 +1387,7 @@ def test_worker_holds_fundamental_card_for_inline_missing_market_and_no_resolver
 
     cases = [
         ("inline_partial", inline_partial, None, f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered="),
-        ("inline_no_market", inline_no_market, None, f"needs_data:{MONTHLY}.yoy:coverage=0/0"),
+        ("inline_no_market", inline_no_market, None, f"needs_data:{MONTHLY}.yoy:coverage=0/60:uncovered={','.join(sorted(symbols))}"),
         ("ref_no_resolver", "DEFAULT", None, f"needs_data:{MONTHLY}.yoy:coverage=0/0"),
         ("missing_dataset", None, lambda b: inline_partial, f"needs_data:{MONTHLY}.yoy:coverage=0/0"),
     ]
@@ -1621,3 +1621,295 @@ def test_needs_data_deferred_card_demotes_allows_price_only_admission_and_recove
         rev_row3 = queue.get_entry("tenant-a", rev_reg["registry_id"])
         assert rev_row3 is not None and rev_row3["status"] == "rejected" and rev_row3["attempt_count"] == 1
         assert "deferred_reason" not in rev_row3
+
+
+def test_governed_records_boundary_overrides_subset_market_on_admission_and_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.research.replication.gate import FamilyTrialCounterStore
+    from services.research.vectorbt.adapter.vectorbt_adapter import (
+        GovernedVectorbtInputAdapter,
+        VectorbtWorkflowError,
+        _screened_artifact_replay,
+    )
+
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    uncovered_58 = sorted(s for s in symbols if s not in {"2317.TW", "2330.TW"})
+    dataset_60 = _daily_dataset(symbols, days)
+    subset_dataset = _daily_dataset(["2317.TW", "2330.TW"], days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    store_dir = tmp_path / "store"
+    _write(
+        store_dir, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    subset_market = tds.market_from_dataset(subset_dataset, root=store_dir)
+    mismatched_dataset = {
+        **dataset_60,
+        "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": subset_market,
+    }
+    expected_reason = f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered={','.join(uncovered_58)}"
+
+    rev_art_1 = _revenue_card_artifact("strat-rev-mismatch-1", symbols=symbols)
+    rev_art_2 = _revenue_card_artifact("strat-rev-mismatch-2", symbols=symbols)
+    rev_art_3 = _revenue_card_artifact("strat-rev-mismatch-3", symbols=symbols)
+    px_art = _price_card_artifact("strat-px-mismatch", symbols=symbols)
+    rev_draft_1 = _draft_card_entry("reg-rev-mismatch-1", rev_art_1)
+    rev_draft_2 = _draft_card_entry("reg-rev-mismatch-2", rev_art_2)
+    rev_draft_3 = _draft_card_entry("reg-rev-mismatch-3", rev_art_3)
+    px_draft = _draft_card_entry("reg-px-mismatch", px_art)
+
+    assert card_fundamental_coverage_reason(rev_draft_1, subset_market, dataset=mismatched_dataset) == expected_reason
+
+    adm_dir = tmp_path / "adm"
+    adm_dir.mkdir()
+    store = ReplicationAdmissionStore(adm_dir)
+    registrar, reg_calls = _recording_registrar()
+    state = ControllerState(
+        controller_id="c", controller_name="alpha-replication-controller",
+        environment="test", tenant_id="tenant-a", deployment={"git_sha": "sha"},
+    )
+    state_store = ControllerStateStore(adm_dir / "state.json")
+    state_store.save(state)
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=adm_dir / "state.json", data_dir=adm_dir,
+        seed_store_path=adm_dir / "none.jsonl", authority=FakeAuthority(),
+        admission_store=store,
+        card_registrar=registrar,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: mismatched_dataset,
+    )
+    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+
+    demand = {"tenant_id": "tenant-a", "demand_id": "dem-1", "persona_id": "persona-1"}
+    readiness = rc.card_evaluation_readiness(config, reuse_loaded_market=True)
+    assert readiness(rev_draft_1, demand) == expected_reason
+    assert readiness(rev_draft_2, demand) == expected_reason
+
+    with mock.patch.object(
+        rc, "_list_card_admission_drafts", return_value=[rev_draft_1, rev_draft_2, px_draft, rev_draft_3]
+    ):
+        outcomes = rc._admit_card_specs(config, "tenant-a")
+    assert [o["registry_id"] for o in outcomes if o["status"] == "admitted"] == ["reg-px-mismatch"]
+    assert store.get_admission("tenant-a", "reg-rev-mismatch-1") is None
+    assert store.get_admission("tenant-a", "reg-rev-mismatch-2") is None
+    assert store.get_admission("tenant-a", "reg-rev-mismatch-3") is None
+    assert {c["body"]["target_id"] for c in reg_calls if isinstance(c.get("body"), dict) and "target_id" in c["body"]} == {
+        "reg-px-mismatch"
+    }
+    snapshot = config.card_draft_holds.snapshot()
+    assert snapshot["held_drafts"] == 3
+    assert snapshot["missing_datasets"] == {MONTHLY: 3}
+
+    mib = 1024 * 1024
+    for mode, ds_binding, resolver in (
+        ("resolved", "DEFAULT", lambda b: mismatched_dataset),
+        ("inline", mismatched_dataset, None),
+    ):
+        case_dir = tmp_path / f"worker-{mode}"
+        case_dir.mkdir()
+        authority = FakeAuthority()
+        queue = AlphaReplicationQueue(case_dir)
+        worker = AlphaRevalidationWorker(
+            queue,
+            case_dir,
+            authority=authority,
+            registry_url="http://registry.test",
+            lease_seconds=300,
+            dataset_resolver=resolver,
+            memory_probe=lambda: (100 * mib, 768 * mib),
+        )
+        worker._backtest_run_store = mock.Mock()
+        payload, reg_entry = _approved_card_pair_local(
+            f"reg-worker-{mode}-1.0.0", rev_art_1, backtest_dataset=ds_binding
+        )
+        queue.enqueue(payload)
+        bt_calls: list[Any] = []
+        gate_calls: list[Any] = []
+        with mock.patch.object(worker, "_fetch_strategy_spec_entry", return_value=reg_entry), \
+             mock.patch(
+                 "services.research.vectorbt.adapter.vectorbt_adapter.run_replication_backtest_protocol",
+                 side_effect=lambda *a, **kw: bt_calls.append(kw) or run_replication_backtest_protocol(*a, **kw),
+             ), \
+             mock.patch(
+                 "services.research.replication.gate.ReplicationGate.evaluate_candidate",
+                 side_effect=lambda *a, **kw: gate_calls.append(a) or FakeGateResponse(passed=False, summary="x"),
+             ):
+            result = worker.run_once(tenant_id="tenant-a")
+        assert authority.tasks == {}, mode
+        assert authority.runs == {}, mode
+        assert bt_calls == [], mode
+        assert gate_calls == [], mode
+        assert result["errors"] == [], mode
+        assert result["card_evaluations"] == 0, mode
+        assert len(result["deferred"]) == 1, mode
+        assert result["deferred"][0]["reason"] == expected_reason, mode
+        stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+        assert stored is not None and stored["status"] == "pending", mode
+        assert stored["attempt_count"] == 0 and stored["deferral_count"] == 1, mode
+        assert stored["deferred_reason"] == expected_reason, mode
+        assert FamilyTrialCounterStore(case_dir / "family_trial_counts.json").family_total("card-family") == 0, mode
+
+    # Strict replay guard remains enforced: records (60) != candidate_pool_market symbols (2) refuses.
+    long_days = _trading_days(30, "2026-06-12")
+    long_mismatched = {
+        **_daily_dataset(symbols, long_days),
+        "strategy_id": rev_art_1["strategy_id"],
+        "candidate_pool_market": subset_market,
+    }
+    prepared = GovernedVectorbtInputAdapter().prepare(long_mismatched)
+    with pytest.raises(VectorbtWorkflowError, match="screen backtest records must cover the complete governed market"):
+        _screened_artifact_replay(prepared, rev_art_1)
+
+
+def test_governed_records_earlier_is_start_overrides_later_market_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    symbols = ["2317.TW", "2330.TW"]
+    early_days = _trading_days(10, "2026-06-12")  # starts 2026-06-01
+    late_days = _trading_days(10, "2026-06-26")   # starts 2026-06-15
+    assert early_days[0] == "2026-06-01" and late_days[0] == "2026-06-15"
+
+    early_dataset = _daily_dataset(symbols, early_days)
+    late_dataset = _daily_dataset(symbols, late_days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    store_dir = tmp_path / "store"
+    _write(
+        store_dir, MONTHLY, "2026-06-11",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-05-31", available_time="2026-06-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    late_market = tds.market_from_dataset(late_dataset, root=store_dir)
+    mismatched_dataset = {
+        **early_dataset,
+        "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": late_market,
+    }
+    expected_reason = f"needs_data:{MONTHLY}.yoy:coverage=0/2:uncovered=2317.TW,2330.TW"
+    rev_art_1 = _revenue_card_artifact("strat-late-1", symbols=symbols)
+    rev_art_2 = _revenue_card_artifact("strat-late-2", symbols=symbols)
+    rev_draft_1 = _draft_card_entry("reg-late-1", rev_art_1)
+    rev_draft_2 = _draft_card_entry("reg-late-2", rev_art_2)
+
+    assert card_fundamental_coverage_reason(rev_draft_1, late_market, dataset=mismatched_dataset) == expected_reason
+
+    adm_dir = tmp_path / "adm"
+    adm_dir.mkdir()
+    store = ReplicationAdmissionStore(adm_dir)
+    registrar, reg_calls = _recording_registrar()
+    state_store = ControllerStateStore(adm_dir / "state.json")
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=adm_dir / "state.json", data_dir=adm_dir,
+        seed_store_path=adm_dir / "none.jsonl", authority=FakeAuthority(),
+        admission_store=store,
+        card_registrar=registrar,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: mismatched_dataset,
+    )
+    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    demand = {"tenant_id": "tenant-a", "demand_id": "dem-1", "persona_id": "persona-1"}
+    readiness = rc.card_evaluation_readiness(config, reuse_loaded_market=True)
+    assert readiness(rev_draft_1, demand) == expected_reason
+    assert readiness(rev_draft_2, demand) == expected_reason
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[rev_draft_1, rev_draft_2]):
+        outcomes = rc._admit_card_specs(config, "tenant-a")
+    assert outcomes == []
+    assert reg_calls == []
+    assert store.list_admissions() == []
+
+    mib = 1024 * 1024
+    for mode, ds_binding, resolver in (
+        ("resolved", "DEFAULT", lambda b: mismatched_dataset),
+        ("inline", mismatched_dataset, None),
+    ):
+        case_dir = tmp_path / f"late-{mode}"
+        case_dir.mkdir()
+        authority = FakeAuthority()
+        queue = AlphaReplicationQueue(case_dir)
+        worker = AlphaRevalidationWorker(
+            queue, case_dir, authority=authority, registry_url="http://registry.test",
+            lease_seconds=300, dataset_resolver=resolver,
+            memory_probe=lambda: (100 * mib, 768 * mib),
+        )
+        worker._backtest_run_store = mock.Mock()
+        payload, reg_entry = _approved_card_pair_local(
+            f"reg-late-{mode}-1.0.0", rev_art_1, backtest_dataset=ds_binding
+        )
+        queue.enqueue(payload)
+        bt_calls: list[Any] = []
+        gate_calls: list[Any] = []
+        with mock.patch.object(worker, "_fetch_strategy_spec_entry", return_value=reg_entry), \
+             mock.patch(
+                 "services.research.vectorbt.adapter.vectorbt_adapter.run_replication_backtest_protocol",
+                 side_effect=lambda *a, **kw: bt_calls.append(kw) or run_replication_backtest_protocol(*a, **kw),
+             ), \
+             mock.patch(
+                 "services.research.replication.gate.ReplicationGate.evaluate_candidate",
+                 side_effect=lambda *a, **kw: gate_calls.append(a) or FakeGateResponse(passed=False, summary="x"),
+             ):
+            result = worker.run_once(tenant_id="tenant-a")
+        assert authority.tasks == {}, mode
+        assert authority.runs == {}, mode
+        assert bt_calls == [], mode
+        assert gate_calls == [], mode
+        assert result["deferred"][0]["reason"] == expected_reason, mode
+
+
+def test_card_spec_admission_owner_default_readiness_none_fails_closed_for_fundamentals_only(
+    tmp_path: Path,
+) -> None:
+    store = ReplicationAdmissionStore(tmp_path)
+    registrar, reg_calls = _recording_registrar()
+    owner = CardSpecAdmissionOwner(
+        registrar=registrar,
+        store=store,
+        matcher=lambda e, d: True,
+    )
+    demands = [{"tenant_id": "tenant-a", "demand_id": "dem-1", "persona_id": "persona-1"}]
+
+    rev_entry = _draft_card_entry("reg-no-readiness-rev", _revenue_card_artifact("strat-no-readiness-rev"))
+    rev_out = owner.admit(rev_entry, demands)
+    assert rev_out == {
+        "status": "draft",
+        "reason": f"needs_data:{MONTHLY}.yoy:coverage=0/0",
+        "registry_id": "reg-no-readiness-rev",
+    }
+    assert reg_calls == []
+    assert store.list_admissions() == []
+
+    stmt_entry = _draft_card_entry("reg-no-readiness-stmt", _statements_card_artifact("strat-no-readiness-stmt"))
+    stmt_out = owner.admit(stmt_entry, demands)
+    assert stmt_out == {
+        "status": "draft",
+        "reason": f"needs_data:{QUARTERLY}.eps:coverage=0/0",
+        "registry_id": "reg-no-readiness-stmt",
+    }
+    assert reg_calls == []
+    assert store.list_admissions() == []
+
+    px_entry = _draft_card_entry("reg-no-readiness-px", _price_card_artifact("strat-no-readiness-px"))
+    px_out = owner.admit(px_entry, demands)
+    assert px_out["status"] == "admitted"
+    assert px_out["newly_admitted"] is True
+    assert store.get_admission("tenant-a", "reg-no-readiness-px") is not None
+    assert len(reg_calls) > 0

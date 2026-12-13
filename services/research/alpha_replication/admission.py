@@ -241,21 +241,33 @@ def card_unserved_datasets(entry_or_spec: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def card_fundamental_coverage_gaps(
-    entry_or_spec: Mapping[str, Any], market: Mapping[str, Any] | None
+    entry_or_spec: Mapping[str, Any],
+    market: Mapping[str, Any] | None,
+    *,
+    dataset: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Coverage gaps for fundamental inputs declared in ``strategy_logic.inputs`` against ``market``."""
     from services.research import template_demand_search as tds
 
-    return tds.gate_market_fundamental_coverage_gaps(_card_strategy_inputs(entry_or_spec), market)
+    return tds.gate_market_fundamental_coverage_gaps(
+        _card_strategy_inputs(entry_or_spec),
+        market,
+        dataset=dataset,
+    )
 
 
 def card_fundamental_coverage_reason(
-    entry_or_spec: Mapping[str, Any], market: Mapping[str, Any] | None
+    entry_or_spec: Mapping[str, Any],
+    market: Mapping[str, Any] | None,
+    *,
+    dataset: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Formatted ``needs_data:...`` reason when any fundamental input lacks full pre-IS boundary coverage."""
     from services.research import template_demand_search as tds
 
-    return tds.format_fundamental_coverage_reason(card_fundamental_coverage_gaps(entry_or_spec, market))
+    return tds.format_fundamental_coverage_reason(
+        card_fundamental_coverage_gaps(entry_or_spec, market, dataset=dataset)
+    )
 
 
 def needs_data_missing_datasets(reason: str) -> list[str]:
@@ -332,6 +344,10 @@ class CardSpecAdmissionOwner:
             if not_ready:
                 status = "draft" if str(not_ready).startswith("needs_data:") else "deferred"
                 return {"status": status, "reason": not_ready, "registry_id": registry_id}
+        else:
+            not_ready = card_fundamental_coverage_reason(entry, None)
+            if not_ready:
+                return {"status": "draft", "reason": not_ready, "registry_id": registry_id}
 
         import hashlib, urllib.parse
         r = self._r

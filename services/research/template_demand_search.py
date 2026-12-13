@@ -490,9 +490,55 @@ def _attach_market_fundamentals(
     return fundamentals_meta, extra_source_refs
 
 
+def _parse_iso_day(raw: Any) -> date | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _canonical_boundary_symbol(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return _symbols([text])[0]
+    except (ValueError, TypeError):
+        return text
+
+
+def _governed_records_boundary(dataset: Mapping[str, Any] | None) -> tuple[bool, set[str], date | None]:
+    if not isinstance(dataset, Mapping):
+        return False, set(), None
+    records = dataset.get("records")
+    if not isinstance(records, Sequence) or isinstance(records, (str, bytes)) or not records:
+        return False, set(), None
+    record_symbols: set[str] = set()
+    first_day: date | None = None
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        sym = _canonical_boundary_symbol(rec.get("instrument"))
+        if sym:
+            record_symbols.add(sym)
+        day = _parse_iso_day(rec.get("date"))
+        if day is not None and (first_day is None or day < first_day):
+            first_day = day
+    return True, record_symbols, first_day
+
+
 def gate_market_fundamental_coverage_gaps(
     inputs: Sequence[Mapping[str, Any]] | None,
     market: Mapping[str, Any] | None,
+    *,
+    dataset: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Return coverage gaps for fundamental inputs where any boundary symbol lacks a pre-IS observation."""
     from services.registry.candidate_pool import _cutoff
@@ -507,32 +553,60 @@ def gate_market_fundamental_coverage_gaps(
     })
     if not requested:
         return []
-    symbols = market.get("symbols") if isinstance(market, Mapping) else None
+    if market is None and isinstance(dataset, Mapping) and isinstance(dataset.get("candidate_pool_market"), Mapping):
+        market = dataset["candidate_pool_market"]
+
+    has_records, record_symbols, record_first_day = _governed_records_boundary(dataset)
+
+    market_by_sym: dict[str, Mapping[str, Any]] = {}
+    raw_symbols = market.get("symbols") if isinstance(market, Mapping) else None
+    if isinstance(raw_symbols, Mapping):
+        for raw_sym, payload in raw_symbols.items():
+            if not isinstance(payload, Mapping):
+                continue
+            canon = _canonical_boundary_symbol(raw_sym) or str(raw_sym).strip()
+            if canon:
+                market_by_sym[canon] = payload
+
+    market_first_day: date | None = None
     sessions = market.get("trading_sessions") if isinstance(market, Mapping) else None
-    if not isinstance(symbols, Mapping) or not symbols or not isinstance(sessions, Sequence) or not sessions:
-        return [
-            {
+    if isinstance(sessions, Sequence) and not isinstance(sessions, (str, bytes)) and sessions:
+        parsed_sessions = [_parse_iso_day(s) for s in sessions]
+        if all(d is not None for d in parsed_sessions):
+            market_first_day = min(d for d in parsed_sessions if d is not None)
+
+    boundary = sorted(record_symbols | set(market_by_sym))
+    boundary_count = len(boundary)
+    records_ok = (not has_records) or (bool(record_symbols) and record_first_day is not None)
+    market_ok = bool(market_by_sym) and (market_first_day is not None)
+    fund_meta = market.get("fundamentals") if isinstance(market, Mapping) else None
+
+    if not boundary or not records_ok or not market_ok:
+        fail_gaps: list[dict[str, Any]] = []
+        for ds, fld in requested:
+            gap_entry: dict[str, Any] = {
                 "dataset": ds,
                 "field": fld,
                 "covered": 0,
-                "boundary": 0,
-                "uncovered_symbols": [],
-                "reason": f"needs_data:{ds}.{fld}:coverage=0/0",
+                "boundary": boundary_count,
+                "uncovered_symbols": list(boundary),
+                "reason": f"needs_data:{ds}.{fld}:coverage=0/{boundary_count}",
             }
-            for ds, fld in requested
-        ]
-    first_session = date.fromisoformat(str(sessions[0])[:10])
+            ds_meta = fund_meta.get(ds) if isinstance(fund_meta, Mapping) else None
+            if isinstance(ds_meta, Mapping) and ds_meta.get("read_error"):
+                gap_entry["read_error"] = ds_meta["read_error"]
+            fail_gaps.append(gap_entry)
+        return fail_gaps
+
+    first_session = min(d for d in (record_first_day, market_first_day) if d is not None)
     in_sample_cutoff = _cutoff(first_session)
-    boundary = sorted(symbols)
-    boundary_count = len(boundary)
-    fund_meta = market.get("fundamentals") if isinstance(market, Mapping) else None
     gaps: list[dict[str, Any]] = []
     for ds, fld in requested:
         feature_key = f"{ds}.{fld}"
         covered = 0
         uncovered: list[str] = []
         for sym in boundary:
-            payload = symbols.get(sym)
+            payload = market_by_sym.get(sym)
             feats = payload.get("features") if isinstance(payload, Mapping) else None
             series = feats.get(feature_key) if isinstance(feats, Mapping) else None
             ok = False
@@ -553,7 +627,7 @@ def gate_market_fundamental_coverage_gaps(
             else:
                 uncovered.append(sym)
         if covered < boundary_count:
-            gap_entry: dict[str, Any] = {
+            gap_entry = {
                 "dataset": ds,
                 "field": fld,
                 "covered": covered,

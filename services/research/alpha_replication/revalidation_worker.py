@@ -1836,12 +1836,9 @@ class AlphaRevalidationWorker:
         from services.research.alpha_replication.admission import card_fundamental_coverage_reason
 
         effective_dataset = raw.get("backtest_dataset")
-        market = (
-            effective_dataset.get("candidate_pool_market")
-            if isinstance(effective_dataset, Mapping)
-            else None
-        )
-        cov_reason = card_fundamental_coverage_reason(raw, market)
+        dataset_mapping = effective_dataset if isinstance(effective_dataset, Mapping) else None
+        market = dataset_mapping.get("candidate_pool_market") if dataset_mapping is not None else None
+        cov_reason = card_fundamental_coverage_reason(raw, market, dataset=dataset_mapping)
         if cov_reason:
             raise EvaluationDeferred(cov_reason[:2048], market_scoped=True)
         return raw

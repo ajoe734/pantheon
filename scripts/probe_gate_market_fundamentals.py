@@ -207,7 +207,7 @@ def run_probe(
             continue
         fundamental_cards += 1
         other_unserved = list(card_unserved_datasets(entry))
-        gaps = card_fundamental_coverage_gaps(entry, market)
+        gaps = card_fundamental_coverage_gaps(entry, market, dataset=current)
         cov_reason = format_fundamental_coverage_reason(gaps)
 
         if other_unserved and cov_reason:
