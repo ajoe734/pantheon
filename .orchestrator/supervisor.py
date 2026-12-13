@@ -4100,8 +4100,8 @@ def process_queue(
     if command_runtime_dispatch_block_reason(state):
         return False
     changed = False
-    dispatch_status = load_status(config)
-    task_map = task_index_from_status(config, dispatch_status)
+    status = load_status(config)
+    task_map = task_index_from_status(config, status)
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     queued_events = sorted(queue_events(state), key=queue_event_sort_key)
     for event in queued_events:
@@ -4245,7 +4245,7 @@ def process_queue(
             event,
             task_map,
             queued_events,
-            status=dispatch_status,
+            status=status,
         )
         if decision is None:
             record["status"] = "completed"
@@ -4315,18 +4315,18 @@ def process_queue(
             continue
         latest_status = load_status(config)
         latest_task_map = task_index_from_status(config, latest_status)
-        latest_task = latest_task_map.get(task_id)
-        if latest_task and latest_task.get("waiting_for"):
-            wait = inspect_dispatch_wait(config, latest_status, latest_task)
-            if dispatch_wait_blocks_target(wait, str(event.get("target_agent") or "")):
-                record.update(status="completed", processed_at=utc_now(), skip_reason="wait_before_launch")
-                changed = True
-                continue
         late_skip_message = stale_dispatch_skip_message(
             config,
             event,
             latest_task_map,
         )
+        latest_task = latest_task_map.get(task_id)
+        if not late_skip_message and latest_task and latest_task.get("waiting_for"):
+            wait = inspect_dispatch_wait(config, latest_status, latest_task)
+            if dispatch_wait_blocks_target(wait, str(event.get("target_agent") or "")):
+                record.update(status="completed", processed_at=utc_now(), skip_reason="wait_before_launch")
+                changed = True
+                continue
         if late_skip_message:
             record["status"] = "completed"
             record["processed_at"] = utc_now()
