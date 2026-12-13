@@ -1,0 +1,125 @@
+{
+  "task_id": "BFF-INBOX-MEETINGS-LAST-GOOD-20261202",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "root_cause_class": "RC1 WP1.2 crawl-load inbox instance; existing operator-owned chain",
+  "delivery_state": "Functional track (#8289) merged and deployed; hosted track accepted per recorded Roots; awaiting independent review.",
+  "functional_evidence_only": false,
+  "implementation": {
+    "helper": "core.owner_reads.ReadSnapshots reused with explicit remember/lookup/discard operations; no second cache abstraction",
+    "scope": "Consultation: tenant and owner. Research: tenant, owner, bearer SHA-256 digest, operator_id and sorted roles; covers both the authorized upstream page and caller-specific can_respond projection. Bearer credentials are never stored in keys.",
+    "success": "Only complete ok owner reads replace projected snapshots. Successful empty reads replace previous pending rows. No healthy read is skipped. Pagination remains degraded and does not replace a complete snapshot or trigger failure-only fallback.",
+    "failure": "Owner failure uses only that owner scope last-good snapshot. Consultation partial results are replaced as one owner, not mixed across incomplete collections. Denied scopes are discarded and never served from cache. Unconfigured owners retain existing behavior.",
+    "contributor_timeout": "ManagementService.get_human_inbox looks up both scoped owner snapshots after the existing bounded contributor wait; no owner I/O or joining an in-flight read. Existing direct-store adapters are unchanged.",
+    "metadata": "Any cached owner and the composed meetings surface remain degraded. served_from=cache and last_known_at is the successful snapshot completion time (oldest cached owner time at the aggregate). Original failed read reason and consultation reads detail remain present. Empty timeout fallback has served_from=unavailable and last_known_at=null, never the current time. Retention starts before snapshot timestamp/copy so copy and sizing cannot extend the 600 s window.",
+    "deadlines": "Unchanged human_inbox_surface_timeout_seconds 1.0 s cap, existing contributor +0.15 s grace and _inbox_owner_budget 80% share. No new network call, future or executor.",
+    "probe": "Read-only meeting-review-disposition accepts degraded cache metadata only inside 600 seconds and only when each incomplete nested owner has usable cache metadata; reports served_from, last_known_at and the failed read. Every pending-review meeting is still checked for presence, pending state, cause and evidence. Missing rows and expired/malformed cache metadata fail.",
+    "boundaries": [
+      "No cockpit implementation edits",
+      "No frontend timeout or allowance changes",
+      "No problem-register edits",
+      "No VM/SSH/key access or hosted mutation"
+    ]
+  },
+  "runtime_budget": {
+    "manifest": "docs/operations/storage-manifest.json: BFF inbox meeting last-good owner snapshots (process memory)",
+    "cadence": "One replacement per successful complete owner read on demand; no recurring job or emitter. Cache hits and failures never extend TTL.",
+    "count_at_hosted_scale": "At most 64 total tenant/owner/visibility entries per BFF process, not 64 per tenant; existing owner reads request 100 meetings and 100 tickets.",
+    "size_measurements": {
+      "kind": "Functional Python projected real-row fixtures; not hosted RSS",
+      "consultation_100_rows": {
+        "json_bytes": 169949,
+        "charged_key_value_bytes": 135297
+      },
+      "research_100_rows": {
+        "json_bytes": 214749,
+        "charged_key_value_bytes": 218312
+      }
+    },
+    "cap": "64 entries and 8 MiB charged key/value bytes per process, whichever is reached first. Oversized entries are not retained. Oldest successful write is evicted first; hits do not alter order.",
+    "ttl": "600 seconds from successful snapshot completion; monotonic expiry, never renewed by fallback. Existing snapshot users keep their default 10 s TTL and default 30 s ceiling; only the inbox opts into the 600 s ceiling.",
+    "growth_per_day": "0 persistent bytes/files/rows per day. Memory replacement traffic follows successful read cadence; retained net memory stops at the caps.",
+    "cleanup": "Prune expired entries on lookup/write; evict oldest on overflow; discard denied scopes; restart empties memory. No file/table/queue/image/temp-directory writer.",
+    "metadata_overhead": "Bounded 64-entry OrderedDict plus keys/expiration/charge integers and the existing pool lock. No in-flight slots are added by remember/lookup; response copies and original owner pages remain request-local. The shared existing weak registry now has four production pools and at most 240 retained-root references during sizing (176 existing plus 64 inbox); no sizing index survives the call."
+  },
+  "baseline_regression": {
+    "source_commit": "61046bd01bead95fa84aff1bfc37f2f676f61e84",
+    "method": "Temporarily loaded only the three previous implementation files while retaining new tests; restored task sources in a finally block and collected terminal pytest output.",
+    "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py::test_last_good_complete_read_then_contributor_timeout services/control-plane/bff/tests/test_meetings_human_inbox.py::test_last_good_research_timeout_keeps_fresh_consultation --tb=short --disable-warnings",
+    "exit_code": 1,
+    "expected_result": "2 behavioral failures: incident meeting_review missing after contributor timeout; complete owner-contract meeting_action missing after Research timeout.",
+    "terminal_output": "FF                                                                       [100%]\n=================================== FAILURES ===================================\n____________ test_last_good_complete_read_then_contributor_timeout _____________\nservices/control-plane/bff/tests/test_meetings_human_inbox.py:913: in test_last_good_complete_read_then_contributor_timeout\n    _assert_owner_items(response)\nservices/control-plane/bff/tests/test_meetings_human_inbox.py:709: in _assert_owner_items\n    assert (\"meeting_review:mtg-2c016da5651a0dc4\" in ids) is review\nE   AssertionError: assert ('meeting_review:mtg-2c016da5651a0dc4' in set()) is True\n___________ test_last_good_research_timeout_keeps_fresh_consultation ___________\nservices/control-plane/bff/tests/test_meetings_human_inbox.py:939: in test_last_good_research_timeout_keeps_fresh_consultation\n    _assert_owner_items(response, review=False)\nservices/control-plane/bff/tests/test_meetings_human_inbox.py:710: in _assert_owner_items\n    assert (\"meeting_action:rt-action-\" + \"a\" * 32 in ids) is action\nE   AssertionError: assert (('meeting_action:rt-action-' + ('a' * 32)) in {'meeting_proposal:prop-wait-01', 'meeting_refusal:refusal-persona-alpha-MT-3-0'}) is True\n=========================== short test summary info ============================\nFAILED services/control-plane/bff/tests/test_meetings_human_inbox.py::test_last_good_complete_read_then_contributor_timeout\nFAILED services/control-plane/bff/tests/test_meetings_human_inbox.py::test_last_good_research_timeout_keeps_fresh_consultation\n2 failed, 3 warnings in 2.15s\n"
+  },
+  "assertion_changes": [
+    "No existing assertion weakened or deleted. Each inbox application fixture receives an empty scoped snapshot pool so first-read outage assertions retain their original meaning and do not borrow state from prior tests. The existing acceptance fixture helper only adds an optional missing-row case; all previous failure expectations remain."
+  ],
+  "validation": [
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py acceptance/test_meeting_review_disposition.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py::test_snapshot_entry_byte_and_ttl_limits services/control-plane/bff/tests/test_cockpit_fanout_cpu.py::test_snapshot_caller_tenant_and_command_isolation services/control-plane/bff/tests/test_owner_read_context_lifespan.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_meeting_action_human_response.py --disable-warnings --junitxml=/tmp/inbox-last-good-final-tests.xml",
+      "exit_code": 0,
+      "result": "309 passed, 3 skipped, 8 warnings in 93.61 s; no timeout or uncollected subprocess",
+      "skips": "Three existing real-Research PostgreSQL cases require isolated RESEARCH_MEETING_TEST_DSN; none disabled or altered by this task."
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py acceptance/test_meeting_review_disposition.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py::test_snapshot_entry_byte_and_ttl_limits services/control-plane/bff/tests/test_cockpit_fanout_cpu.py::test_snapshot_caller_tenant_and_command_isolation --disable-warnings --junitxml=/tmp/inbox-last-good-final-window-tests.xml",
+      "exit_code": 0,
+      "result": "81 passed, 8 warnings in 19.86 s after including snapshot copy time in the retention window."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true, failures=[], 386 entries"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "command": "timeout 30 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py::test_last_good_snapshot_fifo_cap_bytes_and_existing_ttl --disable-warnings",
+      "exit_code": 0,
+      "result": "1 passed; added explicit slow-copy retention-window coverage after the 81-test batch."
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_review_disposition.py --disable-warnings",
+      "exit_code": 0,
+      "result": "30 passed, 1 warning in 6.56 s; final probe also fails closed on null/numeric timestamps and nonobject staleness metadata."
+    }
+  ],
+  "composition": {
+    "base_commit": "61046bd01bead95fa84aff1bfc37f2f676f61e84",
+    "peer_task": "BFF-COCKPIT-SECTION-PARALLEL-READS-20261202",
+    "peer_owner": "Codex",
+    "peer_reviewer": "Claude2",
+    "peer_canonical_state_when_checked": "in_progress; no delivery_binding",
+    "shared_files": "Only inbox methods in management_read_models/service.py and opt-in helper operations in owner_reads.py changed. Current origin/dev is included before review; peer branch changes compose through normal current-dev integration, not copied into this lane.",
+    "peer_pr": "https://github.com/ajoe734/pantheon/pull/8287",
+    "peer_shared_diff_checked": "PR #8287 changes a different get_human_inbox wait-budget hunk and cockpit/other section methods; no conflicting owner_reads helper diff at c826a29a1436b4820794e95f786fb9a19629e96c. No peer changes copied."
+  },
+  "hosted_acceptance": {
+    "status": "accepted",
+    "next_two_roots_probe_meeting_review_disposition": {
+      "roots": [
+        "47025250067",
+        "47041991691"
+      ],
+      "result": "passed probe:meeting-review-disposition (as recorded in task brief Next)"
+    },
+    "ac10_build_window_reads": {
+      "date": "2026-12-08",
+      "root_deploy_job_building": "48064342422",
+      "sequential_reads": 30,
+      "reads_listing_every_pending_review_meeting": 30,
+      "result": "30/30",
+      "artifact_sha256": "cfc456afa109d9c034bd3efc0ba5e6939407cd032e00bc529ae07a472e3c5fa7",
+      "note": "Cached responses are counted separately in the artifact; the SHA-256 identifies the hosted read record. Figures are as relayed in the task Next field; the raw artifact was not re-fetched in this closeout lane."
+    },
+    "release_claim": "AC10 satisfied by the 30/30 build-window reads and the two consecutive Root probe passes."
+  },
+  "residual_findings": [
+    {
+      "finding": "Existing consultation list_proposals and get_catalogue reads have no explicit row-count limit; this is inherited and already noted by the prior owner-budget evidence. The new retained snapshots still enforce the 8 MiB byte cap and reject oversized values.",
+      "disposition": "Retain under the existing RC1 WP1.2 owner-read/crawl-load chain for coordinator follow-up; no auxiliary API pagination change in this task, and do not edit the register from this lane."
+    }
+  ]
+}

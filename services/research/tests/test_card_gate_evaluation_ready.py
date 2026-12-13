@@ -1,0 +1,636 @@
+"""CARD-GATE-EVALUATION-READY-20261210: a hypothesis card is evaluated on current governed data, a gate verdict is
+final, data failures cost nothing, and one tick does a bounded amount of work."""
+from __future__ import annotations
+
+import contextlib
+import json
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+import pytest
+
+from services.research import governed_market_dataset as gmd
+from services.research.alpha_replication import admission as admission_module
+from services.research.alpha_replication import card_production_wiring as wiring
+from services.research.alpha_replication.admission import (
+    CardSpecAdmissionOwner,
+    ReplicationAdmissionStore,
+    card_run_registered,
+    discard_card_evaluation,
+    load_card_evaluation,
+    persist_card_evaluation,
+)
+from services.research.alpha_replication.controller_state import ControllerState, ControllerStateStore
+from services.research.alpha_replication import replication_controller
+from services.research.alpha_replication.queue import AlphaReplicationQueue
+from services.research.alpha_replication.replication_controller import (
+    ReplicationControllerConfig,
+    _admit_card_specs,
+    _controller_lease_seconds,
+    _evaluation_guard,
+    run_controller_tick,
+)
+from services.research.alpha_replication.revalidation_worker import (
+    CARD_EVALUATION_LEASE_SECONDS,
+    CARD_EVALUATION_MAX_SECONDS,
+    MARKET_EVALUATION_LOCK,
+    TEMPLATE_BATCH_RUNNING_REASON,
+    AlphaRevalidationWorker,
+    memory_refusal,
+)
+from services.research.alpha_replication.test_revalidation_worker import (
+    FakeAuthority,
+    FakeGateResponse,
+    _queue_payload,
+    _registry_entry,
+    _strategy_spec,
+)
+
+MIB = 1024 * 1024
+PIN = "gmd-2026-10-30-aaaaaaaaaaaa"  # the snapshot pinned when the card was compiled
+CURRENT = "gmd-2026-12-09-bbbbbbbbbbbb"  # the snapshot read at gate time
+AS_OF = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)  # settled end day 2026-12-09
+
+
+# --- fixtures -----------------------------------------------------------------------------------------------
+
+def _card_spec(strategy_id: str, *, screened: bool = True) -> dict[str, Any]:
+    from services.research.vectorbt.adapter.vectorbt_adapter import build_canonical_tw_strategy_artifact
+
+    spec = _strategy_spec(strategy_id=strategy_id)
+    spec["data_dependencies"] = [{"ref": PIN, "kind": "dataset"}]
+    artifact = build_canonical_tw_strategy_artifact(strategy_id=strategy_id, symbols=["2330.TW", "2317.TW"])
+    if screened:
+        artifact["strategy_logic"]["screen"] = {"version": "candidate_screen.v1"}
+    spec["metadata"] = {
+        "card_wiring": {"status": "gate_ready"},
+        "strategy_artifact": artifact,
+        "backtest_dataset": {"dataset_id": PIN, "binding": "governed_reference", "scope": "all_governed_tw"},
+    }
+    return spec
+
+
+def _current_dataset(binding: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "dataset_id": CURRENT, "snapshot_id": CURRENT, "compiled_dataset_ref": binding["dataset_id"],
+        "source_dataset_refs": [f"daily_bars:{CURRENT}"], "records": [{"instrument": "2330.TW"}],
+        "candidate_pool_market": {"symbols": ["2330.TW"], "source_refs": [f"daily_bars:{CURRENT}"]},
+    }
+
+
+def _card(tmp_path: Path, name: str = "alpha", *, screened: bool = True, tenant: str = "tenant-a"):
+    payload = _queue_payload(tenant_id=tenant, strategy_spec_id=f"reg-card-{name}-1.0.0", strategy_id=f"strat-{name}")
+    payload["source_kind"] = "card"
+    spec = _card_spec(payload["strategy_id"], screened=screened)
+    return payload, _registry_entry(payload, spec)
+
+
+def _worker(tmp_path: Path, authority: FakeAuthority, *, resolver=_current_dataset, probe=lambda: (100 * MIB, 768 * MIB),
+            **kwargs):
+    queue = AlphaReplicationQueue(tmp_path)
+    worker = AlphaRevalidationWorker(
+        queue, tmp_path, authority=authority, registry_url="http://registry.test", lease_seconds=300,
+        dataset_resolver=resolver, memory_probe=probe, **kwargs)
+    worker._backtest_run_store = mock.Mock()
+    return queue, worker
+
+
+class Probe:
+    """The pieces one worker run touches: the fetched registry entry, the backtest protocol and the gate."""
+
+    def __init__(self, tmp_path: Path, entries: dict[str, dict[str, Any]], *, passed: bool = False,
+                 trials_per_evaluation: int = 1) -> None:
+        self.entries, self.passed, self.trials = entries, passed, trials_per_evaluation
+        self.gate_requests: list[Any] = []
+        self.protocol_datasets: list[str] = []
+        self.family_path = tmp_path / "family_trial_counts.json"
+
+    def family_total(self) -> int:
+        from services.research.replication.gate import FamilyTrialCounterStore
+
+        return FamilyTrialCounterStore(self.family_path).family_total("card-family")
+
+    def run(self, worker: AlphaRevalidationWorker, tenant: str = "tenant-a") -> dict[str, Any]:
+        def protocol(**kw: Any) -> dict[str, Any]:
+            self.protocol_datasets.append(kw["dataset"]["dataset_id"])
+            return {"backtest_run_id": kw["run_id"], "status": "completed", "in_sample": {}, "out_of_sample": {}}
+
+        def evaluate(gate: Any, request: Any) -> FakeGateResponse:
+            self.gate_requests.append(request)
+            for _ in range(self.trials):
+                gate._trial_counter_store.increment("card-family")
+            return FakeGateResponse(passed=self.passed, summary="replication passed" if self.passed else "rejected: oos sharpe")
+
+        with mock.patch.object(worker, "_fetch_strategy_spec_entry",
+                               side_effect=lambda spec_id: self.entries[spec_id]), \
+             mock.patch("services.research.vectorbt.adapter.vectorbt_adapter.run_replication_backtest_protocol", protocol), \
+             mock.patch("services.research.replication.gate.ReplicationGate.evaluate_candidate", evaluate):
+            return worker.run_once(tenant_id=tenant)
+
+
+# --- 1. the dataset at gate time ----------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _attested_survivorship(request, monkeypatch):
+    """The fixture stores carry no owner survivorship evidence; tests that are not about it treat the pool as
+    attested (as the template search tests do). ``unattested`` tests keep the real check."""
+    if "unattested" not in request.node.name:
+        monkeypatch.setattr("services.registry.candidate_pool.market_survivorship_attested", lambda market: True)
+
+
+def _market_store(root: Path, *, short: bool = False, last: str = "2026-12-09", **kw: Any) -> list[str]:
+    from services.research.tests.test_template_demand_search import _settled_market
+    from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    days = _settled_market(root, last, **kw)
+    if short:  # a newly listed, very liquid symbol: only its newest 100 sessions exist
+        store = DailyBarsStore(root)
+        for day in days[-100:]:
+            rows = [row(s, day, 100.0, traded_value=v, available=datetime.fromisoformat(day + "T08:00:00+00:00"))
+                    for s, v in (("2330.TW", 9e6), ("2317.TW", 9e6), ("9999.TW", 9e9))]
+            store.write_day(day, rows, ingest_run_id="rs-" + day)
+    return days
+
+
+def _env(root: Path) -> dict[str, str]:
+    return {gmd.STORE_ROOT_ENV: str(root)}
+
+
+def test_a_card_whose_pin_no_longer_rederives_is_evaluated_on_the_current_snapshot(tmp_path):
+    _market_store(tmp_path / "store")
+    resolve = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)
+    binding = {"dataset_id": "gmd-2026-01-02-deadbeefcafe", "binding": "governed_reference",
+               "scope": "all_governed_tw", "symbols": ["2330.TW", "2317.TW"]}
+    resolved = resolve(binding)  # the pinned id does not exist in the store: it is provenance, never re-derived
+    assert resolved["dataset_id"] == resolved["snapshot_id"] and resolved["dataset_id"].startswith("gmd-2026-12-09-")
+    assert resolved["compiled_dataset_ref"] == "gmd-2026-01-02-deadbeefcafe"
+    assert resolved["source_dataset_refs"] == [f"daily_bars:{resolved['snapshot_id']}"]
+    assert resolved["market_boundary"]["end_day"] == "2026-12-09"
+    assert resolved["candidate_pool_market"]["source_refs"] == [f"daily_bars:{resolved['snapshot_id']}"]
+
+
+def test_a_short_history_symbol_is_not_selected(tmp_path):
+    _market_store(tmp_path / "store", short=True)
+    resolved = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)(
+        {"dataset_id": PIN, "binding": "governed_reference", "scope": "all_governed_tw"})
+    assert {r["instrument"] for r in resolved["records"]} == {"2330.TW", "2317.TW"}
+    assert resolved["boundary_exclusions"]["9999.TW"].startswith("too_short_history")
+    assert "9999.TW" not in resolved["candidate_pool_market"]["symbols"]
+
+
+def test_card_gate_and_template_search_read_through_the_one_shared_loader(tmp_path):
+    seen: list[dict[str, Any]] = []
+
+    def loader(**kw: Any) -> dict[str, Any]:
+        seen.append(kw)
+        return {"dataset_id": CURRENT, "records": [{"instrument": "2330.TW", "date": "2026-12-09", "close": 1.0}],
+                "market_boundary": {"end_day": "2026-12-09"}}
+
+    with mock.patch.object(gmd, "load_settled_market_dataset", loader), \
+         mock.patch("services.research.template_demand_search.market_from_dataset", lambda ds, root=None: {"symbols": []}):
+        wiring.build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(tmp_path)}, now=lambda: AS_OF)(
+            {"dataset_id": PIN, "scope": "all_governed_tw"})
+    assert [k["as_of"] for k in seen] == [AS_OF]
+    policy = gmd.settled_market_policy()
+    assert (policy.min_history_days, policy.min_history_calendar_days) == (480, 730)
+    import inspect
+    from services.research import main as research_main
+
+    assert "load_settled_market_dataset" in inspect.getsource(research_main._load_template_search_governed_dataset)
+
+
+def test_the_recorded_snapshot_equals_the_one_read_and_the_approved_spec_is_unchanged(tmp_path):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    payload, entry = _card(tmp_path)
+    before = json.dumps(entry, sort_keys=True)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    result = probe.run(worker)
+
+    assert result["errors"] == [] and result["card_evaluations"] == 1
+    (task,) = authority.tasks.values()
+    (run,) = authority.runs.values()
+    assert task.dataset_version_id == run.dataset_version_id == CURRENT  # never the compile-time pin
+    assert probe.protocol_datasets == [CURRENT]
+    (request,) = probe.gate_requests
+    assert request.metadata["dataset_version_id"] == CURRENT
+    assert request.research_handoff["backtest_dataset"]["dataset_id"] == CURRENT
+    assert run.metadata["dataset_provenance"] == {"evaluated_snapshot_id": CURRENT, "compiled_dataset_ref": PIN}
+    assert PIN not in json.dumps({"task": task.dataset_version_id, "run": run.dataset_version_id,
+                                  "gate_dataset": request.metadata["dataset_version_id"]})
+    # the approved StrategySpec, its artifact and their checksums are untouched
+    assert json.dumps(entry, sort_keys=True) == before
+    assert queue.get_entry("tenant-a", payload["strategy_spec_id"])["checksum"] == payload["checksum"]
+    assert request.metadata["strategy_artifact_checksum"] == __import__(
+        "services.registry.strategy_artifact", fromlist=["x"]).strategy_artifact_checksum(
+            entry["metadata"]["strategy_spec"]["metadata"]["strategy_artifact"])
+
+
+def test_a_card_artifact_that_is_not_screened_ends_rejected_without_a_gate_run_or_trial(tmp_path):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    payload, entry = _card(tmp_path, screened=False)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    result = probe.run(worker)
+    stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+    assert stored["status"] == "rejected" and stored["rejection_reason"] == "card_artifact_not_screened"
+    assert probe.gate_requests == [] and probe.family_total() == 0 and authority.runs == {}
+    assert result["rejected_strategy_spec_ids"] == [payload["strategy_spec_id"]]
+
+
+# --- 2. data failures cost nothing ----------------------------------------------------------------------------
+
+def _assert_deferred_costs_nothing(queue, authority, probe, payload, reason_part):
+    stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+    assert stored["status"] == "pending" and stored["attempt_count"] == 0
+    assert reason_part in stored["deferred_reason"] and stored["deferral_count"] >= 1
+    assert probe.gate_requests == [] and probe.family_total() == 0
+    assert authority.tasks == {} and authority.runs == {}  # no task intent, no run
+
+
+@pytest.mark.parametrize("failure, reason_part", [
+    ("stale", "daily_bars_store_stale"),
+    ("null_available_time", "bars_available_time_missing"),
+    ("short_history", "market_boundary_empty"),
+])
+def test_unavailable_governed_data_is_named_on_the_entry_and_nothing_is_spent(tmp_path, failure, reason_part):
+    root = tmp_path / "store"
+    if failure == "stale":
+        _market_store(root, last="2026-11-20")
+    elif failure == "null_available_time":
+        _market_store(root, null_day="2026-12-04")
+    else:
+        _market_store(root, count=100)
+    authority = FakeAuthority()
+    resolver = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
+    queue, worker = _worker(tmp_path, authority, resolver=resolver)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    result = probe.run(worker)
+    _assert_deferred_costs_nothing(queue, authority, probe, payload, reason_part)
+    assert result["errors"] == [] and result["deferred"][0]["reason"].startswith("evaluation_data_unavailable:")
+    assert reason_part in result["deferred"][0]["reason"]
+
+
+def test_a_resolver_that_returns_nothing_defers_and_the_next_tick_evaluates_when_data_returns(tmp_path):
+    authority = FakeAuthority()
+    state = {"data": False}
+    queue, worker = _worker(tmp_path, authority, resolver=lambda b: _current_dataset(b) if state["data"] else None)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    probe.run(worker)
+    _assert_deferred_costs_nothing(queue, authority, probe, payload, "no_records")
+    state["data"] = True
+    result = probe.run(worker)
+    stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+    assert result["card_evaluations"] == 1 and stored["status"] == "rejected" and stored["attempt_count"] == 1
+    assert "deferred_reason" not in stored  # cleared once it was evaluated
+
+
+def test_the_reason_reaches_the_controller_state_and_the_card_is_not_approved_while_data_is_unavailable(tmp_path):
+    state = ControllerState(controller_id="c", controller_name="n", environment="t", tenant_id="tenant-a",
+                            deployment={"git_sha": "x"})
+    store = ControllerStateStore(tmp_path / "state.json")
+    store.save(state)
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test", interval_seconds=10, max_ticks=1,
+        state_path=tmp_path / "state.json", data_dir=tmp_path, seed_store_path=tmp_path / "none.jsonl",
+        authority=FakeAuthority(), admission_store=ReplicationAdmissionStore(tmp_path))
+    registrar = mock.Mock(proposer_id="proposer", gate_id="gate")
+    registrar.owner_call.side_effect = AssertionError("Governance must not be proposed while data is unavailable")
+    registrar._read_optional.side_effect = AssertionError("Governance must not be read while data is unavailable")
+    config.card_registrar, config.card_matcher = registrar, lambda e, d: True
+    config.demands_provider = lambda tenant: [{"tenant_id": tenant, "demand_id": "d1", "persona_id": "p1"}]
+
+    def down(binding):
+        raise gmd.GovernedMarketDatasetError("daily_bars_store_stale", "newest stored day is 40 days old")
+
+    config.dataset_resolver = down
+    config.memory_probe = lambda: (100 * MIB, 768 * MIB)
+    draft = {"registry_id": "reg-draft", "artifact_type": "strategy_spec", "artifact_state": "draft", "checksum": "c",
+             "version": "1", "metadata": {"tenant_id": "tenant-a", "strategy_spec": {"metadata": {
+                 "card_wiring": {"status": "gate_ready"}}}}}
+    with mock.patch("services.research.alpha_replication.replication_controller._list_card_admission_drafts",
+                    return_value=[draft]):
+        result = run_controller_tick(config=config, state=state, store=store, writer=None)
+    (outcome,) = result["reconcile"]["card_admissions"]
+    assert outcome["status"] == "deferred" and "daily_bars_store_stale" in outcome["reason"]
+    assert ReplicationAdmissionStore(tmp_path).list_admissions() == []
+    assert store.load().reconcile["card_admissions"][0]["status"] == "deferred"  # on the health file
+
+
+def test_a_readiness_refusal_stops_admission_before_any_owner_call():
+    registrar = mock.Mock(proposer_id="a", gate_id="b")
+    registrar.owner_call.side_effect = AssertionError("no owner call")
+    registrar._read_optional.side_effect = AssertionError("no owner call")
+    owner = CardSpecAdmissionOwner(registrar=registrar, store=mock.Mock(get_admission=lambda *a: None),
+                                   matcher=lambda e, d: True, readiness=lambda e, d: "evaluation_data_unavailable:x")
+    entry = {"registry_id": "r", "artifact_type": "strategy_spec", "checksum": "c", "version": "1",
+             "metadata": {"tenant_id": "t", "strategy_spec": {"metadata": {"card_wiring": {"status": "gate_ready"}}}}}
+    out = owner.admit(entry, [{"tenant_id": "t", "demand_id": "d", "persona_id": "p"}])
+    assert out == {"status": "deferred", "reason": "evaluation_data_unavailable:x", "registry_id": "r"}
+
+
+# --- 3. a gate verdict is final ------------------------------------------------------------------------------------
+
+def test_one_rejected_card_gives_one_evaluation_and_one_trial_over_three_ticks(tmp_path):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    results = [probe.run(worker) for _ in range(3)]
+
+    assert [r["card_evaluations"] for r in results] == [1, 0, 0]
+    assert all(r["errors"] == [] for r in results)
+    assert len(probe.gate_requests) == 1 and probe.family_total() == 1 and len(authority.runs) == 1
+    stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+    assert stored["status"] == "rejected" and stored["attempt_count"] == 1
+    assert stored["gate_result"]["summary"] == "rejected: oos sharpe" and stored["rejection_reason"]
+    (run,) = authority.runs.values()
+    assert run.status == "failed" and run.metadata["terminal_verdict"] is True  # the run keeps the schema status
+    assert queue.get_metrics()["rejected"] == 1 and queue.get_metrics()["dlq"] == 0
+    assert queue.list_pending() == []
+
+
+def test_a_rejected_entry_is_not_claimed_replayed_or_dead_lettered(tmp_path):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    Probe(tmp_path, {payload["strategy_spec_id"]: entry}).run(worker)
+    assert queue.claim_next_pending("tenant-a") is None
+    assert queue.replay_dlq("tenant-a", payload["strategy_spec_id"], replay_id="r1", replayed_by="op", reason="x") is False
+    assert queue.enqueue(payload) is None  # the same approval is never re-queued
+
+
+def test_only_process_failures_are_retried(tmp_path):
+    authority = FakeAuthority()
+    authority.fail_run_write = True  # the research owner is down: a transport failure, retried
+    queue, worker = _worker(tmp_path, authority)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    result = probe.run(worker)
+    stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+    assert len(result["errors"]) == 1 and stored["status"] == "pending" and stored["attempt_count"] == 1
+
+
+def test_a_non_card_spec_rejection_is_final_too(tmp_path):
+    authority = FakeAuthority()
+    queue = AlphaReplicationQueue(tmp_path)
+    worker = AlphaRevalidationWorker(queue, tmp_path, authority=authority, registry_url="http://registry.test")
+    payload = _queue_payload()
+    entry = _registry_entry(payload)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    for _ in range(3):
+        probe.run(worker)
+    assert len(probe.gate_requests) == 1 and queue.list_all()[0]["status"] == "rejected"
+
+
+# --- 4. bounded work per tick ------------------------------------------------------------------------------------------
+
+def test_at_most_one_card_evaluation_per_tick_and_later_cards_wait_untouched(tmp_path):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    entries = {}
+    for name in ("a", "b", "c"):
+        payload, entry = _card(tmp_path, name)
+        queue.enqueue(payload)
+        entries[payload["strategy_spec_id"]] = entry
+    plain = _queue_payload(strategy_spec_id="reg-plain-1.0.0", strategy_id="strat-plain")
+    queue.enqueue(plain)
+    entries[plain["strategy_spec_id"]] = _registry_entry(plain)
+    probe = Probe(tmp_path, entries)
+
+    first = probe.run(worker)
+    assert first["card_evaluations"] == 1 and len(probe.gate_requests) == 2  # one card, plus the non-card spec
+    waiting = [e for e in queue.list_all() if e["status"] == "pending"]
+    assert len(waiting) == 2 and all(e["source_kind"] == "card" and e["attempt_count"] == 0 and "claim_token" not in e
+                                     for e in waiting)
+    probe.run(worker)
+    probe.run(worker)
+    assert [e["status"] for e in queue.list_all()] == ["rejected"] * 4
+    assert len(probe.gate_requests) == 4
+
+
+def test_no_new_admission_while_an_admitted_card_waits_and_at_most_one_per_tick(tmp_path):
+    queue = AlphaReplicationQueue(tmp_path)
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test", data_dir=tmp_path,
+        state_path=tmp_path / "state.json", seed_store_path=tmp_path / "s.jsonl", authority=FakeAuthority(),
+        admission_store=ReplicationAdmissionStore(tmp_path))
+    config.card_registrar, config.card_matcher = mock.Mock(proposer_id="a", gate_id="b"), lambda e, d: True
+    config.demands_provider = lambda tenant: []
+    drafts = [{"registry_id": f"reg-{i}", "metadata": {"tenant_id": "tenant-a"}} for i in range(3)]
+    admitted: list[str] = []
+
+    class Owner:
+        def __init__(self, **kw: Any) -> None:
+            pass
+
+        def admit(self, entry: dict[str, Any], demands: Any) -> dict[str, Any]:
+            admitted.append(entry["registry_id"])
+            return {"status": "admitted", "registry_id": entry["registry_id"], "newly_admitted": True}
+
+    with mock.patch.object(admission_module, "CardSpecAdmissionOwner", Owner), \
+         mock.patch("services.research.alpha_replication.replication_controller._list_card_admission_drafts",
+                    return_value=drafts):
+        out = _admit_card_specs(config, "tenant-a", queue)
+        assert admitted == ["reg-0"] and len(out) == 1  # one approval, then the tick stops
+        payload, _ = _card(tmp_path, "waiting")
+        queue.enqueue(payload)
+        out = _admit_card_specs(config, "tenant-a", queue)
+        assert admitted == ["reg-0"] and out[0]["status"] == "waiting"  # nothing new while a card waits
+
+
+def test_the_claim_lease_outlasts_the_slowest_evaluation_and_a_hung_one_turns_unhealthy(tmp_path):
+    assert CARD_EVALUATION_LEASE_SECONDS > CARD_EVALUATION_MAX_SECONDS + 300
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    leases: list[float] = []
+    real_evaluate = worker._evaluate
+
+    def spying(*a: Any, **k: Any) -> Any:
+        row = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+        from services.research.alpha_replication.queue import parse_utc
+
+        # the lease length is the queue's own claimed_at -> lease_expires_at span: no real clock read
+        leases.append((parse_utc(row["lease_expires_at"]) - parse_utc(row["claimed_at"])).total_seconds())
+        return real_evaluate(*a, **k)
+
+    worker._evaluate = spying
+    Probe(tmp_path, {payload["strategy_spec_id"]: entry}).run(worker)
+    assert leases and leases[0] > CARD_EVALUATION_MAX_SECONDS  # held through the evaluation incl. the screen control run
+
+    # the controller keeps its state fresh while an evaluation runs, but only up to evaluation_max_seconds
+    state = ControllerState(controller_id="c", controller_name="n", environment="t", tenant_id="t", deployment={})
+    store = ControllerStateStore(tmp_path / "hb" / "state.json")
+    store.save(state)
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://r", data_dir=tmp_path,
+        state_path=tmp_path / "hb" / "state.json", seed_store_path=tmp_path / "s", authority=FakeAuthority(),
+        admission_store=ReplicationAdmissionStore(tmp_path))
+    config.evaluation_heartbeat_seconds, config.evaluation_max_seconds = 0.05, 0.4
+    path = tmp_path / "hb" / "state.json"
+    before = path.stat().st_mtime
+    with _evaluation_guard(config, state, store)():
+        time.sleep(0.2)
+        assert path.stat().st_mtime > before  # fresh during the evaluation
+        time.sleep(0.5)  # a hung evaluation: past the bound the heartbeat has stopped
+        stopped_at = path.stat().st_mtime
+        time.sleep(0.3)
+        assert path.stat().st_mtime == stopped_at  # the health file ages out: the container turns unhealthy
+    assert _controller_lease_seconds(config) == config.interval_seconds + 30  # no card path: unchanged
+    config.card_registrar, config.evaluation_max_seconds = object(), CARD_EVALUATION_MAX_SECONDS
+    assert _controller_lease_seconds(config) == config.interval_seconds + 30 + CARD_EVALUATION_MAX_SECONDS
+
+
+@pytest.mark.parametrize("probe, expected", [
+    (lambda: (700 * MIB, 768 * MIB), "market_evaluation_over_memory:"),
+    (lambda: (None, 768 * MIB), "market_evaluation_over_memory:unreadable+"),
+    (lambda: (100 * MIB, None), ":unreadable"),
+])
+def test_over_the_memory_limit_names_the_reason_and_spends_nothing(tmp_path, probe, expected):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority, probe=probe)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    pr = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    result = pr.run(worker)
+    _assert_deferred_costs_nothing(queue, authority, pr, payload, expected)
+    assert result["deferred"][0]["reason"].startswith("market_evaluation_over_memory")
+    assert memory_refusal(lambda: (100 * MIB, 768 * MIB)) is None
+    assert MARKET_EVALUATION_LOCK.acquire(blocking=False)  # a deferred card released the lock
+    MARKET_EVALUATION_LOCK.release()
+
+
+def test_a_card_never_starts_while_the_weekly_template_evaluation_runs_a_batch(tmp_path):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    pr = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    with MARKET_EVALUATION_LOCK:  # the scheduler holds it for the whole batch
+        result = pr.run(worker)
+    _assert_deferred_costs_nothing(queue, authority, pr, payload, TEMPLATE_BATCH_RUNNING_REASON)
+    assert result["deferred"][0]["reason"] == TEMPLATE_BATCH_RUNNING_REASON
+
+
+def test_the_scheduled_template_batch_holds_the_same_lock_and_waits_for_a_card(tmp_path, monkeypatch):
+    from services.research.alpha_replication import replication_controller as rc
+
+    held_inside: list[bool] = []
+    done = threading.Event()
+
+    class Scheduler:
+        def _run_batch(self, *args: Any) -> dict[str, str]:
+            held_inside.append(MARKET_EVALUATION_LOCK.locked())
+            done.set()
+            return {"action": "batch_evaluated"}
+
+        def run_forever(self, stop: Any, log: Any) -> None:
+            pass  # the thread body is not under test: the batch wrapper is
+
+    scheduler = Scheduler()
+    monkeypatch.setattr("services.research.alpha_templates.schedule.build_production_scheduler",
+                        lambda data_dir: scheduler)
+    monkeypatch.delenv("ALPHA_TEMPLATE_EVAL_ENABLED", raising=False)
+    config = mock.Mock(data_dir=tmp_path)
+    assert rc.start_template_evaluation(config) is not None
+    scheduler._run_batch({}, {}, {})
+    assert held_inside == [True] and not MARKET_EVALUATION_LOCK.locked()
+    done.clear()
+    with MARKET_EVALUATION_LOCK:  # a card evaluation in progress: the batch waits for it
+        thread = threading.Thread(target=scheduler._run_batch, args=({}, {}, {}))
+        thread.start()
+        time.sleep(0.2)
+        assert not done.is_set()
+    thread.join(2)
+    assert done.is_set()
+    monkeypatch.setenv("ALPHA_TEMPLATE_EVAL_ENABLED", "0")
+    assert rc.start_template_evaluation(config) is None
+
+
+# --- 5. storage ----------------------------------------------------------------------------------------------------
+
+def test_only_a_passed_unregistered_evaluation_is_kept_and_the_file_is_capped(tmp_path):
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority)
+    payload, entry = _card(tmp_path, "rej")
+    queue.enqueue(payload)
+    Probe(tmp_path, {payload["strategy_spec_id"]: entry}).run(worker)
+    assert not (tmp_path / "card_backtest_evaluations.json").exists()  # a rejection keeps nothing
+
+    ok_payload, ok_entry = _card(tmp_path, "ok")
+    queue.enqueue(ok_payload)
+    Probe(tmp_path, {ok_payload["strategy_spec_id"]: ok_entry}, passed=True).run(worker)
+    rows = json.loads((tmp_path / "card_backtest_evaluations.json").read_text())
+    assert len(rows) == 1
+    (run_id,) = rows
+    assert load_card_evaluation(tmp_path, run_id)["backtest_run_id"] == run_id
+
+    discard_card_evaluation(tmp_path, run_id)  # registered
+    assert load_card_evaluation(tmp_path, run_id) is None and card_run_registered(tmp_path, run_id)
+    assert json.loads((tmp_path / "card_backtest_evaluations.json").read_text()) == {}
+
+    with mock.patch.object(admission_module, "MAX_PENDING_CARD_EVALUATIONS", 3):
+        for i in range(6):
+            persist_card_evaluation(tmp_path, {"backtest_run_id": f"bt-{i}"})
+    assert sorted(json.loads((tmp_path / "card_backtest_evaluations.json").read_text())) == ["bt-3", "bt-4", "bt-5"]
+
+
+def test_a_registered_run_is_not_registered_again_and_its_evaluation_is_dropped(tmp_path):
+    from services.research.alpha_replication import replication_controller as rc
+
+    persist_card_evaluation(tmp_path, {"backtest_run_id": "bt-1"})
+    config = mock.Mock(data_dir=tmp_path)
+    config.demands_provider = lambda tenant: [{"demand_id": "d1"}]
+    config.admission_store.get_admission.return_value = {"demand_ref": "d1"}
+    entry = {"registry_id": "r1", "strategy_id": "s", "metadata": {"strategy_spec": {"metadata": {
+        "card_wiring": {"status": "gate_ready"}}}}}
+    run = {"run_id": "x", "status": "completed",
+           "metadata": {"backtest_run_id": "bt-1", "replication_gate": {"admission_status": "admitted"}}}
+    worker = mock.Mock(list_runs=lambda **k: [run])
+    with mock.patch.object(admission_module, "register_card_pass", return_value={"status": "approved"}) as register:
+        first = rc._register_card_passes(config, worker, "t", [entry])
+        second = rc._register_card_passes(config, worker, "t", [entry])
+    assert register.call_count == 1 and first[0]["status"] == "approved" and second == []
+    assert load_card_evaluation(tmp_path, "bt-1") is None
+
+
+def test_unattested_survivorship_defers_before_approval_and_spends_nothing(tmp_path):
+    root = tmp_path / "store"
+    _market_store(root)  # fixture store: no owner survivorship evidence, so the real check refuses it
+    authority = FakeAuthority()
+    resolver = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as raised:
+        resolver({"dataset_id": "gmd-2026-01-02-deadbeefcafe", "binding": "governed_reference",
+                  "scope": "all_governed_tw", "symbols": ["2330.TW"]})
+    assert raised.value.code == "survivorship_unattested"
+    # the admission readiness check names it, so Governance is never asked
+    readiness = replication_controller.card_evaluation_readiness(
+        SimpleNamespace(memory_probe=lambda: (100 * MIB, 768 * MIB), dataset_resolver=resolver))
+    reason = readiness({}, {})
+    assert reason.startswith("evaluation_data_unavailable:GovernedMarketDatasetError") and "survivorship_unattested" in reason
+    # at evaluation time the entry stays pending with 0 attempts and no family trial
+    queue, worker = _worker(tmp_path, authority, resolver=resolver)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    result = probe.run(worker)
+    _assert_deferred_costs_nothing(queue, authority, probe, payload, "survivorship_unattested")
+    assert result["errors"] == []

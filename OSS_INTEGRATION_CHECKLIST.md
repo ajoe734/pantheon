@@ -119,3 +119,7 @@ When adding a new task for any named OSS component, include these acceptance poi
 - dependency or repo path added
 - local adapter boundary defined
 - smoke test described or implemented
+
+## Weekly Inventory (PERSONA-TOOL-OSS-A-20261201)
+
+The `weekly-oss-inventory` job in `.github/workflows/dependency-alert-reachability.yml` (Tue 01:00 UTC) emits a bounded JSON report via `scripts/security/oss_weekly_inventory.py`. Versions in this checklist are historical; the weekly report recomputed from the checkout is the current source. Candidates still need per-bump PRs with compatibility evidence; see `docs/deployment/evidence/PERSONA-TOOL-OSS-A-20261201/README.md`.

@@ -1,0 +1,93 @@
+{
+  "task_id": "CARD-GATE-EVALUATION-READY-20261210",
+  "owner": "Claude",
+  "code_head_sha": "da00a3b944a9caa00cfb83d7c6f1c122400a8fa3",
+  "switch": "ALPHA_REPLICATION_CARD_ADMISSION_ENABLED default stays 0; docker-compose.yml, deploy script and problem-register untouched",
+  "dataset_at_gate_time": {
+    "shared_loader": "governed_market_dataset.load_settled_market_dataset (+ settled_market_policy); main._load_template_search_governed_dataset now calls it (no copy); card_production_wiring.build_gate_dataset_resolver calls it",
+    "policy": "settled end day, 480 bars / 730 calendar days, up to 60 symbols, verify_pit_history, candidate_pool_market via template_demand_search.market_from_dataset",
+    "pin": "compile-time gmd- pin is kept as dataset.compiled_dataset_ref and run.metadata.dataset_provenance; it is not required to re-derive",
+    "recorded_names": "ExperimentTask.dataset_version_id, ExperimentRun.dataset_version_id, backtest record dataset id and the gate's metadata.dataset_version_id all equal the snapshot read (task id and idempotency key are per snapshot)",
+    "artifacts": "the approved StrategySpec, its artifact and checksums are not modified (test compares the entry byte for byte). hypothesis_compiler._pair_defaults attaches a default market screen whenever a card is compiled (screen_idea absent) or requires one (screen_idea present), so every card-compiled artifact is screened and trades candidate_pool_market, not parameters.symbols. A card artifact without a screen would trade compile-time symbols the current dataset need not hold: the worker ends it rejected with reason card_artifact_not_screened before any gate run, task or trial.",
+    "legacy_resolver": "build_dataset_resolver is unchanged (explicit-symbol pinned reproduction, and the boundary-consumer test in test_governed_market_dataset.py which this task may not edit); only the card wiring uses the new resolver"
+  },
+  "data_failures": {
+    "behaviour": "EvaluationDeferred: queue entry stays pending with deferred_reason (also on /alpha-replication/entries as deferred_reason), attempt_count and family trials unchanged, no ExperimentTask or run written, the tick stops (cause is shared); reasons are in controller state reconcile.deferred",
+    "before_governance": "CardSpecAdmissionOwner.readiness runs after the demand match and before the Governance proposal; outcome status deferred with the reason; no approval is created",
+    "lift_card_inputs": "no longer discards the exception: resolver errors become evaluation_data_unavailable:<type>:<reason>; binding errors (dataset_id_not_governed_market, resolved dataset not answering the binding) are terminal rejections",
+    "tests": [
+      "stale store",
+      "null available_time",
+      "not enough history (market_boundary_empty)",
+      "resolver returns nothing then recovers",
+      "controller state + no Governance call",
+      "missing survivorship attestation (test_unattested_survivorship_defers_before_approval_and_spends_nothing): resolver raises GovernedMarketDatasetError survivorship_unattested, admission readiness defers before Governance, evaluation-time entry stays pending with 0 attempts and 0 trials"
+    ],
+    "survivorship": "build_gate_dataset_resolver applies template search market_survivorship_attested to candidate_pool_market and raises survivorship_unattested (reason from template search _survivorship_refusal); readiness and _lift_card_inputs both go through it, so it defers named, before approval, nothing spent. test_card_admission_production_integration end-to-end test now expects this deferral instead of a terminal survivorship_limited rejection."
+  },
+  "final_verdict": {
+    "queue": "new terminal status rejected (mark_rejected): gate_result summary kept, attempt_count 1, not claimed, not replayable, not DLQ, enqueue of the same approval is a no-op",
+    "run": "ExperimentRun keeps schema status failed; metadata replication_status=rejected and terminal_verdict=true mark the final verdict",
+    "retried": "only exceptions (authority/registry/owner failures, lease loss) go through mark_failed -> pending/DLQ",
+    "trials": "the gate is called once. A SCREENED artifact is counted twice by the gate's own accounting (screen variant + whole-boundary control, measured: family count 2 after one evaluation). Gate behaviour is unchanged by this task; the coordinator's hosted proof of 'adds one trial' will read 2 for a screened card unless the expectation is changed",
+    "queue_status_readers": {
+      "services/research/alpha_replication/replication_controller.py": "queue metrics: queue_rejected and queue_deferred added; pending/claimed/dlq unchanged",
+      "services/research/alpha_replication/queue.py get_metrics/list_pending/claim": "rejected is terminal: never pending, never claimed",
+      "services/research/main.py /alpha-replication/entries": "passes status through as queue_status; rejection_reason and deferred_reason added",
+      "services/persona/pool_autonomy_cycle.py:877": "requires queue_status == completed: rejected is not eligible (correct)",
+      "services/control-plane/bff/agora/servant/institutional_knowledge.py": "rejected is in _REJECTED_OR_LUCK_TOKENS: shown as not validated",
+      "services/control-plane/bff/console_gap/alpha_factory.py": "only completed is special-cased; rejected displays as its own status",
+      "services/research/candidate_registration.py": "writes completed for template passes; never reads rejected"
+    },
+    "experiment_run_failed_readers": {
+      "experiment_orchestrator/authority.py:269 and main.py:4138": "terminal-status read-back accepts completed or failed: unchanged",
+      "revalidation_worker.run_once": "failed + terminal_verdict -> mark_rejected; failed without it -> RevalidationAttemptError retry as before",
+      "alpha_replication_controller._register_card_passes": "only completed runs",
+      "bff agora research service status map": "failed shown as 'Run failed' with the gate summary as failure_reason: unchanged",
+      "experiment_orchestrator/parallel_dispatch.py": "its own runs, not alpha replication: unchanged"
+    }
+  },
+  "bounded_work": {
+    "per_tick": "max_card_evaluations_per_tick=1 (claim_next_pending excludes source_kind card afterwards; cards wait pending without a claim or attempt); at most one new admission per tick and none while a card entry is pending or claimed (_admit_card_specs)",
+    "lease": "card claim lease 1800 s (CARD_EVALUATION_LEASE_SECONDS) renewed before the evaluation; measured slowest evaluation 81 s including the screen control run",
+    "health": "controller state is re-saved every 60 s by a heartbeat thread inside the evaluation (and the admission readiness load), for at most 1200 s (CARD_EVALUATION_MAX_SECONDS); past that a hung evaluation stops refreshing and the 240 s file-mtime healthcheck fails. Loop-control lease grows by the same bound when the card path is wired",
+    "memory": "revalidation_worker.memory_refusal reuses template_demand_search.process_rss_bytes / container_memory_limit_bytes and its 448 MiB increment and 90% rule; unreadable also refuses; reason market_evaluation_over_memory:<rss>+<increment>:<limit>",
+    "weekly_template_evaluation": "process-wide MARKET_EVALUATION_LOCK (revalidation_worker.py): replication_controller.start_template_evaluation wraps the scheduler's _run_batch in it (same thread and ALPHA_TEMPLATE_EVAL_ENABLED switch as schedule.start_background; alpha_templates/schedule.py is unchanged); a card never waits for it and defers with template_evaluation_batch_running; a batch waits for a running card evaluation",
+    "measurement": {
+      "setup": "synthetic store 60 symbols x 530 weekday sessions (the 730-calendar-day floor needs 530, 505 sessions span 707 days and are refused by the policy), real screened card artifact from the card compile test, real vectorbt protocol and real ReplicationGate, pool attestation stubbed as in the card gate tests",
+      "baseline_rss_mib": 183,
+      "peak_rss_mib": 621,
+      "increment_mib": 438,
+      "total_seconds": 80.6,
+      "dataset_load_seconds": 2.4,
+      "protocol_seconds_each": 33.0,
+      "dataset_records": 31800,
+      "script": "scratchpad measure.py (not committed)",
+      "verdict_768mb": "Enough for one card evaluation alone: peak 621 MiB is 81% of 768 MiB, and the memory check passes while the worker's baseline RSS is under about 243 MiB (measured 183). Margin to the hard limit is 147 MiB, so it relies on the lock keeping the weekly batch and a card evaluation apart; if baseline RSS grows past ~243 MiB cards defer with the named reason instead of being OOM-killed. The limit was not changed."
+    },
+    "insufficient_history_counts": "card_evaluations is incremented before the insufficient_history continue, so such a card counts toward the 1-per-tick bound"
+  },
+  "storage": {
+    "file": "card_backtest_evaluations.json",
+    "kept": "only the evaluation of a run that passed (written after the gate verdict) until register_card_pass succeeds; a rejected card writes nothing",
+    "one_evaluation": "3,818,158 bytes (3.64 MiB)",
+    "growth": "no steady growth: a pass is registered by the same tick's _register_card_passes and then removed (discard_card_evaluation); registered run ids are remembered in card_registered_runs.json (a few bytes each) so they are not registered again. Theoretical 1 evaluation per 60 s tick would be 5.1 GB/day if nothing were cleaned; with cleanup at most 1 evaluation, and a hard cap",
+    "cap": "MAX_PENDING_CARD_EVALUATIONS = 10 (about 36 MiB); the oldest unregistered evaluation is dropped beyond it (its registration then reports card_backtest_evaluation_missing every tick)",
+    "other_per_evaluation": "queue entry about 3.4 KB with gate_result; BacktestRunStore keeps a digest"
+  },
+  "validation": {
+    "command": "PYTHONPATH=<pytest-xdist target> python -m pytest -q -p no:cacheprovider -W ignore::DeprecationWarning -n 12 --dist=loadfile services/research (branch-ci.yml uses -n 4 --dist=loadfile services/research)",
+    "head_sha": "da00a3b944a9caa00cfb83d7c6f1c122400a8fa3",
+    "result": "3 failed, 1531 passed, 117 skipped, 12 warnings, 10 subtests passed, 555 s",
+    "failure": "(1) test_persona_cycle_demand_integration.py::test_risk_oppose_becomes_operator_decision_and_never_admits: fails identically on clean origin/dev 81af54f28 (POOL-TRIAL-ADMISSION-OPERATOR-DECISION-READBACK-20261210), unrelated. (2,3) services/research/mlflow/test_security_boundary.py two tests: ModuleNotFoundError: No module named mlflow in this worker venv (environment, not code); they exercise no card path.",
+    "earlier_runs": "48f2c3f99 (before the dev merge): 1533 passed, 117 skipped, exit 0, 537 s. A -n 10 run hit the 590 s tool timeout and is not counted.",
+    "new_tests": "services/research/tests/test_card_gate_evaluation_ready.py (26)"
+  },
+  "residuals": [
+    "screened card evaluation counts 2 gate trials (see final_verdict.trials)",
+    "readiness loads the 60-symbol dataset once more at admission (about 2.4 s)",
+    "an unregistered passed evaluation beyond the cap of 10 is lost",
+    "start_template_evaluation repeats the five lines of schedule.start_background (thread start and the enable switch) because schedule.py is outside this task's artifact contract"
+  ],
+  "hosted_proof": "coordinator, after the switch is turned on"
+}

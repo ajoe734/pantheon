@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# acceptance-owner: PAPER-POOL-DRAWDOWN-LADDER-20261205
+# acceptance-compose-service: paper-signal-producer
+"""Read-only: every trading persona paper pool has a drawdown ladder and a snapshot that reflects it.
+
+SD_PAPER_RISK_MANAGEMENT_2026-11-24 section 3.2, operator decision 2026-11-24 (warn <= 5% halved,
+risk_off <= 10% reduce_only; fractions of peak equity). Runs inside the container with its own service
+credentials and no arguments. GET only: the capital pool risk-policy resolution and the telemetry runtime summaries.
+
+For each trading persona pool (paper, capital pool id ``pool-persona-paper-*``, not retired):
+  - the bound policy has drawdown_actions with 0 < warn <= 0.05 and warn < risk_off <= 0.10;
+  - the newest pool_risk_snapshots row has drawdown_limit == risk_off, a known drawdown_pct and a
+    ladder_state consistent with it (>= risk_off -> reduce_only; >= warn -> not normal).
+
+A pool whose policy resolution is not resolved cannot open or increase risk, so it is not judged: it is
+listed under ``unresolved`` as policy_unresolved:<reason_code> and counts as neither passed nor failed.
+Exit 0 at least one resolved pool judged and all pass, 1 any resolved pool fails, 77 inputs unavailable
+(no URL/credential, owner reads unreachable or empty, or no pool resolved).
+Prints per-pool status codes only: never a payload, token, credential or path.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Mapping, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+WARN_BOUND = 0.05
+RISK_OFF_BOUND = 0.10
+POOL_PREFIX = "pool-persona-paper-"
+LADDER_STATES = ("normal", "halved", "reduce_only")
+MAX_BYTES = 16 * 1024 * 1024
+EPS = 1e-9
+
+
+class InputsUnavailable(Exception):
+    pass
+
+
+def _num(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value == value and abs(value) != float("inf") else None
+
+
+def policy_failure(policy: Any) -> Optional[str]:
+    actions = policy.get("drawdown_actions") if isinstance(policy, Mapping) else None
+    if not isinstance(actions, Mapping):
+        return "policy_has_no_drawdown_actions"
+    warn, risk_off = _num(actions.get("warn")), _num(actions.get("risk_off"))
+    if warn is None or risk_off is None:
+        return "policy_drawdown_actions_incomplete"
+    if not 0.0 < warn < risk_off:
+        return "policy_warn_not_below_risk_off"
+    if warn > WARN_BOUND + EPS:
+        return "policy_warn_above_operator_bound"
+    if risk_off > RISK_OFF_BOUND + EPS:
+        return "policy_risk_off_above_operator_bound"
+    return None
+
+
+def snapshot_failure(policy: Mapping[str, Any], rows: Any) -> Optional[str]:
+    valid = [r for r in rows or [] if isinstance(r, Mapping) and r.get("as_of")]
+    if not valid:
+        return "no_snapshot_row"
+    row = max(valid, key=lambda r: str(r["as_of"]))
+    actions = policy["drawdown_actions"]
+    limit = _num(row.get("drawdown_limit"))
+    if limit is None or abs(limit - float(actions["risk_off"])) > EPS:
+        return "snapshot_drawdown_limit_not_policy_risk_off"
+    dd = _num(row.get("drawdown_pct"))
+    state = row.get("ladder_state")
+    if state not in LADDER_STATES or dd is None:
+        return "snapshot_ladder_state_or_drawdown_unknown"
+    if dd >= float(actions["risk_off"]) - EPS and state != "reduce_only":
+        return "snapshot_ladder_state_inconsistent_with_drawdown"
+    if dd >= float(actions["warn"]) - EPS and state == "normal":
+        return "snapshot_ladder_state_inconsistent_with_drawdown"
+    return None
+
+
+def judge(pools: Mapping[str, tuple[Any, Any]]) -> dict[str, Optional[str]]:
+    """{pool_id: failure code or None}; ``pools`` maps pool -> (bound policy, served snapshot rows)."""
+    out: dict[str, Optional[str]] = {}
+    for pool_id, (policy, rows) in sorted(pools.items()):
+        out[pool_id] = policy_failure(policy) or snapshot_failure(policy, rows)
+    return out
+
+
+def trading_pool_summaries(summaries: Any) -> dict[str, Mapping[str, Any]]:
+    pools: dict[str, Mapping[str, Any]] = {}
+    for summary in summaries or []:
+        if not isinstance(summary, Mapping):
+            continue
+        pool_id = str(summary.get("capital_pool_id") or "")
+        if (not pool_id.startswith(POOL_PREFIX) or str(summary.get("deployment_stage") or "").lower() != "paper"
+                or summary.get("retired_at") or str(summary.get("state") or "").lower() == "retired"):
+            continue
+        previous = pools.get(pool_id)
+        if previous is None or len(summary.get("pool_risk_snapshots") or []) > len(previous.get("pool_risk_snapshots") or []):
+            pools[pool_id] = summary
+    return pools
+
+
+def owner_reads() -> tuple[Callable[[str], Any], Callable[[str], Any]]:
+    from services.service_token_file import configured_service_token
+
+    telemetry = os.environ.get("PANTHEON_TELEMETRY_API_URL", "").rstrip("/")
+    capital = os.environ.get("PANTHEON_CAPITAL_API_URL", "").rstrip("/")
+    tel_token = configured_service_token("PANTHEON_TELEMETRY_SERVICE_TOKEN")
+    cap_token = (configured_service_token("RUNTIME_MANAGER_CAPITAL_SERVICE_TOKEN")
+                 or configured_service_token("DEPLOYMENT_CAPITAL_SERVICE_TOKEN"))
+    if not (telemetry and capital and tel_token and cap_token):
+        raise InputsUnavailable("owner_inputs_not_configured")
+    tenant = os.environ.get("PANTHEON_TENANT_ID", "default")
+
+    def get(url: str, token: str) -> Any:
+        request = urllib.request.Request(url, method="GET", headers={
+            "Accept": "application/json", "Authorization": "Bearer " + token, "X-Tenant-Id": tenant})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            raise ValueError("response_size_exceeded")
+        return json.loads(raw)
+
+    return (lambda path: get(telemetry + path, tel_token),
+            lambda pool: get(capital + "/api/capital-pools/" + urllib.parse.quote(pool, safe="")
+                             + "/risk-policy?stage=paper", cap_token))
+
+
+def unresolved_code(resolution: Any) -> str:
+    """``policy_unresolved:<reason_code>``: the reason code only, never reason text or payload."""
+    raw = resolution.get("reason_code") if isinstance(resolution, Mapping) else None
+    code = raw if isinstance(raw, str) and 0 < len(raw) <= 80 and all(
+        c.islower() or c.isdigit() or c == "_" for c in raw) else "unknown"
+    return "policy_unresolved:" + code
+
+
+def run(read_telemetry: Callable[[str], Any], read_policy: Callable[[str], Any]) -> tuple[int, dict[str, Any]]:
+    try:
+        listed = read_telemetry("/api/telemetry/runtime-summaries")
+        summaries = listed.get("summaries") if isinstance(listed, Mapping) else None
+        pools = trading_pool_summaries(summaries)
+        if not pools:
+            return 77, {"status": "unverifiable", "code": "no_trading_persona_pool_summaries"}
+        inputs: dict[str, tuple[Any, Any]] = {}
+        unresolved: dict[str, str] = {}
+        for pool_id, summary in pools.items():
+            resolution = read_policy(pool_id)
+            if not (isinstance(resolution, Mapping) and resolution.get("resolved")):
+                unresolved[pool_id] = unresolved_code(resolution)
+                continue
+            inputs[pool_id] = (resolution.get("policy"), summary.get("pool_risk_snapshots"))
+    except Exception:  # noqa: BLE001 - never print remote text, credentials or paths
+        return 77, {"status": "unverifiable", "code": "owner_reads_unavailable"}
+    if not inputs:
+        return 77, {"status": "unverifiable", "code": "no_resolved_trading_pool", "pools": 0,
+                    "failed": {}, "unresolved": dict(sorted(unresolved.items()))}
+    verdicts = judge(inputs)
+    failed = {pool: code for pool, code in verdicts.items() if code}
+    report = {"status": "failed" if failed else "passed", "pools": len(verdicts),
+              "failed": failed, "unresolved": dict(sorted(unresolved.items()))}
+    return (1 if failed else 0), report
+
+
+def main() -> int:
+    try:
+        read_telemetry, read_policy = owner_reads()
+    except InputsUnavailable as exc:
+        print(json.dumps({"status": "unverifiable", "code": str(exc)}))
+        return 77
+    except Exception:  # noqa: BLE001
+        print(json.dumps({"status": "unverifiable", "code": "owner_inputs_not_configured"}))
+        return 77
+    code, report = run(read_telemetry, read_policy)
+    print(json.dumps(report, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

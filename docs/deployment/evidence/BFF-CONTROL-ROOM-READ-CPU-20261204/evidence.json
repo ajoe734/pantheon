@@ -1,0 +1,349 @@
+{
+  "task_id": "BFF-CONTROL-ROOM-READ-CPU-20261204",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register_class": "RC3 WP3.4 cockpit",
+  "source_status": "prepared for independent review; not merged",
+  "delivery_state": null,
+  "hosted_status": "pending chain owner acceptance after deployment with sibling task",
+  "vm_or_ssh_accessed": false,
+  "operator_keys_read": false,
+  "scope": "BFF internal CAND-2/CAND-3 only; CAND-4 belongs to BFF-DATA-SOURCES-ONE-OWNER-READ-20261204. No frontend, response schema, owner service or deployment changes.",
+  "source_baseline": "850424663fbc5b18de741a10edd443a66367d9d9",
+  "acceptance_reconciliation": "Canonical next from chain owner 52a1dacf, 2026-12-04 22:51:48Z: training count may correct the oldest-50 miss, use status with limit=200 where supported, report partial at cap. Other route data stays equal; all differences explicitly recorded in paired rounds.",
+  "borrow_contract": {
+    "scope": "Only middleware-opted-in GET projections borrow nested owner JSON or provisioning records. Non-opted-in routes, commands, background and direct callers preserve historical detached deep-copy results. No global mutable copy contract is removed.",
+    "route_allowlist": [
+      "/bff/management/cockpit",
+      "/bff/management/portfolio-book",
+      "/bff/management/persona-league",
+      "/bff/management/persona-league/rankings",
+      "/bff/management/quarterly-ranking",
+      "/bff/management/quarterly-ranking/formula",
+      "/bff/management/persona-fleet",
+      "/bff/management/trading-pulse",
+      "/bff/management/trading-pulse/rankings",
+      "/bff/management/shell-summary"
+    ],
+    "copy_points": [
+      "persona_capital_runtime._deep_copy and DomainTelemetryPort._copy_json_value return a private outer dict/list for opted-in GET enrichment/sorting; nested values are borrowed. Mutating non-opted-in callers still get recursive copies.",
+      "list_for_directory returns a private list container but borrows records for opted-in GETs; _persona_record_for_provisioning and _persona_provisioning_metadata inspect record inputs and construct new projection metadata. Existing deepcopy of openclaw_agent remains at its enrichment point (personas/service.py).",
+      "No nested mutator was observed in any enabled route; a deliberate nested telemetry position mutation is caught by the same hash audit."
+    ],
+    "caller_inventory_method": "AST scan of every non-test BFF Python module for calls (including getattr) to all 16 pcr methods using _deep_copy, list_telemetry_summaries, and provisioning directory helpers. Delegating port/protocol methods are included. Dynamic directory getter is included explicitly. Inventory is conservative: names also include callers whose concrete port does not borrow.",
+    "pcr_copy_helper_callers": [
+      "PersonaFleetPort.list_personas:217",
+      "PersonaFleetPort.get_persona:257",
+      "CapitalPoolPort.list_capital_pools:334",
+      "CapitalPoolPort.get_capital_pool:359",
+      "CapitalPoolPort.list_bindings:368",
+      "CapitalPoolPort.read_bindings_for_persona:413",
+      "DeploymentPlanPort.list_deployment_plans:477",
+      "RuntimePort.list_runtime_bindings:554",
+      "RankingProjectionPort.list_rankings:696",
+      "RankingProjectionPort.list_ranking_formulas:712",
+      "RankingProjectionPort.list_persona_league:725",
+      "RankingProjectionPort.list_rebalances:773",
+      "RankingProjectionPort.list_capital_allocations:802",
+      "RankingProjectionPort.list_containments:825",
+      "EvolutionProjectionPort.list_evolution_programs:936",
+      "EvolutionProjectionPort.get_evolution_qualification:954"
+    ],
+    "all_bff_call_sites": {
+      "reference": "raw_evidence, section borrow_contract.all_bff_call_sites; every caller and line preserved there",
+      "call_site_counts": {
+        "persona_capital_runtime": 235,
+        "telemetry": 14,
+        "provisioning": 4
+      }
+    },
+    "proof": "test_borrowed_sources_unchanged_after_six_reads_and_other_consumers: five cold six-read rounds, then every borrowing route plus standalone owner-health/home/human-inbox/alerts routes on the calibrated fixture. SHA-256 over each raw pcr/telemetry value and provisioning record unchanged after each round and route. >170 shared roots checked; nested deliberate mutation fails and undo passes. Other routes retain detached copies and cannot mutate these borrowed roots.",
+    "isolation_proof": "test_shared_collections_partition_caller_tenant_scope_and_never_retain_failures checks caller, tenant and source scope partition and two fresh failures, with no healthy empty fallback retained."
+  },
+  "snapshot_accounting": {
+    "implementation": "Existing conservative _snapshot_size retained-subtree accounting and provisioning per-scope/revision sizing are preserved, including oversized negative slots. No replacement with arbitrary charges, no graph walk on cache hits and no new sizing index.",
+    "tests": [
+      "test_snapshot_size_once_on_hits_and_real_caps: one size computation for six pool reads; real hosted telemetry rejected at a 4096-byte test cap; provisioning sized once on repeated revision and oversized negative scope sized once.",
+      "Existing test_persona_directory_ledger_reuse.py, test_cockpit_shared_read_deadline.py and test_cockpit_idle_and_routes_cpu.py retain oversized refusal, TTL/LRU, deadline, scalar copy isolation and full retained-subtree byte charging checks."
+    ]
+  },
+  "owner_reads": {
+    "page_load": "On each of five calibrated and five 5000-history rounds approvals 4->1, evolution 3->1, incidents 2->1, deployment plans 2->1.",
+    "sharing": "Existing ReadSnapshots outer key is sha256(authorization), selected tenant, and original source key including path/query/owner/store scope. shell-summary joins the allowlist; only approval_records/evo_records/incidents_list join reusable source keys. Deployment plans already shared by pcr_plans.",
+    "approval_filter": "For borrowed GETs, pending owner query is applied over shared unfiltered approval records using OWNER_PENDING_DECISION_STATES (proposed, under_review). Table covers all five governance DecisionState values plus aliases/terminal/missing. Both queue dataset_source probes retain the pending reader: opted-in cockpit/shell-summary resolves it through the shared unfiltered snapshot; standalone human-inbox keeps the original filtered owner read. Direct summary calls also get request_read_scope.",
+    "evolution_filter": "Only the existing DECIDABLE_EVOLUTION_QUERY_PATH is filtered over the shared unfiltered proposals; exact decision_state in reviewed, under_review, in_review. Other query paths and output projection logic unchanged.",
+    "jobs": "Worker/orchestrator/training/policy accept a single exact status: query running, in_progress and queued separately. Orchestrator and training receive limit=200. Exactly 200 returned rows in any one query marks that source partial (degraded jobs surface); 200 and 201 rows are both tested. Existing ingest bounded active query is unchanged.",
+    "job_history_proof": "Actual worker/orchestrator/policy row constructors from test_bff_jobs_newest_first; training admission row fields from training-session/main.py::queue_preview_job. HTTP servers implement exact status queries, training ascending requested_at and default/max limits. 5000 terminal + 3 active rows per source: old per-owner counts 3/3/0/3; new 3/3/3/3; exactly 12 active rows decoded, zero terminal rows. With the calibrated ingest row, full six-route paired shell counts are 10->13.",
+    "normalization": "Only snapshot_at, observed_time, last_known_at, last_confirmed_at, checked_at and computed_at timestamp strings are normalized. No status, surface, count or list fields are dropped. The only allowed count correction is recorded before comparison in each history pair."
+  },
+  "paired_measurement": {
+    "calibrated": {
+      "base": "850424663",
+      "terminal_rows_per_source": "calibrated original",
+      "medians": {
+        "before": 0.43646509900000163,
+        "after": 0.4018234140000013
+      },
+      "semantics": "six routes equal in every paired round except the listed training count correction; only six documented timestamp keys normalized",
+      "change_percent": -7.93687400879679,
+      "paired_round_count": 5,
+      "cpu_seconds_before": [
+        0.4253835949999985,
+        0.43646509900000163,
+        0.4403019759999989,
+        0.7810391270000004,
+        0.4214236399999981
+      ],
+      "cpu_seconds_after": [
+        0.386614905,
+        0.43049568299999985,
+        0.4018234140000013,
+        0.4231938979999992,
+        0.3963415470000007
+      ],
+      "all_after_shared_owner_calls_one_per_page": true,
+      "snapshot_charge_bytes_range": {
+        "before": [
+          7974740,
+          7974740
+        ],
+        "after": [
+          8646894,
+          8646894
+        ]
+      },
+      "directory_retained_bytes_range": {
+        "before": [
+          2112038,
+          2112038
+        ],
+        "after": [
+          2112038,
+          2112038
+        ]
+      },
+      "semantic_differences_each_round": []
+    },
+    "terminal_history_5000_per_source": {
+      "base": "850424663",
+      "terminal_rows_per_source": 5000,
+      "medians": {
+        "before": 1.0292927670000032,
+        "after": 0.4179043879999984
+      },
+      "semantics": "six routes equal in every paired round except the listed training count correction; only six documented timestamp keys normalized",
+      "change_percent": -59.398880338192726,
+      "paired_round_count": 5,
+      "cpu_seconds_before": [
+        1.0300882879999993,
+        0.6282269049999996,
+        1.0858800379999993,
+        1.0292927670000032,
+        0.6444894369999996
+      ],
+      "cpu_seconds_after": [
+        0.4207629970000004,
+        0.42611374999999824,
+        0.4179043879999984,
+        0.39885583700000093,
+        0.401452062999999
+      ],
+      "all_after_shared_owner_calls_one_per_page": true,
+      "snapshot_charge_bytes_range": {
+        "before": [
+          7974740,
+          7974740
+        ],
+        "after": [
+          8646894,
+          8646894
+        ]
+      },
+      "directory_retained_bytes_range": {
+        "before": [
+          2112038,
+          2112038
+        ],
+        "after": [
+          2112038,
+          2112038
+        ]
+      },
+      "semantic_differences_each_round": [
+        {
+          "route": "/bff/management/shell-summary",
+          "path": "data.counts.running_jobs",
+          "before": 10,
+          "after": 13,
+          "cause": "training owner oldest-50 default hid three active jobs"
+        }
+      ]
+    }
+  },
+  "measurement_limits": "Opt-in process CPU minus loopback owner-server thread CPU; each comparison restores exact pre-task function ASTs from git baseline, including the composed singleton pending reader captured at composition. Both sides use identical real-status/limit fixture owners and production budgets. Five interleaved pairs per scenario. No CPU/wall-clock threshold is added. Calibrated fixture is not a hosted performance claim and CAND-4 is not applied.",
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "new_cache_pools": 0,
+    "cadence": "On-demand GET only; same six reads per page load, no timer. Jobs use 3 exact active status HTTP reads per each of four existing owner sources instead of one history read; no retained jobs snapshot added.",
+    "cockpit_pool": {
+      "key_cardinality": "Caller digest x tenant x existing source/query/store scope; 3 newly eligible source tags approvals/evolution/incidents and shell-summary access to existing plans. Original 128-entry and 128-inflight caps bound all combinations.",
+      "byte_cap": 67108864,
+      "ttl_seconds": 10,
+      "ttl_hard_ceiling_seconds": 30,
+      "growth_per_day": "0 persistent bytes; turnover only, resident memory <=64 MiB value+key charge plus bounded map/event metadata.",
+      "cleanup": "TTL from compute start, immediate expiry eligibility and prune on access, LRU byte/entry eviction, process exit. Failed/oversized reads not retained."
+    },
+    "directory_pool": {
+      "key_cardinality": "Tenant or all-tenant scope, generation stamp; maximum 8 slots.",
+      "entry_byte_cap": 33554432,
+      "total_byte_cap": 67108864,
+      "ttl": "No TTL; every call checks revision in REPEATABLE READ.",
+      "growth_per_day": "0 persistent bytes; at most 8 slots/64 MiB retained rows replaced by revision.",
+      "cleanup": "Revision replacement/LRU/process teardown; oversized slot stores stamp/None/size only, charged rows 0."
+    },
+    "measured_fixture": "snapshot_charges and directory_retained_bytes are recorded in every paired sample; they are conservative object-graph charges rather than RSS.",
+    "storage_manifest": "Already registered under BFF cockpit read snapshots (process memory) and PostgresPersonaProvisioningStore._directory_cache in docs/operations/storage-manifest.json. Existing pool identities, caps, TTL and eviction unchanged; no writer requiring a new manifest entry."
+  },
+  "validation": [
+    {
+      "command": "timeout 240s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/{test_shell_summary_jobs_read.py,test_persona_directory_ledger_reuse.py,test_cockpit_shared_read_deadline.py,test_cockpit_idle_and_routes_cpu.py,test_bff_test_architecture.py} --disable-warnings --maxfail=3",
+      "result": "79 passed, 4 skipped, exit 0 in 119.95s; skips are opt-in profiles."
+    },
+    {
+      "command": "timeout 180s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/{test_control_room_borrowed_reads.py,test_shell_summary_jobs_read.py,test_control_room_cpu_inventory.py,test_management_read_models_router.py,test_management_incident_owner_semantics.py,test_bff_jobs_newest_first.py} --disable-warnings --maxfail=2",
+      "result": "82 passed, 3 skipped, exit 0 in 75.08s; final expanded borrowed/real-training-history tests separately rerun below."
+    },
+    {
+      "command": "timeout 180s env CONTROL_ROOM_READ_CPU_OUTPUT=/tmp/BFF-CONTROL-ROOM-READ-CPU-20261204-paired.json /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_control_room_borrowed_reads.py services/control-plane/bff/tests/test_shell_summary_jobs_read.py --disable-warnings --maxfail=1",
+      "result": "32 passed, exit 0 in 61.35s. Includes both five-round actual baseline/after comparisons, full training row history, all governance state cases, mutation audit, isolation and limits."
+    }
+  ],
+  "changed_assertions": [
+    "test_control_room_cpu_inventory.py duplicate counts strengthened from 4/3/2/2 to 1/1/1/1 to reflect the implemented sharing; persona/source N+1 and all shape assertions retained. No test deleted.",
+    "Loopback job handlers now implement real exact status and training limit/sort behavior, instead of ignoring the query and always returning history. Existing shell job helper applies filters for static rows too; all original count/failure/timeout assertions retained.",
+    "Inventory adds one decoupled router suite and adjusts descriptive counts; importer ceiling stays zero."
+  ],
+  "residual_findings": [
+    {
+      "id": "training-preview-oldest-window",
+      "owner": "register coordinator f4c32790 / existing RC6 WP6.3 Jobs row",
+      "finding": "training-session list_preview_jobs sorts requested_at ascending, default limit 50/max200, no pagination. This task fixes shell-summary with active filters and marks capped results partial. Other callers, including the ordinary BFF jobs list, still miss newer rows. No owner service changed.",
+      "reproduction": "5000 terminal rows + 3 newer active rows: unfiltered default active count 0, filtered count 3."
+    },
+    {
+      "id": "legacy-orchestrator-unscoped-list",
+      "owner": "register coordinator f4c32790 / research-jobs domain",
+      "finding": "Code-reading residual: research/main.py::list_runs returns list(matches) without tenant filtering when no limit/cursor is sent; the existing bounded limit form explicitly filters authenticated tenant. Shell active reads now use that bounded form as instructed. Ordinary BFF jobs-list unfiltered calls remain outside this task. No cross-tenant hosted observation or owner change is claimed.",
+      "source": "services/research/main.py:4097-4130"
+    }
+  ],
+  "hosted_acceptance": {
+    "owner": "chain owner 52a1dacf after this and BFF-DATA-SOURCES-ONE-OWNER-READ-20261204 deploy",
+    "pending": true,
+    "reference_cpu_seconds": 3.14,
+    "requirements": "Ten concurrent six-GET rounds with host load recorded; all 200, no failed owner surface ok/zero, median summed BFF CPU beside 3.14s baseline, >=9/10 cockpit rounds without read_timeout when one-minute load <=10.",
+    "read_only_probe": "Existing executable services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py hosted_acceptance, selecting CONTROL_ROOM_SIX_HOSTED_ROUTES; no hosted access attempted by this worker."
+  },
+  "raw_evidence": {
+    "purpose": "Immutable full caller inventory and both five-round paired samples, including per-source calls, retained charges and semantic differences. Summary values below derive from this exact blob.",
+    "commit": "52680f05ed56de7738bf8bd19c18eb644a6052f1",
+    "path": "docs/deployment/evidence/BFF-CONTROL-ROOM-READ-CPU-20261204/evidence.json",
+    "url": "https://github.com/ajoe734/pantheon/blob/52680f05ed56de7738bf8bd19c18eb644a6052f1/docs/deployment/evidence/BFF-CONTROL-ROOM-READ-CPU-20261204/evidence.json",
+    "git_blob": "2ffb3e6064a79dba5031f94535e06a99267d0535",
+    "bytes": 147895,
+    "sha256": "2b404ea6754c1c790efc38cbad1cf09b5f00758c70138dd05dffe15c6a71bf3f",
+    "recovery": "git show 52680f05ed56de7738bf8bd19c18eb644a6052f1:docs/deployment/evidence/BFF-CONTROL-ROOM-READ-CPU-20261204/evidence.json",
+    "sections": [
+      "borrow_contract.all_bff_call_sites",
+      "paired_measurement.calibrated.rounds",
+      "paired_measurement.terminal_history_5000_per_source.rounds"
+    ]
+  },
+  "evidence_revision": {
+    "reason": "PR #8467 required Runtime mirror guard failed solely because evidence.json added 3843 lines against the existing 400-line cap. Replace bulky inventory/raw rounds with digest-bound references; preserve implementation, tests and functional conclusions.",
+    "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/47447863357/job/145441806785",
+    "failed_base": "eecbb65d7bb004515fbb324302d1ed9c3494c12e",
+    "failed_synthetic_merge": "160ac48a6167b1a4f8a031875c22a3f7ffc92acf",
+    "production_net_lines": 54,
+    "verification": {
+      "summary_integrity": "Original Git blob, SHA256 and byte count verified locally; GitHub contents API confirms immutable commit/path resolves to that blob and size. Original CPU arrays/medians and semantic differences checked against raw blob. Since original head 52680f05 the only product difference restores the pre-task pending-reader dataset-source selection in ooda_management.py; no test assertions changed.",
+      "command": "timeout 240s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/{test_control_room_borrowed_reads.py,test_shell_summary_jobs_read.py,test_control_room_cpu_inventory.py,test_management_read_models_router.py,test_management_incident_owner_semantics.py,test_bff_jobs_newest_first.py,test_persona_directory_ledger_reuse.py,test_cockpit_shared_read_deadline.py,test_cockpit_idle_and_routes_cpu.py,test_bff_test_architecture.py} --disable-warnings --maxfail=3",
+      "result": "154 passed, 7 skipped, 3 warnings; exit 0 in 170.29s. Skips are existing opt-in profiles; immutable paired CPU samples retained rather than remeasured for this evidence-only revision.",
+      "diff_budget": "Existing scripts/git/diff_budget.py passes against original failed base eecbb65d7 and dev 47ced2e63. Restoring pre-task queue source selection leaves production +64/-10 net +54, tests +427/-10 net +417. Evidence remains below unchanged 400 added-line cap.",
+      "ci": "Full PR CI must run on the new pushed head before independent re-review; exact run/check results are recorded in the canonical handoff. Canonical review gate remains subject to Antigravity approval."
+    },
+    "ci_regression": {
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/47451419204/job/145454096464",
+      "head": "8b10a323ac523137ce927c810632ce601b0c64bb",
+      "result": "Test sweep shard 0 failed two existing human-inbox suites (four failed tests); all four service groups, shard 1 and Persona Owner Contract passed. Runtime mirror guard passed. Full CI is not reported passed.",
+      "cause": "approval_decisions_dataset_source had unnecessarily changed approval_queue_items from pending to unfiltered reader, adding one unbounded owner GET to standalone human-inbox. Restored original two-dataset pending-reader condition; pending_approval_records already uses shared unfiltered snapshots for opted-in routes, so sharing needs no dataset-source change.",
+      "reproduced": "timeout 120s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py --disable-warnings --maxfail=4; 4 failed, 5 passed, exit 1 in 8.52s.",
+      "verification": "timeout 150s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/{test_human_inbox_governance_latency.py,test_human_inbox_owner_filtered_reads.py,test_control_room_borrowed_reads.py,test_shell_summary_jobs_read.py} --disable-warnings --maxfail=2; 39 passed, 2 opt-in skips, exit 0 in 50.66s. Existing test files and assertions unchanged."
+    },
+    "paired_recheck": {
+      "command": "timeout 150s env CONTROL_ROOM_READ_CPU_OUTPUT=/tmp/BFF-CONTROL-ROOM-READ-CPU-20261204-inbox-fix-paired.json /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_control_room_borrowed_reads.py::test_opt_in_paired_before_after --disable-warnings --maxfail=1",
+      "result": "2 passed, exit 0 in 24.62s; two scenarios, five before/after pairs each; original timestamps-only normalization retained.",
+      "code_anchor": "611a8d711",
+      "scenarios": {
+        "calibrated": {
+          "round_count": 5,
+          "medians": {
+            "before": 0.4819054170000005,
+            "after": 0.4739716469999973
+          },
+          "cpu_seconds_before": [
+            0.4606454299999997,
+            0.4986383539999992,
+            0.4819054170000005,
+            0.7660647190000003,
+            0.48066224200000063
+          ],
+          "cpu_seconds_after": [
+            0.493534585999999,
+            0.7331649380000006,
+            0.45735767999999977,
+            0.4489834309999996,
+            0.4739716469999973
+          ],
+          "semantic_differences_each_round": [],
+          "all_after_shared_owner_calls_one_per_page": true,
+          "local_raw_sha256": "7f3c5fc690816f2f74246af6ff4097f1abd3777bd339cd2f725ee3e333d4c8da"
+        },
+        "terminal_history_5000_per_source": {
+          "round_count": 5,
+          "medians": {
+            "before": 1.0657501020000004,
+            "after": 0.45528952899999986
+          },
+          "cpu_seconds_before": [
+            1.0993490569999997,
+            1.103277222000001,
+            0.6719797649999986,
+            1.0596224639999987,
+            1.0657501020000004
+          ],
+          "cpu_seconds_after": [
+            0.44064878200000257,
+            0.45528952899999986,
+            0.4472697229999986,
+            0.46672250100000023,
+            0.46457499099999877
+          ],
+          "semantic_differences_each_round": [
+            {
+              "route": "/bff/management/shell-summary",
+              "path": "data.counts.running_jobs",
+              "before": 10,
+              "after": 13,
+              "cause": "training owner oldest-50 default hid three active jobs"
+            }
+          ],
+          "all_after_shared_owner_calls_one_per_page": true,
+          "local_raw_sha256": "1749eb6efc9fb3b8c5646a13ef543de65a4490678e0444d3b04dd4549d8cd2d5"
+        }
+      }
+    }
+  }
+}

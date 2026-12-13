@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+# acceptance-owner: PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202
+# acceptance-compose-service: paper-fleet-reconciler
+"""Read-only hosted acceptance probe for paper corporate-action quantity adjustments.
+
+Strictly read-only: performs only GET reads against runtime-manager/telemetry,
+read-only file reads of account ledgers, and SQLite mode=ro reads of the
+governed ``tw_corporate_action`` index. No ledger is instantiated with a
+``state_path``, and no writes occur.
+
+Exit codes:
+  77 - Read-only inputs unavailable, corporate-action store not yet ingested,
+       or no held/parked symbol of 青禾 / 衡岳 / 澄川 has had a corporate action
+       event yet.
+   0 - At least one held or parked symbol of 青禾 / 衡岳 / 澄川 had an official
+       corporate action event, and adjusted quantities, cash, applied event IDs,
+       parked conversions/halts, and telemetry replay all match official factors.
+   1 - Structural mismatch or accounting discrepancy detected.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import date, datetime, timedelta, timezone
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import urllib.request
+from urllib.parse import quote, urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+TARGET_PERSONAS = (
+    ("青禾", "persona-2448c7053e33ea48da47"),
+    ("衡岳", "persona-ee7112a829d38b9135ac"),
+    ("澄川", "persona-6507750312870d03a241"),
+)
+TARGET_PERSONA_IDS = frozenset(pid for _name, pid in TARGET_PERSONAS)
+MAX_INPUT_BYTES = 32 * 1024 * 1024
+
+
+def _owner_json(url: str, token: str, tenant: str) -> dict:
+    headers = {"Accept": "application/json", "X-Tenant-Id": tenant}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, method="GET", headers=headers)
+    with urllib.request.urlopen(request, timeout=35) as response:
+        raw = response.read(MAX_INPUT_BYTES + 1)
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("paper_corporate_action_probe_input_limit")
+    return json.loads(raw)
+
+
+def _read_json(path: str | Path) -> dict:
+    with Path(path).open("rb") as source:
+        raw = source.read(MAX_INPUT_BYTES + 1)
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("paper_corporate_action_probe_input_limit")
+    return json.loads(raw)
+
+
+def _binding_persona_id(binding: dict) -> str:
+    meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
+    return str(
+        binding.get("persona_id")
+        or meta.get("persona_id")
+        or binding.get("sponsor_persona_id")
+        or meta.get("sponsor_persona_id")
+        or ""
+    ).strip()
+
+
+def _owner_snapshot(
+    runtime_manager_url: str,
+    telemetry_url: str,
+    *,
+    signal_store_url: str | None = None,
+    now_dt: datetime | None = None,
+) -> dict:
+    tenant = os.getenv("PANTHEON_TENANT_ID", "default")
+    catalog = _owner_json(
+        runtime_manager_url.rstrip("/") + "/api/runtime-bindings",
+        os.getenv("PANTHEON_RUNTIME_MANAGER_TOKEN", "").strip(),
+        tenant,
+    )["bindings"]
+    histories = {}
+    parked_decisions: dict[str, list[dict]] = {}
+    target_active = [
+        b
+        for b in catalog
+        if b.get("status") == "active"
+        and b.get("deployment_mode") == "paper"
+        and _binding_persona_id(b) in TARGET_PERSONA_IDS
+    ]
+    for binding in target_active:
+        runtime_id = str(binding.get("runtime_id") or "")
+        binding_id = str(binding.get("binding_id") or "")
+        if not runtime_id or not binding_id:
+            continue
+        histories[runtime_id] = _owner_json(
+            telemetry_url.rstrip("/")
+            + "/api/telemetry/paper-accounts/"
+            + quote(runtime_id, safe="")
+            + "/history?"
+            + urlencode({"binding_id": binding_id}),
+            os.getenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", "").strip(),
+            tenant,
+        )
+        if signal_store_url:
+            parked_decisions[binding_id] = _read_parked_records(
+                signal_store_url, binding_id, now_dt or datetime.now(timezone.utc)
+            )
+    return {
+        "bindings": catalog,
+        "histories": histories,
+        "parked_decisions": parked_decisions,
+    }
+
+
+def _read_parked_records(signal_store_url: str, binding_id: str, now_dt: datetime) -> list[dict]:
+    from services.execution.lean_runtime.instrument_candidates import TAIPEI_TZ
+    from services.execution.lean_runtime.intraday_settlement import (
+        PENDING_DISCOVERY_DAYS,
+        PENDING_RECORD_SUFFIX,
+        SETTLEMENT_RECORD_SUFFIX,
+        index_slot_id,
+    )
+    from services.execution.lean_runtime.pending_signal_store import (
+        RedisPendingSignalStore,
+        binding_queue_key,
+    )
+
+    store = RedisPendingSignalStore(signal_store_url, queue_key=binding_queue_key(binding_id))
+    today = now_dt.astimezone(TAIPEI_TZ).date()
+    records = []
+    seen = set()
+    for back in range(PENDING_DISCOVERY_DAYS):
+        day = (today - timedelta(days=back)).isoformat()
+        slot = 0
+        while slot < 200:
+            entry = store.get_decision_record(index_slot_id(binding_id, day, slot))
+            if entry is None:
+                break
+            slot += 1
+            did = str(entry.get("decision_id") or "")
+            if not did or did in seen:
+                continue
+            seen.add(did)
+            pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
+            if isinstance(pending, dict):
+                settled = store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX)
+                records.append({"decision_id": did, "pending": pending, "settled": settled})
+    return records
+
+
+def audit(
+    snapshot: dict,
+    state_root: str | Path,
+    corporate_action_root: str | Path,
+    *,
+    as_of_session: str | None = None,
+) -> tuple[int, dict]:
+    from services.execution.lean_runtime.paper_runtime import (
+        ADJUSTABLE_CORPORATE_ACTION_KINDS,
+        PaperExecutionAlgorithm,
+        compute_corporate_action_quantity,
+        paper_account_identity,
+        paper_account_state_filename,
+        symbol_matches_corporate_action,
+        taiwan_corporate_action_symbol,
+        validate_corporate_action_row,
+        verified_paper_account_lineage,
+    )
+    from services.source_ingestion.corporate_action_reader import (
+        CorporateActionUnavailable,
+        MAX_SPAN_DAYS,
+        read_corporate_actions,
+    )
+
+    catalog = snapshot.get("bindings") or []
+    histories = snapshot.get("histories") or {}
+    parked_by_binding = snapshot.get("parked_decisions") or {}
+
+    active_targets = []
+    for persona_name, persona_id in TARGET_PERSONAS:
+        matches = [
+            b
+            for b in catalog
+            if b.get("status") == "active"
+            and b.get("deployment_mode") == "paper"
+            and _binding_persona_id(b) == persona_id
+        ]
+        if len(matches) > 1:
+            return 1, {
+                "status": "failed",
+                "code": "paper_corporate_action_probe_active_binding_ambiguous",
+                "persona_id": persona_id,
+            }
+        if len(matches) == 1:
+            active_targets.append((persona_name, persona_id, matches[0]))
+
+    if not active_targets:
+        return 77, {
+            "status": "pending",
+            "code": "no_target_persona_active_paper_binding",
+            "personas_checked": [pid for _n, pid in TARGET_PERSONAS],
+        }
+
+    end_day = (
+        date.fromisoformat(as_of_session[:10])
+        if as_of_session
+        else (datetime.now(timezone.utc) + timedelta(hours=8)).date()
+    )
+
+    account_contexts = []
+    all_tw_symbols: set[str] = set()
+    earliest_day = end_day
+
+    for persona_name, persona_id, binding in active_targets:
+        runtime_id = str(binding["runtime_id"])
+        binding_id = str(binding["binding_id"])
+        identity = paper_account_identity(binding)
+        lineage = verified_paper_account_lineage(binding, catalog)
+        ids = [item["binding_id"] for item in lineage]
+        ledger_path = Path(state_root) / paper_account_state_filename(binding)
+        if not ledger_path.is_file():
+            return 1, {
+                "status": "failed",
+                "code": "paper_corporate_action_probe_ledger_missing",
+                "persona_id": persona_id,
+                "runtime_id": runtime_id,
+            }
+        ledger = _read_json(ledger_path)
+        if (
+            ledger.get("schema_version") != "paper_performance_ledger.v1"
+            or ledger.get("paper_account") != identity
+            or ledger.get("binding_lineage") != ids
+            or ledger.get("binding_id") != ids[-1]
+        ):
+            return 1, {
+                "status": "failed",
+                "code": "paper_corporate_action_probe_ledger_identity_mismatch",
+                "persona_id": persona_id,
+                "runtime_id": runtime_id,
+            }
+        history = histories.get(runtime_id)
+        if not isinstance(history, dict) or history.get("complete") is not True or not isinstance(history.get("events"), list):
+            return 1, {
+                "status": "failed",
+                "code": "paper_corporate_action_probe_history_incomplete",
+                "persona_id": persona_id,
+                "runtime_id": runtime_id,
+            }
+
+        account_symbols: set[str] = set()
+        account_dates: list[date] = []
+        for sym in (ledger.get("holdings") or {}):
+            mapped = taiwan_corporate_action_symbol(sym)
+            if mapped:
+                account_symbols.add(mapped)
+        for ev in history["events"]:
+            meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
+            mapped = taiwan_corporate_action_symbol(meta.get("symbol"))
+            if mapped:
+                account_symbols.add(mapped)
+            # Same trade-session rule as the ledger: a market fill belongs to
+            # the Taiwan date of its price, not of the (later) commit time.
+            session = PaperExecutionAlgorithm._fill_trade_session(
+                is_market=str(meta.get("order_type") or "market").lower() == "market",
+                price_as_of=meta.get("market_price_as_of"),
+                filled_at=ev.get("created_at"),
+            )
+            if session:
+                account_dates.append(date.fromisoformat(session))
+        parked_list = list(parked_by_binding.get(binding_id) or [])
+        for rec in parked_list:
+            pending = rec.get("pending") if isinstance(rec, dict) else None
+            if not isinstance(pending, dict):
+                continue
+            mapped = taiwan_corporate_action_symbol(pending.get("symbol"))
+            if mapped:
+                account_symbols.add(mapped)
+            plan = pending.get("plan") if isinstance(pending.get("plan"), dict) else {}
+            for key in ("decision_day", "target_day"):
+                raw_d = str(plan.get(key) or "")[:10]
+                if raw_d:
+                    try:
+                        account_dates.append(date.fromisoformat(raw_d))
+                    except ValueError:
+                        pass
+
+        all_tw_symbols.update(account_symbols)
+        if account_dates:
+            earliest_day = min(earliest_day, min(account_dates))
+        account_contexts.append(
+            {
+                "persona_name": persona_name,
+                "persona_id": persona_id,
+                "runtime_id": runtime_id,
+                "binding_id": binding_id,
+                "identity": identity,
+                "lineage_ids": ids,
+                "ledger": ledger,
+                "history": history,
+                "symbols": sorted(account_symbols),
+                "first_day": min(account_dates).isoformat() if account_dates else end_day.isoformat(),
+                "parked": parked_list,
+            }
+        )
+
+    if not all_tw_symbols:
+        return 77, {
+            "status": "pending",
+            "code": "no_held_or_parked_taiwan_symbol_yet",
+            "personas_checked": [c["persona_id"] for c in account_contexts],
+            "symbols_checked": [],
+        }
+
+    start_day = earliest_day
+    if (end_day - start_day).days > MAX_SPAN_DAYS:
+        start_day = end_day - timedelta(days=MAX_SPAN_DAYS)
+    if start_day > end_day:
+        start_day = end_day
+
+    try:
+        ca_result = read_corporate_actions(
+            corporate_action_root,
+            sorted(all_tw_symbols),
+            start_day.isoformat(),
+            end_day.isoformat(),
+        )
+    except CorporateActionUnavailable:
+        return 77, {
+            "status": "pending",
+            "code": "corporate_action_store_unavailable",
+            "personas_checked": [c["persona_id"] for c in account_contexts],
+            "symbols_checked": sorted(all_tw_symbols),
+        }
+
+    all_actions = [
+        row
+        for row in (ca_result.get("actions") or [])
+        if isinstance(row, dict)
+        and row.get("action_type") in ADJUSTABLE_CORPORATE_ACTION_KINDS
+        and row.get("adjustment_eligible") is not False
+    ]
+    all_halts = list(ca_result.get("halt_windows") or [])
+
+    verified_accounts = []
+    verified_parked = []
+    total_events_witnessed = 0
+
+    for ctx in account_contexts:
+        ledger = ctx["ledger"]
+        history = ctx["history"]
+        matching_actions = [
+            row
+            for row in all_actions
+            if any(symbol_matches_corporate_action(sym, row) for sym in ctx["symbols"])
+            and ctx["first_day"] <= str(row.get("effective_date") or "") <= end_day.isoformat()
+        ]
+        replay = PaperExecutionAlgorithm._replay_account_fills(
+            ctx["identity"],
+            ctx["lineage_ids"],
+            history["events"],
+            history["initial_cash"],
+            pnl_snapshots=history.get("pnl_snapshots"),
+            corporate_actions=matching_actions,
+            as_of_session=end_day.isoformat(),
+        )
+        expected = replay.performance_ledger()
+        replayed_ca_ids = list(expected.get("applied_corporate_action_ids") or [])
+        if replayed_ca_ids:
+            total_events_witnessed += len(replayed_ca_ids)
+            actual_ca_ids = list(ledger.get("applied_corporate_action_ids") or [])
+            if set(actual_ca_ids) != set(replayed_ca_ids):
+                return 1, {
+                    "status": "failed",
+                    "code": "paper_corporate_action_applied_ids_mismatch",
+                    "persona_id": ctx["persona_id"],
+                    "runtime_id": ctx["runtime_id"],
+                    "expected_action_ids": replayed_ca_ids,
+                    "actual_action_ids": actual_ca_ids,
+                }
+            for field in ("cash", "initial_cash", "realized_pnl", "total_costs"):
+                actual = ledger.get(field)
+                if (
+                    isinstance(actual, bool)
+                    or not isinstance(actual, (int, float))
+                    or not math.isclose(actual, expected[field], rel_tol=1e-12, abs_tol=1e-8)
+                ):
+                    return 1, {
+                        "status": "failed",
+                        "code": f"paper_corporate_action_{field}_mismatch",
+                        "persona_id": ctx["persona_id"],
+                        "runtime_id": ctx["runtime_id"],
+                    }
+            expected_holdings = {item["symbol"]: float(item["quantity"]) for item in expected["positions"]}
+            actual_holdings = {k: float(v) for k, v in (ledger.get("holdings") or {}).items()}
+            if set(expected_holdings) != set(actual_holdings) or any(
+                not math.isclose(actual_holdings[sym], expected_holdings[sym], rel_tol=1e-12, abs_tol=1e-8)
+                for sym in expected_holdings
+            ):
+                return 1, {
+                    "status": "failed",
+                    "code": "paper_corporate_action_holdings_mismatch",
+                    "persona_id": ctx["persona_id"],
+                    "runtime_id": ctx["runtime_id"],
+                }
+            verified_accounts.append(
+                {
+                    "persona_id": ctx["persona_id"],
+                    "runtime_id": ctx["runtime_id"],
+                    "binding_id": ctx["binding_id"],
+                    "applied_corporate_action_ids": replayed_ca_ids,
+                    "status": "passed",
+                }
+            )
+
+        for rec in ctx["parked"]:
+            pending = rec.get("pending")
+            settled = rec.get("settled")
+            if not isinstance(pending, dict):
+                continue
+            sym = str(pending.get("symbol") or "")
+            plan = pending.get("plan") if isinstance(pending.get("plan"), dict) else {}
+            d_day = str(plan.get("decision_day") or "")[:10]
+            t_day = str(plan.get("target_day") or "")[:10]
+            if not sym or not d_day or not t_day:
+                continue
+            halt_hit = [
+                hw
+                for hw in all_halts
+                if symbol_matches_corporate_action(sym, hw)
+                and str(hw.get("halt_start") or "")[:10] <= t_day < str(hw.get("resume_date") or "")[:10]
+            ]
+            if halt_hit:
+                total_events_witnessed += 1
+                if (
+                    not isinstance(settled, dict)
+                    or settled.get("status") != "expired_no_price"
+                    or settled.get("reason") != "corporate_action_halt"
+                ):
+                    return 1, {
+                        "status": "failed",
+                        "code": "paper_corporate_action_halt_expiry_mismatch",
+                        "persona_id": ctx["persona_id"],
+                        "decision_id": rec.get("decision_id"),
+                    }
+                verified_parked.append(
+                    {
+                        "persona_id": ctx["persona_id"],
+                        "decision_id": rec.get("decision_id"),
+                        "outcome": "corporate_action_halt",
+                    }
+                )
+                continue
+            park_actions = [
+                row
+                for row in all_actions
+                if symbol_matches_corporate_action(sym, row)
+                and d_day < str(row.get("effective_date") or "")[:10] <= t_day
+            ]
+            if park_actions:
+                total_events_witnessed += len(park_actions)
+                orig_qty = float((pending.get("decision_out") or {}).get("quantity") or 0.0)
+                expected_qty = orig_qty
+                for act in sorted(park_actions, key=lambda r: (str(r["effective_date"]), str(r["action_id"]))):
+                    validated, _err = validate_corporate_action_row(act)
+                    if validated is None:
+                        continue
+                    _exact, expected_qty, _rem = compute_corporate_action_quantity(
+                        expected_qty,
+                        validated["quantity_factor"],
+                        numerator=validated.get("quantity_factor_numerator"),
+                        denominator=validated.get("quantity_factor_denominator"),
+                    )
+                if (
+                    not isinstance(settled, dict)
+                    or not math.isclose(float(settled.get("original_quantity", -1)), orig_qty, rel_tol=1e-12, abs_tol=1e-8)
+                    or not math.isclose(float(settled.get("converted_quantity", -1)), expected_qty, rel_tol=1e-12, abs_tol=1e-8)
+                ):
+                    return 1, {
+                        "status": "failed",
+                        "code": "paper_corporate_action_parked_conversion_mismatch",
+                        "persona_id": ctx["persona_id"],
+                        "decision_id": rec.get("decision_id"),
+                    }
+                verified_parked.append(
+                    {
+                        "persona_id": ctx["persona_id"],
+                        "decision_id": rec.get("decision_id"),
+                        "original_quantity": orig_qty,
+                        "converted_quantity": expected_qty,
+                        "outcome": "converted",
+                    }
+                )
+
+    if total_events_witnessed == 0:
+        return 77, {
+            "status": "pending",
+            "code": "no_held_or_parked_corporate_action_event_yet",
+            "personas_checked": [c["persona_id"] for c in account_contexts],
+            "symbols_checked": sorted(all_tw_symbols),
+        }
+
+    return 0, {
+        "status": "passed",
+        "scope": "paper_corporate_action_quantity",
+        "accounts": verified_accounts,
+        "parked_decisions": verified_parked,
+        "events_witnessed": total_events_witnessed,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    from services.execution.lean_runtime.paper_runtime import (
+        resolve_corporate_action_store_root,
+    )
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", help="Previously captured read-only owner export; no owner network reads")
+    parser.add_argument("--runtime-manager-url", default=os.getenv("PANTHEON_RUNTIME_MANAGER_URL"))
+    parser.add_argument("--telemetry-url", default=os.getenv("PANTHEON_TELEMETRY_URL"))
+    parser.add_argument("--signal-store-url", default=os.getenv("SIGNAL_STORE_URL"))
+    parser.add_argument("--state-root", default=os.getenv("PANTHEON_PERFORMANCE_STATE_ROOT"))
+    parser.add_argument(
+        "--corporate-action-root",
+        default=str(resolve_corporate_action_store_root()),
+    )
+    parser.add_argument("--as-of", default=None, help="Optional ISO date cutoff for read-only audit")
+    args = parser.parse_args(argv)
+
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if not raw_argv and (not args.state_root or not (args.runtime_manager_url and args.telemetry_url)):
+        print(json.dumps({"status": "unverifiable", "code": "paper_corporate_action_read_only_inputs_unavailable"}))
+        return 77
+    if not args.state_root:
+        parser.error("--state-root or PANTHEON_PERFORMANCE_STATE_ROOT is required")
+    if not args.snapshot and not (args.runtime_manager_url and args.telemetry_url):
+        parser.error("--snapshot or both --runtime-manager-url and --telemetry-url are required")
+    if args.snapshot and ("--runtime-manager-url" in raw_argv or "--telemetry-url" in raw_argv):
+        parser.error("choose one owner input mode")
+
+    try:
+        snapshot = (
+            _read_json(args.snapshot)
+            if args.snapshot
+            else _owner_snapshot(
+                args.runtime_manager_url,
+                args.telemetry_url,
+                signal_store_url=args.signal_store_url,
+            )
+        )
+        code, payload = audit(
+            snapshot,
+            args.state_root,
+            args.corporate_action_root,
+            as_of_session=args.as_of,
+        )
+    except (ValueError, KeyError, TypeError, OSError):
+        print(json.dumps({"status": "failed", "code": "paper_corporate_action_probe_audit_failed"}))
+        return 1
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

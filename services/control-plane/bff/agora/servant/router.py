@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, Literal, Mapping, Optional
 
@@ -61,8 +62,10 @@ _SERVANT_POLICY_REFS = [
 ]
 _PROHIBITED_AUTHORITY = ("runtime_binding", "broker_order", "capital_binding")
 _PROFILE_STATUSES = {"active", "suspended", "paper_only", "shadow_only", "retired"}
-_OPENCLAW_DEGRADED_CODE = "OPENCLAW_UPSTREAM_DEGRADED"
+_SERVANT_RUNTIME_STATUSES = {"created", "updated", "ready", "active", "degraded", "unknown"}
+_SERVANT_RUNTIME_DEGRADED_CODE = "SERVANT_RUNTIME_DEGRADED"
 _UNSET_SERVANT_OWNER = object()
+logger = logging.getLogger(__name__)
 # Mirrors services.agora.store.SERVANT_MESSAGE_MAX_CHARS (the owner enforces it); the request
 # rejects a longer message instead of letting the owner truncate what the trader wrote.
 _SERVANT_MESSAGE_MAX_CHARS = 4000
@@ -496,14 +499,30 @@ def _base_servant_metadata(
         }
     )
     if sync_result:
+        raw_status = str(sync_result.get("status") or "unknown").strip().lower()
+        safe_status = raw_status if raw_status in _SERVANT_RUNTIME_STATUSES else "unknown"
+        # Preserve minimal internal-only Persona Registry runtime telemetry for
+        # backend health/runtime-profile resolution while stripping vendor/model
+        # identifiers and keeping all internal fields off trader-facing responses.
         metadata["openclaw_agent"] = {
-            "status": str(sync_result.get("status") or "unknown"),
+            "status": safe_status,
             "agent_id": str(sync_result.get("agent_id") or ""),
-            "model_id": str(sync_result.get("model_id") or ""),
-            "model": str(sync_result.get("model") or ""),
             "workspace_ref": str(sync_result.get("workspace_ref") or ""),
             "last_synced_at": now,
         }
+        metadata["servant_runtime"] = {
+            "status": safe_status,
+            "last_synced_at": now,
+        }
+        logger.info(
+            "servant_runtime_synced tenant_id=%s user_id=%s status=%s agent_id=%s model_id=%s model=%s",
+            scope.tenant_id,
+            scope.user_id,
+            safe_status,
+            str(sync_result.get("agent_id") or ""),
+            str(sync_result.get("model_id") or ""),
+            str(sync_result.get("model") or ""),
+        )
     return metadata
 
 
@@ -676,6 +695,21 @@ def _persona_owner_call(
         ) from exc
 
 
+def _public_servant_runtime_summary(metadata: Mapping[str, Any]) -> Dict[str, Any]:
+    raw_runtime = metadata.get("servant_runtime")
+    if not isinstance(raw_runtime, Mapping):
+        raw_runtime = metadata.get("openclaw_agent")
+    if not isinstance(raw_runtime, Mapping) or not raw_runtime:
+        return {}
+    raw_status = str(raw_runtime.get("status") or "unknown").strip().lower()
+    safe_status = raw_status if raw_status in _SERVANT_RUNTIME_STATUSES else "unknown"
+    summary: Dict[str, Any] = {"status": safe_status}
+    last_synced_at = raw_runtime.get("last_synced_at")
+    if isinstance(last_synced_at, str) and last_synced_at.strip():
+        summary["last_synced_at"] = last_synced_at.strip()
+    return summary
+
+
 def _profile_from_persona(
     record: Mapping[str, Any],
     *,
@@ -690,7 +724,7 @@ def _profile_from_persona(
             "agora_user_id": scope.user_id,
             "persona_class": "agora_servant",
         },
-        "openclaw_agent": _json_clone(metadata.get("openclaw_agent") or {}),
+        "servant_runtime": _public_servant_runtime_summary(metadata),
         "policy_refs": list(metadata.get("policy_refs") or _SERVANT_POLICY_REFS),
         "starting_capital": _json_clone(
             metadata.get("starting_capital") or resolve_trader_paper_starting_capital()
@@ -817,7 +851,7 @@ def _scope_for_servant_session(
         _raise_scope_error(exc, bff_error)
 
 
-def _openclaw_error_code(exc: OpenClawOpsClientError) -> Any:
+def _servant_runtime_error_code(exc: OpenClawOpsClientError) -> Any:
     from services.control_plane.bff.models import ErrorCode
 
     if exc.status_code == 404:
@@ -831,7 +865,17 @@ def _openclaw_error_code(exc: OpenClawOpsClientError) -> Any:
     return ErrorCode.UPSTREAM_ERROR
 
 
-def _raise_openclaw_error(
+def _servant_runtime_safe_reason(status_code: int) -> str:
+    if status_code == 404:
+        return "Servant session was not found."
+    if status_code == 409:
+        return "Servant session request conflicted with current state."
+    if status_code in {400, 422}:
+        return "Servant session request could not be validated."
+    return "Servant runtime is temporarily unavailable; please try again shortly."
+
+
+def _raise_servant_runtime_error(
     exc: OpenClawOpsClientError,
     *,
     bff_error: Callable[..., HTTPException],
@@ -839,21 +883,28 @@ def _raise_openclaw_error(
     precondition_failed: str,
     audit: Optional[Mapping[str, Any]] = None,
 ) -> None:
+    status_code = exc.status_code if exc.status_code else 503
+    logger.warning(
+        "servant_runtime_error operation=%s status_code=%s source_error_code=%s detail=%s audit=%s",
+        precondition_failed,
+        status_code,
+        exc.error_code,
+        str(exc.message)[:300],
+        dict(audit) if audit is not None else {},
+    )
     details: Dict[str, Any] = {
-        "upstream": {
-            "code": _OPENCLAW_DEGRADED_CODE,
-            "source_error_code": exc.error_code,
-            "status_code": exc.status_code,
-            "message": exc.message,
+        "runtime": {
+            "code": _SERVANT_RUNTIME_DEGRADED_CODE,
+            "status_code": status_code,
         }
     }
     if audit is not None:
         details["audit"] = dict(audit)
     raise bff_error(
-        exc.status_code if exc.status_code else 503,
-        _openclaw_error_code(exc),
+        status_code,
+        _servant_runtime_error_code(exc),
         message,
-        exc.message,
+        _servant_runtime_safe_reason(status_code),
         precondition_failed=precondition_failed,
         details_extra=details,
     )
@@ -894,9 +945,17 @@ def _session_view(record: Mapping[str, Any], *, profile: ServantProfile) -> Dict
     session_id = _session_id_from_record(record)
     context_bundle = record.get("context_bundle") if isinstance(record.get("context_bundle"), dict) else {}
     state = str(record.get("state") or record.get("status") or "unknown")
+    raw_last_error = record.get("last_error")
+    if raw_last_error:
+        logger.warning(
+            "servant_session_runtime_error_present session_id=%s persona_id=%s state=%s last_error=%s",
+            session_id,
+            profile.persona_id,
+            state,
+            str(raw_last_error)[:300],
+        )
     return {
         "session_id": session_id,
-        "openclaw_session_id": record.get("upstream_session_id"),
         "servant_persona_id": profile.persona_id,
         "session_type": _session_type_from_record(record),
         "status": state,
@@ -912,11 +971,9 @@ def _session_view(record: Mapping[str, Any], *, profile: ServantProfile) -> Dict
             "terminate": f"/bff/agora/servant/sessions/{session_id}/terminate",
             "stream": f"/bff/agora/servant/sessions/{session_id}/stream",
         },
-        "openclaw_lifecycle": {
+        "session_lifecycle": {
             "state": state,
-            "agent_id": record.get("agent_id"),
-            "operator_id": record.get("operator_id"),
-            "last_error": record.get("last_error"),
+            "has_error": bool(raw_last_error),
         },
     }
 
@@ -1155,12 +1212,24 @@ def create_servant_router(
         except Exception as exc:  # noqa: BLE001
             from services.control_plane.bff.models import ErrorCode
 
+            logger.exception(
+                "servant_runtime_provisioning_failed persona_id=%s tenant_id=%s user_id=%s",
+                persona_id,
+                scope.tenant_id,
+                scope.user_id,
+            )
             raise bff_error(
                 503,
                 ErrorCode.DEPENDENCY_UNAVAILABLE,
-                "OpenClaw servant agent provisioning failed",
-                str(exc)[:300],
-                precondition_failed="openclaw_agent_sync",
+                "Servant provisioning is temporarily unavailable",
+                "Servant runtime provisioning did not complete; please try again shortly.",
+                precondition_failed="servant_runtime_sync",
+                details_extra={
+                    "runtime": {
+                        "code": _SERVANT_RUNTIME_DEGRADED_CODE,
+                        "status_code": 503,
+                    }
+                },
             ) from exc
 
         upsert_capability_snapshot = getattr(
@@ -1613,11 +1682,11 @@ def create_servant_router(
                 request_id=request_id,
                 trace_id=trace_id,
             )
-            _raise_openclaw_error(
+            _raise_servant_runtime_error(
                 exc,
                 bff_error=bff_error,
-                message="OpenClaw servant session creation failed",
-                precondition_failed="openclaw_session_create",
+                message="Servant session creation failed",
+                precondition_failed="servant_session_create",
                 audit=audit,
             )
         record = _session_record(raw)
@@ -1688,11 +1757,11 @@ def create_servant_router(
                 operator_id=scope.operator_id,
             )
         except OpenClawOpsClientError as exc:
-            _raise_openclaw_error(
+            _raise_servant_runtime_error(
                 exc,
                 bff_error=bff_error,
-                message="OpenClaw servant session lookup failed",
-                precondition_failed="openclaw_session_get",
+                message="Servant session lookup failed",
+                precondition_failed="servant_session_get",
                 audit=audit,
             )
         record = _session_record(raw)
@@ -1758,11 +1827,11 @@ def create_servant_router(
                 operator_id=scope.operator_id,
             )
         except OpenClawOpsClientError as exc:
-            _raise_openclaw_error(
+            _raise_servant_runtime_error(
                 exc,
                 bff_error=bff_error,
-                message="OpenClaw servant session lookup failed",
-                precondition_failed="openclaw_session_get",
+                message="Servant session lookup failed",
+                precondition_failed="servant_session_get",
                 audit=audit,
             )
         record = _session_record(raw)
@@ -1998,11 +2067,11 @@ def create_servant_router(
                 idempotency_key=str(idempotency_key),
             )
         except OpenClawOpsClientError as exc:
-            _raise_openclaw_error(
+            _raise_servant_runtime_error(
                 exc,
                 bff_error=bff_error,
-                message="OpenClaw servant session termination failed",
-                precondition_failed="openclaw_session_terminate",
+                message="Servant session termination failed",
+                precondition_failed="servant_session_terminate",
                 audit=audit,
             )
         record = _session_record(raw)
@@ -2066,11 +2135,11 @@ def create_servant_router(
                 operator_id=scope.operator_id,
             )
         except OpenClawOpsClientError as exc:
-            _raise_openclaw_error(
+            _raise_servant_runtime_error(
                 exc,
                 bff_error=bff_error,
-                message="OpenClaw servant session lookup failed",
-                precondition_failed="openclaw_session_get",
+                message="Servant session lookup failed",
+                precondition_failed="servant_session_get",
                 audit=audit,
             )
         record = _session_record(raw)

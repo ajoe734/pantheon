@@ -1,0 +1,342 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-REVIEW-REQUEUE-ACK-LATENCY-20261213",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "root_cause_class": "RC4 WP4.3 supervisor recovery after #8862 and #8871",
+  "source_base": "c4a92200e94a999d5b741ea06291c2b37dd48770",
+  "tested_source_blobs": {
+    ".orchestrator/supervisor.py": "8e168cdecae717ba43f0dede204e9fbb6450d09e",
+    ".orchestrator/test_supervisor.py": "debbec860758a3619052fed9287a0b583ddead90"
+  },
+  "incident": "Dispatch brief reports 123.718 s after reserve in a 238.808 s cycle on ada0cf957. The profile isolates acknowledgement. Queue launch, external lock contention and the rest of the cycle are outside the timings.",
+  "findings": [
+    "At three acknowledgements the original scanner read status seven times. Each intent separately journaled status, ran recover, indexed recent activity, appended and verified activity, saved status and rebuilt derived views under the recovery task lock. The active-log and rotation lineage costs differ.",
+    "The scanner now indexes pending intents and walks the reserved queue once. One exclusive task lock protects a fresh canonical read, exact record and generation checks, deduplicated outbox composition and one journaled write. Sync runs after release. An already pending outbox can still require a separate initial drain. A failed drain leaves the pending transaction intact.",
+    "In the paired steady run, recent event lookup took 5.6010 s before and 2.0426 s after. Views took 3.7632 s before and 1.3458 s after. Task lock occupancy fell 63.3%. During rotation the append still cost 19.2308 s after the change. Cumulative task lock occupancy fell 25.3% while the longest single hold rose from 22.48 to 22.81 s. No maximum latency guarantee.",
+    "Locks, planner, authority, recovery, rotation validation, existing audit retention, reviewer selection and launch deadlines remain unchanged."
+  ],
+  "fixture": {
+    "description": "Isolated synthetic temporary roots. Real build_dispatch_plan and reserve_dispatch_plan with three pending reopens and one ordinary review. Save runtime, reload after simulated restart, time only reconcile_review_requeue_materializations. No launch or live state. Synthetic historical rows model file/byte scale and lineage, not a replay of operator data.",
+    "archive_files": 6714,
+    "archive_gzip_bytes": 395662121,
+    "lineage_bytes": 6978124,
+    "recent_archives": 15,
+    "active_bytes": {
+      "rotation": 5339513,
+      "steady": 5211353
+    },
+    "rotation_threshold_bytes": 5242880,
+    "status_bytes": 2882833,
+    "terminal_facts": 5000,
+    "runtime_bytes": 13896409,
+    "completed_queue_rows": 200,
+    "method": "Fresh copies of one seeded archive set. Separate sequential processes per version and case, using the pinned base supervisor or the worktree supervisor. Real authoritative journal, stable locks, ai_status.main recover, audit and derived views. Instrumented in process to include recovery CPU. Substituted isolated command/root bindings, suppressed unrelated reserve logging and excluded subprocess startup. Assertions check cleared outbox, three audit rows and no change on retry.",
+    "metrics": "Seconds via process_time and perf_counter. Each profile array gives call count, cumulative wall seconds and maximum wall seconds. Timings overlap. Lock measurements span outermost stable-sidecar acquire through release, excluding wait. Single observations on a shared host. Tests enforce counts independently of timings."
+  },
+  "paired_profile": {
+    "rotation": {
+      "before": {
+        "wall_s": 32.6333,
+        "cpu_s": 32.2781,
+        "profile": {
+          "load_status": [7, 1.3719, 0.2527],
+          "write_status": [3, 1.4848, 0.531],
+          "task_state": [6, 31.6652, 22.4826],
+          "_load_activity_rotation_lineage_unlocked": [6, 21.3611, 5.9248],
+          "_activity_archive_payload": [48, 0.0418, 0.0067],
+          "_recent_activity_sources_unlocked": [3, 5.6508, 2.0129],
+          "_outbox_event_index_unlocked": [3, 5.7534, 2.0474],
+          "_append_logs_unlocked": [3, 18.8044, 18.7968],
+          "_active_activity_event_digests_unlocked": [3, 0.0062, 0.0024],
+          "save_state": [3, 1.1328, 0.4458],
+          "activity_audit": [15, 25.7242, 21.1805],
+          "recover_status_activity_outbox": [3, 25.6995, 21.1815],
+          "load_logs": [3, 0.0278, 0.0103],
+          "write_current_work": [3, 0.0187, 0.007],
+          "write_dashboard_bundle": [3, 2.7907, 0.9404],
+          "sync_docs_site": [3, 0.5146, 0.2066],
+          "refresh_derived_status_views": [3, 3.3545, 1.163],
+          "runtime_admission": [3, 29.5963, 22.4831],
+          "sync_status_pipeline": [3, 29.6026, 22.4849]
+        }
+      },
+      "after": {
+        "wall_s": 24.0034,
+        "cpu_s": 23.9126,
+        "profile": {
+          "load_status": [2, 0.5046, 0.2538],
+          "write_status": [1, 0.5891, 0.5891],
+          "task_state": [2, 23.6536, 22.8051],
+          "_load_activity_rotation_lineage_unlocked": [4, 19.2399, 6.2006],
+          "_activity_archive_payload": [16, 0.0157, 0.0066],
+          "_recent_activity_sources_unlocked": [1, 1.9205, 1.9205],
+          "_outbox_event_index_unlocked": [1, 1.957, 1.957],
+          "_append_logs_unlocked": [1, 19.2308, 19.2308],
+          "_active_activity_event_digests_unlocked": [1, 0.0021, 0.0021],
+          "save_state": [1, 0.3141, 0.3141],
+          "activity_audit": [5, 21.5161, 21.5043],
+          "recover_status_activity_outbox": [1, 21.505, 21.505],
+          "load_logs": [1, 0.0083, 0.0083],
+          "write_current_work": [1, 0.0058, 0.0058],
+          "write_dashboard_bundle": [1, 0.9535, 0.9535],
+          "sync_docs_site": [1, 0.1444, 0.1444],
+          "refresh_derived_status_views": [1, 1.1126, 1.1126],
+          "runtime_admission": [1, 22.8056, 22.8056],
+          "sync_status_pipeline": [1, 22.8073, 22.8073]
+        }
+      }
+    },
+    "steady": {
+      "before": {
+        "wall_s": 13.8476,
+        "cpu_s": 13.723,
+        "profile": {
+          "load_status": [7, 1.2827, 0.2485],
+          "write_status": [3, 1.4783, 0.5258],
+          "task_state": [6, 13.0026, 3.699],
+          "_load_activity_rotation_lineage_unlocked": [3, 3.4795, 1.2241],
+          "_activity_archive_payload": [45, 0.0224, 0.0008],
+          "_recent_activity_sources_unlocked": [3, 5.4958, 1.8641],
+          "_outbox_event_index_unlocked": [3, 5.601, 1.8984],
+          "_append_logs_unlocked": [3, 0.0136, 0.0048],
+          "_active_activity_event_digests_unlocked": [3, 0.007, 0.0024],
+          "save_state": [3, 1.0406, 0.3712],
+          "activity_audit": [15, 7.1605, 2.2761],
+          "recover_status_activity_outbox": [3, 6.6646, 2.2767],
+          "load_logs": [3, 0.1191, 0.0507],
+          "write_current_work": [3, 0.0182, 0.0062],
+          "write_dashboard_bundle": [3, 2.7426, 0.9467],
+          "sync_docs_site": [3, 0.8747, 0.2972],
+          "refresh_derived_status_views": [3, 3.7632, 1.2754],
+          "runtime_admission": [3, 10.9584, 3.6994],
+          "sync_status_pipeline": [3, 10.9643, 3.7011]
+        }
+      },
+      "after": {
+        "wall_s": 5.1529,
+        "cpu_s": 5.1125,
+        "profile": {
+          "load_status": [2, 0.534, 0.2802],
+          "write_status": [1, 0.5817, 0.5817],
+          "task_state": [2, 4.7783, 3.912],
+          "_load_activity_rotation_lineage_unlocked": [1, 1.2887, 1.2887],
+          "_activity_archive_payload": [15, 0.008, 0.0008],
+          "_recent_activity_sources_unlocked": [1, 2.008, 2.008],
+          "_outbox_event_index_unlocked": [1, 2.0426, 2.0426],
+          "_append_logs_unlocked": [1, 0.0051, 0.0051],
+          "_active_activity_event_digests_unlocked": [1, 0.0033, 0.0033],
+          "save_state": [1, 0.3303, 0.3303],
+          "activity_audit": [5, 2.5564, 2.3816],
+          "recover_status_activity_outbox": [1, 2.3824, 2.3824],
+          "load_logs": [1, 0.0359, 0.0359],
+          "write_current_work": [1, 0.0058, 0.0058],
+          "write_dashboard_bundle": [1, 0.9996, 0.9996],
+          "sync_docs_site": [1, 0.3019, 0.3019],
+          "refresh_derived_status_views": [1, 1.3458, 1.3458],
+          "runtime_admission": [1, 3.9125, 3.9125],
+          "sync_status_pipeline": [1, 3.9143, 3.9143]
+        }
+      }
+    }
+  },
+  "exploratory_profile": {
+    "description": "Separate seeded runs before editing and on first anchor 5b8d18d4e. Values are wall, CPU and task lock seconds. The initial rotation comparison worsened under varying load. Its append alone changed from 24.4313 to 39.9630 s. The paired run above uses the final supervisor source and copied history for closer comparison.",
+    "rotation": {
+      "before": [
+        46.1405,
+        45.2506,
+        44.9509
+      ],
+      "after": [
+        51.1881,
+        50.4729,
+        50.4622
+      ]
+    },
+    "steady": {
+      "before": [
+        28.5189,
+        27.7096,
+        27.0619
+      ],
+      "after": [
+        6.8691,
+        6.8054,
+        6.205
+      ]
+    }
+  },
+  "regression_coverage": [
+    "Zero, one and three intents plus ordinary review exercise restart before and after reserve. At nonzero count the supervisor reads twice and writes once, invokes recovery once and performs one real outbox index lookup. Zero performs one read without write or sync.",
+    "Eleven negative cases cover duplicates, missing seen key, event ID/key, task ID, generation, intent ID, embedded intent, embedded generation, metadata and timestamp. Old nonce, late admission and durable retry tests remain in force.",
+    "After a partial append, only missing rows are recovered. A second interruption before clearing the outbox and a duplicate retry leave exactly three matching audit rows. A conflicting existing payload prevents any new append or clear.",
+    "Two barrier-synchronized scanners race the same pending snapshot through real file locks. One publishes. An intervening canonical writer changes a generation and a same-generation intent, leaving only the third exact receipt eligible. Its event composes with the concurrent outbox."
+  ],
+  "validation": [
+    {
+      "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=/var/tmp/ack-test-OlPU17Ss LANG=C.UTF-8 AI_NAME=Codex timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py",
+      "exit_code": 0,
+      "result": "482 passed, 211 subtests passed in 89.84s (0:01:29)"
+    },
+    {
+      "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=/var/tmp/ack-test-OlPU17Ss LANG=C.UTF-8 AI_NAME=Codex timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py",
+      "exit_code": 0,
+      "result": "713 passed, 508 subtests passed in 71.07s (0:01:11)"
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id SUP-REVIEW-REQUEUE-ACK-LATENCY-20261213",
+      "exit_code": 0
+    }
+  ],
+  "isolation": "Initial runs failed on three archive probes and four nested runners. Fresh TMPDIR under /var/tmp avoided /tmp/.git. Four real-process fixtures now explicitly bind the existing PANTHEON_WORKER_TEMP_ROOT to their disposable tree, including the successor launch. No assertions removed or timeouts widened. Recreate a fresh writable TMPDIR under /var/tmp for each suite.",
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "cadence": "Existing pre-plan and post-reserve scans. One ack commit and recovery for each nonempty matching batch plus any pre-existing pending recovery.",
+    "size": "At observed scale three events (2010, 2010 and 2012 JSONL bytes in the test fixture) and one transient 6167-byte outbox. Actual size depends on intent, reason and key. One audit row per unique intent as before.",
+    "growth": "Zero additional audit events or persistent files per day. At N distinct requeues per day the existing audit grows by N events, about 2 KB times N at fixture size. Two journal transitions for a clean nonempty batch including recovery, previously two per intent.",
+    "cap_and_cleanup": "Bounded by unique pending tasks with exact reserved receipts, one canonical activity outbox. Recovery clears it only after digest readback. Existing 5 MiB default rotation, archive retention and TaskStore maintenance apply. No new history cap or deletion. Temporary fixtures are removed on exit."
+  },
+  "residual_findings": [
+    "Worker test environment. A /tmp/.git directory that Git cannot resolve breaks three unrelated archive probes under default /tmp. The parent worker temp root is read-only for nested runners. Route shared environment isolation separately. No live filesystem or worker configuration was changed.",
+    "Rotation integrity work still dominates a threshold crossing and can hold the task lock for tens of seconds in this fixture. Track separately if the operator needs a bound on individual hold duration."
+  ],
+  "activation": "Source-only review. No runtime deployment, restart, hosted acceptance or live data operation. After independent approval and integration, the coordinator should promote the pinned runtime through the existing path and separately verify acknowledgement timings, launch and reader contention, outbox clearance and one matching event per intent on subsequent cycles.",
+  "reproduction": {
+    "command": "From the reviewed checkout, write the following lines joined by newline to a temporary pair.py outside the repository. Run env -i PATH=\"$PATH\" HOME=\"$HOME\" LANG=C.UTF-8 AI_NAME=Codex timeout 540 .venv-pantheon/bin/python3 -u /path/to/pair.py",
+    "exit_code": 0,
+    "sha256": "b2faf20653cb4c8b28d8b76d300b13332be8d176f0c55d5553f38d977847bc2a",
+    "python_lines": [
+      "import sys,os,json,time,tempfile,hashlib,gzip,random,base64",
+      "from pathlib import Path",
+      "from unittest import mock",
+      "from collections import defaultdict",
+      "for k in list(os.environ):",
+      "    if k.startswith(('PANTHEON_','ORCH_')): del os.environ[k]",
+      "os.environ['AI_NAME']='Codex'",
+      "sys.path.insert(0,str(Path('.orchestrator').resolve()))",
+      "import shutil,subprocess,importlib.util",
+      "base=\"c4a92200e94a999d5b741ea06291c2b37dd48770\"",
+      "if len(sys.argv)>1 and sys.argv[1]==\"before\":",
+      "    path=Path(\".orchestrator/supervisor.py\").resolve()",
+      "    spec=importlib.util.spec_from_file_location(\"supervisor\",path)",
+      "    mod=importlib.util.module_from_spec(spec)",
+      "    sys.modules[\"supervisor\"]=mod",
+      "    source=subprocess.check_output([\"git\",\"show\",base+\":.orchestrator/supervisor.py\"])",
+      "    exec(compile(source,str(path),\"exec\"),mod.__dict__)",
+      "import test_supervisor as t",
+      "s,c,a=t.supervisor,t.common,t.ai_status",
+      "sys.modules['ai_status']=a",
+      "sha=c._sha256_bytes",
+      "def history(log,n):",
+      "    rng=random.Random(123)",
+      "    dir=log.parent/c.ACTIVITY_LOG_ARCHIVE_SUBDIR",
+      "    dir.mkdir(parents=True)",
+      "    line=c.activity_rotation_lineage_path(log)",
+      "    line.parent.mkdir(parents=True,exist_ok=True)",
+      "    h=hashlib.sha256()",
+      "    head=b''",
+      "    size=0",
+      "    with line.open('wb') as f:",
+      "        for i in range(1,n+1):",
+      "            b=c._canonical_json_line(dict(event_id=f'past-{i}',ts='2026-01-01T00:00:00Z',type='note',message=base64.b64encode(rng.randbytes(57200)).decode()))",
+      "            z=gzip.compress(b,1,mtime=0)",
+      "            path=dir/(log.name+'-'+sha(b)+'.gz')",
+      "            path.write_bytes(z)",
+      "            if i<=n-15: os.utime(path,(1767225600,)*2)",
+      "            size+=len(z)",
+      "            row=dict(record_type=c.ACTIVITY_ROTATION_LINEAGE_RECORD_TYPE,schema_version=c.ACTIVITY_LOG_ROTATION_SCHEMA_VERSION,log_name=log.name,sequence=i,transaction_id=f'tx-{i}',archive_relative_path=str(path.relative_to(log.parent)),archive_payload_sha256=sha(b),archive_gzip_sha256=sha(z),archive_byte_count=len(b),archive_line_count=1,source_sha256=sha(head+b),source_payload_sha256=sha(b),source_byte_count=len(head+b),source_line_count=1,tail_sha256=sha(b''),tail_byte_count=0,tail_line_count=0,previous_sequence=i-1,previous_transaction_id=f'tx-{i-1}' if i>1 else None,previous_lineage_sha256=h.hexdigest(),boundary_normalization=None)",
+      "            data=c._canonical_json_line(row)",
+      "            f.write(data)",
+      "            h.update(data)",
+      "            head=c._activity_lineage_head_bytes(dict({k:row[k] for k in ('schema_version','log_name','sequence','transaction_id','archive_payload_sha256','archive_gzip_sha256','tail_sha256','tail_byte_count','tail_line_count')},record_type=c.ACTIVITY_ROTATION_HEAD_RECORD_TYPE,lineage_sha256=h.hexdigest(),lineage_row_sha256=c._canonical_json_sha256(row)))",
+      "    log.write_bytes(head+b''.join(c._canonical_json_line(dict(event_id=f'active-{i}',ts='2026-12-12T00:00:00Z',agent='Codex',type='note',message='x'*970)) for i in range(5000)))",
+      "    print('history',n,size,log.stat().st_size,line.stat().st_size)",
+      "def run(root,n):",
+      "    st=root/'status'",
+      "    (st/'.orchestrator').mkdir(parents=True)",
+      "    cfg=t.config_fixture(st)",
+      "    journal=root/'tasks.jsonl'",
+      "    cfg['task_state_store']=dict(mode='authoritative',event_log=str(journal))",
+      "    cfg['paths']['state_file']=str(st/'.orchestrator/state.json')",
+      "    a.configure_status_root_paths(st)",
+      "    a.load_config=lambda:cfg",
+      "    a.validate_status_command_runtime_binding=lambda:None",
+      "    a.validate_status_root_binding=lambda:None",
+      "    os.environ.update(c.task_state_store_runtime_env(cfg))",
+      "    status=a.default_state()",
+      "    tasks=status['tasks']=[]",
+      "    for i in range(4):",
+      "        owner,reviewer=('Codex','Codex2') if i!=2 else ('Codex2','Codex')",
+      "        task=t.task_fixture(f'TASK-{i}',owner=owner,reviewer=reviewer,status='in_progress' if i<3 else 'review')",
+      "        if i==3: task['delivery_binding']=t.review_admission_binding()",
+      "        else: task[s.REVIEW_REQUEUE_INTENT_KEY]=dict(schema_version=1,intent_id='review-requeue-'+str(i)*64,status='pending',task_id=task['id'],task_generation=1,owner=owner,reviewer=reviewer,reopened_at='2026-12-12T12:00:00Z',reopened_by=reviewer,reason='changes requested')",
+      "        tasks.append(task)",
+      "    status['terminal_facts']={f'OLD-{i}':dict(status='done',generation=1,terminal_outcome='completed',recorded_at='2026-01-01T00:00:00Z') for i in range(5000)}",
+      "    status['padding']='x'*2100000",
+      "    t.rewrite_task_state_store.append_state_commit(journal,status,source='test-seed')",
+      "    c.write_json(a.STATUS_FILE,status)",
+      "    state=t.with_healthy_delivery_health(cfg,dict(version=2,workers={},queue=dict(version=2,events={}),seen_event_keys={}))",
+      "    assert not s.reconcile_review_requeue_materializations(cfg)",
+      "    plan=s.build_dispatch_plan(cfg,state,status,[],live_total=0)",
+      "    print('plan',[(e['task_id'],e['reason']) for e in plan['events']])",
+      "    assert len(plan['events'])==4",
+      "    with mock.patch.object(s,'write_activity_log'),mock.patch('watch_events.write_activity_log'):",
+      "        assert s.reserve_dispatch_plan(cfg,state,plan)",
+      "    for i in range(200):",
+      "        key=f'old-{i}'",
+      "        t.runtime_state.store_queue_event(state,dict(event_id=key,event_key=key,created_at='2026-01-01T00:00:00Z',metadata=dict(note='r'*69000)))",
+      "        state['queue']['events'][key]['status']='completed'",
+      "    s.save_runtime_state(cfg,state)",
+      "    print('bytes',a.STATUS_FILE.stat().st_size,Path(cfg['paths']['state_file']).stat().st_size)",
+      "    template=Path(sys.argv[2])",
+      "    shutil.copytree(template,st,dirs_exist_ok=True)",
+      "    if sys.argv[3]==\"steady\":",
+      "        data=a.LOG_FILE.read_bytes().splitlines(keepends=True)",
+      "        a.LOG_FILE.write_bytes(b\"\".join(data[:4881]))",
+      "    print(sys.argv[1],sys.argv[3],a.LOG_FILE.stat().st_size)",
+      "    durations=defaultdict(list)",
+      "    starts={}",
+      "    def trace(action,plane,path):",
+      "        if action=='acquire': starts[plane]=time.perf_counter()",
+      "        if action=='release': durations[plane].append(time.perf_counter()-starts.pop(plane))",
+      "    c._trace_stable_lock=trace",
+      "    def recover(config):",
+      "        assert a.main(['ai_status.py','recover'])==0",
+      "        return True",
+      "    s.sync_status_pipeline=recover",
+      "    def wrap(mod,key):",
+      "        orig=getattr(mod,key)",
+      "        def timed(*args,**kwargs):",
+      "            start=time.perf_counter()",
+      "            try: return orig(*args,**kwargs)",
+      "            finally: durations[key].append(time.perf_counter()-start)",
+      "        setattr(mod,key,timed)",
+      "    for mod,names in [(s,'load_status write_status sync_status_pipeline'),(a,'recover_status_activity_outbox _outbox_event_index_unlocked _append_logs_unlocked _active_activity_event_digests_unlocked save_state refresh_derived_status_views load_logs write_current_work write_dashboard_bundle sync_docs_site'),(c,'_load_activity_rotation_lineage_unlocked _activity_archive_payload _recent_activity_sources_unlocked')]:",
+      "        for key in names.split(): wrap(mod,key)",
+      "    cpu=time.process_time()",
+      "    wall=time.perf_counter()",
+      "    assert s.reconcile_review_requeue_materializations(cfg)",
+      "    print('wall cpu',time.perf_counter()-wall,time.process_time()-cpu)",
+      "    print(json.dumps({k:[len(v),round(sum(v),4),round(max(v),4)] for k,v in durations.items()}))",
+      "    latest=s.load_status(cfg)",
+      "    assert not latest.get('status_activity_outbox')",
+      "    assert sum(row.get('type')=='review_requeue_materialized' for row in a.load_logs())==3",
+      "    assert not s.reconcile_review_requeue_materializations(cfg)",
+      "with tempfile.TemporaryDirectory() as d:",
+      "    if len(sys.argv)==1:",
+      "        history(Path(d)/\"ai-activity-log.jsonl\",6714)",
+      "        for kind in (\"rotation\",\"steady\"):",
+      "            for version in (\"before\",\"after\"):",
+      "                subprocess.run([sys.executable,\"-u\",__file__,version,d,kind],check=True,timeout=240)",
+      "    else:",
+      "        run(Path(d),6714)"
+    ]
+  }
+}

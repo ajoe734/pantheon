@@ -14,6 +14,7 @@ section 4.2 and 5.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import time
@@ -43,10 +44,10 @@ MAX_FILES = 6
 MAX_SCAN_FILES = 64
 MAX_ROWS = 20000
 MAX_FILE_BYTES = 16 * 1024 * 1024
-INDUSTRY_DATASET = "tw_industry_classification"
-DAILY_PRICE_DATASET = "tw_price_daily"
 DEFAULT_ADV_WINDOW_DAYS = 20
-_JSONL_GLOB = "*." + "jsonl*"
+
+logger = logging.getLogger(__name__)
+_DAILY_BARS_READERS: dict[str, Any] = {}  # one reader per store root: it keeps the parsed manifests and footers
 
 # Bounded in-memory market fact cache (tw_industry_classification + 20-day ADV).
 # Runtime budget: process-local RAM only (0 persistent writers), <= 256 entries
@@ -415,130 +416,55 @@ def read_industry_classifications(
     *,
     underlying: str | None = None,
     as_of_trading_day: str | date | None = None,
-    max_partitions: int = MAX_PARTITIONS,
-    max_files: int = MAX_FILES,
-    max_rows: int = MAX_ROWS,
-    max_file_bytes: int = MAX_FILE_BYTES,
 ) -> dict[str, str] | None:
-    """Read Taiwan official industry classifications (``tw_industry_classification``) from disk.
+    """Newest official industry list of each venue observed by ``as_of_trading_day``.
 
-    Returns ``{underlying_code: industry_code_str}`` or ``None`` when the dataset directory is absent.
+    Returns ``{underlying_code: two_digit_industry_code}`` or ``None`` when no venue has a readable list.
     Makes no network call and uses the bounded in-memory ``_MARKET_FACT_CACHE``.
     """
-    from services.source_ingestion.market_data_storage import normalized_dataset_base
+    from services.source_ingestion.market_data_storage import (
+        INDUSTRY_CLASSIFICATION_DATASET,
+        latest_stored_industry_codes,
+    )
 
     if root is None or not str(root).strip():
         return None
-    base = normalized_dataset_base(root, INDUSTRY_DATASET)
+    base = Path(root) / "normalized" / INDUSTRY_CLASSIFICATION_DATASET
     if not base.is_dir():
         return None
-    target_day = _optional_date(as_of_trading_day) if as_of_trading_day is not None else None
-    partition_dirs: list[tuple[date, str, Path, int]] = []
-    for path in base.iterdir():
-        if not path.is_dir() or not path.name.startswith("date="):
-            continue
-        part_date = _optional_date(path.name[5:])
-        if target_day is not None and part_date is not None and part_date > target_day:
-            continue
-        try:
-            mtime_ns = path.stat().st_mtime_ns
-        except OSError:
-            mtime_ns = 0
-        partition_dirs.append((part_date or date.min, path.name, path, mtime_ns))
-    partition_dirs.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    partitions = partition_dirs[: max(1, int(max_partitions))]
-    if not partitions:
-        return {}
+    target_day = _optional_date(as_of_trading_day)
     cache_key = (
-        "tw_industry_classification",
+        INDUSTRY_CLASSIFICATION_DATASET,
         str(base.resolve()),
         str(target_day or ""),
-        tuple((p[1], p[3]) for p in partitions),
+        tuple(sorted((p.name, p.stat().st_mtime_ns) for p in base.glob("date=*"))),
     )
-    hit, cached = _fact_cache_get(cache_key)
-    if hit and isinstance(cached, dict):
-        full_map = dict(cached)
-    else:
-        full_map: dict[str, str] = {}
-        files_read = 0
-        rows_read = 0
-        for _part_date, _part_name, partition, _mtime in partitions:
-            for file_path in sorted(partition.glob(_JSONL_GLOB), reverse=True):
-                if files_read >= max_files or rows_read >= max_rows:
-                    break
-                try:
-                    st = file_path.stat()
-                except OSError:
-                    continue
-                if st.st_size <= 0 or st.st_size > max_file_bytes:
-                    continue
-                files_read += 1
-                try:
-                    if file_path.suffix == ".gz":
-                        import gzip
-
-                        with gzip.open(file_path, "rt", encoding="utf-8") as handle:
-                            lines = handle.readlines()
-                    else:
-                        with file_path.open("r", encoding="utf-8") as handle:
-                            lines = handle.readlines()
-                except OSError:
-                    continue
-                for line in reversed(lines):
-                    if rows_read >= max_rows:
-                        break
-                    line = line.strip()
-                    if not line:
-                        continue
-                    rows_read += 1
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(rec, Mapping):
-                        continue
-                    meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
-                    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else rec
-                    raw_sym = (
-                        row.get("symbol")
-                        or row.get("underlying_code")
-                        or row.get("code")
-                        or rec.get("symbol")
-                        or meta.get("symbol")
-                    )
-                    if not raw_sym:
-                        continue
-                    try:
-                        sym_code = normalize_underlying_code(str(raw_sym))
-                    except Exception:
-                        sym_code = str(raw_sym).strip()
-                    if not sym_code or sym_code in full_map:
-                        continue
-                    raw_ind = (
-                        row.get("industry_code_raw")
-                        if row.get("industry_code_raw") not in (None, "")
-                        else (
-                            row.get("industry_code")
-                            if row.get("industry_code") not in (None, "")
-                            else (row.get("sector") or row.get("industry") or meta.get("industry_code"))
-                        )
-                    )
-                    if raw_ind is None or isinstance(raw_ind, bool):
-                        continue
-                    ind_str = str(raw_ind).strip()
-                    if not ind_str:
-                        continue
-                    if ind_str.isdigit():
-                        ind_str = f"{int(ind_str):02d}" if len(ind_str) == 1 else str(int(ind_str))
-                    full_map[sym_code] = ind_str
-        _fact_cache_put(cache_key, dict(full_map))
+    hit, full_map = _fact_cache_get(cache_key)
+    if not hit:
+        full_map, missing, unreadable = {}, [], []
+        for venue in ("TWSE", "TPEx"):
+            codes = latest_stored_industry_codes(root, venue, as_of=target_day, unreadable=unreadable)
+            if codes:
+                full_map.update(codes)
+            else:
+                missing.append(venue)
+        if missing:
+            logger.warning(
+                "no readable industry classification list for %s as of %s",
+                ", ".join(missing),
+                target_day or "latest",
+            )
+        if not full_map:
+            return None
+        if not unreadable:
+            _fact_cache_put(cache_key, full_map)
     if underlying is not None and str(underlying).strip():
         try:
             u_code = normalize_underlying_code(str(underlying))
         except Exception:
             u_code = str(underlying).strip()
         return {u_code: full_map[u_code]} if u_code in full_map else {}
-    return full_map
+    return dict(full_map)
 
 
 def read_avg_daily_volume(
@@ -547,174 +473,58 @@ def read_avg_daily_volume(
     *,
     as_of_trading_day: str | date | None = None,
     window_days: int = DEFAULT_ADV_WINDOW_DAYS,
-    max_partitions: int = 30,
-    max_files: int = MAX_SCAN_FILES,
-    max_rows: int = MAX_ROWS,
-    max_file_bytes: int = MAX_FILE_BYTES,
 ) -> float | None:
-    """Compute recent ``window_days`` (default 20) average daily volume from local daily bars.
+    """Mean volume of the last ``window_days`` (default 20) stored trade dates up to ``as_of_trading_day``.
 
-    Reads ``daily_bars`` (Parquet store via ``DailyBarsReader``) first, then falls back to
-    ``normalized/tw_price_daily`` partitions on disk. Returns ``None`` when no positive volume
-    observation is available. Makes no network call and uses ``_MARKET_FACT_CACHE``.
+    The only source is the daily bars store of record, read through ``DailyBarsReader``; a symbol with
+    fewer stored bars gets the mean of the bars that exist. Returns ``None`` when the symbol has no
+    positive volume bar, and also when the store cannot be read (missing store, missing pyarrow, corrupt
+    store, reader limit): that logs one warning with the error class and the symbol and is not cached.
+    Makes no network call. A result is kept in ``_MARKET_FACT_CACHE`` under a key that carries the
+    modification time of the store's manifest directory, so a day added or rewritten gives a new key.
     """
-    from services.source_ingestion.market_data_storage import normalized_dataset_base
-
     if root is None or not str(root).strip() or not str(underlying or "").strip() or window_days <= 0:
         return None
-    root_path = Path(root)
-    if not root_path.exists():
-        return None
     try:
+        from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
         code = normalize_underlying_code(str(underlying))
-    except Exception:
-        code = str(underlying).strip()
-    target_day = _optional_date(as_of_trading_day) if as_of_trading_day is not None else None
-    end_date_str = target_day.isoformat() if target_day is not None else "9999-12-31"
-    try:
-        root_mtime = root_path.stat().st_mtime_ns
-    except OSError:
-        root_mtime = 0
-    cache_key = ("avg_daily_volume", str(root_path.resolve()), code, end_date_str, int(window_days), root_mtime)
-    hit, cached = _fact_cache_get(cache_key)
-    if hit:
-        return cached
+        end_date_str = (
+            _as_date(as_of_trading_day).isoformat() if as_of_trading_day not in (None, "") else "9999-12-31"
+        )
+        root_path = Path(root)
+        store_version = (root_path / "daily_bars" / "_manifest").stat().st_mtime_ns
+        cache_key = ("avg_daily_volume", str(root_path.resolve()), code, end_date_str, int(window_days), store_version)
+        hit, cached = _fact_cache_get(cache_key)
+        if hit:
+            return cached
+        reader = _daily_bars_reader(root_path, DailyBarsReader)
+        bar_rows = reader.read_close_window(
+            code,
+            end_date_str,
+            int(window_days),
+            any_form=True,
+            columns=["symbol", "trade_date", "close", "volume"],
+        )
+    except Exception as exc:  # noqa: BLE001 - every failure is logged and means "liquidity unavailable"
+        logger.warning("average daily volume unavailable for %s: %s", underlying, type(exc).__name__)
+        return None
+    vols = [
+        float(r["volume"])
+        for r in bar_rows
+        if r.get("volume") is not None and math.isfinite(float(r["volume"])) and float(r["volume"]) > 0.0
+    ]
+    return _fact_cache_put(cache_key, sum(vols) / len(vols) if vols else None)
 
-    # 1. Try governed daily_bars Parquet reader if _manifest exists
-    manifest_dir = root_path / "daily_bars" / "_manifest"
-    if manifest_dir.is_dir():
-        try:
-            from services.data_plane.daily_bars import DailyBarsReader
 
-            reader = DailyBarsReader(root_path)
-            bar_rows = reader.read_close_window(
-                code,
-                end_date_str,
-                int(window_days),
-                any_form=True,
-                columns=["symbol", "trade_date", "close", "volume"],
-            )
-            vols = [
-                float(r["volume"])
-                for r in bar_rows
-                if isinstance(r, Mapping)
-                and r.get("volume") is not None
-                and not isinstance(r.get("volume"), bool)
-                and math.isfinite(float(r["volume"]))
-                and float(r["volume"]) > 0.0
-            ]
-            if vols:
-                tail = vols[-int(window_days) :]
-                return _fact_cache_put(cache_key, float(sum(tail) / len(tail)))
-        except Exception:
-            pass
-
-    # 2. Read normalized/tw_price_daily partitions
-    base = normalized_dataset_base(root_path, DAILY_PRICE_DATASET)
-    if base.is_dir():
-        partition_dirs: list[tuple[date, str, Path]] = []
-        for path in base.iterdir():
-            if not path.is_dir() or not path.name.startswith("date="):
-                continue
-            part_date = _optional_date(path.name[5:])
-            if target_day is not None and part_date is not None and part_date > target_day:
-                continue
-            partition_dirs.append((part_date or date.min, path.name, path))
-        partition_dirs.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        vol_by_day: dict[date, float] = {}
-        files_read = 0
-        rows_read = 0
-        for part_date, _part_name, partition in partition_dirs[: max(1, int(max_partitions))]:
-            if len(vol_by_day) >= window_days or files_read >= max_files or rows_read >= max_rows:
-                break
-            for file_path in sorted(partition.glob(_JSONL_GLOB), reverse=True):
-                if files_read >= max_files or rows_read >= max_rows:
-                    break
-                try:
-                    st = file_path.stat()
-                except OSError:
-                    continue
-                if st.st_size <= 0 or st.st_size > max_file_bytes:
-                    continue
-                files_read += 1
-                try:
-                    if file_path.suffix == ".gz":
-                        import gzip
-
-                        with gzip.open(file_path, "rt", encoding="utf-8") as handle:
-                            lines = handle.readlines()
-                    else:
-                        with file_path.open("r", encoding="utf-8") as handle:
-                            lines = handle.readlines()
-                except OSError:
-                    continue
-                for line in reversed(lines):
-                    if rows_read >= max_rows:
-                        break
-                    line = line.strip()
-                    if not line:
-                        continue
-                    rows_read += 1
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(rec, Mapping):
-                        continue
-                    meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
-                    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else rec
-                    raw_sym = (
-                        row.get("symbol")
-                        or row.get("underlying_code")
-                        or row.get("code")
-                        or rec.get("symbol")
-                        or meta.get("symbol")
-                    )
-                    if not raw_sym:
-                        continue
-                    try:
-                        sym_code = normalize_underlying_code(str(raw_sym))
-                    except Exception:
-                        sym_code = str(raw_sym).strip()
-                    if sym_code != code:
-                        continue
-                    row_day = (
-                        _optional_date(row.get("trade_date") or row.get("date") or row.get("price_date"))
-                        or _optional_date(str(rec.get("event_time") or "")[:10])
-                        or (part_date if part_date != date.min else None)
-                    )
-                    if row_day is None or (target_day is not None and row_day > target_day):
-                        continue
-                    if row_day in vol_by_day:
-                        continue
-                    raw_vol = (
-                        row.get("volume")
-                        if row.get("volume") is not None
-                        else (
-                            row.get("trading_volume")
-                            if row.get("trading_volume") is not None
-                            else row.get("volume_shares")
-                        )
-                    )
-                    vol_val: float | None = None
-                    if raw_vol is not None and not isinstance(raw_vol, bool):
-                        try:
-                            vol_val = float(raw_vol)
-                        except (TypeError, ValueError):
-                            vol_val = None
-                    elif row.get("volume_lots") is not None and not isinstance(row.get("volume_lots"), bool):
-                        try:
-                            vol_val = float(row["volume_lots"]) * 1000.0
-                        except (TypeError, ValueError):
-                            vol_val = None
-                    if vol_val is not None and math.isfinite(vol_val) and vol_val > 0.0:
-                        vol_by_day[row_day] = vol_val
-        if vol_by_day:
-            ordered_days = sorted(vol_by_day.keys(), reverse=True)[: int(window_days)]
-            adv = float(sum(vol_by_day[d] for d in ordered_days) / len(ordered_days))
-            return _fact_cache_put(cache_key, adv)
-
-    return None
+def _daily_bars_reader(root: Path, reader_cls: Callable[[Path], Any]) -> Any:
+    key = str(root.resolve())
+    reader = _DAILY_BARS_READERS.get(key)
+    if reader is None:
+        if len(_DAILY_BARS_READERS) >= 4:
+            _DAILY_BARS_READERS.clear()
+        reader = _DAILY_BARS_READERS[key] = reader_cls(root)
+    return reader
 
 
 def _as_date(value: Any) -> date:

@@ -146,6 +146,14 @@ def test_three_delayed_governance_sources_complete_within_one_second_budget_and_
     counts = {"approvals": 0, "plans": 0, "evolution": 0}
     lock = threading.Lock()
     observed_budgets: List[float] = []
+    overlap_barrier = threading.Barrier(3, timeout=5.0)
+    barriers_passed = 0
+
+    def _enter_overlap() -> None:
+        nonlocal barriers_passed
+        if overlap_barrier.wait() == 0:
+            with lock:
+                barriers_passed += 1
 
     def read_approvals() -> List[Dict[str, Any]]:
         with lock:
@@ -153,19 +161,19 @@ def test_three_delayed_governance_sources_complete_within_one_second_budget_and_
             rem = remaining_management_read_budget()
             if rem is not None:
                 observed_budgets.append(rem)
-        time.sleep(0.42)
+        _enter_overlap()
         return hosted_approvals
 
     def read_plans() -> List[Dict[str, Any]]:
         with lock:
             counts["plans"] += 1
-        time.sleep(0.42)
+        _enter_overlap()
         return []
 
     def read_evolution() -> List[Dict[str, Any]]:
         with lock:
             counts["evolution"] += 1
-        time.sleep(0.42)
+        _enter_overlap()
         return [
             {
                 "decision_id": f"evo-prop-{i}",
@@ -176,7 +184,7 @@ def test_three_delayed_governance_sources_complete_within_one_second_budget_and_
             for i in range(40)
         ]
 
-    with IncidentOwner([], delay=0.03) as owner:
+    with IncidentOwner([]) as owner:
         client, _store = _build_inbox_client(
             owner,
             approvals=read_approvals,
@@ -184,9 +192,7 @@ def test_three_delayed_governance_sources_complete_within_one_second_budget_and_
             evolution=read_evolution,
         )
         for reload_idx in range(1, 6):
-            started = time.monotonic()
             resp = client.get("/bff/management/human-inbox", headers=HEADERS)
-            elapsed = time.monotonic() - started
             assert resp.status_code == 200, resp.text
             body = resp.json()
             surfaces = body["meta"]["surfaces"]
@@ -198,7 +204,7 @@ def test_three_delayed_governance_sources_complete_within_one_second_budget_and_
             assert not body["meta"].get("partial"), (reload_idx, body["meta"])
             assert body["page_info"]["total"] == 0
             assert body["data"]["items"] == []
-            assert elapsed < 0.95, f"reload {reload_idx} took {elapsed:.3f}s; expected concurrent ~0.42s read"
+            assert barriers_passed == reload_idx
             assert counts == {
                 "approvals": reload_idx,
                 "plans": reload_idx,
@@ -394,24 +400,34 @@ def test_slow_governance_source_degrades_governance_review_queue_with_read_timeo
     budget, governance_review_queue degrades with read_timeout while
     approval_queue, incidents, and persona_readiness remain ok.
     """
-    def slow_evolution() -> List[Dict[str, Any]]:
-        time.sleep(0.5)
-        return [{"decision_id": "evo-late", "status": "reviewed"}]
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
-    with patch.dict(os.environ, {"PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS": "0.1"}):
-        with IncidentOwner([]) as owner:
-            client, _store = _build_inbox_client(
-                owner,
-                approvals=lambda: _hosted_terminal_approvals(20, 1),
-                plans=lambda: [],
-                evolution=slow_evolution,
-            )
-            started = time.monotonic()
-            resp = client.get("/bff/management/human-inbox", headers=HEADERS)
-            elapsed = time.monotonic() - started
+    def slow_evolution() -> List[Dict[str, Any]]:
+        entered.set()
+        try:
+            release.wait(timeout=10.0)
+            return [{"decision_id": "evo-late", "status": "reviewed"}]
+        finally:
+            finished.set()
+
+    try:
+        with patch.dict(os.environ, {"PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS": "0.1"}):
+            with IncidentOwner([]) as owner:
+                client, _store = _build_inbox_client(
+                    owner,
+                    approvals=lambda: _hosted_terminal_approvals(20, 1),
+                    plans=lambda: [],
+                    evolution=slow_evolution,
+                )
+                resp = client.get("/bff/management/human-inbox", headers=HEADERS)
+                assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
 
     assert resp.status_code == 200, resp.text
-    assert elapsed < 0.45, f"expected degradation near 0.1s surface budget, took {elapsed:.3f}s"
     body = resp.json()
     assert body["meta"]["partial"] is True
     surfaces = body["meta"]["surfaces"]
@@ -503,13 +519,15 @@ def test_real_http_owner_readers_propagate_deadline_dedupe_sources_and_preserve_
     from services.control_plane.bff.core.owner_reads import management_read_deadline
     from services.control_plane.bff.governance import approval_owner
 
+    overlap_paths = {
+        "/api/governance/approvals?decision_state=proposed,under_review",
+        "/api/deployment/plans",
+        "/api/evolution/proposals?decision_state=reviewed,under_review,in_review",
+    }
     state: Dict[str, Any] = {
-        "delays": {
-            "/api/governance/approvals": 0.35,
-            "/api/governance/approvals?decision_id=apv-decided-0000": 0.05,
-            "/api/deployment/plans": 0.35,
-            "/api/evolution/proposals": 0.35,
-        },
+        "overlap_barrier": threading.Barrier(3, timeout=5.0),
+        "overlap_passed": 0,
+        "hold": None,  # (target_path, entered, release, finished)
         "status_codes": {},
         "counts": {"/api/governance/approvals": 0, "/api/deployment/plans": 0, "/api/evolution/proposals": 0, "/api/incidents": 0},
         "full_counts": {},
@@ -533,10 +551,20 @@ def test_real_http_owner_readers_propagate_deadline_dedupe_sources_and_preserve_
                         self.headers.get("X-Tenant-Id"),
                     )
                 )
-                delay = float(state["delays"].get(self.path, state["delays"].get(path, 0.0)))
+                barrier = state["overlap_barrier"] if self.path in overlap_paths else None
+                hold = state["hold"]
                 code = int(state["status_codes"].get(path, 200))
-            if delay > 0:
-                time.sleep(delay)
+            if barrier is not None:
+                if barrier.wait() == 0:
+                    with state_lock:
+                        state["overlap_passed"] += 1
+            if hold is not None and path == hold[0]:
+                _, entered, release, finished = hold
+                entered.set()
+                try:
+                    release.wait(timeout=10.0)
+                finally:
+                    finished.set()
             if code != 200:
                 payload = json.dumps({"error": "owner failure"}).encode("utf-8")
             elif path == "/api/governance/approvals":
@@ -646,19 +674,17 @@ def test_real_http_owner_readers_propagate_deadline_dedupe_sources_and_preserve_
                 "X-Tenant-Id": "tenant-a",
             }
 
-            # 1. Three 0.35s real HTTP GETs (1.05s serial > 1.0s surface budget) complete concurrently
-            # within the 1.0s surface budget with 1 HTTP GET per owner per reload.
+            # 1. Three real HTTP GETs overlap concurrently (proven by 3-party barrier)
+            # with 1 HTTP GET per owner per reload.
             for reload_idx in (1, 2):
-                started = time.monotonic()
                 resp = client.get("/bff/management/human-inbox", headers=http_headers, params={"page_size": 50})
-                elapsed = time.monotonic() - started
                 assert resp.status_code == 200, resp.text
                 body = resp.json()
                 assert not body["meta"].get("partial"), body["meta"]
                 surfaces = body["meta"]["surfaces"]
                 assert surfaces["governance_review_queue"]["status"] == "ok"
                 assert surfaces["approval_queue"]["status"] == "ok"
-                assert elapsed < 0.95, f"reload {reload_idx} took {elapsed:.3f}s"
+                assert state["overlap_passed"] == reload_idx
                 ids = {i["item_id"] for i in body["data"]["items"]}
                 assert ids == {"review-plan-http-1", "review-evo-http-1"}
                 assert state["full_counts"]["/api/governance/approvals?decision_state=proposed,under_review"] == reload_idx
@@ -675,22 +701,23 @@ def test_real_http_owner_readers_propagate_deadline_dedupe_sources_and_preserve_
             assert seen_by_path["/api/evolution/proposals"] == ("Bearer evo-service-secret", http_headers["X-Tenant-Id"])
 
             # 2. Real transport timeouts on each of the 3 HTTP owners (Deployment, Evolution, Approval)
-            # cut off at the surface budget (~0.12s, not 15s/30s) and report read_timeout.
+            # cut off at the surface budget while the blocked owner handler is still held, and report read_timeout.
             for slow_path in ("/api/deployment/plans", "/api/evolution/proposals", "/api/governance/approvals"):
+                entered, release, finished = threading.Event(), threading.Event(), threading.Event()
                 with state_lock:
-                    state["delays"] = {
-                        "/api/governance/approvals": 0.01,
-                        "/api/deployment/plans": 0.01,
-                        "/api/evolution/proposals": 0.01,
-                        slow_path: 0.6,
-                    }
+                    state["overlap_barrier"] = None
+                    state["hold"] = (slow_path, entered, release, finished)
                     before_slow_count = state["counts"][slow_path]
-                with patch.dict(os.environ, {"PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS": "0.12"}):
-                    started = time.monotonic()
-                    resp_timeout = client.get("/bff/management/human-inbox", headers=http_headers)
-                    elapsed_timeout = time.monotonic() - started
+                try:
+                    with patch.dict(os.environ, {"PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS": "0.12"}):
+                        resp_timeout = client.get("/bff/management/human-inbox", headers=http_headers)
+                    assert entered.is_set() and not finished.is_set(), slow_path
+                finally:
+                    release.set()
+                    assert finished.wait(timeout=10.0), slow_path
+                    with state_lock:
+                        state["hold"] = None
                 assert resp_timeout.status_code == 200
-                assert elapsed_timeout < 0.48, f"{slow_path} expected ~0.12s transport cutoff, took {elapsed_timeout:.3f}s"
                 timeout_body = resp_timeout.json()
                 assert timeout_body["meta"]["partial"] is True
                 gov_timeout_surface = timeout_body["meta"]["surfaces"]["governance_review_queue"]
@@ -707,11 +734,8 @@ def test_real_http_owner_readers_propagate_deadline_dedupe_sources_and_preserve_
 
             # 3. Real HTTP 503 on Deployment GET via default DeploymentPlanPort stays degraded (not healthy empty).
             with state_lock:
-                state["delays"] = {
-                    "/api/governance/approvals": 0.01,
-                    "/api/deployment/plans": 0.01,
-                    "/api/evolution/proposals": 0.01,
-                }
+                state["overlap_barrier"] = None
+                state["hold"] = None
                 state["status_codes"] = {"/api/deployment/plans": 503}
             resp_503 = client.get("/bff/management/human-inbox", headers=http_headers)
             assert resp_503.status_code == 200

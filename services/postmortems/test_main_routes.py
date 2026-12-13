@@ -500,6 +500,9 @@ def test_list_postmortems_bounded_paging_status_search_newest_first_and_total():
 
 def test_unpaged_published_caller_learning_feedback_bridge_unchanged(monkeypatch):
     monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", "fixture-memory-service-token")
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN", "fixture-capital-reader-token")
+    monkeypatch.delenv("PANTHEON_CAPITAL_AUTH_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("EVOLUTION_DEFAULT_TENANT_ID", "tenant-alpha")
     import io
     import json
     import urllib.request
@@ -566,15 +569,34 @@ def test_unpaged_published_caller_learning_feedback_bridge_unchanged(monkeypatch
         def __exit__(self, *args):
             return False
 
+    memory_payloads = []
+
     def _urlopen(req, timeout=5.0):
         full_url = req.full_url if hasattr(req, "full_url") else str(req)
         if "postmortems.local" in full_url:
             path = full_url.split("http://postmortems.local", 1)[-1]
             res = client.get(path)
             return _Resp(res.status_code, json.dumps(res.json()).encode("utf-8"))
+        if "capital.local" in full_url:
+            assert full_url == "http://capital.local/api/bindings/pcb-persona-alpha-paper"
+            assert req.get_header("Authorization") == "Bearer fixture-capital-reader-token"
+            assert req.get_header("X-tenant-id") == "tenant-alpha"
+            return _Resp(
+                200,
+                json.dumps(
+                    {
+                        "binding_id": "pcb-persona-alpha-paper",
+                        "tenant_id": "tenant-alpha",
+                        "capital_pool_id": "pool-001",
+                        "persona_id": "persona-real-owner-001",
+                        "status": "active",
+                    }
+                ).encode("utf-8"),
+            )
         if "evolution.local" in full_url:
             return _Resp(200, b"[]")
         if "memory.local" in full_url:
+            memory_payloads.append(json.loads(req.data.decode("utf-8")))
             return _Resp(200, json.dumps({"created": True}).encode("utf-8"))
         raise AssertionError(f"Unexpected URL: {full_url}")
 
@@ -582,12 +604,17 @@ def test_unpaged_published_caller_learning_feedback_bridge_unchanged(monkeypatch
     report = run_learning_feedback_bridge(
         evolution_api_url="http://evolution.local",
         postmortems_api_url="http://postmortems.local",
+        capital_api_url="http://capital.local",
         memory_api_url="http://memory.local",
         skip_openclaw_sync=True,
     )
     assert report["processed_postmortems"] == 1
     assert report["written_postmortems"] == ["pm-pub-1"]
     assert report["errors"] == []
+    assert len(memory_payloads) == 1
+    assert memory_payloads[0]["sponsor_persona_id"] == "persona-real-owner-001"
+    assert memory_payloads[0]["contributing_persona_ids"] == ["persona-real-owner-001"]
+    assert memory_payloads[0]["tenant_id"] == "tenant-alpha"
 
 
 

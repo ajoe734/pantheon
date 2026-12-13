@@ -895,28 +895,35 @@ def test_default_list_overlaps_persona_directory_and_registry_page_reads(
     The default view cannot overlap them: its owner-side hide input carries
     the directory's test Persona ids (see the next test)."""
     import threading
-    import time
 
-    delay = 0.4
     persona_directory = world.persona_directory
-    spans: Dict[str, Tuple[float, float]] = {}
+    overlap = threading.Barrier(2, timeout=5.0)
+    registry_entered = False
+    directory_entered = False
     lock = threading.Lock()
 
     def _slow_owner(url: str, **kwargs: Any) -> Any:
-        start = time.monotonic()
-        time.sleep(delay)
-        out = owner_http(url, **kwargs)
-        with lock:
-            spans.setdefault("registry", (start, time.monotonic()))
-        return out
+        nonlocal registry_entered
+        wait_here = False
+        if "page_size=20" in url and "page_size=200" not in url:
+            with lock:
+                if not registry_entered:
+                    registry_entered = True
+                    wait_here = True
+        if wait_here:
+            overlap.wait()
+        return owner_http(url, **kwargs)
 
     def _slow_directory(*args: Any, **kwargs: Any) -> Any:
-        start = time.monotonic()
-        time.sleep(delay)
-        out = persona_directory(*args, **kwargs)
+        nonlocal directory_entered
+        wait_here = False
         with lock:
-            spans["directory"] = (start, time.monotonic())
-        return out
+            if not directory_entered:
+                directory_entered = True
+                wait_here = True
+        if wait_here:
+            overlap.wait()
+        return persona_directory(*args, **kwargs)
 
     monkeypatch.setattr(world, "persona_directory", _slow_directory)
     app, _ = _build_app(monkeypatch, world)
@@ -928,8 +935,7 @@ def test_default_list_overlaps_persona_directory_and_registry_page_reads(
     first_page_reads = [c for c in world.owner_summary_calls if "page_size=20" in c[0] and "page_size=200" not in c[0]]
     assert len(first_page_reads) == 1
     assert len(world.directory_reads) == 1
-    (r0, r1), (d0, d1) = spans["registry"], spans["directory"]
-    assert max(r0, d0) < min(r1, d1), "registry page and persona directory reads did not overlap"
+    assert registry_entered and directory_entered and not overlap.broken
 
 
 def test_default_list_sends_one_owner_page_with_the_hide_input_after_the_directory(
@@ -1006,29 +1012,26 @@ def test_default_list_pool_contention_fails_truthfully_within_request_deadline(
 
     def _occupy(event: threading.Event) -> None:
         event.set()
-        release.wait(3)
+        release.wait(10.0)
 
     blockers = [pool.submit(_occupy, e) for e in ready]
     try:
-        assert all(e.wait(1) for e in ready)
-        timer = threading.Timer(0.8, release.set)
-        timer.start()
+        assert all(e.wait(5.0) for e in ready)
         with TestClient(app, raise_server_exceptions=False) as c:
-            started = time.monotonic()
             # include_test_personas keeps the page prefetched on the pool; the
             # default view sends its page after the directory, not via the pool.
             resp = c.get(
                 "/bff/strategies?page_size=20&include_test_personas=true", headers=HEADERS
             )
-            elapsed = time.monotonic() - started
+        # Route returned 503 at the request deadline while every pool blocker was still held.
+        assert not release.is_set()
+        assert all(not f.done() for f in blockers)
     finally:
         release.set()
-        timer.cancel()
         for f in blockers:
-            f.result(timeout=2)
+            f.result(timeout=5.0)
     assert resp.status_code == 503, resp.text
     assert resp.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
-    assert elapsed < 0.6
 
 
 def test_default_list_ranking_join_timeout_is_ranking_unavailable_not_500(

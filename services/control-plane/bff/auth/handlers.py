@@ -129,6 +129,22 @@ def _dev_profile(payload: Mapping[str, Any], deps: AuthDependencies) -> Dict[str
             precondition_failed="allowed_tenants",
             suggestion=f"Identity '{profile['identity']}' is bound to tenants {profile['allowed_tenants']}",
         )
+    requested_sources = payload.get("data_sources") or payload.get("dataSources")
+    if isinstance(requested_sources, str):
+        requested_sources = _csv(requested_sources)
+    if requested_sources is not None:
+        granted_sources = set(profile.get("data_sources") or ()) - {"*"}
+        if not isinstance(requested_sources, list) or any(
+            not isinstance(source, str) or source not in granted_sources for source in requested_sources
+        ):
+            raise deps.bff_error(
+                403,
+                ErrorCode.FORBIDDEN,
+                "Requested data_sources exceed the dev-login identity's bound data sources",
+                "AUTH_DEV_LOGIN_ESCALATION_DENIED",
+                precondition_failed="data_sources",
+                suggestion=f"Identity '{profile['identity']}' is bound to data sources {sorted(granted_sources)}",
+            )
     return profile
 
 
@@ -168,6 +184,8 @@ def _issue_token(
         "tenant_id": profile["tenant_id"],
         "allowed_tenants": profile["allowed_tenants"],
     }
+    if profile.get("data_sources"):
+        claims["data_sources"] = list(profile["data_sources"])
     if extra_claims:
         claims.update(extra_claims)
     preferred_username = _first(

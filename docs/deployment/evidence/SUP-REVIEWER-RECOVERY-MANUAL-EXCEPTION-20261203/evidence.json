@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-REVIEWER-RECOVERY-MANUAL-EXCEPTION-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "root_cause_class": "RC4 WP4.3 / SUP-RECOVERY-CROSS-FAMILY-REVIEWER-20261120 (#7681)",
+  "source_base": "3b181ca6baa900a53f6ab7a31c77b84702cf8f57",
+  "scope": [
+    ".orchestrator/supervisor.py",
+    ".orchestrator/review_independence.py",
+    ".orchestrator/test_supervisor.py",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/SUP-REVIEWER-RECOVERY-MANUAL-EXCEPTION-20261203/evidence.json"
+  ],
+  "delivery": {
+    "source_state": "ready for independent Codex2 review; not merged, not deployed, not runtime-promoted",
+    "live_runtime_state": "unchanged; command runtime remains e2ea916a12c9fff34c91e1f11838ae80c0e5b6df; zero live state mutations performed; active workers and operator holds preserved",
+    "runtime_promoted": false
+  },
+  "live_instance": {
+    "task_id": "BFF-COCKPIT-PARALLEL-READS-REVERT-20261203",
+    "pr": 8369,
+    "head_sha": "ceeedc06c4177f570804ee30ac455b6047a711c3",
+    "replay_path": "/tmp/pantheon-cockpit-review-recovery-uzgig63h/readback.json",
+    "replay_sha256": "368626e98fe363a712f115f9f981669dc2df7d1259af776801128d4968a2b86a",
+    "observed_at": "2026-12-03T22:52:20Z",
+    "canonical_status": "review",
+    "owner": "Codex",
+    "reviewer": "Codex2",
+    "generation": 4,
+    "pending_receipt_id": "lost-lease-5db1fe821a5b6ff547fcba123968cd523c523f2ea4eae695a6b28b613fa05de4",
+    "fence_generation": 4,
+    "replacement_generation": null,
+    "auditing_event_id": "human-ops-task-reassigned-9d73ec76a48ab69de2e11016361eb58d3cc7485ae7cb2084d83e778765e5dfac",
+    "read_only_audit_probe": "Verified read-only on live coordination-root ai-status.json and ai-activity-log.jsonl: _audited_manual_reviewer_recovery_exception resolved human-ops-task-reassigned-9d73ec76a48ab69de2e11016361eb58d3cc7485ae7cb2084d83e778765e5dfac (source=caller) in 0.0053s with zero writes.",
+    "post_promotion_verification": "After independent Codex2 review, canonical merge to dev, and authorized supervisor runtime promotion, verify native lost-lease reviewer recovery on BFF-COCKPIT-PARALLEL-READS-REVERT-20261203 if its pending receipt is still active; preserve all active workers and operator holds."
+  },
+  "implementation": {
+    "review_independence": "Added validate_manual_review_independence_exception and find_audited_manual_reviewer_recovery_exception in .orchestrator/review_independence.py. Only caller-supplied manual exceptions (source=caller with parseable family=reason stated_evidence and non-empty considered reasons) appointed by an authorized actor (Human/Ops) qualify.",
+    "supervisor_recovery": "Wired _task_governance_activity_events, _has_eligible_cross_family_reviewer_fallback, and _audited_manual_reviewer_recovery_exception into worker_recovery_assignment_pair and _persist_task_reassignment_locked in .orchestrator/supervisor.py. Preserves the unchanged authorized (owner, reviewer) pair during lost-lease worker_process_missing review recovery when no configured cross-family fallback is currently eligible and task-scoped audit proves the unrevoked manual exception.",
+    "fail_closed_invariants": [
+      "Validates current delivery_binding.head_sha against receipt.previous.continuation.source.head_sha and prior handoff audit; rejects changed heads, subsequent handoffs, or reopens.",
+      "Validates task generation, receipt task_generation, fence_generation, canonical worker_recovery pointer, recovery_role == reviewer, reason_kind == worker_process_missing, and recorded prior/current owner, reviewer, and worker identities.",
+      "Preserves cross-family policy for any new reassignment, non-recovery reassignment, changed owner/reviewer roles, or newly eligible cross-family fallback (both idle and momentarily busy).",
+      "Fails closed on absent audit log, missing appointment, forged event_id digest, unauthorized actor, runtime_snapshot (non-caller) exception, or any explicit hold (blocked status, waiting_for, open blocker, review_decision_intent, or held receipt).",
+      "Preserves account quota/limit evidence on exhausted slots, respects per-account concurrency and duplicate-launch fences, and keeps status == review (never approves a review)."
+    ],
+    "locking_and_latency": "Reads active ai-activity-log.jsonl first under rank-3 shared activity_audit_lock_file (safe both unlocked and under rank-2 task_state; lock-free load_runtime_state_snapshot never acquires rank-1 runtime_admission). Observed latency on live 3.3 MB ai-activity-log.jsonl is 5.3 ms; falls back to bounded 24h _recent_activity_sources_unlocked only when the active log rotated after the appointment or lacks the prior handoff."
+  },
+  "runtime_budget": {
+    "added_scheduled_jobs": 0,
+    "added_persistent_writers": 0,
+    "added_emitters_or_files": 0,
+    "existing_writer_impact": "Reuses existing canonical task_reassigned activity event and existing worker_recovery_receipts state; copies the bounded manual review_independence_exception (<1 KiB, considered reasons capped at 120 chars) plus preserved_from_event_id only on a recovered unchanged-pair review continuation."
+  },
+  "verification": [
+    {
+      "name": "PR #8369 and manual reviewer recovery focused regressions (pre-merge)",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 60 .venv-pantheon/bin/python3 -m unittest test_supervisor.ManualReviewerRecoveryExceptionTests -v",
+      "exit_code": 0,
+      "tests_passed": 6,
+      "subtests_included": 18,
+      "duration_seconds": 0.663,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-manual-exc-focused.log",
+      "log_sha256": "4fee56ee68c05bd1cae6021b44e595f0696ff0055b8aef37ceb70618cf55ea76"
+    },
+    {
+      "name": "Full native supervisor unittest suite",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 300 .venv-pantheon/bin/python3 -m unittest discover -s .orchestrator -p test_supervisor.py -q",
+      "exit_code": 0,
+      "tests_passed": 453,
+      "duration_seconds": 66.546,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-manual-exc-supervisor-full.log",
+      "log_sha256": "dfca0755cdc568c5e79bdf0ef3a3cafd51986e06015141b4b07a90ead69cbbeb"
+    },
+    {
+      "name": "Related orchestrator recovery, boundary, and shared-quota pytest suites",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 180 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_recovery_contract_boundaries.py .orchestrator/test_supervisor_import_boundary.py .orchestrator/test_shared_quota_config.py .orchestrator/rewrite/test_worker_recovery.py",
+      "exit_code": 0,
+      "tests_passed": 58,
+      "subtests_passed": 116,
+      "duration_seconds": 8.97,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-manual-exc-related-pytest.log",
+      "log_sha256": "5a988ef4f95193f6a8e3a1c12190681746bb4582ec4b21165a041fcfe36a5040"
+    },
+    {
+      "name": "Runtime-pin and coordinator review exception regressions",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 120 .venv-pantheon/bin/python3 -m unittest scripts.test_status_command_runtime_pin scripts.test_ai_status.CoordinatorReviewExceptionTests -v",
+      "exit_code": 0,
+      "tests_passed": 20,
+      "duration_seconds": 8.931,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-manual-exc-scripts-focused.log",
+      "log_sha256": "fb770e61a8ece9eaecd70325ff410a58f7bbd89b12c0c8b2557fb4192fa24263"
+    },
+    {
+      "name": "Post-origin/dev-merge focused manual recovery and review-independence regressions",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 90 .venv-pantheon/bin/python3 -m unittest test_supervisor.ManualReviewerRecoveryExceptionTests test_supervisor.ReviewIndependenceExceptionEvidenceTests -v",
+      "exit_code": 0,
+      "tests_passed": 10,
+      "duration_seconds": 0.687,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-manual-exc-postmerge-focused.log",
+      "log_sha256": "570b96be3faafb11aef3c3a35c97ce0912b69233aab5c7ec494bb8c5e04ecf8c"
+    }
+  ],
+  "residual_findings": [
+    {
+      "surface": ".orchestrator/dispatch_policy.py (lines 431-436, outside task artifact contract)",
+      "summary": "build_delivery_admission_snapshot populates account_limits only from dispatch_loop_agent_ids(config) (logical agents), not from worker_slots whose provider.account does not also appear on a logical agent. Live coordination-root/.orchestrator/config.json assigns every slot account (codex1, codex2) to a logical agent as well, so live dispatch is unaffected; a future config with a slot-only account name would evaluate account_limit=0 unless worker_slots are included.",
+      "suggested_class": "RC4 WP4.3 / development tooling dispatch admission"
+    }
+  ]
+}

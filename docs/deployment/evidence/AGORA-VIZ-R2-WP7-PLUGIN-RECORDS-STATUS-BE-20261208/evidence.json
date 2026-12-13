@@ -1,0 +1,49 @@
+{
+  "task_id": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "scope": "wp7_d1_be_canonical_plugin_records_and_authorized_status_endpoint",
+  "delivery_state": "source_ready_for_review",
+  "completed": {
+    "canonical_persistence": "services/control-plane/bff/agora/widget_runtime_records.py + idempotent services/control-plane/bff/agora/trading_room/migrations/002_agora_plugin_runtime_records.sql (sha256: e832b64e5576ff6c67f8abed9da503fc077ef3d8e16d6fdeb5b1843ccfe81c30) applied via trading_room/library_pg.run_migrations without modifying Library 001. Persists widget_plugin_proposals, widget_plugin_release_state (PK (plugin_id, plugin_version)), widget_plugin_release_audit, and widget_plugin_mutation_quota. Enforces PluginArtifactManifestV1 canonical serialization/digesting, independent review, immutable per-version identity, CAS via state_revision, idempotent terminal revocation, 100/day ordinary mutation cap, reserved emergency revocation envelope unblocked by ordinary quota exhaustion, and 90-day TTL pruning preserving revoked tombstones.",
+    "storage_manifest": "docs/operations/storage-manifest.json registers all four 002_agora_plugin_runtime_records.sql tables as bound_status=bounded with cadence, cap, size, count_at_hosted_scale, growth_driver, growth_per_day, cleanup, bound_proof, and exact migration_spec sha256; scripts/check_storage_manifest.py passes with 0 failures.",
+    "authorized_status_endpoint": "services/control-plane/bff/agora/widget_runtime_status.py implements context-authorized POST /bff/agora/widget-runtime/status (strict PluginRuntimeStatusRequestV1 -> PluginRuntimeStatusResponseV1 per SD_FREEZE_PLUGIN_RUNTIME §5.2, HTTP 200 full/unchanged with no 304, 32 KiB request / 64 KiB response caps) and GET /bff/agora/widget-runtime/status (query-parameter read returning exact PluginArtifactManifestV1 identity, registry_release, revocation state, issued_at, and lease_seconds=120). Both enforce authenticated Agora scope, private-context 404 masking, 409 revision conflict, server-derived Library installation/preview tombstone enforcement (revoked -> blocked_revoked / LIBRARY_RELEASE_REVOKED; unlisted retains existing installations), exact Registry pin and host_api_version='1.0.0' verification, 120 req/hr per-principal rate limiting with Retry-After, 5s execution deadline, fail-closed 503 on missing/failing authority, ETag + Cache-Control: private, no-store, and strictly read-only execution.",
+    "thin_router_and_app_factory_wiring": "Mounted create_widget_runtime_status_router in services/control-plane/bff/agora/router.py with injectable plugin_record_store (fail-closed None on PG init failure or explicit None) and wired app_factory.py dependency passthrough + app.state.plugin_record_store."
+  },
+  "artifacts": [
+    "services/control-plane/bff/agora/widget_runtime_records.py",
+    "services/control-plane/bff/agora/widget_runtime_status.py",
+    "services/control-plane/bff/agora/test_widget_runtime_status.py",
+    "services/control-plane/bff/agora/trading_room/migrations/002_agora_plugin_runtime_records.sql",
+    "services/control-plane/bff/agora/router.py",
+    "services/control-plane/bff/core/app_factory.py",
+    "docs/operations/storage-manifest.json",
+    "docs/deployment/evidence/AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208/evidence.json",
+    "services/control-plane/bff/tests/test_agora_router.py",
+    "services/control-plane/bff/tests/test_agora_route_ownership.py"
+  ],
+  "verification": {
+    "real_postgres_16": "postgres:16-alpine ephemeral container with TEST_DATABASE_URL set: pytest -vv services/control-plane/bff/agora/test_widget_runtime_status.py -> 12 passed, 0 skipped, 0 failed (migration 002 idempotency, digest drift fail-closed, proposal/review/release/CAS/deprecation/idempotent-revocation, quota bypass for emergency revocation, PG16 end-to-end HTTP POST/GET + Library tombstone + plugin revocation)",
+    "router_and_ownership_suites": "pytest -q services/control-plane/bff/agora/test_widget_runtime_status.py services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_route_ownership.py services/control-plane/bff/tests/test_bff_async_route_handlers_guard.py -> 50 passed, 1 skipped (PG test skipped without TEST_DATABASE_URL), 0 failed",
+    "contracts_and_architecture_suites": "pytest -q services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/tests/test_bff_test_architecture.py tests/contracts/test_agora_registry_v3_bundle.py -> 108 passed, 0 failed",
+    "main_composition_suite": "pytest -q services/control-plane/bff/tests/test_bff_main_composition.py -> 57 passed, 0 failed",
+    "storage_manifest_check": "python3 scripts/check_storage_manifest.py -> passed: true, 0 failures, 45 bounded entries"
+  },
+  "residual_findings_outside_scope": [
+    {
+      "file": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py:49",
+      "finding": "test_migration_creates_ten_library_tables_and_is_idempotent asserts exact equality `[v for v, _ in ledger] == ['001_agora_library_and_idempotency.sql']` against trading_room_schema_migrations. Because library_pg.run_migrations() applies all migrations/[0-9][0-9][0-9]_*.sql files in order, adding 002_agora_plugin_runtime_records.sql causes that exact-list assertion to fail when TEST_DATABASE_URL is set (confirmed empirically against postgres:16-alpine: saw ['001_agora_library_and_idempotency.sql', '002_agora_plugin_runtime_records.sql']). File is outside this task's declared artifact scope; needs follow-up update to assert `'001_agora_library_and_idempotency.sql' in [v for v, _ in ledger]` or `== [p.name for p in library_pg.migration_files()]`.",
+      "suggested_class": "RC4"
+    },
+    {
+      "file": "services/control-plane/bff/tests/test_http_auth_composition_owner.py:248",
+      "finding": "Pre-existing unrelated failure observed during composition spot-check: TestLifespanAndProviderReadiness.test_lifespan_lifecycle_and_clean_shutdown asserts len(tasks_created) == 1 but personas/service.py:6788 spawns a second task inside lifespan (not touched by this task).",
+      "suggested_class": "RC4"
+    }
+  ],
+  "limits": [
+    "Source-level and local real-PG16 verification only; not deployed or accepted on hosted dev.",
+    "widget_registry.v2.json and widget_registry.v3.json remain unchanged and contain 0 plugin entries; actual plugin activation in a successor Registry release belongs to WP-7 activation/Registry release tasks.",
+    "Frontend shared runtimeStatus.ts poller and PluginHost wiring belong to execute-plans WP-7 FE tasks."
+  ]
+}

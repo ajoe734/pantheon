@@ -57,6 +57,12 @@ def build_hosted_shaped(root: Path, dates: Sequence[str], symbols: int = HOSTED_
             files.append({**entry, "path": entry["path"].replace(d0, d), "bytes": path.stat().st_size})
         manifest = {**template, "trade_date": d, "files": files, "bytes": sum(f["bytes"] for f in files),
                     "content_digest": hashlib.sha256(digest_text.replace(d0, d).encode("utf-8")).hexdigest()}
+        # the survivorship summary is bound to the manifest's digest/files, so recompute it for this date as write_day does
+        manifest.pop("survivorship_evidence", None)
+        manifest["survivorship_evidence"] = dbs.build_day_survivorship_evidence(
+            d, manifest, {rid: {"captures": caps} for rid, caps in (manifest.get("lineage_captures") or {}).items()},
+            [r for r in rows if r.get("close") is None and r.get("trading_status") == "not_traded"],
+        )
         store._manifest_path(d).write_bytes(
             json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         refs = [{"lineage_ref": "run-1"}]

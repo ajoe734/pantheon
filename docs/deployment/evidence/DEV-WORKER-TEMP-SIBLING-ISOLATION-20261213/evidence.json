@@ -1,0 +1,29 @@
+{
+  "task_id": "DEV-WORKER-TEMP-SIBLING-ISOLATION-20261213",
+  "register": "RC3 WP3.5, following #7538 and #8128",
+  "base": "1350b447321e2ddecdcce0a3fd796b11ea04a970",
+  "coordinator_replay_sha256": "6757149ec8a1b6abf2bdf70eef82307aacc568fefd58f97bdbef6017e0099c43",
+  "replay": {
+    "case": "test_supervisor.SupervisorCycleLatencyRecoveryTests.test_supervisor_cycle_metrics_and_latency_under_1600_records_fixture_load",
+    "isolation": "Disposable git archives of .orchestrator and scripts. Outer bwrap restricted writes to the fixture. Nested bind_worker_sandbox used a private PID namespace, env -i, fixture HOME and own TMPDIR. PANTHEON_WORKER_TEMP_ROOT was pinned for setup and DEFAULT_WORKER_TEMP_ROOT redirected to the same fixture before the test cleared the environment.",
+    "method": "Only this test ran. Its launcher is mocked. Stub unrelated delivery health observations, storage, catalog and worktree cleanup. Require the exact fixture root at prune_orphan_worker_temp and delegate with is_alive returning false. Inspect 3111222-codex-simulated-only/keep from outside the sandbox.",
+    "before": "On both 577e522d3 and 1350b4473 the cycle passed, called the sweep once and lost the marker.",
+    "after": "On both bases the cycle passed, called the sweep once and retained the sibling marker and own directory."
+  },
+  "validation": {
+    "fixture": "Fresh private directories under the leased TMPDIR. Set F to their parent, with existing home, s and m children. Provisioned .venv-pantheon via scripts/dev/provision_python_distribution.py with the supplied dependency interpreter.",
+    "command": "env -i PATH=/usr/bin:/bin:/usr/local/bin HOME=$F/home TMPDIR=$F/s PANTHEON_WORKER_TEMP_ROOT=$F/m PYTHONDONTWRITEBYTECODE=1 timeout 90 .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider -q -rs .orchestrator/test_worker_runner.py .orchestrator/rewrite/test_worker_workspace.py::WorkerTempDirTests .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_workspace.py::WorkerWorkspaceModuleTests .orchestrator/test_worker_runner_heartbeat.py::TestCrossRepoLeasedWorktreeWriteBoundary::test_bind_worker_sandbox_argument_structure .orchestrator/test_worker_runner_heartbeat.py::TestCrossRepoLeasedWorktreeWriteBoundary::test_bind_worker_sandbox_reopens_only_selected_linked_gitdir .orchestrator/test_worker_runner_heartbeat.py::TestCrossRepoLeasedWorktreeWriteBoundary::test_atomic_task_store_write_succeeds_and_runtime_sibling_stays_read_only .orchestrator/test_worker_runner_heartbeat.py::TestCrossRepoLeasedWorktreeWriteBoundary::test_linked_task_worktree_can_rebase_without_mutating_source_checkout .orchestrator/test_worker_runner_heartbeat.py::TestCrossRepoLeasedWorktreeWriteBoundary::test_bind_worker_sandbox_protects_worktrees_under_tmp",
+    "result": "37 tests and 4 subtests passed, no skips. git diff --check passed.",
+    "sandbox": "Real nested bubblewrap on fixture default and custom roots. EROFS for marker overwrite, default fallback overwrite, symlink unlink, sibling rename and shared parent mkdir. Own mktemp, git init and cc -c succeeded. Checked scratch and cache mount order, leased Git metadata, linked rebase and atomic fixture state writes.",
+    "lifecycle": "Exclusive creation rejects collisions and symlinks. Read-only or unreadable mount metadata prevents PID checks. Host fixtures retained live runs, removed a reaped Python process directory without a liveness stub, and removed the finished lease. Existing storage caps and pressure tests passed."
+  },
+  "runtime_budget": {
+    "change": "No new job, writer or retained state. Zero additional disk bytes per day. One required read-only parent bind per managed root present at launch (at most two), one writable child bind per lease. Mounts expire with the namespace. One statvfs per eligible sweep, no extra per-sibling mounts.",
+    "existing": "One 0700 directory per concurrent run. Usage scales with concurrency times run size (historical peak about 3 GB per run, not a hard quota). Runner finally removes its directory. Host orphan pass every 600 seconds plus cycle delay. Non-run idle retention 72 hours and 30 GiB dispatch floor unchanged."
+  },
+  "limits": [
+    "Requires a dedicated non-symlink root. Host cleanup still needs host PID visibility. The writable child exception is specific to the runner-created directory. Read-only siblings remain readable.",
+    "No real host sweep, worker launch, provider call or live promotion. The replay demonstrates a mechanism and does not attribute the observed host incidents to a process.",
+    "Fresh independent review and integration precede separate coordinator-controlled runtime activation."
+  ]
+}

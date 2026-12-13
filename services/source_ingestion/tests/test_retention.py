@@ -715,10 +715,67 @@ def test_hosted_shape_sweep_of_300_expired_warrants_is_bounded_and_never_blocks_
     assert not [s for s in left if s in codes["expiring"]]
     assert warrant_rows <= listed_warrants * days
     # The sweep's snapshot deletes are the only part that takes the snapshot writer lock, in transactions of at most
-    # SNAPSHOT_BATCH symbols: a writer waits at most one transaction (< 250 ms) and WAL readers wait for none (< 100 ms).
-    assert max(batch_ms) < 250 and max(snap_r, default=0) < 100
-    assert max(snap_w, default=0) < 250
+    # SNAPSHOT_BATCH symbols. The latencies above are recorded as evidence only; the bound is structural and is
+    # asserted by test_snapshot_delete_uses_bounded_transactions_and_never_blocks_readers (no assertion on elapsed time).
+    assert real["stores"]["snapshot_current"]["deleted_symbols"] == expiring
     assert real["report_bytes"] <= ret.REPORT_MAX_BYTES
+
+
+def test_snapshot_delete_uses_bounded_transactions_and_never_blocks_readers(tmp_path):
+    """Structural form of the hosted bound: every sweep delete is its own transaction of at most SNAPSHOT_BATCH symbols
+    (the longest a snapshot writer waits), and a reader is served while a delete transaction is still open."""
+    import contextlib
+
+    n_expired = 2 * ret.SNAPSHOT_BATCH + 5
+    expired = [f"05{i:04d}" for i in range(n_expired)]
+    snap = _snapshot_store(tmp_path, n_shares=5, warrants=expired, listed=[])
+    pin = tmp_path / "pins.json"
+    pin.write_text("{}")
+    root = tmp_path / "store"
+    sweeper = RetentionSweeper(daily_bars_store=DailyBarsStore(root), report_path=tmp_path / ret.REPORT_FILENAME,
+                               listing_state_path=tmp_path / "security-listing.jsonl", snapshot_store=snap,
+                               pin_source=PinSource([pin]), keyed_root=root, environ={ret.MODE_ENV: "delete"},
+                               today=lambda: TODAY)
+    backend = snap._backend
+    original_transaction = backend.transaction
+    transactions: list[set[str]] = []
+    in_txn, release = threading.Event(), threading.Event()
+
+    @contextlib.contextmanager
+    def recording_transaction():
+        symbols: set[str] = set()
+        transactions.append(symbols)
+        with original_transaction() as tx:
+            original_delete = tx.delete
+
+            def delete(key):
+                symbols.add(key[0])
+                if len(transactions) == 1 and not in_txn.is_set():
+                    in_txn.set()
+                    release.wait(30)  # the delete transaction stays open; not asserted, failing to release fails the test
+                return original_delete(key)
+
+            tx.delete = delete
+            yield tx
+
+    backend.transaction = recording_transaction
+    plan = {"expired_symbols": [f"{s}.TWSE" for s in expired], "records": n_expired, "bytes": 0}
+    stores: dict = {"snapshot_current": {}}
+    worker = threading.Thread(target=sweeper._apply_snapshot, args=(plan, stores))
+    worker.start()
+    try:
+        assert in_txn.wait(30)
+        # Event proof: the first delete transaction is open (writer lock held) and a reader is still served.
+        assert snap.get(f"{SHARES[0]}.TWSE") is not None
+        assert snap.get(f"{expired[0]}.TWSE") is not None  # the uncommitted delete is not visible
+        assert not release.is_set() and worker.is_alive()
+    finally:
+        release.set()
+        worker.join(30)
+    assert not worker.is_alive()
+    assert len(transactions) == -(-n_expired // ret.SNAPSHOT_BATCH)
+    assert max(len(symbols) for symbols in transactions) <= ret.SNAPSHOT_BATCH
+    assert stores["snapshot_current"]["deleted_symbols"] == n_expired
 
 
 def _hosted_snapshot(tmp_path, codes):

@@ -7,22 +7,27 @@ and executes the AlphaRevalidationWorker to produce non-stub ExperimentRun recor
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from services.research.alpha_replication.admission import ReplicationAdmissionStore
-from services.research.alpha_replication.controller_state import ControllerState, ControllerStateStore
+from services.research.alpha_replication.controller_state import ControllerState, ControllerStateStore, utc_now
 from services.research.alpha_replication.queue import AlphaReplicationQueue
-from services.research.alpha_replication.revalidation_worker import AlphaRevalidationWorker
+from services.research.alpha_replication.revalidation_worker import (
+    CARD_EVALUATION_MAX_SECONDS,
+    AlphaRevalidationWorker,
+)
 from services.research.experiment_orchestrator.authority import ExperimentAuthority
 from services.service_token_file import configured_service_token
 
@@ -83,6 +88,51 @@ class SeedLineageCounter:
                 self._source_ids.add(source_id)
 
 
+class _CardDraftHoldPass:
+    """In-memory tally of drafts held for unserved gate inputs across one full cursor pass.
+
+    Published counts are bounded by the number of catalogued datasets (no per-draft list, no new store).
+    """
+
+    def __init__(self) -> None:
+        self._active = False
+        self._held_ids: set[str] = set()
+        self._missing_by_dataset: dict[str, set[str]] = {}
+        self._last_full_pass: dict[str, Any] = {"held_drafts": 0, "missing_datasets": {}}
+
+    def begin_if_start(self, cursor_before: str | None) -> None:
+        if cursor_before is None:
+            self._active = True
+            self._held_ids = set()
+            self._missing_by_dataset = {}
+
+    def record_held(self, registry_id: str, missing_datasets: Sequence[str]) -> None:
+        if not self._active:
+            return
+        key = registry_id or f"anon:{len(self._held_ids)}"
+        self._held_ids.add(key)
+        for dataset in missing_datasets:
+            self._missing_by_dataset.setdefault(dataset, set()).add(key)
+
+    def finish_if_wrapped(self, cursor_after: str | None) -> None:
+        if self._active and cursor_after is None:
+            self._last_full_pass = {
+                "held_drafts": len(self._held_ids),
+                "missing_datasets": {
+                    ds: len(ids) for ds, ids in sorted(self._missing_by_dataset.items())
+                },
+            }
+            self._active = False
+            self._held_ids = set()
+            self._missing_by_dataset = {}
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "held_drafts": int(self._last_full_pass["held_drafts"]),
+            "missing_datasets": dict(self._last_full_pass["missing_datasets"]),
+        }
+
+
 class ReplicationControllerConfig:
     def __init__(
         self,
@@ -113,7 +163,15 @@ class ReplicationControllerConfig:
         # (main) so a mounted credential or dataset pointer that appears later enables the path and
         # one that disappears disables it, with the reason on the health file. Never a fallback.
         self.card_wiring_builder = card_wiring_builder
+        # A card evaluation outlives the 240 s health window: while one runs, a thread re-saves the controller state
+        # every ``evaluation_heartbeat_seconds`` for at most ``evaluation_max_seconds``; past that a hung evaluation
+        # stops being refreshed and the container turns unhealthy.
+        self.evaluation_heartbeat_seconds = float(os.getenv("ALPHA_REPLICATION_EVALUATION_HEARTBEAT_SECONDS", "60"))
+        self.evaluation_max_seconds = float(
+            os.getenv("ALPHA_REPLICATION_CARD_EVALUATION_MAX_SECONDS", str(CARD_EVALUATION_MAX_SECONDS)))
+        self.memory_probe: Any = None  # tests only: () -> (rss_bytes, limit_bytes)
         self.card_draft_cursor: str | None = None
+        self.card_draft_holds = _CardDraftHoldPass()
         self.card_admission_switch: Any = lambda: True  # production entry point installs the env switch
         self.card_path_status: dict[str, Any] = {
             "enabled": all((card_registrar, card_matcher, demands_provider)),
@@ -141,6 +199,8 @@ def refresh_card_wiring(config: "ReplicationControllerConfig") -> dict[str, Any]
     if not config.card_admission_switch():
         # switch off: no wiring is built and nothing downstream reads Registry drafts
         config.card_registrar = config.card_matcher = config.demands_provider = config.dataset_resolver = None
+        config.card_draft_cursor = None
+        config.card_draft_holds = _CardDraftHoldPass()
         config.card_path_status = {"enabled": False, "reason": "card_path_disabled", "missing": []}
         return config.card_path_status
     wiring = config.card_wiring_builder()
@@ -209,32 +269,111 @@ def _list_card_admission_drafts(config: "ReplicationControllerConfig", tenant_id
     return entries
 
 
-def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str) -> list[dict[str, Any]]:
-    """Research owner: admit card-derived specs the discovery scorer matched to an open demand."""
-    from services.research.alpha_replication.admission import CardSpecAdmissionOwner
+def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
+    """``readiness(entry, demand)`` for the admission owner: None when a card can be evaluated now, else the reason.
 
+    Asked after the demand match and before the Governance proposal. It applies the checks the evaluation itself
+    will apply (the weekly template evaluation is not running a batch, memory allows a 60-symbol evaluation, and
+    the governed evaluation dataset loads), so no card is approved while its data is unavailable."""
+    from services.research.alpha_replication.card_production_wiring import (
+        GOVERNED_MARKET_DATASET_ID,
+        WHOLE_MARKET_SCOPE,
+    )
+    from services.research.alpha_replication.revalidation_worker import (
+        MARKET_EVALUATION_LOCK,
+        TEMPLATE_BATCH_RUNNING_REASON,
+        memory_refusal,
+    )
+
+    def readiness(entry: Mapping[str, Any], demand: Mapping[str, Any]) -> str | None:
+        if MARKET_EVALUATION_LOCK.locked():
+            return TEMPLATE_BATCH_RUNNING_REASON
+        over = memory_refusal(config.memory_probe)
+        if over:
+            return over
+        if config.dataset_resolver is None:
+            return "evaluation_data_unavailable:dataset_resolver_not_wired"
+        try:
+            resolved = config.dataset_resolver(
+                {"dataset_id": GOVERNED_MARKET_DATASET_ID, "scope": WHOLE_MARKET_SCOPE})
+        except Exception as exc:  # noqa: BLE001 - named, never discarded
+            return f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500]
+        if not isinstance(resolved, Mapping) or not resolved.get("records"):
+            return "evaluation_data_unavailable:no_records"
+        return None
+
+    return readiness
+
+
+def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
+                      queue: AlphaReplicationQueue | None = None) -> list[dict[str, Any]]:
+    """Research owner: admit card-derived specs the discovery scorer matched to an open demand.
+
+    Bounded: no new admission while an admitted card waits for its evaluation (a Governance approval expires
+    after 72 h, so approvals must not pile up), and at most one new admission per tick."""
+    from services.research.alpha_replication.admission import (
+        CardSpecAdmissionOwner,
+        _card_wiring,
+        card_unserved_datasets,
+    )
+
+    queue = queue or AlphaReplicationQueue(config.data_dir)
+    if queue.has_waiting(tenant_id, source_kind="card"):
+        return [{"status": "waiting", "reason": "admitted_card_awaiting_evaluation"}]
     owner = CardSpecAdmissionOwner(
-        registrar=config.card_registrar, store=config.admission_store, matcher=config.card_matcher
+        registrar=config.card_registrar, store=config.admission_store, matcher=config.card_matcher,
+        readiness=card_evaluation_readiness(config),
     )
     demands = list(config.demands_provider(tenant_id))
+    cursor_before = getattr(config, "card_draft_cursor", None)
+    drafts = _list_card_admission_drafts(config, tenant_id)
+    cursor_after = getattr(config, "card_draft_cursor", None)
+    holds = getattr(config, "card_draft_holds", None)
+    if holds is not None:
+        holds.begin_if_start(cursor_before)
     results: list[dict[str, Any]] = []
-    for entry in _list_card_admission_drafts(config, tenant_id):
+    admitting = True
+    for entry in drafts:
         if (entry.get("metadata") or {}).get("tenant_id") != tenant_id:
+            continue
+        if not admitting:
+            # Admission already stopped for this tick (newly_admitted or deferred); classify remaining
+            # already-fetched drafts purely in memory so the full-pass held count stays exact with zero I/O.
+            if (
+                entry.get("artifact_type") == "strategy_spec"
+                and _card_wiring(entry).get("status") == "gate_ready"
+            ):
+                missing = card_unserved_datasets(entry)
+                if missing and holds is not None:
+                    holds.record_held(str(entry.get("registry_id") or ""), missing)
             continue
         try:
             outcome = owner.admit(entry, demands)
         except Exception as exc:  # noqa: BLE001 - one spec never blocks the tick
             outcome = {"status": "error", "registry_id": entry.get("registry_id"),
                        "reason": f"{type(exc).__name__}:{str(exc)[:160]}"}
-        if outcome["status"] != "draft" or outcome.get("reason") == "no_open_demand_match":
+        reason = str(outcome.get("reason") or "")
+        if outcome.get("status") == "draft" and reason.startswith("needs_data:"):
+            missing_names = [ds for ds in reason.removeprefix("needs_data:").split(",") if ds]
+            if holds is not None and missing_names:
+                holds.record_held(str(entry.get("registry_id") or ""), missing_names)
+        if outcome["status"] != "draft" or reason == "no_open_demand_match":
             results.append(outcome)
+        if outcome.get("status") == "deferred" or outcome.get("newly_admitted"):
+            admitting = False
+    if holds is not None:
+        holds.finish_if_wrapped(cursor_after)
     return results
 
 
 def _register_card_passes(config: "ReplicationControllerConfig", worker: Any, tenant_id: str,
                           approved: list[dict]) -> list[dict[str, Any]]:
     """Register passing card runs through the template path's registration function."""
-    from services.research.alpha_replication.admission import register_card_pass
+    from services.research.alpha_replication.admission import (
+        card_run_registered,
+        discard_card_evaluation,
+        register_card_pass,
+    )
 
     demands = {d["demand_id"]: d for d in config.demands_provider(tenant_id)}
     results: list[dict[str, Any]] = []
@@ -250,9 +389,14 @@ def _register_card_passes(config: "ReplicationControllerConfig", worker: Any, te
             meta = run.get("metadata") or {}
             if run.get("status") != "completed" or (meta.get("replication_gate") or {}).get("admission_status") != "admitted":
                 continue
+            run_key = str(meta.get("backtest_run_id") or "")
+            if run_key and card_run_registered(config.data_dir, run_key):
+                continue  # registered: its evaluation was dropped from card_backtest_evaluations.json
             try:
                 reg = register_card_pass(registrar=config.card_registrar, entry=entry, demand=demand,
                                          run_metadata=meta)
+                if run_key:
+                    discard_card_evaluation(config.data_dir, run_key)
                 results.append({"registry_id": entry["registry_id"], "run_id": run.get("run_id"), **reg})
             except Exception as exc:  # noqa: BLE001
                 results.append({"registry_id": entry["registry_id"], "run_id": run.get("run_id"),
@@ -289,7 +433,7 @@ def _queue_payload_from_registry_entry(
     version = str(entry.get("version") or "").strip()
     if str(spec.get("strategy_id") or "").strip() != strategy_id:
         raise ValueError("embedded StrategySpec strategy_id does not match registry entry")
-    return {
+    payload = {
         "tenant_id": bound_tenant,
         "strategy_spec_id": entry.get("registry_id"),
         "strategy_id": strategy_id,
@@ -300,6 +444,9 @@ def _queue_payload_from_registry_entry(
         "approver": entry.get("approver"),
         "approved_at": entry.get("approved_at"),
     }
+    if isinstance(spec.get("metadata"), Mapping) and isinstance(spec["metadata"].get("card_wiring"), Mapping):
+        payload["source_kind"] = "card"  # queue default is "spec"
+    return payload
 
 
 def build_loop_writer(*, dsn: str, state: ControllerState) -> Any:
@@ -322,8 +469,42 @@ _TICK_TIMEOUT_SECONDS = 30
 
 
 def _controller_lease_seconds(config: ReplicationControllerConfig) -> int:
-    """Lease must outlive one steady-state interval plus one tick budget."""
-    return int(config.interval_seconds) + _TICK_TIMEOUT_SECONDS
+    """Lease must outlive one steady-state interval plus one tick budget (a tick that may evaluate a card runs
+    up to ``evaluation_max_seconds`` longer)."""
+    lease = int(config.interval_seconds) + _TICK_TIMEOUT_SECONDS
+    if config.card_registrar is not None:
+        lease += int(config.evaluation_max_seconds)
+    return lease
+
+
+def _evaluation_guard(config: ReplicationControllerConfig, state: ControllerState, store: ControllerStateStore) -> Any:
+    """Context manager factory held around work that outlives the health window (one card evaluation).
+
+    While inside, a thread re-saves the controller state (the health file's mtime) every
+    ``evaluation_heartbeat_seconds``, but only for ``evaluation_max_seconds``: an evaluation that hangs stops
+    being refreshed, the file ages past the 240 s window and the container turns unhealthy."""
+
+    @contextlib.contextmanager
+    def guard() -> Any:
+        stop = threading.Event()
+        deadline = time.monotonic() + config.evaluation_max_seconds
+
+        def beat() -> None:
+            while not stop.wait(config.evaluation_heartbeat_seconds):
+                if time.monotonic() >= deadline:
+                    return
+                state.heartbeat_at = utc_now()
+                store.save(state)
+
+        thread = threading.Thread(target=beat, name="card-evaluation-heartbeat", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=10)
+
+    return guard
 
 
 def _tick_evidence_ref(state: ControllerState) -> str:
@@ -351,9 +532,12 @@ def run_controller_tick(
         card_enabled = all((config.card_registrar, config.card_matcher, config.demands_provider))
         card_error: str | None = None
         card_admissions: list[dict[str, Any]] = []
+        queue = AlphaReplicationQueue(config.data_dir)
+        guard = _evaluation_guard(config, state, store)
         if card_enabled:
             try:
-                card_admissions = _admit_card_specs(config, state.tenant_id)
+                with guard():  # the readiness check loads the evaluation dataset
+                    card_admissions = _admit_card_specs(config, state.tenant_id, queue)
             except Exception as exc:  # noqa: BLE001 - a card owner outage never stops the queue
                 card_error = f"card_admission_unavailable:{type(exc).__name__}:{str(exc)[:200]}"
         # 1. Read admissions from ReplicationAdmissionStore for current tenant
@@ -390,7 +574,6 @@ def run_controller_tick(
         }
         
         # 2. Enqueue into AlphaReplicationQueue
-        queue = AlphaReplicationQueue(config.data_dir)
         enqueued_count = 0
         for entry in approved_specs:
             try:
@@ -417,6 +600,8 @@ def run_controller_tick(
             authority=config.authority,
             registry_url=config.registry_url,
             dataset_resolver=config.dataset_resolver,
+            evaluation_guard=guard,
+            memory_probe=config.memory_probe,
         )
         tick_result = worker.run_once(tenant_id=state.tenant_id)
         card_registrations: list[dict[str, Any]] = []
@@ -426,6 +611,7 @@ def run_controller_tick(
             except Exception as exc:  # noqa: BLE001
                 card_error = card_error or f"card_registration_unavailable:{type(exc).__name__}:{str(exc)[:200]}"
         
+        held_summary = config.card_draft_holds.snapshot()
         reconcile_meta = {
             "enqueued_new": enqueued_count,
             "processed": tick_result.get("processed", 0),
@@ -449,10 +635,21 @@ def run_controller_tick(
             "authority_receipts": tick_result.get("authority_receipts", []),
             "errors": tick_result.get("errors", []),
             "dispatch_mode": tick_result.get("dispatch_mode"),
+            # Why an evaluation did not start (data unavailable, memory, weekly evaluation running): on the queue
+            # entry too; nothing is spent. Verdicts are final: rejected entries are not retried.
+            "deferred": tick_result.get("deferred", []),
+            "rejected_strategy_spec_ids": tick_result.get("rejected_strategy_spec_ids", []),
+            "card_evaluations": tick_result.get("card_evaluations", 0),
             "card_admissions": card_admissions,
             "card_registrations": card_registrations,
-            # Readable on the worker health file: why the card path is or is not running.
-            "card_path": {**config.card_path_status, "error": card_error},
+            # Readable on the worker health file: why the card path is or is not running, plus the
+            # bounded held-draft count and per-missing-dataset counts from the last full pass over drafts.
+            "card_path": {
+                **config.card_path_status,
+                "error": card_error,
+                "held_drafts": held_summary["held_drafts"],
+                "held_by_missing_dataset": held_summary["missing_datasets"],
+            },
         }
         
         # 4. Observe actual state: get metrics
@@ -464,6 +661,8 @@ def run_controller_tick(
             "queue_revalidated": q_metrics.get("revalidated", 0),
             "queue_claimed": q_metrics.get("claimed", 0),
             "queue_dlq": q_metrics.get("dlq", 0),
+            "queue_rejected": q_metrics.get("rejected", 0),
+            "queue_deferred": q_metrics.get("deferred", 0),
             "worker_runs": w_metrics.get("run_count", 0),
             "worker_errors": w_metrics.get("error_count", 0),
         }
@@ -587,11 +786,28 @@ def build_production_config() -> ReplicationControllerConfig:
 def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
     """Run the scheduled AlphaTemplate evaluation beside the controller loop (own thread, never blocks a tick).
 
+    Every batch holds ``MARKET_EVALUATION_LOCK``, so it never runs beside a hypothesis-card gate evaluation (the two
+    would not fit the 768 MB container together); a card evaluation that finds the lock taken is deferred, nothing
+    spent. Same thread and ``ALPHA_TEMPLATE_EVAL_ENABLED`` switch as ``alpha_templates.schedule.start_background``.
     A failure to start is reported and never stops the controller."""
     try:
-        from services.research.alpha_templates.schedule import start_background
+        from services.research.alpha_replication.revalidation_worker import MARKET_EVALUATION_LOCK
+        from services.research.alpha_templates.schedule import build_production_scheduler
 
-        return start_background(config.data_dir)
+        if os.getenv("ALPHA_TEMPLATE_EVAL_ENABLED", "1").strip().lower() in ("0", "false", "no"):
+            return None
+        scheduler = build_production_scheduler(config.data_dir)
+        run_batch = scheduler._run_batch
+
+        def exclusive_batch(*args: Any, **kwargs: Any) -> Any:
+            with MARKET_EVALUATION_LOCK:
+                return run_batch(*args, **kwargs)
+
+        scheduler._run_batch = exclusive_batch
+        stop = threading.Event()
+        threading.Thread(target=scheduler.run_forever, args=(stop, print), name="alpha-template-evaluation",
+                         daemon=True).start()
+        return stop
     except Exception as exc:  # noqa: BLE001
         print(f"alpha template evaluation not started: {type(exc).__name__}: {exc}", file=sys.stderr)
         return None

@@ -110,6 +110,23 @@ sem_bff_capabilities_default = create_capabilities_handler()
 sem_bff_capabilities = sem_bff_capabilities_default
 
 
+def _active_registry_release() -> dict[str, Optional[str]]:
+    """Latest active Registry release from the exact-byte release manifest (never a guess; null when unreadable)."""
+    try:
+        from ..agora.widget_registry import _RELEASE_MANIFEST_PATH, registry_file_checksum
+
+        with open(_RELEASE_MANIFEST_PATH, encoding="utf-8") as fh:
+            releases = [r for r in json.load(fh).get("releases") or [] if r.get("state") == "active"]
+        latest = max(releases, key=lambda r: int(str(r["registry_version"]).rsplit(".v", 1)[1]))
+        version = str(latest["registry_version"])
+        # The manifest digest is only reported when it still equals the released bytes.
+        if registry_file_checksum(version) != latest.get("sha256"):
+            return {"registry_release": None, "registry_release_sha256": None}
+        return {"registry_release": version, "registry_release_sha256": str(latest["sha256"])}
+    except Exception:  # fail closed: identity parity treats a missing release as a failure
+        return {"registry_release": None, "registry_release_sha256": None}
+
+
 def create_version_handler(
     *,
     source_commit_fn: Optional[Callable[[], str]] = None,
@@ -161,6 +178,7 @@ def create_version_handler(
             "build_time": b_time,
             "environment": env,
             "config_posture": config_posture,
+            **_active_registry_release(),
         }
 
     return sem_bff_version
@@ -1631,7 +1649,11 @@ def mount_bff_routers(
 
     # 37: Agora. Select once at composition; never silently build a different
     # local writer if the configured authority is absent or unreachable.
-    from ..agora.router import _UNSET_DECISION_LOCK_OWNER, create_agora_router
+    from ..agora.router import (
+        _UNSET_DECISION_LOCK_OWNER,
+        _UNSET_PLUGIN_RECORD_STORE,
+        create_agora_router,
+    )
     from ..models import ErrorCode
     journal_owner = app_deps.decision_journal_write_owner
     if "decision_lock_owner" in dependencies:
@@ -1640,6 +1662,12 @@ def mount_bff_routers(
         _agora_owner_dep = dependencies["agora_owner"]
     else:
         _agora_owner_dep = _UNSET_DECISION_LOCK_OWNER
+    _agora_plugin_record_store_dep = (
+        dependencies["plugin_record_store"]
+        if "plugin_record_store" in dependencies
+        else _UNSET_PLUGIN_RECORD_STORE
+    )
+    _agora_trading_room_store_dep = dependencies.get("trading_room_store")
 
     def get_journal_write_owner() -> Any:
         if journal_owner is None or not journal_owner.is_storage_healthy:
@@ -1651,7 +1679,40 @@ def mount_bff_routers(
             )
         return journal_owner
 
+    from ..agora.trading_room.library_entitlement import make_governed_library_entitlement_provider
+
+    def _library_known_sources() -> Any:
+        from ..agora.widget_registry import REGISTRY_RELEASE_FILES, load_registry
+        sources: set = set()
+        for version in REGISTRY_RELEASE_FILES:
+            entries, _checksum = load_registry(version)
+            sources.update(s for e in entries.values() for s in (e.get("allowed_data_sources") or []))
+        return sources
+
+    def _factor_owner(name: str) -> Any:
+        # Governed Factor owners are injected explicitly (dependencies or main module);
+        # never resolved through the default/fallback chain, so absence fails closed
+        # (adapter reports unavailable) and no synthetic data is ever substituted.
+        val = dependencies.get(name)
+        if val is None and main_mod is not None:
+            val = getattr(main_mod, name, None)
+        return val if callable(val) else None
+
+    _default_ent_check, _default_ent_scope = make_default_factor_entitlement()
+    # Explicit injection (tests/overrides) wins; otherwise real governed owner callbacks
+    # that fail closed. No synthetic fallback anywhere.
+    _factor_rule_lookup = _factor_owner("factor_rule_lookup") or make_default_factor_rule_lookup()
+    _factor_dataset_reader = _factor_owner("factor_dataset_reader") or make_default_factor_dataset_reader()
+    _factor_ent_check = _factor_owner("factor_entitlement_check") or _default_ent_check
+    _factor_ent_scope = _factor_owner("factor_entitlement_scope") or _default_ent_scope
+
     agora_router = create_agora_router(
+        factor_rule_lookup=_factor_rule_lookup,
+        factor_dataset_reader=_factor_dataset_reader,
+        factor_entitlement_check=_factor_ent_check,
+        factor_entitlement_scope=_factor_ent_scope,
+        factor_dataset_metadata=_factor_owner("factor_dataset_metadata"),
+        library_entitlement_provider=make_governed_library_entitlement_provider(_library_known_sources),
         extract_identity=_dep("_extract_identity"),
         require_read_role=_dep("_require_read_role"),
         require_write_role=_dep("_require_operator_role"),
@@ -1667,6 +1728,8 @@ def mount_bff_routers(
         sync_servant_agent=lambda p: _dep("_ensure_agora_servant_openclaw_agent", lambda: lambda p_: {})(dict(p)),
         canonical_context_ref_resolver=_dep("_resolve_agora_interaction_context_ref"),
         decision_lock_owner=_agora_owner_dep,
+        trading_room_store=_agora_trading_room_store_dep,
+        plugin_record_store=_agora_plugin_record_store_dep,
         idempotency_store=_dep("_AGORA_CORE_BFF_IDEMPOTENCY"),
         sse_buffers=sse_buffers,
         sse_subscribers=sse_subscribers,
@@ -1740,6 +1803,7 @@ def mount_bff_routers(
     app.state.workshop_store = agora_router.workshop_store
     app.state.proposal_store = agora_router.proposal_store
     app.state.trading_room_store = getattr(agora_router, "trading_room_store", None)
+    app.state.plugin_record_store = getattr(agora_router, "plugin_record_store", None)
     app.state.decision_lock_owner = getattr(agora_router, "decision_lock_owner", None)
     app.state.research_store = getattr(agora_router, "research_store", None)
     app.state.dataset_store = getattr(agora_router, "dataset_store", None)
@@ -1967,3 +2031,161 @@ def assert_main_reexport_parity(
     assert found, (
         f"Symbol {symbol_name!r} not found as re-export from {expected_module!r} in main.py AST"
     )
+
+
+# ---- Default governed Factor owner callbacks (fail-closed, no synthetic fallback) ----
+# rule lookup -> Registry owner /api/registry/entries/{id} (alpha_template metadata) as the caller;
+# entitlement -> verified login and current issuer grants; dataset -> dated Source daily bars.
+from typing import Any as _Any, Callable as _Callable, Dict as _Dict, Optional as _Optional
+from urllib.parse import urlencode as _urlencode
+
+
+def _owner_reads() -> _Any:
+    from . import owner_reads
+    return owner_reads
+
+
+def make_default_factor_rule_lookup(
+    read_entry: _Optional[_Callable[[str, str], _Any]] = None,
+) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+    def lookup(*, tenant_id: str, user_id: str, rule_ref: str) -> _Optional[_Dict[str, _Any]]:
+        if not tenant_id or not user_id or not rule_ref:
+            return None
+        reader = read_entry or _owner_reads().read_registry_entry
+        entry = reader(rule_ref, tenant_id)
+        if not isinstance(entry, dict) or not entry:
+            return None
+        tpl = (entry.get("metadata") or {}).get("alpha_template")
+        if (not isinstance(tpl, dict) or "expression" not in tpl
+                or not isinstance(tpl.get("inputs"), list) or not tpl["inputs"]):
+            return None
+        version = entry.get("version")
+        if not isinstance(version, str) or not version.strip():
+            return None
+        return {
+            "rule_version": version,
+            "expression": tpl["expression"],
+            "inputs": tpl["inputs"],
+            "parameters": dict(tpl.get("parameters") or {}),
+        }
+
+    return lookup
+
+
+# The built-in Registry AlphaTemplates name the daily OHLCV projection
+# tw_price_volume. A saved rule must match the requested catalogue id exactly.
+_DAILY_FACTOR_DATASETS = ("tw_price_daily", "tw_price_volume")
+
+
+def make_default_factor_entitlement() -> tuple[_Callable[..., _Any], _Callable[..., _Any]]:
+    from ..agora.trading_data.factor_providers import factor_identity
+    from ..agora.trading_room.library_entitlement import claimed_data_sources
+    from ..auth.policy import dev_login_forbidden_environment, dev_login_identity_registry
+
+    def check(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
+        identity = factor_identity.get()
+        if (dataset_ref not in _DAILY_FACTOR_DATASETS or not tenant_id or not user_id
+                or getattr(identity, "token_kind", None) not in ("jwt", "cookie")):
+            return False
+        claims = identity.claims
+        # A signed token alone cannot tell us whether the issuer has withdrawn
+        # the grant. Only dev-login currently exposes its live source grants.
+        if (claims.get("token_use") != "pantheon-bff-dev-login" or dev_login_forbidden_environment()
+                or not claims.get("jti") or claims.get("sub") != user_id or claims.get("tenant_id") != tenant_id):
+            return False
+        profile = dev_login_identity_registry().get(claims.get("identity"))
+        if (not profile or profile["subject"] != user_id or profile["tenant_id"] != tenant_id
+                or profile["client_id"] != claims.get("client_id")):
+            return False
+        issued = claimed_data_sources(identity)
+        current = profile["data_sources"]
+        required = {"agora.factor.series", "market.ohlcv"}
+        if not required.issubset(issued) or not required.issubset(current):
+            return False
+        # The existing scope hash versions the actual grant contents, including
+        # changes under an already-issued token. Never hash profile credentials.
+        return {"entitled": True, "issued": sorted(issued), "current": current,
+                "issuer": claims.get("iss"), "client": profile["client_id"], "issuance": claims["jti"]}
+
+    def scope(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
+        from services.registry import factor_rule as fr
+        return [(d.field, d.min_availability_lag, d.availability_lag_unit)
+                for d in fr.list_feature_definitions() if d.dataset == dataset_ref]
+
+    return check, scope
+
+
+def make_default_factor_dataset_reader(
+    fetch_json: _Optional[_Callable[[str], _Any]] = None,
+) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+    from urllib.error import HTTPError
+    from services.registry import factor_rule as fr
+
+    def reader(*, tenant_id: str, user_id: str, dataset_ref: str, instrument: str,
+               frequency: str, start: str, end: str, cutoff: str, warmup_bars: int,
+               limit: int, rule_inputs: _Any = None) -> _Optional[_Dict[str, _Any]]:
+        if (not tenant_id or not user_id or not instrument.strip() or len(instrument) > 64
+                or dataset_ref not in _DAILY_FACTOR_DATASETS or frequency != "1d"):
+            return None
+        # The existing Source window bound includes history. Reject overflow
+        # instead of returning a truncated window as a complete result.
+        query = {"dataset_ref": dataset_ref, "symbol": instrument, "frequency": frequency,
+                 "start": start, "end": end, "cutoff": cutoff, "warmup_bars": warmup_bars,
+                 "limit": min(limit, 504)}
+        if not 0 <= warmup_bars < query["limit"]:
+            return {"unavailable_reason": "WINDOW_TOO_LARGE"}
+        if not rule_inputs:
+            return {"unavailable_reason": "PIT_METADATA_REQUIRED"}
+        policies = {}
+        for item in rule_inputs:
+            name, field, lag = item["name"], item["field"], item["availability_lag_days"]
+            definition = fr.get_feature_definition(dataset_ref, field)
+            if (item["dataset"] != dataset_ref or field not in ("open", "high", "low", "close", "volume")
+                    or definition is None or name in policies):
+                return None
+            if type(lag) is not int or lag < definition.min_availability_lag_days:
+                return {"unavailable_reason": "PIT_VIOLATION"}
+            policies[name] = {"dataset": dataset_ref, "field": field, "availability_lag_days": lag}
+        path = "/api/source-ingest/history/daily-bars?" + _urlencode(query)
+        try:
+            if fetch_json is not None:
+                body = fetch_json(path)
+            else:
+                orr = _owner_reads()
+                auth = orr.authorization.get()
+                if not auth:
+                    return None
+                base = orr.get_base_url("PANTHEON_SOURCE_INGEST_API_URL", "PANTHEON_SOURCE_INGEST_URL")
+                body = orr.http_request_json(base + path, auth_token=auth.removeprefix("Bearer "),
+                                             tenant_id=tenant_id, timeout=2.0)
+        except HTTPError as exc:
+            if exc.code in (401, 403):
+                raise PermissionError(dataset_ref) from exc
+            if exc.code == 422:
+                return {"unavailable_reason": "WINDOW_TOO_LARGE"}
+            raise
+        if (not isinstance(body, dict) or body.get("schema_version") != "daily_bars.window.v1"
+                or body.get("query") != query):
+            return None
+        if body.get("reason") == "pit_metadata_required":
+            return {"unavailable_reason": "PIT_METADATA_REQUIRED"}
+        if body.get("reason") == "history_insufficient":
+            return {"unavailable_reason": "INSUFFICIENT_HISTORY"}
+        bars = body.get("bars")
+        if body.get("reason") or not isinstance(bars, list) or len(bars) > query["limit"]:
+            return None
+        if not bars:
+            return {"unavailable_reason": "DATA_MISSING"}
+        keys = ("dataset_version", "calendar_id", "calendar_version", "pit_policy_version", "unit", "adjustment")
+        if any(not isinstance(body.get(k), str) or not body[k].strip() for k in keys):
+            return None
+        return {
+            **{k: body[k] for k in keys},
+            "timestamps": [bar["event_time"] for bar in bars],
+            "available_at": [bar["available_time"] for bar in bars],
+            "inputs": {name: [bar[policy["field"]] for bar in bars] for name, policy in policies.items()},
+            "input_lags": policies,
+            "as_of": cutoff,
+        }
+
+    return reader

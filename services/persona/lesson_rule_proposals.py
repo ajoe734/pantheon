@@ -24,7 +24,7 @@ from urllib.request import Request, urlopen
 import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from services.persona.harness import EvidenceReference, PersonaPatch
+from services.persona.harness import EvidenceReference, PersonaPatch, validate_harness_learning_change
 from services.persona.lesson_governance import MemoryLessonRegistrar, mint_memory_service_authorization
 
 ENDORSED_STATES = frozenset({"endorsed", "merged"})
@@ -56,6 +56,13 @@ class HarnessPatchSpec(_Strict):
     patch_type: Literal["consult_policy", "threshold"]
     proposed_change: dict[str, Any] = Field(min_length=1)
     rollback_target: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _validate_approved_learning_fields(self) -> "HarnessPatchSpec":
+        reasons = validate_harness_learning_change(self.patch_type, self.proposed_change)
+        if reasons:
+            raise ValueError(";".join(reasons))
+        return self
 
 
 class GateCheckSpec(_Strict):

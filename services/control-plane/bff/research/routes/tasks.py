@@ -29,6 +29,9 @@ try:
         extract_identity as _policy_extract_identity,
         require_read_role as _policy_require_read_role,
     )
+    from services.control_plane.bff.console_gap.alpha_factory import (
+        _run_reason as _alpha_factory_run_reason,
+    )
     from services.control_plane.bff.core.owner_reads import (
         authorization as _owner_authorization,
         selected_tenant as _owner_selected_tenant,
@@ -52,6 +55,9 @@ except (ImportError, ValueError):
         bff_error as _policy_bff_error,
         extract_identity as _policy_extract_identity,
         require_read_role as _policy_require_read_role,
+    )
+    from ...console_gap.alpha_factory import (  # type: ignore[no-redef]
+        _run_reason as _alpha_factory_run_reason,
     )
     from ...core.owner_reads import (
         authorization as _owner_authorization,
@@ -214,14 +220,8 @@ def _is_template_search_run(run: Dict[str, Any]) -> bool:
 
 
 def _run_reason_code(run: Dict[str, Any]) -> Optional[str]:
-    """Reason recorded on a template-search run: the failure detail, else the search outcome."""
-    rejection = run.get("rejection") if isinstance(run.get("rejection"), dict) else {}
-    result = run.get("template_search") if isinstance(run.get("template_search"), dict) else {}
-    for candidate in (rejection.get("detail"), result.get("reason")):
-        text = str(candidate or "").strip()
-        if text:
-            return text
-    return None
+    """Reason recorded on a template-search run via the shared Alpha Factory reader."""
+    return _alpha_factory_run_reason(run)
 
 
 def _demand_join(

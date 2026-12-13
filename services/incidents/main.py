@@ -76,6 +76,8 @@ import logging
 import os
 import secrets
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -874,13 +876,41 @@ def list_incidents(
     return [_to_response(i) for i in incidents]
 
 
+_SINGLE_READ_SWEEP_LOCK = threading.Lock()
+_single_read_sweep_last: Optional[float] = None
+
+
+def _resolve_stale_for_single_read() -> None:
+    """Run the stale-finding pass for GET /api/incidents/{id} at most once per interval.
+
+    The evolution journal reads up to 100 linked incidents per cold request; each
+    GET used to repeat the whole-store stale scan.  Maximum delay: a stale
+    monitor-agent finding may be returned as open by this single-record GET for at
+    most INCIDENTS_SINGLE_READ_SWEEP_INTERVAL_SECONDS (default 5) after it becomes
+    stale; list, operator-payload, consume and outbox paths still sweep every call,
+    and the resolution result is identical.  0 restores a sweep on every GET.
+    """
+    global _single_read_sweep_last
+    try:
+        interval = float(os.getenv("INCIDENTS_SINGLE_READ_SWEEP_INTERVAL_SECONDS", "5"))
+    except (TypeError, ValueError):
+        interval = 5.0
+    if interval > 0:
+        with _SINGLE_READ_SWEEP_LOCK:
+            now = time.monotonic()
+            if _single_read_sweep_last is not None and 0 <= now - _single_read_sweep_last < interval:
+                return
+            _single_read_sweep_last = now
+    resolve_stale_agent_finding_incidents()
+
+
 @app.get(
     "/api/incidents/{incident_id}",
     response_model=IncidentResponse,
     summary="Get a single IncidentCase",
 )
 def get_incident(incident_id: str) -> IncidentResponse:
-    resolve_stale_agent_finding_incidents()
+    _resolve_stale_for_single_read()
     return _to_response(_get_or_404(incident_id))
 
 

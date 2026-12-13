@@ -84,6 +84,13 @@ def identity_from_environment(env: dict[str, str]) -> dict[str, str]:
     return result
 
 
+def previous_fe_manifest_backend_sha(env: dict[str, str], identity: dict[str, str]) -> str:
+    value = env.get("PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA", "")
+    if not value:
+        return identity["previous_backend_sha"]
+    return matches(value, r"[0-9a-f]{40}")
+
+
 def require_guarded_dev(env: dict[str, str]) -> str:
     expected = {"TARGET_ENV": "dev", "GCP_DEPLOY_PROJECT_ID": "pantheon-dev-20260902",
                 "DEV_VM": "pantheon-dev-deploy", "DEV_ZONE": "asia-east1-b",
@@ -201,6 +208,7 @@ def remote_script(identity: dict[str, str], implementations: dict[str, bytes],
         if not value or len(value) > 16384 or "\0" in value:
             raise CaptureError("dedicated viewer credential is unavailable")
         exports["PANTHEON_BFF_DEV_LOGIN_VIEWER_" + suffix] = value
+    fe_manifest_backend = previous_fe_manifest_backend_sha(env, identity)
     args = ["python3", str(controller / IMPLEMENTATIONS[0]), "capture",
             "--artifact-root", str(ARTIFACT_ROOT), "--environment", "dev",
             "--project-id", "pantheon-dev-20260902", "--vm", "pantheon-dev-deploy",
@@ -209,6 +217,8 @@ def remote_script(identity: dict[str, str], implementations: dict[str, bytes],
             "--fe-live-link", "/var/www/pantheon-dev-fe"]
     for name, value in identity.items():
         args.extend(("--" + name.replace("_", "-"), value))
+    if fe_manifest_backend != identity["previous_backend_sha"]:
+        args.extend(("--previous-fe-manifest-backend-sha", fe_manifest_backend))
     lines = ["set -euo pipefail", "umask 077",
              ': "${PANTHEON_DEV_ARTIFACT_GUARD_CHANNEL_FD:?remote watchdog channel required}"']
     lines.extend("export " + key + "=" + shlex.quote(value) for key, value in exports.items())
@@ -224,9 +234,20 @@ def remote_script(identity: dict[str, str], implementations: dict[str, bytes],
     return "\n".join(lines) + "\n"
 
 
-def seal_result(raw: bytes, identity: dict[str, str], *, expected_lease_id=None) -> tuple[bytes, dict[str, str]]:
+def seal_result(
+    raw: bytes,
+    identity: dict[str, str],
+    *,
+    expected_lease_id=None,
+    expected_fe_manifest_backend_sha: str | None = None,
+) -> tuple[bytes, dict[str, str]]:
     if len(raw) > 1024 * 1024:
         raise CaptureError("capture result exceeds size bound")
+    expected_fe_backend = (
+        identity["previous_backend_sha"]
+        if expected_fe_manifest_backend_sha is None
+        else matches(expected_fe_manifest_backend_sha, r"[0-9a-f]{40}")
+    )
     result = json.loads(raw, object_pairs_hook=unique_object)
     exact_keys(result, ("manifest_path", "manifest_sha256", "manifest"))
     manifest = result["manifest"]
@@ -262,7 +283,7 @@ def seal_result(raw: bytes, identity: dict[str, str], *, expected_lease_id=None)
     for name in ("dist_sha256", "manifest_sha256"):
         matches(frontend[name], r"[0-9a-f]{64}")
     if (frontend["frontend_sha"] != identity["previous_frontend_sha"] or
-        frontend["backend_sha"] != identity["previous_backend_sha"]):
+        frontend["backend_sha"] != expected_fe_backend):
         raise CaptureError("capture FE differs from admitted prior pair")
     target = Path(matches(frontend["target"], r"/var/www/pantheon-dev-fe-releases/[A-Za-z0-9._-]+"))
     if target.name in (".", ".."):
@@ -320,6 +341,7 @@ def main() -> int:
         env = dict(os.environ)
         guard = require_guarded_dev(env)
         identity = identity_from_environment(env)
+        fe_manifest_backend = previous_fe_manifest_backend_sha(env, identity)
         implementations = {name: read_implementation(ROOT, name, identity["controller_sha"])
                            for name in IMPLEMENTATIONS}
         directory = args.evidence_dir
@@ -363,6 +385,7 @@ def main() -> int:
             result.stdout,
             identity,
             expected_lease_id=guard,
+            expected_fe_manifest_backend_sha=fe_manifest_backend,
         )
         stage = "publish-evidence"
         for name, data in (("artifact-baseline.json", manifest_raw),

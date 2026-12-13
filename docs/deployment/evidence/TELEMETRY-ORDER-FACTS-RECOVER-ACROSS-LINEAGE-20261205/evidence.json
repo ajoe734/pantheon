@@ -1,0 +1,27 @@
+{
+  "task_id": "TELEMETRY-ORDER-FACTS-RECOVER-ACROSS-LINEAGE-20261205",
+  "owner": "Claude",
+  "reviewer": "Antigravity",
+  "source_status": "ready_for_independent_review",
+  "delivery_state_note": "No merged, deployed or accepted claim. Hosted acceptance (read-only, coordinator) pending a Root serving this change.",
+  "behavior": {
+    "read": "CanonicalFillHistoryReader.paper_order_history reads order_submitted and order_rejection for the verified lineage via a separate bounded query (_order_snapshot). The book read (_account_snapshot, 5000 rows, completeness rules) is unchanged.",
+    "merge": "RuntimeSummaryProjectionStore._recover_order_facts extracts facts with the existing _order_execution_observations from the book read's paper_fill_simulated rows plus the order events; _merge_order_facts merges by identity (kind, order_id, fill_id for fills else event_id); retained facts win and keep position; new facts are appended in as_of order; each fact keeps its own binding_id.",
+    "isolation": "Order read/extract failure, truncation or lineage mismatch is caught, merges nothing, and is named in _paper_order_history_error (+ _paper_order_history_error_class). The book candidate and retained facts are unaffected. Events outside the verified lineage or with mismatched tenant/runtime/capital pool/stage stage are dropped.",
+    "bound": "Existing _bound_account_series (current + previous UTC calendar quarter) runs right after the merge."
+  },
+  "runtime_budget": {
+    "new_job_or_emitter_or_writer": false,
+    "order_read": "Once per binding per telemetry process start or rebind, inside the existing recovery; cap 1000 rows, 4 MiB, 10 s deadline (5 s per page, max 10 pages); at or above the cap it is incomplete and merges nothing.",
+    "hosted_scale_2026_12_05": "16 to 23 order/fill rows and about 10 KB per row per runtime.",
+    "summary_growth": "about 280 bytes per fact; at most 2 facts per trading runtime per trading day (about 560 bytes/day); capped by the existing bound (about 260 facts / 72 KB per runtime).",
+    "cleanup": "Existing _bound_account_series trim on every event.",
+    "storage_manifest": "runtime_budgets entry added; scripts/check_storage_manifest.py passes."
+  },
+  "tests": {
+    "command": "python3 -m unittest services.telemetry.test_runtime_summary_projection services.telemetry.test_ingest_svc_canonical_cost_recovery",
+    "result": "New tests pass. 8 pre-existing errors remain in this worker environment only because flask/pytest are not installed (identical set before and after the change).",
+    "fixture_note": "TestOrderFactsRecoverAcrossLineage uses a synthetic three-binding lineage with legacy fills, requested_quantity rejections and order_quantity fills. The 46-row 2026-12-05 hosted export was not available to this worker, so the exact hosted ids/quantities (440/441, 96/103, 875/1374 shares) are NOT embedded; that expected-rate check is left to hosted acceptance."
+  },
+  "residual_quarter_equity_observations": "Not changed. quarter_equity_observations were cleared at the same 2026-12-02 rollover. They derive from pnl_snapshot/valuation events; the account read keeps only the latest pnl_snapshot per binding, so older observations cannot be rebuilt by this path. Whether durable pnl_snapshot/valuation rows exist for Q4 needs a separate read-only check and its own task."
+}

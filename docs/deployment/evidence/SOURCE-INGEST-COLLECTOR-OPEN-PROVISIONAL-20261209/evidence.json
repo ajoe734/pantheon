@@ -1,0 +1,22 @@
+{
+ "task": "SOURCE-INGEST-COLLECTOR-OPEN-PROVISIONAL-20261209",
+ "status": "implemented_awaiting_hosted_delivery",
+ "changes": [
+  "MarketSnapshotPoint.provisional_open (collector points only; invalid/missing dropped; official open stays in open)",
+  "public snapshot adds provisional_opens {event_time, open, source_id}; opens unchanged (official only)",
+  "compact encoding reuses the existing open slot (index 8) for collector points; pre-change rows decode with no provisional open; no row rewritten",
+  "_merge_point: official row replaces collector row (provisional open leaves with it); compare_close records collector_open/official_open/open_outcome (agree|mismatch, open_reason_code collector_open_mismatch); reconciliation_readback adds open_compared/open_agreed/open_mismatched/open_mismatches only when open pairs exist"
+ ],
+ "unchanged": "paper_signal_producer.official_daily_open_reader reads opens only; test proves provisional_opens never settle",
+ "runtime_budget": {
+  "new_job_or_emitter_or_file": false,
+  "bytes_per_symbol_day_measured": "5 B for open 90.4 in compact JSON (offline, 1 snapshot delta); <= ~9 B for 4-decimal opens",
+  "hosted_symbol_count": "not measured in this worker run; at 200 symbols/session growth <= ~1.8 KiB/day",
+  "cap": "one collector point per symbol per session; window max_closes=60",
+  "cleanup": "existing compaction; entry removed when official row lands"
+ },
+ "verification": {
+  "passed": "services/source_ingestion/tests/test_collector_provisional_open.py, test_market_snapshot_compact_encoding.py, test_latest_market_snapshot.py, services/execution/lean_runtime/test_paper_signal_producer.py (240 passed); 358 passed/8 skipped across latest_market/market_snapshot/pipeline_snapshot/intraday_snapshot/collector bundle|market|priority|index tests",
+  "not_run": "tests importing uvicorn (missing in the borrowed venv) failed collection; hosted acceptance (criterion 8) needs a Root deploy and a trading day"
+ }
+}

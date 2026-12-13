@@ -1,0 +1,14 @@
+{
+  "task_id": "DEV-ADMISSION-HANDOFF-AT-PAIR-20261208",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "change": "agora_compat_manifest.build_manifest resolves each handoff at the deployed runtime commit (handoff_commit_at_pair); dev refs only prove reachability; workflow unchanged; bootstrap predecessor path uses the same write command.",
+  "tests": [
+    "scripts/test_agora_compat_manifest.py (3 new: frontend tip-newer pinned read, own-handoff mismatch still refused, each side resolved at runtime commit)",
+    "scripts/test_cross_repo_release_controller.py",
+    "scripts/test_dev_deploy_worktree_isolation_contract.py"
+  ],
+  "result": "162 passed",
+  "preexisting_failures": "scripts/test_deploy_nonprod_bootstrap_contract.py::test_bounded_source_rpc_budget_is_exported_and_capped[1800-120],[3600-120] fail identically on unmodified dev (budget=300 vs 120); unrelated.",
+  "hosted_acceptance": "open until a Root whose pair is older than a handoff-binding merge passes exact-pair admission; register row stays open."
+}

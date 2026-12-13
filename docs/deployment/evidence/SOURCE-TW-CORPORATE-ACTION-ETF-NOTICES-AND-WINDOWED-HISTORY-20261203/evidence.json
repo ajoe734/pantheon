@@ -1,0 +1,126 @@
+{
+  "task_id": "SOURCE-TW-CORPORATE-ACTION-ETF-NOTICES-AND-WINDOWED-HISTORY-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "status": "ready_for_independent_review",
+  "updated_at": "2026-12-03T11:06:30Z",
+  "task_base_commit": "5b4fbd2dfb2ef9b5cfbe0f830536e61d2a793328",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "collector_or_hosted_touched": false,
+    "rerun_owner_after_merge": "cb4f6795 (reruns operator-approved two-year backfill after merge)"
+  },
+  "official_etf_notice_inventory": {
+    "validated_range": "2024-11-11..2026-12-03",
+    "provenance_manifest": "services/source_ingestion/tests/fixtures/tw_corporate_action/provenance.json",
+    "provenance_sha256": "4264a1741da0750234f31872ca262c9b651fd65b9fa593010c8655d1e9195a63",
+    "total_provenance_entries": 47,
+    "notices_count": 12,
+    "notices_total_bytes": 316844,
+    "rows": [
+      {"symbol": "00632R", "resume": "2024-12-11", "type": "reverse_split", "ratio": "0.14285714", "qty": 0.14285714, "halt": "2024-12-04..2024-12-10", "prev": 3.28, "ref": 22.96, "page": 55, "fixture": "twse-00632R-ann.html", "sha256": "712a3ea58e5d44e39b6f4cb46d0e6e55f695ea4854eb0bfad7d57b1797b4ef01", "fetched_at": "2026-12-03T10:51:12.636275+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20241210&seq=1&fund=00632R&type=other"},
+      {"symbol": "00676R", "resume": "2025-02-19", "type": "reverse_split", "ratio": "0.16666667", "qty": 0.16666667, "halt": "2025-02-12..2025-02-18", "prev": 2.04, "ref": 12.23, "page": 53, "fixture": "twse-00676R-ann.html", "sha256": "5d9191fc69bd3634c83560a41736d295f95dbc5db6bed162050ca9240c0221d4", "fetched_at": "2026-12-03T10:51:17.934991+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20250218&seq=1&fund=00676R&type=other", "note": "Issuer body omits numeric code 00676R; bound via official TWSE archive notice_url fund=00676R"},
+      {"symbol": "00663L", "resume": "2025-06-11", "type": "split", "ratio": "7", "qty": 7.0, "halt": "2025-06-04..2025-06-10", "prev": 170.15, "ref": 24.3, "page": 40, "fixture": "twse-00663L-ann.html", "sha256": "2714598b7dd3b981da930bdc8713b4fa099125083d967481bc902e666e5af891", "fetched_at": "2026-12-03T10:51:23.213133+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00037&date=20250610&seq=1&fund=00663L&type=other"},
+      {"symbol": "0050", "resume": "2025-06-18", "type": "split", "ratio": "4", "qty": 4.0, "halt": "2025-06-11..2025-06-17", "prev": 188.65, "ref": 47.16, "page": 40, "fixture": "twse-0050-ann.html", "sha256": "f4de1fb6598ec234b38e34dcbd45d2ec753c93aafaee68e8c8dccb2525216521", "fetched_at": "2026-12-02T23:36:27.606758+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20250617&fund=0050&seq=1&type=other"},
+      {"symbol": "00673R", "resume": "2025-10-22", "type": "reverse_split", "ratio": "0.25", "qty": 0.25, "halt": "2025-10-15..2025-10-21", "prev": 7.02, "ref": 28.08, "page": 32, "fixture": "twse-00673R-ann.html", "sha256": "9998e7c68568a98e45866cb5dd5828e9d0c455e48115c7d325ad7e6dc93ff9f8", "fetched_at": "2026-12-03T10:51:28.727948+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20251021&seq=1&fund=00673R&type=other"},
+      {"symbol": "00706L", "resume": "2025-10-22", "type": "reverse_split", "ratio": "0.25", "qty": 0.25, "halt": "2025-10-15..2025-10-21", "prev": 5.54, "ref": 22.16, "page": 32, "fixture": "twse-00706L-ann.html", "sha256": "2a35cc2ad5918a6f2ca47f1a81016cc89b550bddeca4a5e754c6e87f33f6b7c0", "fetched_at": "2026-12-03T10:51:34.024829+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20251021&seq=1&fund=00706L&type=other"},
+      {"symbol": "0052", "resume": "2025-11-26", "type": "split", "ratio": "7", "qty": 7.0, "halt": "2025-11-19..2025-11-25", "prev": 245.3, "ref": 35.04, "page": 30, "fixture": "twse-0052-ann.html", "sha256": "4772dd46b2a09bc27d5a9b2e1dd696ac8d9a4f1116113e0a597daa0ac1444dd7", "fetched_at": "2026-12-03T10:51:39.321457+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20251125&seq=1&fund=0052&type=other"},
+      {"symbol": "00715L", "resume": "2025-12-10", "type": "reverse_split", "ratio": "0.5", "qty": 0.5, "halt": "2025-12-03..2025-12-09", "prev": 10.43, "ref": 20.86, "page": 29, "fixture": "twse-00715L-ann.html", "sha256": "885893bdc3e8a73477865b7611917657cad58e853eaf39c26c93972c42069559", "fetched_at": "2026-12-03T10:51:51.151252+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00043&date=20251209&seq=2&fund=00715L&type=other", "note": "seq=2 completes post-reverse-split units (475,691,793); seq=1 (page 28) has identical ratio/halt/resume"},
+      {"symbol": "00631L", "resume": "2026-03-31", "type": "split", "ratio": "22", "qty": 22.0, "halt": "2026-03-25..2026-03-30", "prev": 443.15, "ref": 20.14, "page": 23, "fixture": "twse-00631L-ann.html", "sha256": "e68df0c10f8b4cbb26e80918324ecac9b9ecb27d6dd2c5f6a2324e6d00d5a439", "fetched_at": "2026-12-02T23:36:32.696372+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20260330&fund=00631L&seq=1&type=other", "note": "TWTCAU type column blank; resolved as split from official issuer notice"},
+      {"symbol": "00674R", "resume": "2026-04-22", "type": "reverse_split", "ratio": "0.2", "qty": 0.2, "halt": "2026-04-15..2026-04-21", "prev": 5.18, "ref": 25.9, "page": 21, "fixture": "twse-00674R-ann.html", "sha256": "b28a2a12c438a23e0c5c514c301e61de267229aceed494fbc3dfc663cddb6a49", "fetched_at": "2026-12-03T10:51:56.448736+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20260421&seq=1&fund=00674R&type=other"},
+      {"symbol": "00685L", "resume": "2026-07-07", "type": "split", "ratio": "24", "qty": 24.0, "halt": "2026-07-01..2026-07-06", "prev": 306.0, "ref": 12.75, "page": 14, "fixture": "twse-00685L-ann.html", "sha256": "4bc15f3313e7d2da40c4d931f8f2694c983ab9e709b4485eb28e4009b25d042c", "fetched_at": "2026-12-03T10:52:01.741916+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00016&date=20260706&seq=1&fund=00685L&type=other", "note": "Uses full-width slash ／ and 新受益憑證上市買賣日期"},
+      {"symbol": "00662", "resume": "2026-11-17", "type": "split", "ratio": "5", "qty": 5.0, "halt": "2026-11-11..2026-11-16", "prev": 117.8, "ref": 23.56, "page": 4, "fixture": "twse-00662-ann.html", "sha256": "06ff31139653715717d7bbe1f3a24de26bf1e37b0dd0aff7db7ca3223f1ef48c", "fetched_at": "2026-12-03T10:52:07.032867+00:00", "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20261116&seq=1&fund=00662&type=other"}
+    ]
+  },
+  "changes": {
+    "etf_notice_parser": "deploy/collector/collector_stack/real_parsers.py::parse_twse_etf_split_announcement derives quantity_factor, halt_start, halt_end_inclusive, resume_date, and action_type strictly from published text for both split and reverse-split wording (反分割比率/分割比率, 為/:/：, full-width ／, optional (櫃), 買賣日期, slash ROC dates, unit-ratio cross-check, URL-bound official TWSE fund=<symbol> when body omits code); fails closed on missing, mismatched, or contradictory fields.",
+    "spider": "deploy/collector/collector_stack/spiders.py passes notice_url=notice_url, skips already-resolved symbols on duplicate same-day filings, and fails closed if notice action_type conflicts with TWTCAU.",
+    "windowed_history": "deploy/collector/collector_stack/backfill.py adds corporate_action_history_windows (<=92 calendar days) and updates run_corporate_action_backfill / corporate_action_main to run consecutive windows (one capital-history-<start>-<end> run id and bundle per window) and stop at the first incomplete window reporting stopped_window and stopped_reason.",
+    "boundary": "Zero changes to services/source_ingestion intake or hosted reader. Parent evidence docs/deployment/evidence/SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202/evidence.json now records that only 0050 and 00631L were proven at PR #8298 merge."
+  },
+  "runtime_budget": {
+    "new_writer": false,
+    "storage_manifest": "docs/operations/storage-manifest.json (check_storage_manifest.py passed=true, 389 entries, 0 failures, 4 waivers)",
+    "existing_caps_preserved": {
+      "requests_per_run": 1024,
+      "response_bytes_per_run": 67108864,
+      "action_rows_per_run": 12000,
+      "etf_archive_pages_per_run": 400,
+      "connections_per_host": 1,
+      "min_interval_seconds": 5.0,
+      "collector_bundle_retention_days": 90,
+      "hosted_raw_cache_cap": "128 MiB / 120 bundles / 90 days (unchanged)",
+      "hosted_jsonl_run_files_cap": "128 MiB / 4096 files / 90 days (unchanged)"
+    },
+    "two_year_windowed_history_2024_11_11_to_2026_12_03": {
+      "windows": 9,
+      "max_window_days": 92,
+      "total_requests": 689,
+      "total_response_bytes": 9922029,
+      "total_response_mib": 9.46,
+      "min_wall_seconds_at_5s": 3445,
+      "min_wall_minutes_at_5s": 57.4,
+      "peak_window_requests": 113,
+      "peak_window_requests_range": "2025-08-14..2025-11-13",
+      "peak_window_response_bytes": 1868548,
+      "peak_window_response_range": "2024-11-11..2025-02-10",
+      "peak_window_twt49u_bytes": 171540,
+      "single_two_year_twt49u_bytes_before_windowing": 564041,
+      "etf_archive_page_bytes_sampled": {"pages_sampled": 39, "min": 31164, "mean": 31455, "max": 31703},
+      "etf_archive_pages_by_window": [56, 54, 41, 33, 31, 24, 15, 0, 5],
+      "requests_and_bytes_by_report": {
+        "TWSE:TWTCAU": {"requests": 9, "bytes": 7331, "min_wall_s": 45},
+        "TWSE:TWTB8U": {"requests": 9, "bytes": 5340, "min_wall_s": 45},
+        "TWSE:TWTAUU": {"requests": 9, "bytes": 16768, "min_wall_s": 45},
+        "TWSE:TWT49U": {"requests": 9, "bytes": 621961, "min_wall_s": 45},
+        "TPEx:etfSplitRslt": {"requests": 9, "bytes": 2862, "min_wall_s": 45},
+        "TPEx:etfRvsRslt": {"requests": 9, "bytes": 3312, "min_wall_s": 45},
+        "TPEx:pvChgRslt": {"requests": 9, "bytes": 6111, "min_wall_s": 45},
+        "TPEx:revivt": {"requests": 9, "bytes": 24518, "min_wall_s": 45},
+        "TPEx:exDailyQ": {"requests": 9, "bytes": 595874, "min_wall_s": 45},
+        "TWSE:TWTC9U_preview": {"requests": 9, "bytes": 1665, "min_wall_s": 45},
+        "TWSE:TWTB7U_preview": {"requests": 9, "bytes": 1980, "min_wall_s": 45},
+        "TWSE:ETF:archive_list": {"requests": 259, "bytes": 8146845, "min_wall_s": 1295},
+        "TWSE:ETF:split_notice": {"requests": 12, "bytes": 316844, "min_wall_s": 60},
+        "TWSE:par:announcement_search": {"requests": 7, "bytes": 3868, "min_wall_s": 35},
+        "TWSE:par:announcement_detail": {"requests": 7, "bytes": 11118, "min_wall_s": 35},
+        "TWSE:reduction:TWTAVUDetail": {"requests": 39, "bytes": 19968, "min_wall_s": 195},
+        "TWSE:dividend:TWT49UDetail": {"requests": 266, "bytes": 135664, "min_wall_s": 1330}
+      }
+    },
+    "daily_7_day_budget_restated_from_COLLECTOR_TW_CORPORATE_ACTIONS_DAILY_TIMER_20261203": {
+      "cadence": "1 run/day at 10:45 UTC (18:45 Asia/Taipei) + <=300s randomized delay",
+      "requests_per_run": "11..31 (base 11, median 13, p95 22 across 746 recorded 7-day windows)",
+      "response_bytes_per_run": "7,141..110,904 B (median 16,835 B, p95 80,617 B)",
+      "growth_per_day": "1 collector bundle/day (90-day pruner, <=90 runs retained); hosted SQLite ~33 KiB/day; hosted JSONL ~0.94 MiB/day before write-time pruning; 0 new writers"
+    }
+  },
+  "problem_register": "docs/operations/problem-register.md (line 463: raw governed daily prices / corporate-action source row)",
+  "validation": [
+    {
+      "name": "Batch 1: focused collector corporate-action reports, compose/docs, and backfill tests",
+      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest -q --basetemp=/dev/shm/pytest-corp-action-20261203/b1 deploy/collector/tests/test_tw_corporate_action_reports.py deploy/collector/tests/test_compose_and_docs.py deploy/collector/tests/test_backfill.py",
+      "exit_code": 0,
+      "result": "73 passed in 12.49s (all 47 provenance hashes verified, all 12 official ETF notices parsed and tick-checked, fail-closed regressions, 9-window 2024-11-11..2026-12-03 under 1024-req/64-MiB caps, stop-on-first-incomplete-window + CLI output)"
+    },
+    {
+      "name": "Batch 2: full deploy/collector/tests offline suite",
+      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest -q --basetemp=/dev/shm/pytest-corp-action-20261203/b2 deploy/collector/tests",
+      "exit_code": 0,
+      "result": "405 passed, 6 skipped in 54.63s"
+    },
+    {
+      "name": "Batch 3: unchanged source_ingestion intake regression and storage manifest guard",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --basetemp=/dev/shm/pytest-corp-action-20261203/b3 services/source_ingestion/tests/test_tw_corporate_action_intake.py && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "63 passed in 13.99s; check_storage_manifest.py passed=true (389 entries, 0 failures, 4 waivers)"
+    }
+  ],
+  "residual_findings": [],
+  "limits": [
+    "Offline tests and recorded official fixtures do not claim collector-host deployment, live backfill execution, or hosted acceptance.",
+    "Worker did not touch the collector host or hosted; market-data owner cb4f6795 reruns the operator-approved two-year backfill after merge."
+  ]
+}

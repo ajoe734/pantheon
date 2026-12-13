@@ -243,10 +243,11 @@ def test_gh_transport_pins_github_host_and_removes_competing_credentials(monkeyp
 
 def test_transport_rejects_oversized_stream_and_reaps_child(monkeypatch):
     observed = fake_gh(monkeypatch, "import os,time; os.write(1, b'x' * (3 * 1024 * 1024)); time.sleep(60)")
-    started = time.monotonic()
     with pytest.raises(f.CaptureError): f.github("fixture-no-network")
-    assert time.monotonic() - started < 5
-    assert observed[0]["process"].poll() is not None
+    # The child would otherwise sleep 60s and exit 0 on its own; a non-zero status
+    # proves it was terminated and reaped rather than waited out.
+    exit_status = observed[0]["process"].poll()
+    assert exit_status is not None and exit_status != 0
 
 
 def test_transport_failure_does_not_expose_signed_urls_or_tokens(monkeypatch, capfd):

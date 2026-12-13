@@ -1,0 +1,12 @@
+{
+  "task_id": "AGORA-VIZ-R2-DEV-CI-UNBLOCK-20261209",
+  "changes": [
+    "test_factor_series.py: live-router denied status 'unavailable' -> 'denied'",
+    "test_dev_release_artifacts.py: _spawn_measured now runs a post-exec wrapper (subprocess.run, timeout=900, capture_output) whose atexit hook writes /proc/self/status VmHWM (fallback RUSAGE_SELF) to a dedicated temp file; SOURCE_PROBE executed via exec(compile(...)) so stdout/stderr are untouched. wait4/RUSAGE ru_maxrss are latched to parent RSS across fork+exec (PR #8673 CI failed at 205604 KiB). 200*1024 KiB bound preserved",
+    "regression test: (a) 300 MiB child measures > 250*1024 KiB with no sleep; (b) small child spawned from a 220 MiB intermediate parent measures < 200*1024 KiB"
+  ],
+  "results": {
+    "scripts/test_dev_release_artifacts.py": "217 passed, 2 skipped, 0 failed",
+    "services/control-plane/bff/agora/trading_data": "69 passed, 0 failed"
+  }
+}

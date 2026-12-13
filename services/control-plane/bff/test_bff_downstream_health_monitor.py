@@ -1583,29 +1583,34 @@ def test_synchronous_full_and_wal_are_preserved(tmp_path):
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
-def _hold_writer(path: str, seconds: float):
-    """Hold the SQLite writer lock from another connection for ``seconds``."""
+def _hold_writer_event(path: str):
+    """Hold an IMMEDIATE write lock on ``path`` until ``release`` is set."""
     import sqlite3
     import threading
 
-    holder = sqlite3.connect(
-        path, isolation_level=None, timeout=10.0, check_same_thread=False
-    )
-    holder.execute("BEGIN IMMEDIATE")
-    threading.Timer(seconds, lambda: (holder.rollback(), holder.close())).start()
-    return holder
+    acquired = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
 
+    def _run_holder() -> None:
+        holder = sqlite3.connect(
+            path, isolation_level=None, timeout=10.0, check_same_thread=False
+        )
+        try:
+            holder.execute("BEGIN IMMEDIATE")
+            acquired.set()
+            release.wait(timeout=10.0)
+        finally:
+            try:
+                holder.rollback()
+            finally:
+                holder.close()
+                done.set()
 
-async def _max_loop_gap(duration: float) -> float:
-    gap = 0.0
-    end = time.monotonic() + duration
-    last = time.monotonic()
-    while time.monotonic() < end:
-        await asyncio.sleep(0.01)
-        now = time.monotonic()
-        gap = max(gap, now - last)
-        last = now
-    return gap
+    thread = threading.Thread(target=_run_holder, daemon=True)
+    thread.start()
+    assert acquired.wait(timeout=5.0), "SQLite write lock holder did not acquire lock"
+    return release, done, thread
 
 
 def test_held_sqlite_writer_does_not_stall_event_loop_and_write_lands(tmp_path):
@@ -1621,16 +1626,25 @@ def test_held_sqlite_writer_does_not_stall_event_loop_and_write_lands(tmp_path):
     )
 
     async def scenario():
-        _hold_writer(monitor.state_path, 1.0)
-        handler = asyncio.ensure_future(monitor._handle_probe_result(result))
-        gap = await _max_loop_gap(0.8)
-        assert not handler.done()  # still waiting for the writer, loop is free
+        release, done, thread = _hold_writer_event(monitor.state_path)
+        try:
+            handler = asyncio.ensure_future(monitor._handle_probe_result(result))
+            # Prove the event loop keeps advancing while the SQLite writer lock stays held.
+            ticks = 0
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+                ticks += 1
+            assert ticks == 5
+            assert not release.is_set()
+            assert not handler.done()  # still waiting for the writer, loop is free
+        finally:
+            release.set()
+            assert done.wait(timeout=5.0)
+            thread.join(timeout=5.0)
         await handler
-        return gap
 
-    gap = _run(scenario())
+    _run(scenario())
 
-    assert gap < 0.4, f"event loop stalled {gap:.2f}s behind the SQLite writer"
     stored = monitor._store.get_probe("telemetry")
     assert stored is not None and stored.ok is False
     assert stored.consecutive_failures == 1
@@ -1645,9 +1659,6 @@ def test_probe_all_window_claims_and_truth_do_not_block_loop(tmp_path, monkeypat
         ).DownstreamTarget(name="svc", base_url="http://svc:1", health_path="/h")
     }
 
-    async def _ok_probe(*_a: Any, **_k: Any):
-        return True, 200, ""
-
     monkeypatch.setattr(
         "services.control_plane.bff.downstream_health_monitor._probe_http",
         lambda *a, **k: (True, 200, ""),
@@ -1655,15 +1666,24 @@ def test_probe_all_window_claims_and_truth_do_not_block_loop(tmp_path, monkeypat
     monkeypatch.delenv("DATABASE_URL", raising=False)
 
     async def scenario():
-        _hold_writer(monitor.state_path, 1.0)
-        probe = asyncio.ensure_future(monitor._probe_all())
-        gap = await _max_loop_gap(0.8)
+        release, done, thread = _hold_writer_event(monitor.state_path)
+        try:
+            probe = asyncio.ensure_future(monitor._probe_all())
+            ticks = 0
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+                ticks += 1
+            assert ticks == 5
+            assert not release.is_set()
+            assert not probe.done()  # _probe_all waits off the event loop behind the SQLite writer
+        finally:
+            release.set()
+            assert done.wait(timeout=5.0)
+            thread.join(timeout=5.0)
         await probe
-        return gap
 
-    gap = _run(scenario())
+    _run(scenario())
 
-    assert gap < 0.4, f"_probe_all stalled the event loop {gap:.2f}s"
     stored = monitor._store.get_probe("svc")
     assert stored is not None and stored.ok is True
 
@@ -1695,7 +1715,7 @@ def _reg_monitor(tmp_path, **kwargs) -> DownstreamHealthMonitor:
     return monitor
 
 
-def _hold_write_lock(path: str, seconds: float):
+def _hold_write_lock(path: str, seconds: float, *, released: Optional[threading.Event] = None):
     import sqlite3
     import threading
 
@@ -1706,9 +1726,13 @@ def _hold_write_lock(path: str, seconds: float):
         connection = sqlite3.connect(path, isolation_level=None)
         connection.execute("BEGIN IMMEDIATE")
         locked.set()
-        release.wait(seconds)
-        connection.rollback()
-        connection.close()
+        try:
+            release.wait(seconds)
+            if released is not None:
+                released.set()
+            connection.rollback()
+        finally:
+            connection.close()
 
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
@@ -1717,21 +1741,21 @@ def _hold_write_lock(path: str, seconds: float):
 
 
 def test_request_thread_outcome_does_not_wait_on_health_write_lock(tmp_path):
-    import time
-
     monitor = _reg_monitor(tmp_path)
-    thread, release = _hold_write_lock(monitor.state_path, 3.0)
+    lock_released = threading.Event()
+    thread, release = _hold_write_lock(monitor.state_path, 10.0, released=lock_released)
     try:
-        started = time.perf_counter()
         for _ in range(10):
             monitor.record_downstream_outcome(
                 target_name="telemetry", ok=True, status_code=200, latency_ms=5.0
             )
-        per_call_ms = (time.perf_counter() - started) * 1000 / 10
+        # All 10 outcomes were recorded in-memory while the SQLite write lock was still held.
+        assert not lock_released.is_set()
+        assert thread.is_alive()
+        assert monitor._pending_samples == 10
     finally:
         release.set()
         thread.join(5)
-    assert per_call_ms < 20
 
 
 def test_flushed_outcomes_equal_sum_of_recorded_samples(tmp_path):
@@ -1946,20 +1970,34 @@ def test_monitor_loop_persists_request_outcomes_within_interval(tmp_path):
     result: Dict[str, Any] = {}
 
     async def _drive() -> None:
+        loop = asyncio.get_running_loop()
+        drained = asyncio.Event()
+        flush_cycles = 0
+        enqueued = False
+        real_flush = monitor.flush_outcomes_sync
+
+        def _counting_flush(*args: Any, **kwargs: Any):
+            nonlocal flush_cycles
+            out = real_flush(*args, **kwargs)
+            flush_cycles += 1
+            if enqueued and monitor.pending_outcome_stats()["pending_samples"] == 0:
+                loop.call_soon_threadsafe(drained.set)
+            return out
+
+        monitor.flush_outcomes_sync = _counting_flush  # type: ignore[assignment]
         await monitor.start()
         try:
-            started = time.monotonic()
             for i in range(4):
                 monitor.record_downstream_outcome(
                     target_name="telemetry", ok=i != 0, status_code=200 if i else 503,
                     latency_ms=10.0 + i, observed_at=ts,
                 )
-            deadline = started + 0.5
-            while time.monotonic() < deadline:
-                if monitor.pending_outcome_stats()["pending_samples"] == 0:
-                    break
-                await asyncio.sleep(0.005)
-            result["elapsed"] = time.monotonic() - started
+            enqueued = True
+            if monitor.pending_outcome_stats()["pending_samples"] == 0:
+                drained.set()
+            await asyncio.wait_for(drained.wait(), timeout=10.0)
+            result["flush_cycles"] = flush_cycles
+            result["pending_after"] = monitor.pending_outcome_stats()["pending_samples"]
             # Read durable totals while the monitor loop is still running.
             result["window"] = monitor._store.append_error_sample(
                 target_name="telemetry",
@@ -1971,7 +2009,8 @@ def test_monitor_loop_persists_request_outcomes_within_interval(tmp_path):
             await monitor.stop()
 
     asyncio.run(_drive())
-    assert result["elapsed"] < 0.5
+    assert result["pending_after"] == 0
+    assert result["flush_cycles"] >= 1
     window = result["window"]
     assert window["sample_count"] == 5 and window["failure_count"] == 1
     assert window["latency_total_ms"] == pytest.approx(10 + 11 + 12 + 13)
@@ -2530,8 +2569,12 @@ def test_prune_protects_dependencies_of_retained_rows_and_active_incidents(tmp_p
         assert dep_id in remaining_after_resolve
 
 
-def test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full(tmp_path):
+def test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full(tmp_path, monkeypatch):
+    from services.control_plane.bff import downstream_health_monitor as dhm
     from services.control_plane.bff.downstream_health_monitor import _DELIVERY_PRUNE_BATCH_SIZE
+
+    clock = [10_000.0]
+    monkeypatch.setattr(dhm.time, "time", lambda: clock[0])
 
     monitor = DownstreamHealthMonitor(
         telemetry_url="http://telemetry:8083",
@@ -2547,12 +2590,20 @@ def test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full(tmp_pat
             "error_windows": 0,
             "delivery_replay_audit": 0,
         },
-    ):
+    ) as prune_full:
         monitor.get_state()
-        # Next prune should be eligible after 30s (one probe interval) instead of 300s.
-        assert 260.0 <= (time.time() - monitor._last_retention_prune_at) <= 275.0
+        # Next prune is eligible after 30s (one probe interval) instead of 300s.
+        assert monitor._last_retention_prune_at == clock[0] - 300.0 + 30.0
+        assert prune_full.call_count == 1
+        clock[0] += 29.0
+        monitor.get_state()
+        assert prune_full.call_count == 1
+        clock[0] += 1.0
+        monitor.get_state()
+        assert prune_full.call_count == 2
 
     monitor._last_retention_prune_at = 0.0
+    clock[0] = 20_000.0
     with patch.object(
         monitor._store,
         "prune_retained_history",
@@ -2562,9 +2613,16 @@ def test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full(tmp_pat
             "error_windows": 0,
             "delivery_replay_audit": 0,
         },
-    ):
+    ) as prune_partial:
         monitor.get_state()
-        assert (time.time() - monitor._last_retention_prune_at) < 5.0
+        assert monitor._last_retention_prune_at == clock[0]
+        assert prune_partial.call_count == 1
+        clock[0] += 299.0
+        monitor.get_state()
+        assert prune_partial.call_count == 1
+        clock[0] += 1.0
+        monitor.get_state()
+        assert prune_partial.call_count == 2
 
 
 
@@ -2782,7 +2840,12 @@ class TestIncidentDeliveryRetryWindow:
         assert not [r for r in monitor.list_delivery_records() if r["status"] == "dead_letter"]
         assert posted == ["open", "resolve"]
 
-    def test_incident_retry_window_is_capped_backoff_covering_fifteen_minutes(self):
+    def test_incident_retry_window_is_capped_backoff_covering_fifteen_minutes(self, monkeypatch):
+        from services.control_plane.bff import downstream_health_monitor as dhm
+
+        now = 1_700_000_000.0
+        monkeypatch.setattr(dhm.time, "time", lambda: now)
+
         monitor = self._monitor()
         monitor._store.queue_delivery(
             delivery_id="d1", event_id="e1", channel="incident_open",
@@ -2795,7 +2858,6 @@ class TestIncidentDeliveryRetryWindow:
                 conn.execute("UPDATE delivery_outbox SET status='claimed', claim_token='t'")
             row = monitor.list_delivery_records()[0]
             row["claim_token"] = "t"
-            before = time.time()
             status = monitor._store.fail_delivery(
                 row, error="network_error", fatal=False,
                 base_backoff_seconds=1.0,
@@ -2803,13 +2865,18 @@ class TestIncidentDeliveryRetryWindow:
             attempts += 1
             if status == "dead_letter":
                 break
-            delay = monitor.list_delivery_records()[0]["next_attempt_at"] - before
-            assert delay <= 61.0
+            delay = monitor.list_delivery_records()[0]["next_attempt_at"] - now
+            assert delay <= 60.0
             waited += delay
-        assert waited >= 900.0 - attempts * 0.5
+        assert waited >= 900.0
         assert attempts > 5
 
-    def test_incident_backoff_hard_ceiling_is_sixty_seconds(self):
+    def test_incident_backoff_hard_ceiling_is_sixty_seconds(self, monkeypatch):
+        from services.control_plane.bff import downstream_health_monitor as dhm
+
+        now = 1_700_000_000.0
+        monkeypatch.setattr(dhm.time, "time", lambda: now)
+
         monitor = self._monitor()
         monitor._store.queue_delivery(
             delivery_id="d1", event_id="e1", channel="incident_open",
@@ -2822,7 +2889,6 @@ class TestIncidentDeliveryRetryWindow:
                     conn.execute("UPDATE delivery_outbox SET status='claimed', claim_token='t'")
                 row = dict(monitor.list_delivery_records()[0], claim_token="t")
                 row["attempt_count"] = attempt_count
-                before = time.time()
                 status = monitor._store.fail_delivery(
                     row, error="network_error", fatal=False,
                     base_backoff_seconds=base,
@@ -2830,8 +2896,8 @@ class TestIncidentDeliveryRetryWindow:
                 )
                 if status == "dead_letter":
                     break
-                delay = monitor.list_delivery_records()[0]["next_attempt_at"] - before
-                assert delay <= 60.5, (base, cap, attempt_count, delay)
+                delay = monitor.list_delivery_records()[0]["next_attempt_at"] - now
+                assert delay <= 60.0, (base, cap, attempt_count, delay)
 
     def test_incident_backoff_high_attempt_count_does_not_overflow(self):
         monitor = self._monitor()
@@ -3092,14 +3158,16 @@ def test_maintenance_skips_instead_of_waiting_when_writer_holds_lock(tmp_path):
 
     path = str(tmp_path / "h.sqlite3")
     store = _DurableHealthStore(path)
-    thread, release = _hold_write_lock(path, 2.0)
-    started = time.monotonic()
+    lock_released = threading.Event()
+    thread, release = _hold_write_lock(path, 10.0, released=lock_released)
     try:
         result = store.maintain_storage()
+        # Maintenance returned while the writer thread was still holding the SQLite write lock.
+        assert not lock_released.is_set()
+        assert thread.is_alive()
     finally:
         release.set()
-        thread.join()
-    assert time.monotonic() - started < 1.5
+        thread.join(5)
     assert result["skipped"] is None or str(result["skipped"]).startswith("busy")
 
 

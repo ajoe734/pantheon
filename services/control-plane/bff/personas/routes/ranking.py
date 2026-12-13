@@ -14,7 +14,7 @@ from __future__ import annotations
 from services.control_plane.bff.core.owner_reads import json_read_response
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 import uuid
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Response
@@ -411,6 +411,7 @@ def build_ranking_router(ctx: PersonaRouteContext) -> APIRouter:
     @router.get("/bff/management/quarterly-ranking")
     @json_read_response
     def bff_management_quarterly_ranking(
+        view: Optional[Literal["countdown"]] = Query(default=None),
         quarter: Optional[str] = Query(default=None),
         state: Optional[str] = None,
         archetype: Optional[str] = None,
@@ -441,6 +442,11 @@ def build_ranking_router(ctx: PersonaRouteContext) -> APIRouter:
         identity = _extract_identity(authorization)
         _require_read_role(identity)
         caller_tenant_id = str(_bff_me_tenant_payload(identity, requested_tenant=None)["id"])
+        if view == "countdown":
+            return _call_or_503_when_reconciler_down(
+                _bff_error, _service.get_quarterly_countdown,
+                quarter=quarter, caller_tenant_id=caller_tenant_id,
+            )
         return _call_or_503_when_reconciler_down(
             _bff_error,
             _service.get_quarterly_ranking,

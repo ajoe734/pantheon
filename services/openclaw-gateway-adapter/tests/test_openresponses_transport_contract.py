@@ -1314,10 +1314,18 @@ class TestRealLocalHttpServerRegressions:
         stream, individually arrives comfortably inside any single read's
         timeout. Only checking the *total* elapsed time before every single
         byte — not only after a whole line finally completes — bounds the
-        real elapsed time close to the requested budget."""
+        real elapsed time close to the requested budget.
+
+        The proof is structural, not a measured duration: the server keeps
+        dripping for far longer than the budget (200 bytes), and the stream
+        has already returned its timeout error while the server is still
+        mid-drip. A client that only had per-read timeouts would read on to
+        the end of the drip and return something other than a timeout."""
         import http.server
         import threading
         import time as _time
+
+        drip_finished = threading.Event()
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_a):
@@ -1329,13 +1337,15 @@ class TestRealLocalHttpServerRegressions:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                for _ in range(12):
+                for _ in range(200):
                     try:
                         self.wfile.write(b"x")
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionError):
+                        # The client gave up mid-drip: do NOT mark the drip finished.
                         return
                     _time.sleep(0.03)
+                drip_finished.set()
 
         server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1348,13 +1358,12 @@ class TestRealLocalHttpServerRegressions:
                 _which_func=lambda _: None,
                 _run_func=_forbidden_run,
             )
-            started = _time.monotonic()
             events = list(provider.stream("hi", operator_id="op-1", timeout_seconds=0.1))
-            elapsed = _time.monotonic() - started
+            returned_mid_drip = not drip_finished.is_set()
         finally:
             server.shutdown()
             server.server_close()
-        assert elapsed < 0.3, f"total streaming time {elapsed:.3f}s was not bounded near the 0.1s budget"
+        assert returned_mid_drip, "the stream outlasted the whole drip instead of stopping at its deadline"
         assert len(events) == 1
         assert events[0]["type"] == "error"
         assert events[0]["error_code"] == "OPENCLAW_RESPONSES_TIMEOUT"
@@ -1457,10 +1466,9 @@ class TestRealLocalHttpServerRegressions:
                 _which_func=lambda _: None,
                 _run_func=_forbidden_run,
             )
-            started = _time.monotonic()
             events_c = list(provider_c.stream("hi", operator_id="op-c", timeout_seconds=5.0))
-            elapsed_c = _time.monotonic() - started
-        assert elapsed_c < 1.0, f"unrelated follow-up request took {elapsed_c:.3f}s, suggesting a stale deadline leaked in"
+        # A stale short deadline would end this request as OPENCLAW_RESPONSES_TIMEOUT; its own
+        # generous budget lets it read the short body to the end and report an empty reply.
         assert events_c[0]["type"] == "error"
         assert events_c[0]["error_code"] == "OPENCLAW_RESPONSES_EMPTY"
 
@@ -1770,6 +1778,8 @@ def run_pinned_gateway_replay():
         (tmp / "config.json").write_text(json.dumps(config))
         (tmp / "workspace").mkdir()
 
+        from scripts.disposable_container import label_args
+
         def docker(*args, **kw):
             return subprocess.run(
                 ["docker", *args],
@@ -1783,6 +1793,7 @@ def run_pinned_gateway_replay():
             started = docker(
                 "run",
                 "-d",
+                *label_args("openresponses-contract"),
                 "--name",
                 name,
                 "--network",
@@ -2108,7 +2119,7 @@ def run_pinned_gateway_replay():
 
         finally:
             # Only fixture-owned state is mounted; no credentials or existing service is changed.
-            cleanup = docker("rm", "-f", name)
+            cleanup = docker("rm", "-f", "-v", name)
             print("CLEANUP", cleanup.returncode, flush=True)
             assert cleanup.returncode == 0, cleanup.stderr
             server.shutdown()

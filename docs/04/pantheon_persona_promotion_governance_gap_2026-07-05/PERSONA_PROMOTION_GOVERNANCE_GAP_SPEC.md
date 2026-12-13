@@ -132,6 +132,25 @@ in [0, 100]; absent metrics produce no recommendation and a persisted reason.
 The agent may explain the fixed actions but cannot select, omit, or add them.
 An unavailable rationale provider leaves the factual rule explanation intact.
 
+Evidence admission and the paper population (EVALUATOR-LEDGER-RANKING-ADMISSION-20261201):
+
+- A ranked, eligible row is admitted on its binding-owned ledger valuation even
+  when runtime monitoring is missing (`telemetry_resolution` missing or row health
+  degraded). A row with no evidence ref, or ranked-but-unusable evidence, produces
+  no recommendation and a persisted per-row reason in `skipped_rows`; the other
+  rows of the same snapshot still produce theirs. A row whose four metrics are
+  invalid is skipped the same way. The run is degraded as a whole only when the
+  ranking read fails, the snapshot is not admitted, a surface is unavailable, or
+  no row is left to evaluate.
+- The paper population (`paper_persona_ids`, owner routing aside, and the
+  quarter-close `nomination_rule`) is an owner-lifecycle `paper_owner` trading
+  persona whose paper binding is not retired, whether the binding is running or
+  paused by the fleet reconciler's automatic market-input admission
+  (`market_input_*`, e.g. `market_input_stale`). The momentary binding status
+  alone never decides it. Retired, probe and non-trading rows stay out. An
+  operator pause (`operator_requested_pause`) still counts as paper and is
+  recorded per row as `paper_population_basis: operator_pause`.
+
 Owner routing (PM12-RECOMMENDATION-ROUTING-20261112):
 
 - Research/tool advice creates a draft `tool_profile` harness patch against the

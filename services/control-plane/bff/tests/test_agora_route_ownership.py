@@ -223,3 +223,53 @@ def test_postgres_workshop_store_is_the_named_production_backend():
     assert PostgresWorkshopStore.__name__ == "PostgresWorkshopStore"
     with pytest.raises(ValueError):
         PostgresWorkshopStore(dsn="")
+
+
+def test_widget_runtime_status_route_ownership_is_unique_and_mounted_once():
+    """WP-7 D1 BE: widget_runtime_status.py uniquely owns /bff/agora/widget-runtime/status."""
+    from services.control_plane.bff.agora.router import create_agora_router
+    from services.control_plane.bff.agora.widget_runtime_records import MemoryPluginRuntimeRecordStore
+    from services.control_plane.bff.agora.widget_runtime_status import create_widget_runtime_status_router
+    from services.control_plane.bff.agora.trading_room.store import TradingRoomStore
+    from services.control_plane.bff.ports import create_in_memory_read_surface_ports
+
+    extract_identity, require_read_role, require_write_role, bff_error, utc_now = _fake_dependencies()
+    expected = {
+        ("GET", "/bff/agora/widget-runtime/status"),
+        ("POST", "/bff/agora/widget-runtime/status"),
+    }
+
+    sub = create_widget_runtime_status_router(
+        extract_identity=extract_identity,
+        require_read_role=require_read_role,
+        bff_error=bff_error,
+        utc_now=utc_now,
+        trading_room_store=TradingRoomStore(),
+        plugin_record_store=MemoryPluginRuntimeRecordStore(),
+    )
+    assert _route_set(sub) == expected
+
+    agora_router = create_agora_router(
+        extract_identity=extract_identity,
+        require_read_role=require_read_role,
+        require_write_role=require_write_role,
+        bff_error=bff_error,
+        utc_now=utc_now,
+        read_surface=create_in_memory_read_surface_ports(),
+        sync_servant_agent=lambda _p: {},
+    )
+    matches = []
+    pending = list(agora_router.routes)
+    while pending:
+        route = pending.pop()
+        included = getattr(route, "original_router", None)
+        if included is not None:
+            pending.extend(included.routes)
+            continue
+        if getattr(route, "path", None) == "/bff/agora/widget-runtime/status":
+            for method in getattr(route, "methods", None) or set():
+                if method != "HEAD":
+                    matches.append((method, route.path))
+    assert sorted(matches) == sorted(expected)
+    assert len(matches) == len(expected)
+

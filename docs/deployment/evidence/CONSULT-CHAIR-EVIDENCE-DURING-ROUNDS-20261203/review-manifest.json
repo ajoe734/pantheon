@@ -1,0 +1,30 @@
+{
+  "task_id": "CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203",
+  "pr": 8301,
+  "source_commit": "b2609d818",
+  "verification": {
+    "command": "pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py acceptance/test_meeting_action_followthrough.py",
+    "result": "317 passed",
+    "scope": "local isolated Consultation HTTP fixture with model double"
+  },
+  "cases": [
+    "before_start",
+    "during_round_two",
+    "during_synthesis_refused_409_evidence_cutoff_passed",
+    "after_close_refused",
+    "original_evidence_group_survives_late_return_and_stale_sync",
+    "original_case_id_collision_409",
+    "same_batch_conflict_409",
+    "other_tenant_sync_freeze_no_write",
+    "stored_cutoff_wins",
+    "provenance_preserved_private_and_other_tenant_refused",
+    "owner_body_authoritative_in_all_views",
+    "pre_execution_return_honors_call_budget_not_used",
+    "round3_shared_case_file",
+    "operator_bff_projection_in_round_probe_positive_preloaded_unrelated",
+    "round3_execution_retry_replays_frozen_inputs",
+    "private_markers_refused_no_write"
+  ],
+  "pending": "hosted naturally observed in-round return (Persona hosted acceptance)",
+  "probe": "acceptance/probes/meeting-action-followthrough (ACCEPTANCE_MEETING_ACTION_INROUND) -> check_in_round_evidence"
+}

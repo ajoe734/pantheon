@@ -1,0 +1,13 @@
+{
+ "task_id": "AGORA-VIZ-WP4-FACTOR-SERIES-OWNER-20261207",
+ "owners_extended": ["services/registry/factor_rule.py (evaluate_factor_series, factor_rule_digest)", "services/control-plane/bff/agora/trading_data (factor_series adapter, service registration, reason codes)"],
+ "no_second_dsl": "series computed by factor_rule._eval_node_series via evaluate_factor_series; no duplicate helpers (re-grepped: none existed)",
+ "side_effects": "none; adapter has no Research Run/StrategyArtifact/order imports",
+ "caps": {"max_points": 5000, "warmup_bars_max": "MAX_FACTOR_WINDOW_BARS=504", "over_limit": "unavailable/WINDOW_TOO_LARGE, no truncation"},
+ "tests": {"command": "pytest services/registry/tests/test_factor_series_contract_fixture.py services/control-plane/bff/agora/trading_data", "result": "22 passed"},
+ "deviations_and_open": [
+  "rule_digest hashes canonical AST plus parameter values (frozen spec said AST only); parameters change results so they must change identity - revise SD freeze if disagreed.",
+  "Adapter is registered but rule/dataset providers default to None => SOURCE_UNAVAILABLE (LIVE_PROFILE_NO_FIXTURES on live) until D7 data owner supplies providers/entitlement; governed-dataset parity fixture not yet possible.",
+  "Reason-codes added to WidgetUnavailableReason incl. INVALID_REQUEST (not in the freeze list)."
+ ]
+}

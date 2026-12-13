@@ -172,11 +172,11 @@ def main() -> int:
         EvolutionActorRole.EVOLUTION_CONTROLLER,
         "evolution-controller-01",
         ExecutionResult(
-            status=ExecutionStatus.SUBMITTED,
+            status=ExecutionStatus.SUCCEEDED,
             plane=ExecutionPlane.RUNTIME,
             executed_at="2026-04-10T05:00:00Z",
             execution_ref_id="freeze-order-001",
-            outcome_summary="Freeze submitted to runtime manager.",
+            outcome_summary="Freeze order confirmed terminal by runtime manager.",
         ),
         cooldown_ends_at="2026-04-17T05:00:00Z",
         observation_window_ends_at="2026-04-24T05:00:00Z",

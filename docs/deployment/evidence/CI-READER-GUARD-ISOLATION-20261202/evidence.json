@@ -1,0 +1,189 @@
+{
+  "task_id": "CI-READER-GUARD-ISOLATION-20261202",
+  "title": "Keep the reader-inventory audit advisory in required regressions",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "coordinator": "f4c32790",
+  "register_class": "RC1 required-check reader-audit class (docs/operations/problem-register.md line 407)",
+  "status": "implemented_source_verified_review_and_ci_pending",
+  "delivery_state": "source change ready for normal CI and independent review; not yet merged, deployed, or accepted",
+  "origin_dev_sha": "b8f53982b80051c5f07f34007f3f0a76335b608a",
+  "prerequisites_and_linked_proof": {
+    "CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202": {
+      "pr": 8229,
+      "merge_commit": "a9899151cccf68d582f61f68487be29187d0ab1d",
+      "status": "done",
+      "evidence": "docs/deployment/evidence/CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202/evidence.json",
+      "obligations_retained": "Unconditional advisory Build-input reader inventory guard on every PR to dev and dev push (continue-on-error: true) with ::error annotation + step summary; dev pair selector fails open (never skips) unless exact-head audit matched."
+    },
+    "CI-READER-AUDIT-SITE-FINGERPRINT-20261202": {
+      "pr": 8233,
+      "status": "done",
+      "evidence": "docs/deployment/evidence/CI-READER-AUDIT-SITE-FINGERPRINT-20261202/evidence.json",
+      "obligations_retained": "Per-site statement+name fingerprint and sorted compact non_reader_sites rows in build-input-inventory.json; original five-sample and zero-conflicts observation history preserved."
+    }
+  },
+  "incident_8274_reproduction": {
+    "pr": 8274,
+    "pr_task_id": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+    "pr_source_ownership_untouched": true,
+    "recorded_exact_head_sha": "11f585899a45ec38dfecac840353451afe1bc627",
+    "recorded_exact_base_sha": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
+    "workflow_run_id": 46957742506,
+    "smoke_job_id": 143737428870,
+    "advisory_step": {
+      "number": 11,
+      "name": "Build-input reader inventory guard",
+      "continue_on_error": true,
+      "step_conclusion": "success",
+      "failure_annotation": {
+        "annotation_level": "failure",
+        "title": "Build-input reader inventory guard",
+        "message": "Build-input reader inventory guard failed on pull_request; refresh docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json"
+      }
+    },
+    "required_step_failure": {
+      "number": 23,
+      "name": "Run delivery diagnostics and exit-status regressions",
+      "step_conclusion": "failure",
+      "failing_test": "scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+      "failing_line": 1338,
+      "summary": "1 failed, 1317 passed, 2 skipped, 2 deselected, 1 warning, 56 subtests passed in 275.65s",
+      "root_cause": "test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent called _live_repository_reader_sites() over the full live working tree instead of controlled independent site data, leaking PR #8274's unaudited site (services/execution/lean_runtime/paper_runtime.py:8044: books_dir.glob('*.member-books.json')) into the dropped-last-row assertion (tools/final_go_no_go_assembler.py:242: evidence_root.rglob('*.json')), producing len(errors) == 2 and failing all(last['file'] in e for e in errors)."
+    },
+    "local_exact_base_head_two_site_control": {
+      "functions_exercised": [
+        "_reader_sites",
+        "_reader_site_key",
+        "_reader_guard_errors"
+      ],
+      "paper_base_site": {
+        "file": "services/execution/lean_runtime/paper_runtime.py",
+        "line": 7763,
+        "kind": "walk",
+        "expression": "books_dir.glob('*.member-books.json')",
+        "fingerprint": "14f54b3f03b6cf0ae855f18d26213267755e26d1e3a991c05de036f452ae60bf"
+      },
+      "paper_candidate_site": {
+        "file": "services/execution/lean_runtime/paper_runtime.py",
+        "line": 8044,
+        "kind": "walk",
+        "expression": "books_dir.glob('*.member-books.json')",
+        "fingerprint": "f741c55147efa103addc81796b0c00879fdb10936074f4bb0682ac3c13e38ed1"
+      },
+      "tool_last_row": {
+        "file": "tools/final_go_no_go_assembler.py",
+        "line": 242,
+        "kind": "walk",
+        "expression": "evidence_root.rglob('*.json')",
+        "fingerprint": "5b7cd18e204517af11792592544d0dede97b4451bf785f75f68c0c0319af667f"
+      },
+      "counts": {
+        "as_is_base": 0,
+        "removed_base": 1,
+        "as_is_candidate": 1,
+        "removed_candidate": 2
+      },
+      "errors": {
+        "as_is_base": [],
+        "removed_base": [
+          "unaudited reader or changed reader scope: tools/final_go_no_go_assembler.py:242: evidence_root.rglob('*.json')"
+        ],
+        "as_is_candidate": [
+          "unaudited reader or changed reader scope: services/execution/lean_runtime/paper_runtime.py:8044: books_dir.glob('*.member-books.json')"
+        ],
+        "removed_candidate": [
+          "unaudited reader or changed reader scope: services/execution/lean_runtime/paper_runtime.py:8044: books_dir.glob('*.member-books.json')",
+          "unaudited reader or changed reader scope: tools/final_go_no_go_assembler.py:242: evidence_root.rglob('*.json')"
+        ]
+      }
+    },
+    "post_repair_live_drift_simulation": {
+      "per_site_regression_passed_under_live_8274_drift": true,
+      "advisory_guard_failed_under_live_8274_drift": true,
+      "advisory_guard_error": "Update reader inventory and explicit retained inputs:\nunaudited reader or changed reader scope: services/execution/lean_runtime/paper_runtime.py:8044: books_dir.glob('*.member-books.json')"
+    }
+  },
+  "changes": {
+    "scripts/test_auto_deploy_dev_pair.py": {
+      "repaired_test": "test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent keeps all actual repository inventory schema, field-set, uniqueness, and sorting assertions for non_reader_sites and directory_walks_and_references, and applies all removal, retention, and addition assertions exclusively to fixed independent fixture sites and fixture rows generated by real _reader_sites and keyed by _reader_site_key (never _live_repository_reader_sites() or real catalog ordering). Verifies 0 errors when covered, symmetric single-site violations when dropping either reviewed row, 0 errors when adding unrelated rows (including an inert stale row and a RETAINED_BUILD_INPUTS-covered path_reference sorted last), and that retaining/adding those unrelated rows never hides a removed reviewed row's violation.",
+      "added_tests": [
+        "test_per_site_isolation_with_unrelated_advisory_drift_replay_8274: exercises real _reader_sites, _reader_site_key, and _reader_guard_errors on controlled two-site Python sources mirroring PR #8274 (paper_runtime.py books_dir.glob + final_go_no_go_assembler.py evidence_root.rglob), verifying the exact 0/1/1/2 split, incremental isolation of removing one reviewed row, and that retaining or adding unrelated rows hides neither the removed row nor the unaudited candidate.",
+        "test_real_20261202_8274_unaudited_candidate_cannot_receive_audit_deploy_skip: replays PR #8274 exact commit 11f585899a45ec38dfecac840353451afe1bc627 (run 46957742506 / job 143737428870) failure annotations through candidate_reader_audit and inspect_pair, proving an unaudited candidate reports matched=False (reason='guard_failed') and dispatches rather than receiving an audit-based deploy skip."
+      ],
+      "unchanged": "No change to _reader_sites, _reader_site_key, _reader_guard_errors, test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201, or _reader_guard_placement_errors."
+    },
+    "docs/operations/problem-register.md": {
+      "line": 407,
+      "change": "Attached the 2026-12-02 PR #8274 incident and continuation task CI-READER-GUARD-ISOLATION-20261202 to the existing RC1 required-check reader-audit row (coordinator f4c32790), preserving all original #8229 and site-fingerprint obligations and leaving all unrelated register entries untouched."
+    },
+    "review_feedback_addressed": {
+      "prior_rejected_head_sha": "d99595c42e829b4502166ca26257d957c5e0dc12",
+      "finding": "P2 from independent Codex review (PR #8276): deriving controlled sites from real inventory rows and dropping rows[-1] still coupled the required test to unrelated catalog contents/ordering, failing when a RETAINED_BUILD_INPUTS-covered path_reference row (tools/zz_readiness_example.py -> services/source_ingestion/test_example.py) sorted last.",
+      "resolution": "Decoupled removal/retention/addition assertions completely from real catalog contents and ordering by using fixed independent fixture sites/rows while preserving all real repository inventory schema/uniqueness/ordering assertions; verified against Codex's exact temporary-inventory counterexample (passed)."
+    }
+  },
+  "constraints_kept": [
+    "No changes to .github/workflows/branch-ci.yml, scripts/auto_deploy_dev_pair.py, build-input-inventory.json, or any PR #8274 source files",
+    "No workflow threshold change, no alternate guard, no deselected or weakened required check",
+    "Unconditional advisory audit step and its exact-head evidence preserved intact",
+    "All original #8229 and #8233 acceptance obligations and linked proofs retained",
+    "No VM or SSH access; no operator keys read"
+  ],
+  "runtime_budget": {
+    "new_recurring_job": false,
+    "new_emitter": false,
+    "new_persistent_writer": false,
+    "storage_manifest_check": {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/ci-reader-guard-isolation-storage-check.json",
+      "exit_status": 0,
+      "passed": true,
+      "entries": 386,
+      "failures": []
+    },
+    "note": "Unchanged runtime writer budget: zero new runtime files, tables, queues, caches, images, temporary directories, or recurring jobs. Only this static task-scoped evidence manifest is added. Removing the redundant _live_repository_reader_sites() scan from Step 23 also reduces scripts/test_auto_deploy_dev_pair.py wall time in Step 23 from ~49s to ~17s."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k \"non_reader_rows_are_per_site or per_site_isolation or reader_guard_placement or reader_guard_runs or reader_audit or real_20261201 or real_20261202 or build_input_change_never_skips\"",
+      "exit_status": 0,
+      "result": "51 passed, 198 deselected in 12.54s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent scripts/test_auto_deploy_dev_pair.py::test_per_site_isolation_with_unrelated_advisory_drift_replay_8274 scripts/test_auto_deploy_dev_pair.py::test_real_20261202_8274_unaudited_candidate_cannot_receive_audit_deploy_skip -v",
+      "exit_status": 0,
+      "result": "3 passed in 0.52s"
+    },
+    {
+      "command": "temporary-inventory counterexample verification (tools/zz_readiness_example.py RETAINED_BUILD_INPUTS path_reference sorted last in non_reader_sites)",
+      "exit_status": 0,
+      "result": "CODEX_COUNTEREXAMPLE_PASSED: required test succeeded with RETAINED_BUILD_INPUTS path_reference sorted last"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+      "exit_status": 0,
+      "result": "247 passed, 2 deselected in 16.65s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+      "exit_status": 0,
+      "result": "3 passed in 39.29s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision",
+      "exit_status": 0,
+      "result": "Ran 39 tests in 8.504s - OK"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py scripts/test_dev_green_commit_deploy_trigger.py scripts/test_component_boundary.py",
+      "exit_status": 0,
+      "result": "59 passed, 12 subtests passed in 4.42s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest",
+      "exit_status": 0,
+      "result": "Ran 11 tests in 3.335s - OK"
+    }
+  ],
+  "residual_findings": []
+}

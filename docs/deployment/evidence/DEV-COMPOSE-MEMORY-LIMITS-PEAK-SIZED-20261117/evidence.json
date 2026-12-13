@@ -7,7 +7,7 @@
   "metric": "cgroup memory.peak (anonymous + page cache + kernel memory of every process in the container)",
   "min_ratio": 1.5,
   "host_total_mib": 32086,
-  "sum_limits_mib": 85120,
+  "sum_limits_mib": 86656,
   "sum_peaks_mib": 24740,
   "floor_exceptions": {
     "postgres": "peak is capped by the old 2g limit (reached 1127463 times); true demand is higher. 8g bounds the database page cache, not process memory (anon 22 MiB, file cache 1984 MiB at the limit)",
@@ -79,6 +79,7 @@
     {"service": "reconciliation-drift-scheduler", "limit": "256m", "limit_mib": 256, "old_limit_mib": 256, "peak_mib": 48, "limit_reached_count": 0},
     {"service": "reconciliation-drift-incident-listener", "limit": "256m", "limit_mib": 256, "old_limit_mib": 256, "peak_mib": 36, "limit_reached_count": 0},
     {"service": "research-worker-gateway-svc", "limit": "256m", "limit_mib": 256, "old_limit_mib": 256, "peak_mib": 59, "limit_reached_count": 0},
+    {"service": "research-worker-gateway-compute-svc", "limit": "1536m", "limit_mib": 1536, "old_limit_mib": null, "peak_mib": 55, "peak_bytes": 57589760, "limit_reached_count": 0, "added_by": "PERSONA-TOOL-R1-HOSTED-MCP-ACTIVATION-20261209: measured Dev VM cgroup memory.peak=57589760 bytes (54.92 MiB); 1536m (>= 1.5x peak) reserves 1024m for the statsmodels sandbox ceiling"},
     {"service": "monitor-agent", "limit": "256m", "limit_mib": 256, "old_limit_mib": 256, "peak_mib": 50, "limit_reached_count": 0},
     {"service": "persona-evaluator-agent", "limit": "256m", "limit_mib": 256, "old_limit_mib": 256, "peak_mib": 35, "limit_reached_count": 0}
   ]

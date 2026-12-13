@@ -1,0 +1,34 @@
+{
+  "bundle_version": "1.16",
+  "extends": {
+    "bundle_path": "services/control-plane/specs/agora/bundle_index.v1_15.json",
+    "bundle_version": "1.15",
+    "bundle_index_sha256": "933f325f0424dfff8d6dfd7c7272645c2c38e69b28f76626c9c2ced39e4db57a"
+  },
+  "openapi": {
+    "path": "services/control-plane/openapi/agora_v1_14.openapi.yaml",
+    "sha256": "defe60396bb53d912ff6c4be004a94ac43e2a23c4040d8f1ba960ee413763e48"
+  },
+  "files": {
+    "specs/agora/v3_1/agora_library_v1.schema.json": "aee6d903dd1698494f322ae9ed9811c0120adba740bb1b1e1055587bce0baa68",
+    "specs/agora/v3_1/agora_library_v1_1.schema.json": "6cb0c0b22432b1699e2ba21b8eccec0a761c605f864cd44eaf9958dec1909355",
+    "specs/agora/v3_1/chart_spec_v2.schema.json": "5ac6f713c2bb23b44d6adb0f0c468d6ee47af2bce49165a1ca7bc3ed60f41816",
+    "specs/agora/v3_1/chart_spec_v2_1.schema.json": "0d663e6159f85698b091aec0d0fda29fe954b3c4d05eba39d736e04a7d2ad393",
+    "specs/agora/v3_1/data_v2.schema.json": "f2bce20836fa247968003582058dc84edecb15601c87c28bc1ff056b3fdb6459",
+    "specs/agora/v3_1/plugin_v1.schema.json": "8a8d6bdab7a798fd47105e15ea81b7b189adfa35ec4265a457129fc0cece087d",
+    "specs/agora/v3_1/widget_registry_v2.schema.json": "659ffc92d5ac789c7ad18be9939bef2c917af7bb16dd689a081c3825a3727031",
+    "specs/agora/v3_1/widget_registry_v3.schema.json": "af9d8881df1aba84149f1287d847db9801acd164c788d1c86cda168087d320cc",
+    "specs/agora/v3_1/widget_spec_v2_1.schema.json": "75d2b042041f39ab2a17ec80d78318d02c0cdeef13ee796fbed497c1973fb559",
+    "specs/agora/v3_1/widget_spec_v2_2.schema.json": "76b878a03ef11108753ee2836f8bfb8e0c6d7da82d27b6684bb6ec02b7045536",
+    "specs/agora/widget_registry.release.json": "dc65223a95d92ab14c14fa6a0538250903c5d682211addc9d30c177fe88045fd",
+    "specs/agora/widget_registry.v1.json": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+    "specs/agora/widget_registry.v2.json": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "specs/agora/widget_registry.v3.json": "54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f"
+  },
+  "registry_releases": {
+    "widget_registry.v1": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+    "widget_registry.v2": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "widget_registry.v3": "sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f"
+  },
+  "note": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208: SD_FREEZE_SCHEMA_REGISTRY rev 2.3 bundle. v1_15 was already occupied (Library P0), so the single allocator takes v1_16 extending v1_15 (which extends v1_14, preserving its OpenAPI identity). Adds ChartSpec 2.1 (params), WidgetSpec 2.2, Data V2 query/response + Factor factor_rule_eval.v2 validity_reason, PluginArtifactManifestV1 + widget_runtime_status.v1, harmonized Library v1_1, Registry v3 schema, and exact-byte Registry v1/v2/v3 releases + manifest. Prior member bytes remain frozen; the v2 Registry is the original 42-entry released bytes."
+}

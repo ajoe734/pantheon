@@ -190,3 +190,204 @@ def test_nothing_is_switched_or_deleted_by_default_and_dual_write_stays_on(tmp_p
     assert cl.main(["--root", str(tmp_path), "--today", "2027-06-01"]) == 0
     assert cl.main(["--root", str(tmp_path), "--today", "2027-06-01", "--execute"]) == 2
     assert sorted(p for p in tmp_path.rglob("*") if p.is_file()) == before
+
+
+# --- SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 ------------------------------------------------------
+
+def test_survivorship_aux_datasets_write_keyed_only_without_changing_other_datasets_or_defaults(tmp_path, monkeypatch):
+    """AC1 & AC3: the three auxiliary survivorship datasets write keyed-only with per-date summaries
+    and zero new raw/normalized run files, skip identical reruns, never delete existing run files,
+    and leave global defaults and every other dataset's write/read mode untouched."""
+    from services.source_ingestion.daily_bars_store import KEYED_DATASETS, KeyedDatasetStore, valid_keyed_survivorship_summary
+    from services.source_ingestion.market_data_storage import keyed_dataset_reader_mode, keyed_datasets_write_mode
+
+    for name in ("PANTHEON_KEYED_DATASETS_WRITE", "PANTHEON_KEYED_DATASET_READER"):
+        monkeypatch.delenv(name, raising=False)
+    assert keyed_datasets_write_mode() == "dual" and keyed_dataset_reader_mode() == "run_files"
+
+    # Pre-existing legacy run file must NOT be deleted by new intakes.
+    legacy = tmp_path / "normalized" / "tw_trading_suspension" / "date=2025-01-02" / "legacy-run.jsonl"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"legacy": true}\n', encoding="utf-8")
+
+    sha = "c" * 64
+    ep = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261113&response=json"
+    hol_ep = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json"
+    recs = [
+        SourceRecord(
+            source_id="s-susp", connector_id="collector-tw-trading-suspension", source_type="market", title="t", content_ref="r",
+            metadata={"dataset": "tw_trading_suspension", "trade_date": "2026-11-10", "normalized_row": {
+                "dataset": "tw_trading_suspension", "venue": "TWSE", "symbol": "2314",
+                "trade_date": "2026-11-10", "date": "2026-11-10", "suspended_date": "2026-11-10",
+                "resumed_date": "2026-11-11", "api_endpoint": ep,
+            }},
+        ),
+        SourceRecord(
+            source_id="s-hol", connector_id="collector-tw-trading-holidays", source_type="market", title="t", content_ref="r",
+            metadata={"dataset": "tw_trading_holidays", "trade_date": "2026-09-25", "normalized_row": {
+                "dataset": "tw_trading_holidays", "venue": "TWSE", "trade_date": "2026-09-25", "date": "2026-09-25",
+                "holiday_name": "中秋節", "is_closed": True, "closed": True, "api_endpoint": hol_ep,
+            }},
+        ),
+        SourceRecord(
+            source_id="s-stat", connector_id="collector-tw-twse-price-history", source_type="market", title="t", content_ref="r",
+            metadata={
+                "dataset": "tw_market_status_capture", "trade_date": "2026-11-10",
+                "available_time": "2026-11-15T09:00:00Z", "content_hash": f"sha256:{sha}",
+                "collector": {"source_id": "collector-tw-twse-price-history", "bundle_sha256": "d" * 64, "bundle_status": "complete"},
+                "normalized_row": {
+                    "schema_version": "tw_market_status_capture.v1", "dataset": "tw_market_status_capture",
+                    "trade_date": "2026-11-10", "date": "2026-11-10", "venue": "TWSE", "exchange": "TWSE",
+                    "upstream_endpoint": "MI_INDEX", "response_sha256": sha,
+                    "status_known": True, "no_data": False, "row_count": 5, "non_traded": ["2314"],
+                },
+            },
+        ),
+        # Another keyed dataset keeps dual write (both run files and keyed).
+        _rec("2330.TW", "2026-11-13", dataset="tw_index_daily"),
+    ]
+    writer = MarketDataStorageWriter(tmp_path)
+    manifest = writer.write_run(result=_result(recs, "run-1"), connector=_connector()).to_dict()
+
+    # Zero new run files under raw/ or normalized/ for the three aux datasets; legacy file untouched.
+    assert legacy.is_file() and legacy.read_text(encoding="utf-8") == '{"legacy": true}\n'
+    assert not list((tmp_path / "normalized" / "tw_trading_holidays").rglob("*"))
+    assert not list((tmp_path / "normalized" / "tw_market_status_capture").rglob("*"))
+    assert [p.name for p in (tmp_path / "normalized" / "tw_trading_suspension").rglob("*.jsonl*")] == ["legacy-run.jsonl"]
+    assert not list((tmp_path / "raw" / "twse-daily" / "tw_trading_suspension").rglob("*"))
+    assert not list((tmp_path / "raw" / "twse-daily" / "tw_trading_holidays").rglob("*"))
+    assert not list((tmp_path / "raw" / "twse-daily" / "tw_market_status_capture").rglob("*"))
+
+    # Other dataset (tw_index_daily) still dual-writes raw + normalized + keyed as before.
+    assert (tmp_path / "normalized" / "tw_index_daily" / "date=2026-11-13" / "run-1.jsonl").is_file()
+    assert (tmp_path / "raw" / "twse-daily" / "tw_index_daily" / "date=2026-11-13" / "run-1.jsonl").is_file()
+    assert list((tmp_path / "keyed" / "tw_index_daily" / "_manifest").glob("date=*.json"))
+
+    # All three aux datasets have keyed partitions + valid per-date survivorship summaries.
+    for ds, part in (("tw_trading_suspension", "2026-11-10"), ("tw_trading_suspension", "2026-11-13"),
+                     ("tw_trading_holidays", "2026-09-25"), ("tw_market_status_capture", "2026-11-10")):
+        st = KeyedDatasetStore(tmp_path, KEYED_DATASETS[ds])
+        assert valid_keyed_survivorship_summary(st.read_manifest(part), base_dir=st.base) is not None
+    assert manifest["summary"]["normalized_row_count"] == 4
+
+    # Identical re-delivery of aux records writes zero new files and zero new bytes.
+    aux_before = {p: (p.stat().st_size, p.stat().st_mtime_ns)
+                  for ds in ("tw_trading_suspension", "tw_trading_holidays", "tw_market_status_capture")
+                  for p in (tmp_path / "keyed" / ds).rglob("*") if p.is_file() and p.name != ".lock"}
+    writer.write_run(result=_result(recs[:3], "run-2"), connector=_connector())
+    aux_after = {p: (p.stat().st_size, p.stat().st_mtime_ns)
+                 for ds in ("tw_trading_suspension", "tw_trading_holidays", "tw_market_status_capture")
+                 for p in (tmp_path / "keyed" / ds).rglob("*") if p.is_file() and p.name != ".lock"}
+    assert aux_after == aux_before
+
+
+def test_runtime_collector_market_source_record_readback_supports_keyed_gzip(tmp_path):
+    from pathlib import Path
+    from services.knowledge.evidence import InMemoryEvidenceRepository
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    ep = "https://www.twse.com.tw/rwd/zh/company/suspendListingCsvAndHtml?selectDate=20240101&endDate=20261113&response=json"
+    rec = SourceRecord(
+        source_id="collector:collector-tw-trading-suspension:2314:2026-11-10",
+        connector_id="collector-tw-trading-suspension",
+        source_type="market",
+        title="2314",
+        content_ref="r",
+        metadata={
+            "tenant_id": "tenant-test",
+            "dataset": "tw_trading_suspension",
+            "trade_date": "2026-11-10",
+            "collector": {"source_id": "collector-tw-trading-suspension"},
+            "normalized_row": {
+                "dataset": "tw_trading_suspension", "venue": "TWSE", "symbol": "2314",
+                "trade_date": "2026-11-10", "date": "2026-11-10", "suspended_date": "2026-11-10",
+                "resumed_date": "2026-11-11", "api_endpoint": ep,
+            },
+        },
+    )
+    writer = MarketDataStorageWriter(tmp_path)
+    connector = _connector()
+    stored1 = writer.write_run(result=_result([rec], "run-1"), connector=connector).to_dict()
+    keyed_ref = [r for r in stored1["normalized_refs"] if r["date"] == "2026-11-10"][0]
+    assert keyed_ref["uri"].endswith(".jsonl.gz") and keyed_ref["storage_mode"] == "keyed"
+
+    summary = SourceRecord(
+        source_id="collector-bundle:collector-tw-trading-suspension:2026-11-10",
+        connector_id="collector-tw-trading-suspension",
+        source_type="market",
+        title="bundle",
+        content_ref="r",
+        metadata={
+            "tenant_id": "tenant-test",
+            "collector_market_bundle": {"row_count": 1},
+            "collector": {"source_id": "collector-tw-trading-suspension"},
+            "normalized_partition_refs": [
+                {"date": "2026-11-10", "uri": str(Path(keyed_ref["uri"]).parent), "storage_mode": "keyed"}
+            ],
+        },
+    )
+    repo = SimpleNamespace(list_source_records=lambda tenant_id=None: [summary])
+    fake_receipt = SimpleNamespace(
+        status="completed",
+        ingest_run_id="run-1",
+        storage_refs={"normalized_refs": [keyed_ref]},
+    )
+    fake_runtime = SimpleNamespace(
+        evidence_repository=repo,
+        store=SimpleNamespace(read_freshness_snapshot=lambda: {"receipts": [fake_receipt]}),
+    )
+
+    got1 = SourceIngestionRuntime.collector_market_record_from_partition(
+        fake_runtime, rec.source_id, tenant_id="tenant-test"
+    )
+    assert got1 is not None and got1.source_id == rec.source_id
+    assert got1.metadata["normalized_row"]["resumed_date"] == "2026-11-11"
+
+    # Supersede part-g1.jsonl.gz with part-g2.jsonl.gz; old receipt URI still resolves via active keyed part.
+    rec2 = SourceRecord(
+        source_id=rec.source_id,
+        connector_id=rec.connector_id,
+        source_type="market",
+        title="2314",
+        content_ref="r",
+        metadata={
+            **rec.metadata,
+            "normalized_row": {**rec.metadata["normalized_row"], "resumed_date": "2026-11-12"},
+        },
+    )
+    writer.write_run(result=_result([rec2], "run-2"), connector=connector)
+    assert not Path(keyed_ref["uri"]).exists()
+    got2 = SourceIngestionRuntime.collector_market_record_from_partition(
+        fake_runtime, rec.source_id, tenant_id="tenant-test"
+    )
+    assert got2 is not None and got2.metadata["normalized_row"]["resumed_date"] == "2026-11-12"
+
+    # An uncommitted higher-generation part left behind by an interrupted write must NOT be read;
+    # resolution follows KeyedDatasetStore.read_manifest(day) strictly.
+    import gzip
+    import json
+    part_dir = Path(keyed_ref["uri"]).parent
+    uncommitted_part = part_dir / "part-g3.jsonl.gz"
+    uncommitted_row = {
+        "source_id": rec.source_id,
+        "connector_id": rec.connector_id,
+        "dataset": "tw_trading_suspension",
+        "metadata": {
+            **rec.metadata,
+            "normalized_row": {**rec.metadata["normalized_row"], "resumed_date": "2099-12-31"},
+        },
+    }
+    with gzip.open(uncommitted_part, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(uncommitted_row) + "\n")
+    got3 = SourceIngestionRuntime.collector_market_record_from_partition(
+        fake_runtime, rec.source_id, tenant_id="tenant-test"
+    )
+    assert got3 is not None and got3.metadata["normalized_row"]["resumed_date"] == "2026-11-12"
+
+    # Missing keyed manifest must fail closed (raises, mapped to HTTP 503 by the router).
+    manifest_path = tmp_path / "keyed" / "tw_trading_suspension" / "_manifest" / "date=2026-11-10.json"
+    manifest_path.unlink()
+    with pytest.raises(FileNotFoundError):
+        SourceIngestionRuntime.collector_market_record_from_partition(
+            fake_runtime, rec.source_id, tenant_id="tenant-test"
+        )

@@ -45,6 +45,11 @@ _ALLOWED_TENANT_CLAIM_PATHS = [
 ]
 _USER_CLAIM_PATHS = ["user_id", "userId", "sub", "operator_id", "operatorId"]
 _CAPABILITY_CLAIM_PATHS = ["capabilities", "permissions", "scp", "scope"]
+# SD_FREEZE_LIBRARY_PERSISTENCE §2.3 / §3.1: centrally mapped explicit revoke permission. Library code resolves
+# revocation authority only through :func:`agora_permissions_for_identity`; it keeps no local role alias list.
+AGORA_SECURITY_REVOKE_PERMISSION = "agora:security:revoke"
+# Verified identity roles that map to the revoke permission: security operators and tenant administrators.
+_AGORA_REVOKE_ROLES = frozenset({"security", "d1_security", "security_admin", "admin", "owner"})
 _AGORA_POLICY_REFS = [
     "docs/04/pantheon_agora_cross_repo_2026-06-20/SD_2026-06-20.md#5.1",
     "docs/04/pantheon_agora_cross_repo_2026-06-20/design-closure/C2_persona_schema_normalization_plan.md",
@@ -161,6 +166,26 @@ def _agora_capabilities_for_roles(roles: Iterable[str]) -> List[str]:
 def _agora_capabilities_from_claims(claims: Dict[str, Any]) -> List[str]:
     allowed = set(AGORA_CAPABILITIES)
     return [cap for cap in _claim_strings(claims, _CAPABILITY_CLAIM_PATHS) if cap in allowed]
+
+
+def agora_permissions_for_roles(roles: Iterable[str]) -> List[str]:
+    """Map verified identity roles to explicit Agora permissions (separate from the capability list)."""
+    clean = {str(r).strip().lower() for r in roles if str(r).strip()}
+    return [AGORA_SECURITY_REVOKE_PERMISSION] if clean & _AGORA_REVOKE_ROLES else []
+
+
+def agora_permissions_for_identity(identity: Any) -> List[str]:
+    """Explicit Agora permissions of a verified identity: role mapping + exact permission claims.
+
+    Unverified ``groups`` strings never grant permissions (group extraction stays fail closed until the identity owner
+    supplies verified groups); owning an asset does not grant revocation authority.
+    """
+    roles = identity.get("roles") if isinstance(identity, dict) else getattr(identity, "roles", None)
+    granted = list(agora_permissions_for_roles(roles or []))
+    claimed = _claim_strings(_claims(identity), _CAPABILITY_CLAIM_PATHS)
+    if AGORA_SECURITY_REVOKE_PERMISSION in claimed and AGORA_SECURITY_REVOKE_PERMISSION not in granted:
+        granted.append(AGORA_SECURITY_REVOKE_PERMISSION)
+    return granted
 
 
 def resolve_agora_user_scope(

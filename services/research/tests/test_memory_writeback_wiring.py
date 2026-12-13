@@ -12,9 +12,12 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from services.capital import main as capital
 from services.memory import main as memory
+from services.memory.learn_feedback_writeback import plan_attribution_reconciliation
 from services.governance import main as governance
 from services.memory.test_main import JWT_SECRET, _make_jwt, _persona_auth_payload
+from services.persona import learning_feedback_bridge as bridge_mod
 from services.persona.learning_feedback_bridge import run_learning_feedback_bridge
 from services.research import main as research
 from services.research.memory_writeback_worker import MemoryWritebackWorker
@@ -37,11 +40,49 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", _make_jwt(roles=["memory-writer"]))
     monkeypatch.setenv("EVOLUTION_AUTH_TOKEN", "test-evolution-service-credential")
     monkeypatch.setenv("EVOLUTION_DEFAULT_TENANT_ID", "tenant-alpha")
+    monkeypatch.setenv("CAPITAL_AUTH_DISABLED", "false")
+    monkeypatch.setenv("CAPITAL_AUTH_MODE", "strict")
+    monkeypatch.setenv("CAPITAL_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("CAPITAL_ALLOWED_READER_SERVICES", "control-plane-bff,runtime-manager")
+    monkeypatch.setenv("CAPITAL_API_URL", "http://capital:8092")
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN", _make_jwt(sub="runtime-manager", roles=["capital-reader"]))
+    for key in (
+        "PANTHEON_CAPITAL_AUTH_TOKEN_FILE",
+        "DEPLOYMENT_CAPITAL_SERVICE_TOKEN",
+        "DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE",
+        "AUTO_CONSUMER_CAPITAL_TOKEN",
+        "AUTO_CONSUMER_CAPITAL_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    capital_dir = tmp_path / "capital"
+    capital_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(capital, "binding_store", capital.PersonaCapitalBindingStore(path=capital_dir / "bindings.json"))
     monkeypatch.setattr(research, "store", build_research_orchestrator_store(tmp_path / "research"))
     reset_outbox_store()
-    mc, gc, rc = TestClient(memory.app), TestClient(governance.app), TestClient(research.app)
+    mc, gc, rc, cc = TestClient(memory.app), TestClient(governance.app), TestClient(research.app), TestClient(capital.app)
     requests = []
-    source = {"decisions": [], "postmortems": [], "lose_response": False}
+
+    def seed_binding(
+        binding_id: str,
+        *,
+        persona_id: str,
+        capital_pool_id: str,
+        tenant_id: str = "tenant-alpha",
+        status: str = "active",
+    ) -> None:
+        binding = capital.PersonaCapitalBinding(
+            binding_id=binding_id,
+            persona_id=persona_id,
+            capital_pool_id=capital_pool_id,
+            role="paper_owner",
+            allowed_deployment_scope="paper",
+            status=status,
+            created_at="2026-11-08T18:00:00Z",
+            metadata={"tenant_id": tenant_id},
+        )
+        capital.binding_store.create(binding)
+
+    source = {"decisions": [], "postmortems": [], "lose_response": False, "seed_binding": seed_binding}
 
     def http(request, timeout=10):
         requests.append(request)
@@ -52,6 +93,12 @@ def runtime(tmp_path, monkeypatch):
             return io.BytesIO(json.dumps(source["decisions"]).encode())
         if url.startswith("http://postmortems:8091"):
             return io.BytesIO(json.dumps(source["postmortems"]).encode())
+        if url.startswith("http://capital:8092"):
+            path = url[len("http://capital:8092"):]
+            response = cc.get(path, headers=dict(request.header_items()))
+            if response.status_code >= 400:
+                raise urllib.error.HTTPError(url, response.status_code, response.text, {}, io.BytesIO(response.content))
+            return io.BytesIO(response.content)
         data = json.loads(request.data)
         if url.startswith("http://governance:8082"):
             response = gc.post("/api/governance/authz/check", json=data)
@@ -73,22 +120,290 @@ def runtime(tmp_path, monkeypatch):
 
 def test_learning_worker_real_http_entry_replay_and_failure(runtime):
     _, _, requests, source = runtime
+    source["seed_binding"](
+        "pcb-persona-alpha-paper",
+        persona_id="persona-alpha",
+        capital_pool_id="pool-alpha",
+        tenant_id="tenant-alpha",
+    )
     source["decisions"] = [{
         "decision_id": "evo-1", "decision_state": "executed", "persona_id": "persona-alpha",
         "tenant_id": "tenant-alpha", "execution_result": {"status": "succeeded", "outcome_summary": "Paper mutation verified"},
     }]
     source["postmortems"] = [{
         "postmortem_id": "pm-1", "status": "published", "tenant_id": "tenant-alpha",
+        "capital_pool_id": "pool-alpha",
         "persona_capital_binding_id": "pcb-persona-alpha-paper", "root_cause": "Observed paper slippage",
     }]
     source["lose_response"] = True
-    first = run_learning_feedback_bridge(evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091", memory_api_url="http://memory:8086", skip_openclaw_sync=True)
+    first = run_learning_feedback_bridge(evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091", capital_api_url="http://capital:8092", memory_api_url="http://memory:8086", skip_openclaw_sync=True)
     assert first["errors"]
-    second = run_learning_feedback_bridge(evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091", memory_api_url="http://memory:8086", skip_openclaw_sync=True)
+    second = run_learning_feedback_bridge(evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091", capital_api_url="http://capital:8092", memory_api_url="http://memory:8086", skip_openclaw_sync=True)
     assert second["errors"] == []
     assert len(memory._store().list()) == len(memory._persona_store().list()) == 2
     assert {e.source_event_id for e in memory._persona_store().list()} == {"evo-1", "pm-1"}
     assert len([r for r in requests if r.get_method() == "POST"]) == 4
+
+
+def test_postmortem_bridge_resolves_real_binding_owner_never_strips_pcb(runtime, monkeypatch, tmp_path):
+    """Exact-source regression for pm-inc-drift-81c0a1940304 / pcb-persona-paper-a81b4fd15944698341aa.
+
+    Drives real run_learning_feedback_bridge, real Capital GET /api/bindings/{id},
+    real Memory learn-feedback/retrieve, and real Governance authz with only
+    urllib.request.urlopen substituted.
+    """
+    mc, _, requests, source = runtime
+    assert not hasattr(bridge_mod, "parse_persona_id_from_pcb")
+
+    # Match hosted tenant-dev credentials: least-privilege memory writer (evolution-svc/incident-svc)
+    # and rotating read-only capital reader file (sub=runtime-manager, roles=[capital-reader]).
+    monkeypatch.setenv("EVOLUTION_DEFAULT_TENANT_ID", "tenant-dev")
+    monkeypatch.setenv(
+        "PANTHEON_MEMORY_AUTH_TOKEN",
+        _make_jwt(
+            sub="pantheon-dev-learning-feedback-bridge-memory-writer",
+            roles=["evolution-svc", "incident-svc"],
+            tenant_id="tenant-dev",
+        ),
+    )
+    monkeypatch.delenv("PANTHEON_CAPITAL_AUTH_TOKEN", raising=False)
+    cap_token_file = tmp_path / "DEPLOYMENT_CAPITAL_SERVICE_TOKEN"
+    cap_token_file.write_text(
+        _make_jwt(sub="runtime-manager", roles=["capital-reader"], tenant_id="tenant-dev"),
+        encoding="utf-8",
+    )
+    cap_token_file.chmod(0o600)
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN_FILE", str(cap_token_file))
+
+    source["seed_binding"](
+        "pcb-persona-paper-a81b4fd15944698341aa",
+        persona_id="persona-ee7112a829d38b9135ac",
+        capital_pool_id="pool-persona-paper-a81b4fd15944698341aa",
+        tenant_id="tenant-dev",
+        status="active",
+    )
+    # Historical incident postmortems on suspended/revoked bindings still belong to their real Persona owner.
+    source["seed_binding"](
+        "pcb-persona-paper-historical-retired",
+        persona_id="persona-real-historical-owner",
+        capital_pool_id="pool-persona-paper-historical",
+        tenant_id="tenant-dev",
+        status="suspended",
+    )
+    # Real 23-key postmortem shape carries no persona_id and no tenant_id.
+    source["postmortems"] = [
+        {
+            "postmortem_id": "pm-inc-drift-81c0a1940304",
+            "incident_id": "inc-drift-81c0a1940304",
+            "status": "published",
+            "runtime_id": "rt-3b65a843",
+            "binding_id": "rb-3516fc86e6f84649a499fc89f3c562b3",
+            "capital_pool_id": "pool-persona-paper-a81b4fd15944698341aa",
+            "persona_capital_binding_id": "pcb-persona-paper-a81b4fd15944698341aa",
+            "root_cause": "Observed drift during paper runtime session.",
+        },
+        {
+            "postmortem_id": "pm-inc-historical-suspended",
+            "incident_id": "inc-historical-suspended",
+            "status": "published",
+            "runtime_id": "rt-historical",
+            "capital_pool_id": "pool-persona-paper-historical",
+            "persona_capital_binding_id": "pcb-persona-paper-historical-retired",
+            "root_cause": "Historical postmortem published after binding suspension.",
+        },
+    ]
+
+    # Bypass evolution tenant-alpha header assertion in fixture by pointing evolution at empty response via tenant-dev.
+    monkeypatch.setenv("EVOLUTION_DEFAULT_TENANT_ID", "tenant-dev")
+    orig_urlopen = urllib.request.urlopen
+
+    def tenant_dev_http(req, timeout=10):
+        if req.full_url.startswith("http://evolution:8093"):
+            assert req.get_header("X-tenant-id") == "tenant-dev"
+            return io.BytesIO(b"[]")
+        return orig_urlopen(req, timeout=timeout)
+
+    monkeypatch.setattr(urllib.request, "urlopen", tenant_dev_http)
+
+    source["lose_response"] = True
+    first = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert len(first["errors"]) == 1
+    assert "pm-inc-drift-81c0a1940304" in first["errors"][0]
+
+    # Retry tick must replay idempotently with zero duplicates and zero errors.
+    second = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert second["errors"] == []
+    assert second["processed_postmortems"] == 2
+    assert second["written_postmortems"] == []
+
+    persona_entries = {e.source_event_id: e for e in memory._persona_store().list()}
+    inst_entries = {e.source_event_id: e for e in memory._store().list()}
+    assert set(persona_entries) == {"pm-inc-drift-81c0a1940304", "pm-inc-historical-suspended"}
+    assert set(inst_entries) == {"pm-inc-drift-81c0a1940304", "pm-inc-historical-suspended"}
+
+    drift_p = persona_entries["pm-inc-drift-81c0a1940304"]
+    drift_i = inst_entries["pm-inc-drift-81c0a1940304"]
+    assert drift_p.persona_id == "persona-ee7112a829d38b9135ac"
+    assert drift_p.persona_id != "persona-paper-a81b4fd15944698341aa"
+    assert drift_p.tenant_id == "tenant-dev"
+    assert drift_p.write_authority == "incident-svc"
+    assert drift_i.tenant_id == "tenant-dev"
+    assert drift_i.write_authority == "incident-svc"
+    assert drift_i.contributing_persona_ids == ["persona-ee7112a829d38b9135ac"]
+    assert persona_entries["pm-inc-historical-suspended"].persona_id == "persona-real-historical-owner"
+
+    # Authorized operator retrieval finds the entry under the real Persona owner, never the stripped PCB string.
+    op_headers = {"Authorization": f"Bearer {_make_jwt(tenant_id='tenant-dev')}"}
+    real_resp = mc.get(
+        "/api/memory/retrieve",
+        params={
+            "scope": "persona",
+            "persona_id": "persona-ee7112a829d38b9135ac",
+            "query": "",
+            "actor_id": "memory-operator-1",
+            "actor_roles": "operator",
+            "session_id": "op-dev-1",
+        },
+        headers=op_headers,
+    )
+    assert real_resp.status_code == 200, real_resp.text
+    assert real_resp.json()["count"] == 1
+    assert real_resp.json()["hits"][0]["entry"]["source_event_id"] == "pm-inc-drift-81c0a1940304"
+
+    fake_resp = mc.get(
+        "/api/memory/retrieve",
+        params={
+            "scope": "persona",
+            "persona_id": "persona-paper-a81b4fd15944698341aa",
+            "query": "",
+            "actor_id": "memory-operator-1",
+            "actor_roles": "operator",
+            "session_id": "op-dev-2",
+        },
+        headers=op_headers,
+    )
+    assert fake_resp.status_code == 200, fake_resp.text
+    assert fake_resp.json()["count"] == 0
+
+
+def test_postmortem_bridge_fails_closed_without_stripping_pcb(runtime, monkeypatch, tmp_path):
+    """Missing credentials, unsafe token files, missing/cross-tenant/mismatched bindings all fail closed."""
+    _, _, requests, source = runtime
+
+    # Seed bindings for negative tests
+    source["seed_binding"](
+        "pcb-persona-other-tenant-paper",
+        persona_id="persona-beta-real",
+        capital_pool_id="pool-beta",
+        tenant_id="tenant-beta",
+    )
+    source["seed_binding"](
+        "pcb-persona-pool-check-paper",
+        persona_id="persona-alpha-real",
+        capital_pool_id="pool-real",
+        tenant_id="tenant-alpha",
+    )
+
+    # 1. Missing Capital credential -> fails closed before calling Capital or Memory.
+    monkeypatch.delenv("PANTHEON_CAPITAL_AUTH_TOKEN", raising=False)
+    source["postmortems"] = [{
+        "postmortem_id": "pm-no-cred",
+        "status": "published",
+        "tenant_id": "tenant-alpha",
+        "capital_pool_id": "pool-real",
+        "persona_capital_binding_id": "pcb-persona-pool-check-paper",
+        "root_cause": "Missing credential must fail closed.",
+    }]
+    r_no_cred = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert len(r_no_cred["errors"]) == 1
+    assert "credential unavailable" in r_no_cred["errors"][0]
+    assert not any(r.full_url.startswith("http://capital:8092") for r in requests)
+    assert memory._persona_store().list() == []
+
+    # 2. World-readable token file -> fails closed even if env token is present.
+    unsafe_file = tmp_path / "unsafe-capital-token"
+    unsafe_file.write_text(_make_jwt(sub="runtime-manager", roles=["capital-reader"]), encoding="utf-8")
+    unsafe_file.chmod(0o644)
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN", _make_jwt(sub="runtime-manager", roles=["capital-reader"]))
+    monkeypatch.setenv("PANTHEON_CAPITAL_AUTH_TOKEN_FILE", str(unsafe_file))
+    r_unsafe = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert len(r_unsafe["errors"]) == 1
+    assert "credential unavailable" in r_unsafe["errors"][0]
+    assert memory._persona_store().list() == []
+    monkeypatch.delenv("PANTHEON_CAPITAL_AUTH_TOKEN_FILE", raising=False)
+
+    # 3. Unknown binding (404), cross-tenant binding (404), pool mismatch, and claimed persona mismatch.
+    source["postmortems"] = [
+        {
+            "postmortem_id": "pm-unknown-pcb",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-real",
+            "persona_capital_binding_id": "pcb-persona-unknown-paper",
+            "root_cause": "Unknown binding must not strip pcb-.",
+        },
+        {
+            "postmortem_id": "pm-cross-tenant",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-beta",
+            "persona_capital_binding_id": "pcb-persona-other-tenant-paper",
+            "root_cause": "Cross-tenant binding must fail closed.",
+        },
+        {
+            "postmortem_id": "pm-pool-mismatch",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-wrong",
+            "persona_capital_binding_id": "pcb-persona-pool-check-paper",
+            "root_cause": "Pool mismatch must fail closed.",
+        },
+        {
+            "postmortem_id": "pm-persona-mismatch",
+            "status": "published",
+            "tenant_id": "tenant-alpha",
+            "capital_pool_id": "pool-real",
+            "persona_capital_binding_id": "pcb-persona-pool-check-paper",
+            "persona_id": "persona-wrong-claim",
+            "root_cause": "Conflicting persona claim must fail closed.",
+        },
+    ]
+    r_neg = run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093",
+        postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092",
+        memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True,
+    )
+    assert len(r_neg["errors"]) == 4
+    assert r_neg["processed_postmortems"] == 0
+    assert r_neg["written_postmortems"] == []
+    assert memory._persona_store().list() == []
+    assert memory._store().list() == []
 
 
 @pytest.mark.parametrize("event,authority", [
@@ -165,6 +480,12 @@ def test_compose_activates_both_workers():
     bridge = compose["services"]["learning-feedback-bridge"]
     assert "--poll" in bridge["command"]
     assert bridge["environment"]["MEMORY_API_URL"] == "http://memory:8086"
+    assert bridge["environment"]["CAPITAL_API_URL"] == "http://capital:8092"
+    assert bridge["environment"]["PANTHEON_CAPITAL_AUTH_TOKEN_FILE"].endswith(
+        "/run/pantheon-capital-read/DEPLOYMENT_CAPITAL_SERVICE_TOKEN}"
+    )
+    assert "dev-paper-capital-reader-tokens:/run/pantheon-capital-read:ro" in bridge["volumes"]
+    assert bridge["depends_on"]["capital"]["condition"] == "service_healthy"
     research_env = compose["services"]["research-orchestrator-svc"]["environment"]
     assert research_env["RESEARCH_MEMORY_WORKER_ENABLED"] == "true"
     assert research_env["MEMORY_SVC_URL"] == "http://memory:8086"
@@ -249,7 +570,9 @@ def test_replay_cannot_rebind_tenant_or_persona(runtime):
     other_tenant = {"Authorization": f"Bearer {_make_jwt(tenant_id='tenant-beta', roles=['persona-svc'])}"}
     assert mc.post(path, json=payload, headers=other_tenant).status_code == 403
     payload["sponsor_persona_id"] = "persona-other"
-    assert mc.post(path, json=payload, headers=headers).status_code == 422
+    refused = mc.post(path, json=payload, headers=headers)
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "learn_feedback_attribution_conflict"
     assert len(memory._store().list()) == len(memory._persona_store().list()) == 1
 
 
@@ -302,3 +625,266 @@ def test_gate_completion_entry_queues_attributed_finding_and_delivers(runtime, p
     assert MemoryWritebackWorker().drain()["total_processed"] == 0
     assert len(memory._store().list()) == len(memory._persona_store().list()) == 1
     assert memory._persona_store().list()[0].persona_id == "persona-pool-owner"
+
+
+def _historical_conflict(mc, source):
+    """Receipts attributed to the old pcb-stripped ID; Capital names the real owner."""
+    source["seed_binding"]("pcb-persona-paper-legacy", persona_id="persona-owner", capital_pool_id="pool-alpha")
+    source["postmortems"] = [{
+        "postmortem_id": "pm-legacy", "status": "published", "tenant_id": "tenant-alpha",
+        "capital_pool_id": "pool-alpha", "persona_capital_binding_id": "pcb-persona-paper-legacy",
+        "root_cause": "Observed drift",
+    }]
+    source["decisions"] = [{
+        "decision_id": "evo-legacy", "decision_state": "executed", "tenant_id": "tenant-alpha",
+        "persona_capital_binding_id": "pcb-persona-paper-legacy", "capital_pool_id": "pool-alpha",
+        "execution_result": {"status": "succeeded", "outcome_summary": "Paper mutation verified"},
+    }]
+    for event, authority, event_id in (
+        ("postmortem_published", "incident-svc", "pm-legacy"),
+        ("evolution_decision_approved", "evolution-svc", "evo-legacy"),
+    ):
+        response = mc.post("/api/memory/writebacks/learn-feedback", headers={
+            "Authorization": f"Bearer {_make_jwt(roles=['memory-writer'])}",
+        }, json={
+            "source_event_type": event, "source_event_id": event_id, "write_authority": authority,
+            "sponsor_persona_id": "persona-paper-legacy", "contributing_persona_ids": ["persona-paper-legacy"],
+            "tenant_id": "tenant-alpha", "summary": "Legacy receipt", "evidence_refs": ["event:legacy"],
+        })
+        assert response.status_code == 201, response.text
+
+
+def _store_bytes():
+    return memory._persona_store_path().read_bytes(), memory._store_path().read_bytes()
+
+
+def _tick(held):
+    return run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092", memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True, held_conflicts=held,
+    )
+
+
+def _memory_posts(requests):
+    return [r for r in requests if r.full_url.startswith("http://memory:8086")]
+
+
+def test_historical_attribution_conflict_is_held_not_reposted(runtime, monkeypatch):
+    mc, _, requests, source = runtime
+    _historical_conflict(mc, source)
+    before = _store_bytes()
+    clock = [1000.0]
+    monkeypatch.setattr(bridge_mod.time, "monotonic", lambda: clock[0])
+    held = {}
+
+    for _ in range(3):
+        report = _tick(held)
+        assert {p["source_event_id"] for p in report["pending_conflicts"]} == {"pm-legacy", "evo-legacy"}
+        assert all("separately authorized" in p["reason"] for p in report["pending_conflicts"])
+        assert len(report["errors"]) == 2
+        assert report["processed_postmortems"] == report["processed_decisions"] == 0
+        assert report["written_postmortems"] == report["written_decisions"] == []
+    assert len(_memory_posts(requests)) == 2
+    assert _store_bytes() == before
+
+    # Changed source evidence earns exactly one new attempt.
+    source["postmortems"][0]["root_cause"] = "Observed drift, revised"
+    _tick(held)
+    _tick(held)
+    assert len(_memory_posts(requests)) == 3
+
+    # An unchanged conflict is rechecked only after the bounded interval.
+    clock[0] += bridge_mod.CONFLICT_RECHECK_SECONDS
+    _tick(held)
+    _tick(held)
+    assert len(_memory_posts(requests)) == 5
+    assert _store_bytes() == before
+
+    # Model a separately authorized repair in the test store: the next recheck delivers once.
+    memory._persona_store_path().unlink()
+    memory._store_path().unlink()
+    clock[0] += bridge_mod.CONFLICT_RECHECK_SECONDS
+    repaired = _tick(held)
+    assert repaired["written_postmortems"] == ["pm-legacy"]
+    assert repaired["written_decisions"] == ["evo-legacy"]
+    assert repaired["pending_conflicts"] == [] and held == {}
+    assert {e.persona_id for e in memory._persona_store().list()} == {"persona-owner"}
+    after = _store_bytes()
+    assert _tick(held)["errors"] == []
+    assert _store_bytes() == after
+
+
+def test_held_conflict_is_forgotten_only_when_source_drops_it(runtime):
+    mc, _, _, source = runtime
+    _historical_conflict(mc, source)
+    held = {}
+    _tick(held)
+    assert len(held) == 2
+    source["postmortems"] = None  # unreadable listing is not proof the record is gone
+    assert any("Postmortem source unavailable" in e for e in _tick(held)["errors"])
+    assert len(held) == 2
+    source["postmortems"] = []
+    _tick(held)
+    assert [key[2] for key in held] == ["evo-legacy"]
+
+
+def test_daemon_keeps_conflict_hold_across_ticks(runtime, monkeypatch):
+    mc, _, requests, source = runtime
+    _historical_conflict(mc, source)
+    for name, url in (("EVOLUTION_API_URL", "http://evolution:8093"),
+                      ("POSTMORTEMS_API_URL", "http://postmortems:8091"),
+                      ("MEMORY_API_URL", "http://memory:8086")):
+        monkeypatch.setenv(name, url)
+    monkeypatch.setattr("sys.argv", ["bridge", "--poll", "30", "--skip-openclaw-sync"])
+    sleeps = []
+
+    class Stop(BaseException):
+        pass
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            raise Stop
+
+    monkeypatch.setattr(bridge_mod.time, "sleep", sleep)
+    with pytest.raises(Stop):
+        bridge_mod.main()
+    assert sleeps == [30, 30, 30]
+    assert len(_memory_posts(requests)) == 2
+
+
+@pytest.mark.parametrize("surviving_half", ["persona", "institutional"])
+def test_partial_legacy_pair_still_refuses_reassignment(runtime, surviving_half):
+    mc, _, _, source = runtime
+    _historical_conflict(mc, source)
+    (memory._store_path() if surviving_half == "persona" else memory._persona_store_path()).unlink()
+    report = _tick({})
+    assert len(report["pending_conflicts"]) == 2
+    persona_ids = {e.persona_id for e in memory._persona_store().list()}
+    persona_ids |= {p for e in memory._store().list() for p in e.contributing_persona_ids}
+    assert persona_ids == {"persona-paper-legacy"}
+
+
+def test_attribution_reconciliation_plan_is_read_only(runtime):
+    mc, _, _, source = runtime
+    _historical_conflict(mc, source)
+    before = _store_bytes()
+    payload = {
+        "source_event_type": "postmortem_published", "source_event_id": "pm-legacy",
+        "write_authority": "incident-svc", "sponsor_persona_id": "persona-owner",
+        "contributing_persona_ids": ["persona-owner"], "tenant_id": "tenant-alpha",
+        "summary": "Published postmortem: Observed drift", "evidence_refs": ["event:pm-legacy"],
+    }
+
+    def plan(**changes):
+        return plan_attribution_reconciliation(
+            {**payload, **changes},
+            persona_store=memory._persona_store(), institutional_store=memory._store(),
+        )
+
+    result = plan()
+    assert result["dry_run"] and result["repair_candidate"] and result["blockers"] == []
+    assert {r["store"] for r in result["receipts"]} == {"persona", "institutional"}
+    assert all(r["persona_ids"] == ["persona-paper-legacy"] and len(r["sha256"]) == 64 for r in result["receipts"])
+    for tenant in ("tenant-beta", None):
+        with pytest.raises(PermissionError) as refused:
+            plan(tenant_id=tenant)
+        assert "persona-paper-legacy" not in str(refused.value)
+    assert not plan(source_event_id="pm-absent")["repair_candidate"]
+    matching = plan(sponsor_persona_id="persona-paper-legacy", contributing_persona_ids=["persona-paper-legacy"])
+    assert not matching["attribution_conflict"] and not matching["repair_candidate"]
+    shared = plan(contributing_persona_ids=["persona-owner", "persona-second"])
+    assert shared["attribution_conflict"] and not shared["repair_candidate"]
+    assert _store_bytes() == before
+
+
+def _writeback(mc, event_id, authority, event, sponsor, contributors, tenant="tenant-alpha"):
+    claims = {"roles": ["memory-writer"]} if tenant else {"roles": ["memory-writer"], "tenant_id": None}
+    return mc.post("/api/memory/writebacks/learn-feedback", headers={
+        "Authorization": f"Bearer {_make_jwt(**claims)}",
+    }, json={
+        "source_event_type": event, "source_event_id": event_id, "write_authority": authority,
+        "sponsor_persona_id": sponsor, "contributing_persona_ids": contributors,
+        "tenant_id": tenant, "summary": "Observed", "evidence_refs": ["event:attribution"],
+    })
+
+
+_ORIGINAL_WRITERS = [
+    ("postmortem_published", "incident-svc"),
+    ("evolution_decision_approved", "evolution-svc"),
+]
+
+
+@pytest.mark.parametrize("event,authority", _ORIGINAL_WRITERS)
+@pytest.mark.parametrize("surviving_half", ["persona", "institutional"])
+def test_surviving_half_pins_sponsor_and_contributors(runtime, event, authority, surviving_half):
+    mc = runtime[0]
+    assert _writeback(mc, "src-pin", authority, event, "persona-a", ["persona-a"]).status_code == 201
+    (memory._store_path() if surviving_half == "persona" else memory._persona_store_path()).unlink()
+    survivor = memory._persona_store_path() if surviving_half == "persona" else memory._store_path()
+    before = survivor.read_bytes()
+
+    for sponsor, contributors in (
+        ("persona-b", ["persona-b", "persona-a"]),
+        ("persona-a", ["persona-a", "persona-b"]),
+    ):
+        refused = _writeback(mc, "src-pin", authority, event, sponsor, contributors)
+        assert refused.status_code == 409, refused.text
+        assert survivor.read_bytes() == before
+    assert len(memory._persona_store().list()) + len(memory._store().list()) == 1
+
+    recovered = _writeback(mc, "src-pin", authority, event, "persona-a", ["persona-a"])
+    assert recovered.status_code == 201 and recovered.json()["created"]
+    assert len(memory._persona_store().list()) == len(memory._store().list()) == 1
+
+
+def test_reconciliation_plan_compares_sponsor_and_contributor_roles(runtime):
+    mc = runtime[0]
+    event, authority = _ORIGINAL_WRITERS[0]
+    assert _writeback(mc, "pm-roles", authority, event, "persona-s", ["persona-a"]).status_code == 201
+    replay = _writeback(mc, "pm-roles", authority, event, "persona-s", ["persona-a"])
+    assert replay.status_code == 200 and not replay.json()["created"]
+    plan = plan_attribution_reconciliation(
+        {
+            "source_event_type": event, "source_event_id": "pm-roles", "write_authority": authority,
+            "sponsor_persona_id": "persona-s", "contributing_persona_ids": ["persona-a"],
+            "tenant_id": "tenant-alpha", "summary": "Observed", "evidence_refs": ["event:attribution"],
+        },
+        persona_store=memory._persona_store(), institutional_store=memory._store(),
+    )
+    assert not plan["attribution_conflict"] and not plan["repair_candidate"]
+
+
+def test_one_source_outage_does_not_retain_the_other_sources_dropped_holds(runtime, monkeypatch):
+    mc, _, _, source = runtime
+    clock = [1000.0]
+    monkeypatch.setattr(bridge_mod.time, "monotonic", lambda: clock[0])
+    held = {}
+    source["decisions"] = None  # Evolution listing is unreadable for the whole run
+
+    for index in range(10):
+        pm_id = f"pm-rotating-{index}"
+        assert _writeback(mc, pm_id, "incident-svc", "postmortem_published", "persona-old", ["persona-old"]).status_code == 201
+        source["postmortems"] = [{
+            "postmortem_id": pm_id, "status": "published", "tenant_id": "tenant-alpha",
+            "persona_id": "persona-owner", "root_cause": "Observed drift",
+        }]
+        report = _tick(held)
+        assert any("Evolution source unavailable" in e for e in report["errors"])
+        assert [p["source_event_id"] for p in report["pending_conflicts"]] == [pm_id]
+        assert [key[2] for key in held] == [pm_id]
+
+    # The same source id listed by another tenant does not keep this tenant's hold.
+    source["postmortems"][0]["tenant_id"] = "tenant-beta"
+    _tick(held)
+    assert ("tenant-alpha", "postmortem_published", "pm-rotating-9") not in held
+
+    # A hold whose own source stays down is dropped once it can no longer suppress.
+    held[("tenant-alpha", "evolution_decision_approved", "evo-stale")] = ("digest", clock[0])
+    _tick(held)
+    assert ("tenant-alpha", "evolution_decision_approved", "evo-stale") in held
+    clock[0] += bridge_mod.CONFLICT_RECHECK_SECONDS
+    source["postmortems"] = []
+    _tick(held)
+    assert held == {}

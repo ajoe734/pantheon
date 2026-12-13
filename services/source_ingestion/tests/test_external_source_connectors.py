@@ -557,7 +557,33 @@ def test_source_search_end_to_end_durable_readback(
         pipeline_snap = refresh_resp.json()["pipeline_snapshot"]
         assert pipeline_snap["indexed_count"] >= 1, f"no objects indexed: {pipeline_snap}"
 
-        # Search query against durable index (adapter_state must be 'durable')
+        # Ungranted search query without the Source-defined entitlement must be denied
+        denied_resp = search_client.post(
+            "/api/search/query",
+            json={
+                "request_id": "req-e2e-search-smoke-001-denied",
+                "trace_id": "trace-e2e-search-smoke-001",
+                "query": "durable evidence search readback governance",
+                "persona_id": "operator-workbench",
+                "workspace_id": "research-workbench",
+                "source_types": ["news"],
+                "access_context": {
+                    "tenant_id": "tenant-a",
+                    "persona_id": "operator-workbench",
+                    "workspace_id": "research-workbench",
+                    "environment": "paper",
+                    "access_scopes": ["research"],
+                    "license_scopes": ["vendor"],
+                },
+                "top_k": 5,
+            },
+        )
+        assert denied_resp.status_code == 200, denied_resp.text
+        denied_body = denied_resp.json()
+        assert denied_body["results"] == []
+        assert denied_body["rejected_by_reason"].get("entitlement") == 1
+
+        # Search query against durable index with the Source-defined entitlement (adapter_state must be 'durable')
         query_resp = search_client.post(
             "/api/search/query",
             json={
@@ -574,6 +600,7 @@ def test_source_search_end_to_end_durable_readback(
                     "environment": "paper",
                     "access_scopes": ["research"],
                     "license_scopes": ["vendor"],
+                    "entitlements": ["news-e2e-search-smoke-research"],
                 },
                 "top_k": 5,
             },

@@ -98,3 +98,11 @@ def test_unhealthy_when_stale(tmp_path, readyz):
 def test_unhealthy_when_unparsable(tmp_path, readyz):
     assert _run(tmp_path, readyz[1], "not json") == 1
     assert _run(tmp_path, readyz[1], "[1]") == 1
+
+
+def test_progress_refresh_record_keeps_the_container_healthy_until_it_ages_out(tmp_path, readyz):
+    # The shape written mid-tick: last ended tick's record plus a progress marker.
+    record = json.loads(_health())
+    record.update({"progress_at": "2026-12-10T19:30:00Z", "tick_in_progress": True})
+    assert _run(tmp_path, readyz[1], json.dumps(record), age=60) == 0
+    assert _run(tmp_path, readyz[1], json.dumps(record), age=120) == 1

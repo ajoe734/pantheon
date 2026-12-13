@@ -1,0 +1,13 @@
+[Unit]
+Description=Pantheon dev host: cap Docker build cache at 20GB, remove dangling images, unused images older than 72h, expired disposable containers and unused anonymous volumes
+Documentation=https://github.com/ajoe734/pantheon/blob/dev/deploy/dev-host/README.md
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/docker builder prune -f --max-used-space 20GB
+ExecStart=/usr/bin/docker image prune -f
+ExecStart=/usr/bin/docker image prune -a -f --filter until=72h
+# A copy installed by the README step; the host checkout is not kept current.
+ExecStart=%h/.local/lib/pantheon/reap_disposable_containers.sh

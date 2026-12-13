@@ -244,3 +244,48 @@ def test_search_service_queries_durable_evidence_index_without_documents(tmp_pat
     assert payload["rejected_items_count"] == 1
     assert payload["index_adapter"]["adapter_state"] == "durable"
     assert payload["index_snapshot"]["request_id"] == "svc-search-durable-001"
+
+
+def test_durable_query_index_adapter_comes_from_the_recorded_snapshot_and_states_when(tmp_path) -> None:
+    evidence_path = tmp_path / "source_evidence.jsonl"
+    _write_durable_evidence(evidence_path)
+    client = TestClient(create_app(
+        tmp_path / "search-index.jsonl", evidence_path, tmp_path / "search-materialize.jsonl"))
+    body = {
+        "request_id": "svc-search-recorded-001",
+        "trace_id": "trace-svc-search-recorded-001",
+        "query": "momentum volatility",
+        "persona_id": "operator-workbench",
+        "workspace_id": "research-workbench",
+        "source_types": ["internal_note"],
+        "access_context": {
+            "persona_id": "operator-workbench",
+            "workspace_id": "research-workbench",
+            "environment": "paper",
+            "access_scopes": ["operator", "research"],
+            "license_scopes": ["internal"],
+        },
+    }
+
+    # Nothing recorded yet: the field says so and the query still succeeds.
+    first = client.post("/api/search/query", json=body)
+    assert first.status_code == 200, first.text
+    adapter = first.json()["index_adapter"]
+    assert adapter["adapter_state"] == "durable"
+    assert adapter["snapshot_status"] == "not_recorded"
+    assert adapter["snapshot_recorded_at"] is None and adapter["snapshot_at"] is None
+    assert adapter["indexed_source_types"] == [] and adapter["source_watermarks"] == {}
+
+    materialized = client.post("/api/search/index/materialize").json()
+    second = client.post("/api/search/v2/query", json={**body, "request_id": "svc-search-recorded-002"})
+    adapter = second.json()["index_adapter"]
+    assert adapter["adapter_state"] == "durable"
+    assert adapter["snapshot_status"] == "recorded"
+    assert adapter["snapshot_recorded_at"] == materialized["materialized_at"]
+    assert adapter["indexed_source_types"] == materialized["index"]["indexed_source_types"] == ["internal_note"]
+    assert adapter["source_watermarks"] == materialized["index"]["source_watermarks"]
+    assert adapter["snapshot_at"] == materialized["index"]["snapshot_at"]
+
+    # index status keeps its own content
+    status = client.get("/api/search/index/status").json()["index"]
+    assert status["adapter_state"] == "durable" and "snapshot_status" not in status

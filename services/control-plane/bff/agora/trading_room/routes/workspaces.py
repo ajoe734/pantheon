@@ -14,6 +14,11 @@ from .common import (
 )
 
 
+def _mark_replay(ctx: Any, response: Response) -> None:
+    if ctx.service.idempotency_replayed():
+        response.headers["Idempotency-Replayed"] = "true"
+
+
 def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
     """Trading-room workspaces, proposals, views, widgets, and layout subrouter."""
     router = APIRouter()
@@ -90,11 +95,17 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             identity=identity,
             idempotency_key=idempotency_key,
         )
-        etag = _proposal_etag(proposal)
+        etag = ctx.service.response_etag_or(_proposal_etag(proposal))
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": proposal,
-            "meta": ctx._meta(etag=etag, strategy_id=strategy_id, generator=meta),
+            "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
+                etag=etag,
+                strategy_id=strategy_id,
+                generator=meta,
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -139,6 +150,7 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
         body: Optional[Dict[str, Any]] = None,
         authorization: Optional[str] = Header(default=None),
         pantheon_session: Optional[str] = Cookie(default=None),
+        if_match: Optional[str] = Header(default=None, alias="If-Match"),
         idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     ) -> Dict[str, Any]:
         identity = ctx.extract_identity(authorization, session_cookie=pantheon_session)
@@ -150,9 +162,11 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             proposal_id=proposal_id,
             body=body,
             identity=identity,
+            if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(workspace)
+        etag = ctx.service.response_etag(workspace)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": {
@@ -160,7 +174,12 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
                 "workspace": workspace,
                 "version": version,
             },
-            "meta": ctx._meta(etag=etag, strategy_id=strategy_id, proposal_id=proposal_id),
+            "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
+                etag=etag,
+                strategy_id=strategy_id,
+                proposal_id=proposal_id,
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -188,11 +207,17 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             identity=identity,
             idempotency_key=idempotency_key,
         )
-        etag = _proposal_etag(rejected["proposal"])
+        etag = ctx.service.response_etag_or(_proposal_etag(rejected["proposal"]))
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": rejected,
-            "meta": ctx._meta(etag=etag, strategy_id=strategy_id, proposal_id=proposal_id),
+            "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
+                etag=etag,
+                strategy_id=strategy_id,
+                proposal_id=proposal_id,
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -216,17 +241,16 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
         )
         etag = _workspace_etag(workspace)
         response.headers["ETag"] = etag
+        clean_strategy_id = (strategy_id or "").strip() or None
         return {
             "data": workspace,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace["id"], strategy_id=strategy_id),
+            "meta": ctx._meta(etag=etag, workspace_id=workspace["id"], strategy_id=clean_strategy_id),
         }
 
     # ------------------------------------------------------------------
-    # GET /bff/agora/trading-room/strategies/{strategy_id}/workspace
     # GET /bff/agora/strategies/{strategy_id}/trading-room/workspace
     # ------------------------------------------------------------------
 
-    @router.get("/bff/agora/trading-room/strategies/{strategy_id}/workspace")
     @router.get("/bff/agora/strategies/{strategy_id}/trading-room/workspace")
     def get_strategy_workspace(
         strategy_id: str,
@@ -246,9 +270,10 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
         )
         etag = _workspace_etag(workspace)
         response.headers["ETag"] = etag
+        clean_strategy_id = (strategy_id or "").strip() or None
         return {
             "data": workspace,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace["id"], strategy_id=strategy_id),
+            "meta": ctx._meta(etag=etag, workspace_id=workspace["id"], strategy_id=clean_strategy_id),
         }
 
     # ------------------------------------------------------------------
@@ -297,11 +322,17 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace_id, version_id=version["id"]),
+            "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
+                etag=etag,
+                workspace_id=workspace_id,
+                version_id=version["id"],
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -329,11 +360,17 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace_id, version_id=version["id"]),
+            "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
+                etag=etag,
+                workspace_id=workspace_id,
+                version_id=version["id"],
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -363,11 +400,17 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace_id, version_id=version["id"]),
+            "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
+                etag=etag,
+                workspace_id=workspace_id,
+                version_id=version["id"],
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -395,11 +438,17 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace_id, version_id=version["id"]),
+            "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
+                etag=etag,
+                workspace_id=workspace_id,
+                version_id=version["id"],
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -429,11 +478,17 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace_id, version_id=version["id"]),
+            "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
+                etag=etag,
+                workspace_id=workspace_id,
+                version_id=version["id"],
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -464,11 +519,13 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             identity=identity,
             idempotency_key=idempotency_key,
         )
-        etag = _revision_proposal_etag(proposal)
+        etag = ctx.service.response_etag_or(_revision_proposal_etag(proposal))
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": proposal,
             "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
                 etag=etag,
                 workspace_id=workspace_id,
                 widget_id=widget_id,
@@ -501,7 +558,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": {
@@ -512,6 +570,7 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
                 "copiedWidgetId": copied_widget_id,
             },
             "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
                 etag=etag,
                 revision_proposal_etag=_revision_proposal_etag(proposal),
                 workspace_id=proposal["workspaceId"],
@@ -543,11 +602,13 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             identity=identity,
             idempotency_key=idempotency_key,
         )
-        etag = _revision_proposal_etag(rejected["proposal"])
+        etag = ctx.service.response_etag_or(_revision_proposal_etag(rejected["proposal"]))
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": rejected,
             "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
                 etag=etag,
                 workspace_id=rejected["proposal"]["workspaceId"],
                 proposal_id=proposal_id,
@@ -586,6 +647,7 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
     def evaluate_workspace_revision_triggers(
         workspace_id: str,
         body: Dict[str, Any],
+        response: Response,
         authorization: Optional[str] = Header(default=None),
         pantheon_session: Optional[str] = Cookie(default=None),
         idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
@@ -599,9 +661,11 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             identity=identity,
             idempotency_key=idempotency_key,
         )
+        _mark_replay(ctx, response)
         return {
             "data": result,
             "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
                 workspace_id=workspace_id,
                 trigger=result.get("trigger"),
                 triggered=result.get("triggered"),
@@ -658,7 +722,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": {
@@ -667,6 +732,7 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
                 "rollbackOfVersion": target,
             },
             "meta": ctx._meta(
+                snapshot_at=ctx.service.response_snapshot_at(),
                 etag=etag,
                 workspace_id=workspace_id,
                 version_id=version["id"],

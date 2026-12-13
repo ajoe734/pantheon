@@ -497,6 +497,18 @@ def canonicalize_validated_precondition_evidence(
             stored_params.pop(alias, None)
         stored_params["two_man_signature_id"] = signature_id
 
+    for key in (
+        "paper_operator_decision",
+        "paperOperatorDecision",
+        "paper_operator_decision_memo",
+    ):
+        stored_params.pop(key, None)
+    if evidence.get("paper_operator_decision") == "true":
+        stored_params["paper_operator_decision"] = True
+        paper_memo = str(evidence.get("paper_operator_decision_memo") or "").strip()
+        if paper_memo:
+            stored_params["memo"] = paper_memo
+
 
 def retryable_terminal_capital_command(record: Dict[str, Any]) -> bool:
     return bool(
@@ -1294,6 +1306,199 @@ def _require_human_gate_security_preconditions(
     return evidence
 
 
+_NON_CURRENT_BINDING_STATUSES = {"retired", "failed"}
+
+
+def _resolve_current_runtime_binding(read_store: Any, runtime_id: str, *, fail_closed: bool = False) -> Any:
+    """Resolve the single current (non retired/failed) binding for a runtime.
+
+    Retired predecessors can precede forward replacements in insertion order, so
+    the first-match lookup is wrong for replaced runtimes. Falls back to the
+    first-match lookup when no list read exists or no current binding is found
+    (unless fail_closed). More than one current binding is ambiguous: returns
+    None when fail_closed, else falls back to first-match (the runtime adapter
+    itself refuses ambiguity)."""
+    candidates = None
+    lister = getattr(read_store, "list_runtime_bindings", None)
+    if callable(lister):
+        try:
+            candidates = [
+                b for b in (lister() or [])
+                if isinstance(b, dict)
+                and str(b.get("runtime_id") or b.get("runtimeId") or "").strip() == runtime_id
+                and str(b.get("status") or "").strip().lower() not in _NON_CURRENT_BINDING_STATUSES
+            ]
+        except Exception:
+            candidates = None
+    if candidates is not None:
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1 and fail_closed:
+            return None
+    if fail_closed and candidates is not None and not candidates:
+        return None
+    return read_store.get_runtime_binding_by_runtime_id(runtime_id)
+
+
+def _is_operator_paused_paper_resume(cmd: OperatorCommand, read_store: Optional[Any]) -> bool:
+    """Operator decision 2026-12-02: a paper ResumePaperRuntime of a binding the
+    operator paused (session_admission.reason_code == operator_requested_pause,
+    status paused) needs confirm token and audit memo only, no approval evidence.
+    Any other resume keeps the catalog requires_approval rule. Reads the same
+    binding that _validate_resume_paper_runtime resolves; no extra writer/job."""
+    if getattr(cmd.command, "value", cmd.command) != "ResumePaperRuntime":
+        return False
+    if read_store is None or not hasattr(read_store, "get_runtime_binding_by_runtime_id"):
+        return False
+    params = cmd.params or {}
+    runtime_id = str(
+        params.get("runtime_id") or params.get("runtimeId")
+        or params.get("entity_id") or params.get("entityId") or ""
+    ).strip()
+    if not runtime_id:
+        return False
+    try:
+        binding = _resolve_current_runtime_binding(read_store, runtime_id, fail_closed=True)
+    except Exception:
+        return False
+    if not isinstance(binding, dict):
+        return False
+    stage = str(binding.get("deployment_mode") or binding.get("deployment_stage") or binding.get("stage") or "").strip().lower()
+    if stage != "paper" or str(binding.get("status") or "").strip().lower() != "paused":
+        return False
+    admission = (binding.get("metadata") or {}).get("session_admission")
+    return isinstance(admission, dict) and admission.get("reason_code") == "operator_requested_pause"
+
+
+_PAPER_OPERATOR_DECISION_KINDS = frozenset({
+    "pool_envelope_publication",
+    "trial_admission",
+})
+_PAPER_OPERATOR_DECISION_STATES = frozenset({"proposed", "reviewed"})
+_PAPER_OPERATOR_DECISION_ROLES = frozenset({"operator", "approver"})
+_PAPER_OPERATOR_MEMO_PARAM_KEYS = ("memo", "approval_rationale", "rationale", "note")
+
+
+def _read_evolution_decision_for_paper_operator(
+    decision_id: str,
+    read_store: Optional[Any],
+) -> Optional[Dict[str, Any]]:
+    """Read the target EvolutionDecision from the Evolution owner; fail closed on error."""
+    from urllib.parse import quote
+
+    try:
+        from ..command_adapters.base import evolution_url
+        from ..core import owner_reads
+    except (ImportError, ValueError):
+        from command_adapters.base import evolution_url
+        from core import owner_reads
+
+    if owner_reads.authorization.get() and os.getenv("PANTHEON_EVOLUTION_API_URL", "").strip():
+        try:
+            record = owner_reads.read_evolution_object(
+                evolution_url,
+                f"/api/evolution/proposals/{quote(decision_id, safe='')}",
+            )
+            return record if isinstance(record, dict) else None
+        except Exception:
+            return None
+
+    if read_store is not None:
+        for method_name in ("get_evolution_decision_by_id", "get_evolution_decision"):
+            getter = getattr(read_store, method_name, None)
+            if callable(getter):
+                try:
+                    record = getter(decision_id)
+                except Exception:
+                    return None
+                return record if isinstance(record, dict) else None
+    return None
+
+
+def _record_matches_paper_operator_decision_scope(
+    record: Optional[Dict[str, Any]],
+    *,
+    expected_decision_id: Optional[str] = None,
+) -> bool:
+    """Operator decision 2026-12-11 scope predicate on an EvolutionDecision dict."""
+    if not isinstance(record, dict):
+        return False
+    if expected_decision_id:
+        record_id = str(record.get("decision_id") or record.get("id") or "").strip()
+        if record_id != expected_decision_id:
+            return False
+    stage = str(record.get("target_stage") or "").strip().lower()
+    if stage and stage != "paper":
+        return False
+    action_type = str(record.get("action_type") or "").strip()
+    created_by_id = str(record.get("created_by_id") or "").strip()
+    created_by_role = str(record.get("created_by_role") or "").strip()
+    state = str(record.get("decision_state") or "").strip().lower()
+    metadata = record.get("metadata")
+    if (
+        action_type != "flag_for_review"
+        or created_by_id != "persona-svc"
+        or created_by_role != "evolution_controller"
+        or state not in _PAPER_OPERATOR_DECISION_STATES
+        or not isinstance(metadata, dict)
+    ):
+        return False
+    return (
+        metadata.get("operator_required") is True
+        and metadata.get("paper_only") is True
+        and metadata.get("decision_kind") in _PAPER_OPERATOR_DECISION_KINDS
+    )
+
+
+def _paper_operator_memo(cmd: OperatorCommand, payload: Optional[Dict[str, Any]] = None) -> str:
+    params = cmd.params or {}
+    payload_dict = payload if isinstance(payload, dict) else {}
+    explicit_param_present = False
+    for source in (params, payload_dict):
+        for key in _PAPER_OPERATOR_MEMO_PARAM_KEYS:
+            if key in source and source.get(key) is not None:
+                explicit_param_present = True
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+    if explicit_param_present:
+        return ""
+    reason = params.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    return str(getattr(getattr(cmd, "audit_context", None), "reason", "") or "").strip()
+
+
+def _is_paper_operator_evolution_decision(
+    cmd: OperatorCommand,
+    read_store: Optional[Any],
+) -> bool:
+    """Operator decision 2026-12-11: narrow paper-only ApproveEvolutionDecision scope check.
+
+    Reads the target decision from the Evolution owner and fails closed when the
+    read fails or any scope field differs.
+    """
+    if getattr(cmd.command, "value", cmd.command) != CommandType.APPROVE_EVOLUTION_DECISION.value:
+        return False
+    if getattr(cmd.target, "type", None) != ObjectType.EVOLUTION_DECISION:
+        return False
+    params = cmd.params or {}
+    target_id = str(getattr(cmd.target, "id", "") or "").strip()
+    decision_id = str(params.get("evolution_decision_id") or "").strip()
+    if not target_id or not decision_id or decision_id != target_id:
+        return False
+    extra_id = str(params.get("decision_id") or "").strip()
+    if extra_id and extra_id != target_id:
+        return False
+    approval_action = str(params.get("approval_action") or "").strip().lower()
+    if approval_action not in _VALID_EVO_APPROVAL_ACTIONS:
+        return False
+    record = _read_evolution_decision_for_paper_operator(decision_id, read_store)
+    return _record_matches_paper_operator_decision_scope(
+        record, expected_decision_id=decision_id
+    )
+
+
 def require_final_command_preconditions(
     *,
     cmd: OperatorCommand,
@@ -1339,6 +1544,48 @@ def require_final_command_preconditions(
         CommandType.APPROVE_DECISION,
         CommandType.REJECT_DECISION,
     )
+    # Operator decision 2026-12-02: paper resume of an operator pause needs confirm + memo only.
+    if (
+        getattr(entry, "requires_approval", False)
+        and not owner_verifies_approval
+        and not approval_decision_id
+        and _is_operator_paused_paper_resume(cmd, read_store)
+    ):
+        owner_verifies_approval = True
+    # Operator decision 2026-12-11: paper-only persona-svc operator decisions
+    # (pool_envelope_publication or trial_admission) need a non-empty memo and
+    # operator or approver role, with no governance approval_decision_id.
+    paper_operator_memo: Optional[str] = None
+    if (
+        getattr(entry, "requires_approval", False)
+        and not owner_verifies_approval
+        and not approval_decision_id
+        and _is_paper_operator_evolution_decision(cmd, read_store)
+    ):
+        if not _PAPER_OPERATOR_DECISION_ROLES.intersection(identity.roles):
+            raise _final_precondition_error(
+                cmd=cmd,
+                status_code=403,
+                code=ErrorCode.FORBIDDEN,
+                message="Paper operator decision requires 'operator' or 'approver' role",
+                reason="PAPER_OPERATOR_ROLE_REQUIRED",
+                kind="role_check",
+                correlation_id=correlation_id,
+                suggestion="Act with an identity holding the operator or approver role",
+            )
+        paper_operator_memo = _paper_operator_memo(cmd, payload)
+        if not paper_operator_memo:
+            raise _final_precondition_error(
+                cmd=cmd,
+                status_code=422,
+                code=ErrorCode.VALIDATION_FAILED,
+                message="Paper operator decision requires a non-empty memo",
+                reason="PAPER_OPERATOR_MEMO_REQUIRED",
+                kind="memo_required",
+                correlation_id=correlation_id,
+                suggestion="Provide a non-empty memo explaining the paper operator decision",
+            )
+        owner_verifies_approval = True
     if getattr(entry, "requires_approval", False) and not owner_verifies_approval and not approval_decision_id:
         raise _final_precondition_error(
             cmd=cmd,
@@ -1365,6 +1612,9 @@ def require_final_command_preconditions(
         )
 
     evidence: Dict[str, str] = {}
+    if paper_operator_memo is not None:
+        evidence["paper_operator_decision"] = "true"
+        evidence["paper_operator_decision_memo"] = paper_operator_memo
 
     # ------------------------------------------------------------------ #
     # Phase 2: Full validation of tokens, approvals, two-man, and gates
@@ -1727,7 +1977,7 @@ def _enforce_ops_console_preconditions(
             or ""
         ).strip()
     if runtime_id and _read_store:
-        binding = _read_store.get_runtime_binding_by_runtime_id(runtime_id)
+        binding = _resolve_current_runtime_binding(_read_store, runtime_id)
         if not binding:
             raise _err(
                 404,
@@ -2077,7 +2327,13 @@ def _validate_escalate_diff(params: Dict[str, Any], identity: OperatorIdentity, 
         )
 
 
-def _validate_approve_evolution_decision(params: Dict[str, Any], identity: OperatorIdentity, *, bff_error_fn: Optional[Callable[..., Any]] = None) -> None:
+def _validate_approve_evolution_decision(
+    params: Dict[str, Any],
+    identity: OperatorIdentity,
+    *,
+    bff_error_fn: Optional[Callable[..., Any]] = None,
+    read_surface: Optional[Any] = None,
+) -> None:
     _err = bff_error_fn or _resolve_bff_error()
     missing = _APPROVE_EVO_REQUIRED - params.keys()
     if missing:
@@ -2093,13 +2349,28 @@ def _validate_approve_evolution_decision(params: Dict[str, Any], identity: Opera
             f"Must be one of {_VALID_EVO_APPROVAL_ACTIONS}",
         )
     if not {"reviewer", "admin", "approver"}.intersection(identity.roles):
-        raise _err(
-            403, ErrorCode.FORBIDDEN,
-            "ApproveEvolutionDecision requires 'reviewer', 'approver', or 'admin' role",
-            "Operator does not hold the required role",
-            precondition_failed="role_check",
-            suggestion="Escalate to a user with reviewer, approver, or admin role",
+        # Operator decision 2026-12-11: callers holding the operator role may
+        # decide in-scope paper-only persona-svc decisions without approval id.
+        decision_id = str(params.get("evolution_decision_id") or "").strip()
+        has_approval_id = any(
+            _precondition_value_present(params.get(alias))
+            for alias in _APPROVAL_EVIDENCE_FIELDS
         )
+        allow_operator = False
+        if "operator" in identity.roles and decision_id and not has_approval_id:
+            store = _resolve_read_surface(read_surface)
+            record = _read_evolution_decision_for_paper_operator(decision_id, store)
+            allow_operator = _record_matches_paper_operator_decision_scope(
+                record, expected_decision_id=decision_id
+            )
+        if not allow_operator:
+            raise _err(
+                403, ErrorCode.FORBIDDEN,
+                "ApproveEvolutionDecision requires 'reviewer', 'approver', or 'admin' role",
+                "Operator does not hold the required role",
+                precondition_failed="role_check",
+                suggestion="Escalate to a user with reviewer, approver, or admin role",
+            )
 
 
 def _validate_execute_evolution_action(params: Dict[str, Any], identity: OperatorIdentity, *, bff_error_fn: Optional[Callable[..., Any]] = None) -> None:
@@ -2825,7 +3096,7 @@ def build_default_validators(
         CommandType.ISSUE_SAFE_MODE: lambda p, i: _validate_issue_safe_mode(p, i, bff_error_fn=bff_error_fn),
         CommandType.EXECUTE_ROLLBACK: lambda p, i: _validate_execute_rollback(p, i, bff_error_fn=bff_error_fn),
         CommandType.ACTIVATE_KILL_SWITCH: lambda p, i: _validate_activate_kill_switch(p, i, bff_error_fn=bff_error_fn),
-        CommandType.APPROVE_EVOLUTION_DECISION: lambda p, i: _validate_approve_evolution_decision(p, i, bff_error_fn=bff_error_fn),
+        CommandType.APPROVE_EVOLUTION_DECISION: lambda p, i: _validate_approve_evolution_decision(p, i, bff_error_fn=bff_error_fn, read_surface=read_surface),
         CommandType.EXECUTE_EVOLUTION_ACTION: lambda p, i: _validate_execute_evolution_action(p, i, bff_error_fn=bff_error_fn),
         CommandType.APPROVE_MUTATION: lambda p, i: _validate_approve_mutation(p, i, bff_error_fn=bff_error_fn, read_surface=read_surface, utc_now_fn=utc_now_fn),
         CommandType.REJECT_MUTATION: lambda p, i: _validate_reject_mutation(p, i, bff_error_fn=bff_error_fn, read_surface=read_surface, utc_now_fn=utc_now_fn),

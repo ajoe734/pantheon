@@ -30,6 +30,9 @@ for _p in (REPO_ROOT, SERVICE_DIR):
         sys.path.insert(0, str(_p))
 
 
+from scripts.disposable_container import label_args  # noqa: E402
+
+
 def _unit_leader_store():
     from services.paper_fleet_reconciler.paper_fleet_reconciler import InMemoryFencedLeaderStore
 
@@ -102,6 +105,7 @@ class _RealRedisDockerTestCase(unittest.TestCase):
                     "run",
                     "--rm",
                     "-d",
+                    *label_args("l12-cap-leader"),
                     "--name",
                     cls._container_name,
                     "-p",
@@ -459,11 +463,16 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
         )
         state_path = Path(env["PANTHEON_PERFORMANCE_STATE_PATH"])
         self.assertEqual(state_path.parent, Path("/data/runtime/paper-performance"))
-        self.assertTrue(state_path.name.startswith("binding-safe-001-"))
+        self.assertTrue(state_path.name.startswith("paper-account-"))
+        self.assertEqual(env['PANTHEON_PAPER_ACCOUNT_LEDGER'], '1')
+        self.assertIn('binding-safe-001-', env['PANTHEON_LIFECYCLE_OUTBOX_PATH'])
         self.assertEqual(state_path.suffix, ".json")
 
     def test_retired_binding_state_removed_only_when_nothing_pending(self) -> None:
-        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+        from paper_fleet_reconciler import (
+            PaperFleetReconciler, _binding_state_filename,
+            paper_account_identity, paper_account_state_filename,
+        )
 
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -491,12 +500,19 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 _make_binding("retired-pending", status="retired"),
                 _make_binding("paused-one", status="paused"),
             ]
+            account_path = root / paper_account_state_filename(excluded[0])
+            account_path.write_text(json.dumps({
+                "schema_version": "paper_performance_ledger.v1",
+                "paper_account": paper_account_identity(excluded[0]),
+                "binding_lineage": ["retired-clean", "active-one"],
+            }))
             removed = recon._cleanup_retired_state_files(
                 excluded, desired_ids={"active-one"}, active_ids=set()
             )
             self.assertEqual(removed, ["retired-clean"])
             self.assertFalse(any(p.exists() for p in (retired[0], retired[1], retired[3])))
             self.assertTrue(retired[2].exists())
+            self.assertTrue(account_path.exists())
             self.assertTrue(all(p.exists() for p in retired_pending))
             self.assertTrue(all(p.exists() for p in active))
             self.assertTrue(all(p.exists() for p in paused))
@@ -509,6 +525,21 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 [],
             )
             self.assertTrue(all(p.exists() for p in again))
+
+    def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            reconciler = PaperFleetReconciler(performance_state_root=d)
+            binding = _make_binding("old", status="retired")
+            state = root / _binding_state_filename("old")
+            state.write_text(json.dumps({"cash": 98765, "pending_fill_publications": []}))
+            outbox = state.with_name(state.name + ".lifecycle-outbox.json")
+            outbox.write_text(json.dumps({"pending": []}))
+            reconciler._cleanup_retired_state_files([binding], desired_ids={"new"}, active_ids=set())
+            self.assertTrue(state.exists())
+            self.assertFalse(outbox.exists())
 
     def test_binding_id_cannot_escape_performance_state_root(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler
@@ -528,7 +559,9 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
             for binding_id in hostile_ids
         }
 
-        self.assertEqual(len(state_paths), len(hostile_ids))
+        # A binding id, even a hostile one, never creates a second book for
+        # the same account. Outbox filenames remain independently path-safe.
+        self.assertEqual(len(state_paths), 1)
         for state_path in state_paths:
             self.assertEqual(state_path.parent, state_root)
             self.assertNotIn("..", state_path.name)
@@ -859,6 +892,9 @@ class TestPaperFleetMinimumFunctionalClosure(unittest.TestCase):
             def list_all(self):
                 return [dict(binding)]
 
+            def list_by_pool(self, pool_id):
+                return [dict(binding)]
+
         class _TelemetryCapture:
             enabled = True
 
@@ -956,8 +992,15 @@ class TestPaperFleetMinimumFunctionalClosure(unittest.TestCase):
                 def _spawn(self, binding_id, port, env):  # noqa: ANN001
                     test_case.assertEqual(binding_id, binding["binding_id"])
                     worker_env = dict(env)
+                    worker_env['PANTHEON_TELEMETRY_URL'] = 'http://telemetry.test'
                     captured_envs.append(worker_env)
-                    with patch.dict(os.environ, worker_env, clear=False):
+                    from io import BytesIO
+                    from services.execution.lean_runtime.paper_runtime import paper_account_identity
+                    history = {'complete': True, 'initial_cash': None, 'unfunded': True, 'events': [],
+                               'paper_account': paper_account_identity(binding),
+                               'binding_lineage': [binding_id], 'bindings': [dict(binding)]}
+                    with patch.dict(os.environ, worker_env, clear=False), patch('urllib.request.urlopen',
+                            side_effect=lambda *a, **kw: BytesIO(json.dumps(history).encode())):
                         service = PaperRuntimeService(
                             store=store,
                             identity=RuntimeIdentity.from_env(worker_env),
@@ -3762,7 +3805,7 @@ class TestPaperFleetReconcilerDynamicBearerAuth(unittest.TestCase):
 
         self.assertEqual(recon._token, "")
         self.assertEqual(recon._runtime_manager_headers(), {})
-        env = recon._build_worker_env({"binding_id": "b-test"})
+        env = recon._build_worker_env(_make_binding('b-test'))
         self.assertEqual(env["PANTHEON_RUNTIME_BINDING_ID"], "b-test")
 
         recon._token = "custom-static-token"

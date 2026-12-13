@@ -1,0 +1,27 @@
+{
+  "task_id": "AGORA-DECISION-PROJECTION-TRADING-ROOM-WIRE-20261203",
+  "problem_register_class": "RC4 - Agora",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "delivery_state": "source_and_tests_verified_hosted_proof_pending_merge_deploy",
+  "changes": [
+    "services/control-plane/bff/agora/decision_projection/router.py: optional trading_room_store; projected records are created via DecisionEventProducer.project_to_trading_room(create_only=True) -> TradingRoomStore.create_decision_event_if_absent, atomic inside the PostgresTradingRoomStore FOR UPDATE transaction (no separate read-then-upsert race)",
+    "services/control-plane/bff/agora/router.py: passes the durable trading_room_store",
+    "services/control-plane/bff/agora/trading_room/store.py: create_decision_event_if_absent registered as a locked mutator",
+    "services/control-plane/bff/agora/trading_room/store.py: MAX_PENDING_REVIEW_EVENTS=200 cap inside create_decision_event_if_absent (same locked transaction); oldest pending_review events evicted ordered by persisted triggered_at (tie-break id) so PostgreSQL JSONB key reordering cannot evict a newer event; decided/terminal events never evicted",
+    "docs/operations/storage-manifest.json: new entry registering the projection writer with cadence/count/size/cap/growth/cleanup"
+  ],
+  "tests": [
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_post_reaches_trading_room_decision_and_paper_handoff",
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_invalidated_or_stale_projection_never_enters_trading_room",
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_create_is_atomic_and_preserves_decided_event_under_race",
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_create_caps_pending_review_events_and_keeps_decided",
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_cap_evicts_by_triggered_at_after_reordered_reload"
+  ],
+  "test_result": "55 passed (test_agora_paper_intent_execution.py + agora/decision_projection)",
+  "runtime_budget": "0 new recurring jobs, 0 new tables; reuses agora.trading_room_store_state, registered as its own writer entry in storage-manifest.json. Cadence: caller-driven POST, no rate limit. Count: hosted Dev 0 events before this task; not re-measured post-deploy. Size: ~2 KB/event (estimate). Cap: pending_review <=200 (~400 KB), evicted oldest by triggered_at. Terminal decided/rejected/deferred events: NO cap and no cleanup - growth bounded only by trader decision rate; the paper-execution 50/day cap is not a projection budget. This is recorded as an RC4 residual, not claimed bounded.",
+  "no_order_route": true,
+  "residual_findings": [
+    "RC4 owner: decided/terminal events and trader decision records in agora.trading_room_store_state are retained without limit or cleanup; needs a retention/archival task from the RC4 coordinator (evicting decided events would orphan intents/handoffs). Hosted post-deploy count/size measurement pending merge+deploy."
+  ]
+}

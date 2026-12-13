@@ -1,0 +1,18 @@
+{
+  "task_id": "PERSONA-TOOL-R2-OWNER-VERIFIED-AUTHORITY-20261208",
+  "scope": "R2 owner-verified authority across P2-A, P2-B, P2-C, DEV-B and the MCP facades",
+  "anchors": ["aaa1709ba P2-B/BFF", "11877b1ed P2-A", "f3384657e P2-C/DEV-B/P3-A", "8c10c45a9 MCP/plugin"],
+  "tests": {
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": "67 passed, 4 skipped",
+    "services/research-worker-gateway/tests": "51 passed",
+    "services/research/tests/test_governed_market_dataset.py": "37 passed",
+    "services/research/experiment_orchestrator": "8 passed",
+    "integrations/openclaw/plugins/pantheon-persona-tools npm test": "38 pass, 0 fail; tsc --noEmit clean"
+  },
+  "residuals": [
+    "P2-B now binds price series values to owner closes and requires factor series to be simple/log returns of a bound price series (verify_series_bound_to_owner_bars); exogenous factors (e.g. index returns) fail closed as governed_series_unbound",
+    "P2-A: 10 calls per run cannot page the default 1,200 rows (default page limit unchanged)",
+    "Exploratory seeds now route through SeedMaterializationService with deterministic bundle/source ids (result_digest-based, not run id)",
+    "No real hosted persona requests were made; verification is local (real Node MCP over HTTP in tests)"
+  ]
+}

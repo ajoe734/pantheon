@@ -9,12 +9,36 @@ Encapsulates:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 import copy
+import functools
+import inspect
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 import uuid
 
 from fastapi import HTTPException
+
+from .library_models import (
+    WORKSPACE_NONE_ETAG,
+    AtomicCommitResult,
+    IdempotencyContext,
+    IdempotencyPayloadMismatchError,
+    LibraryError,
+    WorkspaceCasConflictError,
+    json_bytes,
+    request_sha256,
+)
+from .library_store import (
+    _norm,
+    compact_version_snapshot,
+    hydrate_version_snapshot,
+    json_exact_equal,
+    json_obj_diff,
+    json_obj_patch,
+)
 
 from .routes.common import (
     EvidenceRef,
@@ -41,7 +65,7 @@ from .routes.common import (
     _DATA_AVAILABILITY_VALUES,
     _VIEW_ALLOWED_FIELDS,
     _WIDGET_ALLOWED_FIELDS,
-    _WINNER_BRANCH_VIEW_IDS,
+    DESK_WORKSPACE_STRATEGY_ID,
     _workspace_scope,
     _record_visible_to_scope,
     _proposal_etag,
@@ -49,6 +73,10 @@ from .routes.common import (
     _workspace_etag,
     _revision_proposal_etag,
     _version_etag,
+    _desk_workspace_id,
+    _is_desk_workspace_id,
+    _build_default_desk_workspace,
+    _normalize_workspace_for_read,
     _normalize_views_legacy_data_availability,
     _normalize_widget_data_availability,
     _normalize_revision_proposal_legacy_data_availability,
@@ -82,6 +110,7 @@ from .routes.common import (
     _tr_sse_format,
 )
 from .store import TradingRoomStore, make_trading_room_store
+from .workspace_revision_port import StoreWorkspaceRevisionPort
 from services.control_plane.bff.agora.strategy_workshop.store import (
     MemoryWorkshopStore,
     PostgresWorkshopStore,
@@ -205,6 +234,429 @@ def get_active_trading_room_service() -> "TradingRoomService":
     return _active_service
 
 
+
+# ---------------------------------------------------------------------------
+# Atomic workspace mutation context (doc 07 §4 gaps 1-4)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _MutationState:
+    idem: Optional[IdempotencyContext] = None
+    expected_etag: Optional[str] = None
+    replayed: bool = False
+    replay_etag: Optional[str] = None
+    committed_etag: Optional[str] = None
+    committed_at: Optional[str] = None
+    response_status: int = 200
+
+
+_MUTATION: "contextvars.ContextVar[Optional[_MutationState]]" = contextvars.ContextVar(
+    "agora_trading_room_mutation", default=None
+)
+_MUTATION_ACTIVE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "agora_trading_room_mutation_active", default=False
+)
+
+
+_DEFERRED_EVENTS: "contextvars.ContextVar[Optional[List[Tuple[Dict[str, str], str, Dict[str, Any], str]]]]" = (
+    contextvars.ContextVar("agora_trading_room_deferred_events", default=None)
+)
+
+
+def _publish_or_defer(
+    scope: Dict[str, str], event_type: str, data: Dict[str, Any], timestamp: str
+) -> Optional[str]:
+    """Queue SSE publication when inside an active idempotent TX; publish immediately otherwise."""
+    queue = _DEFERRED_EVENTS.get()
+    if queue is not None:
+        queue.append((dict(scope), event_type, copy.deepcopy(data), timestamp))
+        return None
+    return _tr_publish(scope, event_type, data, timestamp)
+
+
+@contextmanager
+def _mutation_scope(state: _MutationState) -> Iterator[_MutationState]:
+    """Install ``state`` for the active mutation while preserving any enclosing outer state."""
+    nested = _MUTATION_ACTIVE.get()
+    state_token = _MUTATION.set(state)
+    active_token = _MUTATION_ACTIVE.set(True)
+    try:
+        yield state
+    finally:
+        _MUTATION_ACTIVE.reset(active_token)
+        if nested:
+            _MUTATION.reset(state_token)
+
+
+def _normalized_workspace_etag(workspace: Dict[str, Any]) -> str:
+    """ETag of a stored workspace as clients see it (read normalizations applied)."""
+    candidate = copy.deepcopy(workspace)
+    _normalize_workspace_for_read(candidate)
+    return _workspace_etag(candidate)
+
+
+def _mstate() -> _MutationState:
+    state = _MUTATION.get()
+    if state is None:
+        state = _MutationState()
+        _MUTATION.set(state)
+    return state
+
+
+class _ReplayShortCircuit(Exception):
+    def __init__(self, result: AtomicCommitResult) -> None:
+        super().__init__("idempotent replay")
+        self.result = result
+
+
+def idempotent_workspace_mutation(
+    *, method: str, path: str, operation_id: str, resource: str, shape: str, status_code: int = 200
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Gate a workspace mutation with request-hash idempotency + atomic CAS state.
+
+    The receipt is written only by the store commit that also writes the
+    workspace, so validation/CAS failures never poison an ``Idempotency-Key``.
+    """
+
+    def decorate(func: Callable[..., Any]) -> Callable[..., Any]:
+        sig = inspect.signature(func)
+
+        @functools.wraps(func)
+        def wrapper(self: "TradingRoomService", *args: Any, **kwargs: Any) -> Any:
+            bound = sig.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            arguments = dict(bound.arguments)
+            state = _MutationState(response_status=status_code)
+            with _mutation_scope(state):
+                key = arguments.get("idempotency_key")
+                identity = arguments["identity"]
+                if key:
+                    ctx = self._build_idempotency_context(
+                        key=str(key),
+                        method=method,
+                        path=path.format(**arguments),
+                        operation_id=operation_id,
+                        resource=str(arguments[resource]),
+                        if_match=arguments.get("if_match"),
+                        body=arguments.get("body"),
+                    )
+                    scope = _workspace_scope(identity)
+                    try:
+                        replay = self.store.idempotency_replay(
+                            scope["tenant_id"], scope["user_id"], ctx, self.utc_now()
+                        )
+                    except IdempotencyPayloadMismatchError as exc:
+                        raise self._idempotency_mismatch_error(exc)
+                    if replay is not None:
+                        return self._shape_replay(replay, identity, shape, state)
+                    state.idem = ctx
+                try:
+                    return func(self, *args, **kwargs)
+                except _ReplayShortCircuit as short:
+                    return self._shape_replay(short.result, identity, shape, state)
+
+        return wrapper
+
+    return decorate
+
+
+def _jsonable_body(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if hasattr(value, "dict") and not isinstance(value, dict):
+        return value.dict()
+    return value
+
+
+def idempotent_receipt_call(
+    *,
+    method: str,
+    path: str,
+    operation_id: str,
+    resource: str,
+    encode: Callable[["TradingRoomService", Any, Dict[str, Any]], Tuple[Dict[str, Any], Dict[str, Any]]],
+    decode: Callable[["TradingRoomService", Dict[str, Any], Dict[str, Any], Any], Any],
+    status_code: int = 200,
+    etag_fn: Optional[Callable[[Any], Optional[str]]] = None,
+    enforce_quota: bool = False,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Request-hash idempotency receipt for non-Workspace-CAS mutations (replaces boolean pre-marking).
+
+    The receipt lives in the shared normalized ``trading_room_idempotency`` relation and is recorded only after the
+    mutation succeeded, so validation/precondition failures never poison an ``Idempotency-Key`` (the legacy
+    ``check_idempotency`` consumed the key before the work ran). A repeat with the same key + same request replays
+    the recorded response; the same key with a different request is a 409 ``idempotency_payload_mismatch``.
+
+    ``enforce_quota=True`` applies SD §1.6 Library/Workspace receipt quota admission inside the Trading Room UoW
+    (for Library/Workspace operations whose mutations roll back atomically). ``enforce_quota=False`` leaves
+    decision/intent operations outside Library/Workspace quota so independent owners (such as immutable Agora
+    decision locks) cannot be orphaned or duplicated on post-mutation refusal.
+    """
+
+    def decorate(func: Callable[..., Any]) -> Callable[..., Any]:
+        sig = inspect.signature(func)
+
+        @functools.wraps(func)
+        def wrapper(self: "TradingRoomService", *args: Any, **kwargs: Any) -> Any:
+            bound = sig.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            arguments = dict(bound.arguments)
+            state = _MutationState(response_status=status_code)
+            with _mutation_scope(state):
+                key = arguments.get("idempotency_key")
+                if not key:
+                    return func(self, *args, **kwargs)
+                identity = arguments["identity"]
+                scope = _workspace_scope(identity)
+                ctx = self._build_idempotency_context(
+                    key=str(key), method=method, path=path.format(**arguments), operation_id=operation_id,
+                    resource=resource.format(**arguments), if_match=arguments.get("if_match"),
+                    body=_jsonable_body(arguments.get("body")),
+                )
+                # ONE transaction: advisory key lock -> replay lookup -> quota row lock -> mutation -> quota admit -> receipt.
+                # Any failure before the receipt insert rolls the mutation back, so a retry never duplicates it.
+                deferred: Optional[List[Tuple[Dict[str, str], str, Dict[str, Any], str]]] = None
+                deferred_token: Optional[contextvars.Token[Any]] = None
+                if _DEFERRED_EVENTS.get() is None:
+                    deferred = []
+                    deferred_token = _DEFERRED_EVENTS.set(deferred)
+                try:
+                    with self.store.transaction():
+                        self.store.lock_idempotency(
+                            scope["tenant_id"], scope["user_id"], ctx.operation_id, ctx.resource_scope_id,
+                            ctx.idempotency_key,
+                        )
+                        now_check = self.utc_now()
+                        try:
+                            replay = self.store.idempotency_replay(
+                                scope["tenant_id"], scope["user_id"], ctx, now_check)
+                        except IdempotencyPayloadMismatchError as exc:
+                            raise self._idempotency_mismatch_error(exc)
+                        if replay is not None:
+                            self._recheck_receipt_replay_access(arguments, identity, scope, replay_body=replay.response_body)
+                            decoded = decode(self, replay.response_body, arguments, identity)
+                            state.replayed = True
+                            state.replay_etag = replay.etag
+                            state.committed_at = replay.created_at
+                            state.response_status = replay.status_code
+                            return decoded
+                        if enforce_quota:
+                            self.store.lock_receipt_quota(scope["tenant_id"], scope["user_id"], now=now_check)
+                        result = func(self, *args, **kwargs)
+                        body, ref = encode(self, result, arguments)
+                        now = _norm(self.utc_now())
+                        etag = etag_fn(result) if etag_fn is not None else None
+                        try:
+                            if enforce_quota:
+                                self.store.admit_receipt_quota(scope["tenant_id"], scope["user_id"], body, now=now)
+                            self.store.record_idempotency_receipt(
+                                scope["tenant_id"], scope["user_id"], ctx, status=status_code, etag=etag,
+                                body=body, ref=ref, now=now,
+                            )
+                        except LibraryError as exc:
+                            raise self._library_receipt_error(exc)
+                        state.committed_at = now
+                        state.committed_etag = etag
+                finally:
+                    if deferred_token is not None:
+                        _DEFERRED_EVENTS.reset(deferred_token)
+                if deferred:
+                    for ev_scope, ev_type, ev_data, ev_ts in deferred:
+                        _tr_publish(ev_scope, ev_type, ev_data, ev_ts)
+                return result
+
+        return wrapper
+
+    return decorate
+
+
+def _assert_immutable_replay_body(self: Any, body: Dict[str, Any]) -> None:
+    """Fail closed if a legacy truncated stub without immutable bytes is ever encountered (SD §1.6)."""
+    if not isinstance(body, dict) or body.get("_truncated"):
+        ErrorCode = self._error_code_enum()
+        raise self.bff_error(
+            409,
+            ErrorCode.RESOURCE_CONFLICT,
+            "Idempotent receipt has no immutable response snapshot",
+            "library_replay_snapshot_missing",
+        )
+
+
+_PROPOSED_SPEC_REF_KEY = "_proposedSpecRef"
+_BEFORE_SPEC_REF_KEY = "_beforeSpecRef"
+_BEFORE_SPEC_DIFF_KEY = "_beforeSpecDiffFromProposed"
+
+
+def _compact_widget_proposal_snapshot(
+    proposal: Dict[str, Any],
+    workspace: Dict[str, Any],
+    *,
+    applied_action: str,
+    copied_widget_id: Optional[str],
+) -> Dict[str, Any]:
+    """Deduplicate widget proposal snapshots against ``workspaceSnapshot`` and ``proposedSpec``."""
+    snap = copy.deepcopy(proposal)
+    widget_id = str(snap.get("widgetId") or "")
+    proposed_spec = snap.get("proposedSpec")
+    before_spec = snap.get("beforeSpec")
+
+    target_wid = copied_widget_id if applied_action == "keep_original_add_modified_copy" else widget_id
+    if isinstance(proposed_spec, dict) and widget_id and target_wid:
+        _v, ws_widget = _find_widget(workspace, target_wid)
+        if isinstance(ws_widget, dict):
+            candidate = copy.deepcopy(ws_widget)
+            if target_wid != widget_id:
+                candidate["id"] = widget_id
+            if json_exact_equal(candidate, proposed_spec):
+                snap.pop("proposedSpec", None)
+                ref: Dict[str, Any] = {"widgetId": target_wid}
+                if target_wid != widget_id:
+                    ref["restoreId"] = widget_id
+                snap[_PROPOSED_SPEC_REF_KEY] = ref
+
+    if isinstance(before_spec, dict):
+        deduped = False
+        if applied_action == "keep_original_add_modified_copy" and widget_id:
+            _v, orig_widget = _find_widget(workspace, widget_id)
+            if isinstance(orig_widget, dict) and json_exact_equal(orig_widget, before_spec):
+                snap.pop("beforeSpec", None)
+                snap[_BEFORE_SPEC_REF_KEY] = {"widgetId": widget_id}
+                deduped = True
+        if not deduped and isinstance(proposed_spec, dict):
+            diff = json_obj_diff(before_spec, proposed_spec)
+            if json_bytes(diff) < json_bytes(before_spec):
+                snap.pop("beforeSpec", None)
+                snap[_BEFORE_SPEC_DIFF_KEY] = diff
+    return snap
+
+
+def _resolve_widget_ref(ref: Any, workspace: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not isinstance(ref, dict):
+        return None
+    wid = ref.get("widgetId")
+    if not isinstance(wid, str) or not wid:
+        return None
+    if "restoreId" in ref and (not isinstance(ref["restoreId"], str) or not ref["restoreId"]):
+        return None
+    _v, widget = _find_widget(workspace, wid)
+    if not isinstance(widget, dict):
+        return None
+    rec = copy.deepcopy(widget)
+    if "restoreId" in ref:
+        rec["id"] = ref["restoreId"]
+    return rec
+
+
+def _hydrate_widget_proposal_snapshot(
+    raw: Dict[str, Any], workspace: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Reconstruct exact widget proposal snapshot from compacted references/diffs."""
+    if not isinstance(raw, dict):
+        return None
+    snap = copy.deepcopy(raw)
+    if _PROPOSED_SPEC_REF_KEY in snap:
+        resolved = _resolve_widget_ref(snap.pop(_PROPOSED_SPEC_REF_KEY), workspace)
+        if resolved is None:
+            return None
+        snap["proposedSpec"] = resolved
+
+    has_before_ref = _BEFORE_SPEC_REF_KEY in snap
+    has_before_diff = _BEFORE_SPEC_DIFF_KEY in snap
+    if has_before_ref and has_before_diff:
+        return None
+    if has_before_ref:
+        resolved_before = _resolve_widget_ref(snap.pop(_BEFORE_SPEC_REF_KEY), workspace)
+        if resolved_before is None:
+            return None
+        snap["beforeSpec"] = resolved_before
+    elif has_before_diff:
+        diff = snap.pop(_BEFORE_SPEC_DIFF_KEY)
+        if not isinstance(snap.get("proposedSpec"), dict):
+            return None
+        patched = json_obj_patch(snap["proposedSpec"], diff)
+        if patched is None:
+            return None
+        snap["beforeSpec"] = patched
+    return snap
+
+
+def _recover_legacy_rollback_target(
+    target: Optional[Dict[str, Any]],
+    *,
+    target_id: str,
+    version: Dict[str, Any],
+    workspace: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Recover provably original rollbackOfVersion fields for legacy receipts or fail closed."""
+    if not isinstance(target, dict):
+        return None
+    if target.get("status") != "superseded":
+        return None
+    clog = target.get("changeLog")
+    if not isinstance(clog, dict) or clog.get("rollbackAvailable") is not True:
+        return None
+    ver_num = version.get("dashboardVersion")
+    tgt_num = target.get("dashboardVersion")
+    if type(ver_num) is not int or type(tgt_num) is not int or tgt_num >= ver_num:
+        return None
+    prev_id = str(version.get("previousVersionId") or "").strip()
+    if not prev_id:
+        return None
+    ver_rb_id = (version.get("changeLog") or {}).get("rollbackOfVersionId")
+    if ver_rb_id is not None and str(ver_rb_id) != target_id:
+        return None
+    norm_target_views = _normalize_views_legacy_data_availability(
+        copy.deepcopy(target.get("views") or [])
+    )
+    if not json_exact_equal(norm_target_views, workspace.get("views") or []):
+        return None
+    recovered = copy.deepcopy(target)
+    if target_id == prev_id and tgt_num == ver_num - 1:
+        recovered["status"] = "active"
+        return recovered
+    if target_id != prev_id and tgt_num < ver_num - 1:
+        recovered["status"] = "superseded"
+        return recovered
+    return None
+
+
+def _enc_plain(_self: Any, result: Dict[str, Any], _args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    return copy.deepcopy(result), {}
+
+
+def _dec_plain(self: Any, body: Dict[str, Any], _args: Dict[str, Any], _identity: Any) -> Dict[str, Any]:
+    _assert_immutable_replay_body(self, body)
+    return copy.deepcopy(body)
+
+
+def _enc_workspace_proposal(_self: Any, result: Any, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    proposal, meta = result
+    return {"proposal": copy.deepcopy(proposal), "meta": copy.deepcopy(meta)}, {"proposalId": proposal.get("proposalId")}
+
+
+def _dec_workspace_proposal(self: Any, body: Dict[str, Any], args: Dict[str, Any], identity: Any) -> Any:
+    _assert_immutable_replay_body(self, body)
+    if not isinstance(body.get("proposal"), dict) or not isinstance(body.get("meta"), dict):
+        self._raise_replay_snapshot_missing()
+    return copy.deepcopy(body["proposal"]), copy.deepcopy(body["meta"])
+
+
+def _enc_ref_by(id_key: str) -> Callable[..., Tuple[Dict[str, Any], Dict[str, Any]]]:
+    def enc(_self: Any, result: Dict[str, Any], _args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        return copy.deepcopy(result), {id_key: result.get(id_key)}
+    return enc
+
+
+def _enc_reject_ref(*path_keys: str) -> Callable[..., Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Encode a reject result ({"proposal": ..., ...}); the replay ref is the nested proposal id."""
+    def enc(_self: Any, result: Dict[str, Any], _args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        proposal = result.get("proposal") or {}
+        ref = {k: proposal.get(k) for k in path_keys}
+        return copy.deepcopy(result), ref
+    return enc
+
+
 class TradingRoomService:
     """Cohesive application service for Agora Trading Room domain."""
 
@@ -310,18 +762,6 @@ class TradingRoomService:
     # Idempotency & Validation Helpers
     # -----------------------------------------------------------------------
 
-    def check_idempotency(self, identity: Any, endpoint: str, key: str) -> None:
-        scope = _workspace_scope(identity)
-        scope_key = f"{scope['tenant_id']}:{scope['user_id'] or 'unknown'}:{endpoint}"
-        if self.store.check_and_record_idempotency_key(scope_key, key):
-            ErrorCode = self._error_code_enum()
-            raise self.bff_error(
-                409,
-                ErrorCode.IDEMPOTENCY_CONFLICT,
-                "Duplicate Idempotency-Key",
-                key,
-            )
-
     def validation_failed(self, errors: List[str], *, status_code: int = 422) -> None:
         ErrorCode = self._error_code_enum()
         raise self.bff_error(
@@ -376,26 +816,63 @@ class TradingRoomService:
             )
         return proposal, scope
 
-    def load_workspace_for_identity(
+    def _get_or_build_desk_workspace(self, scope: Dict[str, str]) -> Dict[str, Any]:
+        desk_id = _desk_workspace_id(scope["tenant_id"], scope["user_id"])
+        record = self.store.get_workspace_record(desk_id)
+        if record is None:
+            return _build_default_desk_workspace(
+                tenant_id=scope["tenant_id"],
+                user_id=scope["user_id"],
+            )
+        if not _record_visible_to_scope(record, scope):
+            self.raise_workspace_forbidden("workspace", desk_id)
+        workspace = record["workspace"]
+        _normalize_workspace_for_read(workspace)
+        return workspace
+
+    def _load_workspace_for_identity_with_presence(
         self,
         *,
         workspace_id: str,
         identity: Dict[str, Any],
-    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    ) -> Tuple[Dict[str, Any], Dict[str, str], bool]:
         ErrorCode = self._error_code_enum()
         record = self.store.get_workspace_record(workspace_id)
+        scope = _workspace_scope(identity)
         if record is None:
+            if workspace_id == _desk_workspace_id(scope["tenant_id"], scope["user_id"]):
+                return (
+                    _build_default_desk_workspace(
+                        tenant_id=scope["tenant_id"],
+                        user_id=scope["user_id"],
+                    ),
+                    scope,
+                    False,
+                )
+            if _is_desk_workspace_id(workspace_id):
+                self.raise_workspace_forbidden("workspace", workspace_id)
             raise self.bff_error(
                 404,
                 ErrorCode.RESOURCE_NOT_FOUND,
                 f"TradingRoomWorkspace {workspace_id!r} not found",
                 "workspace_not_found",
             )
-        scope = _workspace_scope(identity)
         if not _record_visible_to_scope(record, scope):
             self.raise_workspace_forbidden("workspace", workspace_id)
         workspace = record["workspace"]
-        _normalize_views_legacy_data_availability(workspace.get("views") or [])
+        _normalize_workspace_for_read(workspace)
+        return workspace, scope, True
+
+    def load_workspace_for_identity(
+        self,
+        *,
+        workspace_id: str,
+        identity: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        workspace, scope, _is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id,
+            identity=identity,
+        )
         return workspace, scope
 
     def load_revision_proposal_for_identity(
@@ -444,38 +921,276 @@ class TradingRoomService:
                     "latest_href": f"/bff/agora/trading-room/workspaces/{workspace.get('id')}",
                 },
             )
+        _mstate().expected_etag = current
         return current
 
-    def record_workspace_version(
+    def response_etag(self, workspace: Dict[str, Any]) -> str:
+        """ETag to return: the committed/persisted one when recorded, else the live one."""
+        state = _mstate()
+        if state.replayed and state.replay_etag:
+            return state.replay_etag
+        if state.committed_etag:
+            return state.committed_etag
+        return _workspace_etag(workspace)
+
+    def response_etag_or(self, fallback: str) -> str:
+        """ETag to return for non-workspace mutations: persisted replay/commit ETag when present, else fallback."""
+        state = _mstate()
+        if state.replayed and state.replay_etag:
+            return state.replay_etag
+        if state.committed_etag:
+            return state.committed_etag
+        return fallback
+
+    @staticmethod
+    def response_snapshot_at() -> Optional[str]:
+        return _mstate().committed_at
+
+    @staticmethod
+    def idempotency_replayed() -> bool:
+        return _mstate().replayed
+
+    def _build_idempotency_context(
         self,
-        workspace: Dict[str, Any],
         *,
-        scope: Dict[str, str],
-        change_summary: str,
-        generated_by: Optional[str] = None,
-        changed_by: Optional[str] = None,
-        reason: Optional[str] = None,
-        affected_views: Optional[List[str]] = None,
-        affected_widgets: Optional[List[str]] = None,
-        effect_evaluation: Optional[str] = None,
-        source_revision_proposal_id: Optional[str] = None,
-        rollback_of_version_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        return self.store.record_workspace_version(
-            workspace,
-            tenant_id=scope["tenant_id"],
-            user_id=scope["user_id"],
-            created_at=self.utc_now(),
-            change_summary=change_summary,
-            generated_by=generated_by,
-            changed_by=changed_by,
-            reason=reason,
-            affected_views=affected_views,
-            affected_widgets=affected_widgets,
-            effect_evaluation=effect_evaluation,
-            source_revision_proposal_id=source_revision_proposal_id,
-            rollback_of_version_id=rollback_of_version_id,
+        key: str,
+        method: str,
+        path: str,
+        operation_id: str,
+        resource: str,
+        if_match: Optional[str],
+        body: Any,
+    ) -> IdempotencyContext:
+        if not (1 <= len(key) <= 128) or not all(32 < ord(ch) < 127 for ch in key):
+            self.validation_failed(
+                ["Idempotency-Key must be 1..128 printable ASCII characters"], status_code=400
+            )
+        return IdempotencyContext(
+            operation_id=operation_id,
+            resource_scope_id=str(resource),
+            idempotency_key=key,
+            request_sha256=request_sha256(method=method, path=path, if_match=if_match, body=body),
         )
+
+    def _idempotency_mismatch_error(self, exc: IdempotencyPayloadMismatchError) -> HTTPException:
+        ErrorCode = self._error_code_enum()
+        return self.bff_error(
+            409,
+            ErrorCode.IDEMPOTENCY_CONFLICT,
+            "Idempotency-Key was already used with a different request",
+            "idempotency_payload_mismatch",
+            details_extra={"operation_id": exc.operation_id, "retryable": False},
+        )
+
+    def _library_receipt_error(self, exc: LibraryError) -> Exception:
+        if exc.status not in (413, 429):
+            raise exc
+        ErrorCode = self._error_code_enum()
+        code = ErrorCode.__members__.get(exc.error_code, exc.error_code)
+        return self.bff_error(
+            exc.status, code, exc.message, exc.detail_type,
+            details_extra={"retryable": exc.retryable, **exc.details},
+        )
+
+    def _cas_error(self, exc: WorkspaceCasConflictError) -> HTTPException:
+        ErrorCode = self._error_code_enum()
+        if exc.reason == "workspace_not_found":
+            return self.bff_error(
+                404,
+                ErrorCode.RESOURCE_NOT_FOUND,
+                "Trading Room workspace not found",
+                "workspace_not_found",
+            )
+        if exc.reason == "proposal_not_pending":
+            return self.bff_error(
+                409, ErrorCode.RESOURCE_CONFLICT,
+                "The proposal is no longer pending; it was already accepted, rejected or superseded.",
+                "workspace_proposal_not_preview",
+            )
+        message = (
+            "A workspace already exists for this strategy; refresh and review before replacing it."
+            if exc.reason == "workspace_already_exists"
+            else "Trading Room workspace changed after the client snapshot."
+        )
+        extra: Dict[str, Any] = {
+            "current_etag": exc.current_etag,
+            "current_version": exc.current_version,
+        }
+        if exc.current_workspace_id:
+            extra["current_workspace_id"] = exc.current_workspace_id
+            extra["latest_href"] = f"/bff/agora/trading-room/workspaces/{exc.current_workspace_id}"
+        return self.bff_error(
+            412, ErrorCode.PRECONDITION_FAILED, message, exc.reason, details_extra=extra
+        )
+
+    def _raise_replay_snapshot_missing(self) -> None:
+        ErrorCode = self._error_code_enum()
+        raise self.bff_error(
+            409,
+            ErrorCode.RESOURCE_CONFLICT,
+            "Idempotent receipt has no immutable response snapshot",
+            "library_replay_snapshot_missing",
+        )
+
+    def _shape_replay(
+        self, result: AtomicCommitResult, identity: Any, shape: str, state: _MutationState
+    ) -> Any:
+        body = result.response_body
+        if not isinstance(body, dict):
+            self._raise_replay_snapshot_missing()
+        workspace_id = str(body.get("workspaceId") or "").strip()
+        if not workspace_id:
+            self._raise_replay_snapshot_missing()
+        # Reauthorize caller against the target workspace before inspecting or returning any snapshot.
+        _live_workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        _assert_immutable_replay_body(self, body)
+        # Exact immutable replay (SD §1.6): require committed snapshot, never fall back to live mutable workspace.
+        if not isinstance(body.get("workspaceSnapshot"), dict):
+            self._raise_replay_snapshot_missing()
+        workspace = copy.deepcopy(body["workspaceSnapshot"])
+        if isinstance(body.get("versionSnapshot"), dict):
+            version = hydrate_version_snapshot(body["versionSnapshot"], workspace)
+        else:
+            version = None
+            # Retained legacy reader for pre-snapshot receipts only when the immutable version record is provable.
+            version_id = str(body.get("versionId") or "").strip()
+            if version_id:
+                cand_ver = self.store.get_workspace_version_record(
+                    workspace_id, version_id,
+                    tenant_id=scope["tenant_id"], user_id=scope["user_id"],
+                )
+                if (
+                    isinstance(cand_ver, dict)
+                    and cand_ver.get("status") in {"active", "superseded"}
+                    and cand_ver.get("dashboardVersion") == workspace.get("dashboardVersion")
+                    and json_exact_equal(cand_ver.get("views") or [], workspace.get("views") or [])
+                ):
+                    cand_ver["status"] = "active"
+                    version = cand_ver
+        if not isinstance(version, dict):
+            self._raise_replay_snapshot_missing()
+        if shape == "pair":
+            out: Any = (workspace, version)
+        elif shape == "rollback":
+            if isinstance(body.get("rollbackOfVersionSnapshot"), dict):
+                target = hydrate_version_snapshot(body["rollbackOfVersionSnapshot"], workspace)
+            else:
+                target = None
+                target_id = str(body.get("rollbackOfVersionId") or "").strip()
+                if target_id:
+                    cand_target = self.store.get_workspace_version_record(
+                        workspace_id, target_id,
+                        tenant_id=scope["tenant_id"], user_id=scope["user_id"],
+                    )
+                    target = _recover_legacy_rollback_target(
+                        cand_target, target_id=target_id, version=version, workspace=workspace
+                    )
+            if not isinstance(target, dict):
+                self._raise_replay_snapshot_missing()
+            out = (workspace, version, target)
+        elif shape == "widget_revision":
+            if isinstance(body.get("proposalSnapshot"), dict):
+                proposal = _hydrate_widget_proposal_snapshot(body["proposalSnapshot"], workspace)
+            else:
+                proposal = None
+                pid = str(body.get("proposalId") or "").strip()
+                if pid:
+                    record = self.store.get_widget_revision_proposal_record(pid)
+                    if record is not None:
+                        if not _record_visible_to_scope(record, scope):
+                            self.raise_workspace_forbidden("widget_revision_proposal", pid)
+                        cand_prop = copy.deepcopy(record.get("proposal"))
+                        if (
+                            isinstance(cand_prop, dict)
+                            and cand_prop.get("status") == "accepted"
+                            and str(cand_prop.get("workspaceId") or "") == workspace_id
+                        ):
+                            proposal = cand_prop
+            if not isinstance(proposal, dict):
+                self._raise_replay_snapshot_missing()
+            out = (
+                proposal,
+                workspace,
+                version,
+                body.get("appliedAction"),
+                body.get("copiedWidgetId"),
+            )
+        else:
+            raise ValueError(f"unknown replay shape {shape!r}")
+        state.replayed = True
+        state.replay_etag = result.etag
+        state.committed_at = result.created_at
+        state.response_status = result.status_code
+        _MUTATION.set(state)
+        return out
+
+    def _recheck_receipt_replay_access(
+        self,
+        arguments: Dict[str, Any],
+        identity: Any,
+        scope: Dict[str, str],
+        *,
+        replay_body: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Re-check caller access on non-Workspace idempotent replay before serving immutable payload."""
+        if arguments.get("workspace_id"):
+            self.load_workspace_for_identity(workspace_id=str(arguments["workspace_id"]), identity=identity)
+        elif arguments.get("proposal_id") and arguments.get("strategy_id"):
+            self.load_proposal_for_identity(
+                strategy_id=str(arguments["strategy_id"]),
+                proposal_id=str(arguments["proposal_id"]),
+                identity=identity,
+            )
+        elif arguments.get("proposal_id"):
+            proposal_id = str(arguments["proposal_id"])
+            proposal, prop_scope = self.load_revision_proposal_for_identity(
+                proposal_id=proposal_id, identity=identity
+            )
+            workspace_id = str(proposal.get("workspaceId") or "").strip()
+            if not workspace_id and isinstance(replay_body, dict):
+                if isinstance(replay_body.get("workspace"), dict):
+                    workspace_id = str(replay_body["workspace"].get("id") or "").strip()
+                elif isinstance(replay_body.get("proposal"), dict):
+                    workspace_id = str(replay_body["proposal"].get("workspaceId") or "").strip()
+            _ws, ws_scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+            if ws_scope != prop_scope or ws_scope != scope:
+                self.raise_workspace_forbidden("widget_revision_proposal", proposal_id)
+            if isinstance(replay_body, dict) and isinstance(replay_body.get("workspace"), dict):
+                replay_ws_id = str(replay_body["workspace"].get("id") or "").strip()
+                if replay_ws_id and replay_ws_id != workspace_id:
+                    _rws, rws_scope = self.load_workspace_for_identity(
+                        workspace_id=replay_ws_id, identity=identity
+                    )
+                    if rws_scope != prop_scope or rws_scope != scope:
+                        self.raise_workspace_forbidden("widget_revision_proposal", proposal_id)
+        elif arguments.get("strategy_id") and isinstance(replay_body, dict) and isinstance(replay_body.get("proposal"), dict):
+            pid = str(replay_body["proposal"].get("proposalId") or "")
+            if pid:
+                self.load_proposal_for_identity(
+                    strategy_id=str(arguments["strategy_id"]),
+                    proposal_id=pid,
+                    identity=identity,
+                )
+        elif arguments.get("intent_id"):
+            intent = self.store.get_intent(str(arguments["intent_id"]))
+            if intent is None or not _record_visible_to_scope(intent.get("metadata") or {}, scope):
+                ErrorCode = self._error_code_enum()
+                raise self.bff_error(
+                    404, ErrorCode.RESOURCE_NOT_FOUND, "Trading intent not found", "intent_not_found"
+                )
+        elif arguments.get("decision_event_id"):
+            event = self.store.get_decision_event(str(arguments["decision_event_id"]))
+            if event is None or not _record_visible_to_scope(event, scope):
+                ErrorCode = self._error_code_enum()
+                raise self.bff_error(
+                    404, ErrorCode.RESOURCE_NOT_FOUND, "Decision event not found", "decision_event_not_found"
+                )
+
+    def _workspace_port(self) -> StoreWorkspaceRevisionPort:
+        port = self.__dict__.get("_ws_port")
+        if port is None or port._store is not self.store:
+            port = self.__dict__["_ws_port"] = StoreWorkspaceRevisionPort(self.store)
+        return port
 
     def persist_workspace_with_version(
         self,
@@ -491,25 +1206,59 @@ class TradingRoomService:
         effect_evaluation: Optional[str] = None,
         source_revision_proposal_id: Optional[str] = None,
         rollback_of_version_id: Optional[str] = None,
+        create_if_absent: bool = False,
+        expected_etag: Optional[str] = None,
+        proposal_update: Optional[Dict[str, Any]] = None,
+        decision_entry: Optional[Dict[str, Any]] = None,
+        receipt_extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        self.store.upsert_workspace(
-            workspace,
-            tenant_id=scope["tenant_id"],
-            user_id=scope["user_id"],
-        )
-        return self.record_workspace_version(
-            workspace,
-            scope=scope,
-            change_summary=change_summary,
-            generated_by=generated_by,
-            changed_by=changed_by,
-            reason=reason,
-            affected_views=affected_views,
-            affected_widgets=affected_widgets,
-            effect_evaluation=effect_evaluation,
-            source_revision_proposal_id=source_revision_proposal_id,
-            rollback_of_version_id=rollback_of_version_id,
-        )
+        """Single-transaction workspace + version (+ proposal + decision + receipt) commit.
+
+        The If-Match ETag validated by ``require_workspace_etag`` is re-verified
+        against the *stored* workspace inside the store's lock, so a concurrent
+        writer cannot be silently overwritten.
+        """
+        state = _mstate()
+        now = self.utc_now()
+        etag = expected_etag if expected_etag is not None else state.expected_etag
+        try:
+            result = self._workspace_port().commit_workspace_mutation(
+                tenant_id=scope["tenant_id"],
+                user_id=scope["user_id"],
+                workspace=workspace,
+                expected_etag=WORKSPACE_NONE_ETAG if create_if_absent and etag is None else etag,
+                create_if_absent=create_if_absent,
+                etag_of=_normalized_workspace_etag,
+                version_kwargs={
+                    "created_at": now,
+                    "change_summary": change_summary,
+                    "generated_by": generated_by,
+                    "changed_by": changed_by,
+                    "reason": reason,
+                    "affected_views": affected_views,
+                    "affected_widgets": affected_widgets,
+                    "effect_evaluation": effect_evaluation,
+                    "source_revision_proposal_id": source_revision_proposal_id,
+                    "rollback_of_version_id": rollback_of_version_id,
+                },
+                proposal_update=proposal_update,
+                decision_entry=decision_entry,
+                idempotency=state.idem,
+                receipt_extra=receipt_extra,
+                status_code=state.response_status,
+                now=now,
+            )
+        except WorkspaceCasConflictError as exc:
+            raise self._cas_error(exc)
+        except IdempotencyPayloadMismatchError as exc:
+            raise self._idempotency_mismatch_error(exc)
+        except LibraryError as exc:  # receipt admission: 413 oversize replay payload / 429 receipt quota
+            raise self._library_receipt_error(exc)
+        if result.replayed:
+            raise _ReplayShortCircuit(result)
+        state.committed_at = result.created_at
+        state.committed_etag = result.etag
+        return result.version
 
     def affected_widgets_from_operations(self, operations: List[Dict[str, Any]]) -> List[str]:
         affected: List[str] = []
@@ -628,6 +1377,10 @@ class TradingRoomService:
             raise self.bff_error(404, "NOT_FOUND", f"Decision event {decision_event_id!r} not found", "decision_event_not_found")
         return event
 
+    @idempotent_receipt_call(
+        method="POST", path="/bff/agora/trading-room/decision-events/{decision_event_id}/decisions",
+        operation_id="trading_room.decision.record", resource="{decision_event_id}",
+        encode=_enc_plain, decode=_dec_plain, status_code=201, enforce_quota=False)
     def record_trader_decision(
         self,
         *,
@@ -641,11 +1394,6 @@ class TradingRoomService:
         event = copy.deepcopy(self.get_decision_event(decision_event_id, identity))
         if if_match.strip() not in {"*", _decision_event_etag(event)}:
             raise self.bff_error(412, "PRECONDITION_FAILED", "Decision event changed", "decision_event_etag_mismatch")
-        self.check_idempotency(
-            identity,
-            f"POST:/bff/agora/trading-room/decision-events/{decision_event_id}/decisions",
-            idempotency_key,
-        )
         if event.get("state") in ("decided", "expired", "invalidated", "superseded"):
             raise self.bff_error(
                 409,
@@ -713,7 +1461,7 @@ class TradingRoomService:
         if intent_ref:
             data["no_order_route_proof"] = "agora_intent_record_only"
 
-        _tr_publish(
+        _publish_or_defer(
             scope,
             "trading_room.decision.recorded",
             data,
@@ -1369,6 +2117,10 @@ class TradingRoomService:
         handoffs = self.store.list_handoffs_for_intent(intent_id)
         return intent, state, handoffs
 
+    @idempotent_receipt_call(
+        method="POST", path="/bff/agora/trading-intents/{intent_id}/handoffs",
+        operation_id="trading_room.intent.handoff", resource="{intent_id}",
+        encode=_enc_plain, decode=_dec_plain, status_code=202, enforce_quota=False)
     def submit_intent_handoff(
         self,
         *,
@@ -1394,11 +2146,6 @@ class TradingRoomService:
             )
         intent, intent_state, _handoffs = self.get_intent_detail(intent_id, identity)
 
-        self.check_idempotency(
-            identity,
-            f"POST:/bff/agora/trading-intents/{intent_id}/handoffs",
-            idempotency_key,
-        )
         if intent_state != "draft":
             raise self.bff_error(
                 409,
@@ -1603,7 +2350,7 @@ class TradingRoomService:
             )
         if changed:
             owner = (handoff.get("paper_execution") or {}).get("owner") or {}
-            _tr_publish(
+            _publish_or_defer(
                 {"tenant_id": str(owner.get("tenant_id") or ""), "user_id": str(owner.get("user_id") or "")},
                 "trading_room.intent.paper_execution",
                 {
@@ -1806,6 +2553,10 @@ class TradingRoomService:
             "no_order_route_proof": readback["no_order_route_proof"],
         }
 
+    @idempotent_receipt_call(
+        method="POST", path="/bff/agora/trading-intents/{intent_id}/withdraw",
+        operation_id="trading_room.intent.withdraw", resource="{intent_id}",
+        encode=_enc_plain, decode=_dec_plain, enforce_quota=False)
     def withdraw_intent(
         self,
         *,
@@ -1814,11 +2565,6 @@ class TradingRoomService:
         idempotency_key: str,
     ) -> Dict[str, Any]:
         self.get_intent_detail(intent_id, identity)
-        self.check_idempotency(
-            identity,
-            f"POST:/bff/agora/trading-intents/{intent_id}/withdraw",
-            idempotency_key,
-        )
         withdrawn_at = self.utc_now()
         withdrawn = self.store.withdraw_intent(intent_id, withdrawn_at=withdrawn_at)
         withdrawn_handoff_ids = withdrawn.get("withdrawn_handoff_ids", []) if withdrawn else []
@@ -1903,6 +2649,11 @@ class TradingRoomService:
         }
         return data, counts
 
+    @idempotent_receipt_call(
+        method="POST", path="/bff/agora/strategies/{strategy_id}/trading-room/proposals",
+        operation_id="trading_room.workspace_proposal.create", resource="{strategy_id}",
+        encode=_enc_workspace_proposal, decode=_dec_workspace_proposal,
+        status_code=201, etag_fn=lambda res: _proposal_etag(res[0]), enforce_quota=True)
     def create_workspace_proposal(
         self,
         strategy_id: str,
@@ -1910,12 +2661,6 @@ class TradingRoomService:
         identity: Any,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/strategies/{strategy_id}/trading-room/proposals",
-                idempotency_key,
-            )
         strategy_version = _extract_strategy_version(body)
         if not strategy_version:
             self.validation_failed(["strategyVersion is required"], status_code=400)
@@ -1938,6 +2683,16 @@ class TradingRoomService:
         )
         if not isinstance(trading_room_ready, bool):
             self.validation_failed(["tradingRoomReady must be a boolean"], status_code=400)
+
+        strategy_lens = body.get("strategyLens", body.get("strategy_lens"))
+        if strategy_lens is not None and (not isinstance(strategy_lens, str) or not strategy_lens.strip()):
+            self.validation_failed(["strategyLens must be a non-empty string"], status_code=400)
+        installed_template = body.get("installedTemplate", body.get("installed_template"))
+        if installed_template is not None and not isinstance(installed_template, dict):
+            self.validation_failed(["installedTemplate must be an object"], status_code=400)
+        recipient_bindings = body.get("recipientBindings", body.get("recipient_bindings")) or {}
+        if not isinstance(recipient_bindings, dict):
+            self.validation_failed(["recipientBindings must be an object"], status_code=400)
 
         now = self.utc_now()
         scope = _workspace_scope(identity)
@@ -1978,6 +2733,9 @@ class TradingRoomService:
             evidence_refs=evidence_refs,
             data_freshness=resolved_data_freshness,
             trading_room_ready=trading_room_ready,
+            strategy_lens=strategy_lens,
+            installed_template=installed_template,
+            recipient_bindings=recipient_bindings,
         )
         if generation.status != "completed" or generation.proposal is None:
             self.validation_failed(
@@ -1994,8 +2752,9 @@ class TradingRoomService:
             proposal["rationale"] = f"依據您的交易習慣（{habit_statements[0]}）：{proposal['rationale']}"
 
         errors: List[str] = []
-        if tuple(view["id"] for view in proposal["views"]) != _WINNER_BRANCH_VIEW_IDS:
-            errors.append("proposal must include the full V11 Winner Branch view set")
+        view_ids = [view.get("id") for view in proposal["views"]]
+        if not view_ids or len(set(view_ids)) != len(view_ids):
+            errors.append("proposal must include a non-empty, unique view set")
         for view_index, view in enumerate(proposal["views"]):
             errors.extend(_validate_view(view, now=now, path=f"views[{view_index}]"))
         if errors:
@@ -2020,6 +2779,18 @@ class TradingRoomService:
         ).strip()
         if target_ws_id:
             gen_meta["workspaceId"] = target_ws_id
+        base_record = self.store.get_workspace_record(target_ws_id) if target_ws_id else None
+        if base_record is not None and _record_visible_to_scope(base_record, scope):
+            base_ws = base_record["workspace"]
+            gen_meta["acceptanceMode"] = "replace"
+            gen_meta["baseWorkspaceId"] = base_ws["id"]
+            gen_meta["baseWorkspaceEtag"] = _normalized_workspace_etag(base_ws)
+            gen_meta["baseDashboardVersion"] = int(base_ws.get("dashboardVersion") or 0)
+        else:
+            gen_meta["acceptanceMode"] = "create"
+            gen_meta["baseWorkspaceId"] = None
+            gen_meta["baseWorkspaceEtag"] = WORKSPACE_NONE_ETAG
+            gen_meta["baseDashboardVersion"] = 0
         if isinstance(body.get("triggerDetails"), Mapping):
             gen_meta["triggerDetails"] = dict(body["triggerDetails"])
 
@@ -2045,20 +2816,22 @@ class TradingRoomService:
         meta = self.store.get_workspace_proposal_generation_meta(proposal_id)
         return proposal, meta
 
+    @idempotent_workspace_mutation(
+        method="POST",
+        path="/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/accept",
+        operation_id="accept_workspace_proposal",
+        resource="proposal_id",
+        shape="pair",
+    )
     def accept_workspace_proposal(
         self,
         strategy_id: str,
         proposal_id: str,
         body: Optional[Dict[str, Any]],
         identity: Any,
+        if_match: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/accept",
-                idempotency_key,
-            )
         proposal, scope = self.load_proposal_for_identity(
             strategy_id=strategy_id,
             proposal_id=proposal_id,
@@ -2082,13 +2855,57 @@ class TradingRoomService:
         existing_ws_record = (
             self.store.get_workspace_record(bound_ws_id) if bound_ws_id else None
         )
-        now = self.utc_now()
-        if (
+        replace_mode = bool(
             existing_ws_record is not None
             and _record_visible_to_scope(existing_ws_record, scope)
             and isinstance(existing_ws_record.get("workspace"), dict)
-        ):
+        )
+        ErrorCode = self._error_code_enum()
+        supplied = str(if_match or "").strip()
+        current_etag = (
+            _normalized_workspace_etag(existing_ws_record["workspace"]) if replace_mode else WORKSPACE_NONE_ETAG
+        )
+        if not supplied:
+            raise self.bff_error(
+                428,
+                ErrorCode.PRECONDITION_FAILED,
+                "If-Match header is required to accept a Trading Room workspace proposal",
+                "missing_if_match",
+                suggestion="Send the workspace ETag (or \"tr-workspace:none\" for a first workspace).",
+                details_extra={
+                    "expected_mode": "replace" if replace_mode else "create",
+                    "current_etag": current_etag,
+                },
+            )
+        if supplied == "*":
+            raise self.bff_error(
+                412,
+                ErrorCode.PRECONDITION_FAILED,
+                "Wildcard If-Match is not allowed for workspace proposal acceptance",
+                "wildcard_if_match_not_allowed",
+            )
+        now = self.utc_now()
+        if replace_mode:
             existing_ws = copy.deepcopy(existing_ws_record["workspace"])
+            base_version = (gen_meta or {}).get("baseDashboardVersion")
+            base_etag = (gen_meta or {}).get("baseWorkspaceEtag")
+            if (
+                supplied != current_etag
+                or (base_version is not None and int(base_version) != int(existing_ws.get("dashboardVersion") or 0))
+                or (base_etag and base_etag != current_etag)
+            ):
+                raise self.bff_error(
+                    412,
+                    ErrorCode.PRECONDITION_FAILED,
+                    "Trading Room workspace changed after the client snapshot.",
+                    "workspace_etag_mismatch",
+                    details_extra={
+                        "current_etag": current_etag,
+                        "current_version": existing_ws.get("dashboardVersion"),
+                        "latest_href": f"/bff/agora/trading-room/workspaces/{existing_ws.get('id')}",
+                    },
+                )
+            _mstate().expected_etag = current_etag
             existing_ws["strategyVersion"] = proposal["strategyVersion"]
             existing_ws["views"] = copy.deepcopy(proposal["views"])
             existing_ws["activeViewId"] = proposal["views"][0]["id"]
@@ -2099,6 +2916,14 @@ class TradingRoomService:
             )
             source_rev_id: Optional[str] = proposal_id
         else:
+            if supplied != WORKSPACE_NONE_ETAG:
+                raise self.bff_error(
+                    412,
+                    ErrorCode.PRECONDITION_FAILED,
+                    "No workspace exists yet; send If-Match: \"tr-workspace:none\" to create it.",
+                    "workspace_etag_mismatch",
+                    details_extra={"current_etag": WORKSPACE_NONE_ETAG, "current_version": 0},
+                )
             workspace = _workspace_from_proposal(
                 proposal=proposal,
                 workspace_id=f"trw_{uuid.uuid4().hex[:12]}",
@@ -2113,6 +2938,8 @@ class TradingRoomService:
             )
             source_rev_id = None
 
+        accepted_proposal = {**proposal, "status": "accepted"}
+        accepted_meta = {**(gen_meta or {}), "workspaceId": workspace["id"]}
         version = self.persist_workspace_with_version(
             workspace,
             scope=scope,
@@ -2127,19 +2954,14 @@ class TradingRoomService:
                 for widget in view.get("widgets") or []
             ],
             source_revision_proposal_id=source_rev_id,
-        )
-
-        proposal["status"] = "accepted"
-        gen_meta["workspaceId"] = workspace["id"]
-        self.store.upsert_workspace_proposal(
-            proposal,
-            tenant_id=scope["tenant_id"],
-            user_id=scope["user_id"],
-            generation_meta=gen_meta,
-        )
-        self.store.record_workspace_revision_decision(
-            workspace["id"],
-            {
+            create_if_absent=not replace_mode,
+            expected_etag=current_etag,
+            proposal_update={
+                "kind": "workspace_proposal",
+                "proposal": accepted_proposal,
+                "meta": accepted_meta,
+            },
+            decision_entry={
                 "proposalId": proposal_id,
                 "proposalKind": "workspace_proposal",
                 "workspaceId": workspace["id"],
@@ -2154,13 +2976,15 @@ class TradingRoomService:
                 "changeSummary": summary_text,
                 "effectEvaluation": "not_evaluated",
                 "rollbackAvailable": True,
-                "versionId": version["id"],
             },
-            tenant_id=scope["tenant_id"],
-            user_id=scope["user_id"],
         )
         return workspace, version
 
+    @idempotent_receipt_call(
+        method="POST", path="/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/reject",
+        operation_id="trading_room.workspace_proposal.reject", resource="{proposal_id}",
+        encode=_enc_reject_ref("proposalId"), decode=_dec_plain,
+        etag_fn=lambda res: _proposal_etag(res["proposal"]), enforce_quota=True)
     def reject_workspace_proposal(
         self,
         strategy_id: str,
@@ -2169,12 +2993,6 @@ class TradingRoomService:
         identity: Any,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/reject",
-                idempotency_key,
-            )
         proposal, scope = self.load_proposal_for_identity(
             strategy_id=strategy_id,
             proposal_id=proposal_id,
@@ -2234,10 +3052,11 @@ class TradingRoomService:
         identity: Any,
     ) -> Dict[str, Any]:
         scope = _workspace_scope(identity)
-        if not strategy_id:
-            self.validation_failed(["strategy_id query parameter is required for workspace lookup"], status_code=400)
+        clean_strategy_id = str(strategy_id or "").strip()
+        if not clean_strategy_id:
+            return self._get_or_build_desk_workspace(scope)
         workspace = self.store.get_workspace_for_strategy(
-            strategy_id=strategy_id,
+            strategy_id=clean_strategy_id,
             strategy_version=strategy_version,
             tenant_id=scope["tenant_id"],
             user_id=scope["user_id"],
@@ -2247,10 +3066,10 @@ class TradingRoomService:
             raise self.bff_error(
                 404,
                 ErrorCode.RESOURCE_NOT_FOUND,
-                f"No workspace found for strategy '{strategy_id}'",
+                f"No workspace found for strategy '{clean_strategy_id}'",
                 "workspace_not_found",
             )
-        _normalize_views_legacy_data_availability(workspace.get("views") or [])
+        _normalize_workspace_for_read(workspace)
         return workspace
 
     def get_strategy_workspace(
@@ -2274,13 +3093,20 @@ class TradingRoomService:
                 f"No workspace found for strategy '{strategy_id}'",
                 "workspace_not_found",
             )
-        _normalize_views_legacy_data_availability(workspace.get("views") or [])
+        _normalize_workspace_for_read(workspace)
         return workspace
 
     def get_workspace(self, workspace_id: str, identity: Any) -> Dict[str, Any]:
         workspace, _scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
         return workspace
 
+    @idempotent_workspace_mutation(
+        method="PATCH",
+        path="/bff/agora/trading-room/workspaces/{workspace_id}/layout",
+        operation_id="update_workspace_layout",
+        resource="workspace_id",
+        shape="pair",
+    )
     def update_workspace_layout(
         self,
         workspace_id: str,
@@ -2289,14 +3115,10 @@ class TradingRoomService:
         if_match: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"PATCH:/bff/agora/trading-room/workspaces/{workspace_id}/layout",
-                idempotency_key,
-            )
         self._reject_servant_direct_mutation(body, reason="servant_direct_layout_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
 
         operations = (body or {}).get("operations") or []
@@ -2310,6 +3132,8 @@ class TradingRoomService:
         updated, errors = _apply_workspace_layout_ops(workspace, operations, now=now)
         if errors or updated is None:
             self.validation_failed(errors)
+        if not is_persisted:
+            updated["createdAt"] = now
         affected_widgets = self.affected_widgets_from_operations(operations)
         version = self.persist_workspace_with_version(
             updated,
@@ -2319,15 +3143,26 @@ class TradingRoomService:
             changed_by=scope["user_id"],
             reason="layout operations accepted by trader",
             affected_widgets=affected_widgets,
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
-        self._check_repeated_trader_edits_trigger(
-            workspace=updated,
-            scope=scope,
-            affected_widgets=affected_widgets,
-            now=now,
-        )
+        if updated.get("strategyId") != DESK_WORKSPACE_STRATEGY_ID:
+            self._check_repeated_trader_edits_trigger(
+                workspace=updated,
+                scope=scope,
+                affected_widgets=affected_widgets,
+                now=now,
+            )
         return updated, version
 
+    @idempotent_workspace_mutation(
+        method="POST",
+        path="/bff/agora/trading-room/workspaces/{workspace_id}/views",
+        operation_id="add_workspace_view",
+        resource="workspace_id",
+        shape="pair",
+        status_code=201,
+    )
     def add_workspace_view(
         self,
         workspace_id: str,
@@ -2336,14 +3171,10 @@ class TradingRoomService:
         if_match: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/trading-room/workspaces/{workspace_id}/views",
-                idempotency_key,
-            )
         self._reject_servant_direct_mutation(body, reason="servant_direct_view_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
 
         view = body.get("viewSpec") or body.get("view_spec") or body
@@ -2366,6 +3197,8 @@ class TradingRoomService:
         updated = copy.deepcopy(workspace)
         updated.setdefault("views", []).append(view)
         updated = _touch_workspace(updated, now=now)
+        if not is_persisted:
+            updated["createdAt"] = now
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -2374,9 +3207,18 @@ class TradingRoomService:
             changed_by=scope["user_id"],
             reason="manual workspace view addition",
             affected_views=[str(view.get("id") or "")],
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
         return updated, version
 
+    @idempotent_workspace_mutation(
+        method="PATCH",
+        path="/bff/agora/trading-room/workspaces/{workspace_id}/views/{view_id}",
+        operation_id="patch_workspace_view",
+        resource="workspace_id",
+        shape="pair",
+    )
     def patch_workspace_view(
         self,
         workspace_id: str,
@@ -2386,14 +3228,10 @@ class TradingRoomService:
         if_match: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"PATCH:/bff/agora/trading-room/workspaces/{workspace_id}/views/{view_id}",
-                idempotency_key,
-            )
         self._reject_servant_direct_mutation(body, reason="servant_direct_view_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
         updated = copy.deepcopy(workspace)
         view = _find_view(updated, view_id)
@@ -2420,6 +3258,8 @@ class TradingRoomService:
                 updated["views"][index] = view
                 break
         updated = _touch_workspace(updated, now=now)
+        if not is_persisted:
+            updated["createdAt"] = now
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -2428,9 +3268,19 @@ class TradingRoomService:
             changed_by=scope["user_id"],
             reason="manual workspace view update",
             affected_views=[view_id],
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
         return updated, version
 
+    @idempotent_workspace_mutation(
+        method="POST",
+        path="/bff/agora/trading-room/workspaces/{workspace_id}/widgets",
+        operation_id="add_workspace_widget",
+        resource="workspace_id",
+        shape="pair",
+        status_code=201,
+    )
     def add_workspace_widget(
         self,
         workspace_id: str,
@@ -2439,14 +3289,10 @@ class TradingRoomService:
         if_match: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/trading-room/workspaces/{workspace_id}/widgets",
-                idempotency_key,
-            )
         self._reject_servant_direct_mutation(body, reason="servant_direct_widget_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
         view_id = str(body.get("viewId") or body.get("view_id") or "").strip()
         if not view_id:
@@ -2473,6 +3319,8 @@ class TradingRoomService:
         view.setdefault("widgets", []).append(copy.deepcopy(widget))
         view["widgetCount"] = len(view.get("widgets") or [])
         updated = _touch_workspace(updated, now=now)
+        if not is_persisted:
+            updated["createdAt"] = now
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -2482,9 +3330,18 @@ class TradingRoomService:
             reason="manual workspace widget addition",
             affected_views=[view_id],
             affected_widgets=[str(widget.get("id") or "")],
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
         return updated, version
 
+    @idempotent_workspace_mutation(
+        method="PATCH",
+        path="/bff/agora/trading-room/workspaces/{workspace_id}/widgets/{widget_id}",
+        operation_id="patch_workspace_widget",
+        resource="workspace_id",
+        shape="pair",
+    )
     def patch_workspace_widget(
         self,
         workspace_id: str,
@@ -2494,14 +3351,10 @@ class TradingRoomService:
         if_match: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"PATCH:/bff/agora/trading-room/workspaces/{workspace_id}/widgets/{widget_id}",
-                idempotency_key,
-            )
         self._reject_servant_direct_mutation(body, reason="servant_direct_widget_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
         patch = body.get("patch") or body
         if not isinstance(patch, dict):
@@ -2529,6 +3382,8 @@ class TradingRoomService:
         if errors:
             self.validation_failed(errors)
         updated = _touch_workspace(updated, now=now)
+        if not is_persisted:
+            updated["createdAt"] = now
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -2538,15 +3393,23 @@ class TradingRoomService:
             reason="manual workspace widget update",
             affected_views=[str((_view or {}).get("id") or "")],
             affected_widgets=[widget_id],
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
-        self._check_repeated_trader_edits_trigger(
-            workspace=updated,
-            scope=scope,
-            affected_widgets=[widget_id],
-            now=now,
-        )
+        if updated.get("strategyId") != DESK_WORKSPACE_STRATEGY_ID:
+            self._check_repeated_trader_edits_trigger(
+                workspace=updated,
+                scope=scope,
+                affected_widgets=[widget_id],
+                now=now,
+            )
         return updated, version
 
+    @idempotent_receipt_call(
+        method="POST", path="/bff/agora/trading-room/workspaces/{workspace_id}/widgets/{widget_id}/revision-proposals",
+        operation_id="trading_room.widget_revision_proposal.create", resource="{workspace_id}/{widget_id}",
+        encode=_enc_ref_by("id"), decode=_dec_plain,
+        status_code=201, etag_fn=_revision_proposal_etag, enforce_quota=True)
     def create_widget_revision_proposal(
         self,
         workspace_id: str,
@@ -2555,12 +3418,6 @@ class TradingRoomService:
         identity: Any,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/trading-room/workspaces/{workspace_id}/widgets/{widget_id}/revision-proposals",
-                idempotency_key,
-            )
         workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
         view, before_widget = _find_widget(workspace, widget_id)
         if view is None or before_widget is None:
@@ -2651,6 +3508,13 @@ class TradingRoomService:
         )
         return proposal
 
+    @idempotent_workspace_mutation(
+        method="POST",
+        path="/bff/agora/trading-room/widget-revision-proposals/{proposal_id}/accept",
+        operation_id="accept_widget_revision_proposal",
+        resource="proposal_id",
+        shape="widget_revision",
+    )
     def accept_widget_revision_proposal(
         self,
         proposal_id: str,
@@ -2659,12 +3523,6 @@ class TradingRoomService:
         if_match: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], str, Optional[str]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/trading-room/widget-revision-proposals/{proposal_id}/accept",
-                idempotency_key,
-            )
         proposal, proposal_scope = self.load_revision_proposal_for_identity(
             proposal_id=proposal_id,
             identity=identity,
@@ -2773,6 +3631,9 @@ class TradingRoomService:
 
         now = self.utc_now()
         updated = _touch_workspace(updated, now=now, generated_by="trading_servant")
+        raw_rec = self.store.get_widget_revision_proposal_record(proposal_id) or {}
+        tmeta = dict(raw_rec.get("trigger_meta") or {})
+        accepted_proposal = {**proposal, "status": "accepted"}
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -2783,19 +3644,12 @@ class TradingRoomService:
             affected_views=[proposal["viewId"]],
             affected_widgets=affected_widgets,
             source_revision_proposal_id=proposal_id,
-        )
-        proposal["status"] = "accepted"
-        raw_rec = self.store.get_widget_revision_proposal_record(proposal_id) or {}
-        tmeta = dict(raw_rec.get("trigger_meta") or {})
-        self.store.upsert_widget_revision_proposal(
-            proposal,
-            tenant_id=scope["tenant_id"],
-            user_id=scope["user_id"],
-            trigger_meta=tmeta,
-        )
-        self.store.record_workspace_revision_decision(
-            workspace_id,
-            {
+            proposal_update={
+                "kind": "widget_revision_proposal",
+                "proposal": accepted_proposal,
+                "meta": tmeta,
+            },
+            decision_entry={
                 "proposalId": proposal_id,
                 "proposalKind": "widget_revision_proposal",
                 "workspaceId": workspace_id,
@@ -2813,13 +3667,27 @@ class TradingRoomService:
                 "changeSummary": change_summary,
                 "effectEvaluation": "not_evaluated",
                 "rollbackAvailable": True,
-                "versionId": version["id"],
             },
-            tenant_id=scope["tenant_id"],
-            user_id=scope["user_id"],
+            receipt_extra={
+                "proposalId": proposal_id,
+                "proposalSnapshot": _compact_widget_proposal_snapshot(
+                    accepted_proposal,
+                    updated,
+                    applied_action=applied_action,
+                    copied_widget_id=copied_widget_id,
+                ),
+                "appliedAction": applied_action,
+                "copiedWidgetId": copied_widget_id,
+            },
         )
+        proposal = accepted_proposal
         return proposal, updated, version, applied_action, copied_widget_id
 
+    @idempotent_receipt_call(
+        method="POST", path="/bff/agora/trading-room/widget-revision-proposals/{proposal_id}/reject",
+        operation_id="trading_room.widget_revision_proposal.reject", resource="{proposal_id}",
+        encode=_enc_reject_ref("id"), decode=_dec_plain,
+        etag_fn=lambda res: _revision_proposal_etag(res["proposal"]), enforce_quota=True)
     def reject_widget_revision_proposal(
         self,
         proposal_id: str,
@@ -2827,12 +3695,6 @@ class TradingRoomService:
         identity: Any,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/trading-room/widget-revision-proposals/{proposal_id}/reject",
-                idempotency_key,
-            )
         proposal, scope = self.load_revision_proposal_for_identity(
             proposal_id=proposal_id,
             identity=identity,
@@ -2966,7 +3828,7 @@ class TradingRoomService:
             },
             identity=identity,
         )
-        _tr_publish(
+        _publish_or_defer(
             {"tenant_id": tenant_id, "user_id": user_id},
             "trading_room.workspace.revision_proposed",
             {
@@ -3103,7 +3965,7 @@ class TradingRoomService:
                 user_id=scope["user_id"],
                 trigger_meta=trigger_meta,
             )
-            _tr_publish(
+            _publish_or_defer(
                 scope,
                 "trading_room.workspace.revision_proposed",
                 {
@@ -3120,6 +3982,10 @@ class TradingRoomService:
             break
         return created_proposal
 
+    @idempotent_receipt_call(
+        method="POST", path="/bff/agora/trading-room/workspaces/{workspace_id}/revision-proposals/triggers",
+        operation_id="trading_room.revision_triggers.evaluate", resource="{workspace_id}",
+        encode=_enc_plain, decode=_dec_plain, enforce_quota=True)
     def evaluate_workspace_revision_triggers(
         self,
         workspace_id: str,
@@ -3141,12 +4007,6 @@ class TradingRoomService:
         Always enforces at most one pending proposal per workspace and never
         mutates the active workspace directly.
         """
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/trading-room/workspaces/{workspace_id}/revision-proposals/triggers",
-                idempotency_key,
-            )
         self._reject_servant_direct_mutation(body, reason="servant_direct_widget_patch_not_allowed")
         workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
         payload = body or {}
@@ -3395,7 +4255,7 @@ class TradingRoomService:
                 user_id=scope["user_id"],
                 trigger_meta=tmeta,
             )
-            _tr_publish(
+            _publish_or_defer(
                 scope,
                 "trading_room.workspace.revision_proposed",
                 {
@@ -3547,7 +4407,7 @@ class TradingRoomService:
             user_id=scope["user_id"],
             trigger_meta=tmeta,
         )
-        _tr_publish(
+        _publish_or_defer(
             scope,
             "trading_room.workspace.revision_proposed",
             {
@@ -3590,6 +4450,13 @@ class TradingRoomService:
             _normalize_views_legacy_data_availability(version.get("views") or [])
         return versions
 
+    @idempotent_workspace_mutation(
+        method="POST",
+        path="/bff/agora/trading-room/workspaces/{workspace_id}/versions/{version_id}/rollback",
+        operation_id="rollback_workspace_version",
+        resource="workspace_id",
+        shape="rollback",
+    )
     def rollback_workspace_version(
         self,
         workspace_id: str,
@@ -3599,12 +4466,6 @@ class TradingRoomService:
         if_match: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
-        if idempotency_key:
-            self.check_idempotency(
-                identity,
-                f"POST:/bff/agora/trading-room/workspaces/{workspace_id}/versions/{version_id}/rollback",
-                idempotency_key,
-            )
         workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
         self.require_workspace_etag(if_match, workspace)
         target = self.store.get_workspace_version_record(
@@ -3657,6 +4518,10 @@ class TradingRoomService:
                 for widget in view.get("widgets") or []
             ],
             rollback_of_version_id=version_id,
+            receipt_extra={
+                "rollbackOfVersionId": version_id,
+                "rollbackOfVersionSnapshot": compact_version_snapshot(target, updated),
+            },
         )
         return updated, version, target
 

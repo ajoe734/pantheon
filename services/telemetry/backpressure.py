@@ -42,6 +42,7 @@ CRITICAL_EVENT_TYPES = frozenset({
     "order_canceled",
     "paper_order_simulated",
     "paper_fill_simulated",
+    "paper_corporate_action_adjusted",
     "bracket_order_logged",
     "position_snapshot",
     "deploy_started",

@@ -1,0 +1,98 @@
+{
+  "task_id": "BFF-EVO-JOURNAL-OWNER-READS-ONCE-20261204",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC3 WP3.4; RC1 WP1.2 acceptance instance",
+  "recorded_at": "2026-12-04",
+  "result": "source candidate; blocked on conflicting acceptance requirements; not merged, deployed or accepted",
+  "implementation": {
+    "request_reader": "Journal proxy memoizes incident, approval (including both aliases), persona, postmortem and rollback-by-incident keyed reads, including misses and exceptions. The classification pass and page projection use the same proxy. Results are discarded at request end.",
+    "classification": "At most 8 concurrent cold class reads, with a separate copy_context for each owner call. The original 100-distinct-incident classification cap, ordering and unclassified fallbacks are preserved.",
+    "class_cache": "Only derived class strings are retained across requests, keyed by incident id within a SHA-256 caller/tenant/authorization scope. Absolute 30-second TTL, LRU cap 2048 entries and 1048576 accounted bytes. No raw incident record or credential is retained.",
+    "ttl_rationale": "No claim of immutable owner classification fields is made. TTL is at most the 30 seconds required when immutability is not proven.",
+    "response_counter": "summary.incident_class_reads.read retains the existing count of successfully resolved incident classifications, including cache hits. It is not a count of network GETs on a warm request. All four counter fields match the original response fixture.",
+    "projection": "Governance projection and frontend fields are unchanged. A warm request still obtains fresh incident evidence and existence for page rows; it does not reuse an owner record from another request.",
+    "runtime": "No persistent writer, recurring job, service, workflow input, uvicorn process or worker-count change. Cache budget and cleanup are registered in docs/operations/storage-manifest.json."
+  },
+  "validation": [
+    {
+      "command": "timeout 120 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/evolution/test_journal_owner_reads.py services/control-plane/bff/evolution/test_router.py services/control-plane/bff/tests/test_bff_b3_evolution_journal.py -q --disable-warnings --maxfail=1",
+      "exit_status": 0,
+      "result": "121 passed, 5 warnings in 25.29s",
+      "coverage": [
+        "420 decisions linked to 60 distinct incidents; page sizes 1, 20 and 200; keyed incident/approval/postmortem owner calls at most once per request, including a repeated request",
+        "Persona and approval-alias memoization, missing records and repeated exceptions",
+        "Cold concurrency reaches exactly 8 and never exceeds 8; context variable survives thread boundary",
+        "120 incident ids: 100 attempted, 98 resolved, 2 unreadable, 20 beyond cap; failed and missing classes are retried on a warm request",
+        "Warm classification without full projection makes zero incident GETs; full projection makes exactly one GET for each distinct incident on the page",
+        "Mutable owner classification refreshes at absolute TTL 30 seconds; access at second 29 does not extend expiry; separate authorization scopes do not share cached classes",
+        "Entry and byte eviction, oversized-id non-admission, scope isolation and expiry cleanup",
+        "Warm class cache preserves live projection existence: deleting a page incident changes mutation_review surface from fresh to unavailable on the next request",
+        "54 complete-response SHA-256 characterizations: history/auto_proposals/all, include_system false/true, unfiltered/persona/decision, page sizes 1/20/200; only snapshot_at and snapshot_id excluded"
+      ]
+    },
+    {
+      "command": "git show 5295302070e14599e8bd99c94aed03503884ded9:services/control-plane/bff/evolution/router.py > /tmp/evo-journal-baseline-router.py; /tmp/bff-ledger-reuse-venv/bin/python /tmp/evo-journal-golden.py",
+      "exit_status": 0,
+      "result": "54 hashes captured by executing the unmodified baseline router with the committed Owner fixture and canonical_digest helper. Hash generation used a temporary script, not the candidate router. Hashes are checked into test_journal_owner_reads.py; normal tests need no git or temporary script.",
+      "baseline_commit": "5295302070e14599e8bd99c94aed03503884ded9"
+    }
+  ],
+  "existing_tests_changed": [],
+  "new_test_corrections": [
+    "Fixture postmortems sort before decisions when timestamps tie; made fixture list postmortems one day older to exercise page-size-1 decision hydration.",
+    "Direct sync endpoint test explicitly supplies authorization=None instead of FastAPI's Header marker default.",
+    "Warm failed-class assertion filters incident counts because the callback-absent fallback still reads approval records. No production expectation or existing assertion was weakened."
+  ],
+  "acceptance_requirements": {
+    "AC1": "Keyed owner-call accounting passes for page sizes 1,20,200 on 420 decisions and 60 incidents.",
+    "AC2": "BLOCKED: only derived-class caching and field-preserving fresh mutation_review are implemented. Zero incident GETs is proven for the classification phase, not the entire warm request with full projection.",
+    "AC3": "Local deterministic concurrency, cap, failed/missing and beyond-cap tests pass.",
+    "AC4": "54 baseline complete-body characterizations pass, including summary, counts, record and mutation_review.",
+    "AC5": "Pending exact-head review, merge, deployment and read-only hosted evidence. No hosted latency or first-Root verdict is claimed.",
+    "AC6": "Budget registered; runtime process model unchanged.",
+    "AC7": "No existing tests changed or removed."
+  },
+  "blocking_contract_question": {
+    "required_actor": "Human/Ops (task acceptance author)",
+    "conflict": "AC2 requires no incident owner reads on the entire second request and forbids caching incident records; AC4 requires the unchanged mutation_review response. GovernanceService.mutation_review_inputs must read each page incident, and mutation_review_projection uses its evidence_summary/title and existence to build evidence_refs and mutation_review surface/allowedActions. A class string cannot provide these mutable fields or establish current existence.",
+    "source_references": [
+      "services/control-plane/bff/governance/service.py:mutation_review_inputs",
+      "services/control-plane/bff/governance/service.py:mutation_review_projection",
+      "services/control-plane/bff/governance/service.py:_mutation_review_surface_state"
+    ],
+    "proposed_resolution": "Clarify that AC2's zero-read requirement applies to classification; retain at most one fresh incident read per distinct page incident for projection. Otherwise authorize a revised cache/owner-read/response contract before implementing dependent work.",
+    "approval_received": false
+  },
+  "hosted_acceptance": {
+    "status": "pending; not run on an unmerged candidate",
+    "procedure": [
+      "Confirm exact candidate in hosted manifest and every expected steady service healthy at expected version after deployment.",
+      "With a read-only viewer session record five sequential history GETs each for page_size=200 and page_size=20, preserving wall times, response bytes and incident_class_reads. Require medians <3.5s and <2.5s respectively as acceptance facts.",
+      "Correlate incident-owner access logs with each request. On the cold request compare class GETs against incident_class_reads.read; on the warm request measure classification and page-projection GETs separately until AC2 is clarified.",
+      "Retain first post-deployment Root verdict and confirm probe:mgmt-evolution-pages-readable passes. Do not add a deployment blocking functional gate."
+    ]
+  },
+  "residual_findings": [
+    {
+      "register_class": "RC3 WP3.4",
+      "finding": "AC2/AC4 conflict requires acceptance-author decision; full warm-request zero-incident-GET behavior cannot be claimed by this candidate.",
+      "disposition": "Formal canonical blocker to Human/Ops; candidate remains unaccepted pending explicit contract resolution."
+    },
+    {
+      "register_class": "RC3 WP3.4",
+      "finding": "Coordinator dispatch evidence attributes about 650 of 739 KB to decision/record/mutation_review duplication; frontend focus search serializes record and mutation_review.",
+      "disposition": "Preserved as instructed. Coordinator retains payload-size follow-up in the existing class; no frontend or field-removal change here."
+    },
+    {
+      "register_class": "RC3 WP3.4",
+      "finding": "Explicit persona lineage filtering still calls existing broad list_personas/list_incidents reads; this candidate memoizes keyed record accessors, not broad lineage enumeration.",
+      "disposition": "Coordinator must assess broad lineage enumeration separately in the same read-cost class; existing field-by-field persona-filter responses are preserved."
+    },
+    {
+      "register_class": "RC3 WP3.4 cockpit row",
+      "finding": "Concurrent cockpit load described in dispatch remains outside this journal task.",
+      "disposition": "Existing cockpit work-package owner retains it; hosted acceptance must still run under the normal Root load."
+    }
+  ]
+}

@@ -19,9 +19,9 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from services.knowledge.evidence.models import EvidenceBundle, EvidenceItem
 from services.service_token_file import configured_service_token
@@ -49,7 +49,7 @@ from services.source_ingestion.distillation_worker import (
 )
 from services.source_ingestion.hypothesis_card import ENABLED_ENV
 from services.source_ingestion.hypothesis_compiler import compiler_enabled, compiler_from_env
-from services.source_ingestion.pg_store import read_source_records_for_tenant
+from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
 from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -82,6 +82,9 @@ class DistillationControllerConfig:
     # Consecutive hard-failed ticks after which the alive marker stops being
     # refreshed so the container healthcheck turns unhealthy.
     max_consecutive_failed_ticks: int = 5
+    # Existing container health marker max age (DISTILLATION_CONTROLLER_HEALTH_MAX_AGE_SECONDS).
+    # Used to derive one shared monotonic whole-tick budget without inflating health thresholds.
+    health_max_age_seconds: int = 300
     terminal_retention_seconds: int = 7 * 86400
     dead_letter_retention_seconds: int = 30 * 86400
     # Retired-runtime closure (empty = off): explicit tenants plus the enqueue
@@ -89,6 +92,10 @@ class DistillationControllerConfig:
     retired_tenant_ids: tuple[str, ...] = ()
     retired_window_from: float = 0.0
     retired_window_to: float = 0.0
+    # Process-local only; never serialized into controller state or a new writer.
+    source_admission_cache: SourceAdmissionCache = field(
+        default_factory=SourceAdmissionCache, compare=False, repr=False,
+    )
 
 
 STATUS_WORKING = "working"
@@ -111,6 +118,11 @@ COMPACT_AFTER_PRUNED_BYTES = 64 * 1024 * 1024
 AUTH_REDRIVE_PER_TICK = 100
 SUPERSEDED_RESOLVE_PER_TICK = 100
 SOURCE_BATCH_LIMIT = 100
+DEFAULT_HEALTH_MAX_AGE_SECONDS = 300
+TICK_HEALTH_SAFETY_MARGIN_SECONDS = 30.0
+DEFAULT_SOURCE_READ_BUDGET_SECONDS = 60.0
+SOURCE_READ_BUDGET_FRACTION = 0.35
+COMPACT_MIN_REMAINING_SECONDS = 15.0
 
 
 def _queue_for(config: "DistillationControllerConfig") -> DistillationJobQueue:
@@ -161,6 +173,11 @@ def config_from_env() -> DistillationControllerConfig:
     max_consecutive_failed_ticks = _env_int(
         "DISTILLATION_CONTROLLER_MAX_CONSECUTIVE_FAILED_TICKS", 5, minimum=1,
     )
+    health_max_age_seconds = _env_int(
+        "DISTILLATION_CONTROLLER_HEALTH_MAX_AGE_SECONDS",
+        DEFAULT_HEALTH_MAX_AGE_SECONDS,
+        minimum=10,
+    )
     terminal_retention_seconds = _env_int(
         "DISTILLATION_QUEUE_TERMINAL_RETENTION_SECONDS", 7 * 86400, minimum=60,
     )
@@ -195,6 +212,7 @@ def config_from_env() -> DistillationControllerConfig:
         max_attempts=max_attempts,
         max_lease_expiries=max_lease_expiries,
         max_consecutive_failed_ticks=max_consecutive_failed_ticks,
+        health_max_age_seconds=health_max_age_seconds,
         terminal_retention_seconds=terminal_retention_seconds,
         dead_letter_retention_seconds=dead_letter_retention_seconds,
         retired_tenant_ids=tuple(
@@ -357,13 +375,6 @@ _BINDING_CACHE_ENTRIES = 4
 _BINDING_RETRY_SECONDS = 900.0  # an unavailable governed store is retried at most every 15 minutes
 
 
-def _binding_end_day(as_of: datetime) -> str:
-    """The last trade day a binding made at ``as_of`` may use: the day before (settled bars only), so the
-    same job re-derives the same snapshot on replay even if today's bars land later."""
-    value = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
-    return (value.astimezone(timezone.utc).date() - timedelta(days=1)).isoformat()
-
-
 def resolve_card_dataset_binding(*, as_of: datetime, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """The governed market binding of a compiled card rule made at ``as_of``, or the fail-closed reason.
 
@@ -378,35 +389,48 @@ def resolve_card_dataset_binding(*, as_of: datetime, env: Mapping[str, str] | No
     if status["status"] != "bound":
         return status
     from services.research import governed_market_dataset as governed
+    from services.source_ingestion.price_adjustment import (
+        PriceAdjustmentError,
+        corporate_actions_store_signature,
+        plan_price_adjustment,
+    )
 
     source = os.environ if env is None else env
     requested = status["dataset_id"]
     pinned = requested if requested.startswith("gmd-") else None
-    end = "-".join(requested.split("-")[1:4]) if pinned else _binding_end_day(as_of)
-    key = f"{requested}|{end}|{governed.store_root(source)}"
+    end = "-".join(requested.split("-")[1:4]) if pinned else governed.settled_end_day(as_of)
+    store_dir = governed.store_root(source)
+    ca_sig = corporate_actions_store_signature(store_dir)
+    key = f"{requested}|{end}|{store_dir}"
     cached = _BINDING_CACHE.get(key)
-    if cached is not None and cached.get("_retry_after", float("inf")) > time.monotonic():
-        return {k: v for k, v in cached.items() if k != "_retry_after"}
+    if cached is not None:
+        if cached.get("status") == "bound" and cached.get("_ca_sig") == ca_sig:
+            return {k: v for k, v in cached.items() if k not in ("_retry_after", "_ca_sig")}
+        if cached.get("status") != "bound" and cached.get("_retry_after", float("inf")) > time.monotonic():
+            return {k: v for k, v in cached.items() if k not in ("_retry_after", "_ca_sig")}
     try:
         boundary = governed.build_market_boundary(end_date=end, now=as_of, env=source)
         if pinned and boundary.snapshot_id != pinned:
             raise governed.GovernedMarketDatasetError(
                 "snapshot_not_reproducible", f"{pinned} now derives as {boundary.snapshot_id}")
-        age = (date.fromisoformat(end) - date.fromisoformat(boundary.window_end)).days
-        if not pinned and age > boundary.policy.max_stale_calendar_days:
-            raise governed.GovernedMarketDatasetError(
-                "daily_bars_store_stale", f"newest stored day {boundary.window_end} is {age} days before {end}"
-                f" (limit {boundary.policy.max_stale_calendar_days})")
-        symbols = list(boundary.symbols[:governed.MAX_DATASET_SYMBOLS])
+        if not pinned:
+            governed.refuse_stale_boundary(boundary, end)
+        symbols = governed.select_market_symbols(boundary)
+        adjustment = plan_price_adjustment(
+            store_dir, symbols, boundary.window_start, boundary.window_end, as_of=boundary.as_of,
+        )
         result: dict[str, Any] = {
             "status": "bound", "reason": None, "requested_dataset_id": requested,
             "dataset_id": boundary.snapshot_id, "source_dataset_refs": [f"daily_bars:{boundary.snapshot_id}"],
             "symbols": symbols, "scope": CARD_BINDING_SCOPE, "bar_frequency": "1d",
             "market_boundary": {"window_start": boundary.window_start, "window_end": boundary.window_end,
                                 "boundary_symbols": len(boundary.symbols), "bound_symbols": len(symbols),
-                                "store_symbols": boundary.store_symbol_count},
+                                "store_symbols": boundary.store_symbol_count,
+                                "symbol_selection": governed.selection_summary(boundary, symbols, default=True)},
+            "price_adjustment": adjustment,
+            "_ca_sig": ca_sig,
         }
-    except governed.GovernedMarketDatasetError as exc:
+    except (governed.GovernedMarketDatasetError, PriceAdjustmentError) as exc:
         # Kept only for _BINDING_RETRY_SECONDS: a stale store costs a full boundary build, so it is not rebuilt
         # every tick, and a store that recovers later the same day is bound on the next attempt after that.
         result = {"status": "unavailable", "dataset_id": requested, "reason": f"card_binding_unavailable:{exc}"[:300],
@@ -414,7 +438,7 @@ def resolve_card_dataset_binding(*, as_of: datetime, env: Mapping[str, str] | No
     while len(_BINDING_CACHE) >= _BINDING_CACHE_ENTRIES:
         _BINDING_CACHE.pop(next(iter(_BINDING_CACHE)))
     _BINDING_CACHE[key] = dict(result)
-    return {k: v for k, v in result.items() if k != "_retry_after"}
+    return {k: v for k, v in result.items() if k not in ("_retry_after", "_ca_sig")}
 
 
 def card_dataset_binding_from_env(env: Mapping[str, str] | None = None, *,
@@ -429,7 +453,7 @@ def card_dataset_binding_from_env(env: Mapping[str, str] | None = None, *,
     resolved = resolve_card_dataset_binding(as_of=as_of or datetime.now(timezone.utc), env=env)
     if resolved["status"] != "bound":
         return None
-    return {k: resolved[k] for k in ("dataset_id", "source_dataset_refs", "symbols", "scope", "bar_frequency")}
+    return {k: resolved[k] for k in ("dataset_id", "source_dataset_refs", "symbols", "scope", "bar_frequency", "market_boundary", "price_adjustment")}
 
 
 def _binding_now() -> datetime:
@@ -690,6 +714,33 @@ def build_loop_writer(*, dsn: str, state: ControllerState) -> Any:
 TERMINAL_DRAFT_READBACK_LIMIT = 200
 
 
+def _tick_budgets(config: DistillationControllerConfig) -> tuple[float, float]:
+    """Return ``(whole_tick_budget_seconds, source_read_budget_seconds)``.
+
+    Derived continuously from the existing container health window
+    (``DISTILLATION_CONTROLLER_HEALTH_MAX_AGE_SECONDS``, default 300 s) and
+    controller sleep interval (``interval_seconds``, default 60 s):
+    - Whole-tick budget leaves ``interval_seconds`` plus a freshness/tail margin
+      so ``interval + tick_wall`` stays inside ``health_max_age_seconds``
+      (default: 300 - 60 - 30 = 210 s), tapering smoothly down to 1.0 s without
+      any upward discontinuity as ``interval_seconds`` approaches the health
+      window.
+    - Source-read budget caps one cold/heavy change-xid read to a bounded slice
+      (default: min(60 s, 35% of 210 s) = 60 s, always ``<= whole``) so cold
+      reconstruction completes verifiable partial progress and leaves room for
+      admission and downstream work inside the same tick.
+    """
+    health = max(1.0, float(config.health_max_age_seconds))
+    interval = max(0.0, float(config.interval_seconds))
+    margin = min(TICK_HEALTH_SAFETY_MARGIN_SECONDS, health * 0.2)
+    whole = max(1.0, health - interval - margin)
+    source_budget = min(
+        whole,
+        max(1.0, min(DEFAULT_SOURCE_READ_BUDGET_SECONDS, whole * SOURCE_READ_BUDGET_FRACTION)),
+    )
+    return whole, source_budget
+
+
 def _controller_lease_seconds(config: DistillationControllerConfig) -> int:
     """Lease must outlive one steady-state interval plus one tick budget.
 
@@ -698,8 +749,12 @@ def _controller_lease_seconds(config: DistillationControllerConfig) -> int:
     """
     from services.source_ingestion.hypothesis_card import l2_extraction_tick_ceiling_seconds
 
+    _, source_budget = _tick_budgets(config)
     return int(config.interval_seconds) + max(
-        30, int(config.lease_seconds), int(l2_extraction_tick_ceiling_seconds() + 0.999),
+        30,
+        int(config.lease_seconds),
+        int(source_budget + 0.999),
+        int(l2_extraction_tick_ceiling_seconds() + 0.999),
     )
 
 
@@ -714,7 +769,15 @@ def run_controller_tick(
     store: ControllerStateStore,
     writer: Any,
     queue: DistillationJobQueue | None = None,
+    monotonic: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
+    def _clock() -> float:
+        return monotonic() if monotonic is not None else time.monotonic()
+
+    tick_started = _clock()
+    whole_tick_budget, source_read_budget = _tick_budgets(config)
+    tick_deadline = tick_started + whole_tick_budget
+    source_read_deadline = tick_started + source_read_budget
     state.record_tick_started()
     store.save(state)
     
@@ -748,6 +811,9 @@ def run_controller_tick(
                 limit=SOURCE_BATCH_LIMIT,
                 already_admitted=already_admitted,
                 summary=source_summary,
+                admission_cache=config.source_admission_cache,
+                deadline=source_read_deadline,
+                monotonic=monotonic,
             )
         except Exception as exc:
             raise DistillationControllerError("desired_read", f"Failed to read source evidence repo: {exc}")
@@ -765,10 +831,12 @@ def run_controller_tick(
             "eligible_source_count": eligible_count,
             "eligible_source_ids": sorted(eligible_ids),
             "eligible_source_ids_scope": "admission_batch",
+            "source_read_budget_seconds": source_read_budget,
         }
         
         # 2. Transactionally admit source versions and process leased events.
         # A job is acknowledged only after Registry terminal readback.
+        maintenance_deferred = False
         try:
             if queue is None:
                 queue = _queue_for(config)
@@ -789,58 +857,72 @@ def run_controller_tick(
             )
             # Re-drive dead letters from transient Registry outages, but only
             # once the Registry answers again (404 on a probe id is an answer).
+            # Defer optional recovery when the shared tick deadline is already spent.
             registry_reachable = False
             auth_recovery: dict[str, list[str]] = {"redriven": [], "superseded": []}
             lineage_recovery: dict[str, list[str]] = {"replayed": [], "closed": []}
             superseded_dead_letters: list[str] = []
-            if queue.dead_letter_count():
-                try:
-                    _get_registry_entry(config.registry_url, "distillation-redrive-probe")
-                    registry_reachable = True
-                except Exception:
-                    pass
-            if registry_reachable:
-                queue.redrive_transient_dead_letters(
-                    requested_by="strategy-distillation-controller",
-                    note="registry reachable again; transient delivery failure redrive",
-                    tenant_id=state.tenant_id,
-                )
-                # Auth (401/403) dead letters: the probe above is made with the
-                # worker's own credential, so reaching this point means the
-                # Registry accepts it again. Bounded per tick; superseded
-                # versions are resolved without delivery.
-                auth_recovery = queue.redrive_auth_dead_letters(
-                    requested_by="strategy-distillation-controller",
-                    note="registry accepts worker credential again; auth failure redrive",
-                    limit=AUTH_REDRIVE_PER_TICK,
-                    tenant_id=state.tenant_id,
-                )
-                lineage_recovery = queue.settle_lineage_conflict_dead_letters(
-                    requested_by="strategy-distillation-controller",
-                    limit=LINEAGE_SETTLE_PER_TICK,
-                    tenant_id=state.tenant_id,
-                )
-            if queue.dead_letter_count():
-                superseded_dead_letters = queue.resolve_superseded_dead_letters(
-                    requested_by="strategy-distillation-controller",
-                    limit=SUPERSEDED_RESOLVE_PER_TICK,
-                    tenant_id=state.tenant_id,
-                    include_auth=registry_reachable,
-                )
+            if _clock() < tick_deadline:
+                if queue.dead_letter_count():
+                    try:
+                        _get_registry_entry(config.registry_url, "distillation-redrive-probe")
+                        registry_reachable = True
+                    except Exception:
+                        pass
+                if registry_reachable and _clock() < tick_deadline:
+                    queue.redrive_transient_dead_letters(
+                        requested_by="strategy-distillation-controller",
+                        note="registry reachable again; transient delivery failure redrive",
+                        tenant_id=state.tenant_id,
+                    )
+                    # Auth (401/403) dead letters: the probe above is made with the
+                    # worker's own credential, so reaching this point means the
+                    # Registry accepts it again. Bounded per tick; superseded
+                    # versions are resolved without delivery.
+                    auth_recovery = queue.redrive_auth_dead_letters(
+                        requested_by="strategy-distillation-controller",
+                        note="registry accepts worker credential again; auth failure redrive",
+                        limit=AUTH_REDRIVE_PER_TICK,
+                        tenant_id=state.tenant_id,
+                    )
+                    lineage_recovery = queue.settle_lineage_conflict_dead_letters(
+                        requested_by="strategy-distillation-controller",
+                        limit=LINEAGE_SETTLE_PER_TICK,
+                        tenant_id=state.tenant_id,
+                    )
+                if queue.dead_letter_count() and _clock() < tick_deadline:
+                    superseded_dead_letters = queue.resolve_superseded_dead_letters(
+                        requested_by="strategy-distillation-controller",
+                        limit=SUPERSEDED_RESOLVE_PER_TICK,
+                        tenant_id=state.tenant_id,
+                        include_auth=registry_reachable,
+                    )
+            else:
+                maintenance_deferred = True
             retired_closure: dict[str, Any] = {"closed": [], "refused": {}}
             if config.retired_tenant_ids and config.retired_window_to > 0:
-                retired_closure = queue.close_retired_tenant_pending(
-                    retired_tenant_ids=config.retired_tenant_ids,
-                    active_tenant_id=state.tenant_id,
-                    enqueued_from=config.retired_window_from,
-                    enqueued_to=config.retired_window_to,
-                    requested_by="strategy-distillation-controller",
-                )
+                if _clock() < tick_deadline:
+                    retired_closure = queue.close_retired_tenant_pending(
+                        retired_tenant_ids=config.retired_tenant_ids,
+                        active_tenant_id=state.tenant_id,
+                        enqueued_from=config.retired_window_from,
+                        enqueued_to=config.retired_window_to,
+                        requested_by="strategy-distillation-controller",
+                    )
+                else:
+                    maintenance_deferred = True
             run_result = worker.catch_up(
                 source_records,
                 limit=SOURCE_BATCH_LIMIT,
                 tenant_id=state.tenant_id,
+                deadline=tick_deadline,
+                monotonic=monotonic,
             )
+            # catch_up admits every selected source before processing jobs.
+            # On exceptions, pending fingerprints remain unconfirmed for retry.
+            # Discovery cursors/dirty ids are independent: a canceled or
+            # deadline-bounded source read can still admit its completed batch.
+            config.source_admission_cache.confirm_admitted()
             # Lease-expired dead letters (e.g. an OOM burst) are redriven only
             # after this process completed normal work, bounded per tick/job.
             queue_key = str(config.job_queue_path)
@@ -854,14 +936,20 @@ def run_controller_tick(
                 _NORMAL_WORK_SEEN[queue_key] = True
             lease_redriven: list[str] = []
             if _NORMAL_WORK_SEEN.get(queue_key) and not run_result.lease_lost:
-                lease_redriven = queue.redrive_lease_expired_dead_letters(
-                    requested_by="strategy-distillation-controller",
-                    limit=LEASE_REDRIVE_PER_TICK,
-                    tenant_id=state.tenant_id,
-                )
+                if _clock() < tick_deadline:
+                    lease_redriven = queue.redrive_lease_expired_dead_letters(
+                        requested_by="strategy-distillation-controller",
+                        limit=LEASE_REDRIVE_PER_TICK,
+                        tenant_id=state.tenant_id,
+                    )
+                else:
+                    maintenance_deferred = True
             reconcile_meta = {
                 "card_binding": card_binding,
                 "summary": _card_binding_scalars(card_binding),
+                "tick_budget_seconds": whole_tick_budget,
+                "tick_deadline_reached": bool(run_result.tick_deadline_reached or _clock() >= tick_deadline),
+                "maintenance_deferred": maintenance_deferred,
                 "lease_expired_redriven": len(lease_redriven),
                 "lineage_replayed": len(lineage_recovery["replayed"]),
                 "lineage_closed": len(lineage_recovery["closed"]),
@@ -894,21 +982,32 @@ def run_controller_tick(
             raise DistillationControllerError("reconcile_worker", f"Failed to run distillation catch-up: {exc}")
 
         # Bounded growth: prune terminal payloads / resolved dead letters a
-        # fixed batch per tick. A prune failure must not fail distillation.
-        try:
-            pruned = queue.prune(
-                terminal_retention_seconds=config.terminal_retention_seconds,
-                dead_letter_retention_seconds=config.dead_letter_retention_seconds,
-            )
-            reconcile_meta["pruned"] = pruned
-            key = str(config.job_queue_path)
-            _PRUNED_BYTES[key] = _PRUNED_BYTES.get(key, 0) + int(pruned.get("bytes", 0))
-            if _PRUNED_BYTES[key] >= COMPACT_AFTER_PRUNED_BYTES:
-                queue.compact()
-                _PRUNED_BYTES[key] = 0
-                reconcile_meta["compacted"] = True
-        except Exception as exc:
-            reconcile_meta["prune_error"] = f"{type(exc).__name__}: {exc}"
+        # fixed batch per tick when time remains. Deferring prune/compact keeps
+        # cold-start ticks inside the health window; _PRUNED_BYTES stays intact
+        # so compaction runs on the next warm tick with sufficient headroom.
+        if _clock() < tick_deadline:
+            try:
+                pruned = queue.prune(
+                    terminal_retention_seconds=config.terminal_retention_seconds,
+                    dead_letter_retention_seconds=config.dead_letter_retention_seconds,
+                )
+                reconcile_meta["pruned"] = pruned
+                key = str(config.job_queue_path)
+                _PRUNED_BYTES[key] = _PRUNED_BYTES.get(key, 0) + int(pruned.get("bytes", 0))
+                if _PRUNED_BYTES[key] >= COMPACT_AFTER_PRUNED_BYTES:
+                    if (
+                        not source_summary.get("source_read_partial")
+                        and (tick_deadline - _clock()) >= COMPACT_MIN_REMAINING_SECONDS
+                    ):
+                        queue.compact()
+                        _PRUNED_BYTES[key] = 0
+                        reconcile_meta["compacted"] = True
+                    else:
+                        reconcile_meta["maintenance_deferred"] = True
+            except Exception as exc:
+                reconcile_meta["prune_error"] = f"{type(exc).__name__}: {exc}"
+        else:
+            reconcile_meta["maintenance_deferred"] = True
 
         if run_result.lease_lost:
             raise DistillationControllerError(
@@ -1022,6 +1121,7 @@ def run_controller_tick(
         alive_status = controller_status
         return {
             "status": "success",
+            "tick_wall_seconds": _clock() - tick_started,
             "controller_status": controller_status,
             "desired": desired_meta,
             "reconcile": reconcile_meta,

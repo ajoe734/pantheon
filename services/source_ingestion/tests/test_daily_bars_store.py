@@ -813,3 +813,422 @@ def test_first_generation_failure_does_not_authorize_later_uncaptured_row(tmp_pa
     assert store.read_manifest(DAY)["lineage_captures"] == {}
     assert store.lineage_venues(DAY) == set()
     assert _feed_read(tmp_path, [DAY], include_symbols=False) == {}
+
+
+# -- SOURCE-DAILY-BARS-NULL-AVAILABLE-TIME-COMPLETION-20261204 --------------------------------------------------------
+
+def test_complete_day_values_fills_null_available_time_and_protects_existing_and_conflicts(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([
+        record("2330", DAY, 100.0, open=99.0, high=101.0, low=98.0, volume=1000.0, value=100_000.0),
+        record("2317", DAY, 200.0, open=199.0, high=201.0, low=198.0, volume=None, value=None,
+               available_time=f"{DAY}T06:40:31Z"),
+        record("2454", DAY, 300.0, open=299.0, high=301.0, low=298.0, volume=500.0, value=150_000.0),
+        record("2603", DAY, 40.0, open=39.0, high=41.0, low=38.0, volume=200.0, value=8_000.0),
+        SourceRecord(source_id="s-1102", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"symbol": "1102", "trade_date": DAY, "market": "TW", "trading_status": "not_traded"}),
+    ], ingest_run_id="r1", default_market="TW")
+    before = {r["symbol"]: dict(r) for r in store._read_day_rows(store.read_manifest(DAY)).values()}
+    t_late = datetime(2026, 11, 13, 12, 17, 21, tzinfo=timezone.utc)
+    out = store.complete_day_values(DAY, [
+        # fills null available_time on priced row
+        {"market": "TW", "symbol": "2330", "trade_date": DAY, "open": 99.0, "high": 101.0, "low": 98.0,
+         "close": 100.0, "volume": 1000.0, "traded_value": 100_000.0, "available_time": t_late},
+        # fills null volume/traded_value without overwriting non-null available_time or counting conflict
+        {"market": "TW", "symbol": "2317", "trade_date": DAY, "open": 199.0, "high": 201.0, "low": 198.0,
+         "close": 200.0, "volume": 500.0, "traded_value": 100_000.0, "available_time": t_late},
+        # price conflict refused and counted
+        {"market": "TW", "symbol": "2454", "trade_date": DAY, "open": 299.0, "high": 301.0, "low": 298.0,
+         "close": 305.0, "volume": 500.0, "traded_value": 152_500.0, "available_time": t_late},
+        # naive datetime or None is never invented
+        {"market": "TW", "symbol": "2603", "trade_date": DAY, "open": 39.0, "high": 41.0, "low": 38.0,
+         "close": 40.0, "volume": 200.0, "traded_value": 8_000.0, "available_time": datetime(2026, 11, 13, 12, 0)},
+        # not_traded row is untouched
+        {"market": "TW", "symbol": "1102", "trade_date": DAY, "open": None, "high": None, "low": None,
+         "close": None, "volume": None, "traded_value": None, "available_time": t_late},
+    ])
+    assert out["filled_rows"] == 2 and out["conflicts"] == 1 and out["written"] is True
+    after = {r["symbol"]: dict(r) for r in store._read_day_rows(store.read_manifest(DAY)).values()}
+    assert after["2330"]["available_time"] == t_late
+    assert after["2317"]["available_time"] == datetime(2026, 11, 13, 6, 40, 31, tzinfo=timezone.utc)
+    assert (after["2317"]["volume"], after["2317"]["traded_value"]) == (500.0, 100_000.0)
+    assert after["2454"]["available_time"] is None and after["2454"]["content_hash"] == before["2454"]["content_hash"]
+    assert after["2603"]["available_time"] is None and after["2603"]["content_hash"] == before["2603"]["content_hash"]
+    assert after["1102"]["available_time"] is None and after["1102"]["content_hash"] == before["1102"]["content_hash"]
+    assert store.verify_day(DAY)["verified"] is True
+
+
+def test_volume_health_reports_null_available_time_without_parquet_reads_or_alarm_changes(tmp_path, monkeypatch):
+    from services.source_ingestion import daily_bars_store as dbs
+
+    store = DailyBarsStore(tmp_path)
+    for d in ("2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"):
+        store.write_records([record("2330", d, 100.0, volume=10.0, value=1000.0)], ingest_run_id="r", default_market="TW")
+    digests = {d: store.read_manifest(d)["content_digest"]
+               for d in ("2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17")}
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "days": {
+            "2026-11-17": {"status": "complete", "digest": digests["2026-11-17"],
+                           "traded_rows": 10, "no_value": 0, "no_available_time": 0},
+            "2026-11-16": {"status": "source_has_no_values", "digest": digests["2026-11-16"],
+                           "traded_rows": 100, "no_value": 0, "no_available_time": 88},
+            "2026-11-15": {"status": "complete", "digest": digests["2026-11-15"],
+                           "traded_rows": 10, "no_value": 0},  # old version: unexamined for field
+            # 2026-11-14 not in state at all: also unexamined
+            "2026-11-13": {"status": "complete", "digest": "stale-digest",
+                           "traded_rows": 10, "no_value": 0, "no_available_time": 7},  # stale digest: unexamined
+            "2020-01-01": {"status": "unretained", "digest": "orphan-digest",
+                           "traded_rows": 5, "no_value": 5, "no_available_time": 5},  # not stored
+        },
+    }), encoding="utf-8")
+
+    def fail_parquet(*args, **kwargs):
+        raise AssertionError("volume_health must not read parquet files")
+
+    monkeypatch.setattr(dbs, "_require_pyarrow", fail_parquet)
+    monkeypatch.setattr(pq, "read_table", fail_parquet)
+    monkeypatch.setattr(pq, "ParquetFile", fail_parquet)
+    vh = store.volume_health()
+    assert vh["stored_days"] == 5
+    assert vh["examined_days"] == 4 and vh["unexamined_days"] == 1
+    assert vh["null_available_time_rows"] == 88
+    assert vh["null_available_time_days"] == ["2026-11-16"]
+    assert vh["available_time_unexamined_days"] == 3
+    assert store.health()["alarms"] == []
+
+    # List of trade dates with null available_time is capped at 500 like `days` while the row total sums all days.
+    many_dates = [f"2024-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(300)] + [
+        f"2025-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(250)]
+    monkeypatch.setattr(store, "read_manifest_dates", lambda: sorted(many_dates))
+    monkeypatch.setattr(store, "read_manifest", lambda d: {"content_digest": f"digest-{d}"})
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "days": {d: {"status": "unretained", "digest": f"digest-{d}",
+                     "traded_rows": 10, "no_value": 0, "no_available_time": 2}
+                 for d in many_dates},
+    }), encoding="utf-8")
+    capped = store.volume_health()
+    assert capped["null_available_time_rows"] == 550 * 2
+    assert len(capped["null_available_time_days"]) == 500
+    assert capped["null_available_time_days"][0] == max(many_dates)
+    assert capped["available_time_unexamined_days"] == 0
+
+
+def test_volume_health_marks_day_unexamined_after_normal_write_changes_manifest(tmp_path, monkeypatch):
+    """P1 regression: ordinary write_records advancing manifest generation invalidates cached no_available_time
+    until DailyBarsCompleter refreshes the day; volume_health checks manifest identity without parquet reads."""
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.daily_bars_completion import DailyBarsCompleter
+
+    store = DailyBarsStore(tmp_path)
+    completer = DailyBarsCompleter(store)
+    # Generation 1: complete with zero null available_time.
+    store.write_records(
+        [record("2330", DAY, 1000.0, volume=1000.0, value=1_000_000.0, available_time=f"{DAY}T06:40:31Z")],
+        ingest_run_id="r1", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 1
+    first = completer.run(capture_repair=False)
+    assert first["examined_days"] == 1 and first["pending_days"] == 0
+    vh1 = store.volume_health()
+    assert vh1["null_available_time_rows"] == 0
+    assert vh1["null_available_time_days"] == []
+    assert vh1["available_time_unexamined_days"] == 0
+
+    # Ordinary write_records appends priced 2317 with null available_time -> generation 2.
+    store.write_records(
+        [record("2317", DAY, 200.0, volume=500.0, value=100_000.0)],
+        ingest_run_id="r2", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 2
+    assert completer.missing_values(DAY)["no_available_time"] == 1
+
+    # Patch _require_pyarrow to fail: volume_health and health must not read parquet, and must report stale day unexamined.
+    def fail_pyarrow(*args, **kwargs):
+        raise AssertionError("volume_health must not require pyarrow or read parquet")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh2 = store.volume_health()
+        full_health = store.health()
+    assert vh2["null_available_time_rows"] == 0
+    assert vh2["null_available_time_days"] == []
+    assert vh2["available_time_unexamined_days"] == 1
+    assert full_health["alarms"] == []
+
+    # Refreshing completion records the generation-2 digest and surfaces the 1 null available_time row.
+    refreshed = completer.run(capture_repair=False)
+    assert refreshed["examined_days"] == 1 and refreshed["pending_days"] == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh3 = store.volume_health()
+    assert vh3["null_available_time_rows"] == 1
+    assert vh3["null_available_time_days"] == [DAY]
+    assert vh3["available_time_unexamined_days"] == 0
+
+    # Reverse stale transition: ordinary write_records supplies available_time on generation 3 -> stale 1 is not trusted.
+    store.write_records(
+        [record("2317", DAY, 200.0, volume=500.0, value=100_000.0, available_time=f"{DAY}T12:17:21Z")],
+        ingest_run_id="r3", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 3
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh4 = store.volume_health()
+    assert vh4["null_available_time_rows"] == 0
+    assert vh4["null_available_time_days"] == []
+    assert vh4["available_time_unexamined_days"] == 1
+
+    final = completer.run(capture_repair=False)
+    assert final["examined_days"] == 1 and final["pending_days"] == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh5 = store.volume_health()
+    assert vh5["null_available_time_rows"] == 0
+    assert vh5["null_available_time_days"] == []
+    assert vh5["available_time_unexamined_days"] == 0
+
+
+# -- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204 --------------------------------------------------------
+
+def test_survivorship_evidence_stays_consistent_across_all_write_paths_and_detects_stale_digests(tmp_path):
+    """Acceptance 1: write_day, complete_day_values, repair_venue_captures, remove_rows, and
+    summarize_day_survivorship all keep manifest survivorship_evidence consistent and bound to content_digest."""
+    from datetime import datetime, timezone
+
+    store = DailyBarsStore(tmp_path)
+    # 1. Collector intake (write_records -> write_day): TWSE traded + not_traded
+    twse_traded = _real_record("2330", "TWSE", status="traded")
+    twse_traded.metadata["volume"] = None
+    twse_traded.metadata["value"] = None
+    twse_idle = _real_record("2314", "TWSE", status="not_traded")
+    twse_idle.metadata["close"] = None
+    store.write_records([twse_traded, twse_idle], ingest_run_id="r-twse", default_market="TW")
+    m1 = store.read_manifest(DAY)
+    ev1 = dbs.valid_day_survivorship_evidence(m1, lineage_path=tmp_path / "lineage" / f"date={DAY}.json")
+    assert ev1 is not None and ev1["content_digest"] == m1["content_digest"]
+    assert ev1["captures"]["TWSE"]["status_known"] is True
+    assert ev1["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+    assert "TPEx" not in ev1["captures"]
+    assert store.has_fresh_survivorship_evidence(DAY) is True
+
+    # 2. Completion (complete_day_values): updates digest and keeps survivorship_evidence bound to the new digest
+    out_comp = store.complete_day_values(DAY, [{
+        "market": "TW", "symbol": "2330", "trade_date": DAY,
+        "open": None, "high": None, "low": None, "close": 10.0,
+        "volume": 100.0, "traded_value": 1000.0,
+        "available_time": datetime(2026, 11, 13, 6, 40, tzinfo=timezone.utc),
+    }])
+    assert out_comp["written"] is True
+    m2 = store.read_manifest(DAY)
+    assert m2["content_digest"] != m1["content_digest"]
+    ev2 = dbs.valid_day_survivorship_evidence(m2)
+    assert ev2 is not None and ev2["content_digest"] == m2["content_digest"]
+    assert ev2["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+
+    # 3. Venue capture repair (repair_venue_captures): adds TPEx traded + not_traded and updates summary
+    tpex_traded = _real_record("6488", "TPEx", status="traded")
+    tpex_idle = _real_record("1788", "TPEx", status="not_traded")
+    tpex_idle.metadata["close"] = None
+    tpex_rows, _, _ = store.extract_rows([tpex_traded, tpex_idle], ingest_run_id="r-tpex", default_market="TW")
+    out_rep = store.repair_venue_captures(DAY, tpex_rows, ingest_run_id="r-tpex")
+    assert out_rep["written"] is True
+    m3 = store.read_manifest(DAY)
+    ev3 = dbs.valid_day_survivorship_evidence(m3)
+    assert ev3 is not None and ev3["content_digest"] == m3["content_digest"]
+    assert ev3["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+    assert ev3["captures"]["TPEx"]["non_traded"] == ["1788.TPEx"]
+
+    # 4. Retention row removal (remove_rows): removing 2314 updates non_traded cleanly
+    out_rm = store.remove_rows(DAY, lambda r: r["symbol"] == "2314")
+    assert out_rm["removed"] == 1
+    m4 = store.read_manifest(DAY)
+    ev4 = dbs.valid_day_survivorship_evidence(m4)
+    assert ev4 is not None and ev4["content_digest"] == m4["content_digest"]
+    assert ev4["captures"]["TWSE"]["non_traded"] == []
+    assert ev4["captures"]["TPEx"]["non_traded"] == ["1788.TPEx"]
+
+    # 5. Stale bound digest is refused (fail closed)
+    stale = dict(m4)
+    stale["content_digest"] = "stale-different-digest"
+    assert dbs.valid_day_survivorship_evidence(stale) is None
+
+    # 6. summarize_day_survivorship backfills a manifest lacking survivorship_evidence without changing generation/digest
+    mp = tmp_path / "daily_bars" / "_manifest" / f"date={DAY}.json"
+    stripped = dict(m4)
+    stripped.pop("survivorship_evidence")
+    mp.write_text(json.dumps(stripped), encoding="utf-8")
+    assert store.has_fresh_survivorship_evidence(DAY) is False
+    res_sum = store.summarize_day_survivorship(DAY)
+    assert res_sum["written"] is True and res_sum["summary_bytes"] > 0
+    m5 = store.read_manifest(DAY)
+    assert m5["generation"] == m4["generation"] and m5["content_digest"] == m4["content_digest"]
+    assert dbs.valid_day_survivorship_evidence(m5)["captures"] == ev4["captures"]
+    assert store.summarize_day_survivorship(DAY)["written"] is False  # idempotent second call
+
+
+# -- SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 -------------------------------------------------------
+
+def test_keyed_aux_datasets_write_time_summaries_coverage_and_stale_refusal(tmp_path):
+    """AC1 & AC2: three auxiliary datasets in KEYED_DATASETS maintain digest-bound per-date summaries
+    under the existing keyed lock, keep fetch coverage across advancing endDate without rewriting
+    unchanged historical partitions, skip identical reruns, and refuse stale summaries."""
+    import gzip
+
+    for ds in ("tw_trading_suspension", "tw_trading_holidays", "tw_market_status_capture"):
+        decl = dbs.KEYED_DATASETS[ds]
+        assert decl.retention_days == 2555
+        assert decl.day_budget_bytes and decl.readers
+
+    # 1. tw_trading_suspension: advancing endDate keeps both ranges without rewriting unchanged historical day
+    susp_store = dbs.KeyedDatasetStore(tmp_path, dbs.KEYED_DATASETS["tw_trading_suspension"])
+    ep1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261110&response=json"
+    ep2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261112&response=json"
+    tpex_ep = "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date=2026&cate=1&response=json"
+
+    row_2314 = {
+        "source_id": "s1", "connector_id": "collector-tw-trading-suspension", "dataset": "tw_trading_suspension",
+        "metadata": {"dataset": "tw_trading_suspension", "normalized_row": {
+            "dataset": "tw_trading_suspension", "venue": "TWSE", "symbol": "2314", "serial_no": 100,
+            "trade_date": "2026-11-05", "date": "2026-11-05", "suspended_date": "2026-11-05",
+            "resumed_date": "2026-11-06", "api_endpoint": ep1,
+        }},
+    }
+    row_tpex = {
+        "source_id": "s2", "connector_id": "collector-tw-trading-suspension", "dataset": "tw_trading_suspension",
+        "metadata": {"dataset": "tw_trading_suspension", "normalized_row": {
+            "dataset": "tw_trading_suspension", "venue": "TPEx", "symbol": "1788", "serial_no": 1,
+            "trade_date": "2026-06-18", "date": "2026-06-18", "suspended_date": "2026-06-18",
+            "resumed_date": "2026-06-22", "api_endpoint": tpex_ep,
+        }},
+    }
+    out1 = susp_store.write_records([row_2314, row_tpex], ingest_run_id="r1")
+    assert set(out1["partitions_written"]) == {"2026-06-18", "2026-11-05", "2026-11-10", "2026-12-31"}
+    m_hist = susp_store.read_manifest("2026-11-05")
+    s_hist = dbs.valid_keyed_survivorship_summary(m_hist, base_dir=susp_store.base)
+    assert s_hist is not None and s_hist["events"]["TWSE"] == [["2314.TWSE", "2026-11-05", "2026-11-06"]]
+
+    # Re-deliver identical records: zero partitions written, zero bytes changed
+    before_mtimes = {p: p.stat().st_mtime_ns for p in susp_store.base.rglob("*") if p.is_file() and p.name != ".lock"}
+    out_dup = susp_store.write_records([row_2314, row_tpex], ingest_run_id="r1-dup")
+    assert out_dup["partitions_written"] == []
+    assert {p: p.stat().st_mtime_ns for p in susp_store.base.rglob("*") if p.is_file() and p.name != ".lock"} == before_mtimes
+
+    # Advance endDate + shift serial_no on unchanged event: historical 2026-11-05 is NOT rewritten,
+    # only 2026-11-12 coverage partition is written, and BOTH ep1 and ep2 coverage ranges remain.
+    row_2314_next = json.loads(json.dumps(row_2314))
+    row_2314_next["metadata"]["normalized_row"]["api_endpoint"] = ep2
+    row_2314_next["metadata"]["normalized_row"]["serial_no"] = 101
+    out2 = susp_store.write_records([row_2314_next, row_tpex], ingest_run_id="r2")
+    assert out2["partitions_written"] == ["2026-11-12"]
+    assert "2026-11-05" in out2["partitions_unchanged"]
+    m_cov1 = susp_store.read_manifest("2026-11-10")
+    m_cov2 = susp_store.read_manifest("2026-11-12")
+    assert dbs.valid_keyed_survivorship_summary(m_cov1, base_dir=susp_store.base)["windows"]["TWSE"] == [["2026-01-01", "2026-11-10", ep1]]
+    assert dbs.valid_keyed_survivorship_summary(m_cov2, base_dir=susp_store.base)["windows"]["TWSE"] == [["2026-01-01", "2026-11-12", ep2]]
+
+    # Updating resumed_date rewrites ONLY that 1 historical partition
+    row_2314_upd = json.loads(json.dumps(row_2314_next))
+    row_2314_upd["metadata"]["normalized_row"]["resumed_date"] = "2026-11-09"
+    out3 = susp_store.write_records([row_2314_upd], ingest_run_id="r3")
+    assert out3["partitions_written"] == ["2026-11-05"]
+    s_upd = dbs.valid_keyed_survivorship_summary(susp_store.read_manifest("2026-11-05"), base_dir=susp_store.base)
+    assert s_upd["events"]["TWSE"] == [["2314.TWSE", "2026-11-05", "2026-11-09"]]
+
+    # Rewriting part-g*.jsonl.gz in place makes summary stale (refused by valid_keyed_survivorship_summary)
+    m_before_tamper = susp_store.read_manifest("2026-11-05")
+    part_path = susp_store.base / m_before_tamper["files"][0]["path"]
+    raw_gz = part_path.read_bytes()
+    part_path.write_bytes(gzip.compress(gzip.decompress(raw_gz) + b"\n", mtime=0))
+    assert dbs.valid_keyed_survivorship_summary(m_before_tamper, base_dir=susp_store.base) is None
+
+    # 2. tw_trading_holidays: multi-row TPEx date kept without collision + closed_days summary
+    hol_store = dbs.KeyedDatasetStore(tmp_path, dbs.KEYED_DATASETS["tw_trading_holidays"])
+    hol_ep_twse = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json"
+    hol_ep_tpex = "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2026&response=json"
+    hol_rows = [
+        {"source_id": "h1", "connector_id": "c", "dataset": "tw_trading_holidays", "metadata": {"normalized_row": {
+            "dataset": "tw_trading_holidays", "venue": "TPEx", "trade_date": "2026-02-11", "date": "2026-02-11",
+            "holiday_name": "農曆春節前股票交易系統最後交易日", "is_closed": False, "closed": False, "api_endpoint": hol_ep_tpex,
+        }}},
+        {"source_id": "h2", "connector_id": "c", "dataset": "tw_trading_holidays", "metadata": {"normalized_row": {
+            "dataset": "tw_trading_holidays", "venue": "TPEx", "trade_date": "2026-02-11", "date": "2026-02-11",
+            "holiday_name": "農曆春節前債券等殖成交系統最後交易日", "is_closed": False, "closed": False, "api_endpoint": hol_ep_tpex,
+        }}},
+        {"source_id": "h3", "connector_id": "c", "dataset": "tw_trading_holidays", "metadata": {"normalized_row": {
+            "dataset": "tw_trading_holidays", "venue": "TWSE", "trade_date": "2026-09-25", "date": "2026-09-25",
+            "holiday_name": "中秋節", "is_closed": True, "closed": True, "api_endpoint": hol_ep_twse,
+        }}},
+        {"source_id": "h4", "connector_id": "c", "dataset": "tw_trading_holidays", "metadata": {"normalized_row": {
+            "dataset": "tw_trading_holidays", "venue": "TPEx", "trade_date": "2026-09-25", "date": "2026-09-25",
+            "holiday_name": "中秋節", "is_closed": True, "closed": True, "api_endpoint": hol_ep_tpex,
+        }}},
+    ]
+    hol_store.write_records(hol_rows, ingest_run_id="rh1")
+    assert len(hol_store.records("2026-02-11")) == 2
+    s_hol = dbs.valid_keyed_survivorship_summary(hol_store.read_manifest("2026-09-25"), base_dir=hol_store.base)
+    assert set(s_hol["closed_days"]["2026-09-25"]) == {"TWSE", "TPEx"}
+
+    # 3. tw_market_status_capture: status_known and no_data observations summary
+    st_store = dbs.KeyedDatasetStore(tmp_path, dbs.KEYED_DATASETS["tw_market_status_capture"])
+    sha = "a" * 64
+    st_row = {
+        "source_id": "st1", "connector_id": "collector-tw-twse-price-history", "dataset": "tw_market_status_capture",
+        "metadata": {
+            "dataset": "tw_market_status_capture", "available_time": "2026-11-15T09:00:00Z",
+            "content_hash": f"sha256:{sha}",
+            "collector": {"source_id": "collector-tw-twse-price-history", "bundle_sha256": "b" * 64, "bundle_status": "complete"},
+            "normalized_row": {
+                "schema_version": "tw_market_status_capture.v1", "dataset": "tw_market_status_capture",
+                "trade_date": "2026-11-10", "date": "2026-11-10", "venue": "TWSE", "exchange": "TWSE",
+                "upstream_endpoint": "MI_INDEX", "response_sha256": sha,
+                "status_known": True, "no_data": False, "row_count": 10, "non_traded": ["2314"],
+            },
+        },
+    }
+    st_store.write_records([st_row], ingest_run_id="rst1")
+    s_st = dbs.valid_keyed_survivorship_summary(st_store.read_manifest("2026-11-10"), base_dir=st_store.base)
+    assert len(s_st["observations"]) == 1
+    assert s_st["observations"][0]["status_known"] is True and s_st["observations"][0]["non_traded"] == ["2314"]
+
+
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210: one rule for retained copies in every merge.
+def test_old_and_new_collector_copies_merge_to_the_publication_time(tmp_path):
+    from scripts.test_restamp_daily_bars_available_time import collector_line, dbs_record, stored, utc
+
+    day = "2025-01-02"
+    store = DailyBarsStore(tmp_path)
+    old = collector_line("2330", day, 100.0)  # run file written before: available_time is the capture
+    new = collector_line("2330", day, 100.0, new_format=True)
+    for copies in ([old, new], [new, old], [old]):
+        rows, rejected, _ = store.extract_rows(map(dbs_record, copies), ingest_run_id="r", default_market="TW")
+        assert not rejected
+        assert [r["available_time"] for r in rows] == [utc(f"{day}T06:30:00Z")]
+    store.write_records([dbs_record(new)], ingest_run_id="r1", default_market="TW")
+    assert store.write_records([dbs_record(old)], ingest_run_id="r2", default_market="TW")["days_written"] == []
+    assert stored(store, day)["2330.TWSE"]["available_time"] == utc(f"{day}T06:30:00Z")
+    assert store.counters["capture_time_without_publication"] == 0
+
+
+@pytest.mark.parametrize("publication", [None, "2025-01-02", "2025-01-03T06:30:00Z", "2025-01-02T05:29:59Z",
+                                         "2026-11-12T06:30:00Z", "not-a-time"])
+def test_collector_copy_without_a_valid_publication_time_is_counted_and_left(tmp_path, publication):
+    from scripts.test_restamp_daily_bars_available_time import CAPTURE, collector_line, dbs_record, utc
+
+    store = DailyBarsStore(tmp_path)
+    line = collector_line("2330", "2025-01-02", 100.0, publication=publication)
+    rows, _, _ = store.extract_rows([dbs_record(line)], ingest_run_id="r", default_market="TW")
+    assert rows[0]["available_time"] == utc(CAPTURE)
+    assert store.counters["capture_time_without_publication"] == 1
+
+
+def test_rows_of_other_sources_keep_their_available_time(tmp_path):
+    from scripts.test_restamp_daily_bars_available_time import CAPTURE, collector_line, dbs_record, utc
+
+    store = DailyBarsStore(tmp_path)
+    line = collector_line("2330", "2025-01-02", 100.0)
+    line["metadata"]["collector"]["source_id"] = "collector-other"
+    rows, _, _ = store.extract_rows([dbs_record(line)], ingest_run_id="r", default_market="TW")
+    assert rows[0]["available_time"] == utc(CAPTURE)
+    assert store.counters["capture_time_without_publication"] == 0

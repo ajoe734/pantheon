@@ -3842,6 +3842,105 @@ def test_selection_continuation_negatives_keep_finished_cadence(overrides: dict[
     ) == []
 
 
+def test_resolved_partial_pull_selected_before_86400s_cadence(tmp_path: Path) -> None:
+    from services.source_ingestion.tests.test_collector_partial_bundle_resolution import (
+        T86,
+        _build_market,
+        _write_recorded_closures,
+    )
+
+    def _daily_actual_from_pull(result: Any) -> dict[str, Any]:
+        actual = _collector_actual(
+            connector_id=T86,
+            definition_id=T86,
+            is_due=False,
+        )
+        item = actual["connectors"][0]
+        item["schedule"]["interval_seconds"] = 86400
+        item["fetch_state"] = {
+            "last_error": None,
+            "collector_outcome": {
+                "observed": dict(result.observed),
+                "complete": result.complete,
+            },
+        }
+        item["freshness"]["status"] = "stale"
+        item["freshness"]["latest_run"] = {"status": "completed"}
+        item["freshness"]["last_success_at"] = "2026-12-02T06:38:09Z"
+        item["freshness"]["last_failure_at"] = "2026-12-02T06:20:00Z"
+        return actual
+
+    # Case 1: resolved empty partial + capped prefix -> continuation_pending True -> selected before 86400 s cadence.
+    capped_root = tmp_path / "capped"
+    capped_specs = [
+        ("backfill-2026-07-10", "2026-07-10", {
+            "finished": "2026-11-11T09:33:18Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+        }),
+        ("backfill-2026-07-13", "2026-07-13", {
+            "finished": "2026-11-11T09:40:00Z", "status": "complete", "rows": 4,
+        }),
+    ]
+    capped_adapter = _build_market(
+        capped_root, T86, "tw_institutional_flow", capped_specs, cadence=86400, max_records=2
+    )
+    _write_recorded_closures(capped_root / "store", ["2026-07-10"])
+    capped_result = capped_adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+    assert not capped_result.complete and len(capped_result.records) == 2
+
+    capped_actual = _daily_actual_from_pull(capped_result)
+    capped_item = capped_actual["connectors"][0]
+    assert controller_worker._collector_continuation_pending(capped_item, capped_item["freshness"]) is True
+    assert controller_worker.select_collector_pull_connectors(
+        capped_actual, _collector_reconcile(T86)
+    ) == [T86]
+
+    # Case 2: unresolved partial in the window -> no continuation -> waits for 86400 s cadence.
+    unresolved_root = tmp_path / "unresolved"
+    unresolved_specs = [
+        ("backfill-2026-07-10", "2026-07-10", {
+            "finished": "2026-11-11T09:33:18Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+        }),
+        ("backfill-2026-07-13", "2026-07-13", {
+            "finished": "2026-11-11T09:40:00Z", "status": "complete", "rows": 2,
+        }),
+        ("backfill-2026-07-14", "2026-07-14", {
+            "finished": "2026-11-11T09:50:00Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+        }),
+        ("backfill-2026-07-15", "2026-07-15", {
+            "finished": "2026-11-11T10:00:00Z", "status": "complete", "rows": 2,
+        }),
+    ]
+    unresolved_adapter = _build_market(
+        unresolved_root, T86, "tw_institutional_flow", unresolved_specs, cadence=86400, max_records=10
+    )
+    _write_recorded_closures(unresolved_root / "store", ["2026-07-10"])
+    unresolved_result = unresolved_adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+    assert not unresolved_result.complete and len(unresolved_result.records) == 2
+
+    unresolved_actual = _daily_actual_from_pull(unresolved_result)
+    unresolved_item = unresolved_actual["connectors"][0]
+    assert controller_worker._collector_continuation_pending(unresolved_item, unresolved_item["freshness"]) is False
+    assert controller_worker.select_collector_pull_connectors(
+        unresolved_actual, _collector_reconcile(T86)
+    ) == []
+
+    # Case 3: pull finishes complete -> no continuation -> waits for 86400 s cadence.
+    done_root = tmp_path / "done"
+    done_adapter = _build_market(
+        done_root, T86, "tw_institutional_flow", capped_specs, cadence=86400, max_records=10
+    )
+    _write_recorded_closures(done_root / "store", ["2026-07-10"])
+    done_result = done_adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+    assert done_result.complete and len(done_result.records) == 4
+
+    done_actual = _daily_actual_from_pull(done_result)
+    done_item = done_actual["connectors"][0]
+    assert controller_worker._collector_continuation_pending(done_item, done_item["freshness"]) is False
+    assert controller_worker.select_collector_pull_connectors(
+        done_actual, _collector_reconcile(T86)
+    ) == []
+
+
 def test_host_not_offered_is_excluded_even_if_due_or_continuing():
     actual = _continuing(_collector_actual(is_due=True))
     actual["connectors"][0]["collector_offering"] = {"offered": False, "reason": "missing_credential"}
@@ -4666,3 +4765,455 @@ def test_regular_due_price_keeps_priority_after_previous_session_completed():
                            newest_session_pending=False, last_success_at='2026-11-29T10:00:00Z')
     h = _rc2_collector_item(holiday, last_success_at='2026-11-28T00:00:00Z')
     assert limit_collector_pull_batch({'connectors': [p, h]}, [price, holiday], limit=1) == [price]
+
+
+def test_active_universe_schedule_binds_pending_cash_symbols_through_runtime_and_reconciles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204: active-universe/schedule -> run-scheduled -> reconcile."""
+    from dataclasses import replace as dc_replace
+    from fastapi.testclient import TestClient
+    from services.source_ingestion import runtime as rt_mod
+    from services.source_ingestion.active_universe import DEFAULT_SOURCE_UPDATE_RULES
+    from services.source_ingestion.main import create_app
+    from services.source_ingestion.connectors.taiwan_official import TaiwanOfficialMarketDatasetAdapter
+    from services.source_ingestion.tests.test_taiwan_official_connectors import _two_venue_cash_request
+    from services.source_ingestion.tests.test_tw_close_reconcile import (
+        DAILY_QUOTES_URL,
+        MI_INDEX_URL,
+        _collector_records,
+        _row,
+    )
+
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,2317.TWSE,0050.TWSE")
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+    token = "test-controller-token-pending-cash-0123456789"
+    monkeypatch.setenv("SOURCE_INGEST_CONTROLLER_TOKEN", token)
+
+    def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("live provider fetch must not be called in offline binding test")
+
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_payload", forbidden_fetch)
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_price_history_records", forbidden_fetch)
+
+    data_dir = tmp_path / "runtime-cash-binding"
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(data_dir))
+    runtime = rt_mod.SourceIngestionRuntime(data_dir=data_dir)
+    runtime.snapshot_universe.stop_background_sweeps()
+    client = TestClient(create_app(runtime))
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Configure official market connector with supplied offline two-venue cash payloads (>100 TPEx rows).
+    desired = ("4563.TPEX", "6488.TPEX", "8069.TPEX")
+    active_paper = ("2330.TWSE", "2317.TWSE", "0050.TWSE")
+    cash_req = _two_venue_cash_request(
+        ("TWSE", "TPEx"),
+        tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"),
+        max_records=100,
+    )
+    from services.source_ingestion.api_models import ConfigureConnectorRequest
+
+    adapter = TaiwanOfficialMarketDatasetAdapter(max_records=100)
+    conn_dict = adapter.connector().to_dict()
+    conn_dict.pop("schema_version", None)
+    fetch_cfg = {
+        "mode": "provider_owned_adapter",
+        "adapter": "TaiwanOfficialMarketDatasetAdapter",
+        "adapter_config": {"max_records": 100},
+        "request": cash_req,
+        "max_records": 100,
+    }
+    runtime._configure_connector(ConfigureConnectorRequest(connector=conn_dict, fetch=fetch_cfg))
+    runtime.schedule_config_store.upsert_schedule(
+        "tw-twse-tpex-official-market",
+        interval_seconds=86400,
+        enabled=True,
+    )
+
+    # Seed provisional collector closes for both active Paper and monitored TPEx symbols.
+    for sym in (*active_paper, *desired):
+        venue = sym.rsplit(".", 1)[1]
+        provisional = _collector_records(
+            tmp_path,
+            [
+                {
+                    **_row("2026-06-23", 999.0, url=MI_INDEX_URL if venue == "TWSE" else DAILY_QUOTES_URL),
+                    "symbol": sym.rsplit(".", 1)[0],
+                    "exchange": venue,
+                }
+            ],
+            source_id=f"collector-tw-{'twse' if venue == 'TWSE' else 'tpex'}-price-history",
+        )
+        runtime.latest_market_snapshot_store.append_normalized_records(
+            provisional, ingest_run_id=f"collector-{sym}", observed_at="2026-06-23T07:00:00Z"
+        )
+
+    # Enqueue exact same-session pending monitored TPEx symbols through existing active-universe/schedule.
+    rule = next(
+        r
+        for r in DEFAULT_SOURCE_UPDATE_RULES
+        if r.connector_id == "tw-twse-tpex-official-market" and r.dataset == "tw_price_daily"
+    )
+    rule = dc_replace(rule, max_symbols_per_run=100)
+    enq_resp = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={
+            "members": [
+                {
+                    "symbol": sym,
+                    "tier": "core_universe",
+                    "market": "TW",
+                    "reason": "collector_close_pending_official",
+                    "metadata": {"mode": "paper", "status": "active"},
+                }
+                for sym in desired
+            ],
+            "rules": [rule.to_dict()],
+            "run_date": "2026-06-23",
+            "default_max_symbols_per_job": 100,
+            "enqueue": True,
+        },
+        headers=headers,
+    )
+    assert enq_resp.status_code == 200, enq_resp.text
+    enq_body = enq_resp.json()
+    assert len(enq_body["enqueued"]) == 1
+    assert enq_body["enqueued"][0]["job_parameters"]["symbols"] == list(desired)
+
+    # Run one scheduled bounded tick exclusively for tw-twse-tpex-official-market.
+    run_resp = client.post(
+        "/api/source-ingest/run-scheduled",
+        json={
+            "max_concurrency": 1,
+            "force_connector_ids": ["tw-twse-tpex-official-market"],
+            "exclusive_connector_ids": ["tw-twse-tpex-official-market"],
+        },
+        headers=headers,
+    )
+    assert run_resp.status_code == 200, run_resp.text
+    run_body = run_resp.json()
+    assert len(run_body["ran"]) == 1
+    assert run_body["failed"] == []
+    readback_resp = client.get(
+        "/api/source-ingest/controller/readback?connector_id=tw-twse-tpex-official-market&dataset=tw_price_daily"
+    )
+    assert readback_resp.status_code == 200, readback_resp.text
+    readback_body = readback_resp.json()
+    assert readback_body["frontier_backlog"] == 0
+    conn_rb = next(c for c in readback_body["connectors"] if c["connector_id"] == "tw-twse-tpex-official-market")
+    assert conn_rb["latest_source_record"]["metadata"]["venue"] == "TWSE"
+    assert conn_rb["latest_source_record"]["metadata"].get("calendar_evidence")
+
+    # Verify all 3 monitored TPEx symbols reconciled (official wins) and active Paper history preserved.
+    for sym in desired:
+        snap = runtime.latest_market_snapshot_store.get(sym)
+        assert snap is not None
+        assert snap.closes[-1] == 118.5
+        assert not snap.lineage.get("collector_close")
+        comp = snap.to_public_dict()["close_reconciliation"]
+        assert comp["compared"] == 1 and comp["agreed"] == 0 and comp["mismatched"] == 1
+        assert comp["mismatches"][0]["kept"] == "official"
+        assert comp["mismatches"][0]["reason_code"] == "collector_close_mismatch"
+    for sym in active_paper:
+        snap = runtime.latest_market_snapshot_store.get(sym)
+        assert snap is not None
+        assert snap.closes[-1] == 11.23
+        assert len(snap.closes) == 32
+        assert not snap.lineage.get("collector_close")
+
+
+def test_official_cover_friday_accepted_monday_morning():
+    # TW-OFFICIAL-READBACK-PUBLISHED-SESSION-COVER-20261207: Friday close is still the latest session.
+    from services.source_ingestion.tests import test_tw_close_reconcile as tcr
+
+    actual, tcw = tcr._official_stale_with_covers()
+    cs = actual["controller_state"]
+    actual["captured_at"] = "2026-11-30T00:30:00Z"
+    controller_worker._validate_terminal_readback(
+        reconcile=tcw._collector_reconcile(tcr.TWSE, tcr.TPEX, tcr.OFFICIAL), schedule=tcw._schedule(), actual=actual,
+        expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
+        expected_deployment=cs["deployment"], collector_connector_ids=(tcr.TWSE, tcr.TPEX),
+        now=datetime(2026, 11, 30, 0, 30, tzinfo=timezone.utc))
+
+
+def _finmind_monthly_readback(available_time: str, now: datetime) -> dict[str, Any]:
+    actual = _actual_readback()
+    actual["captured_at"] = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    item = actual["connectors"][0]
+    cid = "tw-finmind-monthly-revenue"
+    item["connector_id"] = cid
+    item["connector"]["connector_id"] = cid
+    item["schedule"]["connector_id"] = cid
+    item["desired_state"]["dataset"] = "tw_monthly_revenue"
+    item["source_health"]["source_id"] = cid
+    rec = item["latest_source_record"]
+    rec["connector_id"] = cid
+    rec["provenance"]["available_time"] = available_time
+    rec["provenance"]["dataset"] = "tw_monthly_revenue"
+    return actual
+
+
+@pytest.mark.parametrize(
+    ("available_time", "stale"),
+    [
+        ("2026-12-10T10:00:00Z", False),  # early-published Nov revenue (newest closed month)
+        ("2026-11-10T10:00:00Z", False),  # required Oct revenue
+        ("2027-01-10T10:00:00Z", True),  # Dec revenue: month not closed yet
+        ("2026-12-09T10:00:00Z", True),  # non-statutory future stamp
+        ("2026-10-10T10:00:00Z", True),  # required period missing
+    ],
+)
+def test_terminal_readback_finmind_monthly_revenue_publication_window(available_time: str, stale: bool) -> None:
+    now = datetime(2026, 12, 7, 10, 50, tzinfo=timezone.utc)
+    actual = _finmind_monthly_readback(available_time, now)
+    reconcile = _reconcile()
+    action = reconcile["results"][0]["actions"][0]
+    action.update(connector_id="tw-finmind-monthly-revenue", dataset="tw_monthly_revenue")
+    kwargs = dict(reconcile=reconcile, schedule=_schedule(), actual=actual, now=now)
+    try:
+        _validate_terminal_readback(**kwargs)
+        tokens = ""
+    except ControllerTickError as exc:
+        tokens = str(exc)
+    assert ("tw-finmind-monthly-revenue:source_data_stale" in tokens) is stale
+    if not stale:
+        assert tokens == ""  # fully accepted, not vacuously passing on another refusal
+
+
+@pytest.mark.parametrize(
+    "now,expected",
+    [
+        ("2027-01-01T02:00:00Z", "2026-12-31"),  # 01-01 closed
+        ("2027-01-04T02:00:00Z", "2026-12-31"),  # Monday 10:00 Taipei, before the 13:30 close
+        ("2027-01-04T05:30:00Z", "2027-01-04"),  # first 2027 session is a session
+        ("2027-02-10T02:00:00Z", "2027-02-01"),  # 02-02..02-10 closed
+        ("2027-02-11T02:00:00Z", "2027-02-01"),
+        ("2027-02-11T05:30:00Z", "2027-02-11"),
+    ],
+)
+def test_latest_eligible_session_2027_governed_closures(now: str, expected: str) -> None:
+    from services.source_ingestion.controller_worker import _latest_eligible_session
+
+    parsed = datetime.fromisoformat(now.replace("Z", "+00:00"))
+    assert _latest_eligible_session("tw-taifex-futures-options-chip", parsed).isoformat() == expected
+
+
+# --- SOURCE-INGEST-STEADY-PULL-VENUE-ALTERNATION-20261211 ---
+
+
+@pytest.mark.parametrize(
+    ("tpex_last_success_at", "tpex_already_continuing", "expected_twse_first_tick"),
+    [
+        ("2026-12-11T06:38:00Z", True, 2),
+        ("2026-12-11T06:40:00Z", True, 1),
+        ("2026-12-11T06:38:00Z", False, 2),
+    ],
+)
+def test_steady_pull_alternates_twse_and_tpex_20261211_restart_shape(
+    tpex_last_success_at: str,
+    tpex_already_continuing: bool,
+    expected_twse_first_tick: int,
+) -> None:
+    """Replay 2026-12-11 post-restart shape: TPEx continuing for 54 pulls and TWSE due."""
+    tpex_id = "collector-tw-tpex-price-history"
+    twse_id = "collector-tw-twse-price-history"
+    holidays_id = "collector-tw-trading-holidays"
+    suspension_id = "collector-tw-trading-suspension"
+
+    remaining = {tpex_id: 54, twse_id: 6}
+    connectors = {
+        tpex_id: _rc2_collector_item(
+            tpex_id,
+            is_due=not tpex_already_continuing,
+            last_success_at=tpex_last_success_at,
+            continuation_pending=tpex_already_continuing,
+            newest_session_pending=True if tpex_already_continuing else False,
+        ),
+        twse_id: _rc2_collector_item(
+            twse_id,
+            is_due=True,
+            last_success_at="2026-12-11T06:39:32Z",
+            continuation_pending=False,
+            newest_session_pending=False,
+        ),
+        holidays_id: _rc2_collector_item(
+            holidays_id,
+            is_due=True,
+            last_success_at="2026-12-10T12:00:00Z",
+        ),
+        suspension_id: _rc2_collector_item(
+            suspension_id,
+            is_due=True,
+            last_success_at="2026-12-10T12:05:00Z",
+        ),
+    }
+    reconcile = _collector_reconcile(tpex_id, twse_id, holidays_id, suspension_id)
+    now = datetime(2026, 12, 11, 7, 2, 59, tzinfo=timezone.utc)
+    order: list[str] = []
+
+    for _ in range(62):
+        actual = _collector_actual(connector_id=tpex_id, definition_id=tpex_id)
+        actual["connectors"] = [connectors[cid] for cid in (tpex_id, twse_id, holidays_id, suspension_id)]
+        selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+        batch = controller_worker.limit_collector_pull_batch(
+            actual, selected, limit=controller_worker.STEADY_PULLS_PER_REQUEST
+        )
+        assert len(batch) == 1
+        picked = batch[0]
+        order.append(picked)
+
+        now += timedelta(seconds=25)
+        now_iso = now.isoformat().replace("+00:00", "Z")
+        item = connectors[picked]
+        item["freshness"]["last_success_at"] = now_iso
+        item["freshness"]["is_due"] = False
+        item["source_health"]["last_success_at"] = now_iso
+        if picked in remaining:
+            remaining[picked] -= 1
+            still_pending = remaining[picked] > 0
+            obs = item["fetch_state"]["collector_outcome"]["observed"]
+            obs["continuation_pending"] = still_pending
+            obs["newest_session_pending"] = still_pending
+
+    twse_ticks = [idx + 1 for idx, cid in enumerate(order) if cid == twse_id]
+    assert twse_ticks[0] == expected_twse_first_tick
+    assert twse_ticks[0] <= 2
+
+    # While both venues are draining their newest session, ticks strictly alternate.
+    overlap_end = twse_ticks[-1]
+    overlap = order[:overlap_end]
+    assert set(overlap) == {tpex_id, twse_id}
+    assert all(overlap[i] != overlap[i - 1] for i in range(1, len(overlap)))
+
+    # After TWSE finishes, TPEx finishes its remaining pulls ahead of non-price connectors.
+    assert order[overlap_end:60] == [tpex_id] * (60 - overlap_end)
+    assert order[60:] == [holidays_id, suspension_id]
+
+
+def test_steady_pull_due_venue_preempts_continuing_venue_on_next_tick() -> None:
+    """A due venue whose newest session has not started runs no later than the next tick."""
+    tpex_id = "collector-tw-tpex-price-history"
+    twse_id = "collector-tw-twse-price-history"
+    holidays_id = "collector-tw-trading-holidays"
+
+    tpex = _rc2_collector_item(
+        tpex_id,
+        is_due=False,
+        last_success_at="2026-12-11T07:10:00Z",
+        continuation_pending=True,
+        newest_session_pending=True,
+    )
+    twse = _rc2_collector_item(
+        twse_id,
+        is_due=True,
+        last_success_at="2026-12-11T06:59:32Z",
+        continuation_pending=False,
+        newest_session_pending=False,
+    )
+    holidays = _rc2_collector_item(
+        holidays_id,
+        is_due=True,
+        last_success_at="2026-12-10T06:00:00Z",
+    )
+    actual = _collector_actual(connector_id=tpex_id, definition_id=tpex_id)
+    actual["connectors"] = [tpex, twse, holidays]
+    reconcile = _collector_reconcile(tpex_id, twse_id, holidays_id)
+
+    # Tick 1: TWSE became due while TPEx was continuing; TWSE runs immediately.
+    selected_1 = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected_1, limit=1) == [twse_id]
+
+    # Tick 2: TWSE starts continuing; TPEx now has the older last_attempt and takes the next tick.
+    twse["freshness"]["is_due"] = False
+    twse["freshness"]["last_success_at"] = "2026-12-11T07:10:25Z"
+    twse["fetch_state"]["collector_outcome"]["observed"].update(
+        {"continuation_pending": True, "newest_session_pending": True}
+    )
+    selected_2 = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected_2, limit=1) == [tpex_id]
+
+    # Tick 3: TPEx advances; TWSE takes the next tick.
+    tpex["freshness"]["last_success_at"] = "2026-12-11T07:10:50Z"
+    selected_3 = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected_3, limit=1) == [twse_id]
+
+    # If TWSE finishes (no_new_data / complete), single continuing TPEx still runs ahead of due holidays.
+    twse["freshness"]["last_success_at"] = "2026-12-11T07:11:15Z"
+    twse["fetch_state"]["collector_outcome"]["observed"].update(
+        {"continuation_pending": False, "newest_session_pending": False}
+    )
+    selected_4 = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert selected_4 == [tpex_id, holidays_id]
+    assert controller_worker.limit_collector_pull_batch(actual, selected_4, limit=1) == [tpex_id]
+
+
+def test_steady_pull_single_continuing_venue_failure_rotation_and_history_backlog_unchanged() -> None:
+    """Acceptance 3: single continuing venue, failing rotation, and history backlog stay unchanged."""
+    tpex_id = "collector-tw-tpex-price-history"
+    twse_id = "collector-tw-twse-price-history"
+    holidays_id = "collector-tw-trading-holidays"
+    suspension_id = "collector-tw-trading-suspension"
+    reconcile = _collector_reconcile(tpex_id, twse_id, holidays_id, suspension_id)
+
+    # 1. Single continuing newest-session venue still runs ahead of due non-price connectors.
+    tpex_only = _rc2_collector_item(
+        tpex_id,
+        is_due=False,
+        last_success_at="2026-12-11T07:15:00Z",
+        continuation_pending=True,
+        newest_session_pending=True,
+    )
+    twse_idle = _rc2_collector_item(
+        twse_id,
+        is_due=False,
+        last_success_at="2026-12-11T07:14:00Z",
+        continuation_pending=False,
+        newest_session_pending=False,
+    )
+    holidays = _rc2_collector_item(holidays_id, is_due=True, last_success_at="2026-12-10T12:00:00Z")
+    suspension = _rc2_collector_item(suspension_id, is_due=True, last_success_at="2026-12-10T12:05:00Z")
+    actual = _collector_actual(connector_id=tpex_id, definition_id=tpex_id)
+    actual["connectors"] = [tpex_only, twse_idle, holidays, suspension]
+    selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [tpex_id]
+
+    # 2. A venue draining history backlog (newest_session_pending=False) does not displace a continuing newest close.
+    twse_history = _rc2_collector_item(
+        twse_id,
+        is_due=True,
+        last_success_at="2026-12-11T06:00:00Z",
+        continuation_pending=True,
+        newest_session_pending=False,
+    )
+    actual["connectors"] = [tpex_only, twse_history, holidays, suspension]
+    selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [tpex_id]
+
+    # 3. A failing price venue does not enter newest_pending and rotates behind older due non-price connectors.
+    twse_failing = _rc2_collector_item(
+        twse_id,
+        is_due=True,
+        last_success_at="2026-12-11T06:39:32Z",
+        last_failure_at="2026-12-11T07:16:00Z",
+        last_error="collector fetch timed out",
+        consecutive_failures=1,
+        run_status="failed",
+        continuation_pending=True,
+        newest_session_pending=True,
+    )
+    actual["connectors"] = [tpex_only, twse_failing, holidays, suspension]
+    selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [tpex_id]
+
+    # Once TPEx finishes, failing TWSE yields to older due holidays and suspension.
+    tpex_done = _rc2_collector_item(
+        tpex_id,
+        is_due=False,
+        last_success_at="2026-12-11T07:17:00Z",
+        continuation_pending=False,
+        newest_session_pending=False,
+    )
+    actual["connectors"] = [tpex_done, twse_failing, holidays, suspension]
+    selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [holidays_id]

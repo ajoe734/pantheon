@@ -1866,5 +1866,6 @@ def test_provisioned_paper_persona_readback_retains_expression_policy_and_future
         "max_single_name_weight": 0.2,
         "min_cash_reserve_pct": 0.1,
         "allowed_asset_classes": ["equity", "future"],
+        "drawdown_actions": {"warn": 0.04, "risk_off": 0.08},
     }
 

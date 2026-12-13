@@ -691,3 +691,105 @@ def test_twse_emergency_closure_20261023_keeps_oct22_close_fresh_until_oct27_ses
 
     # TWSE proof is never relabelled as TPEx proof.
     assert governed_taiwan_calendar_evidence(venue="TPEx", trade_date="2026-10-22") is None
+
+
+def _twse_2027_replay(trade_date: str, now: str, receipt: str, *, evidence_override: Any = None):
+    from services.execution.market_snapshot_admission import evaluate_taiwan_market_freshness
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    evidence = evidence_override or governed_taiwan_calendar_evidence(venue="TWSE", trade_date=trade_date)
+    assert evidence is not None
+    return evaluate_taiwan_market_freshness(
+        event_time_dt=datetime.fromisoformat(f"{trade_date}T05:30:00+00:00"),
+        now_dt=datetime.fromisoformat(now),
+        refresh_receipt_dt=datetime.fromisoformat(receipt),
+        lineage={"connector_ids": ["tw-twse-tpex-official-market"]},
+        max_refresh_age_seconds=4 * 86400,
+        calendar_evidence=evidence,
+    )
+
+
+def test_twse_2027_pins_match_writer_and_2026_versions_unchanged() -> None:
+    from services.execution.market_snapshot_admission import TW_GOVERNED_CALENDAR_PINS
+    from services.source_ingestion.connectors import taiwan_official as tw
+
+    assert TW_GOVERNED_CALENDAR_PINS[tw.TWSE_2027_SCHEDULE_CALENDAR_VERSION] == tw.TWSE_2027_SCHEDULE_CALENDAR_SHA256
+    assert (
+        TW_GOVERNED_CALENDAR_PINS[tw.TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_VERSION]
+        == tw.TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_SHA256
+    )
+    assert TW_GOVERNED_CALENDAR_PINS["twse-2026-lny-v1"] == tw.TWSE_2026_LNY_CALENDAR_SHA256
+    assert TW_GOVERNED_CALENDAR_PINS["twse-2026-schedule-v1"] == tw.TWSE_2026_SCHEDULE_CALENDAR_SHA256
+    # Dates outside the year-boundary window keep their 2026 evidence.
+    assert tw.governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-12-24")["version"] == "twse-2026-schedule-v1"
+    assert tw.governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-02-11")["version"] == "twse-2026-lny-v1"
+
+
+def test_twse_year_boundary_bar_is_admitted_through_2027_open_then_stale() -> None:
+    receipt = "2027-01-04T00:30:00+00:00"
+    assert _twse_2027_replay("2026-12-31", "2027-01-01T05:31:00+00:00", "2026-12-31T08:00:00+00:00") == (True, None, None)
+    assert _twse_2027_replay("2026-12-31", "2027-01-04T01:00:00+00:00", receipt) == (True, None, None)
+    ok, reason, _ = _twse_2027_replay("2026-12-31", "2027-01-04T05:31:00+00:00", receipt)
+    assert ok is False
+    assert reason == "market_input_stale"
+
+
+def test_twse_year_boundary_replay_fails_on_base_calendar() -> None:
+    import json as _json
+    from services.source_ingestion.connectors import taiwan_official as tw
+
+    base = {
+        **_json.loads(_json.dumps(tw._TWSE_2026_SCHEDULE_CALENDAR_PAYLOAD)),
+        "fetched_at": tw.TWSE_2026_SCHEDULE_CALENDAR_FETCHED_AT,
+        "checksum": tw.TWSE_2026_SCHEDULE_CALENDAR_SHA256,
+    }
+    ok, reason, _ = _twse_2027_replay(
+        "2026-12-31", "2027-01-04T01:00:00+00:00", "2027-01-04T00:30:00+00:00", evidence_override=base
+    )
+    assert (ok, reason) == (False, "market_input_calendar_unverifiable")
+
+
+def test_twse_2027_lunar_new_year_gap_replay() -> None:
+    def receipt_before(now: str) -> str:
+        return (datetime.fromisoformat(now) - timedelta(hours=1)).isoformat()
+
+    for now in ("2027-02-02T05:31:00+00:00", "2027-02-10T05:31:00+00:00", "2027-02-11T02:00:00+00:00"):
+        assert _twse_2027_replay("2027-02-01", now, receipt_before(now)) == (True, None, None), now
+    stale_now = "2027-02-11T05:31:00+00:00"
+    ok, reason, _ = _twse_2027_replay("2027-02-01", stale_now, receipt_before(stale_now))
+    assert (ok, reason) == (False, "market_input_stale")
+
+
+def test_twse_2027_payload_derives_from_official_response() -> None:
+    import json as _json
+    from datetime import date
+    from pathlib import Path
+
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    path = Path(__file__).resolve().parents[2] / "docs/deployment/evidence/TW-GOVERNED-CALENDAR-2027-COVERAGE-20261210/evidence.json"
+    ev = _json.loads(path.read_text(encoding="utf-8"))
+    import hashlib
+
+    raw = _json.dumps(ev["official_response"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert hashlib.sha256(raw.encode()).hexdigest() == ev["official_response_canonical_sha256"]
+    closures = set()
+    for row in ev["official_response"]:
+        roc = row["Date"]
+        d = date(int(roc[:3]) + 1911, int(roc[3:5]), int(roc[5:7]))
+        if d.weekday() < 5 and not any(k in row["Name"] for k in ("開始交易日", "最後交易日")):
+            closures.add(d.isoformat())
+    assert len(closures) == 19
+    evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2027-06-09")
+    assert set(evidence["holidays"]) == closures
+    weekdays = [
+        d.isoformat()
+        for d in (date.fromordinal(n) for n in range(date(2027, 1, 1).toordinal(), date(2027, 12, 31).toordinal() + 1))
+        if d.weekday() < 5
+    ]
+    assert len(weekdays) == 261 and len(evidence["trading_days"]) == 242
+    assert set(evidence["trading_days"]) | set(evidence["holidays"]) == set(weekdays)
+    for d in ("2027-01-04", "2027-02-01", "2027-02-11"):
+        assert d in evidence["trading_days"]
+    for d in ("2027-02-02", "2027-02-03", "2027-12-31"):
+        assert d in evidence["holidays"]

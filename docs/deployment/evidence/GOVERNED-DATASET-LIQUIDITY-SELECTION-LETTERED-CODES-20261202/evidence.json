@@ -1,0 +1,455 @@
+{
+  "task_id": "GOVERNED-DATASET-LIQUIDITY-SELECTION-LETTERED-CODES-20261202",
+  "generation": 2,
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "prior_generation_1": {
+    "owner": "Codex2",
+    "reviewer": "Claude2",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8255",
+    "head_sha": "92f799b08a0bcd57c76c55293f3d0a6e2049b7f5",
+    "merge_commit_sha": "84b92d6550cd9f18ea9fa1130bdc2b5ee7a0dffa",
+    "source_base": "41a8cfb0e730ca8c4314888b09a90d5f3f074233"
+  },
+  "register_class": "RC2 discovery",
+  "status": "generation_2_source_validated; dev_research_integration_order_fixed; independent_exact_head_review_pending; hosted_acceptance_pending",
+  "recorded_at": "2026-12-02T12:34:03+00:00",
+  "source_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+  "behavior": {
+    "selection": "governed_market_dataset.select_market_symbols: boundary.liquidity descending, symbol ascending on ties; default n=60. dataset_for / resolve_governed_dataset default, scheduled evaluation, companions and distillation binding share this function.",
+    "explicit_symbols": "Explicit dataset lists retain their previous matching, bounds and companion behavior. Their selection metadata says explicit_symbols.",
+    "choice_evidence": "Dataset and compiled binding carry market_boundary.symbol_selection with rule, limit, boundary_symbol_count and selected_count. StrategySpec conversion carries symbols/scope/market_boundary before computing its checksum.",
+    "old_cards": "A whole-market binding resolves symbols=None at its pinned gmd- snapshot. A differing stored symbol set is recorded as replaced_binding_symbols on the resolved dataset. No stored draft rewrite or model call. Explicit non-whole-market bindings keep their symbols.",
+    "symbol_grammar": "[0-9]{4,6}[A-Z]? followed by TW/TWSE/TWO/TPEX; case-fold to uppercase; TWSE -> TW and TPEX -> TWO. 00631L and 00631 remain separate.",
+    "scope_extension": "The listed controller passes its binding through services/research/strategy_spec/conversion.py. That required pass-through and the existing compiled-card integration assertion in tests/test_hypothesis_card_gate_candidate.py are included to prove metadata survives compilation and checksum generation."
+  },
+  "validation": [
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py::test_every_boundary_consumer_uses_one_liquidity_selection services/research/tests/test_governed_market_dataset.py::test_shared_liquidity_selection_ties_and_small_boundary services/research/tests/test_hypothesis_card_gate_candidate.py services/research/tests/test_candidate_pool_parity.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/registry/test_candidate_pool.py",
+      "exit_code": 0,
+      "passed": 82,
+      "seconds": 111.46,
+      "context": "Owner resumption after Human/Ops registered the two omitted artifacts. Current dev c3a35d5754d01a8daecf9d5450a272d60af79765 imported without product-source conflicts; focused tests rerun in the verified checkout-scoped interpreter. Incoming Research lock changes are preserved from dev, not reinstalled or requalified by this batch."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/research/tests/test_alpha_template_schedule.py services/registry/test_candidate_pool.py services/research/alpha_replication/test_card_production_wiring.py services/source_ingestion/tests/test_distillation_controller.py",
+      "exit_code": 0,
+      "passed": 154,
+      "seconds": 273.57
+    },
+    {
+      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_hypothesis_card_gate_candidate.py services/research/tests/test_candidate_pool_parity.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/registry/test_portfolio_envelope.py services/research/strategy_spec/test_conversion.py services/research/strategy_spec/test_production_distillation.py",
+      "exit_code": 0,
+      "passed": 75,
+      "subtests_passed": 7,
+      "seconds": 90.86
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py::test_every_boundary_consumer_uses_one_liquidity_selection services/research/tests/test_governed_market_dataset.py::test_shared_liquidity_selection_ties_and_small_boundary services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "passed": 65,
+      "seconds": 77.14
+    },
+    {
+      "command": "timeout 1020 .venv-pantheon/bin/python3 -m services.research.tests.test_governed_market_dataset --measure-hosted-shape",
+      "exit_code": 0,
+      "result": {
+        "cleanup": "TemporaryDirectory removed after both bounded subprocesses",
+        "fixture": "synthetic; 1285 plain + 144 lettered codes; 500 weekday sessions; median TWD 5M..15B",
+        "measurements": [
+          {
+            "boundary_count": 1429,
+            "boundary_seconds": 2.7819012430263683,
+            "dataset_seconds": 1.6769794459687546,
+            "mode": "code_order",
+            "peak_mib": 181.91796875,
+            "ranking_seconds": 0.00038331745902542026,
+            "record_count": 30000,
+            "selection_bytes": 120,
+            "sessions": 500,
+            "symbols": [
+              "1000.TW",
+              "10000B.TWO",
+              "10001B.TWO",
+              "10002B.TWO",
+              "10003B.TWO",
+              "10004B.TWO",
+              "10005B.TWO",
+              "10006B.TWO",
+              "10007B.TWO",
+              "10008B.TWO",
+              "10009B.TWO",
+              "1001.TW",
+              "10010B.TWO",
+              "10011B.TWO",
+              "10012B.TWO",
+              "10013B.TWO",
+              "10014B.TWO",
+              "10015B.TWO",
+              "10016B.TWO",
+              "10017B.TWO",
+              "10018B.TWO",
+              "10019B.TWO",
+              "1002.TW",
+              "10020B.TWO",
+              "10021B.TWO",
+              "10022B.TWO",
+              "10023B.TWO",
+              "10024B.TWO",
+              "10025B.TWO",
+              "10026B.TWO",
+              "10027B.TWO",
+              "10028B.TWO",
+              "10029B.TWO",
+              "1003.TW",
+              "10030B.TWO",
+              "10031B.TWO",
+              "10032B.TWO",
+              "10033B.TWO",
+              "10034B.TWO",
+              "10035B.TWO",
+              "10036B.TWO",
+              "10037B.TWO",
+              "10038B.TWO",
+              "10039B.TWO",
+              "1004.TW",
+              "10040B.TWO",
+              "10041B.TWO",
+              "10042B.TWO",
+              "10043B.TWO",
+              "10044B.TWO",
+              "10045B.TWO",
+              "10046B.TWO",
+              "10047B.TWO",
+              "10048B.TWO",
+              "10049B.TWO",
+              "1005.TW",
+              "10050B.TWO",
+              "10051B.TWO",
+              "10052B.TWO",
+              "10053B.TWO"
+            ],
+            "total_seconds": 4.458880688995123
+          },
+          {
+            "boundary_count": 1429,
+            "boundary_seconds": 2.8609288680600002,
+            "dataset_seconds": 1.7154113029828295,
+            "mode": "liquidity",
+            "peak_mib": 181.7734375,
+            "ranking_seconds": 0.00038430725899524985,
+            "record_count": 30000,
+            "selection_bytes": 120,
+            "sessions": 500,
+            "symbols": [
+              "10037B.TWO",
+              "1004.TW",
+              "10077B.TWO",
+              "1008.TW",
+              "10117B.TWO",
+              "1012.TW",
+              "1029.TW",
+              "1032.TW",
+              "1076.TW",
+              "1079.TW",
+              "1120.TW",
+              "1123.TW",
+              "1164.TW",
+              "1167.TW",
+              "1208.TW",
+              "1211.TW",
+              "1255.TW",
+              "1299.TW",
+              "1302.TW",
+              "1343.TW",
+              "1346.TW",
+              "1387.TW",
+              "1390.TW",
+              "1431.TW",
+              "1434.TW",
+              "1478.TW",
+              "1481.TW",
+              "1522.TW",
+              "1525.TW",
+              "1566.TW",
+              "1569.TW",
+              "1610.TW",
+              "1613.TW",
+              "1657.TW",
+              "1701.TW",
+              "1704.TW",
+              "1745.TW",
+              "1748.TW",
+              "1789.TW",
+              "1792.TW",
+              "1833.TW",
+              "1836.TW",
+              "1880.TW",
+              "1883.TW",
+              "1924.TW",
+              "1927.TW",
+              "1968.TW",
+              "1971.TW",
+              "2012.TW",
+              "2015.TW",
+              "2059.TW",
+              "2103.TW",
+              "2106.TW",
+              "2147.TW",
+              "2150.TW",
+              "2191.TW",
+              "2194.TW",
+              "2235.TW",
+              "2238.TW",
+              "2282.TW"
+            ],
+            "total_seconds": 4.57634017104283
+          }
+        ]
+      }
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "generation": 2,
+      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "exit_code": 0,
+      "passed": 6,
+      "seconds": 180.17,
+      "context": "Post-fix focused card admission production integration suite on dev 69c00cf5eae7564b4875210ba7c7ae0daf7e10a2 verifying liquidity-ordered symbols ['2330.TW', '0050.TW'], real admission, survivorship_limited refusal, final health readback, route policy refusal, attested pass path, unmatched draft, grant refusal, and missing credential handling."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/research/tests/test_hypothesis_card_gate_candidate.py services/research/alpha_replication/test_card_production_wiring.py",
+      "exit_code": 0,
+      "passed": 56,
+      "seconds": 88.14,
+      "context": "Post-fix existing governed-selection, explicit-list, compiled-card binding, and old/new whole-market card wiring tests."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_controller.py",
+      "exit_code": 0,
+      "passed": 54,
+      "seconds": 26.35,
+      "context": "Post-fix distillation controller binding tests confirming shared governed liquidity selection."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "exit_code": 0,
+      "passed": 6,
+      "seconds": 198.04,
+      "context": "Post-merge focused card admission production integration suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827 (merge commit 611198f6bccbe85001137872c601fd878d5b60b1)."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/research/tests/test_hypothesis_card_gate_candidate.py services/research/alpha_replication/test_card_production_wiring.py",
+      "exit_code": 0,
+      "passed": 56,
+      "seconds": 103.67,
+      "context": "Post-merge governed selection, compiled-card binding, and whole-market card wiring suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_controller.py",
+      "exit_code": 0,
+      "passed": 54,
+      "seconds": 41.2,
+      "context": "Post-merge distillation controller binding suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_candidate_pool.py services/source_ingestion/tests/test_candidate_pool_market_feed.py",
+      "exit_code": 0,
+      "passed": 62,
+      "seconds": 20.71,
+      "context": "Post-merge candidate pool grammar and paper market feed tests on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "exit_code": 0,
+      "passed": 1,
+      "seconds": 6.67,
+      "context": "Isolated post-merge verification of the out-of-scope registry CPU-ratio test that flaked at 66.9% in PR #8266 CI run 46878746623 / job 143452130675."
+    }
+  ],
+  "test_coverage": {
+    "selection": "65-symbol real Parquet store whose code-order and liquidity top 60 differ, including ties. Direct/default/resolver/scheduler/controller and old/new pinned card bindings select the same 60. Two-symbol boundary exercises n greater than size and tie-breaking. Explicit list and companion regression assertions.",
+    "lettered_paths": "Synthetic lettered/plain aliases applied to 39 sessions of recorded official OHLCV: market_from_dataset -> _market -> real VectorbtBackend -> portfolio envelope -> CurrentArtifactStrategy -> PaperSignalProducer. Card protocol validates the universe then returns the correct survivorship_limited refusal on unattested fixture history; no admission success is claimed.",
+    "paper_feed": "Both run_files and daily_bars branches build a 1,429-symbol fixture with 144 lettered codes. Old numeric-only predicate would retain 1,285; current paper and research _market retain the identical 1,429, including distinct 00631/00631L.",
+    "compiled_binding": "Existing stored-text -> compilation -> Registry integration test checks selected symbols, pinned snapshot, selection rule and counts in the resulting compiled StrategySpec binding.",
+    "probe": "probe_selection is exercised on the pinned 65-symbol Parquet fixture; it validates all boundary codes and the default 60-symbol market."
+  },
+  "symbol_rejection_audit": {
+    "command": "rg -n 'isdigit|isdecimal|isnumeric|fullmatch|re\\.match|re\\.search|int\\(.*symbol|int\\(.*code|[0-9]\\{4|[0-9]\\{6' services/registry/candidate_pool.py services/registry/factor_rule.py services/registry/portfolio_envelope.py services/registry/strategy_artifact.py services/research/template_demand_search.py services/research/strategy_spec/conversion.py services/research/alpha_replication/card_production_wiring.py services/research/alpha_replication/admission.py services/research/alpha_replication/revalidation_worker.py services/research/replication/gate.py services/research/vectorbt/adapter/vectorbt_adapter.py services/execution/lean_runtime/paper_signal_producer.py services/source_ingestion/candidate_pool_market_feed.py services/execution/shioaji_adapter.py",
+    "files": [
+      "services/registry/candidate_pool.py",
+      "services/registry/factor_rule.py",
+      "services/registry/portfolio_envelope.py",
+      "services/registry/strategy_artifact.py",
+      "services/research/template_demand_search.py",
+      "services/research/strategy_spec/conversion.py",
+      "services/research/alpha_replication/card_production_wiring.py",
+      "services/research/alpha_replication/admission.py",
+      "services/research/alpha_replication/revalidation_worker.py",
+      "services/research/replication/gate.py",
+      "services/research/vectorbt/adapter/vectorbt_adapter.py",
+      "services/execution/lean_runtime/paper_signal_producer.py",
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/execution/shioaji_adapter.py"
+    ],
+    "result": "Only candidate_pool.canonical_symbol restricted symbol digits; fixed. Other matches validate dates, minute frequencies, Python entrypoints and calendar capture endpoint dates; no symbol filter. normalize_taiwan_symbol preserves the native code. Additional split-dot/code-prefix inspection found ETF tax classification and the explicit 0050 benchmark, neither drops lettered symbols. Paper feed calls the shared canonical_symbol in both readers and on feature keys.",
+    "additional_inspection": "rg -n canonical_symbol|whole_market_binding|symbols\\[:|isdigit|fullmatch across the screen, feed, controller and wiring; no remaining code-order default or independent liquidity sort on these paths."
+  },
+  "runtime_budget": {
+    "new_writers_tables_files_jobs_queues_caches": 0,
+    "cadence": "No new cadence. Existing distillation controller default 60 s; existing binding cache keyed by end day, at most 4 entries with oldest eviction and process-exit cleanup. Dataset/probe are read-only and on demand.",
+    "dataset_cap": "MAX_DATASET_SYMBOLS remains 60; 500-session fixture gives 30,000 records, measured fresh-process peak 181.77 MiB including boundary, below 256 MiB. No full-market record materialization in default research dataset.",
+    "metadata_bytes": {
+      "dataset_selection_object": 120,
+      "dataset_selection_field_increment": 140,
+      "compiled_binding_extra_fields_at_fixture_scale": 925,
+      "replaced_old_symbol_list": 791
+    },
+    "count_at_hosted_scale": "1,429 boundary symbols with 144 lettered codes per brief; benchmark matches those counts and 500 sessions. 60 selected symbols per dataset/binding, four existing cached bindings; compiled binding adds roughly 1 KiB to each existing Registry row, no additional row.",
+    "growth_per_day": "No new rows/files. Incremental compiled metadata = measured per-row bytes times new compiled cards/day. Using the existing storage manifest estimate of 300 strategy_spec writes/day as a conservative all-compiled scenario gives under 450,000 B/day at <=1,500 B extra per row. This is a shape estimate, not a new hosted measurement. Existing cache adds under 6 KiB at four entries; no daily accumulation.",
+    "registry_retention": "Existing registry.entries registration in docs/operations/storage-manifest.json applies. No verified whole-table cap/cleanup there (RC3 WP3.1); unchanged here. Metadata follows the existing row lifecycle; no side history is introduced.",
+    "fixture_cleanup": "Opt-in benchmark uses TemporaryDirectory and two subprocesses with individual 480 s deadlines, outer 1020 s bound. Temporary fixture was removed at terminal completion; no runtime writer or scheduling added."
+  },
+  "hosted_acceptance": {
+    "status": "pending_after_independent_review_merge_and_deploy",
+    "release": null,
+    "backend_sha": null,
+    "frontend_sha": null,
+    "container_start_times": null,
+    "probe_command": "PYTHONDONTWRITEBYTECODE=1 python -m services.research.governed_market_dataset /data/source-ingest/market_data_store",
+    "execution": "In a throwaway --rm --read-only --network none container of the exact deployed research image, mount the existing store volume at its configured path read-only. Do not mount candidate source over deployed code. Resolve image and mount identities from deployed container inspection, and record the hosted manifest release/SHAs plus research and distillation container StartedAt values.",
+    "required_results": [
+      "default records equal liquidity top 60",
+      "every boundary symbol passes canonical_symbol",
+      "_market builds the dataset-derived market without symbol error",
+      "read the first compiled StrategySpec after distillation switch and compare backtest_dataset.symbols plus market_boundary.symbol_selection to the same pinned boundary"
+    ],
+    "first_binding_read": "Read-only Registry query for the earliest compiled card created after distillation StartedAt; record id, created_at, pinned dataset_id, symbols and rule/counts. Do not trigger a model call or edit a stored draft to manufacture evidence."
+  },
+  "residual_findings": [
+    {
+      "finding": "Large daily screen replay cost remains the existing TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 obligation; this task only changes symbol selection and grammar.",
+      "disposition": "Keep with existing RC2 discovery owner; downstream replay task composes after this change."
+    },
+    {
+      "finding": "Survivorship evidence is still required; synthetic lettered fixture is correctly refused at card admission when coverage is unattested.",
+      "disposition": "Existing source-owned survivorship class; this task does not weaken the gate."
+    },
+    {
+      "finding": "Registry whole-table retention remains uncapped in the existing storage manifest.",
+      "disposition": "Existing RC3 WP3.1; no new writer and no retention-policy change in this task."
+    },
+    {
+      "finding": "PR #8266 Branch CI Gate Service suites (misc) (run 46878746623 / job 143452130675 on prior approved head bab192e9b48956778760e9ea1ede3bb7b7e6b683) failed only on out-of-scope services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families with AssertionError: Expected >= 70% CPU reduction for default first page, got 66.9% (legacy=413.35ms, bounded=136.64ms) (725 passed, 21 skipped). That test asserts a 3-iteration time.process_time() ratio on a shared CI runner and is disjoint from PR #8266's diff (test_card_admission_production_integration.py:342 and evidence.json); it passed locally in 6.67s on the merged head.",
+      "disposition": "Out-of-scope residual finding surfaced in handoff for coordinator attachment to the existing CI required-check timing/CPU-ratio flake class (docs/operations/problem-register.md, same class as CI-PERSONA-LIST-CPU-RATIO-20261128 / TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC); neither services/registry/test_strategy_summary_page_bounded.py nor docs/operations/problem-register.md is modified by this task."
+    }
+  ],
+  "review_admission": {
+    "status": "prior_artifact_contract_hold_resolved; ready_for_fresh_exact_head_handoff",
+    "resolution": "Governed show from the supervisor-provided command runtime confirms Human/Ops registered both exact paths on 2026-12-02 at 09:14Z and reopened the existing task to Codex2 with Claude2 unchanged. This records resolution of the historical contract rejection below, not independent review approval. PR #8255 remains the source delivery; hosted AC5 stays external_wait. Refresh the delivery binding at the pushed current head.",
+    "integration_note": "PR #8208 remains OPEN at 8bc87ee3a27be092921a302387d13816ef232f76 when inspected. Its distillation_controller.py changes are separately sequenced behind the Member Book functional milestone; the independent reviewer/integrator must inspect the shared-file composition when that delivery lands. No code from that open PR was imported here.",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8255",
+    "rejected_head": "ea7e23ba0f90f59e222d2f823557969308ad31a9",
+    "reason": "changed file services/research/strategy_spec/conversion.py is outside the task artifact contract for repository pantheon",
+    "required_artifact_contract_additions": [
+      "pantheon:services/research/strategy_spec/conversion.py",
+      "pantheon:services/research/tests/test_hypothesis_card_gate_candidate.py"
+    ],
+    "necessity": "Conversion must preserve symbols/scope/market_boundary before StrategySpec checksumming; the existing compiled-card integration test must stop assuming code order and must verify the persisted rule/counts/symbols. Both changes are required by acceptance, and the original artifact list omitted them.",
+    "required_actor": "Human/Ops",
+    "authority": "scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; only todo/blocked rows may be revised.",
+    "recovery": "Use the existing artifact-contract add command for both files while blocked, then reopen the existing task for Codex2 and re-handoff this PR at its current exact head to Claude2. No replacement task, forged actor, guard patch or fabricated approval."
+  },
+  "dev_research_integration_followup": {
+    "incident_id": "GOVERNED_8255_DEV_RESEARCH_INTEGRATION_ORDER_20261202",
+    "reopened_at": "2026-12-02T11:59:39Z",
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "dev_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+    "ci_red_reopen_refresh": {
+      "reopened_at": "2026-12-02T12:20:41Z",
+      "prior_approved_head": "bab192e9b48956778760e9ea1ede3bb7b7e6b683",
+      "prior_dev_base": "69c00cf5eae7564b4875210ba7c7ae0daf7e10a2",
+      "ci_run_id": 46878746623,
+      "failing_job_id": 143452130675,
+      "failing_job_name": "Service suites (misc)",
+      "failing_job_url": "https://github.com/ajoe734/pantheon/actions/runs/46878746623/job/143452130675",
+      "failing_test": "services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "failure_message": "AssertionError: Expected >= 70% CPU reduction for default first page, got 66.9% (legacy=413.35ms, bounded=136.64ms)",
+      "service_suites_misc_summary": "725 passed, 21 skipped, 1 failed",
+      "unrelated_to_pr_diff": true,
+      "local_repro_passed": true,
+      "local_repro_seconds": 6.67,
+      "refresh_merge_commit": "611198f6bccbe85001137872c601fd878d5b60b1",
+      "refreshed_dev_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+      "note": "Refreshed branch onto current origin/dev (26a2ba2f6126064272bc1f33b293d083ff33f827) with no force-push and re-validated scoped integration, governed selection, distillation, candidate pool, and market feed suites plus the out-of-scope registry timing test. Recorded the CI timing flake as a residual finding in both this manifest and the handoff."
+    },
+    "readback_ref": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/dev-research-8255-card-symbol-order-20261202.mna72uur/readback.json",
+    "readback_sha256": "c25b42b75048010872dd7297aaeb2180337c3f7a4dd035cc01c6e36efa894560",
+    "repeated_dev_failures": [
+      {
+        "run_id": 46864380236,
+        "job_id": 143405805853,
+        "dev_sha": "84b92d6550cd9f18ea9fa1130bdc2b5ee7a0dffa",
+        "log_sha256": "e0b068876a78ea1843390feafd30a5fd010c4edf856d9142cfbf123e53940589",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/46864380236/job/143405805853",
+        "failure": "services/research/tests/test_card_admission_production_integration.py:342 AssertionError: assert ['2330.TW', '0050.TW'] == ['0050.TW', '2330.TW'] in test_paper_record_to_gated_admission_on_the_governed_market_end_to_end"
+      },
+      {
+        "run_id": 46868588887,
+        "job_id": 143424556799,
+        "dev_sha": "cd44cd5a1f3b17584f82145e2de076ab26edb95b",
+        "log_sha256": "af4d00d7551518dadaa48b975328e5b27eca050e18a37ce05577d1e3849fd6a8",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/46868588887/job/143424556799",
+        "failure": "services/research/tests/test_card_admission_production_integration.py:342 AssertionError: assert ['2330.TW', '0050.TW'] == ['0050.TW', '2330.TW'] in test_paper_record_to_gated_admission_on_the_governed_market_end_to_end"
+      }
+    ],
+    "fixture_liquidity_verification": {
+      "fixture": "services/research/tests/fixtures/template_demand_tw_bars.json",
+      "lookback_days_count": 20,
+      "lookback_window": [
+        "2026-09-30",
+        "2026-10-30"
+      ],
+      "boundary_symbols_code_order": [
+        "0050.TW",
+        "2330.TW"
+      ],
+      "median_traded_value_twd": {
+        "2330.TW": 66295414790.0,
+        "0050.TW": 11704509936.400002
+      },
+      "select_market_symbols": [
+        "2330.TW",
+        "0050.TW"
+      ],
+      "rule": "most_liquid_by_median_traded_value_of_newest_days"
+    },
+    "change": {
+      "file": "services/research/tests/test_card_admission_production_integration.py",
+      "line": 342,
+      "previous_blob": "12d3904d27872f58e0a1e45270f3d106727332e6",
+      "summary": "Updated only the stale code-order assertion ['0050.TW', '2330.TW'] and its inline explanatory comment to liquidity order ['2330.TW', '0050.TW'] matching the approved #8255 default governed liquidity ranking. Preserved full ordered-list assertion strength, explicit-list behavior, and all assertions for real admission, survivorship_limited refusal, and final health readback."
+    },
+    "baseline_reproduction": {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "exit_code": 1,
+      "failed": 1,
+      "passed": 5,
+      "seconds": 195.76,
+      "failing_test": "services/research/tests/test_card_admission_production_integration.py::test_paper_record_to_gated_admission_on_the_governed_market_end_to_end",
+      "assertion_error": "AssertionError: assert ['2330.TW', '0050.TW'] == ['0050.TW', '2330.TW'] at line 342"
+    },
+    "scope_check": "grep across services/research/, services/source_ingestion/, and services/registry/ confirmed line 342 of test_card_admission_production_integration.py was the only remaining stale ['0050.TW', '2330.TW'] expectation. Already-merged #8255 product scope, original read-only hosted acceptance (completion_tracks.hosted external_wait), market-data boundary, and original replay-task source order remain unchanged."
+  }
+}

@@ -384,3 +384,27 @@ def test_schema_projection_retains_unsupported_constraints_for_fail_closed_valid
         adapter._validate_extraction_arguments({"num": 10}, proj)
     assert "multipleOf" in str(exc_info.value)
 
+
+def test_servant_research_proposal_responses_and_validation_errors_leak_no_vendor_or_openclaw_tokens(
+    client, fake
+):
+    import re
+
+    leak_re = re.compile(
+        r"openclaw|claude|anthropic|openai|gpt-|gemini|openclaw_agent|openclaw_session",
+        re.IGNORECASE,
+    )
+    ok_resp = client.post(_URL, headers=_headers("servant-prop-wp6-ok"), json={"prompt": "test momentum"})
+    assert ok_resp.status_code == 201, ok_resp.text
+    assert leak_re.search(ok_resp.text) is None, ok_resp.text
+
+    fake.draft = _COUNTEREXAMPLE_EXTRA_FIELDS
+    bad_resp = client.post(_URL, headers=_headers("servant-prop-wp6-bad"), json={"prompt": "bad draft"})
+    assert bad_resp.status_code == 422, bad_resp.text
+    assert leak_re.search(bad_resp.text) is None, bad_resp.text
+
+    fake.draft = "not-an-object"
+    missing_resp = client.post(_URL, headers=_headers("servant-prop-wp6-missing"), json={"prompt": "missing"})
+    assert missing_resp.status_code == 502, missing_resp.text
+    assert leak_re.search(missing_resp.text) is None, missing_resp.text
+

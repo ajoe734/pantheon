@@ -58,6 +58,22 @@ DEFAULT_MAX_HANDOFF_AGE_SECONDS = 24 * 60 * 60
 
 _SIGNAL_NAMESPACE = uuid.UUID("6f1d3c52-6a9b-4f0e-9a57-0b6a1e4c2d11")
 _NON_PAPER_STAGE_KEYS = ("deployment_mode", "execution_mode", "deployment_stage", "environment", "target_stage")
+AGORA_INTENT_RISK_REJECTION_PREFIX = "agora-intent-risk-rejected:"
+_WRITEBACK_REJECT_REASONS = frozenset({
+    "daily_cap",
+    "owner_mismatch",
+    "paper_book_missing",
+    "binding_not_paper",
+    "non_paper_stage",
+    "invalid_order",
+    "symbol_not_executable",
+    "market_data_unavailable",
+    "market_data_stale",
+    "signal_validation_failed",
+    "enqueue_failed",
+    "broker_rejected",
+    "expired",
+})
 
 
 class AgoraHandoffConflict(RuntimeError):
@@ -572,10 +588,57 @@ class AgoraPaperIntentConsumer:
                 )
                 return "rejected"
             raise
-        if self._order_reader is None:
-            return "pending"
-        order = self._order_reader.find(plan["capital_pool_id"], str(admission["signal_id"]))
+        signal_id = str(admission["signal_id"])
+        order = (
+            self._order_reader.find(plan["capital_pool_id"], signal_id)
+            if self._order_reader is not None
+            else None
+        )
         if order is None:
+            gate_rejection = store.get_decision_record(
+                f"{AGORA_INTENT_RISK_REJECTION_PREFIX}{signal_id}"
+            )
+            if not isinstance(gate_rejection, Mapping):
+                gate_rejection = store.get_decision_record(
+                    f"{AGORA_INTENT_RISK_REJECTION_PREFIX}{handoff_id}"
+                )
+            if isinstance(gate_rejection, Mapping):
+                if handoff.get("state") != "accepted":
+                    return "pending"
+                raw_reason_code = str(gate_rejection.get("reason_code") or "").strip()
+                reason_code = (
+                    raw_reason_code
+                    if raw_reason_code in _WRITEBACK_REJECT_REASONS
+                    else "broker_rejected"
+                )
+                risk_reason = str(
+                    gate_rejection.get("risk_reason") or gate_rejection.get("reason") or ""
+                ).strip()
+                raw_detail = str(
+                    gate_rejection.get("detail")
+                    or risk_reason
+                    or "rejected by EvaluateOrderRiskGate"
+                ).strip()
+                if risk_reason and risk_reason not in raw_detail:
+                    raw_detail = f"risk_gate:{risk_reason}: {raw_detail}"
+                detail = raw_detail[:300]
+                self._client.write_state(
+                    tenant_id,
+                    handoff_id,
+                    "rejected",
+                    {
+                        **self._accepted_result(admission),
+                        "reason_code": reason_code,
+                        "detail": detail,
+                    },
+                )
+                log.info(
+                    "agora paper intent %s rejected by order risk gate (%s): %s",
+                    handoff_id,
+                    reason_code,
+                    detail,
+                )
+                return "rejected"
             return "pending"
         status = str(order.get("status") or "").lower()
         base = self._accepted_result(admission)

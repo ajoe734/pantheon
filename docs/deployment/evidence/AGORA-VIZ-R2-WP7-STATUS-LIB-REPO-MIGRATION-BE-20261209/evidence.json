@@ -1,0 +1,63 @@
+{
+  "task_id": "AGORA-VIZ-R2-WP7-STATUS-LIB-REPO-MIGRATION-BE-20261209",
+  "scope": "wp7_status_library_repository_uow_migration",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "completed": {
+    "acceptance_1_widget_runtime_status_migration": "Migrated WidgetRuntimeStatusService._read_library_snapshot and _resolve_context in services/control-plane/bff/agora/widget_runtime_status.py off retired store.library_read onto row-selective PostgresLibraryRepository (when store has schema and _connect) and MemoryLibraryRepository (on in-memory TradingRoomStore) executed inside transaction.py UoW (postgres_transaction / store.transaction), with optional library_repository and uow_factory injection on WidgetRuntimeStatusService and create_widget_runtime_status_router. Preserved fail-closed HTTP 503 (library_lifecycle_authority) behavior and tenant isolation without reintroducing _lib_* whole-tenant hydration or library_read.",
+    "acceptance_2_test_helpers_migration": "Removed retired LibraryOpResult import and tr_store.library_commit calls from services/control-plane/bff/agora/test_widget_runtime_status.py. Migrated _seed_library_installation and _set_library_release_state onto PostgresLibraryRepository / MemoryLibraryRepository + transaction.py UoW (postgres_transaction / store.transaction). Replaced direct tr.releases / tr.previews mutation in test_http_library_tombstone_vs_unlisted_and_library_preview_context with repository reads and canonical build_library_preview_proposal_record(..., validate=True) + upsert_workspace_proposal, and extended real PostgreSQL 16 coverage to verify workspace, library_release, and libprev_* workspace_proposal contexts plus PostgresLibraryRepository selection and retired API absence.",
+    "acceptance_3_memory_pg16_and_ci_verification": "Verified all 12 tests in services/control-plane/bff/agora/test_widget_runtime_status.py pass with 0 failures and 0 skips on real PostgreSQL 16.16 (pgvector/pgvector:pg16 with TEST_DATABASE_URL) and all 11 non-PG tests pass in-memory (0 failures), plus related BFF router/ownership/boundary/architecture suites, test_library_persistence.py, ci_test_inventory, check_test_wall_clock, and check_storage_manifest."
+  },
+  "verification": {
+    "database": "REAL PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) via pgvector/pgvector:pg16 container with TEST_DATABASE_URL set and fresh agora_wp7_* schema",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/agora/test_widget_runtime_status.py",
+        "result": "11 passed, 0 failed, 1 skipped (requires_pg without TEST_DATABASE_URL)"
+      },
+      {
+        "command": "TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:<port>/pantheon_test .venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/agora/test_widget_runtime_status.py",
+        "result": "12 passed, 0 failed, 0 skipped"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_route_ownership.py services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "result": "76 passed, 0 failed, 0 skipped"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py",
+        "result": "15 passed, 0 failed, 0 skipped"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_library_persistence.py",
+        "result": "42 passed, 0 failed, 3 skipped (requires_pg without TEST_DATABASE_URL)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "result": "test inventory ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "result": "test wall-clock check: ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+        "result": "passed=true, failures=[]"
+      }
+    ],
+    "retired_api_scan": "grep -rnE 'library_read|library_commit|LibraryOpResult' across services/, scripts/, and tests/ confirmed zero remaining live call sites (only negative assertions in tests and retirement comment in library_store.py)."
+  },
+  "boundary_preserved": [
+    "services/control-plane/bff/agora/trading_room/library_store.py (untouched; no _lib_*, library_read, library_commit, or LibraryOpResult reintroduced)",
+    "services/control-plane/bff/agora/trading_room/library_repository.py (untouched)",
+    "services/control-plane/bff/agora/trading_room/transaction.py (untouched)",
+    "services/control-plane/bff/agora/trading_room/store.py (untouched)",
+    "services/control-plane/bff/agora/router.py (untouched)"
+  ],
+  "changed_files": [
+    "services/control-plane/bff/agora/widget_runtime_status.py",
+    "services/control-plane/bff/agora/test_widget_runtime_status.py",
+    "docs/deployment/evidence/AGORA-VIZ-R2-WP7-STATUS-LIB-REPO-MIGRATION-BE-20261209/evidence.json"
+  ],
+  "residual_findings": [],
+  "not_done": []
+}

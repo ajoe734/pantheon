@@ -17,7 +17,13 @@ from services.research.experiment_orchestrator.authority import (
 from services.research.experiments.models import ExperimentRun, ExperimentTask
 
 from .queue import AlphaReplicationQueue
-from .revalidation_worker import AlphaRevalidationWorker, RevalidationAttemptError, SAFE_DISPATCH_MODES
+from .revalidation_worker import (
+    AlphaRevalidationWorker,
+    EvaluationDeferred,
+    RevalidationAttemptError,
+    SAFE_DISPATCH_MODES,
+    TerminalSpecRejection,
+)
 
 
 def _queue_payload(
@@ -519,22 +525,19 @@ def test_crash_after_authority_write_reclaims_same_attempt_without_duplicate(tmp
 
 def test_failure_to_dlq_and_operator_replay_create_one_new_generation(tmp_path) -> None:
     authority = FakeAuthority()
+    authority.fail_run_write = True  # a process failure (the owner is down), not a gate verdict
     queue, worker = _worker(tmp_path, authority)
     payload = _queue_payload()
     queue.enqueue(payload)
 
     for _ in range(3):
-        result = _run_with_registry(
-            worker,
-            _registry_entry(payload),
-            gate_passed=False,
-        )
+        result = _run_with_registry(worker, _registry_entry(payload))
         assert len(result["errors"]) == 1
 
+    authority.fail_run_write = False
     entry = queue.list_all()[0]
     assert entry["status"] == "dlq"
     assert entry["attempt_count"] == 3
-    assert len(authority.runs) == 3
 
     assert worker.replay_dlq(
         "tenant-a",
@@ -545,7 +548,7 @@ def test_failure_to_dlq_and_operator_replay_create_one_new_generation(tmp_path) 
     )
     replay_result = _run_with_registry(worker, _registry_entry(payload))
     assert len(replay_result["created_run_ids"]) == 1
-    assert len(authority.runs) == 4
+    assert len(authority.runs) == 1
     replayed = queue.list_all()[0]
     assert replayed["status"] == "completed"
     assert replayed["replay_count"] == 1
@@ -688,8 +691,9 @@ def test_gate_rejection_does_not_invoke_persona_teaching(tmp_path) -> None:
         gate_passed=False,
     )
 
-    assert len(result["errors"]) == 1
-    assert "replication rejected" in result["errors"][0]["error"]
+    assert result["errors"] == []  # a gate verdict is final, not a failed attempt
+    assert result["rejected_strategy_spec_ids"] == [payload["strategy_spec_id"]]
+    assert queue.list_all()[0]["status"] == "rejected"
     assert authority.create_teaching_session_calls == 0
     assert authority.get_teaching_session_calls == 0
     assert result["created_teaching_session_ids"] == []
@@ -1703,10 +1707,15 @@ def test_worker_refuses_admission_without_real_backtest(tmp_path) -> None:
     ):
         result = worker.run_once(tenant_id="tenant-a")
 
-    assert len(result["errors"]) == 1
-    assert "real_backtest_validation" in result["errors"][0]["error"]
+    # a gate verdict is final: no error, no retry, the queue entry is rejected with the gate result kept
+    assert result["errors"] == []
+    assert result["rejected_strategy_spec_ids"] == [payload["strategy_spec_id"]]
     run = next(iter(authority.runs.values()))
     assert run.status == "failed"
+    assert "real_backtest_validation" in run.failure_reason
+    entry = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+    assert entry["status"] == "rejected" and entry["attempt_count"] == 1
+    assert entry["gate_result"]["admission_status"] == "rejected"
 
 
 
@@ -1739,7 +1748,8 @@ def test_worker_refuses_when_candidate_inputs_are_absent_instead_of_generating_t
         spec.pop("backtest_dataset")
 
     result, authority = _run_with_inputs(tmp_path, drop_inputs)
-    assert "real_backtest_validation" in result["errors"][0]["error"]
+    assert result["errors"] == [] and len(result["rejected_strategy_spec_ids"]) == 1
+    assert "real_backtest_validation" in next(iter(authority.runs.values())).failure_reason
     run = next(iter(authority.runs.values()))
     assert run.status == "failed"
     assert not run.metadata.get("backtest_run_id")
@@ -1750,7 +1760,8 @@ def test_worker_refuses_dataset_that_is_not_the_requested_version(tmp_path) -> N
         spec["backtest_dataset"]["dataset_id"] = "dataset:tw-governed-daily-v1"
 
     result, authority = _run_with_inputs(tmp_path, other_dataset)
-    assert "real_backtest_validation" in result["errors"][0]["error"]
+    assert result["errors"] == [] and len(result["rejected_strategy_spec_ids"]) == 1
+    assert "real_backtest_validation" in next(iter(authority.runs.values())).failure_reason
     assert not next(iter(authority.runs.values())).metadata.get("backtest_run_id")
 
 
@@ -1759,7 +1770,8 @@ def test_worker_refuses_artifact_not_matching_approved_checksum(tmp_path) -> Non
         spec["strategy_artifact_checksum"] = "sha256:not-the-approved-artifact"
 
     result, authority = _run_with_inputs(tmp_path, wrong_checksum)
-    assert "real_backtest_validation" in result["errors"][0]["error"]
+    assert result["errors"] == [] and len(result["rejected_strategy_spec_ids"]) == 1
+    assert "real_backtest_validation" in next(iter(authority.runs.values())).failure_reason
     assert not next(iter(authority.runs.values())).metadata.get("backtest_run_id")
 
 
@@ -1862,8 +1874,15 @@ def _dropped_screen_worker(tmp_path):
 def test_dropped_screen_is_durably_and_idempotently_registered_entry_only(tmp_path) -> None:
     queue, worker, authority, payload, spec, (short_history_gate, short_history_protocol) = _dropped_screen_worker(tmp_path)
     entry = _registry_entry(payload, spec)
-    for attempt in range(2):  # the second run is a retry of the same rejected candidate
-        queue.enqueue(payload)
+    for attempt in range(2):  # the second run re-evaluates the same rejected candidate (operator reset)
+        if attempt == 0:
+            queue.enqueue(payload)
+        else:
+            with queue._lock_context():
+                rows = queue._read()
+                for row in rows:
+                    row["status"] = "pending"
+                queue._rewrite_durable(rows)
         with mock.patch.object(
             worker, "_fetch_strategy_spec_entry", return_value=entry
         ), mock.patch(
@@ -1874,9 +1893,10 @@ def test_dropped_screen_is_durably_and_idempotently_registered_entry_only(tmp_pa
             short_history_protocol,
         ):
             result = worker.run_once(tenant_id="tenant-a")
-        (error,) = result["errors"]  # the gate rejection is still reported as a failed run
-        assert "does not exceed required" in error["error"]
+        assert result["errors"] == []  # the gate rejection is a final verdict, not a failed attempt
+        assert len(result["rejected_strategy_spec_ids"]) == 1
         run = list(authority.runs.values())[-1]
+        assert "does not exceed required" in run.failure_reason
         assert run.status == "failed"
         meta = run.metadata["entry_only_registration"]
         assert meta["created"] is (attempt == 0)
@@ -1967,10 +1987,18 @@ def test_card_inputs_in_spec_metadata_are_lifted_and_dataset_reference_fails_clo
     worker._dataset_resolver = lambda binding: ok
     assert worker._lift_card_inputs(spec)["backtest_dataset"] == ok
     worker._dataset_resolver = lambda binding: {**ok, "dataset_id": "dataset:other"}
-    assert "backtest_dataset" not in worker._lift_card_inputs(spec)
+    with pytest.raises(TerminalSpecRejection, match="does_not_answer_binding"):
+        worker._lift_card_inputs(spec)
+    # a whole-market card is answered by the snapshot actually read; the compile-time reference is provenance
+    worker._dataset_resolver = lambda binding: {**ok, "dataset_id": "gmd-current", "compiled_dataset_ref": "dataset:x"}
+    assert worker._lift_card_inputs(spec)["backtest_dataset"]["dataset_id"] == "gmd-current"
 
     def boom(binding):
         raise RuntimeError("governed data unavailable")
 
     worker._dataset_resolver = boom
-    assert "backtest_dataset" not in worker._lift_card_inputs(spec)
+    with pytest.raises(EvaluationDeferred, match="evaluation_data_unavailable:RuntimeError:governed data unavailable"):
+        worker._lift_card_inputs(spec)  # the cause is named, never discarded
+    worker._dataset_resolver = lambda binding: None
+    with pytest.raises(EvaluationDeferred, match="no_records"):
+        worker._lift_card_inputs(spec)

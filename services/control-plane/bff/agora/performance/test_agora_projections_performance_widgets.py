@@ -12,6 +12,7 @@ from .service import PerformanceProjectionService
 from .store import PerformanceSuggestionStore
 from ..trading_data.models import WidgetDataQueryRequest, WidgetDataStatus, WidgetUnavailableReason
 from ..trading_data.service import TradingDataService
+from ..research.store import MemoryResearchPlanStore
 from ..trading_room.store import TradingRoomStore
 
 
@@ -88,7 +89,12 @@ def test_performance_suggestion_producer_creates_durable_suggestion():
 
 
 def test_widget_data_query_active_widgets_and_unwired_unavailable():
-    svc = TradingDataService(is_live_profile=False)
+    # Explicit stores: TradingDataService stays fail-closed when stores are None.
+    svc = TradingDataService(
+        is_live_profile=False,
+        trading_room_store=TradingRoomStore(),
+        research_store=MemoryResearchPlanStore(),
+    )
 
     tenant_id = "tenant-agora"
     user_id = "operator-001"

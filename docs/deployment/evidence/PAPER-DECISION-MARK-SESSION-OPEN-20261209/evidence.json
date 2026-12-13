@@ -1,0 +1,3 @@
+{"task":"PAPER-DECISION-MARK-SESSION-OPEN-R1-20261209","status":"code_complete_pending_hosted_acceptance",
+ "tests":"services/execution/lean_runtime/test_paper_signal_producer.py + test_member_virtual_book.py: 253 passed",
+ "hosted_acceptance":"pending Root deploy together with SOURCE-INGEST-COLLECTOR-OPEN-PROVISIONAL-20261209; probe persona-member-book-official-open"}

@@ -658,7 +658,8 @@ def test_admission_fill_requests_only_member_symbols_and_needed_sessions(tmp_pat
 
 def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_for_three_hosted_personas(tmp_path):
     """Hosted race (2026-11-27 10:00Z republish vs ~23:35Z mark): retiring the three hosted bindings
-    removes their state and outbox files but keeps rb-{2b0df305,a2cb762c,eb74118d}*.member-books.json so
+    removes drained outboxes but preserves unadopted ledgers and
+    rb-{2b0df305,a2cb762c,eb74118d}*.member-books.json so
     the 3 recorded marks (2026-11-20..2026-11-24) are carried in at the new runtime's first mark."""
     from services.execution.lean_runtime.member_virtual_book import governed_admission_replay_source
     from services.paper_fleet_reconciler.paper_fleet_reconciler import (
@@ -677,6 +678,7 @@ def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_
     all_days = _weekdays("2026-10-15", "2026-11-27")
     entries = {}
     legacy_book_files = []
+    legacy_state_bytes = {}
     excluded_bindings = []
 
     for persona_id, old_bid, _new_bid, sym in hosted_personas:
@@ -691,6 +693,7 @@ def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_
         outbox_file = state_file.with_name(f"{state_file.name}.lifecycle-outbox.json")
         book_file = outbox_file.with_name(f"{outbox_file.name}.member-books.json")
         state_file.write_text(_json.dumps({"pending_fill_publications": []}))
+        legacy_state_bytes[old_bid] = state_file.read_bytes()
         outbox_file.write_text(_json.dumps({"pending": []}))
 
         legacy_books = MemberVirtualBooks(book_file)
@@ -719,7 +722,10 @@ def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_
         st = tmp_path / _binding_state_filename(old_bid)
         ob = st.with_name(f"{st.name}.lifecycle-outbox.json")
         bk = ob.with_name(f"{ob.name}.member-books.json")
-        assert not st.exists() and not ob.exists()
+        # No account ledger has adopted this predecessor yet; retirement alone
+        # cannot discard the account's recovery source. Drained outboxes still go.
+        assert st.read_bytes() == legacy_state_bytes[old_bid]
+        assert not ob.exists()
         assert bk.exists()  # legacy book file survives retirement sweep
 
     # ~23:35Z: each persona's new runtime observes its first mark with joined_at carried in the envelope.
@@ -819,3 +825,829 @@ def test_publication_migrates_one_scope_and_replay_cannot_restore_obsolete_key(t
     mark("new", "old-envelope", "2026-12-01", {"member-a": member})
     assert books.books == frozen
     assert MemberVirtualBooks(path).books == frozen
+
+
+# --- official open completion (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201) -------------------------
+_HOSTED_OPENS = {"0050.TW": 95.35, "2317.TW": 225.0, "2330.TW": 2225.0}  # hosted 2026-11-30 official opens
+
+
+def _official_ref(day, symbol="2330.TW"):
+    return f"daily_bars:{day}:tw-official:twse_daily_quotes:TWSE:{symbol.split('.')[0]}:abc123"
+
+
+class _OfficialOpens:
+    """Fake governed daily bars: ``bars[(symbol, day)]`` is the reader result of that session."""
+
+    def __init__(self, bars=None):
+        self.bars = dict(bars or {})
+        self.calls = []
+
+    def __call__(self, symbol, sessions):
+        self.calls.append((symbol, list(sessions)))
+        days = sorted({d for _, d in self.bars})
+        return {"latest_official_bar": days[-1] if days else None,
+                "sessions": {d: self.bars[(symbol, d)] for d in sessions if (symbol, d) in self.bars}}
+
+    def official(self, symbol, day, value):
+        self.bars[(symbol, day)] = {"open": value, "source_ref": _official_ref(day, symbol)}
+
+
+def _mark(books, symbol, day, close, direction="LONG", open_price=None, strength=1, binding="b", env="e",
+          joined_at=None):
+    member = {"artifact_id": "a", "version": "1.0.0", "checksum": "sha256:member", "virtual_only": True,
+              "view": {"direction": direction, "strength": strength}}
+    if joined_at:
+        member["joined_at"] = joined_at
+    return books.observe(binding_id=binding, envelope_checksum=env, symbol=symbol,
+                         event_time=f"{day}T05:30:00Z", price=close, open_price=open_price,
+                         source_ref="collector-close", members={"m": member}, bar_frequency="1d")
+
+
+def _stored(path):
+    return _json.loads(Path(path).read_text())
+
+
+def test_null_open_is_completed_from_the_official_bar_and_fills_the_previous_decision(tmp_path):
+    """Hosted D=2026-11-27 decisions fill at the 2026-11-30 official open (0050 95.35, 2317 225.0, 2330 2225.0)."""
+    for symbol, official in _HOSTED_OPENS.items():
+        source = _OfficialOpens()
+        path = tmp_path / symbol / "persona.json"
+        books = MemberVirtualBooks(path, official_open_source=source)
+        _mark(books, symbol, "2026-11-27", official * 1.01)
+        # At the 11-30 decision the official 11-30 bar is not stored yet: the mark is recorded with a null open.
+        [summary] = _mark(books, symbol, "2026-11-30", official * 1.02)
+        assert summary["fill_gaps"][0]["reason"] == "no_open_price"
+        before = [dict(r) for b in _stored(path)["books"].values() for r in b["observations"]]
+        source.official(symbol, "2026-11-27", official * 0.99)
+        source.official(symbol, "2026-11-30", official)
+        assert MemberVirtualBooks(path, official_open_source=source).complete_official_opens() == 2
+        [book] = _stored(path)["books"].values()
+        after = book["observations"]
+        assert [r["open"] for r in after] == [official * 0.99, official]
+        for old, new in zip(before, after):  # the only write is null -> official open
+            assert {k: v for k, v in old.items() if k != "open"} == {k: v for k, v in new.items() if k != "open"}
+        assert book["official_open"]["completed"] == {
+            "2026-11-27T05:30:00Z": _official_ref("2026-11-27", symbol),
+            "2026-11-30T05:30:00Z": _official_ref("2026-11-30", symbol)}
+        [summary] = MemberVirtualBooks(path).snapshot()
+        [fill] = summary["fills"]
+        assert (fill["decision_time"][:10], fill["fill_time"][:10], fill["filled"], fill["price"]) == \
+            ("2026-11-27", "2026-11-30", True, official)
+        assert summary["fill_gaps"] == []
+        assert summary["return_series"] == [_pytest.approx(official * 1.02 / official - 1)]
+        assert summary["official_open"]["completed"] == 2 and summary["open_mismatch"] == []
+
+
+def test_relay_or_collector_open_is_never_accepted_as_the_completion(tmp_path):
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(tmp_path / "p.json", official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-27", 2200.0)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0)
+    for ref in ("relay:2026-11-30:2330", "daily_bars:2026-11-30:collector:2330",
+                "daily_bars:2026-11-29:tw-official:x", "tw-official:2026-11-30"):
+        source.bars[("2330.TW", "2026-11-30")] = {"open": 2225.0, "source_ref": ref}
+        assert books.complete_official_opens() == 0
+    [book] = books.books.values()
+    assert [r["open"] for r in book["observations"]] == [None, None]
+    assert set(book.get("official_open") or {}) <= {"latest_official_bar"}  # nothing completed or named
+    # Both observations, the first one included (which no fill covers), are reported unresolved.
+    assert [u["session"] for u in books.snapshot()[0]["official_open"]["unresolved"]] == ["2026-11-27", "2026-11-30"]
+    assert books.snapshot()[0]["fill_gaps"][0]["reason"] == "no_open_price"
+
+
+def test_differing_recorded_open_is_reported_and_never_overwritten(tmp_path):
+    source = _OfficialOpens()
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-27", 2200.0, open_price=2190.0)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0, open_price=2220.0)
+    source.official("2330.TW", "2026-11-27", 2190.0)
+    source.official("2330.TW", "2026-11-30", 2225.0)
+    assert books.complete_official_opens() == 0
+    [book] = _stored(path)["books"].values()
+    assert [r["open"] for r in book["observations"]] == [2190.0, 2220.0]
+    [summary] = MemberVirtualBooks(path).snapshot()
+    assert summary["open_mismatch"] == [{"symbol": "2330.TW", "event_time": "2026-11-30T05:30:00Z",
+                                         "recorded_open": 2220.0, "official_open": 2225.0,
+                                         "source_ref": _official_ref("2026-11-30")}]
+    assert summary["fills"][0]["price"] == 2220.0
+    # A recorded open is compared once per process: a second pass reads nothing and writes nothing.
+    calls, data = len(source.calls), path.read_bytes()
+    assert books.complete_official_opens() == 0
+    assert len(source.calls) == calls and path.read_bytes() == data
+
+
+def test_open_mismatch_is_still_reported_after_a_rejected_observation_or_failed_write(tmp_path, monkeypatch):
+    """The comparison cache joins only with a persisted pass: a rejected mark or failed write never hides it."""
+    import services.execution.lean_runtime.member_virtual_book as mvb
+
+    expected = [{"symbol": "2330.TW", "event_time": "2026-11-30T05:30:00Z", "recorded_open": 2220.0,
+                 "official_open": 2225.0, "source_ref": _official_ref("2026-11-30")}]
+    source = _OfficialOpens()
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0, open_price=2220.0)
+    source.official("2330.TW", "2026-11-30", 2225.0)
+    with _pytest.raises(ValueError, match="conflicting"):
+        _mark(books, "2330.TW", "2026-11-30", 2231.0, open_price=2220.0)
+    assert "official_open" not in next(iter(_stored(path)["books"].values()))
+    assert books.complete_official_opens() == 0  # same instance retries the comparison
+    assert MemberVirtualBooks(path).snapshot()[0]["open_mismatch"] == expected
+
+    source = _OfficialOpens()
+    path = tmp_path / "q.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0, open_price=2220.0)
+    source.official("2330.TW", "2026-11-30", 2225.0)
+
+    def failing_write(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mvb, "atomic_write_text", failing_write)
+        with _pytest.raises(OSError):
+            books.complete_official_opens()
+    assert "official_open" not in next(iter(_stored(path)["books"].values()))
+    books.complete_official_opens()
+    assert MemberVirtualBooks(path).snapshot()[0]["open_mismatch"] == expected
+
+
+def test_close_or_exposure_difference_still_raises_conflicting_virtual_mark(tmp_path):
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(tmp_path / "p.json", official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-27", 2200.0)
+    source.official("2330.TW", "2026-11-27", 2190.0)
+    assert books.complete_official_opens() == 1
+    # The runtime re-observes the same bar with the decision bar's null open: the same mark.
+    assert _mark(books, "2330.TW", "2026-11-27", 2200.0)[0]["official_open"]["completed"] == 1
+    with _pytest.raises(ValueError, match="conflicting"):
+        _mark(books, "2330.TW", "2026-11-27", 2201.0)
+    with _pytest.raises(ValueError, match="conflicting"):
+        _mark(books, "2330.TW", "2026-11-27", 2200.0, strength=0.5)
+    with _pytest.raises(ValueError, match="conflicting"):
+        _mark(books, "2330.TW", "2026-11-27", 2200.0, direction="SHORT")
+    with _pytest.raises(ValueError, match="conflicting"):
+        _mark(books, "2330.TW", "2026-11-27", 2200.0, open_price=2191.0)
+
+
+def test_missing_official_bar_stays_null_and_completes_on_a_later_pass_then_a_pass_writes_nothing(tmp_path):
+    source = _OfficialOpens()
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-27", 2200.0)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0)
+    source.official("2330.TW", "2026-11-27", 2190.0)
+    assert books.complete_official_opens() == 1
+    [book] = _stored(path)["books"].values()
+    assert [r["open"] for r in book["observations"]] == [2190.0, None]  # 11-30 not stored yet: retried
+    assert books.snapshot()[0]["official_open"]["unresolved"] == [
+        {"symbol": "2330.TW", "event_time": "2026-11-30T05:30:00Z", "session": "2026-11-30"}]
+    calls = len(source.calls)
+    assert books.complete_official_opens() == 0
+    assert source.calls[calls:] == [("2330.TW", ["2026-11-30"])]  # only the incomplete row, once per pass
+    source.official("2330.TW", "2026-11-30", 2225.0)
+    assert MemberVirtualBooks(path, official_open_source=source).complete_official_opens() == 1
+    data, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    calls = len(source.calls)
+    fresh = MemberVirtualBooks(path, official_open_source=source)
+    assert fresh.complete_official_opens() == 0
+    assert path.read_bytes() == data and path.stat().st_mtime_ns == mtime
+    assert len(source.calls) == calls  # every row complete: the reader is not called
+    assert fresh.snapshot()[0]["fills"][0]["price"] == 2225.0
+
+
+def test_suspended_session_stays_no_open_price_with_its_named_reason(tmp_path):
+    source = _OfficialOpens()
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-27", 2200.0)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0)
+    source.official("2330.TW", "2026-11-27", 2190.0)
+    source.bars[("2330.TW", "2026-11-30")] = {"no_official_open": "not_traded",
+                                              "source_ref": _official_ref("2026-11-30")}
+    assert books.complete_official_opens() == 1
+    [summary] = MemberVirtualBooks(path).snapshot()
+    [gap] = summary["fill_gaps"]
+    assert (gap["reason"], gap["no_official_open_reason"], gap["price"]) == ("no_open_price", "not_traded", None)
+    assert summary["official_open"]["no_official_open"] == [{
+        "symbol": "2330.TW", "event_time": "2026-11-30T05:30:00Z", "reason": "not_traded",
+        "source_ref": _official_ref("2026-11-30")}]
+    assert summary["official_open"]["unresolved"] == []  # completed or named: nothing left unresolved
+    assert summary["official_open"]["observations"] == [
+        {"symbol": "2330.TW", "count": 2, "first_session": "2026-11-27"}]
+    calls, data = len(source.calls), path.read_bytes()
+    assert books.complete_official_opens() == 0  # a named no-official-open session is not read again
+    assert len(source.calls) == calls and path.read_bytes() == data
+
+
+def test_book_carried_from_a_legacy_file_completes_in_member_books_and_the_legacy_file_stays_byte_for_byte(tmp_path):
+    legacy = tmp_path / "rb-a.json.lifecycle-outbox.json.member-books.json"
+    _mark(MemberVirtualBooks(legacy), "2330.TW", "2026-11-27", 2200.0, binding="rb-a", env="env-a")
+    legacy_bytes = legacy.read_bytes()
+    source = _OfficialOpens()
+    source.official("2330.TW", "2026-11-27", 2190.0)
+    source.official("2330.TW", "2026-11-30", 2225.0)
+    store = tmp_path / "member-books" / "persona.json"
+    books = MemberVirtualBooks(store, legacy_paths=[legacy], official_open_source=source)
+    [summary] = _mark(books, "2330.TW", "2026-11-30", 2230.0, binding="rb-new", env="env-new",
+                      joined_at="2026-11-26T00:00:00Z")
+    [book] = _stored(store)["books"].values()
+    assert book["carried_from"] == [legacy.name]
+    # The carried 11-27 row is completed in the store; the new 11-30 mark is completed in the same pass.
+    assert [r["open"] for r in book["observations"]] == [2190.0, 2225.0]
+    assert summary["fills"][0]["price"] == 2225.0 and summary["fills"][0]["filled"] is True
+    assert legacy.read_bytes() == legacy_bytes
+    assert book["admitted_at"] == "2026-11-26T00:00:00Z"
+    assert MemberVirtualBooks(store, official_open_source=source).complete_official_opens() == 0
+    assert legacy.read_bytes() == legacy_bytes
+
+
+def test_completion_keeps_admitted_at_and_one_book_key_per_member(tmp_path):
+    source = _OfficialOpens()
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-27", 2200.0, joined_at="2026-11-26T00:00:00Z")
+    _mark(books, "2330.TW", "2026-11-30", 2230.0, binding="b2", env="e2", joined_at="2026-11-29T00:00:00Z")
+    source.official("2330.TW", "2026-11-27", 2190.0)
+    source.official("2330.TW", "2026-11-30", 2225.0)
+    assert books.complete_official_opens() == 2
+    stored = _stored(path)["books"]
+    assert len(stored) == 1
+    [book] = stored.values()
+    assert book["admitted_at"] == "2026-11-26T00:00:00Z" and book["binding_id"] == "b2"
+
+
+def test_store_without_an_official_source_is_never_completed(tmp_path):
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path)
+    _mark(books, "2330.TW", "2026-11-27", 2200.0)
+    data = path.read_bytes()
+    assert books.complete_official_opens() == 0 and path.read_bytes() == data
+
+
+def test_governed_official_open_source_reads_only_tw_official_rows(monkeypatch):
+    import datetime as _dt
+
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.research import governed_market_dataset as gmd
+
+    stored = {
+        "2026-11-27": [{"symbol": "2330.TW", "trade_date": _dt.date(2026, 11, 27), "open": 2190.0,
+                        "source_id": "tw-official:twse_daily_quotes:TWSE:2330:h1", "trading_status": "traded"}],
+        "2026-11-30": [{"symbol": "2330.TW", "trade_date": "2026-11-30", "open": 2299.0,
+                        "source_id": "collector:2330:h2", "trading_status": "traded"}],
+        "2026-12-01": [{"symbol": "2330.TW", "trade_date": "2026-12-01", "open": None,
+                        "source_id": "tw-official:twse_daily_quotes:TWSE:2330:h3", "trading_status": "not_traded"}],
+    }
+    reads = []
+
+    class Reader:
+        def __init__(self):
+            self._pool = type("P", (), {"shutdown": lambda self, wait=False: reads.append("shutdown")})()
+
+        def trade_dates(self):
+            return sorted(stored)
+
+        def read_range(self, symbol, start, end, *, any_form=False, columns=None):
+            assert start == end and any_form and "source_id" in columns and "trading_status" in columns
+            reads.append((symbol, start))
+            return stored[start]
+
+    monkeypatch.setattr(gmd, "_reader", lambda root: Reader())
+    result = mvb.governed_official_open_source(root="/unused")(
+        "2330.TW", ["2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"])
+    assert result["latest_official_bar"] == "2026-12-01"
+    assert result["sessions"] == {
+        "2026-11-27": {"open": 2190.0, "source_ref": "daily_bars:2026-11-27:tw-official:twse_daily_quotes:TWSE:2330:h1"},
+        "2026-12-01": {"no_official_open": "not_traded",
+                       "source_ref": "daily_bars:2026-12-01:tw-official:twse_daily_quotes:TWSE:2330:h3"},
+    }
+    # One read per stored session; a session not stored yet is not read; the reader pool is released.
+    assert reads == [("2330.TW", "2026-11-27"), ("2330.TW", "2026-11-30"), ("2330.TW", "2026-12-01"), "shutdown"]
+
+
+def test_governed_official_open_watermark_ignores_collector_only_dates(monkeypatch):
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.research import governed_market_dataset as gmd
+
+    stored = {
+        "2026-11-27": [{"symbol": "2330.TW", "trade_date": "2026-11-27", "open": 2190.0,
+                        "source_id": "tw-official:twse_daily_quotes:TWSE:2330:h1", "trading_status": "traded"}],
+        "2026-11-30": [{"symbol": "2330.TW", "trade_date": "2026-11-30", "open": None,
+                        "source_id": "collector:2330:h2", "trading_status": "traded"}],
+    }
+    reads = []
+
+    class Reader:
+        def trade_dates(self):
+            return sorted(stored)
+
+        def read_range(self, symbol, start, end, *, any_form=False, columns=None):
+            reads.append(start)
+            return stored[start]
+
+    monkeypatch.setattr(gmd, "_reader", lambda root: Reader())
+    result = mvb.governed_official_open_source(root="/unused")("2330.TW", ["2026-11-27", "2026-11-30"])
+    assert result["latest_official_bar"] == "2026-11-27"
+    assert set(result["sessions"]) == {"2026-11-27"}
+    assert sorted(reads) == ["2026-11-27", "2026-11-30"]  # each date read once
+    stored.pop("2026-11-27")
+    assert mvb.governed_official_open_source(root="/unused")("2330.TW", [])["latest_official_bar"] is None
+
+
+def test_two_members_with_the_same_symbol_and_session_are_each_compared_and_completed(tmp_path):
+    """Source reads are shared per pass; the recorded-open comparison is per book (review P2)."""
+    source = _OfficialOpens()
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    member = {"artifact_id": "a", "version": "1.0.0", "checksum": "sha256:member", "virtual_only": True,
+              "view": {"direction": "LONG", "strength": 1}}
+    for day in ("2026-11-27", "2026-11-30"):
+        books.observe(binding_id="b", envelope_checksum="e", symbol="2330.TW", event_time=f"{day}T05:30:00Z",
+                      price=2230.0, open_price=100.0, source_ref="collector-close",
+                      members={"m1": member, "m2": member}, bar_frequency="1d")
+    source.official("2330.TW", "2026-11-27", 100.0)
+    source.official("2330.TW", "2026-11-30", 105.0)
+    source.calls.clear()
+    assert books.complete_official_opens() == 0
+    stored = _stored(path)["books"]
+    assert len(stored) == 2
+    for book in stored.values():
+        assert [r["open"] for r in book["observations"]] == [100.0, 100.0]
+        assert book["official_open"]["open_mismatch"] == {"2026-11-30T05:30:00Z": {
+            "recorded_open": 100.0, "official_open": 105.0, "source_ref": _official_ref("2026-11-30")}}
+    mismatches = [(m["event_time"], m["recorded_open"], m["official_open"])
+                  for summary in MemberVirtualBooks(path).snapshot() for m in summary["open_mismatch"]]
+    assert mismatches == [("2026-11-30T05:30:00Z", 100.0, 105.0)] * 2
+    # One shared source read in the pass for the symbol, not one per member.
+    assert [c[0] for c in source.calls] == ["2330.TW"]
+
+
+# --- pre-official-feed open completion (MEMBER-BOOK-PRE-OFFICIAL-FEED-OPEN-R1-20261208) ------------
+
+
+def _exchange_source_id(day, symbol="0050.TWSE", *, venue="twse"):
+    code = symbol.split(".")[0]
+    return f"collector:collector-tw-{venue}-price-history:{venue}-price-history-{day}-{code}:deadbeef1234"
+
+
+def _exchange_ref(day, symbol="0050.TWSE", *, venue="twse"):
+    return f"daily_bars:{day}:{_exchange_source_id(day, symbol, venue=venue)}"
+
+
+def test_pre_official_feed_session_completes_from_governed_exchange_bar_and_preserves_watermark(
+    tmp_path, monkeypatch
+):
+    """Hosted 衡岳 0050.TWSE shape: 2026-11-16 holds a tw-official repair row, 2026-11-17..19 hold only
+    collector-tw-twse-price-history rows (0050 open 94.05 on 2026-11-19), and OFFICIAL_FEED_START is
+    fixed at 2026-11-20 (first scheduled tw-twse-tpex-official-market run ingest-141a211ba11c)."""
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.research import governed_market_dataset as gmd
+
+    assert mvb.OFFICIAL_FEED_START == "2026-11-20"
+
+    twse_1118 = _exchange_source_id("2026-11-18", "0050.TWSE")
+    twse_1119 = _exchange_source_id("2026-11-19", "0050.TWSE")
+    official_1116 = "tw-official:tw_price_daily:TWSE:0050:repair20261116"
+    official_1120 = "tw-official:tw_price_daily:TWSE:0050:ingest141a21"
+    stored = {
+        "2026-11-16": [
+            {"symbol": "0050.TW", "trade_date": "2026-11-16", "open": 93.1,
+             "source_id": official_1116, "trading_status": "traded"},
+        ],
+        "2026-11-18": [
+            {"symbol": "0050.TW", "trade_date": "2026-11-18", "open": 93.8,
+             "source_id": twse_1118, "trading_status": "traded"},
+        ],
+        "2026-11-19": [
+            {"symbol": "0050.TW", "trade_date": "2026-11-19", "open": 94.05,
+             "source_id": twse_1119, "trading_status": "traded"},
+        ],
+        "2026-11-20": [
+            {"symbol": "0050.TW", "trade_date": "2026-11-20", "open": 94.6,
+             "source_id": official_1120, "trading_status": "traded"},
+        ],
+    }
+
+    class Reader:
+        def trade_dates(self):
+            return sorted(stored)
+
+        def read_range(self, symbol, start, end, *, any_form=False, columns=None):
+            assert start == end and any_form
+            return stored[start]
+
+    monkeypatch.setattr(gmd, "_reader", lambda root: Reader())
+    source = mvb.governed_official_open_source(root="/unused")
+
+    path = tmp_path / "hengyue.json"
+    # Admission fill already set 2026-11-18 open; live 2026-11-19 mark arrived with null open; 2026-11-20 official.
+    books = MemberVirtualBooks(path)
+    _mark(books, "0050.TWSE", "2026-11-18", 94.0, open_price=93.8)
+    _mark(books, "0050.TWSE", "2026-11-19", 94.5, open_price=None)
+    _mark(books, "0050.TWSE", "2026-11-20", 95.0, open_price=None)
+
+    reloaded = MemberVirtualBooks(path, official_open_source=source)
+    assert reloaded.complete_official_opens() == 2
+
+    [book] = _stored(path)["books"].values()
+    assert [r["open"] for r in book["observations"]] == [93.8, 94.05, 94.6]
+    assert book["official_open"]["completed"] == {
+        "2026-11-19T05:30:00Z": f"daily_bars:2026-11-19:{twse_1119}",
+        "2026-11-20T05:30:00Z": f"daily_bars:2026-11-20:{official_1120}",
+    }
+    assert book["official_open"]["latest_official_bar"] == "2026-11-20"
+    assert "open_mismatch" not in book["official_open"]
+
+    [summary] = MemberVirtualBooks(path).snapshot()
+    assert summary["official_open"]["unresolved"] == []
+    assert summary["fill_gaps"] == []
+    assert [(f["fill_time"][:10], f["filled"], f["price"]) for f in summary["fills"]] == [
+        ("2026-11-19", True, 94.05),
+        ("2026-11-20", True, 94.6),
+    ]
+    # Re-observing the completed pre-feed bar with open=None is accepted as the same mark, and a second
+    # completion pass writes nothing.
+    _mark(reloaded, "0050.TWSE", "2026-11-19", 94.5, open_price=None)
+    data = path.read_bytes()
+    assert MemberVirtualBooks(path, official_open_source=source).complete_official_opens() == 0
+    assert path.read_bytes() == data
+
+
+def test_pre_official_feed_repair_row_prefers_tw_official_over_exchange_row(tmp_path, monkeypatch):
+    """A pre-feed session holding a tw-official repair row (the 2026-11-16 shape) uses the tw-official row."""
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.research import governed_market_dataset as gmd
+
+    twse_1116 = _exchange_source_id("2026-11-16", "0050.TWSE")
+    official_1116 = "tw-official:tw_price_daily:TWSE:0050:repair20261116"
+    stored = {
+        "2026-11-16": [
+            {"symbol": "0050.TW", "trade_date": "2026-11-16", "open": 93.0,
+             "source_id": twse_1116, "trading_status": "traded"},
+            {"symbol": "0050.TW", "trade_date": "2026-11-16", "open": 93.25,
+             "source_id": official_1116, "trading_status": "traded"},
+        ],
+    }
+
+    class Reader:
+        def trade_dates(self):
+            return sorted(stored)
+
+        def read_range(self, symbol, start, end, *, any_form=False, columns=None):
+            return stored[start]
+
+    monkeypatch.setattr(gmd, "_reader", lambda root: Reader())
+    source = mvb.governed_official_open_source(root="/unused")
+
+    path = tmp_path / "repair-1116.json"
+    books = MemberVirtualBooks(path)
+    _mark(books, "0050.TWSE", "2026-11-16", 93.5, open_price=None)
+    assert MemberVirtualBooks(path, official_open_source=source).complete_official_opens() == 1
+    [book] = _stored(path)["books"].values()
+    assert book["observations"][0]["open"] == 93.25
+    assert book["official_open"]["completed"] == {
+        "2026-11-16T05:30:00Z": f"daily_bars:2026-11-16:{official_1116}",
+    }
+    # Adding exchange-only 2026-11-19 never moves latest_official_bar past the 2026-11-16 tw-official row.
+    stored["2026-11-19"] = [
+        {"symbol": "0050.TW", "trade_date": "2026-11-19", "open": 94.05,
+         "source_id": _exchange_source_id("2026-11-19", "0050.TWSE"), "trading_status": "traded"},
+    ]
+    assert mvb.governed_official_open_source(root="/unused")("0050.TWSE", ["2026-11-19"])["latest_official_bar"] == "2026-11-16"
+
+
+def test_session_on_or_after_official_feed_start_ignores_exchange_rows_and_stays_pending(
+    tmp_path, monkeypatch
+):
+    """On or after OFFICIAL_FEED_START (2026-11-20), non-official exchange rows never complete or move
+    latest_official_bar; both governed_official_open_source and _apply_official_opens enforce the cutoff."""
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.research import governed_market_dataset as gmd
+
+    twse_1120 = _exchange_source_id("2026-11-20", "0050.TWSE")
+    tpex_1121 = _exchange_source_id("2026-11-21", "6488.TPEX", venue="tpex")
+    stored = {
+        "2026-11-19": [
+            {"symbol": "0050.TW", "trade_date": "2026-11-19", "open": 94.05,
+             "source_id": _exchange_source_id("2026-11-19", "0050.TWSE"), "trading_status": "traded"},
+        ],
+        "2026-11-20": [
+            {"symbol": "0050.TW", "trade_date": "2026-11-20", "open": 94.6,
+             "source_id": twse_1120, "trading_status": "traded"},
+        ],
+        "2026-11-21": [
+            {"symbol": "0050.TW", "trade_date": "2026-11-21", "open": 95.1,
+             "source_id": tpex_1121, "trading_status": "traded"},
+        ],
+    }
+
+    class Reader:
+        def trade_dates(self):
+            return sorted(stored)
+
+        def read_range(self, symbol, start, end, *, any_form=False, columns=None):
+            return stored[start]
+
+    monkeypatch.setattr(gmd, "_reader", lambda root: Reader())
+    result = mvb.governed_official_open_source(root="/unused")(
+        "0050.TWSE", ["2026-11-19", "2026-11-20", "2026-11-21"]
+    )
+    assert result["latest_official_bar"] is None  # collector-only days never move the official watermark
+    assert set(result["sessions"]) == {"2026-11-19"}
+    assert result["sessions"]["2026-11-19"]["open"] == 94.05
+
+    # Defense in depth: even if a custom source returns an exchange-published ref on/after OFFICIAL_FEED_START
+    # or an arbitrary non-exchange collector ref before OFFICIAL_FEED_START, MemberVirtualBooks refuses it.
+    custom = _OfficialOpens(bars={
+        ("0050.TWSE", "2026-11-18"): {"open": 93.8, "source_ref": "daily_bars:2026-11-18:collector:other:0050"},
+        ("0050.TWSE", "2026-11-19"): {"open": 94.05, "source_ref": _exchange_ref("2026-11-19", "0050.TWSE")},
+        ("0050.TWSE", "2026-11-20"): {"open": 94.6, "source_ref": _exchange_ref("2026-11-20", "0050.TWSE")},
+        ("0050.TWSE", "2026-11-21"): {"open": 95.1, "source_ref": _exchange_ref("2026-11-21", "0050.TWSE")},
+    })
+    path = tmp_path / "cutoff.json"
+    books = MemberVirtualBooks(path)
+    _mark(books, "0050.TWSE", "2026-11-18", 94.0, open_price=None)
+    _mark(books, "0050.TWSE", "2026-11-19", 94.5, open_price=None)
+    _mark(books, "0050.TWSE", "2026-11-20", 95.0, open_price=None)
+    _mark(books, "0050.TWSE", "2026-11-21", 95.5, open_price=None)
+
+    reloaded = MemberVirtualBooks(path, official_open_source=custom)
+    assert reloaded.complete_official_opens() == 1
+    [book] = _stored(path)["books"].values()
+    assert [r["open"] for r in book["observations"]] == [None, 94.05, None, None]
+    assert book["official_open"]["completed"] == {
+        "2026-11-19T05:30:00Z": _exchange_ref("2026-11-19", "0050.TWSE"),
+    }
+    [summary] = MemberVirtualBooks(path).snapshot()
+    assert [u["session"] for u in summary["official_open"]["unresolved"]] == [
+        "2026-11-18", "2026-11-20", "2026-11-21"
+    ]
+    # A non-null open on/after OFFICIAL_FEED_START is neither overwritten nor mismatched by an exchange row.
+    recorded_path = tmp_path / "cutoff-recorded.json"
+    recorded_books = MemberVirtualBooks(recorded_path)
+    _mark(recorded_books, "0050.TWSE", "2026-11-20", 95.0, open_price=94.0)
+    assert MemberVirtualBooks(recorded_path, official_open_source=custom).complete_official_opens() == 0
+    [recorded_book] = _stored(recorded_path)["books"].values()
+    assert recorded_book["observations"][0]["open"] == 94.0
+    assert "open_mismatch" not in (recorded_book.get("official_open") or {})
+
+
+def test_pre_official_feed_non_null_open_is_unchanged_and_disagreement_lands_in_open_mismatch(
+    tmp_path, monkeypatch
+):
+    """A non-null recorded open is never overwritten; a matching pre-feed exchange bar leaves it clean
+    and a disagreeing pre-feed exchange bar is recorded in open_mismatch with that source_ref."""
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.research import governed_market_dataset as gmd
+
+    twse_1118 = _exchange_source_id("2026-11-18", "2330.TWSE")
+    twse_1119 = _exchange_source_id("2026-11-19", "2330.TWSE")
+    stored = {
+        "2026-11-18": [
+            {"symbol": "2330.TW", "trade_date": "2026-11-18", "open": 1000.0,
+             "source_id": twse_1118, "trading_status": "traded"},
+        ],
+        "2026-11-19": [
+            {"symbol": "2330.TW", "trade_date": "2026-11-19", "open": 1015.0,
+             "source_id": twse_1119, "trading_status": "traded"},
+        ],
+    }
+
+    class Reader:
+        def trade_dates(self):
+            return sorted(stored)
+
+        def read_range(self, symbol, start, end, *, any_form=False, columns=None):
+            return stored[start]
+
+    monkeypatch.setattr(gmd, "_reader", lambda root: Reader())
+    source = mvb.governed_official_open_source(root="/unused")
+
+    path = tmp_path / "mismatch-prefeed.json"
+    books = MemberVirtualBooks(path)
+    _mark(books, "2330.TWSE", "2026-11-18", 1005.0, open_price=1000.0)
+    _mark(books, "2330.TWSE", "2026-11-19", 1020.0, open_price=1010.0)
+
+    reloaded = MemberVirtualBooks(path, official_open_source=source)
+    assert reloaded.complete_official_opens() == 0
+    [book] = _stored(path)["books"].values()
+    assert [r["open"] for r in book["observations"]] == [1000.0, 1010.0]
+    [summary] = MemberVirtualBooks(path).snapshot()
+    assert summary["open_mismatch"] == [{
+        "symbol": "2330.TWSE",
+        "event_time": "2026-11-19T05:30:00Z",
+        "recorded_open": 1010.0,
+        "official_open": 1015.0,
+        "source_ref": f"daily_bars:2026-11-19:{twse_1119}",
+    }]
+    assert summary["fills"][0]["price"] == 1010.0
+
+
+def test_pre_official_feed_not_traded_and_tpex_exchange_rows(tmp_path, monkeypatch):
+    """Pre-feed TPEx exchange rows complete when traded with a usable open; a not_traded exchange row
+    records the existing named no_official_open reason; an unusable/missing open stays pending."""
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.research import governed_market_dataset as gmd
+
+    tpex_1117 = _exchange_source_id("2026-11-17", "6488.TPEX", venue="tpex")
+    tpex_1118 = _exchange_source_id("2026-11-18", "6488.TPEX", venue="tpex")
+    tpex_1119 = _exchange_source_id("2026-11-19", "6488.TPEX", venue="tpex")
+    stored = {
+        "2026-11-17": [
+            {"symbol": "6488.TWO", "trade_date": "2026-11-17", "open": 412.5,
+             "source_id": tpex_1117, "trading_status": "traded"},
+        ],
+        "2026-11-18": [
+            {"symbol": "6488.TWO", "trade_date": "2026-11-18", "open": None,
+             "source_id": tpex_1118, "trading_status": "not_traded"},
+        ],
+        "2026-11-19": [
+            {"symbol": "6488.TWO", "trade_date": "2026-11-19", "open": None,
+             "source_id": tpex_1119, "trading_status": "traded"},
+        ],
+    }
+
+    class Reader:
+        def trade_dates(self):
+            return sorted(stored)
+
+        def read_range(self, symbol, start, end, *, any_form=False, columns=None):
+            return stored[start]
+
+    monkeypatch.setattr(gmd, "_reader", lambda root: Reader())
+    source = mvb.governed_official_open_source(root="/unused")
+
+    path = tmp_path / "tpex-prefeed.json"
+    books = MemberVirtualBooks(path)
+    _mark(books, "6488.TPEX", "2026-11-17", 415.0, open_price=None)
+    _mark(books, "6488.TPEX", "2026-11-18", 415.0, open_price=None)
+    _mark(books, "6488.TPEX", "2026-11-19", 416.0, open_price=None)
+
+    assert MemberVirtualBooks(path, official_open_source=source).complete_official_opens() == 1
+    [summary] = MemberVirtualBooks(path).snapshot()
+    assert summary["official_open"]["completed"] == 1
+    assert summary["official_open"]["no_official_open"] == [{
+        "symbol": "6488.TPEX",
+        "event_time": "2026-11-18T05:30:00Z",
+        "reason": "not_traded",
+        "source_ref": f"daily_bars:2026-11-18:{tpex_1118}",
+    }]
+    assert summary["fills"][0]["no_official_open_reason"] == "not_traded"
+    assert summary["official_open"]["unresolved"] == [{
+        "symbol": "6488.TPEX",
+        "event_time": "2026-11-19T05:30:00Z",
+        "session": "2026-11-19",
+    }]
+
+
+# --- corporate action adjustment (PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202) ---
+
+
+def test_member_virtual_book_0050_split_adjusts_units_and_marks_without_return_jump(tmp_path):
+    from services.execution.lean_runtime.member_virtual_book import (
+        gate_basis_metrics,
+        governed_corporate_action_source,
+    )
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id, persist_verified_actions
+
+    ca_root = tmp_path / "market_data_store"
+    split_0050 = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "0050", "split", "2025-06-18"),
+        "venue": "TWSE",
+        "symbol": "0050",
+        "action_type": "split",
+        "effective_date": "2025-06-18",
+        "halt_start": "2025-06-11",
+        "resume_date": "2025-06-18",
+        "previous_close": 188.65,
+        "reference_price": 47.16,
+        "quantity_factor": 4.0,
+        "price_factor": 47.16 / 188.65,
+        "capital_return": None,
+        "cash_dividend": None,
+        "adjustment_eligible": True,
+        "available_time": "2025-06-10T10:00:00Z",
+    }
+    persist_verified_actions(ca_root, [split_0050])
+
+    path = tmp_path / "persona-0050.json"
+    books = MemberVirtualBooks(
+        path,
+        corporate_action_source=governed_corporate_action_source(root=ca_root),
+    )
+    _mark(books, "0050.TW", "2025-06-09", 185.0, direction="LONG", open_price=184.0)
+    _mark(books, "0050.TW", "2025-06-10", 188.65, direction="LONG", open_price=186.0)
+    [summary] = _mark(books, "0050.TW", "2025-06-18", 47.57, direction="LONG", open_price=47.16)
+
+    # Across the ex-date (2025-06-10 -> 2025-06-18), return is ~+0.87%, NOT -74.8%!
+    assert len(summary["returns"]) == 2
+    assert summary["returns"][0] == _pytest.approx(188.65 / 186.0 - 1.0, rel=1e-9)
+    assert summary["returns"][1] == _pytest.approx(47.57 / 47.16 - 1.0, rel=1e-9)
+    assert abs(summary["returns"][1]) < 0.02
+    assert summary["underlyings"][0]["units_factor"] == _pytest.approx(4.0)
+    assert [a["action_id"] for a in summary["corporate_actions"]] == [split_0050["action_id"]]
+
+    # Second application is a no-op.
+    assert books.apply_corporate_actions([split_0050]) == 0
+
+    # Gate basis replay scales held shares x4 across the split without a crash.
+    gate, reason = gate_basis_metrics(list(books.books.values()), order_quantity=100)
+    assert reason is None and gate is not None
+    assert gate["max_drawdown"] < 0.02
+
+    # Re-observing an existing bar still succeeds (_same_mark unaffected).
+    _mark(books, "0050.TW", "2025-06-18", 47.57, direction="LONG", open_price=47.16)
+
+
+def test_member_virtual_book_reverse_split_capital_reduction_and_cash_dividend_unadjusted(tmp_path):
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id
+
+    cap_red = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "2371", "capital_reduction", "2025-06-23"),
+        "venue": "TWSE",
+        "symbol": "2371",
+        "action_type": "capital_reduction",
+        "effective_date": "2025-06-23",
+        "previous_close": 100.0,
+        "reference_price": 122.5,
+        "quantity_factor": 0.8,
+        "price_factor": 1.225,
+        "capital_return": 2.0,
+        "adjustment_eligible": True,
+        "available_time": "2025-06-10T10:00:00Z",
+    }
+    cash_div = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "2317", "cash_dividend", "2025-07-30"),
+        "venue": "TWSE",
+        "symbol": "2317",
+        "action_type": "cash_dividend",
+        "effective_date": "2025-07-30",
+        "previous_close": 200.0,
+        "reference_price": 195.0,
+        "quantity_factor": 1.0,
+        "price_factor": 1.0,
+        "cash_dividend": 5.0,
+        "adjustment_eligible": False,
+        "available_time": "2025-07-29T10:00:00Z",
+    }
+    books = MemberVirtualBooks(tmp_path / "p.json")
+    _mark(books, "2371.TW", "2025-06-09", 99.0, direction="LONG", open_price=98.0)
+    _mark(books, "2371.TW", "2025-06-10", 100.0, direction="LONG", open_price=99.5)
+    _mark(books, "2371.TW", "2025-06-23", 122.5, direction="LONG", open_price=122.5)
+    assert books.apply_corporate_actions([cap_red]) == 1
+    [cap_summary] = books.snapshot()
+    assert cap_summary["returns"][1] == _pytest.approx(0.0, abs=1e-9)
+    assert cap_summary["underlyings"][0]["units_factor"] == _pytest.approx(0.8)
+
+    books_cd = MemberVirtualBooks(tmp_path / "cd.json")
+    _mark(books_cd, "2317.TW", "2025-07-29", 200.0, direction="LONG", open_price=199.0)
+    _mark(books_cd, "2317.TW", "2025-07-30", 195.0, direction="LONG", open_price=195.0)
+    assert books_cd.apply_corporate_actions([cash_div]) == 0
+    [cd_summary] = books_cd.snapshot()
+    assert "corporate_actions" not in cd_summary
+    assert cd_summary["returns"][0] == _pytest.approx(0.0, abs=1e-9)
+
+
+def test_member_virtual_book_truncated_reverse_split_00632r_exact_ratio(tmp_path):
+    from services.execution.lean_runtime.member_virtual_book import gate_basis_metrics
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id
+
+    rev_00632r = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "00632R", "reverse_split", "2024-12-11"),
+        "venue": "TWSE",
+        "symbol": "00632R",
+        "action_type": "reverse_split",
+        "effective_date": "2024-12-11",
+        "halt_start": "2024-12-04",
+        "resume_date": "2024-12-11",
+        "previous_close": 3.28,
+        "reference_price": 22.96,
+        "ratio_as_published": "0.14285714",
+        "quantity_factor": 0.14285714,
+        "price_factor": 22.96 / 3.28,
+        "capital_return": None,
+        "cash_dividend": None,
+        "adjustment_eligible": True,
+        "available_time": "2024-12-03T10:00:00Z",
+    }
+    books = MemberVirtualBooks(tmp_path / "00632r.json")
+    _mark(books, "00632R.TW", "2024-12-02", 3.25, direction="LONG", open_price=3.24)
+    _mark(books, "00632R.TW", "2024-12-03", 3.28, direction="LONG", open_price=3.26)
+    _mark(books, "00632R.TW", "2024-12-11", 23.00, direction="FLAT", open_price=22.96)
+    assert books.apply_corporate_actions([rev_00632r]) == 1
+    [summary] = books.snapshot()
+    assert summary["underlyings"][0]["units_factor"] == _pytest.approx(1.0 / 7.0, rel=1e-12)
+    assert summary["returns"][1] == _pytest.approx(23.00 / 22.96 - 1.0, rel=1e-9)
+    assert abs(summary["returns"][1]) < 0.01
+
+    # Gate basis replay with 7000 shares converts cleanly to 1000 shares without a spurious fractional cash jump.
+    gate, reason = gate_basis_metrics(list(books.books.values()), order_quantity=7000)
+    assert reason is None and gate is not None
+    assert gate["max_drawdown"] < 0.01
+
+

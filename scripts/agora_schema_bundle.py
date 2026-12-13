@@ -71,6 +71,26 @@ def build_index() -> dict:
     }
 
 
+# The release manifest is the one bundle member that is re-published for each Registry release; a
+# published bundle keeps its original pin, so a later bundle that re-pins the current bytes supersedes it.
+SUPERSEDABLE_MEMBERS = frozenset({"services/control-plane/specs/agora/widget_registry.release.json"})
+
+
+def _superseded_by_later_bundle(rel_path: str, actual: str, index: dict) -> bool:
+    if rel_path not in SUPERSEDABLE_MEMBERS:
+        return False
+
+    def version_key(bundle: dict) -> tuple:
+        return tuple(int(part) for part in str(bundle.get("bundle_version", "0")).split("."))
+
+    member = rel_path.replace("services/control-plane/", "", 1)
+    for path in AGORA_SPECS.glob("bundle_index.v*.json"):
+        later = json.loads(path.read_text())
+        if version_key(later) > version_key(index) and later.get("files", {}).get(member) == actual:
+            return True
+    return False
+
+
 def verify_index(index: dict) -> bool:
     ok = True
     entries = {f"services/control-plane/{p}": h for p, h in index["files"].items()}
@@ -85,7 +105,9 @@ def verify_index(index: dict) -> bool:
             ok = False
             continue
         actual = sha256_file(path)
-        if actual != expected:
+        if actual != expected and _superseded_by_later_bundle(rel_path, actual, index):
+            print(f"SUPERSEDED: {rel_path}")
+        elif actual != expected:
             print(f"DIGEST MISMATCH: {rel_path}", file=sys.stderr)
             print(f"  expected: {expected}", file=sys.stderr)
             print(f"  actual:   {actual}", file=sys.stderr)

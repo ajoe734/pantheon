@@ -14,7 +14,7 @@ import common
 import permission_broker
 import provider_permissions
 from provider_permissions import ROOT, _verified_claude_hooks
-from rewrite import task_state_store
+from rewrite import provider_health, task_state_store
 
 
 class ProviderPermissionsTest(unittest.TestCase):
@@ -1342,10 +1342,9 @@ EOF
         )
 
         # The explicit timeout does not merge the two provider lanes' distinct
-        # credential homes or retry state.  The shared account id below is a
-        # separate, deliberate statement about the upstream identity and is not
-        # something this timeout may change: see
-        # test_live_antigravity_lanes_share_one_upstream_account.
+        # credential homes or retry state.  The account ids are a separate,
+        # deliberate statement about the upstream identity: see
+        # test_live_antigravity_lanes_use_separate_upstream_accounts.
         antigravity_provider = config["providers"]["antigravity"]
         antigravity2_provider = config["providers"]["antigravity2"]
         self.assertNotEqual(
@@ -1354,38 +1353,25 @@ EOF
         )
         self.assertEqual(antigravity_provider["retry"], antigravity2_provider["retry"])
 
-    def test_live_antigravity_lanes_share_one_upstream_account(self) -> None:
-        """Both antigravity lanes authenticate one upstream Google account.
+    def test_live_antigravity_lanes_use_separate_upstream_accounts(self) -> None:
+        """Each antigravity lane authenticates its own upstream Google account.
 
-        They keep separate credential homes and separate OAuth token files, but
-        both tokens carry the same consumer identity, so one upstream rate
-        limit hits both.  ``account`` is the only schema the config validator
-        accepts for that (``account_group``/``quota_group``/``dispatch_group``
-        are rejected as deprecated aliases by
-        ``supervisor.validate_provider_accounts``), so the shared identity has
-        to be declared there.
-
-        When the lanes declared two accounts they formed two credential groups,
-        each published its own auth verdict, and a lane-scoped probe failure
-        reassigned owned tasks to the sibling lane that shared the very same
-        dead credential -- the tasks then bounced back and forth.
+        Since 2026-12-10 the two credential homes hold different consumer
+        identities, so quota exhaustion on one must not pause the other.
+        ``account`` has to follow the real login: if both homes are ever logged
+        in to one Google account again, declare one shared ``account`` here.
+        Two accounts over one credential made recovery bounce tasks between
+        lanes that were both exhausted.
         """
         config = json.loads((Path(ROOT) / ".orchestrator" / "config.json").read_text(encoding="utf-8"))
 
         antigravity_provider = config["providers"]["antigravity"]
         antigravity2_provider = config["providers"]["antigravity2"]
 
-        self.assertEqual(antigravity_provider["account"], antigravity2_provider["account"])
-        self.assertEqual(
+        self.assertNotEqual(antigravity_provider["account"], antigravity2_provider["account"])
+        self.assertNotEqual(
             provider_permissions._antigravity_credential_group(config, "antigravity"),
             provider_permissions._antigravity_credential_group(config, "antigravity2"),
-        )
-
-        # One shared account must not collapse the lanes into one worker
-        # identity: separate homes keep the two token files independent.
-        self.assertNotEqual(
-            antigravity_provider["antigravity"].get("home"),
-            antigravity2_provider["antigravity"].get("home"),
         )
         self.assertNotEqual(
             provider_permissions._antigravity_home(config, "antigravity"),
@@ -1649,6 +1635,117 @@ EOF
         self.assertEqual(probe["status"], "ready")
         run_cmd.assert_called_once()
 
+    def _capacity_probe(self, events, *, code=1, stderr="", legacy=""):
+        def run(command, **kwargs):
+            output = legacy
+            if command[command.index("--output-format") + 1] == "stream-json":
+                output = "\n".join(json.dumps(event) for event in events)
+            return subprocess.CompletedProcess(command, code, output, stderr)
+
+        with (
+            mock.patch.object(provider_permissions, "_claude_auth_status_payload", return_value={}),
+            mock.patch.object(provider_permissions, "claude_auth_ready", return_value=True),
+            mock.patch.object(provider_permissions, "run_command", side_effect=run) as prompt,
+        ):
+            probe = provider_permissions._claude_auth_probe(
+                {}, "claude", "synthetic-cli", {"HOME": "/synthetic"}, check_capacity=True,
+            )
+        prompt.assert_called_once()
+        command = prompt.call_args.args[0]
+        self.assertEqual(command.count("-p"), 1)
+        self.assertIn("--no-session-persistence", command)
+        self.assertIn("stream-json", command)
+        self.assertIn("--verbose", command)
+        self.assertIn("--strict-mcp-config", command)
+        self.assertEqual(command[command.index("--tools") + 1], "")
+        self.assertNotIn("private-marker", json.dumps(probe))
+        return probe
+
+    def test_capacity_rejection_survives_generic_result_and_apply_probe(self):
+        observed = datetime(2026, 12, 12, 18, 15, 26, tzinfo=timezone.utc)
+        legacy = "You've hit your weekly limit · resets Dec 14, 12pm (UTC)"
+        self.assertIsNone(provider_permissions.parse_quota_reset_at(legacy))
+        for window, epoch, expected in (
+            ("seven_day", 1797249600, "2026-12-14T12:00:00Z"),
+            ("five_hour", 1797106200, "2026-12-12T20:10:00Z"),
+        ):
+            with self.subTest(window=window):
+                probe = self._capacity_probe([
+                    {"type": "rate_limit_event", "rate_limit_info": {
+                        "status": "allowed_warning", "resetsAt": 1797100000}},
+                    {"type": "rate_limit_event", "rate_limit_info": {
+                        "status": "rejected", "rateLimitType": window,
+                        "window": {"status": "allowed", "resetsAt": 1797200000},
+                        "resetsAt": epoch}},
+                    {"type": "result", "is_error": True, "result": "private-marker"},
+                ], legacy=legacy)
+                self.assertFalse(probe["ready"])
+                self.assertEqual(probe["status"], "quota_reached")
+                health = provider_health.apply_probe(
+                    {}, endpoint_id="claude", account_id="shared", probe=probe, observed_at=observed,
+                )
+                account = health["accounts"]["shared"]
+                self.assertEqual(account["retry_at"], expected)
+                self.assertEqual(account["quota_reset_at"], expected)
+                self.assertEqual(account["reason_kind"], "quota_terminal")
+                self.assertEqual(health["endpoints"]["claude"]["state"], "healthy")
+
+    def test_capacity_warning_and_nested_rejection_do_not_override_final_answer(self):
+        nested = {"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1797249600,
+        }}
+        noise = [
+            {"type": "assistant", "message": nested, "text": "OK"},
+            {"type": "system", "init": "private-marker"},
+            {"type": "rate_limit_event", "rate_limit_info": {
+                "status": "allowed_warning", "rateLimitType": "seven_day",
+                "overageStatus": "rejected", "resetsAt": 1797249600}},
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "unknown"}},
+        ]
+        success = {"type": "result", "subtype": "success", "is_error": False, "result": "OK"}
+        probe = self._capacity_probe(noise + [success], code=0)
+        self.assertTrue(probe["ready"])
+        self.assertNotIn("quota_reset_at", probe)
+        for tail, code in (
+            ([], 0), ([success], 1), ([{**success, "is_error": True}], 0),
+            ([{**success, "subtype": "error_max_turns"}], 0),
+            ([{**success, "result": "OK\nprivate-marker"}], 0),
+            ([success, {"type": "result", "result": "private-marker"}], 0),
+            ([{"type": "result", "result": {"text": "OK"}}], 0),
+        ):
+            with self.subTest(tail=tail, code=code):
+                probe = self._capacity_probe(noise + tail, code=code, stderr="OK")
+                self.assertFalse(probe["ready"])
+                self.assertNotEqual(probe["status"], "quota_reached")
+                self.assertNotIn("quota_reset_at", probe)
+        auth = self._capacity_probe(noise + [{"type": "result", "is_error": True,
+                                              "api_error_status": 401, "result": "private-marker"}])
+        self.assertEqual(auth["status"], "auth_failed")
+
+    def test_capacity_rejection_without_valid_epoch_uses_only_text_or_default_retry(self):
+        observed = datetime(2026, 12, 12, 18, 15, 26, tzinfo=timezone.utc)
+        for epoch in (None, True, -1, 1797249600.5, 1797249600000, "invalid", {"resetsAt": 1797249600}):
+            with self.subTest(epoch=epoch):
+                info = {"status": "rejected", "nested": {"resetsAt": 1797249600}}
+                if epoch is not None:
+                    info["resetsAt"] = epoch
+                probe = self._capacity_probe([
+                    {"type": "rate_limit_event", "rate_limit_info": info},
+                    {"type": "result", "result": "OK", "other": {"resetsAt": 1797249600}},
+                ], code=0)
+                self.assertFalse(probe["ready"])
+                self.assertEqual(probe["status"], "quota_reached")
+                self.assertNotIn("quota_reset_at", probe)
+                health = provider_health.apply_probe(
+                    {}, endpoint_id="claude", account_id="shared", probe=probe, observed_at=observed,
+                )
+                self.assertEqual(health["accounts"]["shared"]["retry_at"], "2026-12-12T18:16:26Z")
+        text = self._capacity_probe([
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1797249600}},
+            {"type": "result", "is_error": True, "result": "Hit your limit. Reset 2026-12-12 20:10 UTC"},
+        ])
+        self.assertEqual(text["quota_reset_at"], "2026-12-12T20:10:00Z")
+
     def test_claude_probe_ready_classifications(self) -> None:
         # 1. Quota reached
         ready, err, status = provider_permissions._claude_probe_ready(1, "", "hit your weekly limit")
@@ -1761,6 +1858,9 @@ EOF
         self.assertIn("--ephemeral", command)
         self.assertEqual(command[command.index("--model") + 1], "gpt-6-astra")
         self.assertIn('model_reasoning_effort="high"', command)
+        self.assertIn('approval_policy="never"', command)
+        self.assertFalse([arg for arg in command if arg.startswith("ask_for_approval")])
+        self.assertEqual(command[command.index("-s") + 1], "read-only")
         env = run_command.call_args.kwargs["env"]
         self.assertEqual(env["CODEX_HOME"], str(home))
         self.assertNotIn("CODEX_SESSION_ID", env)

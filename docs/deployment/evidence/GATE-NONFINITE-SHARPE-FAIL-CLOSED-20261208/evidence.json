@@ -1,0 +1,241 @@
+{
+  "task_id": "GATE-NONFINITE-SHARPE-FAIL-CLOSED-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "delivery_state": "in_review_pr",
+  "base_dev_sha": "e6cfcd34741051327467a1a3a9a4dc17d5a8d0c3",
+  "code_commit_sha": "8bcd1904abbdef78ccab6ce8ef3524ef03b2e886",
+  "merge_dev_commit_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+  "pre_rebase_full_suite_sha": "22391f4ccb83b572b03d560a715302f04b0ff62b",
+  "acceptance": {
+    "1_adapter_aggregate_single_helper": {
+      "file": "services/research/vectorbt/adapter/vectorbt_adapter.py",
+      "helper": "_aggregate_sharpe_metrics (line 937), used by both StubVectorbtBackend.run (line 850) and VectorbtBackend.run (line 1299); no second copy",
+      "behavior": [
+        "Averages mean_sharpe_ratio over instruments with a finite Sharpe.",
+        "Excludes instruments whose Sharpe is undefined for an explained reason (no_trading_activity, zero_return_variance) and reports sharpe_instruments_defined and sharpe_instruments_excluded (by reason).",
+        "Keeps mean_sharpe_ratio non-finite when no instrument has a finite Sharpe or when any instrument has an unexplained non-finite Sharpe.",
+        "Preserves per-instrument values, per-instrument reasons, and aggregate sharpe_undefined_reason semantics (only set when the aggregate itself is non-finite and every non-finite instrument is explained; training-session main.py ~1650-1675 and services/research/vectorbt/test_adapter.py ~615-650 pass unchanged).",
+        "_summarize_window_result (line 2773) carries sharpe_instruments_defined, sharpe_instruments_excluded, and sharpe_undefined_reason into IS, OOS, and walk-forward window summaries."
+      ],
+      "tests": [
+        "services/research/vectorbt/test_adapter.py:628 test_flat_bars_report_no_trading_activity (unchanged, passes)",
+        "services/research/vectorbt/test_adapter.py:641 test_traded_nonfinite_sharpe_is_not_explained (unchanged, passes)",
+        "services/research/vectorbt/test_adapter.py:651 test_mixed_basket_excludes_untraded_instrument_from_aggregate_mean",
+        "services/research/vectorbt/test_adapter.py:695 test_all_flat_reports_zero_defined_and_excluded_counts",
+        "services/research/vectorbt/test_adapter.py:703 test_unexplained_nonfinite_instrument_keeps_aggregate_nonfinite"
+      ]
+    },
+    "2_daily_degenerate_variance": {
+      "file": "services/research/vectorbt/adapter/vectorbt_adapter.py",
+      "helpers": "SHARPE_STD_EPSILON = 1e-12 (line 145), _return_std (line 148), _portfolio_daily_sharpe (line 886), _sharpe_undefined_reason (line 906), _annotate_sharpe_reason (line 929)",
+      "behavior": "Both daily paths of VectorbtBackend.run (canonical strategy artifact daily path and MA-crossover daily path) apply return std <= 1e-12 (ddof=1). A degenerate-variance return series (including 30 constant 0.1% returns where vectorbt 1.1.1 returns 2.8875e16, and all-zero returns where vectorbt 1.1.1 returns inf) returns NaN rather than a huge finite number and is classified by _sharpe_undefined_reason (no_trading_activity when trade_count == 0, zero_return_variance when return_std <= 1e-12 or zero return/drawdown).",
+      "tests": [
+        "services/research/vectorbt/test_adapter.py:729 test_daily_degenerate_variance_constant_nonzero_and_all_zero_returns"
+      ]
+    },
+    "3_gate_fail_closed": {
+      "file": "services/research/replication/gate.py",
+      "helpers": "_parse_finite_sharpe (line 67), _window_sharpe_undefined_reason (line 80), _window_sharpe_instrument_counts (line 110), _format_sharpe_evidence (line 129), real_backtest_validation (lines 1736-1919)",
+      "behavior": [
+        "Added check sharpe_values_finite requiring in-sample, out-of-sample, buy-and-hold, tw_0050, and every walk-forward fold Sharpe to be finite numbers.",
+        "Guarded oos_sharpe_positive_after_costs, oos_sharpe_exceeds_deflated_threshold, oos_sharpe_beats_buy_and_hold, and walk_forward_consistent_across_folds so none can evaluate True from a non-finite input.",
+        "Stored non-finite values as null in details (in_sample_sharpe_ratio, out_of_sample_sharpe_ratio, deflated_sharpe_ratio, buy_and_hold_sharpe_ratio, tw_0050_sharpe_ratio, walk_forward_fold_sharpes), added undefined_sharpe mapping each undefined window to the adapter reason, carried window instrument counts into sharpe_instruments, and formatted evidence text as 'undefined' instead of 'inf'.",
+        "Strict JSON serialization json.dumps(details, allow_nan=False) succeeds for every case."
+      ],
+      "lockstep_contract_alignment": {
+        "file": "services/registry/promotion/gate.py",
+        "lines": "245-305",
+        "reason": "PromotionGate.verify_admitted_replication_proof recomputes real_backtest_validation expected_checks and enforces exact dict equality (dict(checks) != expected_checks). Without adding sharpe_values_finite and math.isfinite guards there, every admitted proof from ReplicationGate is rejected by PromotionGate, breaking services/research/tests/test_evolution_gate_executor.py, services/research/tests/test_pool_evolution_integration.py, services/registry, and services/evolution."
+      },
+      "tests": [
+        "services/research/replication/test_gate.py:593 test_nonfinite_sharpe_20261207_shape_fails_closed_with_json_safe_details",
+        "services/research/replication/test_gate.py:644 test_in_sample_undefined_only_fails_sharpe_values_finite",
+        "services/research/replication/test_gate.py:668 test_walk_forward_fold_inf_fails_walk_forward_and_sharpe_finite",
+        "services/research/replication/test_gate.py:692 test_benchmark_nonfinite_sharpe_fails_sharpe_finite_and_beats_buy_and_hold",
+        "services/research/replication/test_gate.py:715 test_fully_finite_candidate_passes_unchanged_and_serializes_cleanly"
+      ]
+    },
+    "4_other_readers_audit": [
+      {
+        "reader": "services/research/alpha_replication/revalidation_worker.py (~898, ~1137)",
+        "owner": "Research / Discovery (alpha_replication)",
+        "can_nonfinite_still_reach": true,
+        "behavior": "Line ~898 reads in_sample_sharpe_ratio / out_of_sample_sharpe_ratio from backtest_summary into ResearchMemoryOutboxRecord.metrics. When backtest_summary comes from real_backtest_validation details, non-finite values are now null. However, line ~1137 falls back to reading raw backtest_eval['in_sample']['sharpe_ratio'] and backtest_eval['out_of_sample']['sharpe_ratio'] when gate_metadata lacks backtest_summary (e.g. early gate refusal); an all-undefined or unexplained-nonfinite window still propagates raw NaN/Inf into run_metadata['backtest_summary'] and the memory outbox payload.",
+        "disposition": "residual_finding"
+      },
+      {
+        "reader": "services/research/alpha_replication/evolution_executor.py (~359)",
+        "owner": "Research / Evolution (alpha_replication)",
+        "can_nonfinite_still_reach": false,
+        "behavior": "Reads details.get('in_sample_sharpe_ratio') and details.get('out_of_sample_sharpe_ratio') from real_backtest_validation details, which now stores null instead of NaN/Inf. No arithmetic is performed on them. (Note: the separate raw backtest_evaluation dict returned at line 386 still carries adapter window summaries.)",
+        "disposition": "protected_by_gate_details"
+      },
+      {
+        "reader": "services/persona/remaining_gap_validation.py (~834)",
+        "owner": "Persona (services/persona)",
+        "can_nonfinite_still_reach": true,
+        "behavior": "_backtest_score computes float(metrics['mean_total_return']) + 0.1 * float(metrics['mean_sharpe_ratio']) - 0.5 * float(metrics['mean_max_drawdown']) directly from run_vectorbt_workflow without going through the replication gate. If all instruments are flat/zero-variance or any is unexplained non-finite, _backtest_score produces NaN/Inf, poisoning before_score/after_score/improvement comparisons and telemetry pnl.",
+        "disposition": "residual_finding"
+      },
+      {
+        "reader": "services/research/main.py (~5342; also ~2855, ~4262)",
+        "owner": "Research (services/research)",
+        "can_nonfinite_still_reach": true,
+        "behavior": "Line ~5342 reads float(agg_m.get('mean_sharpe_ratio', 0.0)) directly from run_vectorbt_workflow for direct stage execution; an all-undefined or unexplained-nonfinite basket emits a non-finite float that either fails strict FastAPI JSON serialization (HTTP 500) or writes non-standard NaN/Infinity tokens to research_runs.json. Lines ~2855 and ~4262 read real_backtest_validation details / bt_summary and are protected whenever bt_summary comes from the gate.",
+        "disposition": "residual_finding"
+      },
+      {
+        "reader": "services/research/experiment_orchestrator/parallel_dispatch.py (~115, ~371)",
+        "owner": "Research (experiment_orchestrator)",
+        "can_nonfinite_still_reach": true,
+        "behavior": "_run_vectorbt_backend (~371) calls run_vectorbt_workflow directly and passes mean_sharpe_ratio through _number_or_none, which does not check math.isfinite. build_comparison_summary (~115) passes sharpe_by_backend into _agreement_score -> _sign, which treats +inf as +1 (spurious positive agreement) and NaN as 0, while leaking non-finite floats into comparison summaries.",
+        "disposition": "residual_finding"
+      },
+      {
+        "reader": "services/training-session (main.py ~1650-1675 and rapid_eval_integration.py ~64)",
+        "owner": "Training Session (services/training-session)",
+        "can_nonfinite_still_reach": true,
+        "behavior": "main.py ~1650-1675 is already fail-closed: explained all-flat baskets carry sharpe_undefined_reason and fail validation with sharpe_undefined_<reason>; unexplained non-finite mean_sharpe_ratio raises AuthorityValidationError; mixed baskets now evaluate the finite mean over traded instruments. However, rapid_eval_integration.py ~64 calls _round_metric(aggregate_metrics.get('mean_sharpe_ratio')) without math.isfinite, so an all-flat/unexplained-nonfinite real vectorbt run would emit NaN/Inf into eval_metrics['sharpe'] and eval_summary.",
+        "disposition": "residual_finding_rapid_eval_only"
+      }
+    ],
+    "5_updated_existing_tests": [
+      {
+        "file": "services/research/replication/tests/test_gate_screen_contribution.py",
+        "test": "test_screen_that_beats_whole_boundary_control_is_measured_and_both_variants_count",
+        "reason": "Previously relied on the old adapter behavior where artifact('top') (pool_count=1 on a 3-symbol boundary) left 2 symbols untraded, poisoning screened_oos_sharpe to inf and forcing fallback to comparison_metric == 'oos_total_return'. With non-trading symbols excluded, screened_oos_sharpe is finite (-12.622295 vs control -6.390457). Updated to artifact('top', pool_count=2), which excludes 1 non-trading symbol, yields finite screened_oos_sharpe -3.643227 > control -6.390457, and exercises the primary comparison_metric == 'oos_sharpe' path."
+      }
+    ],
+    "6_hosted_probe_and_proof": {
+      "board_exposes_gate_details": false,
+      "inspection": "Inspected services/control-plane/bff/console_gap/alpha_factory.py (_search_items lines 523-569, _classify_cards lines 609-634, _project_alpha_factory_card lines 175-251) and acceptance/discovery_pipeline_day.py (stage_gate_attempts lines 656-706). GET /bff/alpha-factory only exposes demand-level template_search summary fields (attempt_count, templates_attempted, excluded_by_reason, latest_run_id, latest_at, outcome, reason_code, reason) and card pass/document_check_reason; it does not expose real_backtest_validation details or Sharpe values. Accordingly, acceptance/discovery_pipeline_day.py and acceptance/test_discovery_pipeline_day.py were not modified; coordinator will perform the read-only research_runs.json check after deployment, as on 2026-12-07.",
+      "problem_register_edited": false,
+      "hosted_status": "Not yet deployed or accepted on hosted dev. After merge and release switch, verify the next natural template search's real_backtest_validation results in /data/research-orchestrator/research_runs.json contain no non-finite numbers and represent any undefined window as null with its adapter reason."
+    }
+  },
+  "runtime_budget": {
+    "new_writer_job_cadence_file_or_cache": false,
+    "summary": "No new writer, job, cadence, file, or cache added. Each real_backtest_validation result gains small bounded JSON fields (checks.sharpe_values_finite, undefined_sharpe, sharpe_instruments), and each adapter aggregate/window summary gains sharpe_instruments_defined and sharpe_instruments_excluded."
+  },
+  "validation": [
+    {
+      "name": "Full Research suite on merged dev head (exact branch-ci.yml dev-push command in CI-parity venv with QuantLib, mlflow, vectorbt 1.1.1, statsmodels 0.15.0, ruptures 1.1.10, pytest-xdist 3.6.1)",
+      "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q -n 4 --dist=loadfile services/research",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 1482,
+      "failed": 0,
+      "skipped": 117,
+      "subtests_passed": 10,
+      "exit_code": 0
+    },
+    {
+      "name": "Newly merged survivorship gate integration suite on merged dev head",
+      "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q services/research/tests/test_screen_survivorship_gate_integration.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0,
+      "exit_code": 0
+    },
+    {
+      "name": "Focused adapter, replication gate, and screen contribution suites on merged dev head",
+      "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q services/research/vectorbt/test_adapter.py services/research/replication/test_gate.py services/research/replication/tests/test_gate_screen_contribution.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 140,
+      "failed": 0,
+      "skipped": 0,
+      "subtests_passed": 5,
+      "exit_code": 0
+    },
+    {
+      "name": "Intraday replication gate suite on merged dev head",
+      "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q services/research/replication/tests/test_gate_intraday.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 31,
+      "failed": 0,
+      "skipped": 0,
+      "exit_code": 0
+    },
+    {
+      "name": "Promotion gate suite on merged dev head",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry/promotion/test_gate.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0,
+      "exit_code": 0
+    },
+    {
+      "name": "Training-session suite on merged dev head",
+      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/ts2 TRAINING_SESSION_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/ts2 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/training-session",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 266,
+      "failed": 0,
+      "skipped": 2,
+      "exit_code": 0
+    },
+    {
+      "name": "Registry suite on merged dev head",
+      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/reg2 WANDB_LOCAL_STORE_DIR=/tmp/gate-nonfinite-suite-tmp/reg2 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 704,
+      "failed": 0,
+      "skipped": 62,
+      "subtests_passed": 7,
+      "exit_code": 0
+    },
+    {
+      "name": "Evolution suite on merged dev head",
+      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/evo2 EVOLUTION_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/evo2 INCIDENT_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/evo2 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/evolution",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 658,
+      "failed": 0,
+      "skipped": 3,
+      "subtests_passed": 18,
+      "exit_code": 0
+    },
+    {
+      "name": "Acceptance discovery pipeline day probe tests on merged dev head",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_discovery_pipeline_day.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 87,
+      "failed": 0,
+      "skipped": 0,
+      "exit_code": 0
+    },
+    {
+      "name": "Repository CI guards (commit trailers, storage manifest, test inventory, generated files, diff budget, research-venv pip check)",
+      "command": "check_commit_trailers.py --range origin/dev..HEAD && check_storage_manifest.py && ci_test_inventory.py check && git diff --name-status origin/dev..HEAD | check_staged_generated_files.py --diff-name-status && diff_budget.py --base origin/dev --head HEAD && /tmp/pantheon-research-venv-20261208/bin/python -m pip check",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    {
+      "path": "services/research/alpha_replication/revalidation_worker.py (~1137 -> ~898)",
+      "owner": "Research / Discovery (alpha_replication)",
+      "summary": "Fallback backtest_summary construction reads raw backtest_eval IS/OOS sharpe_ratio without finiteness guard; non-finite values can still reach run_metadata['backtest_summary'] and ResearchMemoryOutboxRecord.metrics when gate_metadata has no backtest_summary."
+    },
+    {
+      "path": "services/persona/remaining_gap_validation.py (~834)",
+      "owner": "Persona (services/persona)",
+      "summary": "_backtest_score multiplies mean_sharpe_ratio directly from run_vectorbt_workflow without finiteness guard; all-flat or unexplained-nonfinite runs poison before/after score deltas and telemetry pnl."
+    },
+    {
+      "path": "services/research/main.py (~5342)",
+      "owner": "Research (services/research)",
+      "summary": "Direct vectorbt stage execution emits raw float(agg_m.get('mean_sharpe_ratio', 0.0)) without finiteness guard, risking HTTP 500 on strict JSON encoding or non-standard NaN/Infinity tokens in research_runs.json."
+    },
+    {
+      "path": "services/research/experiment_orchestrator/parallel_dispatch.py (~115, ~371)",
+      "owner": "Research (experiment_orchestrator)",
+      "summary": "_number_or_none accepts NaN/Inf; _agreement_score/_sign treats +inf as +1 (false positive backend agreement) and NaN as 0."
+    },
+    {
+      "path": "services/training-session/rapid_eval_integration.py (~64)",
+      "owner": "Training Session (services/training-session)",
+      "summary": "_round_metric rounds mean_sharpe_ratio without checking math.isfinite; an all-flat or unexplained-nonfinite real vectorbt run emits NaN/Inf into rapid-eval summary."
+    }
+  ]
+}

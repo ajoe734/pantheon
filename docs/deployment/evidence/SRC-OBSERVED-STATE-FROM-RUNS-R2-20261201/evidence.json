@@ -1,0 +1,246 @@
+{
+  "task": "SRC-OBSERVED-STATE-FROM-RUNS-R2-20261201",
+  "kind": "functional_local_not_hosted",
+  "hosted_verification": "after deploy by coordinator via read-only GET /bff/management/data-sources; no VM/SSH/keys used",
+  "design": {
+    "hook": "pipeline.run_job after receipt_finalize and in the post-processing failure path -> runtime.record_run_observed_state -> source_management_commands.record_run_observed_state -> store.save_run_observed_snapshot",
+    "freshness_rule": "runtime._connector_freshness_summary_from_snapshot fed by scheduler.read_connector_latest_freshness_facts (maintained per-connector winners: latest run, latest/completed/typed-failure receipt) and the finished run's own rank-winning record; no new rule or age threshold",
+    "health_map": "run not completed -> degraded (reason run_failed:<code>); completed + stale/provider_publication_late -> stale; otherwise healthy (not_yet_published recorded as reason)",
+    "desired_state_and_commands": "unchanged; commands still write new revisions"
+  },
+  "acceptance": {
+    "1": "test_scheduled_run_updates_observed_state_through_store (real runtime, real pipeline run, JSONL store)",
+    "2": "test_not_yet_published_chip_session_reads_healthy_not_degraded (tw-taifex chip connectors), test_provider_publication_late..., test_failed_run_reads_degraded_with_named_reason",
+    "3": {
+      "per_run_cost_ms_median": 1.528,
+      "p95_ms": 1.945,
+      "fixture": "hosted-shape 39 configured connectors imported (39 instances), 300 consecutive run-derived writes, JSONL store",
+      "reads": "one connector-scoped freshness read of the in-memory ingest journal (incremental tail reload only), get_instance_by_connector_id (index), get_desired_state, get_latest_observed_snapshot (<=100 revisions); no list_instances/list_*/reload (test_run_path_never_lists_or_reloads_management_store)",
+      "caveat": "the connector-scoped read filters the in-memory journal maps by connector (CPU, no I/O); the pre-existing update_source_health_and_usage already did a fleet scan per run and is untouched",
+      "r2_instance_scoped": "save_run_observed_snapshot prunes only the written instance (_prune_observed_in_memory_unlocked(instance_id)); test_run_write_prunes_only_its_own_instance guards dict.items() on the helper path. File compaction is amortized: one rewrite per >500 stale lines, bounded by 39 x cap lines.",
+      "review_r3_fix": {
+        "p1_ac2_record": "the 200-row page lookup is removed. The pipeline passes the finished run's own records; runtime._note_run_winner_record ranks them with the unchanged _source_record_rank_key (run = accepted run) and keeps one winner per connector, used only while its run is the latest completed one (the chip rule already ignores any other run's row). No stored record is read.",
+        "p1_ac3_scaling": {
+          "measured": "median ms, 30 reads, JsonlIngestScheduleStore, synthetic run+receipt pairs",
+          "full_snapshot_100_runs": 0.25,
+          "full_snapshot_10000_runs": 4.156,
+          "maintained_facts_100_runs": 0.163,
+          "maintained_facts_10000_runs": 0.053,
+          "note": "facts are updated O(1) per journal row; a winner replaced by a row that no longer outranks it marks that connector dirty and the next read rebuilds once from that connector's own index (rare)."
+        },
+        "p2_legacy_tenantless": "no tenant resolution is needed any more, so registered legacy connectors without tenant metadata get the same receipt-bound record as the existing rule.",
+        "limits": "after a process restart a failed run has no cached winner, so latest_record is None for that write; the failed run is degraded with a named reason independent of the record. Hosted acceptance remains unproven (no true-Postgres run here).",
+        "tests": [
+          "test_chip_run_write_uses_run_winner_without_any_store_record_read",
+          "test_run_winner_matches_full_rank_beyond_200_mixed_session_rows",
+          "test_run_winner_ignored_when_its_run_is_not_the_latest_completed",
+          "test_legacy_connector_without_tenant_metadata_still_gets_run_record",
+          "test_latest_freshness_facts_match_full_snapshot_and_survive_demotion",
+          "test_latest_freshness_facts_do_not_walk_history"
+        ],
+        "changed_assertion": "test_chip_run_write_uses_connector_scoped_record_without_global_scan (this task's own test) asserted the removed page lookup; replaced by the run-winner tests above, strictly stronger (any stored-record read fails)."
+      }
+    },
+    "4": "no startup code added: the only startup-path change is none; cold-start stage tests (test_cold_start_construction_stages, test_cold_start_stage_bounds) pass; stage list unchanged (source_management_store stage constructs the store only)",
+    "5": {
+      "summary": "credential_state per connector; run-derived records add usage.credential = {required, present, valid} booleans only; no env/secret read (a completed run proves the credential, an auth-category failure marks invalid)",
+      "fixture_projection_of_39": {
+        "credential_unavailable": 29,
+        "ready": 3,
+        "not_required": 7
+      },
+      "credential_unavailable_instances": [
+        "agora-platform-source|requires=True|auth=bearer_token|secret_fields=secret_ref_id",
+        "collector-gdelt|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-library-books|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-macro-dbnomics|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-news-rss|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-paper-arxiv|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-paper-nber-rss|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-paper-openalex|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-cmoney-forum|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-instagram-popular|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-macro-cbc|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-macro-dgbas|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-macro-ndc|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-ptt-stock|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-threads|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-tpex-price-history|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-trading-holidays|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-trading-suspension|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-twse-index-breadth|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-twse-price-history|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-twse-t86|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-twse-taiex-history|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-youtube-finance|requires=True|auth=bearer_token|secret_fields=-",
+        "conn-dev-product-20261110t102427z|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "conn-dev-product-20261110t105239z|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "dev-paper-us-equity-simulation|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "hosted-all12-20261108t034716z|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "hosted-all12-20261108t035428z|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "strategy-seed-paper-corpus|requires=True|auth=bearer_token|secret_fields=-"
+      ],
+      "finding": "22 collector-* connectors need only the host-level PANTHEON_COLLECTOR_BUNDLE_TOKEN. source_management_import.py is in the canonical artifact contract; _resolve_credential_state now reads presence only (boolean) of that env for collector-bundle adapters: present -> ready, absent -> credential_unavailable. No token value is read into logs/evidence. Tests: test_import_collector_bundle_token_present_projects_ready_without_leaking (22 collector rows ready, token string absent from stored jsonl) and test_import_collector_bundle_token_absent_projects_credential_unavailable.",
+      "remaining_unavailable": "agora/conn-dev/hosted-all12/dev-paper/strategy-seed rows use secret_ref_id or inline secrets: unavailable is truthful unless a secret ref is resolved"
+    },
+    "6": {
+      "cap": "100 revisions/instance (both stores) + run-derived in-place rewrite",
+      "cleanup": "PG DELETE beyond cap on each write; JSONL compaction after 500 appends or prune",
+      "cadence_runs_per_day": 947.1,
+      "record_bytes": 1305,
+      "rows_at_hosted_scale": "~78 live (hard ceiling 3900)",
+      "manifest": "docs/operations/storage-manifest.json (both entries updated, RC2)",
+      "restart_bound": "reload counts disk lines, restores stale count and compacts when >500 or pruned; tests test_jsonl_disk_bound_survives_restart_each_write (store rebuilt before each of 505 writes, cap=1, lines <= cap+501) and test_jsonl_reload_compacts_duplicate_revisions"
+    },
+    "7": "services/source_ingestion/tests/test_source_observed_from_runs.py: scheduled run, failed run (builder + real post-processing failure), not-yet-published chip, pruning at cap in JSONL (real) and Postgres (SQL-capture: one upsert + capped DELETE; no PG server available locally)",
+    "8": "no existing test changed"
+  },
+  "tests": "observed_from_runs + source_management_import 33 passed; srcm_p1_contracts, srcm_p1_source_commands, controller_worker, collector_outcome_truth 376 passed (all exit 0)",
+  "residual_findings": [
+    "Postgres pruning is proven by SQL capture, not against a live Postgres",
+    "hosted schedule intervals used for cadence are the fixture's; real hosted cadence to confirm after deploy"
+  ],
+  "r2_review_resume": {
+    "scheduler_connector_snapshot": "JsonlIngestScheduleStore.read_connector_freshness_snapshot now reads per-connector indexes (_conn_runs/_conn_receipts) maintained incrementally with the journal tail; no iteration or sort over global _runs/_receipts, so cost is bounded by that connector's own history and independent of unrelated receipt growth.",
+    "proof_test": "test_connector_freshness_snapshot_ignores_unrelated_history (global maps made to raise on values())",
+    "single_write_per_final_outcome": "pipeline.run_job moved the completed observed write after delivery ack and watermark update; an ack/post-processing failure now yields exactly one write (failed). Test: test_delivery_ack_failure_writes_observed_state_once_as_failed",
+    "ac5_credential_state": "unchanged: booleans only, no secret values read",
+    "tests": "source_ingestion focused suite 497 passed (3 cwd-dependent schema tests pass from repo root); tests/test_source_observed_from_runs.py 27 passed incl. cold-start suite",
+    "not_measured": "hosted-shape wall-clock cost not re-measured in this environment; shown structurally via the global-map-guard test"
+  },
+  "r2_review_resume_2": {
+    "p1_ac3_chip_tw_scan": "record_run_observed_state now takes the chip/TW latest-record from runtime._connector_scoped_latest_record: one read_source_records_page (connector page index, limit RUN_OBSERVED_RECORD_PAGE=200) ranked with the shared _source_record_rank_key; it never calls _grouped_freshness_snapshot, _sync_and_list_source_records or _latest_source_record_by_connector. Cost per chip run: 1 connector-scoped receipt/run read + 1 page of <=200 rows + 1 observed write; independent of fleet size. A connector with no bound tenant reads no record (no unscoped scan fallback). Test: test_chip_run_write_uses_connector_scoped_record_without_global_scan (guards all three global reads, asserts exactly one page read for the connector). TW market uses the identical branch/helper.",
+    "p2_ac5_existing_row_credential": "_refresh_existing_credential_presence: for already-observed instances, credential_state flips only between credential_unavailable and ready from presence booleans; a run-proven (source:run_derived) ready is never downgraded, invalid/not_required untouched; desired state and all other observed fields preserved, rewritten in place at the same revision via save_run_observed_snapshot. Tests: test_reimport_with_token_present_corrects_existing_credential_unavailable (hosted-39 fixture, 22 collector rows), test_reimport_with_token_absent_does_not_downgrade_ready_row_without_proof_loss.",
+    "tests": "see tests_r2b below"
+  },
+  "r2_review_resume_3": {
+    "p1_ac3": "Maintained per-connector freshness winners keep a bounded (depth 4) candidate list per slot; a completed->failed receipt demotion after a watermark failure falls back to the previous winner with no rebuild. Rebuild only when a slot list is truncated and exhausted. Regression test_watermark_failure_does_not_rebuild_entire_connector_history (100 and 200 prior pairs) asserts zero rebuilds.",
+    "p2_ac2": "Receipt fact key now mirrors runtime._ordered_run_receipts: (finished_at, run position or -1 for receipt-only, run id), so receipt-only rows sort before run-backed on same-second ties. Regression test_maintained_success_matches_existing_runtime_tie_rule.",
+    "tests": "review repro 3 passed; focused source-ingestion suites 316 passed; scheduler/pipeline/runtime/freshness subset 238 passed, 1 skipped (all exit 0). No existing assertion changed."
+  },
+  "r5_restart_fix": {
+    "finding": "R5 P1 AC2: volatile _run_winner_records lost after restart, failed chip run wrote stale=true",
+    "fix": "record_run_observed_state persists a receipt-bound pointer {run_id, source_id} in observed usage.freshness_input (rewritten with the single run-derived record, no extra rows); on a cold cache the pointer is re-read by key via evidence_repository.get_source_record, only while its run_id equals the latest completed receipt. No history scan.",
+    "test": "test_source_observed_from_runs.py::test_failed_run_freshness_matches_full_rule_with_empty_winner_cache",
+    "focused_suites": "317 passed"
+  },
+  "r6_pointer_and_credential_fix": {
+    "p1_ac2": "Cold-cache fallback now scans only the instance's bounded observed snapshots (cap per instance, keyed list) for the receipt-bound freshness_input pointer, so command snapshots that omit usage no longer hide it. Legacy/imported instances with no pointer recover the record once through the existing _latest_source_record_by_connector rule for that connector; the pointer written by the run-derived snapshot ends the fallback. No observed-history scan; one-time per instance bounded cost.",
+    "p2_ac5": "credential usage flags are booleans only: valid preserves last known validity, else False (not proven valid); not-required reports valid=True.",
+    "changed_assertions": [
+      "test_completed_run_proves_credential_and_records_booleans_only: not-required valid None -> True (boolean-only contract per AC5/R6 P2).",
+      "test_run_winner_ignored_when_its_run_is_not_the_latest_completed: None -> not the unaccepted cached winner; legacy no-pointer now recovers the receipt-bound record (R6 P1) while the unaccepted winner is still never used."
+    ],
+    "tests": "new test_r6_cold_cache_failed_run_recovers_receipt_bound_record (legacy_import, command_snapshot) and test_r6_credential_valid_flag_is_boolean_on_every_outcome; focused suites 320 passed (observed/import/contracts/commands/controller)."
+  },
+  "r7_fix": {
+    "p1_ac3": "record_run_observed_state no longer calls _latest_source_record_by_connector / _sync_and_list_source_records. Legacy/no-pointer winners are seeded into the run-winner slot by the health readback path (_connector_freshness_summary, which already pays the scan); the ingest hook performs zero full-population reads. Regression: test_r7_legacy_recovery_does_not_scan_all_source_records (wraps _sync_and_list_source_records during the hook, expects no calls).",
+    "p2_ac2": "Hook uses the maintained facts receipts in their durable order instead of re-sorting with the single latest run. Regression: test_r7_run_hook_preserves_full_rule_receipt_tie_order (delayed same-second receipts, parity with full runtime rule).",
+    "changed_assertions": [],
+    "tests": "observed/import/contracts/commands/controller/latest-record/read-cost suites: 327+ passed; both R7 repros pass."
+  },
+  "r8_fix": {
+    "p1_ac2": "Hook-before-read recovery: when neither the in-process winner nor a persisted freshness_input pointer exists (legacy/imported instance after restart, or a command snapshot hid the pointer), record_run_observed_state calls _recover_run_winner_bounded: ONE connector-scoped newest-first page (read_source_records_page, RUN_WINNER_RECOVERY_PAGE=500 rows; Postgres keyset index source_evidence_source_connector_page_idx) ranked with the existing _source_record_rank_key against the latest completed run; the result is accepted only if its record carries that run id, then seeds the winner slot and the persisted pointer. No dependency on a prior health read; no _sync_and_list_source_records / full-population read on ingest (R7 scan test still passes).",
+    "tenant": "Tenant = connector/controller tenant, else SOURCE_INGEST_DEFAULT_TENANT_ID / PANTHEON_TENANT_ID. A Postgres owner with no resolvable tenant is skipped (rule runs without the record) rather than scanned. Local/in-memory owners slice the connector's newest 500 in memory (no store read).",
+    "tests": "test_r6_cold_cache_failed_run_recovers_receipt_bound_record reordered so expected = runtime._connector_freshness_summary(cid) is computed AFTER record_run_observed_state (legacy_import and command_snapshot both pass); test_r7_legacy_recovery_does_not_scan_all_source_records passes. Focused suites: observed_from_runs 38 passed; controller/import/contracts/commands/latest-record/chip-freshness 322 passed.",
+    "changed_assertion": "Only ordering of one existing assertion (expected computed after the hook) - strengthens, does not weaken.",
+    "residual": "AC3/AC4 bounds retained; no live Postgres pruning or hosted acceptance proved; recovery page is capped at 500 newest connector rows."
+  },
+  "r9_fix": {
+    "p1_ac2": "cold-cache recovery is receipt-bound: SourceIngestionRuntime._read_run_source_records filters by the completed run's id (PG: payload metadata run-id predicate inside the connector page query, LIMIT 500; local: lazy newest-first map walk, stop at 500 matches). Unaccepted/failed-run rows can no longer crowd out the winner.",
+    "p1_ac3": "local recovery no longer calls list_source_records; no full-population list is built.",
+    "tests": "test_r9_cold_recovery_survives_501_unaccepted_failed_run_rows, test_r9_local_cold_recovery_does_not_list_whole_evidence_population",
+    "verification": "observed/import/contracts/commands/controller suites 324 passed exit 0",
+    "residual": "true Postgres plan/index for the run-id predicate unproven (one-time legacy recovery only; pointer persists afterwards)"
+  },
+  "r10_fix": {
+    "p1_ac2": "No newest-500 correctness cutoff: cold recovery ranks every row of the latest completed run with the existing _source_record_rank_key. Local/JSONL owners read the runtime-maintained keyed index _source_ids_by_run[(tenant, connector, run id)] (installed on repository.add_source_record, the three Postgres-sync write sites, and built once from the already-resident map for non-Postgres owners). Postgres uses uncapped run-id keyset pages (500 rows/page) only when the index has nothing for the run.",
+    "p1_ac3": "Inspected rows = the run's own rows, independent of unrelated stored rows; no reversed(map) walk, no list_source_records. Legacy repair is a one-time path: the pointer persisted with the run-derived snapshot ends it.",
+    "tests": "test_r10_cold_recovery_keeps_winner_of_large_mixed_session_run (original 11/27 row + 501 later-appended 11/26 rows, same run), test_r10_cold_recovery_inspects_only_the_runs_rows (1000 unrelated rows; rank called only for the run's row); reviewer repro /tmp/test_codex2_src_r9_review.py passes.",
+    "verification": "observed/import/contracts/commands/controller 326 passed; cold_start_construction_stages + cold_start_stage_bounds pass (61 skipped, as before)",
+    "residual": "Postgres first-run-after-upgrade fallback still filters the run-id predicate over the connector page index (no dedicated run-id index added, to avoid new startup DDL on the hosted table); real Postgres plan, live pruning and hosted acceptance remain unproven."
+  },
+  "r11_repair": {
+    "p1_ac2": "Postgres owners no longer use the _source_ids_by_run ID index at all (lazy dedupe returns persisted owners without making them resident, so the index was never complete). _install_run_index only wraps fully resident in-memory/JSONL owners; _read_run_source_records reads Postgres via keyed SQL every time, validating tenant, connector and run id. Real PG16 regressions: repeatable two reads return [best] twice; after a lazy dedupe hit (nothing resident) the read still returns the persisted owner.",
+    "p1_ac3": "New concurrent index source_evidence_source_run_idx (evidence_tenant_id, connector, COALESCE(NULLIF(source_ingest_run_id,''), ingest_run_id), append_id DESC) WHERE record_type=source_record in _CONCURRENT_LOOKUP_INDEX_SPECS (built CONCURRENTLY at start if missing, repaired if invalid). Recovery query uses the same expression (single equality, no OR). Real PG16 EXPLAIN ANALYZE with 1000 and 10000 unrelated same-tenant/connector rows: Rows Removed by Filter <= 500 (test_r11_pg_run_read_is_index_bounded_by_unrelated_history). Exact ranking over all target-run rows kept (500-row keyset pages, no cutoff).",
+    "tests": "test_source_observed_from_runs.py 44 passed with SOURCE_INGEST_TEST_POSTGRES_DSN set to a PG16 container; broader source_ingestion subset 483 passed, 1 failed (test_rendered_docker_compose_scheduler_defaults_and_zero_egress_startup: venv lacks yaml, unrelated). The reviewer /tmp r10 cost test still fails only because it hard-codes the old OR predicate; its two other tests pass.",
+    "not_proven": "Hosted Postgres index build time and hosted acceptance are not proven; no deployed/accepted claim."
+  },
+  "r2_no_startup_index": {
+    "changed_assertions": "test_r6_cold_cache_failed_run_* now expects pending_next_completed_run for a legacy import (was: recovered record); R9/R10/R11 recovery tests replaced because the recovery they exercised is removed by the owner-directed contract; AC2 lazy-dedupe behaviour is untouched (pg_store.py not modified).",
+    "hosted_acceptance": "after deploy every connector shows either a run-derived state or pending_next_completed_run; each pending one turns run-derived within one cadence.",
+    "p1_ac2": "No-startup-index revision (SRC_R2_NO_STARTUP_INDEX): the evidence-table recovery (_recover_run_winner_bounded, _read_run_source_records, run-id index) is removed. When a connector has neither an in-process winner nor a persisted freshness_input pointer, record_run_observed_state makes NO evidence-table read and the observed state reports health_state=unknown (existing enum) with reason pending_next_completed_run (failed runs stay degraded with run_failed:<code> plus the same reason). The connector's next completed run passes its own rows, writes the pointer, and reads run-derived (600 s price history, <=86400 s daily). Health/freshness still come from the existing _connector_freshness_summary_from_snapshot rule.",
+    "p1_ac3_ac4": "AC3/AC4 restated: no startup code, no DDL, no index. pg_store.py is not touched by this PR (source_evidence_source_run_idx and _SOURCE_RUN_ID_EXPR reverted); the in-memory run index is removed so there is no added startup work. Legacy path read cost is zero regardless of stored history (tests: 2000 stored rows, Postgres-shaped owner whose connection/get/list raise). Per-run write remains one bounded upsert.",
+    "focused_suites": "336 passed, 71 skipped (observed/controller/import/contracts/commands/pg bootstrap DDL/cold-start stages)"
+  },
+  "zero_record_completed_run": {
+    "behaviour": "A completed run with no records carries the previous winner (in-process) or the persisted pointer (keyed newest-snapshot read + keyed get_source_record) forward to the new run id; state stays run-derived, freshness from the existing per-connector rule (not_yet_published/degraded unchanged). No evidence-table scan; pg_store.py untouched.",
+    "tests": "test_zero_record_completed_run_stays_run_derived x4 (file/pg-keyed-only x warm/cold_pointer); fail without the change, pass with it",
+    "acceptance_unchanged": "pending only for legacy instances with no winner/pointer, each turning run-derived within one cadence"
+  },
+  "r12_rejected_rows_fix": {
+    "finding": "R12 P1 AC2: run winner ranked rejected rows that the pipeline never persists, so a mixed accepted/rejected completed batch pointed freshness_input at the rejected newer row and read fresh while the existing rule reads stale",
+    "fix": "_note_run_winner_record drops is_rejected rows before ranking (same filter as pipeline persist_source_evidence_refs); an all-rejected run takes the zero-record carry-forward path. Freshness rule unchanged.",
+    "test": "test_mixed_accepted_rejected_batch_ranks_only_accepted_rows (warm write pointer + cold _persisted_run_winner + status equals _connector_freshness_summary); reviewer repro was the base of it; no existing assertion changed",
+    "verification": "observed_from_runs, source_management_import, srcm_p1_contracts, srcm_p1_source_commands, controller_worker: 333 passed, exit 0"
+  },
+  "dec04_paused_collector_reconcile": {
+    "control_evidence": "Root 47182018543 (BFF 8090f759 containing #8241 d9734e420): collector-paper-arxiv Collector and Source offering agreed paused after two HTTP 403 blocks (last attempt 2026-12-02T12:19:22Z), while Source management detail stayed at legacy rev 1 dated 2026-11-20T08:14:54Z because select_collector_pull_connectors and pipeline.run_scheduled_connectors skip offered=false before pipeline.run_job -> record_run_observed_state.",
+    "fix": {
+      "builder_and_writer": "services/source_ingestion/source_management_commands.py adds build_unoffered_collector_observed_state and record_unoffered_collector_observed_state using COLLECTOR_OFFERING_REASON ('source:collector_offering') with bounded reason prefixing (collector_source_paused:<reason[:200]> for paused, collector_source_<status>:<reason[:200]> for partial, collector_source_not_installed / collector_not_offered for non-status unoffered). Reuses the instance's single runtime-observed revision across both source:run_derived and source:collector_offering, and skips writes entirely when semantic fields (excluding wall-clock observed_at and freshness.age_seconds) are unchanged.",
+      "reconcile_and_skip_hooks": "services/source_ingestion/runtime.py adds record_unoffered_collector_observed_state and _reconcile_unoffered_collector_observations called from _persona_source_provisioning_payload only when not dry_run and conflicts==0 and unsupported==0, reusing post_readback's already-computed collector_offering and freshness (zero extra Collector HTTP calls, zero management-store scans, GET /controller/readback and dry_run=True stay strictly read-only, startup stages unchanged). services/source_ingestion/pipeline.py invokes the same change-only helper when run_scheduled_connectors skips a not_offered connector.",
+      "preserved_boundaries": "Desired lifecycle stays enabled and untouched; Collector pause and offered=false ingest gates stay intact (no arXiv resume, no provider/bundle fetch, no manufactured ingest receipt); previous successful receipt (last_success_at, source_timestamp) and latest actual intake receipt are preserved; credential_state and boolean-only usage.credential preserve prior state without unearned READY/valid or secret reads; disabled/retired instances and not-defined-by-this-release offerings are never mutated; BFF and FE are unchanged."
+    },
+    "runtime_budget": {
+      "cadence": "change-only on reconcile/scheduler-skip for enabled offered=false Collector connectors (0 writes on steady-state ticks while paused/unchanged; 1 bounded in-place write on state transition)",
+      "cap_and_cleanup": "same source_observed_snapshots store and cap (100 revisions/instance, Postgres 1 UPSERT + 1 capped DELETE, JSONL append-only with 500-line compaction), ~78 live rows at 39 hosted instances (0 extra revisions)",
+      "manifest_updated": "docs/operations/storage-manifest.json (both source_observed_snapshots.jsonl and source_ingest.source_observed_snapshots)"
+    },
+    "tests": {
+      "new_tests": [
+        "test_paused_collector_reconcile_updates_legacy_observed_state_faithfully_and_idempotently (genuine Root 47182018543 paused arXiv fixture, read-only readback/dry-run guard, list_instances/reload guard, token non-leak guard, exact merged BFF #8400 _project_source_health/_project_v2_source_summary_item compatibility, 5 unchanged ticks -> 0 writes, unpause recovery reuses rev 2 in place)",
+        "test_paused_collector_skipped_by_scheduler_updates_observed_state_once_without_fake_run",
+        "test_already_run_derived_collector_paused_later_rewrites_same_revision_in_place",
+        "test_unoffered_collector_variants_lifecycle_guards_and_postgres_bound"
+      ],
+      "results": {
+        "test_source_observed_from_runs": "52 passed, exit 0",
+        "focused_batch_1_observed_import_contracts_commands_controller_paused_recovery": "367 passed, exit 0",
+        "focused_batch_2_cold_start_freshness_read_cost_latest_record_outcome_truth_service": "230 passed, 63 skipped (PG-gated), exit 0",
+        "bff_compatibility_test_management_data_sources_v2": "94 passed, exit 0",
+        "storage_manifest_check": "unittest 11 passed + scripts/check_storage_manifest.py passed=true (389 entries, 0 failures), exit 0"
+      },
+      "changed_existing_assertions": []
+    },
+    "residual_findings": [
+      "Live Postgres pruning and hosted post-deploy acceptance (including hosted paper-arxiv observed state and cadence checks) remain unverified until deployed on dev; no deployed/accepted claim."
+    ]
+  },
+  "dec04_stale_readback_ordering_fix": {
+    "trigger": "DEC04_8411_EXACT_PAUSE_STALE_READBACK_REGRESSION: controlled interleaving where an unoffered Collector reconcile pre-read held an older 01:00 receipt (4 rows, fixture-old), a completed 01:05 run (9 rows, fixture-new, ingest-fixture-newer) wrote next, and delayed unoffered observation consumed the 01:00 pre-read and overwrote last_success_at, watermark, ingest_run_id, and row_count while leaving the newer run in usage.freshness_input.",
+    "fix": {
+      "builder_monotonic_preservation": "services/source_ingestion/source_management_commands.py adds _freshness_is_stale_for_prior and updates build_unoffered_collector_observed_state so stale pre-read freshness (older last_success_at, older latest_run/receipt finished_at, older source_timestamp without newer last_success_at, or same-second/non-advancing differing ingest_run_id or freshness_input pointer) never replaces prior's newer completed receipt, lineage, watermark, freshness, or usage.freshness_input while still overlaying the authoritative Collector offered=false/paused state (health_state=degraded, reconciliation_status=drifted, collector_source_paused:<reason>, last_run.collector_offered/collector_status/paused_reason). observed_at never moves backwards and desired_revision never regresses.",
+      "atomic_read_and_fallback_ordering": "record_run_observed_state and record_unoffered_collector_observed_state execute instance/desired/prior lookup, build, and save under store._thread_lock (re-entrant, zero reload/full-store scan). runtime.record_unoffered_collector_observed_state uses a lazy freshness_provider on the fallback path (when precomputed freshness is not passed) so management eligibility and prior are read before connector freshness facts; stale pre-read freshness supplied by _reconcile_unoffered_collector_observations is guarded by _freshness_is_stale_for_prior.",
+      "store_guards_jsonl_and_postgres": "services/source_ingestion/source_management_store.py adds observed_snapshot_regresses and enforces monotonic non-regression in JsonlSourceManagementStore.save_run_observed_snapshot (rejects stale desired_revision, older observed_revision, non-runtime command revision overwrite, and regressed last_success_at/completed_at/source_timestamp/same-second run-id swap), JsonlSourceManagementStore.reload (ignores out-of-order stale appended lines on disk), and PostgresSourceManagementStore.save_run_observed_snapshot (exact 2-statement O(1) bound: guarded INSERT..SELECT WHERE NOT EXISTS (newer desired/observed revision) ON CONFLICT (source_instance_id, observed_revision) DO UPDATE SET ... WHERE monotonic guards with NULLIF(...,'')::timestamptz + capped instance DELETE)."
+    },
+    "tests": {
+      "new_tests": [
+        "test_delayed_unoffered_stale_preread_keeps_pause_without_regressing_newer_completed_run (exact 01:00/01:05/01:06 interleaving + fresh JsonlSourceManagementStore reload + zero-write idempotency on repeated stale/caught-up ticks)",
+        "test_runtime_reconcile_preread_and_fallback_ordering_preserve_newer_run (real SourceIngestionRuntime stale post_readback interleaving + merged BFF #8400 projector check + exact fallback call order management_prior before connector_facts)",
+        "test_store_monotonic_guards_jsonl_desired_scope_reload_and_postgres_sql_contract (JSONL direct stale write, same-second run-id swap, cross-process stale JSONL reload, desired_revision=2 scope protection, and Postgres 2-statement guarded SQL contract)"
+      ],
+      "results": {
+        "test_source_observed_from_runs": "55 passed, exit 0",
+        "focused_batch_1_observed_import_contracts_commands_controller": "340 passed, exit 0",
+        "test_collector_paused_recovery": "30 passed, exit 0",
+        "focused_batch_2_cold_start_freshness_read_cost_latest_record_outcome_truth": "192 passed, 61 skipped (PG-gated), exit 0",
+        "bff_compatibility_test_management_data_sources_v2": "94 passed, exit 0",
+        "storage_manifest_check": "unittest 11 passed + scripts/check_storage_manifest.py passed=true (389 entries, 0 failures), exit 0"
+      },
+      "changed_existing_assertions": []
+    },
+    "residual_findings": [
+      "Live Postgres execution of the guarded UPSERT/pruning SQL and hosted post-deploy acceptance (including hosted paper-arxiv observed state and cadence checks) remain unverified until deployed on dev; no deployed/accepted claim."
+    ]
+  }
+}

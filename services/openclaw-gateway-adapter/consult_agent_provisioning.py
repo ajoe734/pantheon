@@ -168,19 +168,24 @@ def ensure_consult_agent(provider: Any, *, tenant_id: str, persona_id: str) -> d
         return {"status": "ready", "tenant_id": tenant_id, "persona_id": persona,
                 "agent_id": agent_id, "workspace_ref": workspace, "changed": False}
     key = (tenant_id, persona)
+
+    def _done(done: Future, key=key) -> None:
+        with _flight_lock:
+            if _flights.get(key) is done:
+                del _flights[key]
+        if done.exception() is not None:
+            _log.warning("consult agent provisioning failed after caller wait: %s", type(done.exception()).__name__)
+
     with _flight_lock:
         flight = _flights.get(key)
-        if flight is None:
+        started = flight is None
+        if started:
             flight = _pool.submit(_provision_locked, provider, tenant_id, persona, agent_id, workspace)
             _flights[key] = flight
-
-            def _done(done: Future, key=key) -> None:
-                with _flight_lock:
-                    if _flights.get(key) is done:
-                        del _flights[key]
-                if done.exception() is not None:
-                    _log.warning("consult agent provisioning failed after caller wait: %s", type(done.exception()).__name__)
-            flight.add_done_callback(_done)
+    if started:
+        # Outside _flight_lock: a flight that already finished runs _done in this
+        # thread right away, and _done takes _flight_lock (not reentrant).
+        flight.add_done_callback(_done)
     try:
         return flight.result(timeout=_wait_seconds())
     except FutureTimeout:

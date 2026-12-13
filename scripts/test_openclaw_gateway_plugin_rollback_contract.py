@@ -29,6 +29,9 @@ from pathlib import Path
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.disposable_container import label_args  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 PLUGIN = "pantheon-persona-tools"
@@ -118,7 +121,7 @@ class RollbackAgainstVolume(unittest.TestCase):
         script = startup_script()
         self.assertIn(GATEWAY_EXEC, script)
         script = script.replace(GATEWAY_EXEC + " --allow-unconfigured --port 18789 --auth token --token \"$OPENCLAW_GATEWAY_TOKEN\"", tail)
-        args = ["run", "-v", f"{self.vol}:/home/node/.openclaw", "--entrypoint", "sh"]
+        args = ["run", *label_args("openclaw-rollback"), "-v", f"{self.vol}:/home/node/.openclaw", "--entrypoint", "sh"]
         args += ["--rm"] if not detach_name else ["-d", "--name", detach_name]
         if previous:
             args = [a for a in args if a != "--tmpfs"]
@@ -165,7 +168,7 @@ class RollbackAgainstVolume(unittest.TestCase):
         name = "ocrb-gw-" + uuid.uuid4().hex[:6]
         self.run_startup(token="", previous=True, detach_name=name,
                          tail='exec node dist/index.js gateway --allow-unconfigured --port 18789 --auth token --token "$OPENCLAW_GATEWAY_TOKEN"')
-        self.addCleanup(lambda: docker("rm", "-f", name, check=False))
+        self.addCleanup(lambda: docker("rm", "-f", "-v", name, check=False))
         ready = False
         for _ in range(60):
             if docker("exec", name, "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:18789/readyz", check=False).returncode == 0:
@@ -204,7 +207,7 @@ console.log("RESULT "+JSON.stringify(out));
     def start_gateway(self, name, *, token="tok", previous=False):
         self.run_startup(token=token, previous=previous, detach_name=name,
                          tail='exec node dist/index.js gateway --allow-unconfigured --port 18789 --auth token --token "$OPENCLAW_GATEWAY_TOKEN"')
-        self.addCleanup(lambda: docker("rm", "-f", name, check=False))
+        self.addCleanup(lambda: docker("rm", "-f", "-v", name, check=False))
         for _ in range(60):
             if docker("exec", name, "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:18789/readyz", check=False).returncode == 0:
                 return

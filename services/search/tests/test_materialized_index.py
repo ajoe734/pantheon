@@ -161,3 +161,22 @@ def test_query_reload_and_materialize_are_independent_paths(tmp_path) -> None:
     mat_resp = client.post("/api/search/index/materialize")
     assert mat_resp.status_code == 200
     assert mat_resp.json()["index"]["adapter_state"] == "materialized"
+
+
+def test_reload_never_exposes_an_empty_snapshot_to_concurrent_readers(tmp_path, monkeypatch) -> None:
+    """Queries read get_last() while GET /index/materialize reloads: reload must swap, not clear-then-fill."""
+    from services.search.main import JsonlMaterializedIndexStore
+
+    store = JsonlMaterializedIndexStore(tmp_path / "search-materialize.jsonl")
+    store.record_materialize({"materialized_at": "2026-12-10T08:00:00Z", "index": {"indexed_source_types": ["news"]}})
+    seen: list[object] = []
+    original = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        seen.append(store.get_last())  # a concurrent query, in the middle of the reload
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    store.reload()
+    assert seen and all(state is not None for state in seen)
+    assert store.get_last()["materialized_at"] == "2026-12-10T08:00:00Z"

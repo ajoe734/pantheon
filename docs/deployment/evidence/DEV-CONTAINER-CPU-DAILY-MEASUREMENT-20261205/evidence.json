@@ -1,0 +1,7 @@
+{
+  "task": "DEV-CONTAINER-CPU-DAILY-MEASUREMENT-20261205",
+  "measure_only": true,
+  "local_verification": {"command": "python3 -m unittest scripts.test_measure_hosted_storage", "tests": 41, "result": "OK"},
+  "hosted_acceptance": {"status": "pending", "note": "AC9: after merge, first dev-storage-budget run whose collection succeeds; check cpu_table non-null cores_since_start for every running container and headline.top_containers_by_cpu; coordinator compares with one read-only docker stats sample."},
+  "not_changed": ["collection timeout", "transport", "compose", "workflows", "CPU limits", "deploy gate"]
+}

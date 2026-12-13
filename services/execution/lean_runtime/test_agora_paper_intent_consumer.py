@@ -515,3 +515,147 @@ def test_producer_health_reports_the_consumer_state():
     source = (ROOT / "services/execution/lean_runtime/paper_signal_producer.py").read_text()
     main_src = source[source.index("def main() -> int:"):]
     assert '"agora_paper_intent_consumer": agora_intent_status' in main_src
+
+
+# ---------------------------------------------------------------------------
+# PAPER-TRADER-BOOK-RISK-RENEWAL-AND-GATE-WRITEBACK-20261206 (AC3 & AC4)
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_order_risk_gate_rejection_writes_rejected_back_to_agora_handoff_end_to_end(monkeypatch):
+    """When EvaluateOrderRiskGate rejects an enqueued agora_trader_intent signal before broker
+    submission, paper_runtime records the rejection on the binding store and
+    AgoraPaperIntentConsumer._follow writes state='rejected' with reason_code and detail back
+    to Agora instead of leaving the handoff stuck in 'accepted'."""
+    from datetime import datetime, timezone
+    from services.capital.risk_policy import RiskPolicyError
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+    from services.execution.lean_runtime.signal_consumer import SignalConsumer
+
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    bff = _Bff(monkeypatch)
+    handoff_id = bff.submit("int-gate-rej", created_at=now_iso)
+    store = InMemoryPendingSignalStore()
+    orders = _Orders()
+    consumer = _consumer(bff, store, order_reader=orders, price_reader=_quote(as_of=now_iso))
+    binding = _binding(bff.servant_persona())
+
+    # 1. Consumer accepts and enqueues the signal.
+    assert consumer.consume([binding], now_iso)["accepted"] == 1
+    assert bff.store.get_handoff(handoff_id)["state"] == "accepted"
+
+    # 2. PaperExecutionAlgorithm consumes the enqueued signal and EvaluateOrderRiskGate rejects it
+    #    (reproducing policy_approval_expired with zero broker orders submitted).
+    def _expired_pool(_pool_id: str) -> dict[str, Any]:
+        raise RiskPolicyError("capital_pool_activation approval expired: policy_approval_expired")
+
+    algo = PaperExecutionAlgorithm(
+        initial_cash=10_000_000.0,
+        deployment_stage="paper",
+        capital_pool_id="pool-trader-paper",
+        capital_pool_reader=_expired_pool,
+        signal_store=store,
+    )
+    SignalConsumer(
+        store_client=store,
+        binding_id="rb-trader-paper",
+        runtime_id="rt-persona-paper-abc",
+        capital_pool_id="pool-trader-paper",
+    ).drain(algo=algo)
+    assert orders.orders == {}
+
+    # 3. Next consumer cycle follows the accepted handoff, sees no broker order + gate rejection
+    #    record on the binding store, and writes state='rejected' back to Agora.
+    summary = consumer.consume([binding], now_iso)
+    assert summary["rejected"] == 1
+    handoff = bff.store.get_handoff(handoff_id)
+    assert handoff["state"] == "rejected"
+    result = handoff["paper_execution"]["result"]
+    assert result["reason_code"] == "broker_rejected"
+    assert "risk_policy_unavailable" in result["detail"]
+    assert "policy_approval_expired" in result["detail"]
+    assert result["environment"] == "paper"
+    assert result["no_order_route_proof"] == "agora_request_only_no_order_route"
+    assert bff.store.get_intent_state("int-gate-rej") == "rejected"
+
+    # Rejected handoff leaves the open drain cleanly.
+    assert consumer.consume([binding], now_iso) == {
+        "accepted": 0, "rejected": 0, "filled": 0, "partially_filled": 0, "pending": 0, "errors": 0}
+
+
+def test_follow_handles_gate_rejection_without_order_reader_and_respects_existing_broker_order(monkeypatch):
+    """Gate rejection writeback works even when order_reader is None, never overrides a real
+    broker fill when a broker order exists, and never transitions a partially_filled handoff
+    back to rejected."""
+    bff = _Bff(monkeypatch)
+    binding = _binding(bff.servant_persona())
+
+    # Case 1: order_reader=None with a gate rejection record -> rejected written back.
+    hof_no_reader = bff.submit("int-gate-no-reader")
+    store_1 = InMemoryPendingSignalStore()
+    consumer_1 = _consumer(bff, store_1, order_reader=None)
+    assert consumer_1.consume([binding], NOW)["accepted"] == 1
+    sid_1 = agora_intent_signal_id(hof_no_reader)
+    store_1.put_decision_record(
+        f"{mod.AGORA_INTENT_RISK_REJECTION_PREFIX}{sid_1}",
+        {
+            "signal_id": sid_1,
+            "handoff_id": hof_no_reader,
+            "status": "rejected",
+            "reason_code": "broker_rejected",
+            "risk_reason": "gross_limit",
+            "detail": "risk_gate:gross_limit: gross exposure exceeds 0.25",
+        },
+    )
+    assert consumer_1.consume([binding], NOW)["rejected"] == 1
+    rej_1 = bff.store.get_handoff(hof_no_reader)
+    assert rej_1["state"] == "rejected"
+    assert rej_1["paper_execution"]["result"]["reason_code"] == "broker_rejected"
+    assert "gross_limit" in rej_1["paper_execution"]["result"]["detail"]
+
+    # Case 2: broker order exists -> broker order takes precedence over any gate rejection record.
+    hof_filled = bff.submit("int-gate-with-fill")
+    store_2 = InMemoryPendingSignalStore()
+    orders_2 = _Orders()
+    consumer_2 = _consumer(bff, store_2, order_reader=orders_2)
+    assert consumer_2.consume([binding], NOW)["accepted"] == 1
+    sid_2 = agora_intent_signal_id(hof_filled)
+    store_2.put_decision_record(
+        f"{mod.AGORA_INTENT_RISK_REJECTION_PREFIX}{sid_2}",
+        {"signal_id": sid_2, "status": "rejected", "risk_reason": "stale_marker"},
+    )
+    orders_2.orders[sid_2] = {
+        "order_id": "ord-fill-2",
+        "client_order_id": sid_2,
+        "capital_pool_id": "pool-trader-paper",
+        "status": "filled",
+        "fill_qty": 1000.0,
+        "fill_price": 600.0,
+        "filled_at": "2026-11-27T02:02:00Z",
+    }
+    assert consumer_2.consume([binding], NOW)["filled"] == 1
+    assert bff.store.get_handoff(hof_filled)["state"] == "filled"
+
+    # Case 3: partially_filled handoff is never overwritten to rejected by a gate rejection record.
+    hof_partial = bff.submit("int-gate-partial")
+    store_3 = InMemoryPendingSignalStore()
+    orders_3 = _Orders()
+    consumer_3 = _consumer(bff, store_3, order_reader=orders_3)
+    assert consumer_3.consume([binding], NOW)["accepted"] == 1
+    sid_3 = agora_intent_signal_id(hof_partial)
+    orders_3.orders[sid_3] = {
+        "order_id": "ord-part-3",
+        "client_order_id": sid_3,
+        "capital_pool_id": "pool-trader-paper",
+        "status": "filled",
+        "fill_qty": 400.0,
+        "fill_price": 600.0,
+    }
+    assert consumer_3.consume([binding], NOW)["partially_filled"] == 1
+    orders_3.orders.clear()
+    store_3.put_decision_record(
+        f"{mod.AGORA_INTENT_RISK_REJECTION_PREFIX}{sid_3}",
+        {"signal_id": sid_3, "status": "rejected", "risk_reason": "gross_limit"},
+    )
+    assert consumer_3.consume([binding], NOW)["pending"] == 1
+    assert bff.store.get_handoff(hof_partial)["state"] == "partially_filled"

@@ -711,7 +711,10 @@ def test_portfolio_book_holdings_composes_global_holdings_table(monkeypatch) -> 
     assert "holdings" not in payload
     assert "summary" not in payload
     summary = payload["data"]["summary"]
-    assert summary["holding_count"] == 3
+    # TXF and legacy top-level NQ identify instruments; runtime-beta is
+    # coverage only, so the placeholder no longer inflates the holding total.
+    assert summary["holding_count"] == 2
+    assert summary["positions_unavailable_runtime_count"] == 1
     assert len(payload["data"]["items"]) == 1
     assert summary["runtime_count"] == 3
     assert summary["telemetry_runtime_count"] == 2
@@ -737,7 +740,7 @@ def test_portfolio_book_holdings_composes_global_holdings_table(monkeypatch) -> 
     assert alpha["links"]["runtime"] == "/bff/runtimes/runtime-alpha"
     assert alpha["links"]["capital_pool"] == "/bff/capital-pools/pool-alpha"
     assert "capitalPool" not in alpha["links"]
-    assert payload["page_info"] == {"next_page_token": "1", "total": 3}
+    assert payload["page_info"] == {"next_page_token": "1", "total": 2}
 
     # Restored projection-identity coverage (against the real, unmocked HTTP
     # response -- no monkeypatched projector function exists to hook into
@@ -883,7 +886,12 @@ def test_portfolio_book_missing_focus_persona_holding_is_incident_not_formal_att
     assert holdings.status_code == 200, holdings.text
     payload = holdings.json()
     summary = payload["data"]["summary"]
-    assert summary["holding_count"] == 1
+    # This persona has no telemetry/instrument. Its diagnostic row and
+    # incident remain visible, but do not assert that it holds an instrument.
+    assert summary["holding_count"] == 0
+    assert summary["positions_unavailable_runtime_count"] == 1
+    assert payload["page_info"]["total"] == 0
+    assert len(payload["data"]["items"]) == 1
     assert summary["source_row_count"] == 0
     assert summary["telemetry_runtime_count"] == 0
     assert summary["degraded_source_count"] == 1
@@ -1653,11 +1661,15 @@ def test_portfolio_book_holdings_reports_degraded_telemetry(monkeypatch) -> None
 
     assert response.status_code == 200, response.text
     payload = response.json()
-    assert payload["data"]["summary"]["holding_count"] == 3
+    # Preserve all three diagnostics; none identifies a held instrument.
+    assert payload["data"]["summary"]["holding_count"] == 0
+    assert payload["data"]["summary"]["positions_unavailable_runtime_count"] == 3
+    assert payload["page_info"]["total"] == 0
+    assert len(payload["data"]["items"]) == 3
     assert payload["data"]["summary"]["telemetry_runtime_count"] == 0
     assert payload["data"]["summary"]["source_coverage"]["telemetry_runtime_count"] == 0
     assert payload["meta"]["surfaces"]["telemetry_summaries"]["status"] == "unavailable"
-    assert payload["meta"]["surfaces"]["portfolio_book_holdings"]["status"] == "degraded"
+    assert payload["meta"]["surfaces"]["portfolio_book_holdings"]["status"] == "unavailable"
 
 
 def test_portfolio_book_positions_reports_degraded_telemetry(monkeypatch) -> None:

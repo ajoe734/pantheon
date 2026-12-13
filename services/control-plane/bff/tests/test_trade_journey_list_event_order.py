@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -144,15 +146,30 @@ def walk(plan):
 def test_hosted_scale_plans_use_event_indexes(recorded_reader):
     reader = recorded_reader
     with psycopg.connect(reader.dsn) as conn, conn.cursor() as cur:
-        # Capacity rows are explicitly synthetic: preserve captured JSON widths,
-        # use older events and separate identities so real regression rows stay intact.
+        # Match hosted status skew (158142 rows), reduced by 11 to the required
+        # 158131-row baseline. Keep unmodified captured rows and full JSON shapes;
+        # generated rows use older events and separate identities.
+        populations = {"unreconciled": 111014, "no_order": 36171,
+                       "completed_with_variance": 6943, "completed": 3774,
+                       "failed": 202, "expired": 16, "open": 11}
+        for status, count in Counter(r["status"] for r in ROWS).items():
+            populations[status] -= count
+        identity = deepcopy(ROWS[4]["current_identity_summary"])
+        identity["identifiers"] = {
+            key: ["capacity-only" for _ in values]
+            for key, values in identity["identifiers"].items()
+        }
         cur.execute(f"""INSERT INTO {reader.schema}.journeys
             (tenant_id, environment, journey_id, status, first_occurred_at, last_occurred_at,
              first_ingested_seq, last_ingested_seq, stage_coverage, current_identity_summary)
-            SELECT 'tenant-dev', 'paper', 'capacity-' || n, CASE WHEN n %% 2=0 THEN 'completed' ELSE 'open' END,
-                '2026-10-01'::timestamptz, '2026-10-01'::timestamptz + n * interval '1 second', 1, 1,
-                %s::jsonb, %s::jsonb FROM generate_series(1, 158131 - %s) n""",
-            (Jsonb(ROWS[4]["stage_coverage"]), Jsonb({"identifiers": {"persona_id": ["capacity-only"]}}), len(ROWS)))
+            SELECT 'tenant-dev', 'paper', 'capacity-' || status || '-' || n, status,
+                '2026-10-01'::timestamptz + n * interval '1 second',
+                '2026-10-01'::timestamptz + n * interval '1 second', 1, 1,
+                %s::jsonb, %s::jsonb
+            FROM unnest(%s::text[], %s::int[]) AS populations(status, count)
+            CROSS JOIN LATERAL generate_series(1, count) n""",
+            (Jsonb(ROWS[4]["stage_coverage"]), Jsonb(identity),
+             list(populations), list(populations.values())))
         cur.execute(f"ANALYZE {reader.schema}.journeys")
         cur.execute(f"SELECT COUNT(*) FROM {reader.schema}.journeys WHERE tenant_id='tenant-dev' AND environment='paper'")
         assert cur.fetchone()[0] == 158131
@@ -164,20 +181,66 @@ def test_hosted_scale_plans_use_event_indexes(recorded_reader):
         "persona": ({"persona_id": ids["persona_id"][0]}, 25, None),
         "pulse": ({**{k: ids[k][0] for k in ("persona_id", "runtime_id", "binding_id")}, "date_to": "2026-12-02T00:00:00Z"}, 1, None),
     }
+    cases = {name: (filters, size, index, "updated_at_desc")
+             for name, (filters, size, index) in cases.items()}
+    cases.update({
+        "created_desc": ({}, 50, "idx_journeys_tenant_env_first_occurred_journey", "created_at_desc"),
+        "created_asc": ({}, 50, "idx_journeys_tenant_env_first_occurred_journey", "created_at_asc"),
+        "created_status": ({"status": "completed"}, 50, "idx_journeys_tenant_env_status_first_occurred_journey", "created_at_desc"),
+        "created_unreconciled": ({"status": "unreconciled"}, 50, "idx_journeys_tenant_env_status_first_occurred_journey", "created_at_desc"),
+    })
     reports = {}
     try:
         with psycopg.connect(reader.dsn) as conn, conn.cursor() as cur:
-            for name, (filters, size, index) in cases.items():
+            for name, (filters, size, index, sort) in cases.items():
                 clauses, params = reader._journey_where(**SCOPE, filters=filters)
-                sql, params = reader._journey_page_query(clauses, params, sort="updated_at_desc", page_size=size)
+                sql, params = reader._journey_page_query(clauses, params, sort=sort, page_size=size)
                 cur.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
                 report = cur.fetchone()[0][0]
                 reports[name] = report
                 nodes = list(walk(report["Plan"]))
-                assert not any(n["Node Type"] == "Seq Scan" and n.get("Relation Name") == "journeys" for n in nodes), report
+                assert not any("Seq Scan" in n["Node Type"] and n.get("Relation Name") == "journeys" for n in nodes), report
                 if index:
                     assert index in {n.get("Index Name") for n in nodes}, report
                     assert not any("Sort" in n["Node Type"] for n in nodes), report
+            # Total query with probe personas present (array and scalar persona_id shapes):
+            # no heap scan of journeys, same numbers as the exclusion COUNT.
+            probe_ids = [f"persona-probe-{i}" for i in range(30)]
+            probe_identity = deepcopy(ROWS[4]["current_identity_summary"])
+            for n in range(73):
+                shape = [probe_ids[n % 30]] if n % 2 else probe_ids[n % 30]
+                probe_identity["identifiers"]["persona_id"] = shape
+                cur.execute(f"""INSERT INTO {reader.schema}.journeys
+                    (tenant_id, environment, journey_id, status, first_occurred_at, last_occurred_at,
+                     first_ingested_seq, last_ingested_seq, stage_coverage, current_identity_summary)
+                    VALUES ('tenant-dev', 'paper', %s, 'completed', '2026-10-02', '2026-10-02', 1, 1, %s::jsonb, %s::jsonb)""",
+                    (f"capacity-probe-{n}", Jsonb(ROWS[4]["stage_coverage"]), Jsonb(probe_identity)))
+            conn.commit()
+            conn.autocommit = True  # VACUUM (visibility map, as autovacuum keeps it on hosted) cannot run in a transaction
+            cur.execute(f"VACUUM (PARALLEL 0, ANALYZE) {reader.schema}.journeys")
+            conn.autocommit = False
+            total_reports = {}
+            for name, filters in {"default": {}, "status": {"status": "completed"}}.items():
+                filters = {**filters, "exclude_persona_ids": probe_ids}
+                sink = []
+                clauses, params = reader._journey_where(**SCOPE, filters=filters, probe_exclusion_sink=sink)
+                sql, sql_params = reader._journey_total_query(clauses, params, sink)
+                cur.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, sql_params)
+                report = cur.fetchone()[0][0]
+                total_reports["total_" + name] = report
+                assert not any("Seq Scan" in n["Node Type"] and n.get("Relation Name") == "journeys" for n in walk(report["Plan"])), [(n["Node Type"], n.get("Relation Name"), n.get("Index Name")) for n in walk(report["Plan"])]
+                if name == "status":
+                    filters_text = " ".join(str(n.get("Filter") or "") for n in walk(report["Plan"]))
+                    # The planner may serve the containment ORs from the GIN index (Recheck/Index Cond)
+                    # and leave only the cheap ?| test as Filter; if both are filters, ?| comes first.
+                    assert "?|" in filters_text, filters_text
+                    if "@>" in filters_text:
+                        assert filters_text.index("?|") < filters_text.index("@>"), filters_text
+                cur.execute(sql, sql_params)
+                new_total = cur.fetchone()[0]
+                cur.execute(f"SELECT COUNT(*) FROM {reader.schema}.journeys WHERE {' AND '.join(clauses)}", params)
+                assert new_total == cur.fetchone()[0]
+            reports.update(total_reports)
             cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname=%s AND tablename='journeys'", (reader.schema,))
             indexes = {r[0] for r in cur.fetchall()}
             assert {"idx_journeys_tenant_env_updated_journey", "idx_journeys_tenant_env_created_journey", "idx_journeys_tenant_env_status_updated_journey"} <= indexes

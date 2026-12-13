@@ -12,6 +12,7 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -196,17 +197,24 @@ def test_data_sources_times_out_as_typed_unavailable_not_a_healthy_cache(monkeyp
             }
 
     store = create_in_memory_read_surface_ports()
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
     def slow_registry() -> dict[str, Any]:
-        time.sleep(0.30)
-        return {
-            "source": "service_client",
-            "connectors": [{"connector_id": "late-but-real"}],
-            "provider_examples": [],
-            "policy_registry": None,
-            "financial_data_source_catalog": None,
-            "active_universe_policy": None,
-        }
+        entered.set()
+        try:
+            release.wait(timeout=10.0)
+            return {
+                "source": "service_client",
+                "connectors": [{"connector_id": "late-but-real"}],
+                "provider_examples": [],
+                "policy_registry": None,
+                "financial_data_source_catalog": None,
+                "active_universe_policy": None,
+            }
+        finally:
+            finished.set()
 
     store.get_source_connector_registry = slow_registry
 
@@ -224,17 +232,16 @@ def test_data_sources_times_out_as_typed_unavailable_not_a_healthy_cache(monkeyp
     )
     app.include_router(router)
 
-    with TestClient(app, raise_server_exceptions=False) as client:
-        started = time.monotonic()
-        response = client.get("/bff/management/data-sources", headers=HEADERS)
-        elapsed = time.monotonic() - started
-
-    # Let the deliberately uncancellable worker finish before another test
-    # observes the shared bounded executor's capacity.
-    time.sleep(0.30)
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.get("/bff/management/data-sources", headers=HEADERS)
+        # The route returned typed unavailable while the blocked registry call was still held.
+        assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
 
     assert response.status_code == 200, response.text
-    assert elapsed < 0.25, f"data-sources waited {elapsed:.3f}s instead of degrading"
     payload = response.json()
     assert payload["data"]["items"] == []
     assert payload["data"]["status"] == "unavailable"

@@ -1,0 +1,279 @@
+{
+  "task_id": "BFF-CONTROL-ROOM-SLIM-VIEWS-20261204",
+  "owner": "Codex2",
+  "assigned_independent_reviewer": "Antigravity",
+  "register_class": "RC3 WP3.4 cockpit row; coordinator f4c32790 / chain owner 52a1dacf",
+  "delivery": {
+    "state": "source prepared for independent review; not merged, deployed or accepted",
+    "base": "f5595dec9c26b6978ff83a07b5cb95dd170d420f",
+    "hosted_acceptance": "Pending coordinated four-task release; owned by 52a1dacf with fce0cde2. No VM/SSH/key access performed. This manifest contains functional evidence only."
+  },
+  "acceptance": {
+    "AC1": "Count/quarter/formula/item parity on calibrated 175-row directory / 170-row Postgres provisioning fixture. Countdown provisioning calls=0 and evidence_items calls=0. Exact hosted paper_owner traders plus per-state draft/provisioning/active/retired/paper variants use full row shapes and the unchanged production eligibility function.",
+    "AC2": "Overview never calls human-inbox/persona-readiness, alerts, anomalies or operator-home composers (fail-on-call sentinels). Full fixture has inbox items, alerts and anomalies. Retained system_health, rankings, today, attention and every retained meta surface including management_cockpit compare equal with six timestamp keys normalized. Omitted sections marked not_requested; duplicate arrays absent.",
+    "AC3": "Both paths call _management_trading_capital_snapshot in pm12/service.py, preserving first-match runtime telemetry fallback and exact binding-key matching. Eight scalars/metadata and seven per-persona columns compare field for field against portfolio-book, including business as_of (not normalized). Error, timeout and missing completed capital section return null values with named reasons; no zeros.",
+    "AC4": "Four default endpoints byte-equivalent as serialized JSON against exact pre-change definitions at eecbb65d7, preserving object order and normalizing only six documented wall-clock metadata keys. Unknown view returns 422. Both view markers, fields, omitted sections and failure states documented in BFF_API_CONTRACT.md.",
+    "AC5": "Five interleaved pairs of real six-read/default vs four-read/slim requests using the calibrated CPU inventory fixture and measurement function. Owner-service server CPU subtracted from process CPU. Every round checks all retained rankings/capital/countdown/today/attention/system-health and unchanged shell/data-source responses. Opt-in only, no CPU or wall-clock bound in required CI.",
+    "AC6": "No new production writer, job, executor or retained snapshot family; new countdown uses request scope rather than retaining a DTO.",
+    "AC7": "Not performed here. Daytime and 18:00-21:00Z ten-round hosted samples, host load, standalone pulse scope parity and browser cards remain the chain-owner acceptance obligation after all four tasks are served together.",
+    "AC8": "Task and functional/source-review state attached to existing RC3 WP3.4 cockpit row in docs/operations/problem-register.md.",
+    "AC9": "No existing test assertion changed, weakened or deleted. Only a new test suite and its architectural inventory entry added."
+  },
+  "view_contract": {
+    "countdown": "GET /bff/management/quarterly-ranking?view=countdown; data.view=meta.view=countdown",
+    "overview": "GET /bff/management/cockpit?view=overview; data.view=meta.view=overview; capital in data.portfolio_book_summary; meta.surfaces.capital_snapshot",
+    "frontend_composition": "FE-CONTROL-ROOM-SLIM-VIEWS-20261204 consumes the markers with older-BFF fallback. The BFF read-CPU task and one-owner data-sources task have not been folded into these measurements."
+  },
+  "runtime_budget": {
+    "production_cadence": "request-only; no recurring activity",
+    "new_production_writers": 0,
+    "growth_per_day_bytes": 0,
+    "new_retained_snapshot_families": 0,
+    "key_cardinality": "No new retained key family or DTO entry. Existing authenticated caller/tenant/store owner snapshot keys reused. Countdown transient cohort size=3 on calibrated hosted scale (175 directory rows).",
+    "existing_cap": "Existing cockpit_snapshots: 128 entries, aggregate 64 MiB, TTL 10s (hard ceiling 30s), expiration and LRU eviction on access; bounds unchanged. No new cache registration required.",
+    "cleanup": "All new view-local rows and DTOs are request-owned and released after response. Existing owner snapshot eviction unchanged.",
+    "opt_in_diagnostic": "One local JSON output overwritten per explicit test invocation; five paired records, no hosted cadence or daily growth; operator-selected path (used /tmp); manual removal. Diagnostic is not installed in product runtime."
+  },
+  "profile": {
+    "fixture_cpu_median_before_seconds": 0.439235,
+    "fixture_cpu_median_after_seconds": 0.269049,
+    "fixture_cpu_change_percent": -38.75,
+    "hosted_reference_cpu_seconds": 3.14,
+    "hosted_improvement_claimed": false,
+    "paired_rounds": [
+      {
+        "round": 1,
+        "before": {
+          "bff_process_cpu_seconds": 0.684887,
+          "owner_calls": 72,
+          "response_bytes": 173250,
+          "read_timeout_surfaces": 0
+        },
+        "after": {
+          "bff_process_cpu_seconds": 0.262645,
+          "owner_calls": 62,
+          "response_bytes": 36120,
+          "read_timeout_surfaces": 0
+        }
+      },
+      {
+        "round": 2,
+        "before": {
+          "bff_process_cpu_seconds": 0.4261,
+          "owner_calls": 72,
+          "response_bytes": 173250,
+          "read_timeout_surfaces": 0
+        },
+        "after": {
+          "bff_process_cpu_seconds": 0.269021,
+          "owner_calls": 62,
+          "response_bytes": 36120,
+          "read_timeout_surfaces": 0
+        }
+      },
+      {
+        "round": 3,
+        "before": {
+          "bff_process_cpu_seconds": 0.425233,
+          "owner_calls": 72,
+          "response_bytes": 173250,
+          "read_timeout_surfaces": 0
+        },
+        "after": {
+          "bff_process_cpu_seconds": 0.270108,
+          "owner_calls": 62,
+          "response_bytes": 36120,
+          "read_timeout_surfaces": 0
+        }
+      },
+      {
+        "round": 4,
+        "before": {
+          "bff_process_cpu_seconds": 0.439235,
+          "owner_calls": 72,
+          "response_bytes": 173250,
+          "read_timeout_surfaces": 0
+        },
+        "after": {
+          "bff_process_cpu_seconds": 0.269049,
+          "owner_calls": 62,
+          "response_bytes": 36120,
+          "read_timeout_surfaces": 0
+        }
+      },
+      {
+        "round": 5,
+        "before": {
+          "bff_process_cpu_seconds": 0.81769,
+          "owner_calls": 72,
+          "response_bytes": 173250,
+          "read_timeout_surfaces": 0
+        },
+        "after": {
+          "bff_process_cpu_seconds": 0.287023,
+          "owner_calls": 62,
+          "response_bytes": 36120,
+          "read_timeout_surfaces": 0
+        }
+      }
+    ],
+    "route_bytes_before": {
+      "/bff/management/cockpit": 117691,
+      "/bff/management/portfolio-book": 7448,
+      "/bff/management/quarterly-ranking": 34805,
+      "/bff/management/quarterly-ranking/formula": 6225,
+      "/bff/management/shell-summary": 1278,
+      "/bff/management/data-sources/summary?page_size=200": 5803
+    },
+    "route_bytes_after": {
+      "/bff/management/cockpit?view=overview": 28550,
+      "/bff/management/quarterly-ranking?view=countdown": 489,
+      "/bff/management/shell-summary": 1278,
+      "/bff/management/data-sources/summary?page_size=200": 5803
+    },
+    "owner_calls_before": {
+      "personas_collection": 1,
+      "capital_pools_collection": 1,
+      "source_mgmt_list_sources": 1,
+      "bindings_collection": 1,
+      "evolution_decisions_collection": 3,
+      "deployment_plans_collection": 2,
+      "incidents_collection": 2,
+      "governance_approvals_collection": 4,
+      "runtime_bindings_collection": 1,
+      "source_mgmt_get_source": 35,
+      "telemetry_summaries_collection": 1,
+      "paper_fleet_sessions_collection": 1,
+      "other:/api/research/tickets": 1,
+      "other:/api/consult/meetings": 1,
+      "other:/api/consult/meetings/proposals": 1,
+      "sessions_collection": 1,
+      "other:/api/consult/meetings/catalogue": 1,
+      "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+      "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+      "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+      "other:/api/governance/rollbacks": 1,
+      "strategy_specs_collection": 1,
+      "capability_snapshots_collection": 1,
+      "evidence_items_collection": 3,
+      "other:/api/research-worker-gateway/jobs": 1,
+      "other:/api/research-orchestrator/runs": 1,
+      "other:/api/training/preview-jobs": 1,
+      "other:/api/source-ingest/jobs": 1,
+      "other:/api/policy-learning/jobs": 1
+    },
+    "owner_calls_after": {
+      "governance_approvals_collection": 3,
+      "personas_collection": 1,
+      "source_mgmt_list_sources": 1,
+      "deployment_plans_collection": 2,
+      "evolution_decisions_collection": 2,
+      "runtime_bindings_collection": 1,
+      "source_mgmt_get_source": 35,
+      "incidents_collection": 2,
+      "telemetry_summaries_collection": 1,
+      "bindings_collection": 1,
+      "paper_fleet_sessions_collection": 1,
+      "sessions_collection": 1,
+      "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+      "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+      "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+      "other:/api/governance/rollbacks": 1,
+      "capability_snapshots_collection": 1,
+      "capital_pools_collection": 1,
+      "other:/api/research-worker-gateway/jobs": 1,
+      "other:/api/research-orchestrator/runs": 1,
+      "other:/api/training/preview-jobs": 1,
+      "other:/api/policy-learning/jobs": 1,
+      "other:/api/source-ingest/jobs": 1
+    },
+    "owner_counts_identical_within_each_arm": true,
+    "raw_profile_sha256": "c931b8f3d1026c4f1ea4fa5f29bab06d4c33f1a2e93810d88f34372b27c86e17",
+    "raw_profile_size_bytes": 25604
+  },
+  "validation": [
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_control_room_slim_views.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+      "exit_code": 0,
+      "result": "130 passed, 1 opt-in skipped in 76.23s; before additional lifecycle/timeout cases were added"
+    },
+    {
+      "command": "CONTROL_ROOM_SLIM_VIEWS_OUTPUT=/tmp/control-room-slim-profile-final.json timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_control_room_slim_views.py",
+      "exit_code": 0,
+      "result": "12 passed in 79.02s; all lifecycle cases and capital error/timeout branches"
+    },
+    {
+      "command": "CONTROL_ROOM_SLIM_VIEWS_OUTPUT=/tmp/control-room-slim-profile-final.json timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_control_room_slim_views.py::test_opt_in_paired_six_to_four_reads",
+      "exit_code": 0,
+      "result": "1 passed in 10.84s; final measurement with per-round timeout-surface recording"
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_control_room_slim_views.py::test_overview_keeps_rendered_sections_and_capital_without_unused_reads",
+      "exit_code": 0,
+      "result": "1 passed in 7.28s; includes management_cockpit aggregate surface equality"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_control_room_cpu_inventory.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+      "exit_code": 0,
+      "result": "11 passed, 1 opt-in skipped in 79.44s"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_pm12_eligibility_fixture_contract.py",
+      "exit_code": 0,
+      "result": "5 passed in 6.60s"
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py services/control-plane/bff/tests/test_pm12_eligibility_fixture_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 1,
+      "result": "77 passed, 3 eligibility fixture failures in 71.45s; RES-1"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 /tmp/slim-baseline-regression.py",
+      "exit_code": 1,
+      "result": "Exact pre-change production definitions replay: same 77 passed / same 3 failures in 73.33s; RES-1 baseline proof; source included below"
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -s -p no:cacheprovider /tmp/test_slim_default_baseline.py",
+      "exit_code": 0,
+      "result": "1 passed in 12.53s; four default routes compared as serialized JSON, only six documented timestamp fields normalized; source included below"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true; failures=[]; no manifest change needed"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "75 passed in 62.51s; eligibility isolated as recorded above"
+    },
+    {
+      "command": "python3 -m compileall -q services/control-plane/bff/pm12/service.py services/control-plane/bff/management_read_models/router.py; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
+      "exit_code": 0,
+      "result": "No errors; final type annotations/import ordering do not change runtime behavior"
+    },
+    {
+      "command": "rebase onto dev f5595dec9; pytest slim_views + management_cockpit + pm12_portfolio_book_contract + cockpit_trading_overview",
+      "exit_code": 0,
+      "result": "136 passed, 1 opt-in skipped in 115.07s; only conflict was docs/operations/problem-register.md WP3.4 row, resolved keeping both the READ-CPU and SLIM-VIEWS text"
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "RES-1",
+      "scope": "Pre-existing BFF test fixture/state isolation; no runtime defect attributed to this change",
+      "symptom": "When quarterly-ranking latency precedes PM12 eligibility in one pytest process, three eligibility tests fail: two persona KeyErrors (eligible trading persona / persona-alpha) and one CommandStore temporary commands.jsonl.lock FileNotFoundError. Eligibility alone passes 5/5. Same three failures reproduced after replaying every changed default production definition from pre-change eecbb65d7.",
+      "failing_nodes": [
+        "test_b6_security_hardening_fixture_seeds_a_genuinely_eligible_persona",
+        "test_management_nl_assistant_provider_fixture_seeds_a_genuinely_eligible_persona",
+        "test_builder_output_is_pm12_league_eligible_with_no_exclusion_reasons"
+      ],
+      "handoff_disposition": "Explicit residual to RC3 WP3.4 coordinator f4c32790 / chain owner 52a1dacf for register-class assignment and fixture-isolation follow-up; no out-of-scope implementation or fixture assertion change."
+    }
+  ],
+  "local_probe_reproduction": {
+    "instructions": "Extract each source string below to its named /tmp path; run the exact validation commands above with the repository-scoped interpreter. Both probes use only local git objects and loopback fixture owners. Source included so evidence does not depend on temporary scripts surviving.",
+    "default_parity_probe_source": "import ast\nimport hashlib\nimport importlib\nimport json\nimport subprocess\nfrom services.control_plane.bff.personas import service as ps\nfrom services.control_plane.bff.pm12 import service as pm12\nfrom services.control_plane.bff.capital import router as capital_router\nfrom services.control_plane.bff.core.owner_reads import read_model_snapshot\nfrom services.control_plane.bff.management_read_models import service as ms\nfrom services.control_plane.bff.tests import test_cockpit_hosted_scale_routes as hs\nfrom services.control_plane.bff.tests import test_pm12_request_scoped_reads as source\n\n_saved_evaluator_result_stub = importlib.import_module('services.control_plane.bff.conftest')._saved_evaluator_result_stub\ncalibrated_control_room_client = hs.calibrated_control_room_client\nKEYS = {'snapshot_at','observed_time','last_known_at','last_confirmed_at','checked_at','computed_at'}\ndef normalized(value):\n if isinstance(value,dict):\n  return {k: '<TIMESTAMP>' if k in KEYS and isinstance(v,str) else normalized(v) for k,v in value.items()}\n if isinstance(value,list):\n  return [normalized(v) for v in value]\n return value\n\ndef test_default_paths_exact_baseline(calibrated_control_room_client, monkeypatch):\n client,server = calibrated_control_room_client\n paths = hs.CONTROL_ROOM_SIX_ROUTES[:4]\n def capture():\n  hs._clear_all_caches(server)\n  result = {}\n  for path in paths:\n   response=client.get(path,headers={'Authorization':source._make_auth_header()})\n   assert response.status_code == 200\n   result[path]=json.dumps(normalized(response.json()), ensure_ascii=False, separators=(\",\", \":\"))\n  return result\n current=capture()\n with monkeypatch.context() as mp:\n  for path,namespace,cls,names in [\n   ('personas/service.py',ps.__dict__,None,{'_pm12_persona_league_rows_impl'}),\n   ('pm12/service.py',pm12.__dict__,None,{'_pm12_portfolio_book_response'}),\n   ('management_read_models/service.py',ms.__dict__,ms.ManagementService,{'get_management_cockpit','compose_management_cockpit_sections'}),\n  ]:\n   tree=ast.parse(subprocess.check_output(['git','show',f'eecbb65d7:services/control-plane/bff/{path}'],text=True))\n   nodes=tree.body if cls is None else next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name==cls.__name__).body\n   for node in nodes:\n    if isinstance(node,ast.FunctionDef) and node.name in names:\n     scope=dict(namespace)\n     exec(compile(ast.Module(body=[node],type_ignores=[]),f'baseline:{path}','exec'),scope)\n     mp.setattr(cls if cls is not None else importlib.import_module(namespace['__name__']),node.name,scope[node.name])\n     if node.name == \"_pm12_portfolio_book_response\":\n      mp.setattr(capital_router,node.name,read_model_snapshot(scope[node.name]))\n  baseline=capture()\n for path in paths:\n  assert current[path] == baseline[path],path\n print(json.dumps({'baseline':'eecbb65d7','normalized_timestamp_keys':sorted(KEYS),'sha256':{p:hashlib.sha256(json.dumps(current[p],sort_keys=True).encode()).hexdigest() for p in paths}},sort_keys=True))\n",
+    "baseline_regression_probe_source": "import ast\nimport subprocess\nimport pytest\nfrom services.control_plane.bff.personas import service as ps\nfrom services.control_plane.bff.pm12 import service as pm12\nfrom services.control_plane.bff.management_read_models import service as ms\n# Replay exact pre-change production definitions for every changed default path.\nref = 'eecbb65d7'\nfor path, namespace, cls, names in [\n ('personas/service.py', ps.__dict__, None, {'_pm12_persona_league_rows_impl'}),\n ('pm12/service.py', pm12.__dict__, None, {'_pm12_portfolio_book_response'}),\n ('management_read_models/service.py', ms.__dict__, ms.ManagementService, {'get_management_cockpit','compose_management_cockpit_sections'}),\n]:\n tree = ast.parse(subprocess.check_output(['git','show',f'{ref}:services/control-plane/bff/{path}'],text=True))\n nodes = tree.body if cls is None else next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls.__name__).body\n for node in nodes:\n  if isinstance(node, (ast.FunctionDef,ast.AsyncFunctionDef)) and node.name in names:\n   scope = namespace if cls is None else dict(namespace)\n   exec(compile(ast.Module(body=[node],type_ignores=[]),f'baseline:{path}','exec'),scope)\n   if cls is not None:\n    setattr(cls,node.name,scope[node.name])\nraise SystemExit(pytest.main(['-q','-p','no:cacheprovider',\n 'services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py',\n 'services/control-plane/bff/tests/test_pm12_eligibility_fixture_contract.py',\n 'services/control-plane/bff/tests/test_bff_test_architecture.py']))\n"
+  }
+}

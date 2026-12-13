@@ -363,22 +363,28 @@ def _atomic_write_json(path: Path, record: Mapping[str, Any]) -> None:
         | getattr(os, "O_NOFOLLOW", 0)
     )
     descriptor = os.open(temporary, flags, 0o600)
+    replaced = False
     try:
-        body = canonical_json_bytes(record) + b"\n"
-        offset = 0
-        while offset < len(body):
-            offset += os.write(descriptor, body[offset:])
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    try:
+        try:
+            body = canonical_json_bytes(record) + b"\n"
+            offset = 0
+            while offset < len(body):
+                written = os.write(descriptor, body[offset:])
+                if written <= 0:
+                    raise OSError("short write while writing task-state JSON")
+                offset += written
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
         os.replace(temporary, path)
+        replaced = True
         _fsync_directory(path.parent)
     except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
+        if not replaced:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
         raise
 
 

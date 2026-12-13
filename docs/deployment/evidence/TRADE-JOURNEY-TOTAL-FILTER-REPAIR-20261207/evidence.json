@@ -1,0 +1,18 @@
+{
+  "task_id": "TRADE-JOURNEY-TOTAL-FILTER-REPAIR-20261207",
+  "change": "_journey_total_query excluded-rows subquery now ANDs COALESCE(persona_ref ?| ids::text[], false) before the containment OR; no other SQL change",
+  "tests": {
+    "command": "pytest services/control-plane/bff/tests/test_trade_journey*.py (ephemeral docker postgres)",
+    "result": "143 passed, 2 skipped"
+  },
+  "acceptance": {
+    "1_totals_equal": "test_total_equals_current_exclusion_count extended with status completed_with_variance, status unreconciled, status+persona_id cases (all x 5 probe id sets, include_probe true/false); passing",
+    "2_explain": "test_hosted_scale_plans_use_event_indexes asserts status total plan has ?| in the subquery filter (before @> if both are filters) and no Seq Scan on journeys for default and status totals",
+    "3_unchanged": "page SQL, cursors, sorts, response fields untouched; all trade journey tests pass",
+    "4_no_schema": "no table/column/index/migration/cache added",
+    "5_runtime_budget": "no new recurring job, emitter, persistent writer or cache",
+    "6_hosted": "not run here; left to operator acceptance task"
+  },
+  "fixture_timing_ms_not_asserted": {"total_default": 64.5, "total_status": 14.3},
+  "assertion_changes": "Only additions: new filter cases and the ?| plan assertion. No existing assertion weakened or deleted."
+}

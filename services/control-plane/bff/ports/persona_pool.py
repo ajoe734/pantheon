@@ -105,7 +105,7 @@ class PersonaPoolViewsPort:
 
         records = section("autonomy_cycles", "persona_cycle_owner", cycles)
 
-        def observation():
+        def observation(strict=True):
             if current is None:
                 raise PoolReadUnavailable("current_pool_unavailable")
             if not records:
@@ -115,7 +115,7 @@ class PersonaPoolViewsPort:
                     or bundle.get("persona_id") != persona_id):
                 raise PoolReadUnavailable("cycle_observation_scope_missing_or_mismatched")
             pool = scoped_pool(bundle.get("pool"))
-            if _membership(pool) != _membership(current):
+            if strict and _membership(pool) != _membership(current):
                 raise PoolReadUnavailable("cycle_pool_snapshot_mismatch")
             return bundle, pool["pool_version"]
 
@@ -132,7 +132,7 @@ class PersonaPoolViewsPort:
         pool_health = section("pool_health", "persona_cycle_owner", health)
 
         def books():
-            bundle, _ = observation()
+            bundle, _ = observation(strict=False)
             if "own_telemetry" in bundle.get("unavailable", []):
                 raise PoolReadUnavailable("member_telemetry_unavailable")
             owned_books = bundle.get("books")
@@ -142,6 +142,7 @@ class PersonaPoolViewsPort:
             for member in current["members"]:
                 ref = member["artifact_ref"]
                 book = owned_books.get(ref)
+                observed = isinstance(book, dict)
                 available = (isinstance(book, dict) and book.get("checksum") == member["checksum"]
                              and book.get("member_id") == ref and bool(book.get("source_ref"))
                              and book.get("marks_complete") is True
@@ -152,7 +153,8 @@ class PersonaPoolViewsPort:
                              "stage": member["stage"], "risk_weight": member["risk_weight"],
                              "baseline_ref": member["baseline_ref"],
                              "status": "ok" if available else "unavailable",
-                             "reason": None if available else "member_book_missing_incomplete_or_mismatched",
+                             "reason": (None if available else "member_book_missing_incomplete_or_mismatched"
+                                        if observed else "member_not_in_latest_observation"),
                              "book": deepcopy(book) if available else None})
             return rows
 

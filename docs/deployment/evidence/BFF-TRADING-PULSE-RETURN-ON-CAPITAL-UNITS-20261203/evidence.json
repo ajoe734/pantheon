@@ -1,0 +1,139 @@
+{
+  "task_id": "BFF-TRADING-PULSE-RETURN-ON-CAPITAL-UNITS-20261203",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "root_cause_class": "RC6 WP6.2/WP6.5; original Trading Pulse package A",
+  "problem_register_ref": "docs/operations/problem-register.md (WP6.1–6.5 Trading Pulse row)",
+  "base_dev_sha": "54e829e323fc662a79f5e9fab3ed66d98a81e946",
+  "delivery": {
+    "source": "pending independent exact-head review and supervisor merge",
+    "hosted": "pending existing post-switch acceptance; no hosted pass claimed"
+  },
+  "observed_release": {
+    "artifact_url": "https://github.com/ajoe734/pantheon/actions/runs/47099036020/artifacts/15730465217",
+    "verdict_sha256": "918991c8ca1ccb57ebaacf6ec3f6f144af01a8da217be57f4a4c522d0adf1983",
+    "exact_pair": {
+      "backendSha": "5b4fbd2dfb2ef9b5cfbe0f830536e61d2a793328",
+      "frontendSha": "effefaf5f911397dfd34a3fa1447d5635a5018ce"
+    },
+    "generated_at": "2026-12-03T13:52:40Z",
+    "probe": {
+      "detail": "{\"failed\": [\"pnl_group_scope_mismatch\", \"ranked_metric_mismatch\", \"ranking_denominator_mismatch:drawdown\", \"ranking_denominator_mismatch:pnl\", \"ranking_observation_coverage_mismatch:drawdown\", \"ranking_observation_coverage_mismatch:pnl\"], \"passed\": false, \"persona_count\": 3, \"runtime_count\": 3}",
+      "exit_code": 1,
+      "id": "probe:trading-pulse-operator",
+      "kind": "probe",
+      "owner": "BFF-TRADING-PULSE-OPERATOR-FACTS-20261122",
+      "seconds": 24.97,
+      "status": "failed"
+    },
+    "dispatch_witness": {
+      "provenance": "Task-scoped brief, reported twice by coordinator; not a new worker live read",
+      "runtime_id": "rt-3b65a843",
+      "pnl_at": "2026-12-03T00:00:00Z",
+      "pnl": 16957.40970875,
+      "pnl_currency": "TWD",
+      "ranking_metric_value": 0.1695741,
+      "incorrect_ranking_unit": "TWD"
+    }
+  },
+  "baseline_replay": {
+    "base_sha": "54e829e323fc662a79f5e9fab3ed66d98a81e946",
+    "old_bff_scope": {
+      "stage": "paper",
+      "period": {
+        "basis": "return_on_capital"
+      },
+      "unit": "TWD",
+      "definition": "fill_cash_ledger_mark_to_market",
+      "basis": "return_on_capital"
+    },
+    "old_bff_value": 0.1695740970875,
+    "old_probe": {
+      "passed": false,
+      "failed": [
+        "ranked_metric_mismatch"
+      ],
+      "runtime_count": 3,
+      "persona_count": 3
+    },
+    "new_probe": {
+      "passed": true,
+      "failed": [],
+      "runtime_count": 3,
+      "persona_count": 3
+    }
+  },
+  "change": {
+    "bff": "Only return_on_capital PnL comparison scopes use unit fraction, retaining currency as an explicit cohort key with stage and definition. Ordinary cash ranks, values, PnL subtotals and exact summary periods remain unchanged.",
+    "probe": "Uses independent existing raw telemetry initial_cash or known reconciled ledger observation matching runtime, binding, pnl_at, inception period, currency, valuation definition and PnL. Computes PnL / positive capital; ignores Pulse capital and derived returns. Checks rank sample timestamp, ratio, both unit fields and comparison cohort. Missing or conflicting independent capital for a claimed return is unverifiable; wrong ratio or unit fails.",
+    "boundary": "No frontend, paper evaluation, ledger writes, API shape replacement, scheduling, extra owner read or deployment gate."
+  },
+  "validation": [
+    {
+      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q acceptance/test_trading_pulse_operator.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+      "exit_code": 0,
+      "result": "101 passed; 3 dependency deprecation warnings"
+    },
+    {
+      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+      "exit_code": 0,
+      "result": "188 passed; 3 dependency deprecation warnings"
+    },
+    {
+      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "exit_code": 0,
+      "result": "1 passed; no inventory change required"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q acceptance/test_trading_pulse_operator.py",
+      "exit_code": 0,
+      "result": "91 passed on final probe code"
+    }
+  ],
+  "regressions": [
+    "Original unmodified probe rejects correct ratio on base dev; changed probe accepts same independent fixture.",
+    "Composed HTTP Pulse and rankings routes plus actual release probe pass cash and return bases, including a heartbeat between source reads.",
+    "Same-currency return ranks share a cohort across distinct inception/as-of dates; TWD and USD rank separately; summary cash groups preserve exact dates.",
+    "Positive, negative and zero return with absolute TWD PnL; independent top-level or observation capital; no extra telemetry, ledger or position request.",
+    "False ratio, cash in ratio field, wrong unit, wrong stage/currency/definition/basis fail.",
+    "Absent/zero/negative/bool/NaN/conflicting capital and wrong observation runtime/binding/time/period/currency/definition/PnL/equity remain unverifiable.",
+    "Ordinary cash ranking, zero/unknown, operator/probe/non-trading roster, stale source and navigation guarantees retain existing tests."
+  ],
+  "hosted_acceptance": {
+    "executable": "acceptance/probes/trading-pulse-operator",
+    "exit_semantics": "0 passed, 1 failed, 77 unverifiable",
+    "run": "Existing Dev release stage supplies protected viewer credentials and confirms tenant via /bff/me; run once after a release containing this source. No worker credential extraction or live data mutation.",
+    "required_evidence": "Exact hosted FE/BFF pair, healthy expected services at their versions, API probe verdict and existing package browser result. Source review/merge alone is not hosted acceptance."
+  },
+  "runtime_budget": {
+    "cadence": "Existing on-demand/post-switch read-only probe; no new recurring job.",
+    "hosted_scale": "At most 200 runtimes, existing maximum 6 consistent-read attempts / 240 s retry budget, 30 s/request and 5 MiB/response. Reads same raw telemetry summaries already fetched.",
+    "additional_requests": 0,
+    "persistent_writers_added_or_changed": 0,
+    "growth_bytes_per_day": 0,
+    "cap_and_cleanup": "Probe writes no file/cache/table/queue. Existing release stage owns bounded stdout verdict retention; no new retention or cleanup mechanism.",
+    "task_artifact": "One manually committed evidence.json, under 16 KiB; no automatic daily growth."
+  },
+  "residual_findings": [
+    {
+      "finding": "Task brief reports the frontend formatter treats every pnl ranking as money. Fraction wire correction alone does not prove the page formats percentages.",
+      "owner": "RC6 Trading Pulse package B/D (execute-plans); coordinator to attach follow-up before hosted chain closure",
+      "disposition": "Recorded on existing RC6 Trading Pulse row; frontend source intentionally outside this task."
+    },
+    {
+      "finding": "Original artifact also fails pnl_group_scope_mismatch and PnL/drawdown eligibility/coverage. Correcting rank units does not establish that those live source/evaluation discrepancies are fixed.",
+      "owner": "Existing RC6 Trading Pulse/active paper evaluation data owners",
+      "disposition": "Preserved as measured residual on same row; original assertions remain intact and next hosted verdict must resolve them."
+    }
+  ],
+  "source_check": {
+    "origin_dev_sha": "54e829e323fc662a79f5e9fab3ed66d98a81e946",
+    "git_merge_base_is_ancestor_origin_dev_HEAD": 0,
+    "behind_origin_dev": 0,
+    "scope": "Seven declared task files; clean task worktree; no state mirror or frontend source included."
+  }
+}

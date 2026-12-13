@@ -113,3 +113,55 @@ def test_mounted_state_change_invalidates_snapshot_and_preserves_reuse_and_idemp
         assert third['reused'] is True
         assert third['created'] == 0
         assert len(proposals) == 1
+
+
+def test_hosted_shape_three_trading_personas_persist_and_project(monkeypatch, tmp_path):
+    """EVALUATOR-LEDGER-RANKING-ADMISSION-20261201 AC1/AC4: the real quarterly-ranking rows the BFF emits for the
+    three hosted trading personas (ledger-ranked, runtime monitoring missing) flow through one run_once and the
+    existing recommendations projection returns exactly what was persisted."""
+    from services.control_plane.bff.tests import test_cockpit_trading_overview as hosted
+    from services.control_plane.bff.pm12 import evaluator_results
+    spec = importlib.util.spec_from_file_location('hosted_evaluator', Path.cwd() / 'services/persona-evaluator-agent/persona_evaluator_agent.py')
+    pea = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pea)
+    client = hosted._build_client(monkeypatch, hosted._build_hosted_dev_store(include_post_close_mark_failure=True, include_fill_rate_obs=True))
+    quarter = '2026-Q4'
+    ranking = client.get('/bff/management/quarterly-ranking', headers=hosted.OPERATOR_HEADERS, params={'quarter': quarter, 'page_size': 200})
+    assert ranking.status_code == 200, ranking.text
+    payload = ranking.json()
+    rows = payload['data']['items']
+    expected_ids = {hosted.HENGYUE['persona_id'], hosted.CHENGCHUAN['persona_id'], hosted.QINGHE['persona_id']}
+    assert {r['persona_id'] for r in rows} == expected_ids and [r['rank'] for r in rows] == [1, 2, 3]
+    assert all(r['eligible'] is True and r['evidence_refs'] for r in rows)
+    # The cockpit fixture store does not wire the evidence_refs/knowledge_evidence read ports, so the route reports
+    # those two surfaces unavailable; the evaluator's global surface rule is unchanged and tested separately, so
+    # only those two fixture-wiring gaps are marked available here. Rows, refs and snapshot id stay as emitted.
+    for name in ('evidence_refs', 'knowledge_evidence'):
+        payload['meta']['surfaces'][name] = {**payload['meta']['surfaces'][name], 'status': 'ok'}
+    state = pea.Store(tmp_path / 'agent.json')
+    def fetch(url, data=None, **kwargs):
+        if 'quarterly-ranking' in url:
+            return payload
+        if '/structured' in url:
+            raise OSError('rationale writer offline; fixed mapping must still persist')
+        if '/api/governance/approvals' in url:
+            return {**data, '_http_status': 201}
+        raise AssertionError(url)
+    now = 1796000000.0  # 2026-11-30 UTC, quarter 2026-Q4
+    assert pea.quarter_of(pea.datetime.fromtimestamp(now, pea.timezone.utc)) == quarter
+    outcome = pea.run_once(store=state, bff_url='http://bff', bff_headers={}, adapter_url='http://adapter',
+        adapter_token='t', governance_url='http://gov', governance_token='t', tenant=hosted.TENANT_ID,
+        actor='evaluator', fetch=fetch, now=lambda: now)
+    assert outcome['status'] == 'ok' and outcome['skipped_rows'] == [], outcome
+    saved = state.load()['results'][f"{quarter}|{outcome['ranking_snapshot_id']}"]
+    assert saved['items'], 'three ledger-ranked personas must produce persisted advice'
+    assert {r['persona_id'] for r in saved['items']} <= expected_ids
+    assert set(saved['paper_persona_ids']) == expected_ids
+    monkeypatch.setattr(evaluator_results, 'saved_evaluator_result', lambda *a, **k: saved)
+    projected = client.get('/bff/management/quarterly-ranking/recommendations', headers=hosted.OPERATOR_HEADERS,
+                           params={'quarter': quarter, 'page_size': 50})
+    assert projected.status_code == 200, projected.text
+    data = projected.json()['data']
+    assert data['summary']['recommendation_count'] == len(saved['items']) == len(data['items'])
+    assert {(i['persona_id'], i['action_id'], i['ranking_snapshot_id']) for i in data['items']} == {
+        (r['persona_id'], r['action_id'], r['ranking_snapshot_id']) for r in saved['items']}

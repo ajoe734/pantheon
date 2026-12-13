@@ -128,6 +128,9 @@ class AdapterDeliveryPolicyTests(unittest.TestCase):
                             "cli": "codex",
                             "model": "gpt-6-astra",
                             "model_reasoning_effort": "high",
+                            "ask_for_approval": "never",
+                            "sandbox_mode": "workspace-write",
+                            "dangerously_bypass": True,
                         }
                     }
                 },
@@ -148,6 +151,10 @@ class AdapterDeliveryPolicyTests(unittest.TestCase):
             result.command[result.command.index("model_reasoning_effort=\"high\"")],
             'model_reasoning_effort="high"',
         )
+        self.assertIn('approval_policy="never"', result.command)
+        self.assertFalse([arg for arg in result.command if arg.startswith("ask_for_approval")])
+        self.assertEqual(result.command[result.command.index("-s") + 1], "workspace-write")
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", result.command)
 
     def test_codex_without_api_key_env_does_not_inherit_parent_openai_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -875,10 +882,10 @@ class AdapterDeliveryPolicyTests(unittest.TestCase):
             },
         }
 
-    def _deliver_antigravity(self, config: dict, root: Path):
+    def _deliver_antigravity(self, config: dict, root: Path, provider: str = "antigravity"):
         request = DeliveryRequest(
-            agent_id="antigravity",
-            provider="antigravity",
+            agent_id=provider,
+            provider=provider,
             delivery_mode="antigravity",
             message="wake",
             metadata={"workspace_path": str(root / "task-worktree")},
@@ -895,6 +902,29 @@ class AdapterDeliveryPolicyTests(unittest.TestCase):
         ):
             result = adapter.deliver(request)
         return result, spawn
+
+    def test_repository_agy_accounts_rotate_from_carbon_independently(self) -> None:
+        import model_rotation
+
+        config = json.loads((THIS_DIR / "config.json").read_text())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config["paths"]["status_file"] = str(root / "ai-status.json")
+            config["paths"]["state_file"] = str(root / "state.json")
+            for provider in ("antigravity", "antigravity2"):
+                for slot, model in (
+                    (model_rotation.SLOT_PRIMARY, "gemini-pro-orchestrator"),
+                    (model_rotation.SLOT_FALLBACK, "claude-sonnet-5-5-medium"),
+                ):
+                    with self.subTest(provider=provider, slot=slot):
+                        if slot == model_rotation.SLOT_FALLBACK:
+                            model_rotation.cool_slot(config, provider, model_rotation.SLOT_PRIMARY)
+                        result, spawn = self._deliver_antigravity(config, root, provider)
+                        self.assertTrue(result.ok)
+                        command = spawn.call_args.args[0]
+                        self.assertEqual(command.count("--model"), 1)
+                        self.assertEqual(command[command.index("--model") + 1], model)
+                        self.assertEqual(spawn.call_args.kwargs["env"]["ORCH_MODEL_ROTATION_SLOT"], slot)
 
     def test_antigravity_rotation_pins_available_primary_when_nothing_cooling(self) -> None:
         import model_rotation

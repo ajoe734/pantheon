@@ -1,0 +1,35 @@
+{
+  "task_id": "PAPER-RUNTIME-PRE-EX-MARK-ADJUST-20261212",
+  "chain": "RC4 WP4.4 step 3b-0",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "scope": "The runtime applies only matching share-count factors strictly after the quote's Taiwan date, in effective date and action ID order. Both snapshot legs and ledger positions use the same prices. Raw quotes and their provenance are preserved. Cash is unchanged on marking. No provider, telemetry, BFF, fill booking or workflow changes.",
+  "validation": [
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime_pre_ex_marks.py --tb=short",
+      "before": "On a96fe48e9 with regression tests only, exit 1. 5 failed and 3 passed. Split equity was 1300000 and capital reduction equity was 982000 instead of 1000000. Futures had no initial_margin_reserved key. The chained action and stock dividend cases kept the raw price.",
+      "after": "8 passed, exit 0. Repeated after rebase onto fbf9e33ce. Only docs/operations/problem-register.md changed upstream. Runtime and test blobs match the broader runs."
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/{test_paper_runtime*.py,test_member_virtual_book.py,test_paper_fill_trade_session.py,test_performance_telemetry.py,test_futures_session_inputs.py,test_paper_ledger_published_book.py,test_intraday_settlement.py} --tb=short",
+      "result": "427 passed, 138 subtests passed, 45 warnings, exit 0"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/{test_paper_runtime_ingest_contract.py,test_ingest_svc_canonical_cost_recovery.py,test_runtime_summary_projection.py,test_runtime_summary_ledger_book.py,test_runtime_summary_positions_from_ledger.py,test_pool_risk_snapshot.py} services/source_ingestion/tests/test_tw_corporate_action_intake.py deploy/collector/tests/test_tw_corporate_action_reports.py services/execution/lean_runtime/test_paper_signal_producer.py --tb=short",
+      "result": "614 passed, 126 subtests passed, 3 warnings, exit 0"
+    },
+    {
+      "check": "In-memory replay after rebase. Seed one committed 1000-share fill at 100 on Dec 8, replay through _replay_account_fills with each Dec 10 action separately, mark both books at the Dec 9 close of 100. Compared applied marks and IDs, positions and the entire reconciliation snapshot.",
+      "result": "Equal, exit 0. Split gave 4000 shares at 25 with 900000 cash. Capital reduction gave 800 at 122.50 with 902000 cash. Equity was 1000000 in both scenarios."
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Existing valuation cycle on successful drain, default poll interval 1 second. Unchanged suppression and retry of the existing PnL and drawdown pair. No new job, emitter, writer, file or event.",
+    "size_and_growth": "Task brief reports 34 hosted state files, one held stock and no applied actions. Two null margin fields add 66 compact JSON bytes per stock row per leg, or 132 bytes per emitted pair for that book. At N such pairs per day growth is 132*N bytes, e.g. 132 bytes for one pair. Futures use numeric values. No action IDs at that hosted snapshot. One sample split ID adds 53 bytes per adjusted ref per leg.",
+    "cap_and_cleanup": "Two margin fields per open position, one optional list per adjusted ref, bounded by the existing 64 applied units per book. One pending pair per ledger cleared on acknowledgement. Existing telemetry retention applies, normally 14 days for unreferenced nonpermanent events with watermark and anchor protections."
+  },
+  "residual_findings": [
+    "WP4.4 step 3b-2 owns removal of the telemetry adjustment. runtime_summary.py still independently multiplies incoming pre-ex prices without reading adjusted_action_ids. A matching applied action could therefore cause a second adjustment in that projection during the transition."
+  ],
+  "hosted_acceptance": "Pending coordinator verification after release. Inspect the latest valuation for the paper account holding 2330.TW for both margin keys in position_facts. No hosted action was reported in the brief. The adjustment cases are local tests."
+}

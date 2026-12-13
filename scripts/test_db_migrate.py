@@ -10,6 +10,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.disposable_container import PostgresUnavailable, postgres_container  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATE = ROOT / "scripts/db_migrate.sh"
 BOOTSTRAP = ROOT / "scripts/bootstrap.sh"
@@ -175,53 +178,21 @@ def pg_cluster():
     if explicit:
         yield explicit
         return
-    if shutil.which("docker") is None:
-        pytest.skip("Docker not available for live PostgreSQL migration tests")
-    probe = subprocess.run(["docker", "info"], capture_output=True, text=True, check=False)
-    if probe.returncode != 0:
-        pytest.skip("Docker daemon not reachable for live PostgreSQL migration tests")
-    import socket
-    import uuid
-
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
-    cname = f"pantheon-migrate-qa-{uuid.uuid4().hex[:10]}"
-    started = subprocess.run([
-        "docker", "run", "--rm", "-d",
-        "--name", cname,
-        "-e", "POSTGRES_PASSWORD=postgres",
-        "-e", "POSTGRES_USER=postgres",
-        "-e", "POSTGRES_DB=postgres",
-        "-p", f"127.0.0.1:{port}:5432",
-        "postgres:16-alpine",
-    ], capture_output=True, text=True, check=False)
-    if started.returncode != 0:
-        pytest.skip(f"Failed to start PostgreSQL container: {started.stderr}")
-    dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
     import asyncio
-    import time
     import asyncpg
 
-    deadline = time.monotonic() + 15
-    connected = False
-    while time.monotonic() < deadline:
-        try:
-            async def _probe():
-                conn = await asyncpg.connect(dsn, timeout=1.0)
-                await conn.close()
-            asyncio.run(_probe())
-            connected = True
-            break
-        except Exception:
-            time.sleep(0.2)
-    if not connected:
-        subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
-        pytest.skip("PostgreSQL container did not become healthy in time")
+    def _connect(dsn):
+        async def _probe():
+            conn = await asyncpg.connect(dsn, timeout=1.0)
+            await conn.close()
+
+        asyncio.run(_probe())
+
     try:
-        yield dsn
-    finally:
-        subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
+        with postgres_container("pantheon-migrate-qa", _connect) as dsn:
+            yield dsn
+    except PostgresUnavailable as exc:
+        pytest.skip(str(exc))
 
 
 def _run_migration(dsn: str) -> subprocess.CompletedProcess[str]:

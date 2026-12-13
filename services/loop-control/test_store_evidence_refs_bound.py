@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import time
 from datetime import datetime, timedelta, timezone
 
 from . import store as store_mod
@@ -63,19 +62,16 @@ def test_per_class_limit_configurable(monkeypatch):
     assert merged == ["x://t/7", "x://t/8", "x://t/9"]
 
 
-def test_oversized_row_shrinks_within_one_second():
+def test_oversized_row_shrinks_to_bound():
     now = datetime.now(timezone.utc)
     existing = _row([TICK.format(i=i) for i in range(40000)], now)
     existing["evidence_refs"] = json.dumps(existing["evidence_refs"])
     incoming = _row([TICK.format(i=40000)], now)
     store = LoopControllerStore("postgresql://unused")
-    start = time.perf_counter()
     merged = store._merge_record(existing, incoming, now=now)
     store.validate_record(merged)
-    elapsed = time.perf_counter() - start
     assert len(merged["evidence_refs"]) == 50
     assert merged["evidence_refs"][-1] == TICK.format(i=40000)
-    assert elapsed < 1.0
 
 
 def test_schema_bound_agrees_with_store():

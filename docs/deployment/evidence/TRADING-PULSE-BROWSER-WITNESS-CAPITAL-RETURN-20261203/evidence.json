@@ -1,0 +1,205 @@
+{
+  "schema_version": "pantheon.task-review-evidence.v1",
+  "task_id": "TRADING-PULSE-BROWSER-WITNESS-CAPITAL-RETURN-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "recorded_at": "2026-12-03T21:26:30+00:00",
+  "problem_register": {
+    "root_cause_class": "RC6",
+    "work_package": "WP6.5",
+    "row": "WP6.1–6.5 Trading Pulse",
+    "path": "docs/operations/problem-register.md"
+  },
+  "delivery": {
+    "source": "ready_for_independent_review",
+    "hosted": "pending merge of this task and companion FE-TRADING-PULSE-BROWSER-RETURN-ON-CAPITAL-20261203, followed by exact FE/BFF hosted read-only QA on the next paired Dev release; no hosted acceptance claimed"
+  },
+  "anchor_commit": "138b75bb4",
+  "base_dev_sha": "198037357",
+  "composes_with": "FE-TRADING-PULSE-BROWSER-RETURN-ON-CAPITAL-20261203 (execute-plans assessWire comparator) and existing RC6 WP6.5 Trading Pulse browser + API read-only QA",
+  "observed_release": {
+    "root_run_id": "47182018543",
+    "root_run_url": "https://github.com/ajoe734/pantheon/actions/runs/47182018543",
+    "artifact_id": "15771443933",
+    "artifact_name": "pantheon-cross-repo-release-47182018543-1",
+    "artifact_url": "https://github.com/ajoe734/pantheon/actions/runs/47182018543/artifacts/15771443933",
+    "artifact_zip_sha256": "e57af1e5b3d646b76b0799d708ace47be2731996efa430be3a59e91ee17f4633",
+    "readonly_qa_json_sha256": "cf41f9826350820dd8dc4cd47a1db56ce3e0bf63782ce98e17b4dfbc08f4643d",
+    "trading_pulse_summary_sha256": "1511a1a3cb77a5f88e7f40c69ec58ffcefd3e5c68d977e932bc65422b37b105d",
+    "exact_pair": {
+      "fe": "c3e036c5a1b462a501679b81a518a51c3c15dd82",
+      "bff": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+      "pair_digest": "dea39ebef9e6f629026c48e4a31aeccc5de69bedf5d23efa72750f203357ebbb"
+    },
+    "outcome": "failed",
+    "cli_exit_code": 1,
+    "blocked_writes": 0,
+    "evidence_bytes": 343071,
+    "evidence_files": [
+      "trading-pulse-summary.json",
+      "trading-pulse-desktop.png",
+      "trading-pulse-narrow.png"
+    ],
+    "witness": {
+      "persona_count": 3,
+      "runtime_count": 3,
+      "excluded_count": 1,
+      "pnl_group_count": 3
+    },
+    "views_failed": [
+      "zh-TW/1440",
+      "zh-TW/390",
+      "en-US/1440"
+    ],
+    "passed_checks_every_view": [
+      "current_operator_content",
+      "diagnostics_expand_source_and_collapse",
+      "persona_detail_roundtrip_keyboard",
+      "historical_rejection_roundtrip"
+    ],
+    "failed_check_every_view": "current_wire_roster_and_rankings",
+    "exact_failure_codes_per_view": [
+      "rankings_name_or_value",
+      "rankings_unverified_scope",
+      "rankings_name_or_value",
+      "rankings_unverified_scope",
+      "rankings_name_or_value",
+      "rankings_unverified_scope"
+    ],
+    "reconciled_api_probe_values": [
+      {
+        "runtime_id": "rt-3b65a843",
+        "pnl_twd": 16957.409708749983,
+        "ranked_fraction": 0.1695741,
+        "comparison_scope_basis": "return_on_capital",
+        "unit": "fraction",
+        "currency": "TWD"
+      },
+      {
+        "runtime_id": "rt-ad81501b",
+        "pnl_twd": 2564.0853750000097,
+        "ranked_fraction": 0.02564085,
+        "comparison_scope_basis": "return_on_capital",
+        "unit": "fraction",
+        "currency": "TWD"
+      },
+      {
+        "runtime_id": "rt-3252fa75",
+        "pnl_twd": -184.94718750000175,
+        "ranked_fraction": -0.00184947,
+        "comparison_scope_basis": "return_on_capital",
+        "unit": "fraction",
+        "currency": "TWD"
+      }
+    ]
+  },
+  "before_fix_reproduction": {
+    "base_commit": "8400d9b16",
+    "unmodified_caller_build_sources": {
+      "rows_have_return_on_capital": [
+        false,
+        false,
+        false
+      ],
+      "pnl_group_count": 3
+    },
+    "actual_bff_service_ranked_output": [
+      {
+        "runtime_id": "rt-3b65a843",
+        "ranking_metric_value": 0.1695741,
+        "ranking_unit": "fraction"
+      },
+      {
+        "runtime_id": "rt-ad81501b",
+        "ranking_metric_value": 0.02564085,
+        "ranking_unit": "fraction"
+      },
+      {
+        "runtime_id": "rt-3252fa75",
+        "ranking_metric_value": -0.00184947,
+        "ranking_unit": "fraction"
+      }
+    ],
+    "execute_plans_origin_dev_assessWire_failures": [
+      "rankings_name_or_value",
+      "rankings_unverified_scope",
+      "rankings_name_or_value",
+      "rankings_unverified_scope",
+      "rankings_name_or_value",
+      "rankings_unverified_scope"
+    ],
+    "matches_artifact_15771443933": true
+  },
+  "changes": [
+    "scripts/run_dev_trading_pulse_readonly_qa.py: import and call acceptance.trading_pulse_facts.capital_return(raw, stage, bid) in Caller.build_sources to publish additive full-precision numeric return_on_capital (or explicit null when unavailable/stale/mismatched) on each witness row.",
+    "scripts/run_dev_trading_pulse_readonly_qa.py: enforce confirmed runtime_id and pnl_binding_id scope on direct telemetry reads (failing closed as Unproven('telemetry_scope') on mismatch) and pass binding_id=bid to source_stale(raw, binding_id=bid), while preserving cash pnl, pnl_currency, pnl_period, pnl_period_start_at, pnl_period_end_at, pnl_definition, pnl_groups, and the three independent provenance entries with zero extra HTTP requests.",
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py: add focused regression tests reproducing the exact three Root 47182018543 values reconciled against actual BFF service ranking blocks, verifying known numeric zero return vs missing capital null, heartbeat staleness and after-close last_valued_sample semantics, 18 mismatched/unverified ledger evidence cases keeping return_on_capital null and cash intact, top-level runtime_id/pnl_binding_id scope rejection, and isolated no-PYTHONPATH loading of capital_return.",
+    "docs/operations/problem-register.md: attach the Root 47182018543 / artifact 15771443933 incident and companion FE-TRADING-PULSE-BROWSER-RETURN-ON-CAPITAL-20261203 pairing to the existing RC6 WP6.5 Trading Pulse row."
+  ],
+  "validation": [
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py scripts/test_dev_acceptance_stage.py scripts/test_cross_repo_release_controller.py::test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe",
+      "exit_code": 0,
+      "result": "305 passed, 1 warning in 54.06s"
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true, entries=389, failures=[]"
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "11 passed in 3.88s"
+    },
+    {
+      "command": "cd /tmp && env -u PYTHONPATH /usr/bin/python3 -I -c 'import importlib.util; ... assert callable(m.capital_return)'",
+      "exit_code": 0,
+      "result": "isolated_ok acceptance.trading_pulse_facts capital_return"
+    },
+    {
+      "command": "execute-plans origin/dev validateInput compatibility check on updated build_sources payload (3 Root 47182018543 rows)",
+      "exit_code": 0,
+      "result": "validateInput=ok; full-precision return_on_capital emitted (0.16957409708749982, 0.025640853750000095, -0.0018494718750000174) with cash pnl and TWD preserved"
+    },
+    {
+      "command": "build-input reader inventory diagnostic (_reader_guard_errors on synced origin/dev 198037357)",
+      "exit_code": 0,
+      "result": "own_errors=[]; 3 pre-existing unrelated base errors outside this task scope (recorded under residual_findings)"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "clean"
+    }
+  ],
+  "runtime_budget": {
+    "new_browser_entrypoint_or_deployment_gate": false,
+    "new_recurring_job_or_persistent_writer": false,
+    "business_runtime_writes": 0,
+    "extra_http_requests": 0,
+    "cadence": "Existing supplementary non-gating read-only Dev release QA; no new recurring job.",
+    "hosted_scale": "At most 200 runtime bindings, using the same direct Registry, Telemetry summary, and Strategy-Spec GETs already fetched.",
+    "retained_evidence": "Existing single bounded per-release evidence bundle (sanitized summary + at most 2 masked screenshots, <= 5 MiB total); 0 B/day routine growth outside releases; existing cleanup and retention unchanged.",
+    "task_artifact": "One manually committed review evidence manifest under 16 KiB; no automated growth."
+  },
+  "residual_findings": [
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "FE-TRADING-PULSE-BROWSER-RETURN-ON-CAPITAL-20261203 (execute-plans) and Trading Pulse hosted acceptance",
+      "finding": "This pantheon task supplies the verified return_on_capital witness field; the execute-plans assessWire comparator update is owned by companion task FE-TRADING-PULSE-BROWSER-RETURN-ON-CAPITAL-20261203, and end-to-end hosted proof requires both tasks merged and verified on the exact paired Dev release.",
+      "disposition": "Tracked together on the existing RC6 WP6.5 Trading Pulse row in docs/operations/problem-register.md; no hosted acceptance claimed here."
+    },
+    {
+      "class": "RC1 WP1.4 / build-input reader inventory",
+      "owning_work_package": "DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117 / pipeline coordinator",
+      "finding": "On synced origin/dev (198037357), scripts/test_auto_deploy_dev_pair.py reports 3 pre-existing unaudited/changed reader-site errors outside this task scope: deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, and services/source_ingestion/survivorship_attestation.py:371. This task's edited files produce 0 reader-guard errors.",
+      "disposition": "Recorded as residual finding outside task scope for the WP1.4 build-input inventory owner; build-input-inventory.json is not modified by this task."
+    }
+  ],
+  "review": {
+    "status": "pending",
+    "assigned_reviewer": "Codex2",
+    "family_independence": "Antigravity owner, Codex2 reviewer; distinct model families."
+  }
+}

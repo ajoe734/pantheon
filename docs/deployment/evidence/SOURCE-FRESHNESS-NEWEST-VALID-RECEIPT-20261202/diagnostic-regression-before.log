@@ -1,0 +1,142 @@
+FFFFFF....                                                               [100%]
+=================================== FAILURES ===================================
+___ test_absent_timestamp_preserves_failure_diagnostic[invalid-invalid-None] ___
+
+timestamp = None, receipt_status = 'invalid', expected_status = 'invalid'
+
+    @pytest.mark.parametrize("timestamp", [None, ""])
+    @pytest.mark.parametrize("receipt_status,expected_status", [
+        ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+        ("missing", "missing"), ("valid", "missing"),
+    ])
+    def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+        # The ingestion pipeline clears an unparseable timestamp but keeps its
+        # invalid diagnostic. Readback must not relabel that failure as missing.
+        item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                       source_timestamp_status=receipt_status)
+        result = summary([item])
+>       assert result["source_timestamp_status"] == expected_status
+E       AssertionError: assert 'missing' == 'invalid'
+E
+E         - invalid
+E         + missing
+
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:134: AssertionError
+_____ test_absent_timestamp_preserves_failure_diagnostic[invalid-invalid-] _____
+
+timestamp = '', receipt_status = 'invalid', expected_status = 'invalid'
+
+    @pytest.mark.parametrize("timestamp", [None, ""])
+    @pytest.mark.parametrize("receipt_status,expected_status", [
+        ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+        ("missing", "missing"), ("valid", "missing"),
+    ])
+    def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+        # The ingestion pipeline clears an unparseable timestamp but keeps its
+        # invalid diagnostic. Readback must not relabel that failure as missing.
+        item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                       source_timestamp_status=receipt_status)
+        result = summary([item])
+>       assert result["source_timestamp_status"] == expected_status
+E       AssertionError: assert 'missing' == 'invalid'
+E
+E         - invalid
+E         + missing
+
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:134: AssertionError
+____ test_absent_timestamp_preserves_failure_diagnostic[future-future-None] ____
+
+timestamp = None, receipt_status = 'future', expected_status = 'future'
+
+    @pytest.mark.parametrize("timestamp", [None, ""])
+    @pytest.mark.parametrize("receipt_status,expected_status", [
+        ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+        ("missing", "missing"), ("valid", "missing"),
+    ])
+    def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+        # The ingestion pipeline clears an unparseable timestamp but keeps its
+        # invalid diagnostic. Readback must not relabel that failure as missing.
+        item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                       source_timestamp_status=receipt_status)
+        result = summary([item])
+>       assert result["source_timestamp_status"] == expected_status
+E       AssertionError: assert 'missing' == 'future'
+E
+E         - future
+E         + missing
+
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:134: AssertionError
+______ test_absent_timestamp_preserves_failure_diagnostic[future-future-] ______
+
+timestamp = '', receipt_status = 'future', expected_status = 'future'
+
+    @pytest.mark.parametrize("timestamp", [None, ""])
+    @pytest.mark.parametrize("receipt_status,expected_status", [
+        ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+        ("missing", "missing"), ("valid", "missing"),
+    ])
+    def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+        # The ingestion pipeline clears an unparseable timestamp but keeps its
+        # invalid diagnostic. Readback must not relabel that failure as missing.
+        item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                       source_timestamp_status=receipt_status)
+        result = summary([item])
+>       assert result["source_timestamp_status"] == expected_status
+E       AssertionError: assert 'missing' == 'future'
+E
+E         - future
+E         + missing
+
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:134: AssertionError
+___ test_absent_timestamp_preserves_failure_diagnostic[unknown-unknown-None] ___
+
+timestamp = None, receipt_status = 'unknown', expected_status = 'unknown'
+
+    @pytest.mark.parametrize("timestamp", [None, ""])
+    @pytest.mark.parametrize("receipt_status,expected_status", [
+        ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+        ("missing", "missing"), ("valid", "missing"),
+    ])
+    def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+        # The ingestion pipeline clears an unparseable timestamp but keeps its
+        # invalid diagnostic. Readback must not relabel that failure as missing.
+        item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                       source_timestamp_status=receipt_status)
+        result = summary([item])
+>       assert result["source_timestamp_status"] == expected_status
+E       AssertionError: assert 'missing' == 'unknown'
+E
+E         - unknown
+E         + missing
+
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:134: AssertionError
+_____ test_absent_timestamp_preserves_failure_diagnostic[unknown-unknown-] _____
+
+timestamp = '', receipt_status = 'unknown', expected_status = 'unknown'
+
+    @pytest.mark.parametrize("timestamp", [None, ""])
+    @pytest.mark.parametrize("receipt_status,expected_status", [
+        ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+        ("missing", "missing"), ("valid", "missing"),
+    ])
+    def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+        # The ingestion pipeline clears an unparseable timestamp but keeps its
+        # invalid diagnostic. Readback must not relabel that failure as missing.
+        item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                       source_timestamp_status=receipt_status)
+        result = summary([item])
+>       assert result["source_timestamp_status"] == expected_status
+E       AssertionError: assert 'missing' == 'unknown'
+E
+E         - unknown
+E         + missing
+
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:134: AssertionError
+=========================== short test summary info ============================
+FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_absent_timestamp_preserves_failure_diagnostic[invalid-invalid-None]
+FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_absent_timestamp_preserves_failure_diagnostic[invalid-invalid-]
+FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_absent_timestamp_preserves_failure_diagnostic[future-future-None]
+FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_absent_timestamp_preserves_failure_diagnostic[future-future-]
+FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_absent_timestamp_preserves_failure_diagnostic[unknown-unknown-None]
+FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_absent_timestamp_preserves_failure_diagnostic[unknown-unknown-]
+6 failed, 4 passed, 26 deselected in 3.45s

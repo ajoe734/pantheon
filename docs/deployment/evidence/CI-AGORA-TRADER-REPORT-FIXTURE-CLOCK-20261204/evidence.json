@@ -1,0 +1,157 @@
+{
+  "task_id": "CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204",
+  "title": "Pin the original Agora trader report CI fixture clock",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "target_repo": "ajoe734/pantheon",
+  "branch": "task/CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204",
+  "base_ref": "origin/dev",
+  "base_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
+  "delivery_state": "source_ready_for_independent_review_and_branch_ci",
+  "recorded_at": "2026-12-04T14:48:00Z",
+  "problem_register": {
+    "file": "docs/operations/problem-register.md",
+    "class": "RC1. Deployment bundles go-live with functional acceptance — WP1.4 required-check retention window on the required path",
+    "prerequisites": [
+      {
+        "task_id": "AGORA-SERVANT-REVISIONS-AND-REPORT-20261127",
+        "status": "done"
+      },
+      {
+        "task_id": "CI-REQUIRED-CHECK-TIMING-FLAKES-R2-20261125",
+        "status": "done"
+      }
+    ],
+    "ci_failure_references": {
+      "protected_dev_sha": "373c7ce516080db1d4f2f48f5795e7edbdb416d5",
+      "branch_ci_run_id": 47324527721,
+      "branch_ci_job_id": 145012880740,
+      "branch_ci_job_url": "https://github.com/ajoe734/pantheon/actions/runs/47324527721/job/145012880740",
+      "shard": "Test sweep (shard 0)",
+      "unrelated_pr": 8437
+    }
+  },
+  "scoped_artifacts": [
+    "services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204/evidence.json"
+  ],
+  "unchanged_runtime_files_sha256": {
+    "services/control-plane/bff/agora/servant/reports.py": "751dbae29053a850d9d9eea320cbb06c50701bf76db62956211a49c44ed14e9a",
+    "services/agora/store.py": "d50c515a2ace93f2db1964374e2dfbfc209ca74bee49472721e6c57685d9e46c",
+    "services/agora/service.py": "2c5d401eac81f847df89681f7a2a4259ffd2713580afc55dfa4ddd4ddb8906de"
+  },
+  "root_cause": "Both failing tests wrote on-demand trader reports with fixed 2026-11-27T09:00:00Z / 2026-11-27T10:00:00Z creation clocks while leaving AgoraStore.list_trader_reports / prune_trader_reports and sessions._utc_now_rfc3339 on the real ambient UTC clock. Once real UTC passed 2026-12-04T09:00:00Z / 10:00:00Z, AgoraStore.prune_trader_reports enforced the intended 7-day on-demand retention (TRADER_REPORT_ONDEMAND_RETENTION_DAYS = 7) during list reads and pruned the on-demand fixture rows (leaving 1 weekly report instead of 4 in the route test, and 0 instead of 1 in the worker quick-task test).",
+  "pre_edit_reproduction": {
+    "base_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
+    "ambient_utc": "2026-12-04T14:38Z",
+    "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+    "exit_code": 1,
+    "summary": "2 failed, 7 passed in 7.43s",
+    "failed_tests": [
+      {
+        "test": "services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py::test_trader_report_sections_owner_attribution_number_guard_and_daily_cap",
+        "assertion": "assert 1 == 4 (line 430)"
+      },
+      {
+        "test": "services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py::test_command_bar_quick_task_generates_trader_report_in_servant_turn_worker",
+        "assertion": "assert 0 == 1 (line 481)"
+      }
+    ]
+  },
+  "fix_summary": {
+    "test_only": true,
+    "runtime_files_changed": false,
+    "ci_config_changed": false,
+    "changes": [
+      "Added test-local helper _pin_trader_report_clock(monkeypatch, initial_clock) that binds AgoraStore._utc_now_rfc3339 and test_agora_servant_sessions._utc_now_rfc3339 to the same test-local UTC clock callable used by TraderReportService / ServantTurnWorker.",
+      "Updated test_trader_report_sections_owner_attribution_number_guard_and_daily_cap and test_command_bar_quick_task_generates_trader_report_in_servant_turn_worker to use one test-local clock across route creation, worker execution, and Agora owner read/prune paths while keeping all existing assertions, order, number guard, owner isolation, 3/day cap, and worker contract intact.",
+      "Added parameterized test_trader_report_original_cases_pass_independent_of_ambient_wall_clock freezing ambient datetime.now() to 2026-01-15T00:00:00Z (well before fixture date), 2026-12-04T15:00:00Z (CI failure date), and 2028-06-01T00:00:00Z (well after fixture date).",
+      "Kept existing test_runtime_budget_26_weekly_cap_7d_ondemand_purge_and_storage_manifest unchanged and added test_trader_report_seven_day_retention_boundary_positive_and_negative_controls proving exact 7-day retention on both route (2026-12-04T08:59:59Z -> 4 retained & 0 purged; 09:00:01Z -> 1 weekly retained) and worker (09:59:59Z -> 1 retained; 10:00:01Z -> 0 retained) paths.",
+      "Recorded the 2026-12-04 instance on the existing RC1 WP1.4 retention-window row in docs/operations/problem-register.md."
+    ]
+  },
+  "validation": [
+    {
+      "name": "focused_test_file_real_clock",
+      "command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+      "exit_code": 0,
+      "summary": "13 passed, 3 warnings in 18.28s"
+    },
+    {
+      "name": "whole_file_ambient_clock_sweep",
+      "description": "Ran entire services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py with ambient datetime.now() overridden in store, reports, turn_worker, and sessions modules at early, pre-expiry, post-expiry, and far-future instants.",
+      "results": [
+        {
+          "ambient_utc": "2026-01-15T00:00:00Z",
+          "exit_code": 0,
+          "summary": "13 passed in 16.38s"
+        },
+        {
+          "ambient_utc": "2026-12-04T08:59:59Z",
+          "exit_code": 0,
+          "summary": "13 passed in 16.48s"
+        },
+        {
+          "ambient_utc": "2026-12-04T15:00:00Z",
+          "exit_code": 0,
+          "summary": "13 passed in 17.60s"
+        },
+        {
+          "ambient_utc": "2028-06-01T00:00:00Z",
+          "exit_code": 0,
+          "summary": "13 passed in 16.38s"
+        }
+      ]
+    },
+    {
+      "name": "branch_ci_shard0_batch27_exact_10_files",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_persona_lab_shadow_transport.py services/control-plane/bff/tests/test_agora_research_run_projection.py services/control-plane/bff/tests/test_agora_research_store_backend.py services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_data_tools.py services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py services/control-plane/bff/tests/test_agora_trader_habit_profile.py services/control-plane/bff/tests/test_agora_workshop_partial_effects.py services/control-plane/bff/tests/test_agora_write_authority.py services/control-plane/bff/tests/test_allocation_lineage_live_route.py",
+      "exit_code": 0,
+      "summary": "129 passed, 2 skipped, 3 warnings in 120.53s"
+    },
+    {
+      "name": "agora_report_meeting_triggers_and_worker_wiring",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py services/persona/test_meeting_triggers.py services/control-plane/bff/tests/test_agora_interaction_worker_runtime_wiring.py",
+      "exit_code": 0,
+      "summary": "95 passed, 3 warnings in 38.64s"
+    },
+    {
+      "name": "bff_test_architecture_and_tenant_fallback_gates",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "exit_code": 0,
+      "summary": "179 passed, 1 skipped, 3 warnings in 110.68s"
+    },
+    {
+      "name": "ci_inventory_docs_only_and_storage_manifest_guards",
+      "commands": [
+        ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+        ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py",
+        ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py",
+        ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision"
+      ],
+      "exit_code": 0,
+      "summary": "test inventory ok; storage manifest 389 entries / 0 failures; 18 + 41 + 39 tests passed"
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "none (test-only fixture fix)",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "no new recurring job, emitter, or persistent writer; only static versioned task evidence"
+  },
+  "hosted_verification": {
+    "performed": false,
+    "reason": "Test-only CI fixture clock fix; no runtime, provider, hosted/VM/SSH, or business writes in scope. Formal Branch CI on the exact PR head and independent Codex review are required before merge."
+  },
+  "residual_findings": [
+    {
+      "owner_reference": "AGORA-SERVANT-REVISIONS-AND-REPORT-20261127",
+      "register_class": "RC1 WP1.4 / Agora servant trader report clock-injection symmetry (non-blocking in production)",
+      "detail": "TraderReportService.list_reports (services/control-plane/bff/agora/servant/reports.py:1202), TraderReportService.ensure_weekly_report_after_attribution (reports.py:1168), and ServantTurnWorker.run_weekly_post_attribution_reports (services/control-plane/bff/agora/servant/turn_worker.py:579) call owner.list_trader_reports(...) without forwarding now=self.clock(), whereas generate_report and list_servant_trader_reports's daily-cap count do forward now=self.clock(). Production uses wall-clock UTC on both paths so live behavior is unaffected, but forwarding now=self.clock() would eliminate the custom-clock asymmetry if the original owner revisits those methods. Left untouched because runtime files are out of scope for this task."
+    }
+  ]
+}

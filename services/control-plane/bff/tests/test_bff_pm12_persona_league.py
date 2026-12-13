@@ -1200,7 +1200,11 @@ def test_pm12_quarterly_ranking_read_fanout_reduction_and_parity() -> None:
         assert response.status_code == 200, response.text
         body = response.json()
         items = body["data"]["items"]
-        assert len(items) == persona_count
+        # Trading-scope admission (BFF-COCKPIT-TRADING-OVERVIEW-20261201 AC 1):
+        # quarterly-ranking includes only personas with an admitted trading runtime binding
+        # (1 of the seeded personas in this fixture), not unbound personas.
+        assert len(items) == 1
+        assert items[0]["persona_id"] == "persona-alpha"
 
         # Read counters: Route policy and allowed actions must be completely eliminated (0 calls).
         # Runtime bindings must be fetched in bulk exactly once (1 call instead of 1 + N).
@@ -1258,7 +1262,7 @@ def test_pm12_quarterly_ranking_read_fanout_reduction_and_parity() -> None:
             assert store.calls["get_route_policy_for_persona"] == 0
             assert store.calls["get_persona_allowed_actions"] == 0
             assert store.calls["list_runtime_bindings"] == 1
-            assert len(empty_bulk_resp.json()["data"]["items"]) == persona_count
+            assert len(empty_bulk_resp.json()["data"]["items"]) == 1
         finally:
             store.raw_data["sessions"] = orig_sessions
             store.raw_data["persona_sessions"] = orig_persona_sessions
@@ -1323,8 +1327,8 @@ def test_pm12_quarterly_ranking_read_fanout_reduction_and_parity() -> None:
         page_body = page_resp.json()
         assert len(page_body["data"]["items"]) == 1
         assert page_body["data"]["items"][0]["persona_id"] == items[0]["persona_id"]
-        assert page_body["page_info"]["total"] == persona_count
-        assert page_body["page_info"]["next_page_token"] is not None
+        assert page_body["page_info"]["total"] == 1
+        assert page_body["page_info"]["next_page_token"] is None
 
         # 5. Tenant Boundary Isolation & Evaluator Read Contract:
         # Cross-tenant caller cannot see tenant personas or leak private state
@@ -1470,7 +1474,6 @@ def test_quarterly_route_return_is_scale_invariant_and_zero_pnl_is_known(monkeyp
     {"initial_cash": None}, {"initial_cash": 0}, {"initial_cash": -10}, {"initial_cash": True},
     {"initial_cash": float("inf")}, {"pnl": None}, {"pnl": float("nan")}, {"pnl": False},
     {"pnl_period_start_at": None}, {"pnl_at": None},
-    {"pnl_period_start_at": "2026-09-30T23:59:59Z"},
     {"pnl_at": "2027-01-01T00:00:00Z"},
 ])
 def test_quarterly_route_unknown_pnl_stays_unknown_and_fails_closed(monkeypatch, tmp_path, changes):
@@ -1481,6 +1484,19 @@ def test_quarterly_route_unknown_pnl_stays_unknown_and_fails_closed(monkeypatch,
     assert item["tier"] == "unknown" and item["eligible"] is False
     assert item["allocation_policy_input"] is None
     assert "unknown_pnl_return" in item["exclusion_codes"]
+
+
+def test_quarterly_route_opening_before_quarter_ranks_from_ledger_without_drawdown(monkeypatch, tmp_path):
+    # Moved out of the fail-closed list above by BFF-QUARTERLY-RANK-LEDGER-GAPS-20261203:
+    # no opening sample means no quarter series, and the row ranks from the
+    # latest valued ledger sample with the missing series named.
+    data = _return_ranking(monkeypatch, tmp_path, [
+        ("early", {**_period_pnl(207.0, 100000.0), "pnl_period_start_at": "2026-09-30T23:59:59Z"})])
+    item = data["items"][0]
+    assert item["rank"] == 1 and item["eligible"] is True
+    assert item["metrics"]["drawdown"] is None and item["metrics"]["drawdown_reason"] is not None
+    assert "missing_quarter_series" in item["row_reason_codes"]
+    assert item["metrics"]["pnl_return_basis"] == "latest_ledger_valuation"
 
 
 def test_quarterly_route_does_not_sum_cumulative_history(monkeypatch, tmp_path):
@@ -1614,8 +1630,6 @@ def test_quarterly_route_deduplicates_cumulative_observations(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("defect,expected", [
-    ("missing_series", "missing_quarter_series"),
-    ("missing_open", "missing_quarter_opening_equity"),
     ("missing_marks", "missing_marks"),
     ("conflict", "ambiguous_quarter_observation"),
     ("cash_flow", "incompatible_ledger_funding_or_binding"),
@@ -1644,6 +1658,30 @@ def test_quarterly_http_route_unknown_series_fails_closed(monkeypatch, tmp_path,
     assert item["score"] is None and item["rank"] is None and item["eligible"] is False
     assert item["metrics"]["drawdown"] is None and item["metrics"]["pnl"] is None
     assert expected in item["metrics"]["drawdown_reason"]
+    assert item["allocation_policy_input"] is None
+
+
+@pytest.mark.parametrize("defect,expected", [
+    ("missing_series", "missing_quarter_series"),
+    ("missing_open", "missing_quarter_opening_equity"),
+])
+def test_quarterly_http_route_absent_series_ranks_from_ledger_with_unknown_drawdown(monkeypatch, tmp_path, defect, expected):
+    # Moved from the fail-closed list by BFF-QUARTERLY-RANK-LEDGER-GAPS-20261203
+    # (acceptance 4): absent series ranks from the ledger, drawdown never 0.
+    from services.telemetry.test_runtime_summary_projection import _quarter_valuation_event
+    first = _quarter_valuation_event("2026-10-01T00:00:00Z", 1000.0)
+    last = _quarter_valuation_event("2026-12-15T00:00:00Z", 1200.0, fills=2)
+    events = [first, last]
+    if defect == "missing_open":
+        last["metrics"]["pnl_period_start_at"] = "2026-09-01T00:00:00Z"
+        events = [last]
+    summary = _project_quarter_series(tmp_path, events)
+    if defect == "missing_series":
+        summary["quarter_equity_observations"] = []
+    item = _return_ranking(monkeypatch, tmp_path, [("unknown", summary)])["items"][0]
+    assert item["metrics"]["drawdown"] is None
+    assert expected in item["metrics"]["drawdown_reason"]
+    assert "missing_quarter_series" in item["row_reason_codes"]
     assert item["allocation_policy_input"] is None
 
 
@@ -1684,8 +1722,11 @@ def test_quarterly_runtime_aggregation_requires_synchronized_currency_series():
 def test_quarterly_route_legacy_summary_never_supplies_quarter_equity(monkeypatch, tmp_path):
     item = _return_ranking(monkeypatch, tmp_path, [("legacy", {"pnl": 200, "drawdown": 0,
                           "initial_cash": 1000, "total_trades": 10})])["items"][0]
-    assert item["metrics"]["pnl"] is None and item["metrics"]["drawdown"] is None
-    assert item["metrics"]["pnl_return_reason"] == "missing_quarter_series"
+    # The legacy scalar still never becomes a quarter series or a drawdown.
+    assert item["metrics"]["drawdown"] is None
+    assert item["metrics"]["drawdown_reason"] == "missing_quarter_series"
+    assert item["metrics"]["quarter_series_reason"] == "missing_quarter_series"
+    assert "missing_quarter_series" in item["row_reason_codes"]
 
 
 def test_fill_rate_runtime_restart_reaches_real_quarterly_ranking_route(monkeypatch, tmp_path):
@@ -1734,9 +1775,12 @@ def test_quarterly_fill_rate_zero_and_unknown_admission(monkeypatch, tmp_path, c
     assert item["metrics"]["fill_rate"] == expected
     if expected is None:
         assert item["components"]["execution_score"] is None
-        assert item["score"] is None and item["rank"] is None
-        assert item["eligible"] is False and item["allocation_policy_input"] is None
-        assert "unknown_fill_rate" in item["exclusion_codes"]
+        # BFF-QUARTERLY-RANK-LEDGER-GAPS-20261203: unknown fill rate stays
+        # visible as a reason code, but a valued paper ledger still ranks.
+        assert item["overall_score"] is None and item["allocation_policy_input"] is None
+        assert item["rank"] == 1 and item["eligible"] is True
+        assert "unknown_fill_rate" not in item["exclusion_codes"]
+        assert "unknown_fill_rate" in item["row_reason_codes"]
     else:
         assert item["components"]["execution_score"] == 0.0
         assert item["metrics"]["fill_rate_details"]["denominator"] == 10

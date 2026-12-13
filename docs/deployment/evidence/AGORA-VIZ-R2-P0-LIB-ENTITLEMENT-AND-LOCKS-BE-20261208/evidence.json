@@ -1,0 +1,24 @@
+{
+  "task_id": "AGORA-VIZ-R2-P0-LIB-ENTITLEMENT-AND-LOCKS-BE-20261208",
+  "scope": "part1_backend_delivery",
+  "completed": {
+    "governed_entitlement": "library_entitlement.py derives allowed sources from verified identity claims (agora:data:<id> capabilities, data_sources/data_owner_scopes claims), ignores '*', intersects with registry-known sources; wired in core/app_factory.py -> create_agora_router; LibraryService._allowed_sources is fail-closed (no provider/None/error => empty set, never allow-all). Test double allow-all is confined to library_test_support.py.",
+    "sql_search": "LibraryService.search_library now delegates to PostgresLibraryRepository (SQL ACL/filter/sort/count/keyset pagination) on Postgres stores and MemoryLibraryRepository on the memory store.",
+    "replay_fallbacks_deleted": "render_result returns the exact stored response (no live rebuild); import now stores the exact {asset} view; Workspace commit receipts carry immutable workspace/version/installation snapshots and workspace_for_receipt re-checks caller access then serves the snapshot (no live-object fallback).",
+    "dependency_locks": "_build_lock populates plugins (widget plugin pin or registry descriptor), vega_runtime (exact vega_lite/vega/vega_interpreter pins; unpinned vega_lite widget rejected) and factor_rules (rule_ref/rule_digest from FactorSeriesQueryV2 queries; non-64-hex digest rejected).",
+    "pr_8646_residual_a": "user_retained_payload_bytes counts the user's idempotency receipts/replay payload bytes; storage-manifest.json cap text updated.",
+    "pr_8646_residual_b": "service.py translates LibraryError 413/429 from receipt admission into HTTP 413/429 on Workspace routes (test_workspace_atomic_cas oversize test now asserts 413)."
+  },
+  "verification": {
+    "database": "REAL PostgreSQL 16 (pgvector/pgvector:pg16 container), TEST_DATABASE_URL set, fresh agora_* schema per test",
+    "pytest": "services/control-plane/bff/agora/trading_room + bff/tests/test_agora_servant_boundary_wp6.py: 217 passed, 0 skipped (with PG16, incl. bff/tests/test_agora_router.py; re-verified after cherry-pick onto dev)",
+    "new_tests": "agora/trading_room/test_library_entitlement.py (claims positive/negative, fail-closed provider, 413/429 translation, receipt bytes in user cap, dependency lock population)"
+  },
+  "not_done": [
+    "Acceptance 1/2 remainder: LibraryService still takes TradingRoomService.store and uses library_commit/library_read closures; injection of PostgresLibraryRepository/WorkspaceRevisionPort/UoW into routes/common.py is not done.",
+    "Retirement of the shared mutable _lib_* whole-tenant codec in library_pg.py/library_store.py is not done (large refactor; needs its own pass).",
+    "Immutable >4 KiB replay is served from the stored exact receipt body (PG payload artifact) but replay of non-Workspace Library ops does not re-check permissions beyond tenant/user keying.",
+    "LibraryPreviewView alignment with canonical versioned Workspace proposal validation is not done.",
+    "The 8 evening-audit failure cases were not enumerated one-by-one against PG; only the existing PG suites plus the new tests were run."
+  ]
+}

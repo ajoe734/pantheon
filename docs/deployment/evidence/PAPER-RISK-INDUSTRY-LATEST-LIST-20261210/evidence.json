@@ -1,0 +1,40 @@
+{
+ "task_id": "PAPER-RISK-INDUSTRY-LATEST-LIST-20261210",
+ "owner": "Claude2",
+ "reviewer": "Antigravity",
+ "register_class": "RC2 (the coordinator adds the register row; register and workflows untouched)",
+ "delivery_state": "source change with functional evidence only. Nothing was run on hosted; acceptance item 9 is for the operator acceptance task after a release and one refresh. Until then this task is merged or deployed, not accepted.",
+ "changes": {
+  "market_data_storage.py": "latest_stored_industry_codes(root, venue, *, as_of=None, unreadable=None). _industry_venue_files is now a generator: partitions newest first, files of a partition newest first (mtime, name), each file parsed only when reached, so the caller stops at the newest matching list. as_of compares with the Taipei date of observed_at on the rows (max over the rows of the venue), never with the partition name; a partition named after as_of is opened, a later one is skipped unopened (its UTC date is never later than the Taipei date of its rows). A file that cannot be read logs one warning with the error class and the path and is appended to `unreadable`; the older list answers. Without as_of the result is the same as before. prune_industry_history uses list() of the same generator.",
+  "instrument_candidates.py": "read_industry_classifications(root, *, underlying=None, as_of_trading_day=None) takes the newest list of TWSE and of TPEx from latest_stored_industry_codes and merges them. Deleted: its own partition, file, row and gz parser, the 01 <-> 1 rewriting, max_partitions / max_files / max_rows / max_file_bytes, INDUSTRY_DATASET and _JSONL_GLOB. One venue without a list: the other venue is returned and one warning names the missing venue. Neither: None. Cached (300 s, key = as_of + partition names and mtimes) only when no file was unreadable and a map exists; None and error results are never cached.",
+  "callers": "expression_inputs.py and paper_runtime.py are not edited; both already accept a map or None, and a missing code still blocks an increase."
+ },
+ "net_production_lines": {"instrument_candidates.py": "+30 -107", "market_data_storage.py": "+53 -23", "net": -47},
+ "acceptance": {
+  "1": "test_a_venue_that_did_not_change_is_still_read_after_the_other_changed_on_ten_later_days; reader has no parser of its own",
+  "2": "as_of and early stop: test_the_stored_two_digit_text_is_returned_and_the_newest_list_is_the_only_file_opened (6 TWSE lists stored, exactly 1 file opened per call, also with as_of); no-day result unchanged: all existing tests of test_market_data_storage.py and the writer tests in test_taiwan_official_connectors.py pass without any change",
+  "3": "lists written through MarketDataStorageWriter.write_run with the real adapter, 1098 TWSE + 900 TPEx (hosted shaped, 33/32 provider fields): other venue changed on 10 later days, both directions (parametrized TPEx->TWSE 2330 and TWSE->TPEx 6488), and 90 days without a write (test_after_90_days_without_a_write_both_venues_are_read, plus the as_of 2027-03-20 assertions). Run against the code before this change (git archive HEAD + the new test file): both parametrized cases, the reclassification, the late-UTC and the missing-venue tests FAIL; the 90 day case alone passes there because both venues sit in one partition.",
+  "4": "test_a_reclassification_is_seen_from_its_day_and_a_removed_company_is_gone (as_of 12-19 -> 06, 12-20 -> 11, delisted 1110 present before and absent after); test_a_list_observed_late_utc_belongs_to_the_next_taipei_day (observed 2026-12-10T22:30Z, stored in date=2026-12-10: as_of 12-10 -> old code, 12-11 -> new)",
+  "5": "test_one_venue_missing_still_returns_the_other_and_warns_once_neither_is_none (one warning, names TPEx only; empty store and before the first observation -> None); test_an_unreadable_file_is_logged_with_its_error_class_and_the_result_is_not_cached (JSONDecodeError and file name logged, older list answers, cache entries 0; after the file is removed the read is cached, entries 1)",
+  "6": "codes are the stored industry_code_raw text: the same test asserts '02' for a company and every value is two digits; 2330 -> '24'",
+  "7": "net production change -47 lines (above)",
+  "8": "runtime_budget below",
+  "9": "NOT DONE HERE. Hosted: after a release containing this task and one refresh of TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210, inside paper-signal-producer read_industry_classifications(<PANTHEON_TAIFEX_SSF_NORMALIZED_ROOT>, as_of_trading_day=<decision day>) must return 24 for 2330 and at least 1900 companies.",
+  "10": "no test deleted or weakened. Changed assertions: (a) test_taiwan_official_connectors.py test_point_in_time_and_readers_on_a_hosted_shaped_store_after_30_days: as_of 2026-12-09 (before the first observation) `== {}` became `is None`, because item 5 now defines 'no readable list for either venue' as None. (b) the three hand written fixtures in test_instrument_candidates.py (test_industry_classification_and_20d_adv_readers_...), test_expression_inputs.py (test_blueprint_limits_sector_turnover_...) and test_paper_runtime.py (test_blueprint_limits_enforced_on_real_hosted_shaped_data_...) wrote rows with neither `venue` nor `observed_at`, which the writer never stores; they now carry `venue: TWSE` and `observed_at` (the day of their partition at 02:00Z) and, in the instrument_candidates fixture, `market: TWSE` was replaced by `venue: TWSE`. Their assertions (2330 -> 24, 2303 -> 24, 2317 -> 25, sector exposures) are unchanged. scripts/test_paper_image_dependencies.py: market_data_storage.py added to ENTRY_MODULES (the paper image now imports it for this reader); its 8 tests pass."
+ },
+ "runtime_budget": {
+  "new_writer_job_or_table": "none; read only, no network call, process-local cache that already existed",
+  "measured_on": "hosted-shaped store written through MarketDataStorageWriter: 60 TWSE lists (days 1-60) then 60 TPEx lists (days 61-120), 120 normalized files, 196 MB (the cap), fresh process that imported services.execution.lean_runtime.paper_signal_producer first. Worst case for the reader: the newest TWSE list is older than all 60 TPEx lists.",
+  "uncached_read_as_of_after_all": {"companies": 1998, "2330": "24", "files_opened": 62, "seconds": 0.84, "rss_mb_before": 50.9, "rss_mb_peak_after": 51.4, "python_heap_peak_mb": 3.7},
+  "uncached_read_as_of_middle": {"companies": 1098, "files_opened": 46, "seconds": "about 0.8 (3.8 with tracemalloc on)", "note": "TPEx has no list yet at that day: one warning, TWSE returned"},
+  "cached_read_seconds": 0.0012,
+  "uncached_reads_per_producer_cycle": "at most 1 per distinct as_of day and per store change, and at most 1 per 300 s TTL: the producer cycle is 60 s and calls the reader with one decision day, so 0 on 4 of 5 cycles. A cycle with an unreadable file is not cached and reads again each time (about 0.8 s) until the file is fixed or pruned, with one warning per read.",
+  "paper_signal_producer_memory": "process RSS 51.4 MB peak with the module imported and the worst-case read done = 20 percent of the 256m limit (budget 70 percent = 179 MB). Not measured on hosted; the hosted container adds live producer state, so the operator acceptance task must read the real peak.",
+  "before": "the old reader opened at most 6 files but answered wrongly after 3 change days of one venue; the shared function now opens 1 file per venue in the normal case (2 per uncached read)"
+ },
+ "validation": {
+  "pytest (/tmp/pantheon-worker-temp/venv)": "services/source_ingestion/tests/test_market_data_storage.py, test_taiwan_official_connectors.py, services/execution/lean_runtime/test_instrument_candidates.py, test_expression_inputs.py, test_paper_runtime.py, scripts/test_paper_image_dependencies.py, services/registry/test_sector_features.py: 400 passed, 1 skipped",
+  "scripts/check_storage_manifest.py": "passed (readers list of the storage manifest already names both functions)"
+ },
+ "not_done": ["hosted acceptance (item 9)", "register row (coordinator)", "refusal of an empty or shortened provider list is PR 8754's, not this task's"]
+}

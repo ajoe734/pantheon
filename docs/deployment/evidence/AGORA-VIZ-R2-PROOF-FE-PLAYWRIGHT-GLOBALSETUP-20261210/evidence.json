@@ -1,0 +1,22 @@
+{
+  "task_id": "AGORA-VIZ-R2-PROOF-FE-PLAYWRIGHT-GLOBALSETUP-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "date": "2026-12-10",
+  "scope": "Source change to the hosted proof workflow, runner and tests. Hosted acceptance is NOT claimed: the workflow was not dispatched.",
+  "changes": {
+    "workflow": "actions/setup-node@v4 (Node 22) before the execute-plans install step; after npm ci the step runs npx --no-install playwright install chromium chromium-headless-shell inside .fe-repo.",
+    "fe_vitest": "On a non-zero exit with no Tests/Test Files summary, the failure detail carries up to 5 distinct Error:/FAIL lines (200 chars each) plus the last 320 chars of output."
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+      "result": "149 passed, 1 skipped, 0 failed",
+      "skip_reason": "test_committed_fixtures_pass_against_real_checkouts_with_zero_unproven_keys: no execute-plans checkout with node_modules (AGORA_VIZ_FE_REPO unset)"
+    }
+  ],
+  "not_verified": [
+    "agora-viz-v23-hosted-proof.yml was not dispatched, so the Node Playwright browser install and the vega-adapter-vitest / plugin-host-vitest checks have not been observed passing on a runner",
+    "The execute-plans vitest globalSetup behaviour is taken from the task brief; it was not reproduced locally"
+  ]
+}

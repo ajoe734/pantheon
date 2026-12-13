@@ -65,6 +65,21 @@
       "properties": {
         "status": {"enum": ["ok", "partial", "empty", "unavailable"]},
         "reason": {"type": "string"},
+        "search_query": {"type": "string"},
+        "search_request_id": {"type": "string"},
+        "question": {
+          "type": "object",
+          "required": ["version", "keyword_terms", "underlyings", "mechanism_terms", "underlying_source"],
+          "properties": {
+            "version": {"const": "evidence_question.v1"},
+            "search_query": {"type": "string"},
+            "keyword_terms": {"type": "array", "items": {"type": "string"}},
+            "underlyings": {"type": "array", "items": {"type": "string"}},
+            "mechanism_terms": {"type": "array", "items": {"type": "string"}},
+            "underlying_source": {"enum": ["", "subject", "registry", "persona_record"]},
+            "missing": {"type": "array", "items": {"type": "string"}}
+          }
+        },
         "truncated": {"type": "boolean"},
         "items": {"type": "array", "items": {"$ref": "#/$defs/item"}},
         "unavailable": {"type": "array", "items": {

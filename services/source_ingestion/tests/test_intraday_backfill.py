@@ -213,3 +213,394 @@ def test_governed_calendar_excludes_weekend_and_holiday():
     isos = [d.isoformat() for d in days]
     assert isos == sorted(isos, reverse=True)
     assert "2026-10-10" not in isos and "2026-10-09" not in isos  # Sat / governed closure
+
+
+def test_post_close_session_runs_single_session_only_and_normalizes_symbols(tmp_path):
+    import json
+    from datetime import timezone
+    from services.source_ingestion.intraday_backfill import normalize_kbar_symbol, run_post_close_session
+    from services.source_ingestion.intraday_reconcile import read_reconciled_rows
+    from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+
+    assert normalize_kbar_symbol("2330.TWSE") == "2330"
+    assert normalize_kbar_symbol("2317.TW") == "2317"
+    assert normalize_kbar_symbol("6488.TWO") == "6488"
+
+    day = "2026-11-10"
+    off_dir = tmp_path / "official" / "normalized" / "tw_price_daily" / f"date={day}"
+    off_dir.mkdir(parents=True)
+    for sym in ("2330", "2317"):
+        body = {
+            "symbol": sym, "date": day, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+            "volume": 271 * 5 * 1000, "available_time": f"{day}T06:30:00Z",
+        }
+        with (off_dir / "official.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"metadata": {"body": json.dumps(body)}}) + "\n")
+
+    store = _store(tmp_path / "intraday")
+    snap = LatestMarketSnapshotStore(tmp_path / "snap.jsonl")
+    fetcher = FakeFetcher()
+    now = datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)
+    res = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=["2330.TWSE", "2317.TW", "2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        snapshot_store=snap,
+        budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=lambda: now,
+    )
+    # Single post-close session only (2 calls, never a 730-day historical backfill).
+    assert fetcher.calls == [("2330", day), ("2317", day)]
+    assert res.status == "reconciled"
+    assert res.symbols == ("2330", "2317")
+    assert res.reconciliation_outcomes == {"2330": "pass", "2317": "pass"}
+    assert res.projection["projected_symbol_days"] == 2
+    assert len(read_reconciled_rows(store, "2330", day)) == 271
+    assert snap.get("2330", "tw_price_1m") is not None
+    assert snap.get("2330") is None  # daily snapshot untouched
+
+
+def test_post_close_session_enforces_calendar_caps_and_hostile_failures(tmp_path):
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+    from services.source_ingestion.intraday_backfill import run_post_close_session
+    from services.source_ingestion.intraday_store import DiskBudgetExhausted
+
+    day = "2026-11-10"
+    # 1. Governed non-trading day (holiday / weekend) cannot be reopened -> 0 provider calls
+    for closed_day in ("2026-11-08", "2026-10-09"):
+        fetcher = FakeFetcher()
+        res = run_post_close_session(
+            store=_store(tmp_path / f"closed-{closed_day}"),
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=closed_day,
+            official_daily_root=tmp_path / "official",
+            budget=KBarHourlyBudget(4500, clock=lambda: 0),
+            is_trading_day=lambda _: True,  # governed closure must still win
+        )
+        assert res.status == "non_trading_day" and fetcher.calls == []
+
+    # 2. Universe cap > 200 rejected before any provider call
+    fetcher = FakeFetcher()
+    with pytest.raises(SourceEvidenceError, match="exceeds max_symbols=200"):
+        run_post_close_session(
+            store=_store(tmp_path / "cap"),
+            fetcher=fetcher,
+            symbols=[f"{1000 + i}" for i in range(201)],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        )
+    assert fetcher.calls == []
+
+    # 3. max_records_per_symbol_day < 271 fails closed without writing or truncating
+    cap_store = _store(tmp_path / "maxrec")
+    with pytest.raises(SourceEvidenceError, match=r"complete symbol-day.*required=271.*allowed=100"):
+        run_post_close_session(
+            store=cap_store,
+            fetcher=FakeFetcher(),
+            symbols=["2330"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=KBarHourlyBudget(4500, clock=lambda: 0),
+            max_records_per_symbol_day=100,
+        )
+    assert cap_store.read_manifest(day) is None
+
+    # 4. Disk guard raises DiskBudgetExhausted with 0 calls
+    disk_fetcher = FakeFetcher()
+    with pytest.raises(DiskBudgetExhausted):
+        run_post_close_session(
+            store=_store(tmp_path / "lowdisk", free=1 * GB),
+            fetcher=disk_fetcher,
+            symbols=["2330"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        )
+    assert disk_fetcher.calls == []
+
+    # 5. Quota 402 raises FinMindQuotaError and blocks same-hour retry
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    q_fetcher = FakeFetcher(fail={("2330", day): FinMindQuotaError("402")})
+    with pytest.raises(FinMindQuotaError, match="quota_402"):
+        run_post_close_session(
+            store=_store(tmp_path / "q402"),
+            fetcher=q_fetcher,
+            symbols=["2330"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=budget,
+        )
+    assert len(q_fetcher.calls) == 1
+    with pytest.raises(FinMindQuotaError, match="budget_exhausted"):
+        run_post_close_session(
+            store=_store(tmp_path / "q402"),
+            fetcher=q_fetcher,
+            symbols=["2330"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=budget,
+        )
+    assert len(q_fetcher.calls) == 1  # zero retry in the same hour
+
+    # 6. Single-symbol provider error (e.g. HTTP 403 unlicensed) fails closed instead of succeeding empty
+    err_fetcher = FakeFetcher(fail={("2330", day): FinMindFetchError("HTTP 403")})
+    with pytest.raises(FinMindFetchError):
+        run_post_close_session(
+            store=_store(tmp_path / "err403"),
+            fetcher=err_fetcher,
+            symbols=["2330"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        )
+
+    # 7. Credential error raises FinMindCredentialError with 0 store writes
+    cred_store = _store(tmp_path / "cred")
+    with pytest.raises(FinMindCredentialError):
+        run_post_close_session(
+            store=cred_store,
+            fetcher=FakeFetcher(fail={("2330", day): FinMindCredentialError("no token")}),
+            symbols=["2330"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        )
+    assert cred_store.read_manifest(day) is None
+
+
+def test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal(tmp_path):
+    import json
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    from services.source_ingestion.intraday_backfill import kbar_publication_time, run_post_close_session
+    from services.source_ingestion.intraday_reconcile import read_reconciled_rows
+    from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+
+    day = "2026-11-10"
+    taipei = ZoneInfo("Asia/Taipei")
+    assert kbar_publication_time(date(2026, 11, 10)) == datetime(2026, 11, 10, 15, 50, tzinfo=taipei)
+
+    off_dir = tmp_path / "official" / "normalized" / "tw_price_daily" / f"date={day}"
+    off_dir.mkdir(parents=True)
+    body = {
+        "symbol": "2330", "date": day, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+        "volume": 271 * 5 * 1000, "available_time": f"{day}T06:30:00Z",
+    }
+    (off_dir / "official.jsonl").write_text(json.dumps({"metadata": {"body": json.dumps(body)}}) + "\n", encoding="utf-8")
+
+    store = _store(tmp_path / "intraday")
+    snap = LatestMarketSnapshotStore(tmp_path / "snap.jsonl")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+
+    # 1. Pre-publication at 10:00 Taipei: 0 provider calls, 0 store writes, never terminal
+    early_fetcher = FakeFetcher(empty={("2330", day)})
+    res_10 = run_post_close_session(
+        store=store,
+        fetcher=early_fetcher,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        snapshot_store=snap,
+        budget=budget,
+        clock=lambda: datetime(2026, 11, 10, 10, 0, tzinfo=taipei),
+    )
+    assert res_10.status == "not_yet_published"
+    assert early_fetcher.calls == []
+    assert store.read_manifest(day) is None
+    assert not store.is_symbol_day_complete("2330", day)
+    assert snap.get("2330", "tw_price_1m") is None
+
+    # 2. Same-day delayed empty at 15:55 Taipei: 1 call, NOT persisted as terminal provider_empty
+    delayed_fetcher = FakeFetcher(empty={("2330", day)})
+    res_1555 = run_post_close_session(
+        store=store,
+        fetcher=delayed_fetcher,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        snapshot_store=snap,
+        budget=budget,
+        clock=lambda: datetime(2026, 11, 10, 15, 55, tzinfo=taipei),
+    )
+    assert res_1555.status == "provider_empty"
+    assert delayed_fetcher.calls == [("2330", day)]
+    assert res_1555.backfill.provider_empty == 1
+    assert store.read_manifest(day) is None
+    assert not store.is_symbol_day_complete("2330", day)
+
+    # 3. Same store at 17:00 Taipei with now-available 271-bar fixture: fetches, reconciles pass, projects
+    live_fetcher = FakeFetcher()
+    res_1700 = run_post_close_session(
+        store=store,
+        fetcher=live_fetcher,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        snapshot_store=snap,
+        budget=budget,
+        clock=lambda: datetime(2026, 11, 10, 17, 0, tzinfo=taipei),
+    )
+    assert res_1700.status == "reconciled"
+    assert live_fetcher.calls == [("2330", day)]
+    assert res_1700.reconciliation_outcomes == {"2330": "pass"}
+    assert len(read_reconciled_rows(store, "2330", day)) == 271
+    assert snap.get("2330", "tw_price_1m") is not None
+
+    # 4. Next-day empty: pre-15:50 fetched_at stays non-terminal; post-publication fetched_at persists provider_empty
+    class StampedEmptyFetcher:
+        def __init__(self, fetched_at: str):
+            self.fetched_at = fetched_at
+            self.calls: list[tuple[str, str]] = []
+
+        def fetch_kbar(self, symbol: str, d: str):
+            self.calls.append((symbol, d))
+            return {"data": []}, {"fetched_at": self.fetched_at}
+
+    next_day_store = _store(tmp_path / "next_day")
+    pre_stamp = StampedEmptyFetcher("2026-11-10T02:00:00Z")  # 10:00 Taipei (pre-publication)
+    run_post_close_session(
+        store=next_day_store,
+        fetcher=pre_stamp,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=lambda: datetime(2026, 11, 11, 1, 0, tzinfo=timezone.utc),
+    )
+    assert not next_day_store.is_symbol_day_complete("2330", day)
+
+    post_stamp = StampedEmptyFetcher("2026-11-11T01:00:00Z")
+    run_post_close_session(
+        store=next_day_store,
+        fetcher=post_stamp,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=lambda: datetime(2026, 11, 11, 1, 0, tzinfo=timezone.utc),
+    )
+    assert next_day_store.symbol_day_status("2330", day) == "provider_empty"
+    assert next_day_store.is_symbol_day_complete("2330", day)
+
+
+def test_credential_refusal_accounting_preserves_request_sent_and_safe_metadata(tmp_path, monkeypatch):
+    import json
+    from datetime import timezone
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+    from services.source_ingestion.intraday_backfill import run_post_close_session
+
+    day = "2026-11-10"
+    now = datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)
+
+    # 1. Missing token via FinMindLiveFetcher in run_backfill: 0 calls, 0 requests, 0 budget used, request_sent=False
+    monkeypatch.delenv("FINMIND_API_TOKEN", raising=False)
+    live_missing = FinMindLiveFetcher()
+    budget_missing = KBarHourlyBudget(4500, clock=lambda: 0)
+    rep_missing = run_backfill(
+        _store(tmp_path / "missing_bf"),
+        live_missing,
+        ["2330", "2317"],
+        end_date=date(2026, 11, 10),
+        trading_days=[date(2026, 11, 10)],
+        is_trading_day=lambda d: True,
+        budget=budget_missing,
+    )
+    assert rep_missing.status == "credential_error"
+    assert rep_missing.requests == 0
+    assert rep_missing.budget["used_this_hour"] == 0
+    assert rep_missing.detail["request_sent"] is False
+
+    # 2. Missing token via FinMindLiveFetcher in run_post_close_session: request_sent=False, 0 requests/budget
+    budget_missing_pc = KBarHourlyBudget(4500, clock=lambda: 0)
+    with pytest.raises(FinMindCredentialError) as missing_exc_info:
+        run_post_close_session(
+            store=_store(tmp_path / "missing_pc"),
+            fetcher=live_missing,
+            symbols=["2330", "2317"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=budget_missing_pc,
+            clock=lambda: now,
+        )
+    missing_exc = missing_exc_info.value
+    assert missing_exc.request_sent is False
+    assert missing_exc.intraday_outcome["request_sent"] is False
+    assert missing_exc.intraday_outcome["backfill"]["status"] == "credential_error"
+    assert missing_exc.intraday_outcome["backfill"]["requests"] == 0
+    assert missing_exc.intraday_outcome["budget"]["used_this_hour"] == 0
+
+    # 3. Synthetic pre-request FinMindCredentialError(request_sent=False): 0 requests counted
+    pre_req_fetcher = FakeFetcher(
+        fail={("2330", day): FinMindCredentialError("pre-request missing token", request_sent=False)}
+    )
+    rep_pre = run_backfill(
+        _store(tmp_path / "pre_req"),
+        pre_req_fetcher,
+        ["2330", "2317"],
+        end_date=date(2026, 11, 10),
+        trading_days=[date(2026, 11, 10)],
+        is_trading_day=lambda d: True,
+        budget=KBarHourlyBudget(4500, clock=lambda: 0),
+    )
+    assert rep_pre.status == "credential_error"
+    assert rep_pre.requests == 0
+    assert rep_pre.detail["request_sent"] is False
+
+    # 4. Real-shaped app-level 403 parsed via FinMindLiveFetcher.parse_json_payload:
+    #    counted once, stops immediately (no 2nd symbol), preserves request_sent=True and safe metadata, redacts token
+    secret_token = "finmind-secret-tok-999"
+    monkeypatch.setenv("FINMIND_API_TOKEN", secret_token)
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch_kbar_403(self, symbol: str, d: str):
+        calls.append((symbol, d))
+        raw = json.dumps(
+            {"status": 403, "msg": f"Your level is not permitted token_tail=tok999 {secret_token}"}
+        ).encode("utf-8")
+        return self.parse_json_payload(
+            raw,
+            {
+                "http_status": 200,
+                "ratelimit_remaining": 4499,
+                "request_url": f"https://api.finmindtrade.com/api/v4/data?token={secret_token}",
+            },
+        )
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar_403)
+    budget_403 = KBarHourlyBudget(4500, clock=lambda: 0)
+    store_403 = _store(tmp_path / "sent_403")
+    with pytest.raises(FinMindCredentialError) as sent_exc_info:
+        run_post_close_session(
+            store=store_403,
+            fetcher=FinMindLiveFetcher(),
+            symbols=["2330", "2317"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=budget_403,
+            clock=lambda: now,
+        )
+    assert calls == [("2330", day)]  # stopped immediately, never requested 2317
+    assert store_403.read_manifest(day) is None
+    sent_exc = sent_exc_info.value
+    assert sent_exc.request_sent is True
+    assert "Your level is not permitted" in sent_exc.provider_msg
+    assert secret_token not in str(sent_exc) and secret_token not in sent_exc.provider_msg
+    assert "tok999" not in str(sent_exc) and "tok999" not in sent_exc.provider_msg
+    assert sent_exc.quota_meta == {"http_status": 200, "ratelimit_remaining": 4499}
+    assert "request_url" not in sent_exc.quota_meta
+    outcome = sent_exc.intraday_outcome
+    assert outcome["status"] == "failed"
+    assert outcome["error_type"] == "FinMindCredentialError"
+    assert outcome["request_sent"] is True
+    assert "Your level is not permitted" in outcome["provider_msg"]
+    assert outcome["quota_meta"] == {"http_status": 200, "ratelimit_remaining": 4499}
+    assert outcome["backfill"]["status"] == "credential_error"
+    assert outcome["backfill"]["requests"] == 1
+    assert outcome["budget"]["used_this_hour"] == 1
+    assert secret_token not in json.dumps(outcome)
+    assert "tok999" not in json.dumps(outcome)

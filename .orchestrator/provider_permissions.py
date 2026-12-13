@@ -89,8 +89,7 @@ CLAUDE_QUOTA_MARKERS = (
     "hit your usage limit",
     "usage limit reached",
     "quota_reached",
-    "seven_day",
-    "rate_limit_event",
+    "usage_limit_reached",
     "credit balance is too low",
     "credit balance too low",
 )
@@ -799,7 +798,7 @@ def _codex_auth_probe(
         "-C",
         str(ROOT),
         "-c",
-        'ask_for_approval="never"',
+        'approval_policy="never"',
         "-s",
         "read-only",
         "--skip-git-repo-check",
@@ -925,25 +924,79 @@ def _claude_probe_ready(
     expected_output: str | None = AUTH_PROBE_EXPECTED_OUTPUT,
 ) -> tuple[bool, str | None, str]:
     output = "\n".join(part for part in (stdout, stderr) if part)
-    compact_error = _compact_auth_error(output)
     if _contains_any_marker(output, CLAUDE_QUOTA_MARKERS):
         return False, "Claude usage limit reached.", "quota_reached"
+    if _contains_any_marker(output, ("401", "unauthorized", "auth failed", "invalid api key")):
+        return False, "Claude authentication probe reported an auth failure.", "auth_failed"
     if returncode != 0:
-        status = (
-            "auth_failed"
-            if _contains_any_marker(output, ("401", "unauthorized", "auth failed"))
-            else f"exit_{returncode}"
-        )
-        return False, compact_error, status
-    if _contains_any_marker(output, ("401", "unauthorized", "auth failed")):
-        return False, compact_error or "Claude authentication probe reported an auth failure.", "auth_failed"
-    stripped_lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if not stripped_lines:
+        return False, f"Claude capacity probe exited {returncode}.", f"exit_{returncode}"
+    answer = (stdout or "").strip()
+    if not answer:
         return False, "Claude probe exited 0 but returned no output.", "empty_output"
-    expected = str(expected_output or "").strip()
-    if expected and expected not in stripped_lines:
-        return False, compact_error or "Claude probe returned unexpected output.", "unexpected_output"
+    if answer != str(expected_output or "").strip():
+        return False, "Claude probe returned unexpected output.", "unexpected_output"
     return True, None, "ready"
+
+
+def _claude_capacity_result(
+    result: subprocess.CompletedProcess[str], expected_output: str,
+) -> tuple[bool, str | None, str, str | None]:
+    """Read one prompt's control records without retaining verbose CLI output."""
+    rejected = False
+    reset_at = None
+    streamed = False
+    final: dict[str, Any] = {}
+    diagnostics: list[str] = []
+    for channel, output in (("stdout", result.stdout), ("stderr", result.stderr)):
+        for line in (output or "").splitlines():
+            if not line.lstrip().startswith(("{", "[")):
+                if channel == "stderr":
+                    diagnostics.append(line)
+                continue
+            if channel == "stdout":
+                streamed = True
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "result" and channel == "stdout":
+                final = event
+            elif event.get("type") == "rate_limit_event":
+                # Unlike worker logs, this CLI stream has no message wrapper.
+                # A nested window or overage status cannot decide the verdict.
+                info = event.get("rate_limit_info")
+                if not isinstance(info, dict) or info.get("status") != "rejected":
+                    continue
+                rejected = True
+                epoch = info.get("resetsAt")
+                if isinstance(epoch, int) and 1_000_000_000 <= epoch <= 9_999_999_999:
+                    reset_at = parse_quota_reset_at(f"resetsAt: {epoch}")
+
+    answer = result.stdout
+    if streamed:
+        answer = final.get("result") if isinstance(final.get("result"), str) else ""
+        for key in ("error", "api_error", "api_error_type"):
+            if isinstance(final.get(key), str):
+                diagnostics.append(final[key])
+        if final.get("api_error_status") in (401, "401"):
+            diagnostics.append("401")
+    detail = "\n".join(diagnostics)
+    ready, error, status = _claude_probe_ready(
+        result.returncode, answer, detail, expected_output=expected_output,
+    )
+    if rejected or status == "quota_reached":
+        if not reset_at and status == "quota_reached":
+            reset_at = parse_quota_reset_at("\n".join(filter(None, (answer, detail))))
+        return False, "Claude usage limit reached.", "quota_reached", reset_at
+    if status != "auth_failed" and (
+        final.get("is_error") or final.get("error") or final.get("api_error")
+        or final.get("api_error_type") or final.get("api_error_status")
+        or final.get("subtype") not in (None, "success")
+    ):
+        return False, "Claude capacity probe reported an error.", "probe_error", None
+    return ready, error, status, None
 
 
 def _claude_auth_probe(
@@ -1045,7 +1098,11 @@ def _claude_auth_probe(
         "-p",
         prompt,
         "--output-format",
-        "text",
+        "stream-json",
+        "--verbose",
+        "--tools",
+        "",
+        "--strict-mcp-config",
         "--no-session-persistence",
     ]
     try:
@@ -1081,12 +1138,7 @@ def _claude_auth_probe(
             record["account_group"] = account_group
         return record
 
-    cap_ready, error, status = _claude_probe_ready(
-        result.returncode,
-        result.stdout,
-        result.stderr,
-        expected_output=expected_output,
-    )
+    cap_ready, error, status, reset_at = _claude_capacity_result(result, expected_output)
     record = _auth_probe_record(
         provider_id,
         "claude",
@@ -1096,12 +1148,8 @@ def _claude_auth_probe(
         status=status,
         metadata=metadata,
     )
-    if status == "quota_reached":
-        reset_at = parse_quota_reset_at(
-            "\n".join(part for part in (result.stdout, result.stderr) if part)
-        )
-        if reset_at:
-            record["quota_reset_at"] = reset_at
+    if reset_at:
+        record["quota_reset_at"] = reset_at
     if account_identity:
         record["account_identity"] = account_identity
     if account_group:

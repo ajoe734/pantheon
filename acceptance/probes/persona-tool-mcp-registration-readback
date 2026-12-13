@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+# acceptance-owner: PERSONA-TOOL-DEV-B-20261202
+# acceptance-compose-service: persona
+"""Hosted DEV-B probe: live OpenClaw MCP registration matches the owner activation policy.
+
+Read-only (one adapter GET). Fails when an owner-active P2 MCP server is not registered with the
+Gateway, when an inactive one is registered, when a registration carries a credential or a non-governed
+command, or when a deny-all (Consultation) agent allows anything. Skips (77) when the adapter URL or
+service token is not available to the probe, or when no MCP server is activated (nothing to verify).
+"""
+import json
+import sys
+
+from acceptance.persona_mcp_registration_check import verify_mcp_registration
+from acceptance.persona_tool_probe_support import SKIP_EXIT, adapter_getter, resolve_probe_env, skip_report
+
+
+def main():
+    cfg = resolve_probe_env()
+    adapter_get = adapter_getter(cfg)
+    missing = [name for name, ok in (("PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL", bool(cfg["adapter_url"])),
+                                     ("PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN", bool(cfg["adapter_token"]))) if not ok]
+    if adapter_get is None or missing:
+        print(json.dumps(skip_report("persona-tool-mcp-registration-readback", missing), indent=2, sort_keys=True))
+        return SKIP_EXIT
+    report = verify_mcp_registration(adapter_get)
+    if report.get("not_applicable"):
+        print(json.dumps({**report, "status": "skipped"}, indent=2, sort_keys=True))
+        return SKIP_EXIT
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

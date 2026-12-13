@@ -586,19 +586,18 @@ def _daily_bars_reader(root: Path):
     return reader
 
 
-def _read_daily_bars_rows(root: Path, symbols: Sequence[str] | None = None) -> dict[tuple[str, str], dict[str, Any]]:
-    """``{(symbol, trade_date): bar}`` from DailyBarsReader, paged by symbol chunks and date windows
-    within the reader caps. ``value`` is the stored traded value (None when the source gave none, then the
-    volume weighted price is the close) and ``ts`` is the stored available time, which was pinned to 14:30
-    Taipei at write time for a date-only source, the rule the run-file read applies. A row with no stored
-    available time raises, as the run-file read does; 14:30 is never invented (design 4.1a).
-
-    Symbol forms (gap G4): a caller that passes a symbol gets it back as the key whether it passed the bare
-    code (``2330``) or the canonical symbol (``2330.TW``); without ``symbols`` the key is the bare code, as
-    the run-file read keys by ``body.symbol``. Two stored forms of one code with a bar on the same trade date
-    are ambiguous and fail closed."""
+def _read_daily_bars_rows_with_adjustment(
+    root: Path, symbols: Sequence[str] | None = None, *, as_of: str | datetime | None = None,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, Any]]:
+    """``({(symbol, trade_date): bar}, price_adjustment)`` from DailyBarsReader, adjusted by official corporate
+    actions anchored at the newest session. Fails closed when the corporate-action reader fails or times out."""
     from services.source_ingestion.daily_bars_reader import MAX_RANGE_DAYS, MAX_SYMBOLS, PRICE_COLUMNS
     from services.source_ingestion.daily_bars_store import DailyBarsError
+    from services.source_ingestion.price_adjustment import (
+        PriceAdjustmentError,
+        adjust_daily_bars,
+        read_corporate_actions_for_window,
+    )
 
     columns = [*PRICE_COLUMNS, "traded_value", "available_time"]
     reader = _daily_bars_reader(root)
@@ -643,6 +642,34 @@ def _read_daily_bars_rows(root: Path, symbols: Sequence[str] | None = None) -> d
                             "value": None if value is None else float(value), "ts": stamps[available]}
     except DailyBarsError as exc:
         raise TaiwanEvaluationDataError(f"daily bars read refused: {exc}") from exc
+    if not rows:
+        return rows, {}
+    anchor = max(day for _, day in rows)
+    start_day = min(day for _, day in rows)
+    instruments = sorted(set(owner.values()))
+    flat_rows = [
+        {"instrument": owner[(sym, day)], "_key_symbol": sym, "date": day, **bar}
+        for (sym, day), bar in rows.items()
+    ]
+    try:
+        ca = read_corporate_actions_for_window(root, instruments, start_day, anchor, as_of=as_of)
+        adjusted_list, adjustment = adjust_daily_bars(flat_rows, ca["actions"], anchor=anchor, as_of=as_of)
+    except PriceAdjustmentError as exc:
+        raise TaiwanEvaluationDataError(f"corporate-action price adjustment refused: {exc}") from exc
+    adjusted_rows: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in adjusted_list:
+        adjusted_rows[(item["_key_symbol"], item["date"])] = {
+            "open": item["open"], "high": item["high"], "low": item["low"], "close": item["close"],
+            "volume": item["volume"], "value": item["value"], "ts": item["ts"],
+        }
+    return adjusted_rows, adjustment
+
+
+def _read_daily_bars_rows(
+    root: Path, symbols: Sequence[str] | None = None, *, as_of: str | datetime | None = None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """``{(symbol, trade_date): bar}`` from DailyBarsReader, split-adjusted via the shared adjustment function."""
+    rows, _ = _read_daily_bars_rows_with_adjustment(root, symbols, as_of=as_of)
     return rows
 
 
@@ -694,12 +721,13 @@ def load_tw_price_daily_snapshot(
     the record's ``available_time`` in UTC.
     """
     from_bars = _daily_price_reader_mode() == "daily_bars"
+    price_adjustment: dict[str, Any] | None = None
     if from_bars:
         root = _market_store_root(snapshot_dir)
         if not (root / "daily_bars").is_dir():
             raise TaiwanEvaluationDataError(f"governed daily bars directory missing: {root / 'daily_bars'}")
         snapshot_id, file_count = _daily_bars_snapshot_id(root)
-        snapshot_rows = _read_daily_bars_rows(root, symbols)
+        snapshot_rows, price_adjustment = _read_daily_bars_rows_with_adjustment(root, symbols)
     else:
         root = _snapshot_root(snapshot_dir)
         if not root.is_dir():
@@ -738,6 +766,7 @@ def load_tw_price_daily_snapshot(
             "snapshot_id": snapshot_id,
             "snapshot_file_count": file_count,
             **({"reader": GOVERNED_DAILY_BARS_READER} if from_bars else {}),
+            **({"price_adjustment": price_adjustment} if price_adjustment else {}),
             "bar_count": len(bars),
             "first_event_time": bars[0]["event_time"],
             "last_event_time": bars[-1]["event_time"],

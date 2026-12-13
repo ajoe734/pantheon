@@ -1,0 +1,23 @@
+{
+  "task_id": "AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208",
+  "route": "POST /bff/agora/trading-data/query (single route; v2 selected by request_version)",
+  "verification": "pytest services/control-plane/bff/agora: 530 passed (trading_data 46 passed after review round 2 fixes)",
+  "probes": {
+    "D1_members_vs_score_components_distinct": "test_v2_members_and_score_components_dispatch_distinct_operations",
+    "D1_bad_pin_source_query_rejected_422": "test_v2_rejects_bad_pin_source_and_query_without_fallback",
+    "D2_historical_true_as_of": "test_historical_cutoff_returns_true_as_of_pool_not_newer_state",
+    "D2_historical_fail_closed": "test_historical_cutoff_fail_closed_when_owner_cannot_prove_state; test_decision_queue_historical_excludes_later_and_untimed_events",
+    "limit_filter": "test_limit_one_returns_at_most_one_row_and_filter_applies",
+    "owner_rank_score_fields": "test_ranking_rows_carry_owner_score_rank_fields_sorted_by_rank",
+    "funnel_status_count_and_denied": "test_funnel_rows_are_status_count_not_stage_count; test_dataset_not_entitled_maps_to_denied_status_over_http (HTTP POST factor_series V2)",
+    "D2_post_cutoff_mutation_fail_closed": "test_historical_cutoff_fails_closed_on_post_cutoff_pool_mutation (candidate _updated_at, metadata.last_reviewed_at)",
+    "funnel_limit_on_rows": "test_funnel_limit_applies_to_rows_not_counts",
+    "factor_v2_closed_types_422": "test_malformed_factor_query_is_422_not_200_unavailable"
+  },
+  "limitations": [
+    "Probes are in-process HTTP (TestClient) tests; the original evening-audit README was not present in the repo, so the 7 cases are mapped from the task brief/SD_FREEZE_DATA_FACTOR s2.",
+    "Candidate pool as-of relies on pool snapshot_at plus mutation markers (pool.updated_at, metadata.last_reviewed_at/last_score_run_at, candidate _updated_at/updated_at); any marker after cutoff fails closed (HISTORICAL_CUTOFF_UNSUPPORTED). Score history is not retained.",
+    "V2 filter is not in TradingSourceQueryV2 (strategy_id/limit only); equality filter is accepted only on the bounded legacy reader.",
+    "FactorSeriesQueryV2.evaluator_semantics_version is validated then dropped; factor evaluator v2 semantics are out of scope for this task."
+  ]
+}

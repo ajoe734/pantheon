@@ -1,0 +1,251 @@
+{
+  "task": "TW-FINMIND-FUNDAMENTALS-BARE-REGISTRATION-DROPS-MARKER-20261202",
+  "class": "RC2",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "follow_up_of": "TW-FINMIND-VALUATION-CONTRACT-CONFLICT-20261125 (#7812, f57b1a7f0)",
+  "source_baseline": "cd44cd5a1f3b17584f82145e2de076ab26edb95b",
+  "review": {
+    "status": "pending",
+    "manifest_role": "owner evidence for independent exact-head review"
+  },
+  "cause": {
+    "write_call": "PREPARE_DATASET_PY in scripts/deploy_nonprod_vm.sh: POST /api/source-ingest/connectors -> configure_connector -> runtime._configure_connector -> _register_or_validate_connector -> connector_store.upsert_config",
+    "cold_runtime": "SourceIngestionRuntime initializes an empty IngestManager and separately loads JsonlConfiguredConnectorStore. Before this fix registration only checked manager.get_connector; if empty it registered the incoming bare adapter without comparing the persisted marked connector. _configure_connector then persisted that bare object. The API authorization fence had correctly read the persisted controller marker before the write; the next schedule PUT read the overwritten record and took the unchanged tenant guard, which rejects its absent tenant.",
+    "source_class": "The prepare adapter inherits metadata.source_class=research_grade from FinMindTaiwanDatasetAdapter. It is a fingerprint of the bare adapter write, not an authorization fix. No descriptive fields are ignored by the strict comparison. A genuinely different stored source_class (including absent versus present) is refused without a write.",
+    "december_1": "Code-based inference from the observed execution order (manager contents were not instrumented on hosted): Run 46630518286 used ordinary bounded source-ingest-scheduler ticks before fundamentals (scheduler tick 1 log at 11:16:38Z, broker prepare at 11:17:19Z and broker accepted at 11:17:53Z). controller_worker.run_controller_once reconciles the full desired persona snapshot before applying exclusive pull selection; the reconciler loads existing connectors into manager. Thus the later bare fundamentals POST found the marked connector in the warm manager and returned it. Monthly prepare succeeded at 11:19:52Z, quarterly at 11:21:06Z, valuation at 11:21:55Z; all three were accepted. This was incidental cache warming, not durable protection.",
+    "december_2": "Run 46865160572 entered a newly recreated bounded runtime at 10:56:28Z. Other profiles were already_fresh; the new broker whole_market_per_symbol branch returns before prepare and the one-shot source-ingest-scheduler. No earlier normal tick warmed fundamentals in manager. The fundamentals POSTs therefore hit the empty-manager path, overwrote ownership, then schedule PUT failed at 11:06:00Z (monthly), 11:06:32Z (quarterly), 11:07:02Z (valuation)."
+  },
+  "evidence_sources": [
+    {
+      "source": "operator-supplied task brief / hosted read-only connector_config.jsonl facts",
+      "facts": "monthly marked entries 2026-11-30T23:44Z, 2026-12-01T11:19:52Z and 11:20:22Z; bare/no marker plus source_class at 2026-12-02T11:06:00Z; marked again after steady restoration at 11:09:44Z; no metadata.tenant_id throughout. Same bare writes for quarterly around 11:06Z and valuation 11:07:02Z. Worker did not access hosted."
+    },
+    {
+      "source": "https://github.com/ajoe734/pantheon/actions/runs/46865160572",
+      "retrieval": "gh run view 46865160572 --log",
+      "lines": [
+        747,
+        1329,
+        1330,
+        1359,
+        1360,
+        1389,
+        1390,
+        1599
+      ]
+    },
+    {
+      "source": "https://github.com/ajoe734/pantheon/actions/runs/46630518286/job/142583532887",
+      "retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/142583532887/logs",
+      "lines": [
+        633,
+        634,
+        824,
+        897,
+        1175,
+        1273,
+        1303,
+        1375,
+        1387,
+        1460
+      ]
+    },
+    {
+      "source": "GitHub artifact 15479994699 (tw-refresh-outcome), run 46630518286",
+      "retrieval": "gh api repos/ajoe734/pantheon/actions/artifacts/15479994699/zip",
+      "facts": "monthly, quarterly and valuation outcomes completed/refreshed, not already_fresh"
+    }
+  ],
+  "change": {
+    "runtime": "Resolve the existing connector from the persisted config before the process-local manager. Reuse the existing strict bare-versus-marked comparison. On success upsert the complete persisted connector into the in-memory manager and return it; never reconstruct, copy or forge its marker on incoming metadata.",
+    "unchanged": [
+      "reconciler sole marker writer",
+      "all contract fields other than the existing bare-registration marker exception",
+      "controller authorization and tenant authorization",
+      "fetch request/budget normalization and config-store idempotency",
+      "deploy prepare payload and bounded runtime lifecycle",
+      "hosted data and refresh dispatch"
+    ],
+    "tests": [
+      "three real PREPARE_DATASET_PY payloads with source_class",
+      "warm, restarted and stale manager versus persisted authority",
+      "two consecutive refresh registrations and schedule PUTs without any reconciler pass",
+      "all original 13 differences with and without marker, warm and cold; source_class adds a 14th",
+      "historical absent source_class refuses without overwrite while schedule retains controller ownership",
+      "unmanaged connector still returns TENANT_SCOPE_DENIED without tenant",
+      "controller-owned configure and schedule still require controller authorization"
+    ]
+  },
+  "validation": {
+    "environment": {
+      "provision": "python3 scripts/dev/provision_python_distribution.py",
+      "dependency_python": "supervisor-provided PANTHEON_DEPENDENCY_PYTHON",
+      "interpreter": ".venv-pantheon/bin/python",
+      "check": "python3 scripts/dev/provision_python_distribution.py --check-only (exit 0; imports verified from foreign cwd with no PYTHONPATH)"
+    },
+    "provisioned_baseline": {
+      "command": "env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python /tmp/finmind-marker-baseline-provisioned.py",
+      "method": "Extract _register_or_validate_connector verbatim from source_baseline using ast; bind it to SourceIngestionRuntime in an isolated Python process; pytest.main([services/source_ingestion/tests/test_refresh_connector_reregistration.py, -q, --tb=no]). No checkout changes. Final 84-case test file used.",
+      "exit_code": 1,
+      "result": "37 failed, 47 passed in 26.30s: six cold/stale ownership failures, three historical source_class overwrite failures, 28 cold strict-contract refusals skipped by baseline.",
+      "integration_note": "The baseline registration method is AST-identical on integration_base; restoring it in the isolated baseline process also reproduces the current dev registration defect."
+    },
+    "provisioned_source": {
+      "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_persona_source_reconciler.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_external_source_connectors.py services/source_ingestion/test_service.py services/source_ingestion/tests/test_multi_process_source_reconciliation.py -q",
+      "exit_code": 0,
+      "result": "228 passed, 2 skipped in 90.21s"
+    },
+    "provisioned_deploy": {
+      "command": "env -u PYTHONPATH timeout 1200 .venv-pantheon/bin/python -m pytest scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py -q",
+      "exit_code": 0,
+      "result": "484 passed, 2 skipped in 767.21s",
+      "tested_base": "cd44cd5a1f3b17584f82145e2de076ab26edb95b",
+      "integration_note": "scripts/deploy_nonprod_vm.sh, scripts/test_deploy_nonprod_vm.py and scripts/test_dev_tw_market_refresh.py are byte-identical between source_baseline and integration_base."
+    },
+    "integrated_source": {
+      "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_persona_source_reconciler.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_external_source_connectors.py services/source_ingestion/test_service.py services/source_ingestion/tests/test_multi_process_source_reconciliation.py services/source_ingestion/tests/test_source_observed_from_runs.py -q",
+      "exit_code": 0,
+      "result": "276 passed, 2 skipped in 95.73s",
+      "tested_base": "8196220a026d4f81bf67b625d9b238d421ad485c",
+      "composition": "Includes the newly merged source observed-state runtime tests after rebasing onto current dev; coordinator incident record retained in the resolved RC2 register row."
+    },
+    "static": {
+      "commands": [
+        "git diff --check origin/dev..HEAD",
+        "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id TW-FINMIND-FUNDAMENTALS-BARE-REGISTRATION-DROPS-MARKER-20261202",
+        "python3 -m json.tool docs/deployment/evidence/TW-FINMIND-FUNDAMENTALS-BARE-REGISTRATION-DROPS-MARKER-20261202/evidence.json"
+      ],
+      "exit_code": 0
+    }
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs_or_timers": 0,
+    "cadence_and_hosted_count": "Existing daily 10:50Z Taiwan refresh; three FinMind fundamentals connectors; no cadence change. Prepare uses at most one connector_config row per connector when its fetch changes, zero for an identical retry. No additional rows added by this fix.",
+    "measurement": "Real reconciler + real three-symbol prepare payload; cold runtime before each registration, two runs; baseline method extracted verbatim from source_baseline. Counts include connector_config records only, not pre-existing fetch-state records. Each first run appends one row before and after; second run appends zero. Marker retained only after fix. Repeated under the repository-provisioned interpreter with no PYTHONPATH; identical measured counts and bytes, exit 0.",
+    "measured_rows": {
+      "before": {
+        "tw-finmind-monthly-revenue": [
+          {
+            "run": 1,
+            "appended_records": 1,
+            "appended_bytes": 3320,
+            "marker_preserved": false
+          },
+          {
+            "run": 2,
+            "appended_records": 0,
+            "appended_bytes": 0,
+            "marker_preserved": false
+          }
+        ],
+        "tw-finmind-quarterly-statements": [
+          {
+            "run": 1,
+            "appended_records": 1,
+            "appended_bytes": 3347,
+            "marker_preserved": false
+          },
+          {
+            "run": 2,
+            "appended_records": 0,
+            "appended_bytes": 0,
+            "marker_preserved": false
+          }
+        ],
+        "tw-finmind-valuation": [
+          {
+            "run": 1,
+            "appended_records": 1,
+            "appended_bytes": 3305,
+            "marker_preserved": false
+          },
+          {
+            "run": 2,
+            "appended_records": 0,
+            "appended_bytes": 0,
+            "marker_preserved": false
+          }
+        ]
+      },
+      "after": {
+        "tw-finmind-monthly-revenue": [
+          {
+            "run": 1,
+            "appended_records": 1,
+            "appended_bytes": 4185,
+            "marker_preserved": true
+          },
+          {
+            "run": 2,
+            "appended_records": 0,
+            "appended_bytes": 0,
+            "marker_preserved": true
+          }
+        ],
+        "tw-finmind-quarterly-statements": [
+          {
+            "run": 1,
+            "appended_records": 1,
+            "appended_bytes": 4221,
+            "marker_preserved": true
+          },
+          {
+            "run": 2,
+            "appended_records": 0,
+            "appended_bytes": 0,
+            "marker_preserved": true
+          }
+        ],
+        "tw-finmind-valuation": [
+          {
+            "run": 1,
+            "appended_records": 1,
+            "appended_bytes": 4165,
+            "marker_preserved": true
+          },
+          {
+            "run": 2,
+            "appended_records": 0,
+            "appended_bytes": 0,
+            "marker_preserved": true
+          }
+        ]
+      }
+    },
+    "growth_per_daily_refresh": "For the measured three-symbol prepare, all three changed fetches total 9972 bytes/3 rows before, 12571 bytes/3 rows after (existing ownership provenance retained adds 2599 bytes, no new fields or records). Identical repeated prepare: 0 bytes/0 rows. Hosted first-batch symbol count can change row size; this local sample is not a hosted byte measurement. Reconciler repairs of dropped markers are avoided after the fix.",
+    "cap_and_cleanup": "No verified total journal cap or cleanup in existing code; unchanged RC3 WP3.1 remaining-writers / WP3.3 measurement obligation in storage-manifest.json. This fix does not introduce a new writer or claim existing retention is solved.",
+    "manifest": "docs/operations/storage-manifest.json existing connector_config.jsonl and /data/source-ingest/connector_config.jsonl entries"
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "market-data coordinator cb4f6795",
+    "worker_boundary": "No hosted access, no deploy, no refresh dispatch by worker.",
+    "required": [
+      "first Root serves the merged fix with expected source-ingest service identity",
+      "next bounded refresh that needs each fundamentals connector logs bounded source refresh accepted for monthly, quarterly and valuation",
+      "read-only config journal check for that complete refresh window finds zero fundamentals writes without persona_source_reconciliation",
+      "record exact Root, run, served SHA, read-only journal evidence and completion of prior #7812 hosted acceptance; source tests alone do not satisfy this"
+    ],
+    "delivery_state": "source implementation only; neither deployed nor accepted"
+  },
+  "residual_findings": [
+    {
+      "owner": "market-data coordinator cb4f6795",
+      "class": "same RC2 FinMind fundamentals contract row",
+      "finding": "Supplied historical configs reportedly lack metadata.source_class whereas the current adapter includes research_grade. If these stored contracts still differ at deployment, the corrected path safely refuses with different contract instead of silently rewriting ownership. Verify the complete stored/prepare contract read-only and route any necessary explicit migration through this owning class; no compatibility allowlist or silent metadata update was introduced."
+    },
+    {
+      "owner": "market-data broker chain cb4f6795",
+      "class": "existing Taiwan broker whole-market refresh class",
+      "finding": "Run 46865160572 separately exhausted the broker window at 450/1975 symbols (due 2026-12-02T09:45Z); outside this fix, retained in handoff."
+    },
+    {
+      "owner": "RC3 WP3.1 / WP3.3 storage owner",
+      "class": "existing connector_config.jsonl storage-manifest entries",
+      "finding": "Existing config journal total cap/cleanup and hosted growth remain unverified; no new writer or larger write count from this fix."
+    }
+  ],
+  "integration_base": "8196220a026d4f81bf67b625d9b238d421ad485c"
+}

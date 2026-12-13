@@ -1,0 +1,207 @@
+{
+ "task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209",
+ "host": "same host, same session; docker postgres:16-alpine for the trade_journey fixtures",
+ "summary": "Every pending, non-allowed baseline entry for this task is rewritten and removed from other.json, including the two research files added later. The allowed entries stay. scripts/check_test_wall_clock.py check passes.",
+ "replacements": {
+  "services/trade_journey/test_projection_store.py": "blocked connectors wait on an Event the test sets afterwards (no real sleep); the caller's TimeoutError is shown while the Event is still unset; the unreachable-host test records connect_timeout through a connector instead of dialling 192.0.2.1; DB timeouts are proven by QueryCanceled / LockNotAvailable with the lock still held (no elapsed bound)",
+  "services/trade_journey/tests/test_projection_bootstrap_no_index_churn.py": "the bootstrap's own lock_timeout=1 raises LockNotAvailable if a blocking lock were taken; the elapsed bound was redundant",
+  "services/trade_journey/tests/test_projection_concurrent_index_wait.py": "bootstrap runs in a thread with the blocker held; a join timeout (not asserted) plus pytest.fail proves it is bounded; the 4.0..9.0 s window and the >2.5 s tail are dropped",
+  "services/consultation/test_workflow_executor.py": "35 s real wait replaced by a virtual clock injected into WorkflowStateStore(now=...) that advances one poll interval per renewal; the executor's poll is shortened to a real instant with a ThreadPoolExecutor subclass in the test; lease chain is asserted on the virtual clock",
+  "services/consultation/tests/test_persona_meetings.py": "concurrency proven by an in-flight peak of 4 behind an all-in-flight Event",
+  "services/execution/lean_runtime/test_paper_runtime.py": "snapshot taken in a thread; it must finish while the replay is still held (release unset)",
+  "services/execution/lean_runtime/test_paper_signal_producer.py": "dependency blocks on an Event that is never set; main() returns only through the tick deadline, event still unset",
+  "services/execution/lean_runtime/test_pool_market_inputs_integration.py": "latency bounds removed; the structural request counts already in both tests carry the property",
+  "services/persona/test_meeting_triggers.py": "FakeOwner gained hold=Event; the POST response is held until the test releases it, so the cycle can only finish through the write budget and readback",
+  "services/openclaw-gateway-adapter/test_consult_agent_provisioning.py": "request runs in a thread and must answer while the registry lock is still held",
+  "services/openclaw-gateway-adapter/tests/test_openresponses_transport_contract.py": "slow drip lengthened to 200 bytes; the stream must return its timeout while the server is still mid-drip; the stale-deadline check relies on the existing EMPTY-vs-TIMEOUT error_code assertion",
+  "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py": "the cancel request's own 3 s socket timeout (not asserted) fails the test if cancel waits for the 30 s worker",
+  "services/runtime-manager/test_runtime_manager.py": "timing bound replaced by a structural check: no I/O or sleep on dispatch, calls per dispatch <= 150 (about 100 today) and flat while the audit log grows to FAST_PATH_BENCHMARK_ITERATIONS",
+  "services/control-plane/cron/test_exact_run_wait.py": "child sleeps 60 s; only the forwarded subprocess timeout can end it; asserts the timeout kwarg is forwarded",
+  "services/control-plane/persona/tests/test_pool_artifact_lister_real_registry.py": "elapsed bound dropped; the registry call count == 3 independent of catalogue size remains",
+  "services/research/tests/test_template_demand_search.py": "reconcile must return while the persona owner is still held and before the owner's 90 s guard expires (guard_expired list)",
+  "services/research/tests/test_research_single_owner_routes.py": "wait_until helper: pytest.fail after the loop instead of assert on time.monotonic()",
+  "services/research/tests/test_retrain_executor_real_auth.py": "_settle helper: pytest.fail after the loop instead of assert on time.monotonic()"
+ },
+ "injections_not_committed": [
+  {
+   "file": "services/trade_journey/test_projection_store.py",
+   "injection": "projection_store.py: connect wait deadline 30 s instead of connect_timeout_seconds",
+   "result": "7 tests failed; pass after revert (13 passed)"
+  },
+  {
+   "file": "services/trade_journey/test_projection_store.py",
+   "injection": "projection_store.py: session options statement_timeout=0 lock_timeout=0",
+   "result": "statement_timeout and lock_timeout tests failed; pass after revert"
+  },
+  {
+   "file": "services/trade_journey/test_projection_store.py",
+   "injection": "projection_store.py: prune effective_timeout_ms = 0",
+   "result": "prune statement-timeout test failed; pass after revert"
+  },
+  {
+   "file": "services/trade_journey/tests/test_projection_concurrent_index_wait.py",
+   "injection": "projection_store.py: final_deadline = started + budget + 100000",
+   "result": "test_blocker_beyond_whole_bound failed through pytest.fail (not bounded); pass after revert"
+  },
+  {
+   "file": "services/trade_journey/tests/test_projection_bootstrap_no_index_churn.py",
+   "injection": "bootstrap_schema takes ACCESS EXCLUSIVE on event_receipts",
+   "result": "LockNotAvailable; reverted"
+  },
+  {
+   "file": "services/consultation/test_workflow_executor.py",
+   "injection": "workflow_executor.py: _renew_cb() replaced by pass",
+   "result": "'executor did not renew the lease during ensure'; full file 50 passed after revert"
+  },
+  {
+   "file": "services/consultation/tests/test_persona_meetings.py",
+   "injection": "meetings.py: pre-read max_workers=1",
+   "result": "assert peak 1 == 4 failed; pass after revert"
+  },
+  {
+   "file": "services/execution/lean_runtime/test_paper_runtime.py",
+   "injection": "paper_runtime.py: flush_lifecycle_outbox called under self._lock",
+   "result": "finished_while_replay_held False; pass after revert"
+  },
+  {
+   "file": "services/execution/lean_runtime/test_paper_signal_producer.py",
+   "injection": "paper_signal_producer.py: setitimer(seconds) -> 0",
+   "result": "'timed out work continued'; pass after revert"
+  },
+  {
+   "file": "services/execution/lean_runtime/test_pool_market_inputs_integration.py",
+   "injection": "pool_market_inputs.py: second read per symbol; and pool market cache disabled",
+   "result": "two_member_three_symbol and screened_member tests each failed; 5 passed after revert"
+  },
+  {
+   "file": "services/persona/test_meeting_triggers.py",
+   "injection": "meeting_triggers.py: write budget fixed at 100 s",
+   "result": "KeyError outcome_recovered_by_readback; pass after revert"
+  },
+  {
+   "file": "services/openclaw-gateway-adapter/test_consult_agent_provisioning.py",
+   "injection": "consult_agent_provisioning.py: ensure takes agent_registry_lock first",
+   "result": "assert answered_while_locked failed; 12 passed after revert"
+  },
+  {
+   "file": "services/openclaw-gateway-adapter/tests/test_openresponses_transport_contract.py",
+   "injection": "assistant_openclaw_provider.py: read_deadline + 1000 s",
+   "result": "slow_drip and overlapping_deadlines failed; pass after revert"
+  },
+  {
+   "file": "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py",
+   "injection": "main.py cancel_job sleeps 5 s",
+   "result": "socket TimeoutError; pass after revert"
+  },
+  {
+   "file": "services/runtime-manager/test_runtime_manager.py",
+   "injection": "kill_switch_controller.py: scan of the audit log on every dispatch",
+   "result": "6094 calls > 150 failed; pass after revert"
+  },
+  {
+   "file": "services/control-plane/cron/test_exact_run_wait.py",
+   "injection": "openclaw_client.py: timeout=budget removed",
+   "result": "RuntimeError after the 60 s child; pass after revert"
+  },
+  {
+   "file": "services/control-plane/persona/tests/test_pool_artifact_lister_real_registry.py",
+   "injection": "persona_strategy_pool.py: extra catalogue listing call",
+   "result": "assert 4 == 3 failed; 6 passed after revert"
+  },
+  {
+   "file": "services/research/tests/test_template_demand_search.py",
+   "injection": "research/main.py: caller joins the retrain executor thread",
+   "result": "guard_expired assertion failed; pass after revert"
+  },
+  {
+   "file": "services/research/tests/test_retrain_executor_real_auth.py",
+   "injection": "research/main.py: _retrain_active_runs.discard removed so the executor never reports exit",
+   "result": "_settle failed with 'executor thread never exited'; pass after revert (22 passed, vectorbt 1.2.2 installed in the venv)"
+  },
+  {
+   "file": "services/research/tests/test_research_single_owner_routes.py",
+   "injection": "stage completion never recorded (completion_order.append dropped in the test's stage double, simulating a stage that never finishes)",
+   "result": "wait_until failed with 'condition not reached'; pass after revert"
+  }
+ ],
+ "before_after_seconds_pytest_junit_sum_per_file": {
+  "total_before": 819.08,
+  "total_after": 759.48,
+  "largest_changes": {
+   "test_workflow_executor": [
+    53.77,
+    13.67
+   ],
+   "test_projection_store": [
+    25.63,
+    15.18
+   ],
+   "test_meeting_triggers": [
+    22.14,
+    11.87
+   ],
+   "test_pool_market_inputs_integration": [
+    6.03,
+    3.02
+   ],
+   "test_projection_bootstrap_no_index_churn": [
+    6.57,
+    4.0
+   ]
+  },
+  "method": "pytest --junitxml over each whole changed file, summed per file, original tree (git archive of the pre-task HEAD) vs this worktree on the same host; slow unchanged tests (test_persona_meetings, test_template_demand_search, concurrent_index_wait) vary by a few seconds between runs because of other load on the host, the total does not grow"
+ },
+ "five_runs_under_full_cpu_load": {
+  "command": "for i in $(seq $(nproc)); do (while :; do :; done) & done; five times: all changed tests selected by name (changed_run.sh, 17 pytest invocations)",
+  "results": [
+   "run 1 exit=0 246s",
+   "run 2 exit=0 200s",
+   "run 3 exit=0 204s",
+   "run 4 exit=0 216s",
+   "run 5 exit=0 224s"
+  ],
+  "research_followup": {
+   "command": "nproc busy loops; per run: test_retrain_executor_real_auth.py -k 'startup or settle or repair' then test_research_single_owner_routes.py -k fan_in_progression",
+   "results": [
+    "run 1 exit=0/0 58s",
+    "run 2 exit=0/0 62s",
+    "run 3 exit=0/0 65s",
+    "run 4 exit=0/0 63s",
+    "run 5 exit=0/0 64s"
+   ]
+  }
+ },
+ "polling_and_ordering_waits_left_for_next_stage": {
+  "note": "real sleeps and polling deadlines that are not assertions on elapsed time were left unchanged",
+  "sleep_calls_per_changed_file": {
+   "test_workflow_executor": 2,
+   "test_persona_meetings": 3,
+   "test_exact_run_wait": 2,
+   "test_paper_runtime": 6,
+   "test_paper_signal_producer": 1,
+   "test_pool_market_inputs_integration": 1,
+   "openresponses_transport_contract": 5,
+   "mcp_sandbox": 7,
+   "test_projection_store": 3,
+   "no_index_churn": 1,
+   "concurrent_index_wait": 3,
+   "test_meeting_triggers": 1
+  },
+  "total_sleep_calls": 35
+ },
+ "residual_findings": [
+  {
+   "item": "tests/deployment/test_production_release.py and test_staging_release.py",
+   "reason": "listed as scoped, but they hold no entry in any baseline and the check flags nothing there; RPO/RTO values are env inputs to shell scripts, not measured durations. Unchanged."
+  },
+  {
+   "item": "allowed entries in other.json (5)",
+   "reason": "stored timestamp comparisons, kept with their reasons."
+  },
+  {
+   "item": "observation",
+   "reason": "test_projection_concurrent_index_wait.py::test_repair_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds failed once under the load of the parallel Docker run (elapsed=8.1s against budget=8.0s); it passes alone and at the pre-task HEAD and was not changed. It is a timing-sensitive polling test for the next stage."
+  }
+ ],
+ "environment": "venv with pytest, pytest-asyncio, psycopg[binary], requirements.txt, pyarrow; Docker postgres:16-alpine"
+}

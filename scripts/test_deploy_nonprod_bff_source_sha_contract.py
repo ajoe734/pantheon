@@ -47,10 +47,7 @@ def test_nonprod_bff_builds_receive_and_verify_requested_source_sha() -> None:
         )
         == 2
     )
-    assert (
-        "assert_bff_source_sha http://127.0.0.1:38001/bff/version"
-        in script
-    )
+    assert "assert_bff_source_sha http://127.0.0.1:38001/bff/version" not in script
 
 
 def test_root_force_recreate_contract_rejects_missing_or_late_sha_export() -> None:

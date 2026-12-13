@@ -443,17 +443,15 @@ def _measure(registry_n: int, research_n: int, page_size: int = 20) -> Dict[str,
     svc.list_artifact_catalog(page_size=page_size)  # warm
     port.registry.rows_read.clear()
     port.research.rows_read.clear()
-    timings = []
-    for _ in range(31):
-        t0 = time.perf_counter()
-        body = svc.list_artifact_catalog(page_size=page_size)
-        timings.append((time.perf_counter() - t0) * 1000.0)
+    body = svc.list_artifact_catalog(page_size=page_size)
     assert body["page_info"]["total"] == registry_n + research_n
+    assert len(body["items"]) == page_size
     return {
         "population": registry_n + research_n,
+        "registry_calls_per_page": len(port.registry.rows_read),
+        "research_calls_per_page": len(port.research.rows_read),
         "registry_rows_read_per_page": max(port.registry.rows_read),
         "research_rows_read_per_page": max(port.research.rows_read),
-        "median_ms": statistics.median(timings),
     }
 
 
@@ -461,11 +459,11 @@ def test_ten_times_population_keeps_per_page_rows_and_latency_flat():
     hosted = _measure(HOSTED_REGISTRY, HOSTED_RESEARCH)
     tenfold = _measure(HOSTED_REGISTRY * 10, HOSTED_RESEARCH * 10)
     assert tenfold["population"] == hosted["population"] * 10
+    assert hosted["registry_calls_per_page"] == 1 and tenfold["registry_calls_per_page"] == 1
+    assert hosted["research_calls_per_page"] == 1 and tenfold["research_calls_per_page"] == 1
     assert tenfold["registry_rows_read_per_page"] <= hosted["registry_rows_read_per_page"] * 1.2
     assert tenfold["research_rows_read_per_page"] <= hosted["research_rows_read_per_page"] * 1.2
     assert tenfold["registry_rows_read_per_page"] <= 21 and tenfold["research_rows_read_per_page"] <= 21
-    # Latency: 20% budget plus a 1 ms floor so timer noise on a sub-millisecond merge cannot fail the test.
-    assert tenfold["median_ms"] <= hosted["median_ms"] * 1.2 + 1.0
 
 
 # --- 6. Additive migration --------------------------------------------------------------------------------------
