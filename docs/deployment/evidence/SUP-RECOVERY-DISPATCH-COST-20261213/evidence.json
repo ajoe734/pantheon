@@ -2,13 +2,13 @@
   "schema_version": 1,
   "task_id": "SUP-RECOVERY-DISPATCH-COST-20261213",
   "owner": "Antigravity",
-  "reviewer": "Claude",
+  "reviewer": "Codex",
   "root_cause_class": "RC4 WP4.3 supervisor recovery (#8878 follow-up)",
   "scope_note": "P1 ONLY per operator 2026-12-13T07:16:53Z amendment withdrawing all P2 idle/maintenance/cadence/pruning/scheduler/delivery-health changes (AC3 and idle parts of AC1/AC5). Also fixed undefined verified_parents/log_parent_abs kwargs in common._validated_activity_rotation_resolution_row.",
-  "source_base": "aaa87b710e8364342c3db51e9df81f6b157b9959",
+  "source_base": "0f2519258a286f10994cacf20ae06ffa26e61391",
   "tested_source_blobs": {
-    ".orchestrator/supervisor.py": "acb5ef9ed79bdc95759df8c04d833422b0b2849e",
-    ".orchestrator/test_supervisor.py": "7a1825643f7df9f24a4440a0782eae630cc93eec",
+    ".orchestrator/supervisor.py": "d5e82852d8656e2b4e7d875eb8e61d9137608f90",
+    ".orchestrator/test_supervisor.py": "ecea97a73f6afcd0ae7fef642359f2ac0c37d1be",
     "scripts/ai_status.py": "ca6ff545f3ee163ddc3733aab2c0ff4592b30a00",
     "scripts/test_ai_status.py": "f4e7016604f4f4407b9c2d5bc6f52e94ba6f6d96",
     ".orchestrator/common.py": "63fab1aaa3101c788b1b36dd5bc58f42d828076f",
@@ -17,7 +17,7 @@
   "incident": "Dispatch brief observed supervisor-worker-recovery-materialized to activity outbox clear at 45/46/50 s and launch to lease at 50/51/55 s (03:40:54Z-03:43:13Z, seq 111291..96), plus 07:00:49Z poll 63 s and process_queue_reserved 78 s for two replacement dispatches.",
   "findings": [
     "Each recovery dispatch in run_once previously triggered per-launch sync_status_pipeline (and per-dispatch sync_dispatched_task_status_batch for todo dispatches). At 3 launches, each sync replayed outbox recovery -> archive lineage verification -> recent activity archive scan -> derived views -> write_status, multiplying task_state, runtime_admission, and activity_audit lock occupancy and delaying subsequent worker lease acquisition (launch_to_lease_max_s 6.29-6.44 s).",
-    "run_once now scopes ContextVars (_DELIVERY_BATCH_DISPATCH_SYNCS, _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING) around the delivery launch loop and flushes once in _flush_delivery_batch_post_launch_syncs: nonzero todo batches run one sync_dispatched_task_status_batch (falling back cleanly to sync_status_pipeline if raised/false), and nonzero in_progress recovery projections run one sync_status_pipeline. Per-worker launch durability, failure isolation, promotion guards, and lease/CAS checks are unchanged.",
+    "run_once now scopes ContextVars (_DELIVERY_BATCH_DISPATCH_SYNCS, _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING) around the delivery launch loop and flushes once in _flush_delivery_batch_post_launch_syncs: nonzero todo batches run one sync_dispatched_task_status_batch (falling back per-entry on batch CAS rejection so valid tasks still advance independently while keeping ai_status atomic, and falling back to sync_status_pipeline if raised/false), and nonzero in_progress recovery projections run one sync_status_pipeline. On restart after crash before flush, reconcile_pending_dispatched_task_starts in reconcile_pending_worker_recoveries replays missing todo->in_progress starts from exact task/generation/owner/queue/run/lease/PID/receipt authority (bounded across the current cycle by _CYCLE_ATTEMPTED_DISPATCH_EVENT_IDS).",
     "reconcile_pending_worker_recoveries previously called mark_worker_recovery_materialized per already-running replacement worker, performing N separate canonical commits + N full syncs. _commit_worker_recovery_materializations now batches matching replacements under one exclusive canonical_task_state_lock_file with per-item generation/receipt/review_decision_intent/outbox isolation, one write_status, and one post-unlock sync_status_pipeline (reconcile3_backfill wall 15.172 s -> 4.245 s, write_status 3 -> 1, sync_status_pipeline 3 -> 1).",
     "scripts/ai_status.py recover previously rebuilt derived views while still holding runtime_state_lock and canonical_task_state_lock; it now snapshots committed_state inside locks and runs refresh_derived_status_views_if_current after lock release. .orchestrator/common.py compiles archive regex and lineage key sets once, caches verified archive parent dirs while keeping leaf lstat(), scans recent archives with os.scandir(), and drops undefined kwargs in _validated_activity_rotation_resolution_row."
   ],
@@ -358,7 +358,7 @@
     }
   },
   "regression_coverage": [
-    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 6 P1 tests): 3-worker in_progress sync coalescing with 3 running leases before sync and 3 materialized events; 3-worker todo single batch sync (3 items) plus fallback to sync_status_pipeline when batch sync raises; 1-of-3 launch failure isolating failed receipt while flushing 2 succeeded leases; crash before flush + idempotent restart reconcile (2 unique events across 2 calls); 3-worker backfill CAS isolation (1 stale generation skipped) + 2-thread real-lock barrier race; 0-restored no-op skipping all syncs.",
+    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 9 P1 tests, probe_demanded_delivery_health=[]): 3-worker in_progress coalescing; 3-worker todo single batch sync + steady-state second-cycle 0-sync + batch-error fallback; real-CAS 2-worker batch rejection (TASK-B blocked) preserving TASK-A in_progress across 2 retries with 0 duplicates; crash-before-flush todo restart recovery across 2 cycles; 12 stale/ambiguous lease rejection subtests; 1-of-3 launch failure; in_progress crash idempotency; 3-worker backfill CAS + 2-thread barrier; 0-restored no-op.",
     "scripts/test_ai_status.py (2 tests): recover outbox replay with STATUS_FILE update and new test_recover_main_refreshes_derived_views_after_releasing_locks proving held_locks == set() on refresh and stale-snapshot guard.",
     ".orchestrator/test_common.py (4 tests): symlinked archive parent and leaf rejection in lineage and recent activity scans; fail-closed missing registered archive; unregistered legacy timestamped archive + multi-archive digest scan; _validated_activity_rotation_resolution_row validating cleanly without NameError."
   ],
@@ -366,12 +366,12 @@
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py",
       "exit_code": 0,
-      "result": "488 passed, 211 subtests passed in 104.11s (0:01:44)"
+      "result": "491 passed, 229 subtests passed in 105.53s (0:01:45)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py",
       "exit_code": 0,
-      "result": "718 passed, 508 subtests passed in 75.96s (0:01:15)"
+      "result": "718 passed, 508 subtests passed in 81.70s (0:01:21)"
     },
     {
       "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py",

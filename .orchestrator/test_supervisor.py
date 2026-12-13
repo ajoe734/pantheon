@@ -25556,6 +25556,8 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         temp_root = Path(self.temp.name)
         self.root = temp_root / "status"
         (self.root / ".orchestrator").mkdir(parents=True)
+        (self.root / "ai-task-archive" / "tasks").mkdir(parents=True)
+        (self.root / "ai-task-archive" / "index.json").write_text("{}\n", encoding="utf-8")
         (temp_root / "runtime").mkdir()
         self.config = config_fixture(self.root)
         self.config["worker_reassignment"]["owner_fallbacks"] = {}
@@ -25685,6 +25687,15 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         def _fake_prepare(config, state, request, **_kwargs):
             request.metadata.setdefault("workspace_mode", "shared")
             request.metadata.setdefault("workspace_path", str(root))
+            request.metadata.setdefault("status_root", str(root))
+            request.metadata.setdefault("workspace_repository_id", "pantheon")
+            leases = state.setdefault("worker_worktrees", {}).setdefault("leases", {})
+            leases[str(request.task_id)] = {
+                "task_id": str(request.task_id),
+                "status_root": str(root),
+                "repository_id": "pantheon",
+                "path": str(root),
+            }
             return True, None
 
         def _fake_drain_pipeline(config):
@@ -25721,11 +25732,21 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             mock.patch.object(
                 supervisor,
                 "status_command_runtime_env",
-                return_value={"PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON": "{}"},
+                return_value={
+                    "PANTHEON_COMMAND_ROOT": str(ai_status.ROOT),
+                    "PANTHEON_COMMAND_RUNTIME_SHA": "a" * 40,
+                    "PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON": "{}",
+                },
             )
         )
-        stack.enter_context(mock.patch.object(supervisor, "status_command_runtime_record_from_env", return_value={}))
-        stack.enter_context(mock.patch.object(supervisor, "probe_demanded_delivery_health", return_value=False))
+        stack.enter_context(
+            mock.patch.object(
+                supervisor,
+                "status_command_runtime_record_from_env",
+                return_value={"command_root": str(ai_status.ROOT), "source_sha": "a" * 40},
+            )
+        )
+        stack.enter_context(mock.patch.object(supervisor, "probe_demanded_delivery_health", return_value=[]))
         stack.enter_context(mock.patch.object(supervisor, "cleanup_inactive_worker_worktrees", return_value=False))
         stack.enter_context(mock.patch.object(supervisor, "prune_orphan_worktrees", return_value=False))
         stack.enter_context(mock.patch.object(supervisor, "drain_assistant_dev_packet_inbox", return_value=None))
@@ -25795,6 +25816,17 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         final_status = supervisor.load_status(self.config)
         self.assertIsNone(final_status.get("status_activity_outbox"))
         self.assertTrue(all(t["status"] == "in_progress" for t in final_status["tasks"]))
+
+        # Second healthy cycle must not re-sync or duplicate starts/events
+        stack_next, fake_drain_next, fake_batch_next = self._run_cycle_patches()
+        with stack_next:
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", side_effect=fake_drain_next) as sync_next,
+                mock.patch.object(supervisor, "sync_dispatched_task_status_batch", side_effect=fake_batch_next) as batch_next,
+            ):
+                supervisor.run_once(self.config, quiet=True, once=True)
+        self.assertEqual(sync_next.call_count, 0)
+        self.assertEqual([c for c in batch_next.call_args_list if c.args[1]], [])
 
         # Fallback path: if batch status sync raises, recovery outbox still drains once via sync_status_pipeline
         self.setUp()
@@ -26006,6 +26038,371 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         self.assertEqual(sync_mock.call_count, 0)
         self.assertEqual([c for c in batch_mock.call_args_list if c.args[1]], [])
         self.assertIsNone(supervisor.load_status(self.config).get("status_activity_outbox"))
+
+    def _real_ai_status_bridge(self, *, before_batch_main=None):
+        from contextlib import ExitStack, contextmanager
+
+        @contextmanager
+        def _bridge():
+            supervisor._ai_status_module()
+            orig_root = ai_status.STATUS_ROOT
+            ai_status.configure_status_root_paths(self.root)
+            real_subprocess_run = supervisor.subprocess.run
+
+            def _subprocess_dispatch(cmd, *args, **kwargs):
+                argv = [str(part) for part in cmd]
+                if len(argv) >= 4 and argv[2] == ai_status.SUPERVISOR_DISPATCH_BATCH_COMMAND:
+                    ai_status.configure_status_root_paths(self.root)
+                    if before_batch_main is not None:
+                        payload = json.loads(Path(argv[3]).read_text(encoding="utf-8"))
+                        before_batch_main(list(payload.get("mutations") or []))
+                    try:
+                        rc = ai_status.main(["ai_status.py", ai_status.SUPERVISOR_DISPATCH_BATCH_COMMAND, argv[3]])
+                        return subprocess.CompletedProcess(cmd, int(rc), stdout="", stderr="")
+                    except (RuntimeError, SystemExit) as exc:
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=str(exc))
+                return real_subprocess_run(cmd, *args, **kwargs)
+
+            def _real_drain(cfg):
+                with (
+                    ai_status.runtime_state_lock(cfg, shared=True),
+                    ai_status.canonical_task_state_lock(shared=False, nonblocking=True),
+                    ai_status.authoritative_task_state_transaction(),
+                ):
+                    st = ai_status.load_state()
+                    arch = ai_status.recover_status_archive_outbox(st)
+                    act = ai_status.recover_status_activity_outbox(st)
+                    return bool(arch or act)
+
+            with ExitStack() as stack:
+                stack.callback(ai_status.configure_status_root_paths, orig_root)
+                stack.enter_context(mock.patch.dict(os.environ, common.task_state_store_runtime_env(self.config)))
+                stack.enter_context(mock.patch.object(ai_status, "load_config", return_value=self.config))
+                stack.enter_context(mock.patch.object(ai_status, "validate_status_command_runtime_binding"))
+                stack.enter_context(mock.patch.object(ai_status, "validate_status_root_binding"))
+                stack.enter_context(
+                    mock.patch.object(
+                        ai_status,
+                        "status_command_metadata",
+                        return_value={"command_root": str(ai_status.ROOT), "source_sha": "a" * 40},
+                    )
+                )
+                stack.enter_context(mock.patch.object(ai_status, "refresh_derived_status_views_if_current", return_value=True))
+                stack.enter_context(mock.patch.object(supervisor.subprocess, "run", side_effect=_subprocess_dispatch))
+                yield _real_drain
+
+        return _bridge()
+
+    def test_p1_batch_cas_rejection_preserves_independent_progress(self) -> None:
+        self._seed_restored_workers(
+            [
+                ("TASK-A", "Codex", "Codex2", "todo"),
+                ("TASK-B", "Codex2", "Codex", "todo"),
+            ]
+        )
+        injected = {"done": False}
+
+        def _inject_blocked_task_b(mutations):
+            if not injected["done"] and len(mutations) > 1:
+                injected["done"] = True
+                disk_st = supervisor.load_status(self.config)
+                for task in disk_st.get("tasks", []):
+                    if task.get("id") == "TASK-B":
+                        task["status"] = "blocked"
+                        task["waiting_for"] = "Human/Ops"
+                supervisor.rewrite_task_state_store.append_state_commit(
+                    self.event_log, disk_st, source="test-cas-inject"
+                )
+                self.status_file.write_text(json.dumps(disk_st), encoding="utf-8")
+
+        stack, _fake_drain, _fake_batch = self._run_cycle_patches()
+        with stack, self._real_ai_status_bridge(before_batch_main=_inject_blocked_task_b) as real_drain:
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain) as sync_mock,
+                mock.patch.object(
+                    supervisor,
+                    "sync_dispatched_task_status_batch",
+                    wraps=supervisor.sync_dispatched_task_status_batch,
+                ) as batch_spy,
+            ):
+                supervisor.run_once(self.config, quiet=True, once=True)
+
+        self.assertTrue(injected["done"])
+        self.assertEqual(sync_mock.call_count, 0)
+        self.assertGreaterEqual(len([c for c in batch_spy.call_args_list if c.args[1]]), 2)
+        st = supervisor.load_status(self.config)
+        by_id = {t["id"]: t for t in st["tasks"]}
+        self.assertEqual(by_id["TASK-A"]["status"], "in_progress")
+        self.assertEqual(by_id["TASK-B"]["status"], "blocked")
+        self.assertIsNone(st.get("status_activity_outbox"))
+        self.assertEqual(st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "materialized")
+        self.assertEqual(st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"], "materialized")
+
+        # Two healthy retries preserve TASK-A=in_progress, TASK-B=blocked with 0 duplicate starts/events
+        for _ in range(2):
+            stack_retry, _d, _b = self._run_cycle_patches()
+            with stack_retry, self._real_ai_status_bridge() as real_drain2:
+                with (
+                    mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain2) as sync_retry,
+                    mock.patch.object(
+                        supervisor,
+                        "sync_dispatched_task_status_batch",
+                        wraps=supervisor.sync_dispatched_task_status_batch,
+                    ) as batch_retry,
+                ):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+            self.assertEqual(sync_retry.call_count, 0)
+            self.assertEqual([c for c in batch_retry.call_args_list if c.args[1]], [])
+
+        events = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        mat_events = [e for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"]
+        start_events = [e for e in events if e.get("type") == "start"]
+        self.assertEqual(len(mat_events), 2)
+        self.assertEqual(len({e["event_id"] for e in mat_events}), 2)
+        self.assertEqual([e.get("task_id") for e in start_events], ["TASK-A"])
+
+    def test_p1_crash_before_flush_recovers_missing_todo_starts_across_restart(self) -> None:
+        self._seed_restored_workers(
+            [
+                ("TASK-A", "Codex", "Codex2", "todo"),
+                ("TASK-B", "Codex2", "Codex", "todo"),
+            ]
+        )
+        stack1, _d1, _b1 = self._run_cycle_patches()
+        with stack1:
+            with mock.patch.object(
+                supervisor,
+                "_flush_delivery_batch_post_launch_syncs",
+                side_effect=RuntimeError("simulated crash before flush"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash before flush"):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+
+        crashed_rt = runtime_state.load_runtime_state(self.config)
+        running = [w for w in crashed_rt.get("workers", {}).values() if w.get("status") == "running"]
+        started_q = [q for q in (crashed_rt.get("queue", {}).get("events") or {}).values() if q.get("status") == "started"]
+        self.assertEqual(len(running), 2)
+        self.assertEqual(len(started_q), 2)
+        crashed_st = supervisor.load_status(self.config)
+        self.assertEqual([t["status"] for t in crashed_st["tasks"]], ["todo", "todo"])
+        self.assertIsNotNone(crashed_st.get("status_activity_outbox"))
+        self.assertEqual(crashed_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "materialized")
+        self.assertEqual(crashed_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"], "materialized")
+
+        # Restart cycle 1: drains outbox and replays missing todo->in_progress starts in one coalesced batch
+        stack2, _d2, _b2 = self._run_cycle_patches()
+        with stack2, self._real_ai_status_bridge() as real_drain:
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain) as sync_mock,
+                mock.patch.object(
+                    supervisor,
+                    "sync_dispatched_task_status_batch",
+                    wraps=supervisor.sync_dispatched_task_status_batch,
+                ) as batch_spy,
+            ):
+                supervisor.run_once(self.config, quiet=True, once=True)
+
+        self.assertEqual(sync_mock.call_count, 1)
+        non_empty_batches = [c for c in batch_spy.call_args_list if c.args[1]]
+        self.assertEqual(len(non_empty_batches), 1)
+        self.assertEqual(len(non_empty_batches[0].args[1]), 2)
+        post_st = supervisor.load_status(self.config)
+        self.assertIsNone(post_st.get("status_activity_outbox"))
+        self.assertEqual({t["id"]: t["status"] for t in post_st["tasks"]}, {"TASK-A": "in_progress", "TASK-B": "in_progress"})
+
+        # Restart cycle 2: steady-state is completely quiet (0 syncs, 0 batch calls, 0 duplicate events)
+        stack3, _d3, _b3 = self._run_cycle_patches()
+        with stack3, self._real_ai_status_bridge() as real_drain3:
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain3) as sync_mock2,
+                mock.patch.object(
+                    supervisor,
+                    "sync_dispatched_task_status_batch",
+                    wraps=supervisor.sync_dispatched_task_status_batch,
+                ) as batch_spy2,
+            ):
+                supervisor.run_once(self.config, quiet=True, once=True)
+
+        self.assertEqual(sync_mock2.call_count, 0)
+        self.assertEqual([c for c in batch_spy2.call_args_list if c.args[1]], [])
+        events = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        mat_events = [e for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"]
+        start_events = [e for e in events if e.get("type") == "start"]
+        self.assertEqual(len(mat_events), 2)
+        self.assertEqual(len({e["event_id"] for e in mat_events}), 2)
+        self.assertEqual(sorted(e.get("task_id") for e in start_events), ["TASK-A", "TASK-B"])
+
+    def test_p1_crash_start_recovery_rejects_stale_and_ambiguous_leases(self) -> None:
+        future_iso = (datetime.now(timezone.utc) + timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+        past_iso = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+        live_pid = os.getpid()
+        live_ticks = supervisor.worker_pid_start_ticks(live_pid)
+        live_proc_gen = supervisor.worker_process_generation_id(
+            task_id="TASK-1",
+            worker_run_id="run-1",
+            queue_event_id="evt-1",
+            pid=live_pid,
+            pid_start_ticks=live_ticks,
+        )
+
+        def _valid_pair():
+            task = task_fixture("TASK-1", status="todo", owner="Codex", reviewer="Codex2")
+            task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": "rcpt-TASK-1",
+                "status": "materialized",
+                "reason_kind": "worker_process_missing",
+                "target_agent": "Codex",
+            }
+            status = {
+                "tasks": [task],
+                supervisor.WORKER_RECOVERY_RECEIPTS_KEY: {
+                    "rcpt-TASK-1": {
+                        "receipt_id": "rcpt-TASK-1",
+                        "task_id": "TASK-1",
+                        "task_generation": 1,
+                        "status": "materialized",
+                        "reason_kind": "worker_process_missing",
+                        "replacement": {
+                            "task_generation": 1,
+                            "agent": "Codex",
+                            "owner": "Codex",
+                            "reviewer": "Codex2",
+                            "queue_event_id": "evt-1",
+                            "worker_run_id": "run-1",
+                        },
+                    }
+                },
+            }
+            state = {
+                "queue": {
+                    "events": {
+                        "evt-1": {
+                            "status": "started",
+                            "run_id": "run-1",
+                            "lease_owner": "run-1",
+                            "lease_expires_at": future_iso,
+                            "recovery_receipt_id": "rcpt-TASK-1",
+                            "intent": {
+                                "event_id": "evt-1",
+                                "task_id": "TASK-1",
+                                "task_generation": 1,
+                                "target_agent": "Codex",
+                                "target_display_name": "Codex",
+                                "reason": supervisor.REASON_OWNED_READY,
+                                "recovery_receipt_id": "rcpt-TASK-1",
+                            },
+                        }
+                    }
+                },
+                "workers": {
+                    "run-1": {
+                        "run_id": "run-1",
+                        "queue_event_id": "evt-1",
+                        "task_id": "TASK-1",
+                        "task_generation": 1,
+                        "agent_id": "codex",
+                        "logical_agent_id": "codex",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "pid": live_pid,
+                        "pid_start_ticks": live_ticks,
+                        "process_generation": live_proc_gen,
+                        "workspace_path": str(self.root),
+                        "recovery_receipt_id": "rcpt-TASK-1",
+                    }
+                },
+            }
+            return status, state
+
+        base_status, base_state = _valid_pair()
+        self.assertEqual(len(supervisor._collect_pending_dispatched_task_starts(self.config, base_state, base_status)), 1)
+
+        def _mutate_generation(st, _rt):
+            st["tasks"][0]["generation"] = 2
+
+        def _mutate_owner(st, _rt):
+            st["tasks"][0]["owner"] = "Claude"
+
+        def _mutate_review_intent(st, _rt):
+            st["tasks"][0]["review_decision_intent"] = {"nonce": "n1"}
+
+        def _mutate_expired_worker( _st, rt):
+            rt["workers"]["run-1"]["lease_expires_at"] = past_iso
+
+        def _mutate_expired_queue(_st, rt):
+            rt["queue"]["events"]["evt-1"]["lease_expires_at"] = past_iso
+
+        def _mutate_lease_owner(_st, rt):
+            rt["queue"]["events"]["evt-1"]["lease_owner"] = "run-other"
+
+        def _mutate_worker_queue(_st, rt):
+            rt["workers"]["run-1"]["queue_event_id"] = "evt-other"
+
+        def _mutate_worker_status(_st, rt):
+            rt["workers"]["run-1"]["status"] = "superseded"
+
+        def _mutate_unmaterialized_receipt(st, _rt):
+            st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-1"]["status"] = "reassigned"
+
+        def _mutate_receipt_run(_st, rt):
+            pass
+
+        def _mutate_receipt_run_mismatch(st, _rt):
+            st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-1"]["replacement"]["worker_run_id"] = "run-other"
+
+        def _mutate_dual_started(st, rt):
+            st["tasks"][0].pop(supervisor.WORKER_RECOVERY_TASK_KEY, None)
+            st.pop(supervisor.WORKER_RECOVERY_RECEIPTS_KEY, None)
+            ev1 = rt["queue"]["events"]["evt-1"]
+            ev1.pop("recovery_receipt_id", None)
+            ev1["intent"].pop("recovery_receipt_id", None)
+            w1 = rt["workers"]["run-1"]
+            w1.pop("recovery_receipt_id", None)
+            rt["queue"]["events"]["evt-2"] = copy.deepcopy(ev1)
+            rt["queue"]["events"]["evt-2"]["intent"]["event_id"] = "evt-2"
+            rt["queue"]["events"]["evt-2"]["run_id"] = "run-2"
+            rt["queue"]["events"]["evt-2"]["lease_owner"] = "run-2"
+            rt["workers"]["run-2"] = copy.deepcopy(w1)
+            rt["workers"]["run-2"]["run_id"] = "run-2"
+            rt["workers"]["run-2"]["queue_event_id"] = "evt-2"
+            rt["workers"]["run-2"]["process_generation"] = supervisor.worker_process_generation_id(
+                task_id="TASK-1",
+                worker_run_id="run-2",
+                queue_event_id="evt-2",
+                pid=live_pid,
+                pid_start_ticks=live_ticks,
+            )
+
+        cases = [
+            ("generation_mismatch", _mutate_generation, False),
+            ("owner_mismatch", _mutate_owner, False),
+            ("pending_review_decision_intent", _mutate_review_intent, False),
+            ("expired_worker_lease", _mutate_expired_worker, False),
+            ("expired_queue_lease", _mutate_expired_queue, False),
+            ("mismatched_queue_lease_owner", _mutate_lease_owner, False),
+            ("mismatched_worker_queue_event_id", _mutate_worker_queue, False),
+            ("non_active_worker_status", _mutate_worker_status, False),
+            ("unmaterialized_recovery_receipt", _mutate_unmaterialized_receipt, False),
+            ("mismatched_receipt_replacement_run_id", _mutate_receipt_run_mismatch, False),
+            ("ambiguous_dual_started_leases", _mutate_dual_started, False),
+            ("dead_worker_pid", _mutate_receipt_run, True),
+        ]
+        for label, mutator, kill_pid in cases:
+            with self.subTest(case=label):
+                st, rt = _valid_pair()
+                mutator(st, rt)
+                with (
+                    mock.patch.object(supervisor, "pid_is_alive", return_value=not kill_pid),
+                    mock.patch.object(supervisor, "sync_dispatched_task_status_batch") as batch_mock,
+                ):
+                    self.assertEqual(
+                        supervisor._collect_pending_dispatched_task_starts(self.config, rt, st),
+                        [],
+                    )
+                    self.assertFalse(
+                        supervisor.reconcile_pending_dispatched_task_starts(self.config, rt, status=st)
+                    )
+                batch_mock.assert_not_called()
 
 
 if __name__ == "__main__":

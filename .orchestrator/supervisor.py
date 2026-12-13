@@ -314,6 +314,9 @@ _DELIVERY_BATCH_DISPATCH_SYNCS: ContextVar[
 _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING: ContextVar[list[bool] | None] = (
     ContextVar("delivery_batch_recovery_projection_pending", default=None)
 )
+_CYCLE_ATTEMPTED_DISPATCH_EVENT_IDS: ContextVar[set[str] | None] = ContextVar(
+    "cycle_attempted_dispatch_event_ids", default=None
+)
 _DEFERRED_WORKER_TERMINATIONS: ContextVar[
     list[tuple[int, int]] | None
 ] = ContextVar(
@@ -7077,14 +7080,17 @@ def prepare_dispatched_task_status_mutation(
 def sync_dispatched_task_status_batch(
     config: dict[str, Any],
     deferred: list[tuple[dict[str, Any], str | None, str | None]],
+    *,
+    _allow_item_fallback: bool = True,
 ) -> bool:
     """Commit lease-bound dispatch mutations through one ai-status process.
 
     Slow payload rendering and subprocess work happen after runtime admission is
     released.  ``ai_status.py`` revalidates every worker lease against one
     runtime snapshot, applies every owner/status CAS to one authoritative task
-    snapshot, and publishes one activity outbox transaction.  One invalid row
-    aborts the whole canonical batch.
+    snapshot, and publishes one activity outbox transaction.  If one invalid
+    row rejects the batch, supervisor isolates each entry individually so valid
+    launches still advance independently.
     """
 
     if not deferred:
@@ -7095,6 +7101,7 @@ def sync_dispatched_task_status_batch(
         return False
     task_map = task_index_from_status(config, status)
     mutations: list[dict[str, Any]] = []
+    attempted_entries: list[tuple[dict[str, Any], str | None, str | None]] = []
     seen_task_ids: set[str] = set()
     for event, run_id, workspace_path in deferred:
         mutation = prepare_dispatched_task_status_mutation(
@@ -7112,6 +7119,7 @@ def sync_dispatched_task_status_batch(
         seen_task_ids.add(task_id)
         mutation.pop("dispatch_reason", None)
         mutations.append(mutation)
+        attempted_entries.append((event, run_id, workspace_path))
     if not mutations:
         return False
 
@@ -7198,6 +7206,16 @@ def sync_dispatched_task_status_batch(
             )[:1000],
         },
     )
+    if _allow_item_fallback and len(attempted_entries) > 1:
+        any_synced = False
+        for entry in attempted_entries:
+            if sync_dispatched_task_status_batch(
+                config,
+                [entry],
+                _allow_item_fallback=False,
+            ):
+                any_synced = True
+        return any_synced
     return False
 
 
@@ -15669,7 +15687,200 @@ def reconcile_pending_worker_recoveries(
             if refreshed is not None:
                 _adopt_worker_recovery_receipt(state, refreshed)
         changed = True
+    changed = (
+        reconcile_pending_dispatched_task_starts(config, state, status=status)
+        or changed
+    )
     return changed
+
+
+def _collect_pending_dispatched_task_starts(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    status: Mapping[str, Any],
+) -> list[tuple[dict[str, Any], str | None, str | None]]:
+    """Return active started leases whose canonical todo->in_progress start is missing."""
+
+    workers = state.get("workers")
+    queue_events_map = (state.get("queue") or {}).get("events") if isinstance(state.get("queue"), Mapping) else None
+    if not isinstance(workers, Mapping) or not isinstance(queue_events_map, Mapping):
+        return []
+    now = datetime.now(timezone.utc)
+    tasks = task_index_from_status(config, status)
+    attempted_in_cycle = _CYCLE_ATTEMPTED_DISPATCH_EVENT_IDS.get() or set()
+    candidates_by_task: dict[str, list[tuple[dict[str, Any], str | None, str | None]]] = {}
+
+    for raw_event_id, record in queue_events_map.items():
+        event_id = str(raw_event_id or "").strip()
+        if not event_id or event_id in attempted_in_cycle or not isinstance(record, Mapping):
+            continue
+        if str(record.get("status") or "").strip() not in {"started", "waiting_approval"}:
+            continue
+        run_id = str(record.get("run_id") or "").strip()
+        lease_owner = str(record.get("lease_owner") or "").strip()
+        if not run_id or lease_owner != run_id:
+            continue
+        q_lease_expires_at = _parse_iso_utc(str(record.get("lease_expires_at") or ""))
+        if q_lease_expires_at is None or now > q_lease_expires_at:
+            continue
+        intent = record.get("intent")
+        if not isinstance(intent, Mapping):
+            continue
+        intent_event_id = str(intent.get("event_id") or "").strip()
+        if intent_event_id and intent_event_id != event_id:
+            continue
+        reason = str(intent.get("reason") or "").strip()
+        action = DISPATCH_STATUS_ACTIONS.get(reason)
+        if action is None:
+            continue
+        task_id = str(intent.get("task_id") or "").strip()
+        if not task_id:
+            continue
+
+        task = tasks.get(task_id)
+        if not isinstance(task, Mapping) or task.get("review_decision_intent") not in (None, {}, []):
+            continue
+        _command_name, eligible_statuses = action
+        if str(task.get("status") or "").strip().lower() not in eligible_statuses:
+            continue
+        current_generation = task_generation(dict(task))
+        if current_generation <= 0:
+            continue
+        expected_owner = str(task.get("owner") or "").strip()
+        if not expected_owner:
+            continue
+        try:
+            intent_generation = int(intent.get("task_generation") or 0)
+        except (TypeError, ValueError):
+            continue
+        if intent_generation != current_generation:
+            continue
+        intent_target = str(
+            intent.get("target_display_name")
+            or display_name_for(config, str(intent.get("target_agent") or ""))
+        ).strip()
+        if intent_target != expected_owner:
+            continue
+
+        worker = workers.get(run_id)
+        if not isinstance(worker, Mapping):
+            continue
+        if str(worker.get("run_id") or "").strip() != run_id:
+            continue
+        if str(worker.get("queue_event_id") or "").strip() != event_id:
+            continue
+        if str(worker.get("task_id") or "").strip() != task_id:
+            continue
+        if str(worker.get("status") or "").strip() not in {"running", "waiting_approval"}:
+            continue
+        try:
+            worker_generation = int(worker.get("task_generation") or 0)
+        except (TypeError, ValueError):
+            continue
+        if worker_generation != current_generation:
+            continue
+        w_lease_expires_at = _parse_iso_utc(str(worker.get("lease_expires_at") or ""))
+        if (
+            w_lease_expires_at is None
+            or now > w_lease_expires_at
+            or worker_lease_is_expired(config, dict(worker), now)
+        ):
+            continue
+        if not pid_is_alive(worker.get("pid")):
+            continue
+        if (
+            worker.get("pid_start_ticks") is not None
+            or worker.get("process_generation")
+        ) and not worker_process_generation_is_current(worker):
+            continue
+        worker_actor = display_name_for(
+            config,
+            str(worker.get("logical_agent_id") or worker.get("agent_id") or ""),
+        ).strip()
+        if worker_actor != expected_owner:
+            continue
+        req_snap = worker.get("request_snapshot")
+        req_meta = req_snap.get("metadata") if isinstance(req_snap, Mapping) else None
+        workspace_path = str(
+            worker.get("workspace_path")
+            or (req_meta.get("workspace_path") if isinstance(req_meta, Mapping) else "")
+            or ""
+        ).strip()
+        if not workspace_path:
+            continue
+
+        intent_meta = intent.get("metadata") if isinstance(intent.get("metadata"), Mapping) else {}
+        intent_receipt_id = str(
+            intent.get("recovery_receipt_id") or intent_meta.get("recovery_receipt_id") or ""
+        ).strip()
+        worker_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
+        record_receipt_id = str(record.get("recovery_receipt_id") or "").strip()
+        canonical_receipt = _canonical_worker_recovery_receipt(status, task)
+        if task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, []) and canonical_receipt is None:
+            continue
+        if any((intent_receipt_id, worker_receipt_id, record_receipt_id, canonical_receipt is not None)):
+            if not isinstance(canonical_receipt, Mapping):
+                continue
+            receipt_id = str(canonical_receipt.get("receipt_id") or "").strip()
+            if not receipt_id or str(canonical_receipt.get("status") or "").strip() != "materialized":
+                continue
+            if intent_receipt_id != receipt_id or worker_receipt_id != receipt_id:
+                continue
+            if record_receipt_id and record_receipt_id != receipt_id:
+                continue
+            replacement = canonical_receipt.get("replacement")
+            if not isinstance(replacement, Mapping):
+                continue
+            try:
+                replacement_generation = int(replacement.get("task_generation") or 0)
+            except (TypeError, ValueError):
+                continue
+            if replacement_generation != current_generation:
+                continue
+            if str(replacement.get("queue_event_id") or "").strip() != event_id:
+                continue
+            if str(replacement.get("worker_run_id") or "").strip() != run_id:
+                continue
+
+        event_payload = dict(intent)
+        event_payload.setdefault("event_id", event_id)
+        candidates_by_task.setdefault(task_id, []).append(
+            (event_payload, run_id, workspace_path)
+        )
+
+    pending: list[tuple[dict[str, Any], str | None, str | None]] = []
+    for entries in candidates_by_task.values():
+        if len(entries) == 1:
+            pending.append(entries[0])
+    pending.sort(key=lambda item: queue_event_sort_key(item[0]))
+    return pending
+
+
+def reconcile_pending_dispatched_task_starts(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    *,
+    status: Mapping[str, Any] | None = None,
+) -> bool:
+    """Replay missing todo->in_progress starts for live, exact-authority leases."""
+
+    canonical_status = load_status(config) if status is None else status
+    pending = _collect_pending_dispatched_task_starts(config, state, canonical_status)
+    if not pending:
+        return False
+    deferred = _DEFERRED_DISPATCH_STATUS_SYNCS.get()
+    if deferred is not None:
+        existing_pairs = {
+            (str(ev.get("event_id") or ""), str(rid or ""))
+            for ev, rid, _ws in deferred
+        }
+        for entry in pending:
+            key = (str(entry[0].get("event_id") or ""), str(entry[1] or ""))
+            if key not in existing_pairs:
+                deferred.append(entry)
+                existing_pairs.add(key)
+        return False
+    return bool(sync_dispatched_task_status_batch(config, pending))
 
 
 def _prepare_worker_terminal_outcome_locked(
@@ -18481,24 +18692,35 @@ def run_once(
             )
         )
         changed = health_changed or changed
-        maintenance_changed = bool(
-            _safe_phase(
-                "apply_post_dispatch_maintenance",
-                _run_reserved_runtime_phase,
-                config,
-                "post_dispatch_maintenance",
-                lambda state: apply_post_dispatch_maintenance(
-                    config,
-                    state,
-                    # Already committed above in its own transaction.
-                    delivery_health_observations=(),
-                    task_state_projection_snapshot=task_state_projection_snapshot,
-                    assistant_dev_bridge_snapshot=bridge_snapshot,
-                    quiet=quiet,
-                ),
-                quiet=quiet,
-            )
+        attempted_dispatch_events = {
+            str(ev.get("event_id") or "").strip()
+            for ev, _rid, _ws in delivery_batch_dispatches
+            if str(ev.get("event_id") or "").strip()
+        }
+        attempted_dispatch_token = _CYCLE_ATTEMPTED_DISPATCH_EVENT_IDS.set(
+            attempted_dispatch_events
         )
+        try:
+            maintenance_changed = bool(
+                _safe_phase(
+                    "apply_post_dispatch_maintenance",
+                    _run_reserved_runtime_phase,
+                    config,
+                    "post_dispatch_maintenance",
+                    lambda state: apply_post_dispatch_maintenance(
+                        config,
+                        state,
+                        # Already committed above in its own transaction.
+                        delivery_health_observations=(),
+                        task_state_projection_snapshot=task_state_projection_snapshot,
+                        assistant_dev_bridge_snapshot=bridge_snapshot,
+                        quiet=quiet,
+                    ),
+                    quiet=quiet,
+                )
+            )
+        finally:
+            _CYCLE_ATTEMPTED_DISPATCH_EVENT_IDS.reset(attempted_dispatch_token)
         changed = maintenance_changed or changed
         prune_changed = bool(
             _safe_phase(
