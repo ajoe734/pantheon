@@ -909,6 +909,47 @@ class OpenRowLabelsSurviveEviction(unittest.TestCase):
         self.assertEqual((first["currency"], first["broker_id"], first["decision_id"], first["reason_code"]),
                          ("TWD", "paper-broker", "dec-1", "alpha_entry"))
 
+    def test_an_expiry_settlement_before_the_next_book_keeps_every_open_rows_labels(self):
+        def row(sym):
+            return {**ROW_2330, "instrument_id": f"eq:{sym[:4]}", "symbol": sym, "quantity": 10.0}
+        syms = [f"{2000 + i}.TW" for i in range(199)]
+        future = {**ROW_QFF, "instrument_id": "ssf:QFF:202612", "contract_month": "202612"}
+        rows = [*(row(s) for s in syms), future]
+        after = [row(s) for s in [*syms, "2200.TW"]]
+        for snapshot_after_settlement in (False, True):
+            for recompute in (False, True):
+                with self.subTest(snapshot_after_settlement=snapshot_after_settlement, recompute=recompute):
+                    feed = Feed()
+
+                    def drop_recompute():
+                        if not recompute:
+                            for key in ("_positions_by_symbol", "_cost_by_symbol"):
+                                feed.summary.pop(key, None)
+
+                    for i, sym in enumerate(syms):
+                        feed.fill(i + 1, 10.0, 100.0, symbol=sym)
+                        drop_recompute()
+                    feed.fill(200, -1.0, 2247.0, extra={
+                        "instrument_id": "ssf:QFF:202612", "kind": "stock_future", "multiplier": 100.0})
+                    feed.snapshot(facts(200, fill_count=200, lineage=("rb",), rows=rows))
+                    meta = {"runtime_binding_effective_at": "2026-12-04T01:04:00Z"}
+                    feed.send(feed.event("heartbeat", binding="rb2", metadata=meta, at="2026-12-04T01:04:00Z"))
+                    feed.snapshot(facts(201, fill_count=200, lineage=("rb", "rb2"), rows=rows), binding="rb2")
+                    drop_recompute()
+                    feed.send(feed.event("paper_futures_settled", binding="rb2", metadata={
+                        "instrument_id": "ssf:QFF:202612", "realized_pnl": 500.0}))
+                    if snapshot_after_settlement:
+                        feed.snapshot(facts(202, fill_count=200, lineage=("rb", "rb2"), rows=rows[:-1]),
+                                      binding="rb2")
+                    feed.fill(201, 10.0, 100.0, binding="rb2", symbol="2200.TW")
+                    drop_recompute()
+                    feed.heartbeat("rb2")
+                    out = feed.snapshot(facts(203, fill_count=201, lineage=("rb", "rb2"), rows=after),
+                                        binding="rb2")
+                    self.assert_first_row_keeps_its_labels(out)
+                    self.assertNotIn("ssf:QFF:202612", out["_currency_by_symbol"])
+                    self.assertNotIn(rs._LABEL_SPILL_KEY, out)
+
     def assert_first_row_keeps_its_labels(self, out):
         self.assertEqual(len(out["positions"]), 200)
         for key in ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key"):

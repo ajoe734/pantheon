@@ -103,7 +103,7 @@ _BOOK_UNSAVED_CODE = "paper_ledger_book_unsaved"
 _SWITCH_AWAITING_REASON = "ledger_book_awaiting_after_binding_switch"
 _SWITCH_BOUND_REASON = "ledger_book_pending_after_binding_switch"
 _LABEL_MAP_KEYS = ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key", "_instrument_by_key")
-_LABEL_SPILL_KEY = "_label_spill"  # labels over the bound while a ledger fill is still missing
+_LABEL_SPILL_KEY = "_label_spill"  # labels over the bound while open rows are not certain
 # What a proven same-account replacement keeps without the history recovery.
 _ACCOUNT_CARRY_KEYS = (
     *_PAPER_ACCOUNT_SERIES_KEYS, "ledger_book", *_LABEL_MAP_KEYS,
@@ -129,9 +129,11 @@ def _bound_label_maps(state: dict[str, Any], keep: dict[str, int]) -> None:
     """At most _LABEL_MAP_LIMIT rows per label map: the oldest rows that are not open leave first.
 
     ``keep`` ranks the open rows: the published book's outrank a key only the recompute still shows open,
-    which can be a stale phantom after a rollover. While a ledger fill is missing, which rows are open
-    is not known (a buy can arrive before the sell it followed), so the rows that leave are staged, at
-    most _LABEL_MAP_LIMIT per map, and ranked again on every event until the sequence is complete.
+    which can be a stale phantom after a rollover. The knowledge is not final while a ledger fill is
+    missing (a buy can arrive before the sell it followed), or when a row the book still shows open has to
+    leave: the book holds at most as many rows as a map, so it predates a close (an expiry settlement
+    closes a future without a fill). The rows that leave are then staged, at most _LABEL_MAP_LIMIT per
+    map, and ranked again on every event until neither holds.
     """
     spill = state.pop(_LABEL_SPILL_KEY, None) or {}
     staged: dict[str, Any] = {}
@@ -143,7 +145,7 @@ def _bound_label_maps(state: dict[str, Any], keep: dict[str, int]) -> None:
         victims = sorted(rows, key=lambda k: keep.get(k, 0))  # stable: oldest first per rank
         out = {k: rows.pop(k) for k in victims[: max(len(rows) - _LABEL_MAP_LIMIT, 0)]}
         state[name] = rows
-        if out and _fill_bits(state):
+        if out and (_fill_bits(state) or any(keep.get(k) == 2 for k in out)):
             staged[name] = dict(list(out.items())[-_LABEL_MAP_LIMIT:])
     if staged:
         state[_LABEL_SPILL_KEY] = staged
