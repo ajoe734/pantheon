@@ -1,0 +1,19 @@
+{
+  "task": "OPS-AGY-ORCHESTRATOR-CARBON-20261213",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": "RC4 WP4.3, supervisor source configuration and offline regression tests",
+  "source_base": "44f824d7d047387f22e5768f0e8e30f6d4acca08",
+  "config_anchor": "79c573231d0d713cc3a3a5e82b4d65dd8c10c2ae",
+  "providers": ["antigravity", "antigravity2"],
+  "validation": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_provision_live_supervisor_config.py .orchestrator/test_model_rotation.py .orchestrator/test_adapter_delivery_policy.py .orchestrator/test_provider_permissions.py",
+    "result": "260 passed, 46 subtests passed",
+    "config_comparison": "The full parsed config equals the source base with only antigravity.model and model_rotation.primary set to gemini-pro-orchestrator on each provider. Accounts, homes, roles, quotas, limits and other providers are unchanged.",
+    "projection": "Both rendered profiles pin Orchestrator (Carbon) in both fields and retain enabled rotation, claude-sonnet-5-5-medium and a 900 second cooldown.",
+    "dispatch": "AntigravityAdapter.deliver passed exactly one --model to the mocked process launcher per call. Each account selected gemini-pro-orchestrator on primary and claude-sonnet-5-5-medium during its own primary cooldown. The first account remained cooling when the second selected primary.",
+    "cooldown_boundary": "With temporary state and cool_slot at 2026-12-13T00:00:00Z using repository defaults, active_slot selected fallback at +899s and primary at +900s for both accounts."
+  },
+  "quota_context": "The task brief reports AGY2 Gemini weekly remaining=0 until 2026-12-15T13:39:39Z. No live probe, quota reset or override was performed.",
+  "delivery": "Source review only. The canonical handoff binds this manifest to the PR head. The coordinator owns promotion after merge. No live configuration, deployment or hosted acceptance change."
+}

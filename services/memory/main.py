@@ -31,6 +31,8 @@ from .usefulness import apply_usefulness
 
 from .learn_feedback_writeback import (
     LearnFeedbackUnauthorizedError,
+    ATTRIBUTION_CONFLICT_CODE,
+    LearnFeedbackAttributionConflictError,
     LearnFeedbackWritebackError,
     write_learn_feedback,
 )
@@ -1500,6 +1502,11 @@ async def writeback_learn_feedback(
         raise HTTPException(
             status_code=403,
             detail={"error": "learn_feedback_writeback_unauthorized", "message": str(exc)},
+        ) from exc
+    except LearnFeedbackAttributionConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": ATTRIBUTION_CONFLICT_CODE, "message": str(exc)},
         ) from exc
     except (LearnFeedbackWritebackError, InstitutionalMemoryError, PersonaMemoryError, TypeError) as exc:
         raise HTTPException(
