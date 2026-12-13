@@ -1,6 +1,7 @@
 """Mocked tests for the Agora Viz v2.3 hosted proof runner (no network, no secrets)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1350,6 +1351,87 @@ def test_run_browser_checks_fails_closed_when_probe_raises_proof_error_from_play
 # --------------------------------------------------------------------------- plugin-manifest.json identity
 
 PLUGIN_MANIFEST_URL = f"{FE_URL}/plugin-manifest.json"
+
+
+def _release_evidence():
+    path = EVIDENCE_DIR.parent / "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV" / "evidence.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_committed_identity_matches_registry_and_complete_push_build():
+    proof = _release_evidence()
+    static = _load("static-evidence.json")
+    registry = proof["registry"]
+    release = registry["release"]
+    index = runner.REPO_ROOT / registry["backend_manifest"]
+    assert release in json.loads(index.read_bytes())["releases"]
+    assert release["state"] == "active"
+    data = index.with_name(release["file"]).read_bytes()
+    assert release["sha256"] == "sha256:" + hashlib.sha256(data).hexdigest()
+
+    # The Vite emitter uses two-space JSON with a final newline for the build
+    # document. Each graph inside it uses WP7 canonical bytes for its own digest.
+    build = proof["build"]
+    manifest = build["plugin_manifest"]
+    emitted = (json.dumps(manifest, indent=2) + "\n").encode()
+    assert hashlib.sha256(emitted).hexdigest() == build["manifest_sha256"]
+    assert static["expected_identity"] == {
+        "registry_release": release["registry_version"],
+        "plugin_artifacts": verifier.parse_plugin_manifest(manifest),
+    }
+    assert sorted((a["plugin_id"], a["plugin_version"]) for a in manifest["artifacts"]) == [
+        ("candidate-funnel-bars", "1.0.0"), ("candidate-funnel-bars", "1.1.0")]
+
+
+@pytest.mark.parametrize("change", [
+    "match", "undeclared", "frontend", "backend", "registry", "missing", "extra",
+    "version", "swapped_files", "source_pin", "entry_pin",
+])
+def test_committed_identity_before_login(change):
+    """Replay the push artifact offline. Stop the matching case at the first fake login."""
+    proof = _release_evidence()
+    static = _load("static-evidence.json")
+    bff = FakeBff(break_login=True)
+    ctx = make_ctx(bff)
+    ctx.expected_fe_sha = proof["frontend_sha"]
+    ctx.expected_bff_sha = proof["backend_sha"]
+    deployment = {"frontendSha": ctx.expected_fe_sha, "bffCommit": ctx.expected_bff_sha, "deploymentState": "deployed"}
+    release = proof["registry"]["release"]
+    version = {"source_commit_sha": ctx.expected_bff_sha, "registry_release": release["registry_version"],
+               "registry_release_sha256": release["sha256"]}
+    manifest = proof["build"]["plugin_manifest"]
+    artifacts = manifest["artifacts"]
+    if change == "undeclared":
+        del static["expected_identity"]
+    elif change == "frontend":
+        deployment["frontendSha"] = FE
+    elif change == "backend":
+        deployment["bffCommit"] = version["source_commit_sha"] = BE
+    elif change == "registry":
+        version["registry_release"] = "widget_registry.v3"
+    elif change == "missing":
+        artifacts.pop()
+    elif change == "extra":
+        artifacts.append({**artifacts[1], "plugin_version": "1.2.0"})
+    elif change == "version":
+        artifacts[1]["plugin_version"] = "1.2.0"
+    elif change == "swapped_files":
+        first, second = (a["files"][0] for a in artifacts)
+        first["sha256"], second["sha256"] = second["sha256"], first["sha256"]
+    elif change in ("source_pin", "entry_pin"):
+        pin = artifacts[0]["source_digest"] if change == "source_pin" else "sha256:" + artifacts[0]["files"][0]["sha256"]
+        static["expected_identity"]["plugin_artifacts"][0]["artifact_digest"] = pin
+
+    docs = {f"{FE_URL}/deployment.json": deployment, f"{BFF_URL}/bff/version": version, PLUGIN_MANIFEST_URL: manifest}
+    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static=static, creds=CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=ctx.expected_bff_sha, ancestry=anc)
+    assert bff.calls == ([("POST", "/bff/auth/dev-login")] if change == "match" else [])
+    identity = evidence["areas"]["delivery_truth"]["checks"]["complete"]
+    if change == "match":
+        assert identity["passed"] is True
+    else:
+        assert identity is False
+    assert report["overall_status"] == "failed"
 
 
 def _build_manifest():
