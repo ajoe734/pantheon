@@ -1,0 +1,434 @@
+"""Offline Dev receipts through TaskStore, planner, durable queue and launch receipt."""
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hosted_blocker_diagnosis as h
+import supervisor as sup
+import task_archive
+from rewrite import task_state_store
+from test_supervisor import config_fixture, with_healthy_delivery_health
+
+
+NOW = datetime(2026, 12, 14, 11, 0, tzinfo=timezone.utc).timestamp()
+HEAD, FE, MERGE = "a"*40, "b"*40, "c"*40
+
+
+def at(seconds):
+    return datetime.fromtimestamp(NOW - seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def encode(obj):
+    return json.dumps(obj, sort_keys=True).encode()
+
+
+class Diagnosis(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {k: v for k, v in os.environ.items()
+                                      if not k.startswith("PANTHEON_")}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "status"
+        (self.root / ".orchestrator").mkdir(parents=True)
+        self.config = config_fixture(self.root)
+        self.journal = self.root.parent / "events.jsonl"
+        self.config["task_state_store"] = dict(mode="authoritative", event_log=str(self.journal))
+        for name in ("Claude", "Antigravity", "Antigravity2"):
+            key = name.lower()
+            self.config["ready_dispatcher"]["max_concurrent_per_account"][key] = 2
+            self.config["agents"][key] = dict(id=key, display_name=name, provider=key,
+                                               adapter="codex", max_parallel=2)
+            self.config["providers"][key] = dict(delivery_mode="codex", account=key)
+        self.config["worker_reassignment"]["reviewer_fallbacks"]["Codex2"] = ["Claude"]
+        identity = dict(command_root=str(h.ROOT), source_sha=HEAD)
+        runtime = dict(identity, remote=h.REPO, base_ref="origin/dev")
+        self.state = with_healthy_delivery_health(self.config, dict(
+            version=2, workers={}, queue={"version": 2, "events": {}}, seen_event_keys={},
+            promotion=dict(phase="ready", admitted_runtime=identity),
+            supervisor=dict(command_runtime_health=dict(healthy=True, runtime=runtime))))
+        self.status = dict(tasks=[], terminal_facts={}, archive_receipts={})
+        self.log = []
+        self.times = []
+        self.calls = []
+        self.rid = 21
+        self.revision = HEAD
+        self.reproduced = True
+        self.bad = ""
+        h._checked.clear()
+        self.addCleanup(h._checked.clear)
+        for context in (patch.dict(h.CASES), patch.object(h, "RECEIPTS", self.root),
+                        patch.object(h, "api", side_effect=self.api),
+                        patch.object(sup, "console_log", side_effect=lambda message, **kw: self.log.append(message)),
+                        patch.object(sup, "_record_cycle_phase_elapsed",
+                                     side_effect=lambda k, t: self.times.append((k, t)))):
+            context.start()
+            self.addCleanup(context.stop)
+        self.enterContext(patch.object(h.time, "time", return_value=NOW))
+        self.git = self.enterContext(patch.object(h, "ancestor"))
+
+    def archive(self, key, task=None, document=None):
+        binding = dict(pr=14, head_sha=HEAD, base="dev", head_branch="task/" + key)
+        receipt = dict(version=1, result="landed", observation="performed_merge", task_generation=1,
+                       repository=h.REPO, target_branch="dev", pr=14, head_sha=HEAD,
+                       merge_commit_sha=MERGE, observed_at=at(90), source="canonical_auto_integrator")
+        row = dict(task or {}, id=key, generation=1, target_repo="pantheon", status="done",
+                   terminal_outcome="completed", owner="Codex", reviewer="Claude",
+                   github_review_bridge=dict(actor="Claude", decision="approve", head_sha=HEAD),
+                   integration_receipt=receipt, review_binding=binding,
+                   delivery_binding=dict(binding, kind="pull_request"))
+        if document:
+            blob = encode(document)
+            sha = hashlib.sha1(f"blob {len(blob)}\0".encode()+blob).hexdigest()
+            row["review_file"] = path = h.evidence_path(key)
+            row["delivery_binding"]["evidence_manifest"] = dict(path=path, blob_sha=sha)
+            self.enterContext(patch.object(h, "bounded", return_value=blob))
+        snapshot = {"task_id": key, "task": row}
+        directory = task_archive.archive_tasks_dir_for_status_root(self.root)
+        directory.mkdir(parents=True, exist_ok=True)
+        task_archive.archive_task_path_in_dir(key, directory).write_bytes(encode(snapshot))
+        self.status["terminal_facts"][key] = dict(status="done", terminal_outcome="completed",
+                                                 generation=1, recorded_at=at(80))
+        self.status["archive_receipts"][key] = dict(
+            snapshot_sha256=task_archive._canonical_json_sha256(snapshot),
+            archive_root=str(self.root / "ai-task-archive"))
+
+    def seed(self, source, active=False):
+        self.source = source
+        case = h.CASES[source]
+        hold = "isolated hold"
+        h.CASES[source] = replace(case, hold=h.digest(hold.encode()))
+        self.hosted = dict(status="external_wait", updated_by="Human/Ops", evidence=["offline"], updated_at=at(135))
+        self.task = dict(id=source, generation=case.generation, status="blocked", owner=case.owner,
+                         reviewer=case.reviewer, waiting_for="Antigravity" if source == h.AGORA else "Human/Ops",
+                         next=hold, last_update=at(120), completion_tracks=dict(hosted=self.hosted))
+        self.status["tasks"].append(self.task)
+        if case.upstream and case.upstream != source:
+            if active:
+                self.status["tasks"].append(dict(id=case.upstream, status="review_approved"))
+            else:
+                self.archive(case.upstream)
+        self.save()
+
+    def save(self):
+        task_state_store.append_state_commit(self.journal, self.status, source="isolated-fixture")
+
+    def artifact(self):
+        bad = self.reproduced
+        if self.source in (h.KBAR, h.DAILY):
+            return "tw-refresh-outcome", "tw-finmind-kbar-1m-refresh-outcome.json", dict(
+                connector_id="tw-finmind-kbar-1m", dataset="tw_price_1m",
+                status="failed" if bad else "completed", requests_made=1, session_date="2026-12-14",
+                reason="KBar preflight execution failed: " if bad else "refreshed")
+        if self.source == h.MEMBER:
+            detail = dict(books_expected=3, books_checked=3, failed=[], pending=[])
+            return f"acceptance-state-verdict-{self.rid}-1", "acceptance-state-verdict.json", dict(
+                generatedAt=at(30), checkoutRevision=HEAD, evidenceRun=dict(runId=str(self.rid), runAttempt="1"),
+                schemaVersion="pantheon.dev-acceptance-state-verdict.v1", mode="state", pendingReason="",
+                servedPair=dict(backendSha=HEAD, frontendSha=FE), probeSource="served-revision",
+                probeRevision=self.revision, probes=[
+                    dict(id="probe:persona-member-book-official-open", owner=h.MEMBER,
+                         status="skipped" if bad else "passed", exit_code=77 if bad else 0, detail=json.dumps(detail)),
+                    dict(id="probe:persona-pool-refill", owner="PROBE-PERSONA-POOL-REFILL-CHAIN-20261209",
+                         status="failed" if bad else "passed", exit_code=int(bad),
+                         detail="FileNotFoundError: '/tmp/tree/services/source_ingestion/hypothesis_card.py'")])
+        pair = dict(backend_sha=HEAD, frontend_sha=FE, registry_release="r1", plugin_artifacts=["digest"])
+        return f"agora-viz-v23-hosted-proof-{self.rid}-1", "evidence.json", dict(
+            schema_version="pantheon.agora.viz-v22-hosted-evidence.v1",
+            generated_by="AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209", generated_at=at(30),
+            observed_identity=dict(pair, bff_version_sha=HEAD, identity_conflicts=[], drift=[]),
+            exact_pair=dict(pair, registry_release=None, plugin_artifacts=[]) if bad else pair,
+            areas={str(i): dict(result="passed") for i in range(13)}, unproven_keys=[])
+
+    def api(self, endpoint, *args):
+        self.calls.append(endpoint)
+        workflow = h.CASES[self.source].workflow
+        if endpoint == f"workflows/{workflow}/runs?branch=dev&per_page=1":
+            repo = dict(full_name=h.REPO)
+            return encode(dict(workflow_runs=[dict(
+                repository=repo, head_repository=repo, id=self.rid, run_attempt=1,
+                head_sha=HEAD, head_branch="master" if self.bad == "branch" else "dev",
+                path=".github/workflows/"+workflow, event="workflow_dispatch", status="completed",
+                conclusion="failure" if self.reproduced else "success", updated_at=at(10),
+                run_started_at=at(200 if self.bad == "stale" else 50))]))
+        if endpoint == f"runs/{self.rid}/artifacts?per_page=30":
+            name, path, doc = self.artifact()
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as archive:
+                archive.writestr(path, encode(doc))
+            self.blob = stream.getvalue()
+            item = dict(id=75, name=name, workflow_run=dict(id=self.rid, head_sha=HEAD), expired=False,
+                        size_in_bytes=len(self.blob), created_at=at(20), digest="sha256:"+h.digest(self.blob))
+            return encode(dict(total_count=1, artifacts=[item]))
+        self.assertEqual(endpoint, "artifacts/75/zip")
+        return self.blob + (b"tamper" if self.bad == "digest" else b"")
+
+    def tick(self):
+        return h.run(sup, self.config, h.load_status(self.config), self.state)
+
+    def deliver(self, key):
+        status = h.load_status(self.config)
+        plan = sup.build_dispatch_plan(self.config, self.state, status, [], live_total=0)
+        self.assertEqual([e["task_id"] for e in plan["events"]], [key])
+        with patch.object(sup, "write_activity_log"), patch("watch_events.write_activity_log"):
+            self.assertTrue(sup.reserve_dispatch_plan(self.config, self.state, plan))
+        sup.save_runtime_state(self.config, self.state)
+        self.state = sup.load_runtime_state_snapshot(self.config)
+        event, = [e for e in sup.queue_events(self.state) if e["task_id"] == key]
+        with (patch.object(sup, "status_command_runtime_env", return_value={
+                  "PANTHEON_COMMAND_ROOT": str(h.ROOT), "PANTHEON_COMMAND_RUNTIME_SHA": HEAD}),
+              patch.object(sup, "prepare_worker_workspace", return_value=(True, None)),
+              patch.object(sup, "check_worker_tree_clean", return_value=(True, None)),
+              patch.object(sup, "start_worker_for_request", return_value=(True, "offline-run", {})) as launch,
+              patch.object(sup, "sync_dispatched_task_status"), patch.object(sup, "write_activity_log")):
+            self.assertTrue(sup.process_queue(self.config, self.state))
+            self.assertEqual(launch.call_args.args[2].task_id, key)
+        record = self.state["queue"]["events"][event["event_id"]]
+        self.assertEqual((record["status"], record["run_id"]), ("started", "offline-run"))
+        record["status"] = "completed"
+        return event["event_id"]
+
+    def journey(self, source, verified):
+        self.seed(source)
+        before = self.journal.stat().st_size
+        start = time.monotonic()
+        self.assertTrue(self.tick(), self.log)
+        elapsed = time.monotonic() - start
+        self.status = h.load_status(self.config)
+        parent, diagnosis = self.status["tasks"]
+        self.assertEqual(parent, self.task)
+        self.assertEqual(diagnosis["artifacts"], [h.evidence_path(h.child_id(source))])
+        self.assertTrue(h.independent(diagnosis["owner"], diagnosis["reviewer"]))
+        self.assertFalse(self.tick())
+        h._checked.clear()
+        self.assertFalse(self.tick())
+        event = self.deliver(diagnosis["id"])
+        print(source, event, "offline-run", round(elapsed*1000, 2), self.times[0],
+              len(encode(diagnosis)), self.journal.stat().st_size - before)
+        # Independent review/integration are external to this feature. Simulate
+        # canonical completion then compact to a receipt-proven archive.
+        diagnosis["status"] = "done"
+        self.save()
+        self.status["tasks"].pop()
+        proof = diagnosis["hosted_diagnosis"]
+        document = dict(source=source, disposition="repair", generation=parent["generation"],
+                        file=h.CASES[source].path, defect=proof["defect"], receipt_sha256=proof["sha256"],
+                        reproduction="isolated fixture", root_cause="offline defect", minimal_fix="fix",
+                        negative_test="original regression")
+        self.archive(diagnosis["id"], diagnosis, document)
+        self.save()
+        h._checked.clear()
+        self.rid += 1
+        self.assertTrue(self.tick(), self.log)
+        self.status = h.load_status(self.config)
+        repair = self.status["tasks"][1]
+        self.assertEqual(repair["depends_on"], [diagnosis["id"]])
+        self.assertEqual(repair["id"], h.child_id(source, True))
+        self.assertNotIn("offline defect", repair["brief"])
+        print("repair", self.deliver(repair["id"]))
+        repair["status"] = "done"
+        self.save()
+        self.status["tasks"].pop()
+        self.archive(repair["id"], repair)
+        self.save()
+        h._checked.clear()
+        self.rid += 1
+        self.reproduced = False
+        self.git.side_effect = h.Gap("waiting for deployment")
+        self.assertFalse(self.tick())
+        self.assertIn("waiting for deployment", self.log[-1])
+        h._checked.clear()
+        self.git.side_effect = None
+        self.assertFalse(self.tick())
+        self.assertIn(verified, self.log[-1])
+        self.assertEqual(h.load_status(self.config)["tasks"], [parent])
+
+    def test_kbar(self):
+        self.journey(h.KBAR, "refresh observed")
+
+    def test_member(self):
+        self.journey(h.MEMBER, "AC9 nonempty")
+
+    def test_agora(self):
+        self.journey(h.AGORA, "13 journeys observed")
+
+    def test_active_upstream(self):
+        self.seed(h.TELEMETRY, active=True)
+        self.assertFalse(self.tick())
+        self.assertIn("track existing", self.log[-1])
+        self.assertFalse(self.calls)
+
+    def test_empty_and_disabled(self):
+        self.assertFalse(h.run(sup, self.config, {"tasks": []}, self.state))
+        self.seed(h.MEMBER)
+        self.state["promotion"]["phase"] = "draining"
+        self.assertFalse(self.tick())
+        self.assertFalse(self.calls)
+
+    def test_no_authority(self):
+        self.seed(h.KBAR)
+        for key, value in (("generation", 7), ("next", "quota"), ("waiting_for", None), ("target_repo", "other")):
+            with patch.dict(self.task, {key: value}):
+                h._checked.clear()
+                self.assertFalse(h.run(sup, self.config, self.status, self.state))
+        self.assertFalse(self.calls)
+
+    def test_untrusted_and_wrong_pair(self):
+        self.seed(h.MEMBER)
+        for self.bad in ("stale", "branch", "digest", ""):
+            h._checked.clear()
+            self.revision = FE
+            self.assertFalse(self.tick())
+        self.assertEqual(h.load_status(self.config), self.status)
+
+    def test_concurrent_same_snapshot(self):
+        self.seed(h.KBAR)
+        def contend(_):
+            try:
+                return h.inspect_case(sup, self.config, self.state, self.status, h.table(self.status),
+                                      self.source, time.time())
+            except (h.Gap, BlockingIOError):
+                return ""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(contend, range(2)))
+        self.assertEqual(sum(bool(s) for s in results), 1)
+        self.assertEqual(len(h.load_status(self.config)["tasks"]), 2)
+
+    def test_late_hold_rejected(self):
+        self.seed(h.KBAR)
+        old = h.load_status(self.config)
+        self.task["next"] = "operator decision"
+        self.save()
+        self.assertFalse(h.run(sup, self.config, old, self.state))
+        self.assertIn("hold changed", self.log[-1])
+
+    def test_unavailable_pair(self):
+        self.seed(h.MEMBER)
+        self.state["delivery_health"] = {}
+        self.assertFalse(self.tick())
+        self.assertIn("no eligible", self.log[-1])
+
+    def test_telemetry_exit_two_is_never_a_pass(self):
+        self.seed(h.TELEMETRY)
+        script = b"offline verifier"
+        data = dict(commit=HEAD, stable=True, script_sha256=h.digest(script),
+                    service=dict(health="healthy", sha=FE),
+                    audit=dict(at=at(20), end=at(19), exit=2, queries=31, seen=dict(cp=10, last=14),
+                               result=dict(coverage_errors=1)))
+        path = self.root / ("telemetry-official-" + h.digest(encode(data))[:10] + ".json")
+        path.write_bytes(encode(data))
+        self.hosted["evidence"] = [str(path)]
+        self.save()
+        with patch.object(h, "bounded", return_value=script):
+            self.assertTrue(self.tick(), self.log)
+        parent, child = h.load_status(self.config)["tasks"]
+        self.assertIn("exit-2", child["title"])
+        self.assertEqual(parent, self.task)
+        path.write_bytes(b"{}")
+        with self.assertRaisesRegex(h.Gap, "digest"):
+            h.local(self.hosted, "telemetry-official")
+
+    def test_memory_existing_source_and_missing_revision(self):
+        self.seed(h.MEMORY)
+        self.task.update(status="in_progress", waiting_for=None)
+        for kind, data in [
+                ("memory-log", dict(stable=True, polls=95, no_attribution=190, time=at(12),
+                                    bridge=dict(health="running", sha=""))),
+                ("memory-attribution", dict(stable=True, observed=at(13)))]:
+            path = self.root / (kind + "-" + h.digest(encode(data))[:10] + ".json")
+            path.write_bytes(encode(data))
+            self.hosted["evidence"].append(str(path))
+        self.save()
+        self.assertFalse(self.tick())
+        self.assertIn("missing bridge revision", self.log[-1])
+        self.assertEqual(h.load_status(self.config)["tasks"], [self.task])
+
+    def test_daily_no_real_denominator(self):
+        self.seed(h.DAILY)
+        self.reproduced = False
+        self.assertFalse(self.tick())
+        self.assertIn("10 distinct sessions", self.log[-1])
+        self.assertEqual(h.load_status(self.config), self.status)
+
+    def test_77_and_empty_set(self):
+        self.seed(h.MEMBER)
+        d = self.artifact()[2]
+        ac9, refill = d["probes"]
+        r = h.Receipt(d, HEAD, "run", HEAD, NOW)
+        refill.update(status="passed", exit_code=0)
+        self.assertFalse(h.classify(h.MEMBER, r).defect)
+        self.assertIn("skipped 77", h.classify(h.MEMBER, r).code)
+        ac9.update(status="passed", exit_code=0, detail='{"books_expected":0,"books_checked":0}')
+        with self.assertRaisesRegex(h.Gap, "empty"):
+            h.classify(h.MEMBER, r)
+
+    def test_wrong_review_family_and_malformed_archive(self):
+        self.seed(h.AGORA)
+        key = h.CASES[h.AGORA].upstream
+        with patch.object(sup, "canonical_task_with_archive_proof",
+                          return_value=dict(id=key, owner="Codex", reviewer="Codex2")):
+            self.assertFalse(self.tick())
+            self.assertIn("independent", self.log[-1])
+        self.status["archive_receipts"][key]["snapshot_sha256"] = "f"*64
+        self.save()
+        h._checked.clear()
+        self.assertFalse(self.tick())
+        self.assertFalse(self.calls)
+
+    def test_retry_after_cas_failure_and_restart(self):
+        self.seed(h.KBAR)
+        original = h.write_status
+        def crash(*args, **kwargs):
+            original(*args, **kwargs)
+            raise OSError("lost acknowledgement")
+        with patch.object(h, "write_status", side_effect=crash):
+            self.assertFalse(self.tick())
+        h._checked.clear()
+        self.assertFalse(self.tick())
+        self.assertEqual(len(h.load_status(self.config)["tasks"]), 2)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_hold_and_capacity(self):
+        self.seed(h.KBAR)
+        self.config["ready_dispatcher"]["max_concurrent_workers"] = 0
+        self.assertFalse(self.tick())
+        self.assertFalse(self.calls)
+        self.config["ready_dispatcher"]["max_concurrent_workers"] = 1
+        self.assertTrue(self.tick())
+        plan = sup.build_dispatch_plan(self.config, self.state, h.load_status(self.config), [], live_total=1)
+        self.assertFalse(plan["events"])
+
+    def test_idle_and_window_cost(self):
+        self.seed(h.KBAR)
+        self.bad = "digest"
+        self.assertFalse(self.tick())
+        start = time.monotonic()
+        for _ in range(1000):
+            self.assertFalse(h.run(sup, self.config, self.status, self.state))
+        print("1000 unchanged observations (ms)", round(1000*(time.monotonic()-start), 3))
+        self.assertEqual(len(self.calls), 3)
+        self.bad = ""
+        with patch.object(h.time, "time", return_value=NOW+901):
+            self.assertTrue(self.tick(), self.log)
+        self.assertEqual(len(self.calls), 6)
+
+    def test_bad_data_and_bounds(self):
+        with self.assertRaises(h.Gap):
+            h.decode(b'{"id":1,"id":2}')
+        with self.assertRaisesRegex(h.Gap, "cap"):
+            h.bounded([sys.executable, "-c", "print(1000)"], time.monotonic()+2, 2)
+        with self.assertRaisesRegex(h.Gap, "timeout"):
+            h.bounded([sys.executable, "-c", "import time; time.sleep(1)"], time.monotonic()+0.1)

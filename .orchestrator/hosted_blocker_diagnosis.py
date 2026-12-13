@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from common import canonical_task_state_lock_file, config_path, load_status, utc_now, write_status
+from multi_repo_registry import resolve_repository
 from review_independence import agent_family
 from rewrite.integration_receipt import integration_receipt_consumes_candidate
 from runtime_state import promotion_admission_allowed
@@ -60,7 +61,7 @@ CASES = {
     TELEMETRY: Case(2, "Antigravity2", "Codex2", "fd9b4aff6e4edbbe09165bc15c98d75b5342639079ef2d2bfe6f8c517a02b5ed",
                     "", TELEMETRY + "-DEV-TAIL", "RC3 WP3.2", VERIFY),
     AGORA: Case(6, "Claude", "Antigravity", "e1071eecc783430aa8b10764324a8490d75ed093ac4844141b6d0db00f0497b1",
-                VIZ, AGORA + "-DEV", "RC6", "scripts/run_agora_viz_v23_hosted_proof.py"),
+                VIZ, AGORA + "-DEV", "RC4", "scripts/run_agora_viz_v23_hosted_proof.py"),
 }
 
 
@@ -162,6 +163,10 @@ def workflow(name, since, now, deadline):
     fresh(run["run_started_at"], since, now)
     start = instant(run["run_started_at"])
     fresh(run["updated_at"], start, now)
+    if name == REFRESH:
+        observed = datetime.fromtimestamp(start, timezone.utc)
+        require(observed.weekday() < 5 and 470 <= observed.hour*60 + observed.minute < 960,
+                "wait for weekday after 15:50 Taipei, real session and lease")
     artifact, member = {
         REFRESH: ("tw-refresh-outcome", "tw-finmind-kbar-1m-refresh-outcome.json"),
         STATE: (f"acceptance-state-verdict-{rid}-{attempt}", "acceptance-state-verdict.json"),
@@ -178,7 +183,7 @@ def workflow(name, since, now, deadline):
             "artifact run, expiry or size mismatch")
     fresh(item["created_at"], start, instant(run["updated_at"]))
     raw = api(f"artifacts/{item['id']}/zip", deadline, 2**21)
-    require(item["digest"] == "sha256:" + digest(raw), "GitHub artifact digest mismatch")
+    require(len(raw) == item["size_in_bytes"] and item["digest"] == "sha256:" + digest(raw), "GitHub artifact digest mismatch")
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         entries = [f for f in archive.infolist() if f.filename == member]
         require(len(entries) == 1 and 0 < entries[0].file_size <= 524288
@@ -227,14 +232,15 @@ def classify(source, receipt):
     if source in (KBAR, DAILY):
         require(d["connector_id"] == "tw-finmind-kbar-1m" and d["dataset"] == "tw_price_1m",
                 "different connector or dataset")
-        if source == DAILY:
-            return Finding("need 10 real distinct sessions, official bars and decided symbol-days >=90%", receipt.revision)
-        if d["status"] == "failed" and d["reason"] == "KBar preflight execution failed: ":
+        if source == KBAR and d["status"] == "failed" and d["reason"] == "KBar preflight execution failed: ":
             return Finding("kbar-preflight-execution-failed", receipt.revision, True)
         if d["status"] == "completed":
             r = d.get("receipt", d)
-            require(r.get("session_date") and positive(r.get("requests_made")),
+            session = datetime.fromtimestamp(receipt.at, timezone.utc).date().isoformat()
+            require(r.get("session_date") == session and positive(r.get("requests_made")),
                     "need real session and request counts")
+            if source == DAILY:
+                return Finding("need 10 distinct sessions, official bars and >=90% of decided symbol-days", receipt.revision)
             return Finding("refresh observed; need null-to-first nonempty and official reconciliation", receipt.revision)
         raise Gap("wait for scheduled trading day refresh; check lease, auth and quota before retry")
     if source == MEMBER:
@@ -249,10 +255,12 @@ def classify(source, receipt):
         ac9, = [p for p in d["probes"] if p["id"] == "probe:persona-member-book-official-open"]
         refill, = [p for p in d["probes"] if p["id"] == "probe:persona-pool-refill"]
         require(ac9["owner"] == MEMBER and type(ac9["exit_code"]) is int, "wrong AC9 owner or exit")
+        require(refill["owner"] == "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209"
+                and type(refill["exit_code"]) is int, "wrong refill probe owner or exit")
         if (refill["status"] == "failed" and refill["exit_code"] == 1
-                and "FileNotFoundError" in refill["detail"] and "/hypothesis_card.py'" in refill["detail"]):
+                and "FileNotFoundError" in refill["detail"] and "/services/source_ingestion/hypothesis_card.py'" in refill["detail"]):
             return Finding("served-refill-import-missing", revision, True)
-        if ac9["exit_code"] == 77:
+        if ac9["exit_code"] == 77 and ac9["status"] == "skipped":
             return Finding("AC9 skipped 77; need active members, official bars and settlement", revision)
         require(ac9["status"] == "passed" and ac9["exit_code"] == 0, "need AC9 verdict and failure diagnosis")
         detail = decode(ac9["detail"])
@@ -308,12 +316,13 @@ def selection(status, rows, source):
             and hosted["status"] == "external_wait" and hosted["updated_by"] == "Human/Ops"
             and hosted["evidence"] and not task.get("review_decision_intent"),
             "unconfirmed operator, generation, ownership or Dev hosted scope")
+    require(source not in status.get("terminal_facts", {}), "source already terminal")
     if source != MEMORY:
         require(task["status"] == "blocked" and task["waiting_for"] == (
             "Antigravity" if source == AGORA else "Human/Ops")
             and digest(task["next"].encode()) == case.hold, "source resumed or operator hold changed")
     facts = status.get("terminal_facts", {})
-    keys = [key for key in (case.upstream, child_id(source), child_id(source, True)) if key]
+    keys = [key for key in (case.upstream, child_id(source), child_id(source, True)) if key and key != source]
     selected = {}
     for key in keys:
         if key in rows:
@@ -333,17 +342,22 @@ def selection(status, rows, source):
                 or (row.get("unblock_request") or {}).get("source_task_id") == source
                 or (case.path and case.path in row.get("artifacts", []))):
             raise Gap("related source or file already owned; require consolidation")
+    require(child_id(source, True) not in selected or child_id(source) in selected,
+            "repair missing original reviewed diagnosis")
     return task, selected
 
 
 def completed(sup, config, status, key, fact):
     task = sup.canonical_task_with_archive_proof(config, dict(fact, id=key), state=status)
-    require(task and independent(task.get("owner"), task.get("reviewer"))
+    require(task and task.get("id") == key and independent(task.get("owner"), task.get("reviewer"))
             and integration_receipt_consumes_candidate(task, config)
             and task["integration_receipt"]["repository"] == REPO
             and task["integration_receipt"]["target_branch"] == "dev"
             and task["integration_receipt"]["task_generation"] == fact["generation"]
-            and task["delivery_binding"]["head_branch"] == "task/" + key,
+            and task["delivery_binding"]["head_branch"] == "task/" + key
+            and task.get("github_review_bridge", {}).get("decision") == "approve"
+            and task["github_review_bridge"]["actor"] == task["reviewer"]
+            and task["github_review_bridge"]["head_sha"] == task["review_binding"]["head_sha"],
             "need archived independent review and matching Dev merge for " + key)
     return task
 
@@ -361,10 +375,13 @@ def verify_diagnosis(repo, task, source, code, deadline):
     git_id = hashlib.sha1(f"blob {len(blob)}\0".encode() + blob).hexdigest()
     require(git_id == manifest["blob_sha"], "diagnosis blob mismatch")
     doc = decode(blob)
-    require(doc["disposition"] == "repair" and doc["source"] == source
+    proof = task["hosted_diagnosis"]
+    require(task.get("auto_created_by") == "supervisor:hosted_blocker_diagnosis"
+            and proof["source"] == source and proof["generation"] == CASES[source].generation
+            and proof["defect"] == code and doc["disposition"] == "repair" and doc["source"] == source
             and doc["generation"] == CASES[source].generation
             and doc["file"] == CASES[source].path and doc["defect"] == code
-            and doc["receipt_sha256"] == task["hosted_diagnosis"]["sha256"]
+            and doc["receipt_sha256"] == proof["sha256"]
             and all(isinstance(doc[k], str) and doc[k].strip()
                     for k in ("reproduction", "root_cause", "minimal_fix", "negative_test")),
             "no reviewed bounded repair disposition; retain operator hold")
@@ -379,7 +396,7 @@ def local_receipt(source, hosted, repo, since, now, deadline):
         require(log["stable"] is True and attr["stable"] is True and positive(log["polls"])
                 and log["bridge"]["health"] == "running", "need stable natural bridge observations")
         require(log["bridge"]["sha"], "missing bridge revision; need version-bound AC2/AC5 receipt")
-        require(log["no_attribution"] == 0, "attribution gaps persist; retain original owner")
+        require(type(log["no_attribution"]) is int and log["no_attribution"] == 0, "attribution gaps persist; retain original owner")
         return Receipt(log, oid(log["bridge"]["sha"]), "memory-log", sha, instant(log["time"])), \
             Finding("attribution rechecked; need AC2/AC5 dedup proof", log["bridge"]["sha"])
     d, sha = local(hosted, "telemetry-official")
@@ -395,11 +412,13 @@ def local_receipt(source, hosted, repo, since, now, deadline):
     version = oid(d["service"]["sha"])
     r = Receipt(d, commit, "telemetry-official", sha, instant(audit["at"]))
     result = audit["result"]
-    if audit["exit"] == 2 and result == {"coverage_errors": 1} and audit["seen"]["cp"] < audit["seen"]["last"]:
+    if (audit["exit"] == 2 and result == {"coverage_errors": 1} and positive(result["coverage_errors"])
+            and positive(audit["seen"]["cp"]) and positive(audit["seen"]["last"])
+            and audit["seen"]["cp"] < audit["seen"]["last"]):
         return r, Finding("telemetry-exit-2-checkpoint-behind", version, True)
     require(audit["exit"] == 0 and positive(result["source_rows"]) and positive(result["legacy_ids"])
             and result["legacy_ids"] == result["stored_ids"]
-            and all(result[k] == 0 for k in ("missing", "extra", "coverage_errors", "sync_errors")),
+            and all(type(result[k]) is int and result[k] == 0 for k in ("missing", "extra", "coverage_errors", "sync_errors")),
             "need official full comparison exit 0; diagnostic snapshot is insufficient")
     return r, Finding("official comparison observed; AC10 owner verification remains", version)
 
@@ -434,7 +453,7 @@ def packet(source, finding, receipt, pair, repair):
                 next=brief, brief=brief, last_update=utc_now(), auto_generated=True,
                 auto_created_by="supervisor:hosted_blocker_diagnosis",
                 hosted_diagnosis=dict(source=source, generation=case.generation, defect=finding.code,
-                                      version=finding.version, sha256=receipt.sha256))
+                                      version=finding.version, receipt=receipt.ref, sha256=receipt.sha256))
 
 
 def materialize(sup, config, source, expected, child):
@@ -465,6 +484,9 @@ def inspect_case(sup, config, state, status, rows, source, now):
     expected = selection(status, rows, source)
     task, selected = expected
     hosted = task["completion_tracks"]["hosted"]
+    registry = resolve_repository(config, "pantheon")
+    require(registry.get("repo") == REPO and registry.get("default_branch") == "dev",
+            "not the canonical Pantheon Dev repository")
     repo = sup.worker_worktree_source_root(config, repository_id="pantheon")
     since = max(instant(hosted["updated_at"]), instant(task["last_update"]))
     merged = {}
@@ -481,18 +503,20 @@ def inspect_case(sup, config, state, status, rows, source, now):
     if finding.version != receipt.revision:
         ancestor(repo, finding.version, "origin/dev", deadline)
     for key, done in merged.items():
-        if key != child_id(source):
-            merge = done["integration_receipt"]["merge_commit_sha"]
-            ancestor(repo, merge, receipt.revision, deadline)
-            if source in (MEMBER, MEMORY) and finding.version != receipt.revision:
-                ancestor(repo, merge, finding.version, deadline)
+        merge = done["integration_receipt"]["merge_commit_sha"]
+        ancestor(repo, merge, receipt.revision, deadline)
+        # These upstream changes run from the served tree. The Agora static
+        # expectations and the telemetry CLI instead run from the checkout.
+        if source in (MEMBER, MEMORY) and key != child_id(source) and finding.version != receipt.revision:
+            ancestor(repo, merge, finding.version, deadline)
     result = f"{finding.code} {receipt.ref} {finding.version[:12]}"
     if not finding.defect or child_id(source, True) in merged:
         return result
     repair = child_id(source) in merged
     if repair:
         diagnosis = merged[child_id(source)]
-        require(receipt.sha256 != diagnosis["hosted_diagnosis"]["sha256"], "need fresh reproduction")
+        old = diagnosis["hosted_diagnosis"]
+        require(receipt.ref != old["receipt"] or receipt.sha256 != old["sha256"], "need fresh reproduction")
         verify_diagnosis(repo, diagnosis, source, finding.code, deadline)
     pair = sup.plan_task_assignment_pair(config, task, state=state)
     require(pair and independent(*pair), "no eligible independent pair; check provider health and capacity")
@@ -508,7 +532,7 @@ _checked = {}
 def run(sup, config, status, state):
     health = state.get("supervisor", {}).get("command_runtime_health", {})
     runtime = health.get("runtime", {})
-    if not (health.get("healthy") is True and runtime.get("remote") == REPO
+    if not (health.get("healthy") is True and re.fullmatch("[0-9a-f]{40}", runtime.get("source_sha", "")) and runtime.get("remote") == REPO
             and runtime.get("base_ref") == "origin/dev" and runtime.get("command_root") == str(ROOT)
             and state.get("promotion") and promotion_admission_allowed(state, runtime)
             and config.get("task_state_store", {}).get("mode") == "authoritative"
@@ -517,7 +541,7 @@ def run(sup, config, status, state):
         return False
     rows = table(status)
     now = time.time()
-    window = max(900, int(config.get("provider_auth", {}).get("probe_interval_seconds", 900)))
+    window = max(900, int(sup.ready_dispatch_settings(config).get("unchanged_task_cooldown_seconds", 900)))
     for source, case in CASES.items():
         if source not in rows:
             continue
@@ -525,13 +549,15 @@ def run(sup, config, status, state):
         stamp = tuple((rows.get(k, {}).get("last_update"), rows.get(k, {}).get("status"),
                        status.get("terminal_facts", {}).get(k, {}).get("recorded_at")) for k in keys)
         previous, checked = _checked.get(source, (None, 0))
-        if now - checked < (window if previous == stamp else 60):
+        if 0 <= now - checked < (window if previous == stamp else 60):
             continue
         _checked[source] = (stamp, now)
         try:
             outcome = inspect_case(sup, config, state, status, rows, source, now)
         except Gap as exc:
             outcome = str(exc)
+        except BlockingIOError:
+            outcome = "canonical lock busy; retry next window"
         except Exception as exc:
             outcome = "unavailable or malformed proof: " + type(exc).__name__
         sup.console_log(f"hosted-diagnosis {source} {outcome}")
