@@ -67,6 +67,20 @@ def test_latest_filing_per_symbol_field_and_event(tmp_path, dataset, storage, fi
     assert [o["value"] for o in observed[f"{other}\x002330.TWSE"]] == [3]
 
 
+def test_metadata_ingest_and_symbol_aliases_share_one_filing(tmp_path):
+    latest = _filing(MONTHLY, revenue=10, ingest_time=None)
+    latest["metadata"].update(ingest_time=INGEST, source_dataset="TaiwanStockMonthRevenue")
+    missing = _filing(MONTHLY, revenue=99, ingest_time=None)
+    missing["metadata"]["available_time"] = "2026-05-21T08:30:00Z"
+    path = _write(tmp_path, MONTHLY, "2026-05-21", latest, missing,
+                  _filing(MONTHLY, revenue=98, ingest_time="invalid"),
+                  _filing(MONTHLY, symbol="2330.TW", revenue=9, ingest_time="2026-05-19T08:30:00Z"))
+    observed = feed._read_observations([path], MONTHLY)
+    assert list(observed) == ["revenue\x002330.TWSE"]
+    [obs] = observed["revenue\x002330.TWSE"]
+    assert (obs["value"], obs["ingest_time"], obs["source_dataset"]) == (10, INGEST, "TaiwanStockMonthRevenue")
+
+
 def test_pool_reads_stored_statements_and_revenue_without_changing_bars(tmp_path):
     day = "2026-05-21"
     _write(tmp_path, "tw_price_daily", day, {"metadata": {"normalized_row": {
