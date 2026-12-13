@@ -53,6 +53,17 @@
       {"checks": "git diff --check against origin/dev, controller ancestor and three pinned files unchanged from 40b2926c4, SHA-256 values match source above", "exit": 0}
     ]
   },
+  "smoke_return_459b8071f": {
+    "trigger": "PR #8873 run 49060435939 job 150914045423 failed at services/incident/test_incident_store_concurrency.py:37. The concurrent write test lost inc-concurrent-5. The build-input advisory also recurred for scripts/dev_release_artifacts.py:1454.",
+    "scope": "Merge 1adf1c8c3 brings in dev 326badd3f while retaining controller 40b2926c4. No changes to the 17 scoped files in that merge. The services tree is identical on 44f824d7d, 459b8071f and 326badd3f. This return changes only the evidence relative to the previous scoped work. Fresh CI and independent review are required.",
+    "validation": [
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_dev_environment_lease.py scripts/test_dev_environment_lease_guard.py services/incident/test_incident_store_concurrency.py", "passed": 88, "subtests_passed": 79, "exit": 0},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_dev_environment_lease_deploy_contract.py", "passed": 275, "exit": 0},
+      {"command": "python3 scripts/check_test_wall_clock.py check", "exit": 0},
+      {"command": "python3 scripts/ci_test_inventory.py check", "exit": 0},
+      {"checks": "git diff --check, controller ancestry and all three pinned files byte-identical to 40b2926c4 with matching SHA-256 values", "exit": 0}
+    ]
+  },
   "assumptions": [
     "The trusted launcher supplies a live guarded command in the same Linux PID namespace, visible through procfs, and private state unique to that acquisition. If the owner has already disappeared at startup, admission fails and the caller retains cleanup responsibility.",
     "GITHUB_ACTIONS must be the literal true supplied by the runner. Marker simulations are confined to isolated tests. A manual caller must never set it to bypass owner binding.",
@@ -77,6 +88,12 @@
       "class": "Build-input reader inventory, CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202",
       "finding": "Run 49054531131 job 150898106176 also reported an advisory inventory mismatch for scripts/dev_release_artifacts.py:1454, _directory(directory, private=True).iterdir(). This site came from 657a1b75c in #8860 and is unchanged from dev.",
       "disposition": "Refer to the release coordinator for inventory review. The advisory step continues on error. This task leaves the reader and inventory unchanged."
+    },
+    {
+      "class": "Incident JSON store concurrent writes, related change ac5539d52 (INCIDENTS-MEMORY-OOM-R2-20261124)",
+      "finding": "In a git archive of dev 44f824d7d, the original concurrent write test passed 80 consecutive runs with pytest --keep-duplicates. A controlled interleaving reproduced a lost write on the same unmodified base. This demonstrates a possible cause of the CI failure. The CI log does not establish the precise thread order.",
+      "reproduction": "Seed incident 0. In another thread, pause a test subclass immediately after super()._load(path) during construction. Have the first store save incident 1 and confirm a fresh reader sees 0 and 1 and the mtime changed. Resume construction. The stale reader records the new mtime at incident.py:914, skips reloading under the lock and saves incident 2. A fresh reader saw only 0 and 2. The three-record assertion failed (exit 1).",
+      "disposition": "Refer to the coordinator for Incident ownership and register tracking. No Incident code or test, service guard, CI policy or workflow changed in this follow-up."
     }
   ]
 }
