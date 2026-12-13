@@ -6,17 +6,17 @@
   "root_cause_class": "RC4 WP4.3",
   "source_base": "a01956fe2dabc8bbcc35b6a6ed8798aac6e610ca",
   "tested_source_blobs": {
-    ".orchestrator/rewrite/dev_plan.py": "8d13e616a23124d7e7063218a471d98d1b8af765",
-    ".orchestrator/rewrite/test_dev_plan.py": "de0b2e098bd211a7ea487a1e8c61d0d4810401f8"
+    ".orchestrator/rewrite/dev_plan.py": "bc74751ee21c3534444691fdfe08737ebacf1276",
+    ".orchestrator/rewrite/test_dev_plan.py": "167f109aa9142acaa7139d8815d872b92e87e006"
   },
   "verification": {
-    "command": "DEV_PLAN_BOARD_DIR=$HOME/.local/share/development-supervisor/active AI_NAME=Codex timeout 90 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py --tb=short .orchestrator/rewrite/test_task_contract.py .orchestrator/rewrite/test_task_state_store.py scripts/test_ai_status.py::DependencyContractBatchTests .orchestrator/development_bridge/tests/test_dev_bridge_materialize.py",
+    "command": "AI_NAME=Codex DEV_PLAN_BOARD_DIR=\"$adapter\" timeout 90 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py --tb=short .orchestrator/rewrite/test_task_contract.py .orchestrator/rewrite/test_task_state_store.py .orchestrator/rewrite/test_integration_receipt.py .orchestrator/rewrite/test_task_machine.py scripts/test_ai_status.py::DependencyContractBatchTests .orchestrator/development_bridge/tests/test_dev_bridge_materialize.py",
     "exit_code": 0,
-    "passed": 224,
-    "subtests_passed": 93,
+    "passed": 426,
+    "subtests_passed": 115,
     "skipped": 0,
     "board_py_sha256": "9363944fe969e6f543cff34803286a511819066f59cd90593e0714ccc8208710",
-    "isolation": "Temporary Git root, synthetic tasks, isolated V2 journal and dispatch runtime, real ai_status locks, activity outbox, sync and readback. External board.transaction loaded from the shared install with temporary config pointing at this source.",
+    "isolation": "Temporary Git root, synthetic tasks, isolated V2 journal and dispatch runtime, real ai_status locks, activity outbox, sync and readback. External board.transaction and board.commit loaded from unmodified copies with temporary config pointing at this source.",
     "coverage": [
       "Full plan change retains the original brief, acceptance, hosted and open blocker records. Revisions are independent of task names and blocker wording.",
       "Readback from V2 and projection agrees with audit. The assignment composition test advances a single generation.",
@@ -25,9 +25,14 @@
       "Reopened scope uses test-only Ed25519 keys, native signature verification, materialization, readback, persisted admission and the installed board.commit with a synthetic Pantheon Dev task. Original task_spec and dev_bridge remain identical after scope, dependency and brief revisions.",
       "Rejects missing or mismatched provenance, invalid work class, altered obligations, expanded tool grants, cross-project scope and protected paths including repository aliases. The source has no new model dependency.",
       "The shared adapter currently separates role reassignment from plan edits. Combined generation handling was also tested directly within the native transaction.",
-      "Shared board.commit rejects resume without blocker evidence. With matching evidence and a concrete scope correction, it resolves the synthetic blocker in the same generation. The native event contains no lifecycle change."
+      "Shared board.commit rejects resume without blocker evidence. With matching evidence and a concrete scope correction, it resolves the synthetic blocker in the same generation. The native event contains no lifecycle change.",
+      "Reproduced conflicting writer on the preceding source a1b602ecd1be in three isolated cases. The direct hosted dependency case and both signed board.commit variants now pass. The third added file lies below a prior directory grant. The prior row and open external blocker survive readback unchanged.",
+      "Current-generation canonical landed receipt, exact delivery, peer review, frozen manifest, functional evidence and explicit external hosted wait are all required for unordered directory handoff. Both configured peer review modes are covered. Existing hosted prerequisites cannot be removed.",
+      "Rejects stale or conflicting evidence, in-flight review and handoff, active or borrowed workspace, queue, worker, reservation, other writers, wildcard and exact file collisions, and catalog veto including slash aliases. Matching settled allocation metadata passes the native fence.",
+      "Signed board.commit with resume and correct blocker evidence still rejects missing merge receipt or pending peer queue. Journal, head, projection and runtime remain byte-identical, with no log emitted."
     ],
-    "plan_py_sha256": "b1c40a82b7a0f494959cf2a247d5bcd3eddb65bb73c8422c99c7059a83dcb653"
+    "plan_py_sha256": "b1c40a82b7a0f494959cf2a247d5bcd3eddb65bb73c8422c99c7059a83dcb653",
+    "adapter_setup": "Copy board.py and plan.py into a temporary adapter directory as described in the runbook. Both SHA-256 values below match the tested copies."
   },
   "runtime_budget": "On demand only. Zero hosted product writes. One existing buffered audit event per successful plan, at most 1 MiB before envelope, N MiB maximum payload for N daily revisions. Existing V2 outbox and journal retention, default activity rotation at 5 MiB with 1000 lines retained. No new store or cleanup job.",
   "runbook": "docs/operations/supervisor-dev-plan.md",

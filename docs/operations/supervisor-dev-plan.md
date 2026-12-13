@@ -35,6 +35,17 @@ apply_dev_plan(
 
 沿用原生 runtime fence、衝突契約與圖驗證。拒絕在途執行、排隊、有效租約、未結算的復原或啟動保留、循環、新增無序重疊寫入、與在途卡新增重疊，及既有寫入順序的間接喪失。只有 terminal 路徑可證明寫入先後。既有未改動的重疊不會因文字修訂獲得新授權。
 
+## 已合併來源的目錄交接
+
+當新增檔案只落在另一張卡的上層目錄授權內，且兩卡沒有 terminal 先後關係時，同一筆交易可依下列條件確認對方已結束原始碼工作。每張重疊卡都須分別通過。明列相同檔案、萬用字元交集、反向涵蓋或 catalog 否決都不能走這條路。
+
+1. 對方是 `blocked`，有等待對象，`functional=done` 附有非空證據清單，`hosted=external_wait`。拒絕矛盾的終局事實、未結交接、待處理的審查或復原，以及與外部等待矛盾的 blocker。原生外部 blocker 可沒有類別，此時外部等待的依據是 hosted 軌道，不解析文字。
+2. 原生驗證器核對 Pantheon Dev 的 PR、來源分支、head、凍結的 base、合併方式、契約內的證據路徑及 blob。獨立審查須符合已綁定的審查模式。若有 GitHub 審查收據，另驗證其身分與同版決定。操作員接受不能替代獨審。
+3. 同一張卡的 canonical integrator 收據必須是同一倉庫、目標分支、PR 及 head 的 `landed`，並且世代與當前指派完全相符。整合器可辨識的舊世代歷史收據不足以交接。全程只讀交易內資料和鎖定的執行狀態，不連線查詢 GitHub。
+4. 對方保留在 runtime fence 的檢查集合中。拒絕仍有 worker、排隊、在途啟動或活動租約的交接。留存工作區配置僅在通過原生閒置檢查且工作區、任務與已完成的 queue event 一致時可接受。借用工作區或租約狀態不明時拒絕。
+
+這只影響新檔案的寫入衝突判斷。交易不更動對方的範圍、世代、交付、審查或外部等待，不新增相依，也不會讓原有 hosted 或 terminal 相依提前滿足。收到拒絕時保留兩卡，依原生流程處理未結工作或缺證。
+
 ## 已派送的原卡
 
 本機 dev_bridge 在派送時驗證 Ed25519 簽章、實體化任務並回讀，再於狀態根目錄的 `ai-task-archive/tasks/assistant-dev-bridge-admissions` 保存 admission。計畫交易只信任已綁定的 V2 原卡與同一根目錄的耐久派送紀錄。使用原生驗證器比對 dispatch_records、封包識別、原始任務規格及雜湊。V1 admission 不單獨保存 work_class，因此依原始欄位還原簽署內容並比對完整 packet_digest。無法還原、錯綁、缺紀錄或要求額外授權時拒絕。不接觸簽署金鑰，也不重簽或消耗 replay ledger。
@@ -54,10 +65,12 @@ apply_dev_plan(
 ## 隔離驗證與容量
 
 ```sh
-DEV_PLAN_BOARD_DIR="$HOME/.local/share/development-supervisor/active" \
+adapter=$(mktemp -d)
+cp "$HOME/.local/share/development-supervisor/active/"{board,plan}.py "$adapter/"
+AI_NAME=Codex DEV_PLAN_BOARD_DIR="$adapter" timeout 90 \
   .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py
 ```
 
-外部測試從指定位置載入既有 board.py，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。新增的受阻案例以簽署來源卡和現有 owner 的 blocker 為例。未附對應 blocker 的處理證據時，交易失敗且 journal 和活動紀錄不變。補上證據後，共用層處理恢復，原生與共用層分別記錄工程修訂和狀態轉移，世代只增加一次。未指定目錄時略過這三項安裝整合測試。CI、獨審與原生安裝仍須分別確認。
+外部測試從隔離副本載入既有 board.py，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。受阻案例新增三個檔案，第三個檔案落在已合併卡的目錄內。缺少 blocker 處理證據、對方缺合併收據或仍有排隊事件時交易失敗，不留下修訂或恢復紀錄。條件滿足時，共用層處理恢復，原生與共用層分別記錄工程修訂和狀態轉移，世代只增加一次。未指定目錄時略過五項共用層整合測試。CI、獨審與原生安裝仍須分別確認。
 
 無定時執行，無產品主機寫入。開發端每次成功操作新增一筆既有活動事件，事件內容上限 1 MiB，另有既有封裝與 V2 差異紀錄。每日 N 次即 N 筆，內容最多 N MiB，零次為零。沒有新增檔案類型或保留副本。既有活動日誌預設 5 MiB 觸發輪替、保留最近 1000 行，歸檔和 V2 journal 仍由既有保留流程管理，沒有新增自動刪除或總量硬上限。隔離資料由測試暫存目錄管理。

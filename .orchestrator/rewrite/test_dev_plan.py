@@ -323,6 +323,24 @@ def test_directory_handoff_keeps_real_hosted_dependency(sandbox):
     assert saved["artifacts"] == changes["artifacts"]
 
 
+def test_directory_handoff_respects_canonical_review_mode(sandbox):
+    prior = awaiting_hosted()
+    del prior["github_review_bridge"]
+    changes = {"artifacts": ["tests/test_new.py"]}
+    journal = sandbox(row("a"), prior)
+    refused(journal, changes)
+    path = api._live_supervisor_config_path()
+    config = json.loads(path.read_text())
+    config["review_gate"] = {"github_review_bridge_required": False}
+    config["branch_workflow"]["task_pr"] = {"required_status_checks": []}
+    path.write_text(json.dumps(config))
+    with transaction() as (state, events):
+        revise(state, changes)
+        assert len(events) == 1
+    del prior["review_binding"]
+    refused(sandbox(row("a"), prior), changes)
+
+
 @pytest.mark.parametrize("path,value", [
     ("status", "todo"), ("status", "in_progress"), ("status", "review_approved"),
     ("status", "unknown"), ("waiting_for", ""), ("generation", 5),
@@ -333,6 +351,7 @@ def test_directory_handoff_keeps_real_hosted_dependency(sandbox):
     ("delivery_binding", None), ("delivery_binding.base_sha", ""),
     ("delivery_binding.evidence_manifest.blob_sha", ""), ("review_file", "unbound.json"),
     ("delivery_binding.task_generation", 3), ("review_binding.generation", 3),
+    ("delivery_binding.repository", "another/project"), ("review_binding.task_id", "another"),
     ("review_binding", None), ("review_binding.pr", 84), ("review_binding.head_sha", "e" * 40),
     ("review_binding.head_branch", "task/foreign"), ("review_binding.base", "master"),
     ("github_review_bridge", None), ("github_review_bridge.actor", "Codex"),
@@ -378,6 +397,9 @@ def test_directory_handoff_requires_settled_matching_allocation(sandbox):
     changes = {"artifacts": ["tests/test_new.py"]}
     refused(sandbox(row("a"), awaiting_hosted(), runtime=runtime), changes)
     event["intent"]["task_id"] = "prior"
+    lease["active"] = True
+    refused(sandbox(row("a"), awaiting_hosted(), runtime=runtime), changes)
+    del lease["active"]
     sandbox(row("a"), awaiting_hosted(), runtime=runtime)
     with transaction() as (state, events):
         revise(state, changes)

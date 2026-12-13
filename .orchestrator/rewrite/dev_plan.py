@@ -272,6 +272,7 @@ def _validate_hosted_wait(api, state, task):
              and tracks["functional"]["status"] == "done"
              and tracks["hosted"]["status"] == "external_wait",
              f"conflicting writer: {key}")
+    api.ensure_agent(task["waiting_for"])
     evidence = tracks["functional"]["evidence"]
     _require(isinstance(evidence, list) and evidence
              and all(isinstance(ref, str) and ref.strip() for ref in evidence),
@@ -326,6 +327,8 @@ def _validate_landed_source(api, live, task):
     records = (delivery, review, task.get("github_review_bridge", {}), *task["completion_tracks"].values())
     _require(receipt and receipt["task_generation"] == generation
              and api.integration_receipt.integration_receipt_consumes_candidate(task, config=live)
+             and all(record.get("repository", receipt["repository"]) == receipt["repository"]
+                     and record.get("task_id", key) == key for record in (delivery, review))
              and receipt["merge_commit_sha"] not in {delivery["head_sha"], delivery["base_sha"]}
              and task.get("merge_sha", receipt["merge_commit_sha"]) == receipt["merge_commit_sha"]
              and all(type(record[field]) is int and record[field] == generation
@@ -340,7 +343,9 @@ def _validate_handoff_runtime(api, runtime, key):
     for workspace, lease in runtime.get("worker_worktrees", {}).get("leases", {}).items():
         if key not in (workspace, lease.get("workspace_task_id"), lease.get("task_id")):
             continue
-        _require(lease.get("task_id") == lease.get("workspace_task_id") == key,
+        _require(lease.get("task_id") == lease.get("workspace_task_id") == key
+                 and not lease.get("active") and lease.get("released", True) is True
+                 and lease.get("status", "released") == "released",
                  "ambiguous worktree lease")
         event = runtime["queue"]["events"].get(lease.get("last_queue_event_id"))
         _require(event and event["intent"]["task_id"] == key and event.get("task_id", key) == key,
