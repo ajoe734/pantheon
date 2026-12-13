@@ -7,98 +7,115 @@
   "caller": ".orchestrator/supervisor.py run_once after finalize_runtime_cycle and load_postlock_runtime_snapshot",
   "runbook": "docs/operations/supervisor-hosted-blocker-diagnosis.md",
   "authority": [
-    "Healthy promoted command root for ajoe734/pantheon origin/dev, authoritative TaskStore and exact December hold",
+    "Promoted healthy Pantheon Dev runtime containing the independently reviewed P1 merge, authoritative TaskStore, matching original source contract and open wait, current operator milestone and configured assignment",
     "Existing assignment pair selection, canonical nonblocking lock, reloaded predicates, task and status_activity_outbox via write_status",
     "Existing planner, capacity, reserve_dispatch_plan and process_queue, no independent dispatch or approval",
-    "Reviewed diagnosis requires current archive and integration proof, exact evidence blob and fresh reproduction for a single scoped repair"
+    "Reviewed diagnosis requires current archive and integration proof, exact evidence blob and fresh reproduction for a single scoped repair",
+    "No next-text grant. Changed generation requires canonical recovery replacement. Memory stays with its owner and requires its current reviewed merge."
   ],
   "baseline": {
     "dev": "82c035e38171602021251bd99c7b452cda9b28b4",
     "parallel_pr": 8886,
-    "parallel_head": "c7435609701e8a0cd74b99eb79eb447e5521f6a5",
-    "command": "git merge-tree --write-tree 547da564c c7435609701e8a0cd74b99eb79eb447e5521f6a5",
+    "parallel_head": "0b7ebecfdf2e642bf539ce7de0b9fce7c8cdae52",
+    "command": "git merge-tree --write-tree e4797cdaa 0b7ebecfdf2e642bf539ce7de0b9fce7c8cdae52",
     "exit": 0,
-    "tree": "772d2dae9ecef83e98cfd130fbf58e03acc47147",
+    "tree": "0c756e357d4b6b0efe3fcf6bc676d6c81a38f547",
     "limit": "Textual composition only. No edits to launch, recovery, quota, queue or dispatch policy."
   },
   "validation": [
     {
-      "command": "python3 scripts/dev/provision_python_distribution.py",
-      "exit": 0
-    },
-    {
-      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py --tb=short",
-      "exit": 1,
-      "observation": "481 passed. The nested runner made the inherited pantheon-worker-temp path read-only for its fake worker. Retried with an isolated temporary root."
-    },
-    {
-      "command": "TMPDIR=$(mktemp -d /tmp/p1-diagnosis.XXXXXXXX) timeout 300 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py .orchestrator/test_hosted_blocker_diagnosis.py --tb=short",
+      "command": "timeout 50 .venv-pantheon/bin/python3 -m pytest -q -s .orchestrator/test_hosted_blocker_diagnosis.py --tb=short",
       "exit": 0,
-      "passed": 501,
-      "subtests_passed": 217,
-      "seconds": 189.70,
-      "scope": "Full supervisor suite plus the first 19 diagnosis tests before final window and rollback coverage."
+      "passed": 28,
+      "subtests_passed": 14,
+      "seconds": 9.51
     },
     {
-      "command": "timeout 45 .venv-pantheon/bin/python3 -m pytest -q -s .orchestrator/test_hosted_blocker_diagnosis.py --tb=short",
+      "command": "TMPDIR=$(mktemp -d /tmp/p1-diagnosis.XXXXXXXX) timeout 330 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py .orchestrator/test_hosted_blocker_diagnosis.py --tb=short",
       "exit": 0,
-      "passed": 22,
-      "seconds": 4.47,
-      "scope": "Final code after dev rebase. Includes postlock run_once activation, rollback identity fence, reviewed repair, weekend and corrupt manifest."
+      "passed": 510,
+      "subtests_passed": 231,
+      "seconds": 134.29
     }
   ],
   "isolated_replay": {
     "inputs": "Minimal synthetic equivalents of the permitted de-identified aggregate fields. No execution of receipt contents. No live GitHub artifact fetch, task creation, provider or Dev service call.",
-    "real_boundaries": "Artifact ZIP/digest parser, archive proof, V2 journal/projection, assignment, planning, reservation, disk queue reload, process_queue started receipt for both investigation and repair",
-    "doubles": "Clock, hold-text digest, GitHub API, Git ancestry and reviewed blob transport, synthetic review and integration archives, workspace, worker start and dispatch status sync. Worker start returns offline-run. IDs are test receipts.",
+    "real_boundaries": "run_once postlock hook and safe phase, ZIP/digest validation, archived policy/upstream and review proof, V2 journal/projection, assignment, build_dispatch_plan, reserve_dispatch_plan, disk queue reload and process_queue started receipts for investigation and repair",
+    "doubles": "Synthetic minimized contracts and open blockers bound by scope_digest, archived approvals and merges, clock, GitHub API, Git ancestry and reviewed blob transport, unrelated supervisor phases, workspace, worker start and dispatch status sync. Worker start returns offline-run. IDs are test receipts.",
     "cases": [
       {
         "case": "Agora G6",
-        "diagnosis": "evt-20261213T145955Z-c65a9968",
-        "repair": "evt-20261213T145955Z-aefb8a86",
-        "wake": "Static expected identity absent after upstream merge",
+        "diagnosis": "evt-20261213T151242Z-ef1bbc35",
+        "repair": "evt-20261213T151242Z-ffa07f83",
+        "wake": "Same-generation milestone adds evidence after tracking original DEV owner. Missing static identity in verified workflow.",
         "recheck": "Matching pair and 13 areas observed, official program gate retained",
-        "elapsed_ms": 24.67,
-        "canonical_lock_ms": 17.56,
-        "task_bytes": 3226,
-        "journal_delta_bytes": 4528
+        "elapsed_ms": 35.49,
+        "canonical_lock_ms": 23.89,
+        "task_bytes": 3274,
+        "journal_delta_bytes": 4574
       },
       {
         "case": "KBar G6",
-        "diagnosis": "evt-20261213T145956Z-dfaf7b6a",
-        "repair": "evt-20261213T145956Z-01e4be99",
+        "diagnosis": "evt-20261213T151244Z-f84ae0c6",
+        "repair": "evt-20261213T151244Z-0be7b6dd",
         "wake": "Eligible weekday preflight execution failure",
         "recheck": "Current-session refresh observed, publication transition and reconciliation still required",
-        "elapsed_ms": 21.24,
-        "canonical_lock_ms": 17.08,
-        "task_bytes": 3142,
-        "journal_delta_bytes": 4372
+        "elapsed_ms": 37.83,
+        "canonical_lock_ms": 26.64,
+        "task_bytes": 3190,
+        "journal_delta_bytes": 4418
       },
       {
         "case": "Member G12",
-        "diagnosis": "evt-20261213T145957Z-261c73fa",
-        "repair": "evt-20261213T145957Z-773fd91a",
-        "wake": "Refill packaging defect on pinned served revision while AC9 remains skipped 77",
+        "diagnosis": "evt-20261213T151244Z-49fcc1ba",
+        "repair": "evt-20261213T151244Z-3c0325c1",
+        "wake": "Known missing served dependency with advisory workflow success, failed refill verdict and AC9 skip 77",
         "recheck": "Nonempty AC9 exit 0 observed, original gate retained",
-        "elapsed_ms": 29.94,
-        "canonical_lock_ms": 24.87,
-        "task_bytes": 3190,
-        "journal_delta_bytes": 4485
+        "elapsed_ms": 34.25,
+        "canonical_lock_ms": 24.17,
+        "task_bytes": 5337,
+        "journal_delta_bytes": 6629
+      },
+      {
+        "case": "Member G12 unseen dependency",
+        "wake": "New ModuleNotFoundError on pinned refill exit 1. Diagnostic and identifier hashes only. Different error refused before allowing reviewed reproduction.",
+        "recheck": "Nonempty AC9 exit 0 observed, original gate retained",
+        "diagnosis": "evt-20261213T151245Z-ff8f509e",
+        "repair": "evt-20261213T151245Z-24c24d62",
+        "elapsed_ms": 35.22,
+        "canonical_lock_ms": 22.54,
+        "task_bytes": 5343,
+        "journal_delta_bytes": 6635
+      },
+      {
+        "case": "Telemetry G2",
+        "wake": "Updated milestone after DEV-TAIL. New official comparison exits 2 with lagging checkpoint.",
+        "recheck": "Fresh official comparison exits 0. AC10 remains with the collector.",
+        "diagnosis": "evt-20261213T151247Z-af9b2acb",
+        "repair": "evt-20261213T151248Z-d329dfa0",
+        "elapsed_ms": 32.59,
+        "canonical_lock_ms": 21.77,
+        "task_bytes": 3332,
+        "journal_delta_bytes": 4623
       }
     ],
     "negatives": [
       "No cases, no provider health, zero capacity, occupancy saturation, safe promotion fence, weekend",
       "Wrong generation, changed decision, stale evidence, foreign branch, digest corruption, mismatched probe and served revision",
       "Duplicate JSON field, subprocess timeout and cap, empty books, 77, official coverage exit 2, missing memory revision, daily denominator",
-      "Active upstream, wrong review family, broken archive, wrong frozen blob, late hold, concurrent materialization, lost acknowledgement and restart"
+      "Active upstream, wrong review family, broken archive, wrong frozen blob, late hold, concurrent materialization, lost acknowledgement and restart",
+      "Missing or changed blocker, later unbound note, explicit pause, pending handoff, unknown role, missing evidence, unauthorized milestone, altered resources or work class, broken P1 archive",
+      "Recovery receipt with wrong replacement refused before correct G13 ownership delivered one G12-slot investigation",
+      "Memory G9 receipt rejected on G11. Missing SHA rejected separately. Fresh versioned post-merge observations rechecked in place.",
+      "Empty, oversized, uncorroborated or access-bound refill failure rejected. Unseen text cannot introduce instructions. Different diagnostics cannot reuse a reviewed disposition."
     ]
   },
   "budget": {
     "scale": "Six source generations. At most four investigation and four repair rows ever. No recurring writer, timer, new credentials or sidecar.",
     "cadence": "One source per existing cycle. Unchanged cooldown at least 900s. Changed canonical timestamp or lifecycle after 60s. No external read in empty windows.",
-    "unchanged_1000_calls_ms": 28.092,
+    "unchanged_1000_calls_ms": 42.669,
     "bounds": "At most three GETs, 6 s combined subprocess budget, 512 KiB metadata/member, 2 MiB zip, 64 KiB local file, 32 KiB reviewed blob. No hosted table scans.",
-    "daily_growth": "Zero new task rows on unchanged evidence. At most eight new rows and eight creation events total, even in a single day. Measured diagnosis journal delta 4372-4528 bytes per fixture, excluding ordinary worker lifecycle.",
+    "daily_growth": "Zero new task rows on unchanged evidence. At most eight new rows and eight creation events total, even in a single day. Measured diagnosis journal delta 4418-6635 bytes per fixture, excluding ordinary worker lifecycle.",
     "cleanup": "Existing task archive, audit retention, log rotation and queue terminal history pruning (default 200). Six in-memory signatures disappear on restart. No downloads staged.",
     "measurement_limit": "Offline timings on small TaskStore fixtures. Live network, hosted-scale lock duration and acceptance unmeasured."
   },
@@ -110,6 +127,19 @@
   },
   "residual_findings": [
     "RC4 WP4.3 live promotion and natural queue, worker and recheck proof remain pending with the coordinator. No hosted acceptance claimed.",
-    "Memory's supplied bridge receipt lacks a revision. Daily reconciliation has no decided symbol-days. Telemetry needs a fresh official comparison after its existing repair. Upstream and operator holds remain authoritative."
-  ]
+    "Memory's supplied bridge receipt lacks a revision. Daily reconciliation has no decided symbol-days. Telemetry needs a fresh official comparison after its existing repair. Upstream and operator holds remain authoritative.",
+    "RC4 WP4.3 applies the source authorization at materialization. Already-created children retain their own governed dispatch lifecycle and must be held explicitly if a later decision covers them."
+  ],
+  "rework": {
+    "returned_head": "cfd3d75421319d24fc6ead9f8c05447f3d90ea49",
+    "tested_source": "e4797cdaa17a9471114d57b23e8d4270d312e5d5",
+    "observations": [
+      "supervisor-check-740bfd2e01.json",
+      "supervisor-regression-d2f089ae24.json",
+      "supervisor-route-9b4160c528.json"
+    ],
+    "read_only_snapshot": "Called only selection on the six projected canonical rows. All six matched their declared scope. The 14:46 UTC updates to Agora G6 and Telemetry G2 reached existing DEV and DEV-TAIL ownership respectively. Member tracked DEV-STATE-PROBE-SERVED-IMPORTS. Memory, KBar and Daily awaited the P1 task itself. No hosted reads or dispatch from this snapshot.",
+    "owner": "Codex",
+    "independent_review": "Antigravity pending on the replacement head"
+  }
 }

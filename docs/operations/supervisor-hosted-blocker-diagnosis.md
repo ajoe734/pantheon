@@ -12,22 +12,43 @@ root on `origin/dev`, authoritative mode, dispatch enabled, global capacity
 configured and no watchdog safe mode. No new timer, credentials, service,
 queue, recoverer or worker launch path is involved.
 
-The allowlist binds the six IDs in `CASES` to the observed generation, roles
-and Human/Ops hosted milestone. For dispatch the SHA-256 of the exact original
-canonical `next` text and original waiting actor must match. A new decision
-cannot be inferred from a similar message. A changed local evidence milestone
-can inform observation only. Never restore an old decision to pass this check.
-An active upstream, related owner, in-flight diagnosis or repair, ambiguous
-archive, missing permission or changed generation stops materialization.
-The original task stays held. No code here can approve, reopen, change a hosted
-milestone or declare acceptance.
+The supervisor checks the canonical terminal fact and receipt-bound archive
+of this P1 task. It requires independent approval, a matching Dev merge and
+proof that the promoted runtime contains that merge. Until the policy owner
+closes the merged task, the hook waits. The policy grants only six source IDs
+in Pantheon Dev. No milestone text grants permission.
+
+For each blocked source except Memory, `scope_digest` binds the original open
+blocker record, including creator, creation time, waiting actor and decision,
+to the declared source contract. That contract covers the brief, acceptance,
+artifacts, dependencies, operator reference, resources, authorization, bridge
+and contract revision. A new or additional blocker, changed authority, pending
+handoff, changed waiting actor, paused source or unresolved review decision
+stops work. The fingerprint excludes current progress, hosted evidence, timestamps
+of progress and current roles. A Human/Ops `external_wait` milestone can replace
+the evidence list and progress message. A separate later note without a
+corresponding milestone or reassignment leaves dispatch on hold. Preserve
+decisions in the canonical blocker and wait fields. A free-text note cannot
+release a hold.
+
+Check both current roles against the configured roster. An increased generation
+requires a canonical recovery receipt matching the replacement pair and
+generation. The original generation anchors the unique child IDs, while the
+investigation and reviewed disposition bind the current generation. A changed
+generation cannot reuse an earlier diagnosis to authorize a repair. A missing
+or expired reassignment record requires coordinator reconciliation.
+
+The original task stays held. The hook cannot approve, reopen, change a hosted
+milestone or declare acceptance. A new hold on work already materialized must
+also be recorded on the child through normal governed maintenance. The regular
+dispatcher owns its admission and worker lifecycle.
 
 | December 13 case | Recheck and boundary |
 | --- | --- |
 | KBar G6 | On weekdays after 15:50 Taipei check the latest existing Dev refresh run for the actual connector and dataset. The specific preflight execution failure can start offline checkout diagnosis. Skips, missing lease, quota and auth remain waits. A completed refresh still needs the observed publication transition, source hashes, session and reconciliation. No refresh is invoked. |
 | Daily reconcile G2 | Read the same workflow outcome. Require real session and request counts before looking for the original ten distinct exchange days, official bars, quarantine and a measured symbol-day denominator. The workflow alone cannot prove the 90% criterion. |
-| Memory G11 | The original owner is already working. Check only canonical memory-log and memory-attribution receipts. Require stable observations and a versioned bridge. The supplied log has no bridge SHA. AC2 and AC5 need natural observations and retry deduplication after deployment. Never spawn another owner. |
-| Member G12 | Track DEV-STATE-PROBE-SERVED-IMPORTS-20261213 through independent merge and served ancestry. Check the pinned state verdict against checkout and served pair. A recurring missing hypothesis_card import is diagnosable independently of AC9. Exit 77 still waits for active members, official bars and settlement. Empty books cannot pass. |
+| Memory G11 | Track the incumbent in place. Require its current-generation independent approval and Dev merge. A new Human/Ops wait requires a subsequent operator milestone. Check canonical memory-log and memory-attribution receipts after that merge and verify served ancestry. Require stable observations and a versioned bridge. The supplied log has no bridge SHA. AC2 and AC5 need natural observations and retry deduplication after deployment. Never spawn another owner. |
+| Member G12 | Track DEV-STATE-PROBE-SERVED-IMPORTS-20261213 through independent merge and served ancestry. Check the pinned state verdict against checkout and served pair. A failed refill probe with exit 1 and a corroborating failed verdict can trigger read-only investigation even for a new diagnostic. The advisory workflow itself may exit successfully. Exit 77 still waits for active members, official bars and settlement. Empty books cannot pass. |
 | Telemetry G2 | Track the DEV-TAIL task (#8892). Require a fresh canonical telemetry-official receipt, stable healthy service, exact CLI blob digest and merged CLI ancestry. Exit 2 with a lagging checkpoint remains a failed comparison. The diagnostic snapshot cannot replace the official full walk. AC10 remains with its collector. |
 | Agora G6 | Track the DEV task (#8891) through independent merge into the workflow checkout. Inspect the existing v2.3 artifact. Missing static expectations with stable served FE/BFF can be investigated. Never derive expectations from observed values. The program still requires identity, D1, 13 areas and successful official verification. No hosted journey is launched. |
 
@@ -42,6 +63,8 @@ Local inputs must be owner-controlled regular files under the fixed
 `~/pantheon-acceptance-evidence/six-hosted-20261213` directory named in the
 operator milestone. The ten-hex suffix checks integrity against that canonical
 reference. It conveys no authority on its own. Receipts expire after 24 hours.
+The original wait and applicable merge times bound freshness. Recording fresh
+evidence can postdate the observation, including a completed workflow.
 Unresolvable ancestry in the configured worktree source defers action until a
 normal refresh. An expectation or verifier fix must reach its checkout. A
 served-source fix must reach the served revision as well.
@@ -60,9 +83,22 @@ served-source fix must reach the served revision as well.
    file, minimal fix, negative test, disposition and receipt binding. The
    evidence-only restriction is a task artifact and review contract. Ordinary
    worker isolation and permissions are unchanged.
+   For Member, compare the failed row in both verdict lists. Require a nonempty
+   diagnostic within the producer's 2,000-character limit. Access, quota and
+   operational failures require operator review. The child gets the run,
+   attempt, artifact ID, member SHA-256 and a fixed probe summary. Read only
+   that GitHub Actions artifact with existing access. Verify the member digest
+   before interpreting the receipt as data. The summary hashes the diagnostic
+   after replacing the ephemeral served tree prefix with `tree/`. Where
+   available, a second hash identifies a relative path or dotted module to
+   compare against the pinned Git tree. No error text selects files or becomes
+   worker instructions. Investigate offline and return `hold` for an uncertain
+   diagnosis or any scope change.
 4. A repair requires the archived independent merge, the exact frozen evidence
    blob authorizing the one allowlisted file, plus a fresh reproduction after
-   merge. The unique `DEV-FIX-<source>-G<n>` depends on that diagnosis and
+   merge. For Member the reviewed JSON must also repeat the exact `diagnostic`
+   field and a fresh failure must reproduce that signature. A different error
+   cannot borrow the approval. The unique `DEV-FIX-<source>-G<n>` depends on that diagnosis and
    requires its own review. Other scopes or an original-card reopen go to
    the existing authorized coordinator. No Human/Ops identity is used.
 5. Check the next applicable receipt after merge. A persistent defect after
