@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-DEV-PLAN-AUTHORITY-P1-20261213",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "root_cause_class": "RC4 WP4.3",
+  "source_base": "e180af574962ebb4a7f8be6f80840a3a1d1f91ab",
+  "tested_source_blobs": {
+    ".orchestrator/rewrite/dev_plan.py": "78c67dc5bddab6ff1a2b2d4ace9ebdd9b6c84295",
+    ".orchestrator/rewrite/test_dev_plan.py": "f90501c338f846493895b8f1ea3f4f15881b54a8"
+  },
+  "verification": {
+    "command": "DEV_PLAN_BOARD_DIR=$HOME/.local/share/development-supervisor/active AI_NAME=Codex timeout 90 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py --tb=short .orchestrator/rewrite/test_task_contract.py .orchestrator/rewrite/test_task_state_store.py scripts/test_ai_status.py::DependencyContractBatchTests",
+    "exit_code": 0,
+    "passed": 182,
+    "subtests_passed": 93,
+    "skipped": 0,
+    "board_py_sha256": "75714ff64b231a08ddc53247784ef23fe442d0734f811cc7ebcfa18ecd3ac20e",
+    "isolation": "Temporary Git root, synthetic tasks, isolated V2 journal and dispatch runtime, real ai_status locks, activity outbox, sync and readback. External board.transaction loaded from the shared install with temporary config pointing at this source.",
+    "coverage": [
+      "Full plan change retains the original brief, acceptance, hosted and open blocker records. Revisions are independent of task names and blocker wording.",
+      "Readback from V2 and projection agrees with audit. The assignment composition test advances a single generation.",
+      "Denials compare in-memory state, buffered events, journal, head, projection and activity bytes. Outer abort and stale replay are covered.",
+      "Actor, worker, live config, lock, CAS, catalog, review, lease, graph, active writer and transitive ordering guards."
+    ]
+  },
+  "runtime_budget": "On demand only. Zero hosted product writes. One existing buffered audit event per successful plan, at most 1 MiB before envelope, N MiB maximum payload for N daily revisions. Existing V2 outbox and journal retention, default activity rotation at 5 MiB with 1000 lines retained. No new store or cleanup job.",
+  "runbook": "docs/operations/supervisor-dev-plan.md",
+  "delivery_boundary": "Independent review, CI, shared coordinator wiring and governed installation remain separate. No live plan changes or deployment.",
+  "residual_findings": []
+}
