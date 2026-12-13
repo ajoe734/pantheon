@@ -6,6 +6,7 @@ import json
 import sys
 import types
 import urllib.error
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -361,8 +362,8 @@ def test_card_uses_shared_owner_read_for_exact_sessions_and_configured_root(tmp_
     # A process default must never override the card wiring's explicit source root.
     monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(tmp_path / 'wrong-store'))
     calls = []
-    def attest(root, sessions):
-        calls.append((root, list(sessions)))
+    def attest(root, sessions, *, symbols=None):
+        calls.append((root, list(sessions), symbols))
         return _owner_window(sessions, flag=flag)
     monkeypatch.setattr(consumer, 'attest_daily_bars_window', attest)
     resolve = build_dataset_resolver(env, now=lambda: NOW)
@@ -371,9 +372,32 @@ def test_card_uses_shared_owner_read_for_exact_sessions_and_configured_root(tmp_
                      'binding': 'governed_reference',
                      'source_dataset_refs': [f"daily_bars:{plain['snapshot_id']}"]})
     market = bound['candidate_pool_market']
-    assert calls == [(Path(env['GOVERNED_MARKET_STORE_ROOT']), market['trading_sessions'])]
+    # Only this dataset's symbols: an unprojected call materialises every non-traded code of the whole market.
+    assert calls == [(Path(env['GOVERNED_MARKET_STORE_ROOT']), market['trading_sessions'], sorted(market['symbols']))]
     assert market['includes_delisted'] is market['includes_suspended'] is flag
     assert market['survivorship_attestation'] == _owner_window(calls[0][1], flag=flag)
+
+
+def test_gate_resolver_reads_non_traded_status_only_for_its_dataset_symbols(tmp_path, monkeypatch):
+    """RC3-ALPHA-REPLICATION-TICK-MEMORY-20261212: the card gate's own read, the one every readiness check and
+    evaluation makes, never asks the source owner for the whole market's non-traded codes."""
+    from services.research import governed_market_dataset as gmd
+    from services.research import template_demand_search as consumer
+    from services.research.tests.test_template_demand_search import _owner_window, _settled_market
+
+    days = _settled_market(tmp_path / 'market_data_store', '2026-12-09')
+    calls = []
+
+    def attest(root, sessions, *, symbols=None):
+        calls.append(symbols)
+        return _owner_window(list(sessions), flag=True)
+
+    monkeypatch.setattr(consumer, 'attest_daily_bars_window', attest)
+    as_of = datetime.fromisoformat(days[-1] + 'T06:00:00+00:00') + timedelta(days=1)
+    resolved = wiring.build_gate_dataset_resolver(_env(tmp_path), now=lambda: as_of)(
+        {'dataset_id': wiring.GOVERNED_MARKET_DATASET_ID, 'scope': wiring.WHOLE_MARKET_SCOPE})
+    symbols = sorted(resolved['candidate_pool_market']['symbols'])
+    assert symbols and calls == [symbols]
 
 
 def test_pinned_binding_reapplies_pinned_action_version_and_legacy_binding_uses_snapshot_cutoff(tmp_path):
