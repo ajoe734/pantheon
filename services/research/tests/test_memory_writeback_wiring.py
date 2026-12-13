@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from services.capital import main as capital
 from services.memory import main as memory
+from services.memory.learn_feedback_writeback import plan_attribution_reconciliation
 from services.governance import main as governance
 from services.memory.test_main import JWT_SECRET, _make_jwt, _persona_auth_payload
 from services.persona import learning_feedback_bridge as bridge_mod
@@ -569,7 +570,9 @@ def test_replay_cannot_rebind_tenant_or_persona(runtime):
     other_tenant = {"Authorization": f"Bearer {_make_jwt(tenant_id='tenant-beta', roles=['persona-svc'])}"}
     assert mc.post(path, json=payload, headers=other_tenant).status_code == 403
     payload["sponsor_persona_id"] = "persona-other"
-    assert mc.post(path, json=payload, headers=headers).status_code == 422
+    refused = mc.post(path, json=payload, headers=headers)
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "learn_feedback_attribution_conflict"
     assert len(memory._store().list()) == len(memory._persona_store().list()) == 1
 
 
@@ -622,3 +625,170 @@ def test_gate_completion_entry_queues_attributed_finding_and_delivers(runtime, p
     assert MemoryWritebackWorker().drain()["total_processed"] == 0
     assert len(memory._store().list()) == len(memory._persona_store().list()) == 1
     assert memory._persona_store().list()[0].persona_id == "persona-pool-owner"
+
+
+def _historical_conflict(mc, source):
+    """Receipts attributed to the old pcb-stripped ID; Capital names the real owner."""
+    source["seed_binding"]("pcb-persona-paper-legacy", persona_id="persona-owner", capital_pool_id="pool-alpha")
+    source["postmortems"] = [{
+        "postmortem_id": "pm-legacy", "status": "published", "tenant_id": "tenant-alpha",
+        "capital_pool_id": "pool-alpha", "persona_capital_binding_id": "pcb-persona-paper-legacy",
+        "root_cause": "Observed drift",
+    }]
+    source["decisions"] = [{
+        "decision_id": "evo-legacy", "decision_state": "executed", "tenant_id": "tenant-alpha",
+        "persona_capital_binding_id": "pcb-persona-paper-legacy", "capital_pool_id": "pool-alpha",
+        "execution_result": {"status": "succeeded", "outcome_summary": "Paper mutation verified"},
+    }]
+    for event, authority, event_id in (
+        ("postmortem_published", "incident-svc", "pm-legacy"),
+        ("evolution_decision_approved", "evolution-svc", "evo-legacy"),
+    ):
+        response = mc.post("/api/memory/writebacks/learn-feedback", headers={
+            "Authorization": f"Bearer {_make_jwt(roles=['memory-writer'])}",
+        }, json={
+            "source_event_type": event, "source_event_id": event_id, "write_authority": authority,
+            "sponsor_persona_id": "persona-paper-legacy", "contributing_persona_ids": ["persona-paper-legacy"],
+            "tenant_id": "tenant-alpha", "summary": "Legacy receipt", "evidence_refs": ["event:legacy"],
+        })
+        assert response.status_code == 201, response.text
+
+
+def _store_bytes():
+    return memory._persona_store_path().read_bytes(), memory._store_path().read_bytes()
+
+
+def _tick(held):
+    return run_learning_feedback_bridge(
+        evolution_api_url="http://evolution:8093", postmortems_api_url="http://postmortems:8091",
+        capital_api_url="http://capital:8092", memory_api_url="http://memory:8086",
+        skip_openclaw_sync=True, held_conflicts=held,
+    )
+
+
+def _memory_posts(requests):
+    return [r for r in requests if r.full_url.startswith("http://memory:8086")]
+
+
+def test_historical_attribution_conflict_is_held_not_reposted(runtime, monkeypatch):
+    mc, _, requests, source = runtime
+    _historical_conflict(mc, source)
+    before = _store_bytes()
+    clock = [1000.0]
+    monkeypatch.setattr(bridge_mod.time, "monotonic", lambda: clock[0])
+    held = {}
+
+    for _ in range(3):
+        report = _tick(held)
+        assert {p["source_event_id"] for p in report["pending_conflicts"]} == {"pm-legacy", "evo-legacy"}
+        assert all("separately authorized" in p["reason"] for p in report["pending_conflicts"])
+        assert len(report["errors"]) == 2
+        assert report["processed_postmortems"] == report["processed_decisions"] == 0
+        assert report["written_postmortems"] == report["written_decisions"] == []
+    assert len(_memory_posts(requests)) == 2
+    assert _store_bytes() == before
+
+    # Changed source evidence earns exactly one new attempt.
+    source["postmortems"][0]["root_cause"] = "Observed drift, revised"
+    _tick(held)
+    _tick(held)
+    assert len(_memory_posts(requests)) == 3
+
+    # An unchanged conflict is rechecked only after the bounded interval.
+    clock[0] += bridge_mod.CONFLICT_RECHECK_SECONDS
+    _tick(held)
+    _tick(held)
+    assert len(_memory_posts(requests)) == 5
+    assert _store_bytes() == before
+
+    # Model a separately authorized repair in the test store: the next recheck delivers once.
+    memory._persona_store_path().unlink()
+    memory._store_path().unlink()
+    clock[0] += bridge_mod.CONFLICT_RECHECK_SECONDS
+    repaired = _tick(held)
+    assert repaired["written_postmortems"] == ["pm-legacy"]
+    assert repaired["written_decisions"] == ["evo-legacy"]
+    assert repaired["pending_conflicts"] == [] and held == {}
+    assert {e.persona_id for e in memory._persona_store().list()} == {"persona-owner"}
+    after = _store_bytes()
+    assert _tick(held)["errors"] == []
+    assert _store_bytes() == after
+
+
+def test_held_conflict_is_forgotten_only_when_source_drops_it(runtime):
+    mc, _, _, source = runtime
+    _historical_conflict(mc, source)
+    held = {}
+    _tick(held)
+    assert len(held) == 2
+    source["postmortems"] = None  # unreadable listing is not proof the record is gone
+    assert any("Postmortem source unavailable" in e for e in _tick(held)["errors"])
+    assert len(held) == 2
+    source["postmortems"] = []
+    _tick(held)
+    assert [key[2] for key in held] == ["evo-legacy"]
+
+
+def test_daemon_keeps_conflict_hold_across_ticks(runtime, monkeypatch):
+    mc, _, requests, source = runtime
+    _historical_conflict(mc, source)
+    for name, url in (("EVOLUTION_API_URL", "http://evolution:8093"),
+                      ("POSTMORTEMS_API_URL", "http://postmortems:8091"),
+                      ("MEMORY_API_URL", "http://memory:8086")):
+        monkeypatch.setenv(name, url)
+    monkeypatch.setattr("sys.argv", ["bridge", "--poll", "30", "--skip-openclaw-sync"])
+    sleeps = []
+
+    class Stop(BaseException):
+        pass
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            raise Stop
+
+    monkeypatch.setattr(bridge_mod.time, "sleep", sleep)
+    with pytest.raises(Stop):
+        bridge_mod.main()
+    assert sleeps == [30, 30, 30]
+    assert len(_memory_posts(requests)) == 2
+
+
+@pytest.mark.parametrize("surviving_half", ["persona", "institutional"])
+def test_partial_legacy_pair_still_refuses_reassignment(runtime, surviving_half):
+    mc, _, _, source = runtime
+    _historical_conflict(mc, source)
+    (memory._store_path() if surviving_half == "persona" else memory._persona_store_path()).unlink()
+    report = _tick({})
+    assert len(report["pending_conflicts"]) == 2
+    persona_ids = {e.persona_id for e in memory._persona_store().list()}
+    persona_ids |= {p for e in memory._store().list() for p in e.contributing_persona_ids}
+    assert persona_ids == {"persona-paper-legacy"}
+
+
+def test_attribution_reconciliation_plan_is_read_only(runtime):
+    mc, _, _, source = runtime
+    _historical_conflict(mc, source)
+    before = _store_bytes()
+    payload = {
+        "source_event_type": "postmortem_published", "source_event_id": "pm-legacy",
+        "write_authority": "incident-svc", "sponsor_persona_id": "persona-owner",
+        "contributing_persona_ids": ["persona-owner"], "tenant_id": "tenant-alpha",
+        "summary": "Published postmortem: Observed drift", "evidence_refs": ["event:pm-legacy"],
+    }
+
+    def plan(**changes):
+        return plan_attribution_reconciliation(
+            {**payload, **changes},
+            persona_store=memory._persona_store(), institutional_store=memory._store(),
+        )
+
+    result = plan()
+    assert result["dry_run"] and result["repair_candidate"] and result["blockers"] == []
+    assert {r["store"] for r in result["receipts"]} == {"persona", "institutional"}
+    assert all(r["persona_ids"] == ["persona-paper-legacy"] and len(r["sha256"]) == 64 for r in result["receipts"])
+    assert not plan(tenant_id="tenant-beta")["repair_candidate"]
+    assert not plan(source_event_id="pm-absent")["repair_candidate"]
+    matching = plan(sponsor_persona_id="persona-paper-legacy", contributing_persona_ids=["persona-paper-legacy"])
+    assert not matching["attribution_conflict"] and not matching["repair_candidate"]
+    assert _store_bytes() == before

@@ -1,11 +1,13 @@
 """Learning feedback bridge between executed evolution decisions / postmortems and persona memory."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -159,6 +161,74 @@ if not log.handlers:
     log.setLevel(logging.INFO)
 
 
+# A known attribution conflict is re-sent only when its payload changes, or after
+# this interval so that a separately authorized receipt repair is noticed.
+CONFLICT_RECHECK_SECONDS = 3600.0
+
+# (tenant_id, source_event_type, source_event_id) -> (payload digest, held at)
+HeldConflicts = Dict[tuple[str, str, str], tuple[str, float]]
+
+
+def _deliver_writeback(
+    payload: Mapping[str, Any],
+    *,
+    memory_api_url: str,
+    persona_store: Optional[Any],
+    institutional_store: Optional[Any],
+    held_conflicts: HeldConflicts,
+    report: Dict[str, Any],
+) -> Optional[bool]:
+    """Return ``created``, or None while an attribution conflict is pending."""
+    key = (str(payload["tenant_id"] or ""), payload["source_event_type"], payload["source_event_id"])
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    reason = (
+        f"{key[1]} {key[2]} pending: stored receipts attribute it to a different persona; "
+        "needs a separately authorized reconciliation"
+    )
+    pending = {"source_event_type": key[1], "source_event_id": key[2], "tenant_id": key[0], "reason": reason}
+    held = held_conflicts.get(key)
+    if held and held[0] == digest and time.monotonic() - held[1] < CONFLICT_RECHECK_SECONDS:
+        report["pending_conflicts"].append(pending)
+        report["errors"].append(reason)
+        return None
+
+    from services.memory.learn_feedback_writeback import (
+        ATTRIBUTION_CONFLICT_CODE,
+        LearnFeedbackAttributionConflictError,
+        write_learn_feedback,
+    )
+    try:
+        if persona_store and institutional_store:
+            result = write_learn_feedback(
+                payload, persona_store=persona_store, institutional_store=institutional_store
+            )
+        else:
+            req = urllib.request.Request(
+                f"{memory_api_url}/api/memory/writebacks/learn-feedback",
+                data=json.dumps(payload).encode("utf-8"),
+                headers=_memory_headers(),
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    result = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if exc.code != 409:
+                    raise
+                detail = json.loads(exc.read().decode("utf-8")).get("detail")
+                if not isinstance(detail, dict) or detail.get("error") != ATTRIBUTION_CONFLICT_CODE:
+                    raise
+                raise LearnFeedbackAttributionConflictError(detail.get("message")) from exc
+    except LearnFeedbackAttributionConflictError:
+        held_conflicts[key] = (digest, time.monotonic())
+        report["pending_conflicts"].append(pending)
+        report["errors"].append(reason)
+        log.warning("%s", reason)
+        return None
+    held_conflicts.pop(key, None)
+    return bool(result.get("created", False))
+
+
 def load_local_decisions(storage_path: Path) -> List[Dict[str, Any]]:
     """Load decisions from a local EvolutionDecisionStore JSON file."""
     if not storage_path.exists():
@@ -204,6 +274,7 @@ def run_learning_feedback_bridge(
     persona_store: Optional[Any] = None,
     institutional_store: Optional[Any] = None,
     skip_openclaw_sync: bool = False,
+    held_conflicts: Optional[HeldConflicts] = None,
 ) -> Dict[str, Any]:
     """Poll executed decisions and published postmortems, post them to memory writeback,
 
@@ -221,6 +292,7 @@ def run_learning_feedback_bridge(
         or "http://localhost:8092"
     ).strip().rstrip("/")
     binding_cache: Dict[tuple[str, str], Mapping[str, Any]] = {}
+    held_conflicts = {} if held_conflicts is None else held_conflicts
 
     evo_dir = os.getenv("EVOLUTION_DATA_DIR", "/tmp/pantheon/evolution")
     inc_dir = os.getenv("INCIDENT_DATA_DIR", "/tmp/pantheon/incident")
@@ -234,8 +306,11 @@ def run_learning_feedback_bridge(
         "processed_postmortems": 0,
         "written_decisions": [],
         "written_postmortems": [],
+        "pending_conflicts": [],
         "errors": [],
     }
+
+    sources_complete = True
 
     # 2. Fetch/Load Executed Decisions
     decisions: List[Dict[str, Any]] = []
@@ -254,6 +329,7 @@ def run_learning_feedback_bridge(
             decisions = data.get("proposals") if isinstance(data, dict) else data
         log.info("Fetched %d decisions from evolution API %s", len(decisions), evo_url)
     except Exception as exc:
+        sources_complete = False
         report["errors"].append(f"Evolution source unavailable: {exc}")
         log.warning("Could not fetch decisions from evolution API: %s. Falling back to local file %s", exc, dec_path)
         decisions = load_local_decisions(dec_path) if decisions_store_path is not None else []
@@ -291,6 +367,7 @@ def run_learning_feedback_bridge(
             postmortems = json.loads(resp.read().decode("utf-8"))
         log.info("Fetched %d published postmortems from postmortem API %s", len(postmortems), pm_url)
     except Exception as exc:
+        sources_complete = False
         report["errors"].append(f"Postmortem source unavailable: {exc}")
         log.warning("Could not fetch postmortems from postmortem API: %s. Falling back to local file %s", exc, inc_path)
         pm_all = load_local_postmortems(inc_path) if incidents_store_path is not None else []
@@ -351,29 +428,17 @@ def run_learning_feedback_bridge(
             "tags": ["evolution", "executed_decision", d.get("action_type", "")],
         }
 
-        # Write to memory (either via HTTP or local writeback function)
         try:
-            if persona_store and institutional_store:
-                from services.memory.learn_feedback_writeback import write_learn_feedback
-                res = write_learn_feedback(
-                    payload,
-                    persona_store=persona_store,
-                    institutional_store=institutional_store,
-                )
-                created = res.get("created", False)
-            else:
-                req_url = f"{mem_url}/api/memory/writebacks/learn-feedback"
-                req_body = json.dumps(payload).encode("utf-8")
-                req = urllib.request.Request(
-                    req_url,
-                    data=req_body,
-                    headers=_memory_headers(),
-                    method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    res = json.loads(resp.read().decode("utf-8"))
-                    created = res.get("created", False)
-            
+            created = _deliver_writeback(
+                payload,
+                memory_api_url=mem_url,
+                persona_store=persona_store,
+                institutional_store=institutional_store,
+                held_conflicts=held_conflicts,
+                report=report,
+            )
+            if created is None:
+                continue
             report["processed_decisions"] += 1
             if created:
                 report["written_decisions"].append(decision_id)
@@ -442,27 +507,16 @@ def run_learning_feedback_bridge(
         }
 
         try:
-            if persona_store and institutional_store:
-                from services.memory.learn_feedback_writeback import write_learn_feedback
-                res = write_learn_feedback(
-                    payload,
-                    persona_store=persona_store,
-                    institutional_store=institutional_store,
-                )
-                created = res.get("created", False)
-            else:
-                req_url = f"{mem_url}/api/memory/writebacks/learn-feedback"
-                req_body = json.dumps(payload).encode("utf-8")
-                req = urllib.request.Request(
-                    req_url,
-                    data=req_body,
-                    headers=_memory_headers(),
-                    method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    res = json.loads(resp.read().decode("utf-8"))
-                    created = res.get("created", False)
-            
+            created = _deliver_writeback(
+                payload,
+                memory_api_url=mem_url,
+                persona_store=persona_store,
+                institutional_store=institutional_store,
+                held_conflicts=held_conflicts,
+                report=report,
+            )
+            if created is None:
+                continue
             report["processed_postmortems"] += 1
             if created:
                 report["written_postmortems"].append(pm_id)
@@ -473,6 +527,13 @@ def run_learning_feedback_bridge(
             msg = f"Failed to write learning feedback for postmortem {pm_id}: {exc}"
             log.error(msg)
             report["errors"].append(msg)
+
+    # Forget conflicts whose source record is gone; keeps the map within source size.
+    if sources_complete:
+        listed = {("evolution_decision_approved", d.get("decision_id")) for d in executed_decisions}
+        listed |= {("postmortem_published", p.get("postmortem_id")) for p in postmortems}
+        for key in [k for k in held_conflicts if k[1:] not in listed]:
+            del held_conflicts[key]
 
     # 6. Trigger OpenClaw Sync (reconcile) if configured and any new entries written
     if not skip_openclaw_sync and (report["written_decisions"] or report["written_postmortems"]):
@@ -520,11 +581,13 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.poll > 0:
-        import time
+        held_conflicts: HeldConflicts = {}
         log.info("Running learning feedback bridge daemon, polling every %ds", args.poll)
         while True:
             try:
-                run_learning_feedback_bridge(skip_openclaw_sync=args.skip_openclaw_sync)
+                run_learning_feedback_bridge(
+                    skip_openclaw_sync=args.skip_openclaw_sync, held_conflicts=held_conflicts
+                )
             except Exception as exc:
                 log.error("Unhandled error in bridge tick: %s", exc)
             time.sleep(args.poll)
