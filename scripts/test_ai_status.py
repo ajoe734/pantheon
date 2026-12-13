@@ -3178,6 +3178,64 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                         st, [mutation], commands=commands, runtime_snapshot=rt, config={}
                     )
 
+        # Bounded recovery_retry_lineage preserves proof when run-old is evicted by history rollover.
+        st_roll, mut_roll, rt_roll = _retry_fixture(hops=2)
+        rt_roll["workers"].pop("run-old")
+        rt_roll["queue"]["events"]["evt-one"]["intent"]["reason"] = "owned_ready_dispatch"
+        rt_roll["queue"]["events"]["evt-one"]["recovery_retry_lineage"] = {
+            "schema_version": 1,
+            "receipt_id": "rcpt-one",
+            "task_id": "BATCH-ONE",
+            "task_generation": 1,
+            "queue_event_id": "evt-one",
+            "root_run_id": "run-old",
+            "root_reason": "owned_ready_dispatch",
+            "latest_run_id": "run-retry-2",
+            "latest_parent_run_id": "run-retry-1",
+            "latest_status": "started",
+            "retry_hop_count": 2,
+        }
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_roll, [mut_roll], commands=commands, runtime_snapshot=rt_roll, config={}
+            )
+        self.assertEqual(ai_status.get_task(st_roll, "BATCH-ONE")["status"], "in_progress")
+
+        for bad_label, field, value in (
+            ("tampered_root_run_id", "root_run_id", "run-other"),
+            ("tampered_latest_status", "latest_status", "retry_queued"),
+            ("tampered_receipt_id", "receipt_id", "rcpt-other"),
+        ):
+            with self.subTest(rollover_reject=bad_label):
+                st_bad, mut_bad, rt_bad = _retry_fixture(hops=2)
+                rt_bad["workers"].pop("run-old")
+                rt_bad["queue"]["events"]["evt-one"]["intent"]["reason"] = "owned_ready_dispatch"
+                rt_bad["queue"]["events"]["evt-one"]["recovery_retry_lineage"] = {
+                    "schema_version": 1,
+                    "receipt_id": "rcpt-one",
+                    "task_id": "BATCH-ONE",
+                    "task_generation": 1,
+                    "queue_event_id": "evt-one",
+                    "root_run_id": "run-old",
+                    "root_reason": "owned_ready_dispatch",
+                    "latest_run_id": "run-retry-2",
+                    "latest_parent_run_id": "run-retry-1",
+                    "latest_status": "started",
+                    "retry_hop_count": 2,
+                }
+                rt_bad["queue"]["events"]["evt-one"]["recovery_retry_lineage"][field] = value
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaises(RuntimeError),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st_bad, [mut_bad], commands=commands, runtime_snapshot=rt_bad, config={}
+                    )
+
     def test_batch_authority_rejects_cross_copy_intent_and_worker_metadata_conflicts(self) -> None:
         future_iso = (
             (datetime.now(timezone.utc) + timedelta(minutes=20))

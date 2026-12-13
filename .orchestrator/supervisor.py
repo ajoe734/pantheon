@@ -51,6 +51,7 @@ from adapters.base import DeliveryRequest
 from common import (
     ACTIVITY_LOG_ARCHIVE_SUBDIR,
     LockContentionError,
+    RECOVERY_RETRY_LINEAGE_KEY,
     _activity_source_payload,
     _recent_activity_sources_unlocked,
     activity_audit_lock_file,
@@ -69,6 +70,8 @@ from common import (
     first_symlink_component,
     normalize_agent_id,
     normalize_github_repo_slug,
+    record_recovery_retry_lineage_requeue,
+    record_recovery_retry_lineage_start,
     task_branch_matches,
     is_github_cli_auth_failure,
     resolved_coordinator_status_root,
@@ -79,6 +82,7 @@ from common import (
     summarize_failure_reason,
     utc_now,
     validated_queue_intent_binding,
+    validated_recovery_retry_lineage,
     validated_worker_nested_bindings,
     WORKER_PROCESS_GENERATION_SCHEMA_VERSION,
     worker_process_generation_id,
@@ -2878,8 +2882,9 @@ def _materialized_todo_retry_allows_in_progress_continuation(
     runtime_state: Mapping[str, Any] | None,
     expected_actor_norm: str,
     norm_actor: Callable[[Any], str],
+    event_reason: str = REASON_OWNED_IN_PROGRESS,
 ) -> bool:
-    """Allow an owned_in_progress continuation after a materialized todo replacement retried post-start."""
+    """Allow an owned_in_progress or owned_finalize successor after a proven materialized owner retry."""
 
     previous = canonical_receipt.get("previous")
     prev_status = (
@@ -2887,7 +2892,18 @@ def _materialized_todo_retry_allows_in_progress_continuation(
         if isinstance(previous, Mapping)
         else ""
     )
-    if prev_status != "todo":
+    if event_reason == REASON_OWNED_IN_PROGRESS:
+        if prev_status != "todo":
+            return False
+        expected_rep_reason = REASON_OWNED_READY
+    elif event_reason == REASON_OWNED_FINALIZE:
+        if prev_status == "todo":
+            expected_rep_reason = REASON_OWNED_READY
+        elif prev_status == "in_progress":
+            expected_rep_reason = REASON_OWNED_IN_PROGRESS
+        else:
+            return False
+    else:
         return False
 
     rep_skip_reason = str(rep_record.get("skip_reason") or "").strip()
@@ -2920,10 +2936,10 @@ def _materialized_todo_retry_allows_in_progress_continuation(
     rep_intent = rep_record.get("intent")
     if not isinstance(rep_intent, Mapping):
         return False
-    if str(rep_intent.get("reason") or "").strip() != REASON_OWNED_READY:
+    if str(rep_intent.get("reason") or "").strip() != expected_rep_reason:
         return False
     rep_record_reason = str(rep_record.get("reason") or "").strip()
-    if rep_record_reason and rep_record_reason != REASON_OWNED_READY:
+    if rep_record_reason and rep_record_reason != expected_rep_reason:
         return False
 
     if norm_actor(replacement.get("agent")) != expected_actor_norm:
@@ -2958,6 +2974,19 @@ def _materialized_todo_retry_allows_in_progress_continuation(
     ):
         return False
 
+    lineage_ok, lineage = validated_recovery_retry_lineage(
+        rep_record,
+        receipt_id=receipt_id,
+        task_id=rep_task_id,
+        task_generation=rep_gen,
+        queue_event_id=rep_queue_id,
+        replacement_run_id=rep_run_id,
+    )
+    if not lineage_ok:
+        return False
+    if lineage is not None and lineage["root_reason"] != expected_rep_reason:
+        return False
+
     workers_map = (
         runtime_state.get("workers")
         if isinstance(runtime_state, Mapping)
@@ -2967,25 +2996,35 @@ def _materialized_todo_retry_allows_in_progress_continuation(
         return False
     visited: set[str] = set()
     cur_run_id = rep_parent_run_id
-    reached_rep = False
     while cur_run_id:
         if cur_run_id in visited:
             return False
         visited.add(cur_run_id)
         ancestor = workers_map.get(cur_run_id)
+        if ancestor is None:
+            if lineage is None:
+                return False
+            root_worker = workers_map.get(rep_run_id)
+            if root_worker is not None:
+                root_snap = root_worker.get("request_snapshot") if isinstance(root_worker, Mapping) else None
+                if (
+                    not isinstance(root_snap, Mapping)
+                    or str(root_snap.get("reason") or "").strip() != expected_rep_reason
+                ):
+                    return False
+            return True
         if not isinstance(ancestor, Mapping):
             return False
         snap = ancestor.get("request_snapshot")
         if (
             not isinstance(snap, Mapping)
-            or str(snap.get("reason") or "").strip() != REASON_OWNED_READY
+            or str(snap.get("reason") or "").strip() != expected_rep_reason
         ):
             return False
         if cur_run_id == rep_run_id:
-            reached_rep = True
-            break
+            return True
         cur_run_id = str(ancestor.get("parent_run_id") or "").strip()
-    return reached_rep
+    return False
 
 
 def _materialized_recovery_allows_successor_dispatch(
@@ -3188,7 +3227,7 @@ def _materialized_recovery_allows_successor_dispatch(
         if (
             not role_changed
             and rep_record_status in {"completed", "done"}
-            and event_reason == REASON_OWNED_IN_PROGRESS
+            and event_reason in {REASON_OWNED_IN_PROGRESS, REASON_OWNED_FINALIZE}
             and _materialized_todo_retry_allows_in_progress_continuation(
                 config=config,
                 task=task,
@@ -3200,6 +3239,7 @@ def _materialized_recovery_allows_successor_dispatch(
                 runtime_state=runtime_state,
                 expected_actor_norm=expected_actor_norm,
                 norm_actor=_norm_actor,
+                event_reason=event_reason,
             )
         ):
             return True
@@ -4654,6 +4694,7 @@ def start_worker_for_request(
         q_record["processed_at"] = q_record.get("processed_at") or utc_now()
         if recovery_receipt_id:
             q_record["recovery_receipt_id"] = recovery_receipt_id
+            record_recovery_retry_lineage_start(state, q_record, worker_record)
     if recovery_receipt_id:
         runtime_receipt = state.setdefault(
             WORKER_RECOVERY_RECEIPTS_KEY, {}
@@ -9751,6 +9792,9 @@ def _recover_runtime_phase_reservation(
             )
             if verified_receipt_id:
                 queue_record["recovery_receipt_id"] = verified_receipt_id
+                record_recovery_retry_lineage_start(
+                    current, queue_record, persisted_worker
+                )
             record_worker_runtime_measurement(
                 config,
                 current,
@@ -14638,6 +14682,7 @@ def retry_due_workers(
         record["retry_parent_run_id"] = worker.get("run_id")
         worker["status"] = "retry_queued"
         worker["last_event_at"] = utc_now()
+        record_recovery_retry_lineage_requeue(state, record, worker)
         write_activity_log(
             config,
             {
@@ -14836,6 +14881,7 @@ def poll_worker_approval_stage(
                 worker["deferred_action"] = None
                 worker["deferred_tool_use"] = None
                 worker["last_event_at"] = utc_now()
+                record_recovery_retry_lineage_requeue(state, queue_record, worker)
                 write_activity_log(
                     config,
                     {
@@ -17164,6 +17210,8 @@ def _queue_record_allows_initial_queued_crash_adoption(
     ):
         if str(queue_record.get(revoked_key) or "").strip():
             return False
+    if queue_record.get(RECOVERY_RETRY_LINEAGE_KEY) not in (None, {}, []):
+        return False
     attempt_count = queue_record.get("attempt_count")
     if isinstance(attempt_count, bool):
         return False
@@ -18487,6 +18535,9 @@ def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bo
                     record["recovery_receipt_id"] = str(
                         recovery_parent[1].get("recovery_receipt_id") or ""
                     ).strip()
+                record_recovery_retry_lineage_requeue(
+                    state, record, recovery_parent[1]
+                )
             changed = True
             continue
 
