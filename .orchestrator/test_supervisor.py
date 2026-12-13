@@ -45,6 +45,7 @@ import dispatch_policy
 import runtime_state
 import common
 from adapters.base import DeliveryResult
+from rewrite import worker_recovery
 from rewrite import worker_workspace
 from scripts.git import auto_integrator
 from scripts import ai_status
@@ -30234,6 +30235,577 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                     st_after[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
                     "materialized",
                 )
+
+    def test_p1_materialized_recovery_allows_same_generation_successor_dispatches_and_blocks_forged_bypasses(self) -> None:
+        def _build_g3_materialized_receipt(
+            *,
+            task_id: str,
+            owner: str,
+            reviewer: str,
+            recovery_role: str,
+            previous_status: str,
+            rep_queue_id: str = "evt-old",
+            rep_run_id: str = "run-old",
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            lost_agent = owner if recovery_role == "owner" else reviewer
+            lost_reason = (
+                supervisor.REASON_REVIEW_READY
+                if recovery_role == "reviewer"
+                else supervisor.REASON_OWNED_IN_PROGRESS
+            )
+            g1_task = task_fixture(task_id, status=previous_status, owner=owner, reviewer=reviewer)
+            g1_task["generation"] = 1
+            lost_worker = {
+                "run_id": f"run-lost-{task_id}",
+                "queue_event_id": f"evt-lost-{task_id}",
+                "agent_id": lost_agent.lower(),
+                "logical_agent_id": lost_agent.lower(),
+                "provider": lost_agent.lower(),
+                "lease_acquired_at": "2026-12-13T00:00:00Z",
+                "lease_expires_at": "2026-12-13T00:05:00Z",
+                "process_generation": f"pg-lost-{task_id}",
+                "request_snapshot": {"reason": lost_reason},
+            }
+            receipt = worker_recovery.build_lost_lease_receipt(
+                self.config,
+                lost_worker,
+                g1_task,
+                reason_kind="worker_process_missing",
+                reason="simulated lost worker lease",
+                detected_at="2026-12-13T00:06:00Z",
+                status="pending",
+            )
+            self.assertTrue(worker_recovery.validate_lost_lease_receipt(receipt))
+            receipt["status"] = "materialized"
+            receipt["fence_generation"] = 2
+            receipt["materialized_at"] = "2026-12-13T00:07:00Z"
+            receipt["replacement"] = {
+                "role": recovery_role,
+                "agent": owner if recovery_role == "owner" else reviewer,
+                "owner": owner,
+                "reviewer": reviewer,
+                "task_generation": 3,
+                "queue_event_id": rep_queue_id,
+                "worker_run_id": rep_run_id,
+            }
+            self.assertTrue(worker_recovery.validate_lost_lease_receipt(receipt))
+            pointer = {
+                "receipt_id": receipt["receipt_id"],
+                "status": "materialized",
+                "task_generation": 1,
+                "fence_generation": 2,
+                "replacement_generation": 3,
+            }
+            return receipt, pointer
+
+        def _seed_successor_case(
+            *,
+            task_status: str,
+            owner: str = "Codex",
+            reviewer: str = "Codex2",
+            recovery_role: str = "owner",
+            previous_status: str = "in_progress",
+            with_receipt: bool = True,
+            rep_queue_status: str | None = "completed",
+            rep_queue_id: str = "evt-old",
+            rep_run_id: str = "run-old",
+            requeue_intent: dict[str, Any] | None = None,
+        ) -> str | None:
+            self.setUp()
+            task = task_fixture(
+                "TASK-A",
+                status=task_status,
+                owner=owner,
+                reviewer=reviewer,
+                review_requeue_intent=requeue_intent,
+            )
+            task["generation"] = 3
+            if task_status == "review":
+                contract = supervisor.rewrite_task_machine.delivery_contract_payload(task)
+                task["delivery_binding"] = {
+                    "kind": "artifact_contract",
+                    "task_id": contract["task_id"],
+                    "contract_sha256": supervisor.rewrite_task_machine._canonical_json_sha256(contract),
+                }
+            payload: dict[str, Any] = {"tasks": [task], "blockers": [], "handoffs": []}
+            receipt_id: str | None = None
+            if with_receipt:
+                receipt, pointer = _build_g3_materialized_receipt(
+                    task_id="TASK-A",
+                    owner=owner,
+                    reviewer=reviewer,
+                    recovery_role=recovery_role,
+                    previous_status=previous_status,
+                    rep_queue_id=rep_queue_id,
+                    rep_run_id=rep_run_id,
+                )
+                receipt_id = str(receipt["receipt_id"])
+                task[supervisor.WORKER_RECOVERY_TASK_KEY] = pointer
+                payload[supervisor.WORKER_RECOVERY_RECEIPTS_KEY] = {receipt_id: receipt}
+            self._seed_canonical(payload)
+
+            if with_receipt:
+                rt = runtime_state.load_runtime_state(self.config)
+                rep_reason = (
+                    supervisor.REASON_REVIEW_READY
+                    if recovery_role == "reviewer"
+                    else supervisor.REASON_OWNED_IN_PROGRESS
+                )
+                rep_target = reviewer if recovery_role == "reviewer" else owner
+                rt["workers"][rep_run_id] = {
+                    "run_id": rep_run_id,
+                    "task_id": "TASK-A",
+                    "task_generation": 3,
+                    "agent_id": rep_target.lower(),
+                    "logical_agent_id": rep_target.lower(),
+                    "queue_event_id": rep_queue_id,
+                    "status": "completed" if rep_queue_status in {"completed", "done", None} else "failed",
+                    "recovery_receipt_id": receipt_id,
+                    "request_snapshot": {
+                        "task_id": "TASK-A",
+                        "task_generation": 3,
+                        "reason": rep_reason,
+                        "metadata": {
+                            "task_id": "TASK-A",
+                            "task_generation": 3,
+                            "queue_event_id": rep_queue_id,
+                            "recovery_receipt_id": receipt_id,
+                        },
+                    },
+                }
+                if rep_queue_status is not None:
+                    pred_task = copy.deepcopy(task)
+                    pred_task["status"] = previous_status
+                    if previous_status != "review":
+                        pred_task.pop("delivery_binding", None)
+                    if requeue_intent is not None and previous_status == task_status:
+                        pred_task["review_requeue_intent"] = copy.deepcopy(requeue_intent)
+                    else:
+                        pred_task.pop("review_requeue_intent", None)
+                    pred_ev = supervisor.build_dispatch_event(
+                        pred_task,
+                        rep_target,
+                        rep_reason,
+                        {"TASK-A": pred_task},
+                        config=self.config,
+                    )
+                    runtime_state.store_queue_event(
+                        rt,
+                        {
+                            "event_id": rep_queue_id,
+                            "event_key": pred_ev["key"],
+                            "created_at": "2026-12-13T00:01:00Z",
+                            "task_id": "TASK-A",
+                            "task_generation": 3,
+                            "target_agent": rep_target,
+                            "delivery_endpoint_id": rep_target.lower(),
+                            "reason": rep_reason,
+                            "recovery_receipt_id": receipt_id,
+                            "metadata": {
+                                "task_generation": 3,
+                                "recovery_receipt_id": receipt_id,
+                                "task": dict(pred_task),
+                            },
+                        },
+                    )
+                    qrec = rt["queue"]["events"][rep_queue_id]
+                    qrec["status"] = rep_queue_status
+                    qrec["run_id"] = rep_run_id
+                    qrec["lease_owner"] = rep_run_id
+                    qrec["recovery_receipt_id"] = receipt_id
+                    qrec["processed_at"] = "2026-12-13T00:08:00Z"
+                runtime_state.save_runtime_state(self.config, rt)
+            return receipt_id
+
+        def _run_two_cycles_spy(*, run_id_prefix: str = "run-succ") -> list[tuple[str, str]]:
+            delivered: list[tuple[str, str]] = []
+            seq = {"n": 0}
+            for _ in range(2):
+                def _next_run_id(req):
+                    seq["n"] += 1
+                    return f"{run_id_prefix}-{req.task_id}-{seq['n']}"
+
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=_next_run_id)
+                with stack, self._real_ai_status_bridge() as real_drain:
+                    fake_adapter = supervisor.build_adapter("codex", config=self.config)
+                    orig_deliver = fake_adapter.deliver
+
+                    def _spy_deliver(req, _orig=orig_deliver):
+                        delivered.append((str(req.task_id), str(req.agent_id)))
+                        return _orig(req)
+
+                    with (
+                        mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                    ):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+            return delivered
+
+        # 1. Paired positive cases: materialized receipt vs clean control without receipt.
+        pending_requeue = {
+            "schema_version": 1,
+            "intent_id": "review-requeue-" + "a" * 64,
+            "status": "pending",
+            "task_id": "TASK-A",
+            "task_generation": 3,
+            "owner": "Codex",
+            "reviewer": "Codex2",
+            "reopened_at": "2026-12-13T00:09:00Z",
+            "reopened_by": "Codex2",
+            "reason": "Fix review feedback at g3",
+        }
+        positive_cases = (
+            ("g3_review_after_owner_recovery", "review", "owner", "in_progress", "codex2", "completed", None),
+            ("g3_review_approved_after_reviewer_recovery", "review_approved", "reviewer", "review", "codex", "completed", None),
+            ("g3_in_progress_after_reviewer_recovery", "in_progress", "reviewer", "review", "codex", "completed", None),
+            ("g3_review_approved_after_owner_recovery", "review_approved", "owner", "in_progress", "codex", "completed", None),
+            ("g3_in_progress_requeue_after_owner_recovery", "in_progress", "owner", "in_progress", "codex", "completed", pending_requeue),
+            ("g3_review_trimmed_predecessor_queue", "review", "owner", "in_progress", "codex2", None, None),
+        )
+        for label, task_status, rec_role, prev_status, expected_agent, rep_q_status, req_intent in positive_cases:
+            counts_by_mode: dict[bool, list[tuple[str, str]]] = {}
+            for with_receipt in (True, False):
+                with self.subTest(case=label, with_receipt=with_receipt):
+                    receipt_id = _seed_successor_case(
+                        task_status=task_status,
+                        recovery_role=rec_role,
+                        previous_status=prev_status,
+                        with_receipt=with_receipt,
+                        rep_queue_status=rep_q_status,
+                        requeue_intent=copy.deepcopy(req_intent) if req_intent is not None else None,
+                    )
+                    delivered = _run_two_cycles_spy()
+                    counts_by_mode[with_receipt] = delivered
+                    self.assertEqual(delivered, [("TASK-A", expected_agent)])
+                    rt_after = runtime_state.load_runtime_state(self.config)
+                    self._assert_no_poll_errors(rt_after)
+                    new_queues = [
+                        (qid, qrec)
+                        for qid, qrec in (rt_after.get("queue", {}).get("events") or {}).items()
+                        if qid != "evt-old"
+                    ]
+                    self.assertEqual(len(new_queues), 1)
+                    _new_qid, new_qrec = new_queues[0]
+                    self.assertEqual(new_qrec["status"], "started")
+                    self.assertNotEqual(new_qrec.get("last_wait_reason"), "inconsistent_queue_intent_binding")
+                    new_intent = new_qrec["intent"]
+                    self.assertNotIn("recovery_receipt_id", new_intent)
+                    self.assertNotIn(supervisor.WORKER_RECOVERY_TASK_KEY, new_intent.get("task", {}))
+                    new_worker = rt_after["workers"][new_qrec["run_id"]]
+                    self.assertIsNone(new_worker.get("recovery_receipt_id"))
+                    if with_receipt:
+                        post_st = supervisor.load_status(self.config)
+                        imm_receipt = post_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_id]
+                        self.assertEqual(imm_receipt["status"], "materialized")
+                        self.assertEqual(imm_receipt["replacement"]["queue_event_id"], "evt-old")
+                        self.assertEqual(imm_receipt["replacement"]["worker_run_id"], "run-old")
+            self.assertEqual(counts_by_mode[True], counts_by_mode[False])
+
+        # 2. Retry of a successor dispatch (e.g. review after owner recovery) relaunches cleanly
+        #    and leaves the historical materialized recovery receipt untouched.
+        receipt_id_retry = _seed_successor_case(
+            task_status="review",
+            recovery_role="owner",
+            previous_status="in_progress",
+            with_receipt=True,
+            rep_queue_status="completed",
+        )
+        first_delivered = _run_two_cycles_spy(run_id_prefix="run-succ-init")
+        self.assertEqual(first_delivered, [("TASK-A", "codex2")])
+        rt_mid = runtime_state.load_runtime_state(self.config)
+        succ_qid, succ_qrec = next(
+            (qid, qrec)
+            for qid, qrec in (rt_mid.get("queue", {}).get("events") or {}).items()
+            if qid != "evt-old"
+        )
+        succ_run_id = str(succ_qrec["run_id"])
+        succ_worker = rt_mid["workers"][succ_run_id]
+        supervisor.schedule_worker_retry(self.config, succ_worker, "simulated transient review failure")
+        self._mark_worker_exited(succ_worker)
+        self.assertTrue(
+            supervisor.retry_due_workers(
+                self.config,
+                rt_mid,
+                datetime.now(timezone.utc) + timedelta(minutes=10),
+            )
+        )
+        self.assertEqual(rt_mid["queue"]["events"][succ_qid]["status"], "queued")
+        self.assertEqual(rt_mid["queue"]["events"][succ_qid]["retry_parent_run_id"], succ_run_id)
+        runtime_state.save_runtime_state(self.config, rt_mid)
+
+        retry_delivered = _run_two_cycles_spy(run_id_prefix="run-succ-retry")
+        self.assertEqual(retry_delivered, [("TASK-A", "codex2")])
+        rt_retry_after = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_retry_after)
+        self.assertEqual(rt_retry_after["queue"]["events"][succ_qid]["status"], "started")
+        retry_run_id = str(rt_retry_after["queue"]["events"][succ_qid]["run_id"])
+        self.assertNotEqual(retry_run_id, succ_run_id)
+        self.assertEqual(rt_retry_after["workers"][retry_run_id]["parent_run_id"], succ_run_id)
+        self.assertIsNone(rt_retry_after["workers"][retry_run_id].get("recovery_receipt_id"))
+        st_retry_after = supervisor.load_status(self.config)
+        imm_retry = st_retry_after[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_id_retry]
+        self.assertEqual(imm_retry["status"], "materialized")
+        self.assertEqual(imm_retry["replacement"]["queue_event_id"], "evt-old")
+        self.assertEqual(imm_retry["replacement"]["worker_run_id"], "run-old")
+
+        # 3. Negative fail-closed bypass cases: must deliver 0 for TASK-A with
+        #    inconsistent_queue_intent_binding while independent TASK-B advances.
+        def _run_negative_bypass_case(
+            *,
+            label: str,
+            task_status: str,
+            recovery_role: str,
+            previous_status: str,
+            rep_queue_status: str,
+            event_id: str,
+            reason: str,
+            target_agent: str,
+            carry_receipt_on_event: bool = False,
+            retry_parent_run_id: str | None = None,
+        ) -> None:
+            with self.subTest(negative_case=label):
+                receipt_id = _seed_successor_case(
+                    task_status=task_status,
+                    recovery_role=recovery_role,
+                    previous_status=previous_status,
+                    with_receipt=True,
+                    rep_queue_status=rep_queue_status,
+                )
+                st = supervisor.load_status(self.config)
+                task_b = task_fixture("TASK-B", status="todo", owner="Codex2", reviewer="Codex")
+                st["tasks"].append(task_b)
+                self._seed_canonical(st)
+
+                rt = runtime_state.load_runtime_state(self.config)
+                task_a = next(t for t in st["tasks"] if t["id"] == "TASK-A")
+                task_map = {t["id"]: t for t in st["tasks"]}
+                ev_a = supervisor.build_dispatch_event(
+                    task_a,
+                    target_agent,
+                    reason,
+                    task_map,
+                    config=self.config,
+                )
+                ev_payload: dict[str, Any] = {
+                    "event_id": event_id,
+                    "event_key": ev_a["key"],
+                    "created_at": "2026-12-13T00:09:30Z",
+                    "task_id": "TASK-A",
+                    "task_generation": 3,
+                    "target_agent": target_agent,
+                    "delivery_endpoint_id": target_agent.lower(),
+                    "reason": reason,
+                    "message": ev_a.get("message") or f"wake TASK-A ({label})",
+                    "metadata": {
+                        "task_generation": 3,
+                        "task": dict(task_a),
+                    },
+                }
+                if carry_receipt_on_event:
+                    ev_payload["recovery_receipt_id"] = receipt_id
+                    ev_payload["metadata"]["recovery_receipt_id"] = receipt_id
+                runtime_state.store_queue_event(rt, ev_payload)
+                if event_id == "evt-old":
+                    rt["queue"]["events"]["evt-old"] = {
+                        "event_id": "evt-old",
+                        "event_key": ev_a["key"],
+                        "status": "queued",
+                        "attempt_count": 1,
+                        "intent": ev_payload,
+                    }
+                if retry_parent_run_id is not None:
+                    rt["queue"]["events"][event_id]["retry_parent_run_id"] = retry_parent_run_id
+                runtime_state.save_runtime_state(self.config, rt)
+
+                delivered = _run_two_cycles_spy(run_id_prefix=f"run-neg-{label}")
+                self.assertNotIn("TASK-A", [tid for tid, _agent in delivered])
+                self.assertIn(("TASK-B", "codex2"), delivered)
+                rt_neg = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_neg)
+                neg_qrec = rt_neg["queue"]["events"][event_id]
+                self.assertNotEqual(neg_qrec.get("status"), "started")
+                self.assertEqual(neg_qrec.get("last_wait_reason"), "inconsistent_queue_intent_binding")
+
+        # Direct _validate_queue_launch_binding negative assertions for non-completed
+        # predecessor states, active replacement worker, same-role stale skip, and g3 todo.
+        for pred_status in ("queued", "started", "waiting_approval", "retry_backoff"):
+            for succ_status, succ_reason, succ_agent in (
+                ("review", supervisor.REASON_REVIEW_READY, "Codex2"),
+                ("in_progress", supervisor.REASON_OWNED_IN_PROGRESS, "Codex"),
+            ):
+                with self.subTest(direct_non_completed=pred_status, succ_status=succ_status):
+                    _seed_successor_case(
+                        task_status=succ_status,
+                        recovery_role="owner",
+                        previous_status="in_progress",
+                        with_receipt=True,
+                        rep_queue_status=pred_status,
+                    )
+                    st_dir = supervisor.load_status(self.config)
+                    rt_dir = runtime_state.load_runtime_state(self.config)
+                    t_dir = st_dir["tasks"][0]
+                    ev_dir = supervisor.build_dispatch_event(
+                        t_dir, succ_agent, succ_reason, {"TASK-A": t_dir}, config=self.config
+                    )
+                    rec_dir = {"event_id": "evt-forged-direct", "intent": {**ev_dir, "event_id": "evt-forged-direct"}}
+                    self.assertEqual(
+                        supervisor._validate_queue_launch_binding(
+                            record=rec_dir,
+                            event=ev_dir,
+                            event_id="evt-forged-direct",
+                            task_id="TASK-A",
+                            expected_task_generation=3,
+                            canonical_status=st_dir,
+                            task=t_dir,
+                            runtime_state=rt_dir,
+                            config=self.config,
+                        ),
+                        (False, ""),
+                    )
+
+        with self.subTest(direct_negative="same_role_stale_skip_reason_rejected"):
+            _seed_successor_case(
+                task_status="in_progress",
+                recovery_role="owner",
+                previous_status="in_progress",
+                with_receipt=True,
+                rep_queue_status="completed",
+            )
+            st_dir = supervisor.load_status(self.config)
+            rt_dir = runtime_state.load_runtime_state(self.config)
+            rt_dir["queue"]["events"]["evt-old"]["skip_reason"] = "stale_dispatch_event"
+            t_dir = st_dir["tasks"][0]
+            ev_dir = supervisor.build_dispatch_event(
+                t_dir, "Codex", supervisor.REASON_OWNED_IN_PROGRESS, {"TASK-A": t_dir}, config=self.config
+            )
+            rec_dir = {"event_id": "evt-forged-skip", "intent": {**ev_dir, "event_id": "evt-forged-skip"}}
+            self.assertEqual(
+                supervisor._validate_queue_launch_binding(
+                    record=rec_dir,
+                    event=ev_dir,
+                    event_id="evt-forged-skip",
+                    task_id="TASK-A",
+                    expected_task_generation=3,
+                    canonical_status=st_dir,
+                    task=t_dir,
+                    runtime_state=rt_dir,
+                    config=self.config,
+                ),
+                (False, ""),
+            )
+
+        with self.subTest(direct_negative="active_replacement_worker_blocks_successor"):
+            _seed_successor_case(
+                task_status="review",
+                recovery_role="owner",
+                previous_status="in_progress",
+                with_receipt=True,
+                rep_queue_status="completed",
+            )
+            st_dir = supervisor.load_status(self.config)
+            rt_dir = runtime_state.load_runtime_state(self.config)
+            rt_dir.setdefault("workers", {})["run-old"] = {
+                "run_id": "run-old",
+                "task_id": "TASK-A",
+                "task_generation": 3,
+                "queue_event_id": "evt-old",
+                "status": "running",
+                "recovery_receipt_id": st_dir["tasks"][0][supervisor.WORKER_RECOVERY_TASK_KEY]["receipt_id"],
+            }
+            t_dir = st_dir["tasks"][0]
+            ev_dir = supervisor.build_dispatch_event(
+                t_dir, "Codex2", supervisor.REASON_REVIEW_READY, {"TASK-A": t_dir}, config=self.config
+            )
+            rec_dir = {"event_id": "evt-forged-active", "intent": {**ev_dir, "event_id": "evt-forged-active"}}
+            self.assertEqual(
+                supervisor._validate_queue_launch_binding(
+                    record=rec_dir,
+                    event=ev_dir,
+                    event_id="evt-forged-active",
+                    task_id="TASK-A",
+                    expected_task_generation=3,
+                    canonical_status=st_dir,
+                    task=t_dir,
+                    runtime_state=rt_dir,
+                    config=self.config,
+                ),
+                (False, ""),
+            )
+
+        with self.subTest(direct_negative="g3_todo_owned_ready_never_admitted_as_successor"):
+            _seed_successor_case(
+                task_status="todo",
+                recovery_role="owner",
+                previous_status="todo",
+                with_receipt=True,
+                rep_queue_status="completed",
+            )
+            st_dir = supervisor.load_status(self.config)
+            rt_dir = runtime_state.load_runtime_state(self.config)
+            t_dir = st_dir["tasks"][0]
+            ev_dir = supervisor.build_dispatch_event(
+                t_dir, "Codex", supervisor.REASON_OWNED_READY, {"TASK-A": t_dir}, config=self.config
+            )
+            rec_dir = {"event_id": "evt-forged-todo", "intent": {**ev_dir, "event_id": "evt-forged-todo"}}
+            self.assertEqual(
+                supervisor._validate_queue_launch_binding(
+                    record=rec_dir,
+                    event=ev_dir,
+                    event_id="evt-forged-todo",
+                    task_id="TASK-A",
+                    expected_task_generation=3,
+                    canonical_status=st_dir,
+                    task=t_dir,
+                    runtime_state=rt_dir,
+                    config=self.config,
+                ),
+                (False, ""),
+            )
+
+        _run_negative_bypass_case(
+            label="same_role_failed_predecessor_blocks_forged_successor",
+            task_status="in_progress",
+            recovery_role="owner",
+            previous_status="in_progress",
+            rep_queue_status="failed",
+            event_id="evt-forged-failed",
+            reason=supervisor.REASON_OWNED_IN_PROGRESS,
+            target_agent="Codex",
+        )
+        _run_negative_bypass_case(
+            label="stripped_receipt_on_rep_queue_rejected",
+            task_status="in_progress",
+            recovery_role="owner",
+            previous_status="in_progress",
+            rep_queue_status="completed",
+            event_id="evt-old",
+            reason=supervisor.REASON_OWNED_IN_PROGRESS,
+            target_agent="Codex",
+            carry_receipt_on_event=False,
+        )
+        _run_negative_bypass_case(
+            label="renamed_retry_queue_with_rep_parent_rejected",
+            task_status="in_progress",
+            recovery_role="owner",
+            previous_status="in_progress",
+            rep_queue_status="completed",
+            event_id="evt-renamed-retry",
+            reason=supervisor.REASON_OWNED_IN_PROGRESS,
+            target_agent="Codex",
+            carry_receipt_on_event=False,
+            retry_parent_run_id="run-old",
+        )
+        _run_negative_bypass_case(
+            label="successor_event_carrying_materialized_receipt_rejected",
+            task_status="review",
+            recovery_role="owner",
+            previous_status="in_progress",
+            rep_queue_status="completed",
+            event_id="evt-review-with-rcpt",
+            reason=supervisor.REASON_REVIEW_READY,
+            target_agent="Codex2",
+            carry_receipt_on_event=True,
+        )
 
 
 if __name__ == "__main__":
