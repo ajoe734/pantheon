@@ -8786,13 +8786,28 @@ def _runtime_launch_worker_is_conclusively_exited(
     """Return True only when exact process or terminal evidence proves the launch exited."""
     identity = worker_process_identity(worker)
     if identity is not None:
-        return not (
-            pid_is_alive(identity["pid"])
-            and worker_pid_start_ticks(identity["pid"]) == identity["pid_start_ticks"]
-        )
+        pid = identity["pid"]
+        if not pid_is_alive(pid):
+            return True
+        current_ticks = worker_pid_start_ticks(pid)
+        if current_ticks is None:
+            return not pid_is_alive(pid)
+        return current_ticks != identity["pid_start_ticks"]
     raw_pid = worker.get("pid")
     if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
-        return not pid_is_alive(raw_pid)
+        if not pid_is_alive(raw_pid):
+            return True
+        raw_ticks = worker.get("pid_start_ticks")
+        if (
+            isinstance(raw_ticks, int)
+            and not isinstance(raw_ticks, bool)
+            and raw_ticks > 0
+        ):
+            current_ticks = worker_pid_start_ticks(raw_pid)
+            if current_ticks is None:
+                return not pid_is_alive(raw_pid)
+            return current_ticks != raw_ticks
+        return False
     terminal_statuses = {"completed", "failed", "terminated", "cancelled"}
     for raw_status in (
         worker.get("status"),
@@ -8802,6 +8817,38 @@ def _runtime_launch_worker_is_conclusively_exited(
         if str(raw_status or "").strip().lower() in terminal_statuses:
             return True
     return False
+
+
+def _launch_binding_matches_identity(
+    binding: Mapping[str, Any],
+    *,
+    intent: Mapping[str, Any],
+    worker: Mapping[str, Any],
+    expected_event_id: str | None = None,
+) -> bool:
+    """Return True only when intent and worker agree on exact task, queue, and generation."""
+    if binding.get("identity_conflict"):
+        return False
+    bound_task_id = str(binding.get("task_id") or "").strip()
+    bound_event_id = str(binding.get("queue_event_id") or "").strip()
+    if not bound_task_id or not bound_event_id:
+        return False
+    if expected_event_id is not None and bound_event_id != expected_event_id:
+        return False
+    if (
+        str(intent.get("task_id") or "").strip() != bound_task_id
+        or str(intent.get("queue_event_id") or "").strip() != bound_event_id
+        or str(worker.get("task_id") or "").strip() != bound_task_id
+        or str(worker.get("queue_event_id") or "").strip() != bound_event_id
+    ):
+        return False
+    bound_gen = binding.get("task_generation")
+    if bound_gen is not None and (
+        _strict_positive_int(intent.get("task_generation")) != bound_gen
+        or _strict_positive_int(worker.get("task_generation")) != bound_gen
+    ):
+        return False
+    return True
 
 
 def _recover_runtime_phase_reservation(
@@ -8844,20 +8891,29 @@ def _recover_runtime_phase_reservation(
             cleared_legacy = True
         else:
             snapshot_receipt = reservation_snapshot.get("launch_receipt")
-            snapshot_receipt_worker = (
-                snapshot_receipt.get("worker")
-                if isinstance(snapshot_receipt, Mapping)
-                else None
-            )
-            snapshot_event_id = str(
-                (
-                    snapshot_receipt_worker.get("queue_event_id")
-                    if isinstance(snapshot_receipt_worker, Mapping)
+            if snapshot_receipt is not None:
+                snapshot_receipt_worker = (
+                    snapshot_receipt.get("worker")
+                    if isinstance(snapshot_receipt, Mapping)
                     else None
                 )
-                or intent.get("queue_event_id")
-                or ""
-            ).strip()
+                if not isinstance(snapshot_receipt, Mapping) or not isinstance(
+                    snapshot_receipt_worker, Mapping
+                ):
+                    return False
+                pre_binding = _validate_launch_intent_binding(
+                    intent=intent,
+                    worker=snapshot_receipt_worker,
+                )
+                if not _launch_binding_matches_identity(
+                    pre_binding,
+                    intent=intent,
+                    worker=snapshot_receipt_worker,
+                ):
+                    return False
+                snapshot_event_id = str(pre_binding["queue_event_id"])
+            else:
+                snapshot_event_id = str(intent.get("queue_event_id") or "").strip()
             snapshot_queue_events = (
                 (current.get("queue") or {}).get("events")
                 if isinstance(current.get("queue"), Mapping)
@@ -8945,10 +9001,19 @@ def _recover_runtime_phase_reservation(
     else:
         update_worker_runtime_markers(worker)
 
-    run_id = str(worker.get("run_id") or "")
-    event_id = str(worker.get("queue_event_id") or intent.get("queue_event_id") or "")
-    if not run_id or not event_id:
+    run_id = str(worker.get("run_id") or "").strip()
+    pre_binding = _validate_launch_intent_binding(
+        intent=intent,
+        marker=adopted_marker,
+        worker=worker,
+    )
+    if not run_id or not _launch_binding_matches_identity(
+        pre_binding,
+        intent=intent,
+        worker=worker,
+    ):
         return False
+    event_id = str(pre_binding["queue_event_id"])
 
     reservation_token = str(reservation_snapshot.get("token") or "")
     adopted = False
@@ -8992,6 +9057,33 @@ def _recover_runtime_phase_reservation(
             or queue_record != queue_record_snapshot
         ):
             return False
+        adopted_worker = deepcopy(worker)
+        binding = _validate_launch_intent_binding(
+            intent=intent,
+            marker=adopted_marker,
+            worker=adopted_worker,
+            queue_record=queue_record,
+            event_id=event_id,
+        )
+        if not _launch_binding_matches_identity(
+            binding,
+            intent=intent,
+            worker=adopted_worker,
+            expected_event_id=event_id,
+        ):
+            return False
+        if (
+            isinstance(queue_record.get("intent"), Mapping)
+            and binding["task_generation"] is not None
+        ):
+            q_ok, _ = validated_queue_intent_binding(
+                queue_record,
+                event_id=event_id,
+                task_id=binding["task_id"],
+                task_generation=binding["task_generation"],
+            )
+            if not q_ok:
+                return False
         active_statuses = normalized_status_set(
             ready_dispatch_settings(config).get("active_worker_statuses"),
             ["running", "waiting_approval"],
@@ -9012,11 +9104,23 @@ def _recover_runtime_phase_reservation(
         obsolete_reason = ""
         winning_run_id = ""
         if q_status in {"completed", "failed"}:
+            if (
+                not isinstance(queue_record.get("intent"), Mapping)
+                or binding["task_generation"] is None
+                or binding["receipt_conflict"]
+            ):
+                return False
             obsolete_reason = f"queue_already_{q_status}"
             winning_run_id = q_run_id or q_lease_owner
         elif q_status in {"started", "waiting_approval"} and (
             q_run_id != run_id or q_lease_owner != run_id
         ):
+            if (
+                not isinstance(queue_record.get("intent"), Mapping)
+                or binding["task_generation"] is None
+                or binding["receipt_conflict"]
+            ):
+                return False
             winner_worker = workers_map.get(q_run_id) if q_run_id else None
             if (
                 q_run_id
@@ -9024,6 +9128,9 @@ def _recover_runtime_phase_reservation(
                 and isinstance(winner_worker, Mapping)
                 and str(winner_worker.get("run_id") or "").strip() == q_run_id
                 and str(winner_worker.get("queue_event_id") or "").strip() == event_id
+                and str(winner_worker.get("task_id") or "").strip() == binding["task_id"]
+                and _strict_positive_int(winner_worker.get("task_generation"))
+                == binding["task_generation"]
             ):
                 obsolete_reason = "superseded_by_competing_queue_run"
                 winning_run_id = q_run_id
@@ -9050,7 +9157,7 @@ def _recover_runtime_phase_reservation(
             reconciled_obsolete_info = {
                 "type": "runtime_phase_launch_reservation_reconciled",
                 "phase": phase_name,
-                "task_id": worker.get("task_id") or intent.get("task_id"),
+                "task_id": binding["task_id"],
                 "queue_event_id": event_id,
                 "worker_run_id": run_id,
                 "queue_status": q_status,
@@ -9072,32 +9179,6 @@ def _recover_runtime_phase_reservation(
                 q_lease_owner and q_lease_owner != run_id
             ):
                 return False
-            adopted_worker = deepcopy(worker)
-            binding = _validate_launch_intent_binding(
-                intent=intent,
-                marker=adopted_marker,
-                worker=adopted_worker,
-                queue_record=queue_record,
-                event_id=event_id,
-            )
-            if (
-                binding["identity_conflict"]
-                or not binding["task_id"]
-                or binding["queue_event_id"] != event_id
-            ):
-                return False
-            if (
-                isinstance(queue_record.get("intent"), Mapping)
-                and binding["task_generation"] is not None
-            ):
-                q_ok, _ = validated_queue_intent_binding(
-                    queue_record,
-                    event_id=event_id,
-                    task_id=binding["task_id"],
-                    task_generation=binding["task_generation"],
-                )
-                if not q_ok:
-                    return False
             bound_task_id = str(binding.get("task_id") or "").strip()
             for existing_run_id, existing_worker in workers_map.items():
                 if not isinstance(existing_worker, Mapping):

@@ -28915,6 +28915,458 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         st_after_c3 = supervisor.load_status(self.config)
         self.assertEqual(next(t for t in st_after_c3["tasks"] if t["id"] == "TASK-B")["status"], "in_progress")
 
+    def test_p1_obsolete_launch_receipt_fails_closed_on_inconclusive_proc_ticks_and_accepts_pid_reuse_or_exit(self) -> None:
+        live_pid = os.getpid()
+        live_ticks = supervisor.worker_pid_start_ticks(live_pid)
+        self.assertIsNotNone(live_ticks)
+        future_iso = (datetime.now(timezone.utc) + timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+
+        def _seed_obsolete_receipt_with_winner() -> str:
+            self.setUp()
+            self._seed_restored_workers(
+                [
+                    ("TASK-A", "Codex", "Codex2", "todo"),
+                    ("TASK-B", "Codex2", "Codex", "todo"),
+                ]
+            )
+            rt_seed = runtime_state.load_runtime_state(self.config)
+            st_seed = supervisor.load_status(self.config)
+            task_map_seed = {t["id"]: t for t in st_seed["tasks"]}
+            for idx, (tid, owner) in enumerate((("TASK-A", "Codex"), ("TASK-B", "Codex2")), start=1):
+                q_ev = rt_seed["queue"]["events"][f"evt-restore-{idx}"]
+                t_obj = task_map_seed[tid]
+                real_ev = supervisor.build_dispatch_event(
+                    t_obj,
+                    owner,
+                    supervisor.REASON_OWNED_READY,
+                    task_map_seed,
+                    config=self.config,
+                )
+                q_ev["created_at"] = f"2026-12-13T00:00:0{idx}Z"
+                q_ev["intent"]["created_at"] = q_ev["created_at"]
+                q_ev["intent"]["event_key"] = real_ev["key"]
+                q_ev["intent"]["message"] = real_ev.get("message") or f"wake {tid}"
+                q_ev["intent"]["metadata"] = dict(real_ev.get("metadata") or {})
+                q_ev["intent"]["metadata"]["task_generation"] = 1
+                q_ev["intent"]["metadata"]["recovery_receipt_id"] = f"rcpt-{tid}"
+            runtime_state.save_runtime_state(self.config, rt_seed)
+
+            real_persist_receipt = supervisor._persist_runtime_phase_launch_receipt
+
+            def _persist_then_crash(cfg, state, worker_record):
+                real_persist_receipt(cfg, state, worker_record)
+                raise RuntimeError("simulated crash right after durable launch_receipt")
+
+            stack_crash, _dc, _bc = self._run_cycle_patches(run_id_factory=lambda _req: "run-original")
+            with stack_crash, self._real_ai_status_bridge() as real_drain_crash:
+                with (
+                    mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_crash),
+                    mock.patch.object(supervisor, "_persist_runtime_phase_launch_receipt", side_effect=_persist_then_crash),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "simulated crash right after durable launch_receipt"):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            lambda state: supervisor.process_queue(self.config, state),
+                        )
+
+            rt_win = runtime_state.load_runtime_state(self.config)
+            res = rt_win["supervisor"]["runtime_phase_reservations"]["process_queue"]
+            rt_win["workers"]["run-winner"] = {
+                "run_id": "run-winner",
+                "task_id": "TASK-A",
+                "task_generation": 1,
+                "agent_id": "codex",
+                "provider": "codex",
+                "logical_agent_id": "codex",
+                "queue_event_id": "evt-restore-1",
+                "status": "running",
+                "lease_acquired_at": supervisor.utc_now(),
+                "lease_expires_at": future_iso,
+                "pid": live_pid,
+                "pid_start_ticks": live_ticks,
+                "workspace_path": str(self.root),
+                "recovery_receipt_id": "rcpt-TASK-A",
+                "request_snapshot": {
+                    "reason": supervisor.REASON_OWNED_READY,
+                    "task_generation": 1,
+                    "metadata": {
+                        "task_generation": 1,
+                        "workspace_path": str(self.root),
+                        "recovery_receipt_id": "rcpt-TASK-A",
+                    },
+                },
+            }
+            q_a = rt_win["queue"]["events"]["evt-restore-1"]
+            q_a["status"] = "started"
+            q_a["run_id"] = "run-winner"
+            q_a["lease_owner"] = "run-winner"
+            q_a["lease_expires_at"] = future_iso
+            q_a["recovery_receipt_id"] = "rcpt-TASK-A"
+            runtime_state.save_runtime_state(self.config, rt_win)
+            return str(res["token"])
+
+        # Subcase 1A: Inconclusive /proc/<pid>/stat read (OSError) keeps pid_is_alive True and ticks None -> fail closed.
+        token_1a = _seed_obsolete_receipt_with_winner()
+        rt_1a_before = runtime_state.load_runtime_state(self.config)
+        receipt_worker_1a = rt_1a_before["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"]
+        self.assertEqual(receipt_worker_1a["pid"], live_pid)
+        self.assertEqual(receipt_worker_1a["pid_start_ticks"], live_ticks)
+        self.assertIsNotNone(supervisor.worker_process_identity(receipt_worker_1a))
+
+        orig_read_text = Path.read_text
+        proc_stat_path = Path(f"/proc/{live_pid}/stat")
+
+        def _unreadable_proc_stat(path_self: Path, *args: Any, **kwargs: Any) -> str:
+            if path_self == proc_stat_path:
+                raise OSError("simulated unreadable /proc/<pid>/stat")
+            return orig_read_text(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=_unreadable_proc_stat):
+            self.assertTrue(supervisor.pid_is_alive(live_pid))
+            self.assertIsNone(supervisor.worker_pid_start_ticks(live_pid))
+            self.assertFalse(supervisor._runtime_launch_worker_is_conclusively_exited(receipt_worker_1a))
+            self.assertFalse(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+            with mock.patch.object(supervisor, "process_queue", wraps=supervisor.process_queue) as pq_spy_1a:
+                stack_1a, _d1a, _b1a = self._run_cycle_patches(run_id_factory=lambda req: f"run-{req.task_id}-new")
+                with stack_1a, self._real_ai_status_bridge() as real_drain_1a:
+                    with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_1a):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+            self.assertEqual(pq_spy_1a.call_count, 0)
+
+        self.assertIsNotNone(supervisor.worker_process_identity(receipt_worker_1a))
+        self.assertEqual(supervisor.worker_pid_start_ticks(live_pid), live_ticks)
+        rt_1a_after = runtime_state.load_runtime_state(self.config)
+        res_1a_after = (rt_1a_after.get("supervisor") or {}).get("runtime_phase_reservations", {}).get("process_queue")
+        self.assertIsInstance(res_1a_after, dict)
+        self.assertEqual(res_1a_after["token"], token_1a)
+        self.assertEqual(res_1a_after["launch_receipt"]["worker"]["run_id"], "run-original")
+        self.assertEqual(set(rt_1a_after["workers"]), {"run-winner"})
+        self.assertEqual(rt_1a_after["queue"]["events"]["evt-restore-1"]["run_id"], "run-winner")
+        self.assertEqual(rt_1a_after["queue"]["events"]["evt-restore-2"]["status"], "queued")
+        events_1a = [
+            json.loads(line)
+            for line in (self.log_path.read_text(encoding="utf-8").splitlines() if self.log_path.exists() else [])
+            if line.strip()
+        ]
+        self.assertEqual([e for e in events_1a if e.get("type") == "runtime_phase_launch_reservation_reconciled"], [])
+
+        # Subcase 1B: Proven PID reuse control (pid_is_alive True, start ticks changed) reconciles and unblocks B.
+        _seed_obsolete_receipt_with_winner()
+        rt_1b_before = runtime_state.load_runtime_state(self.config)
+        receipt_worker_1b = rt_1b_before["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"]
+        orig_start_ticks = supervisor.worker_pid_start_ticks
+
+        def _reused_ticks(pid: int | None, proc_root: Path | None = None) -> int | None:
+            if pid == live_pid and proc_root is None:
+                return int(live_ticks) + 999
+            return orig_start_ticks(pid, proc_root=proc_root)
+
+        with mock.patch.object(supervisor, "worker_pid_start_ticks", side_effect=_reused_ticks):
+            self.assertTrue(supervisor.pid_is_alive(live_pid))
+            self.assertTrue(supervisor._runtime_launch_worker_is_conclusively_exited(receipt_worker_1b))
+            self.assertIsNone(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+
+        rt_1b_mid = runtime_state.load_runtime_state(self.config)
+        self.assertEqual((rt_1b_mid.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+        self.assertEqual(set(rt_1b_mid["workers"]), {"run-winner"})
+        self.assertEqual(rt_1b_mid["queue"]["events"]["evt-restore-1"]["run_id"], "run-winner")
+        events_1b = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rec_1b = [e for e in events_1b if e.get("type") == "runtime_phase_launch_reservation_reconciled"]
+        self.assertEqual(len(rec_1b), 1)
+        self.assertEqual(rec_1b[0]["worker_run_id"], "run-original")
+        self.assertEqual(rec_1b[0]["winning_run_id"], "run-winner")
+
+        for _ in range(2):
+            stack_1b, _d1b, _b1b = self._run_cycle_patches(run_id_factory=lambda req: f"run-{req.task_id}-new")
+            with stack_1b, self._real_ai_status_bridge() as real_drain_1b:
+                with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_1b):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+        rt_1b_after = runtime_state.load_runtime_state(self.config)
+        self.assertIn("run-TASK-B-new", rt_1b_after["workers"])
+        self.assertEqual(next(t for t in supervisor.load_status(self.config)["tasks"] if t["id"] == "TASK-B")["status"], "in_progress")
+
+        # Subcase 1C: Proven dead PID control reconciles and unblocks B.
+        _seed_obsolete_receipt_with_winner()
+        rt_1c = runtime_state.load_runtime_state(self.config)
+        receipt_worker_1c = rt_1c["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"]
+        self._mark_worker_exited(receipt_worker_1c)
+        runtime_state.save_runtime_state(self.config, rt_1c)
+        self.assertTrue(supervisor._runtime_launch_worker_is_conclusively_exited(receipt_worker_1c))
+        for _ in range(2):
+            stack_1c, _d1c, _b1c = self._run_cycle_patches(run_id_factory=lambda req: f"run-{req.task_id}-new")
+            with stack_1c, self._real_ai_status_bridge() as real_drain_1c:
+                with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_1c):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+        rt_1c_after = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_1c_after)
+        self.assertEqual((rt_1c_after.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+        self.assertEqual(rt_1c_after["queue"]["events"]["evt-restore-1"]["run_id"], "run-winner")
+        self.assertIn("run-TASK-B-new", rt_1c_after["workers"])
+        self.assertEqual(next(t for t in supervisor.load_status(self.config)["tasks"] if t["id"] == "TASK-B")["status"], "in_progress")
+
+    def test_p1_obsolete_launch_receipt_rejects_identity_conflict_against_completed_or_competing_queue(self) -> None:
+        live_pid = os.getpid()
+        live_ticks = supervisor.worker_pid_start_ticks(live_pid)
+        self.assertIsNotNone(live_ticks)
+        future_iso = (datetime.now(timezone.utc) + timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+
+        def _seed_crash_with_completed_b() -> str:
+            self.setUp()
+            self._seed_restored_workers(
+                [
+                    ("TASK-A", "Codex", "Codex2", "todo"),
+                    ("TASK-B", "Codex2", "Codex", "todo"),
+                ]
+            )
+            rt_seed = runtime_state.load_runtime_state(self.config)
+            st_seed = supervisor.load_status(self.config)
+            task_map_seed = {t["id"]: t for t in st_seed["tasks"]}
+            for idx, (tid, owner) in enumerate((("TASK-A", "Codex"), ("TASK-B", "Codex2")), start=1):
+                q_ev = rt_seed["queue"]["events"][f"evt-restore-{idx}"]
+                t_obj = task_map_seed[tid]
+                real_ev = supervisor.build_dispatch_event(
+                    t_obj,
+                    owner,
+                    supervisor.REASON_OWNED_READY,
+                    task_map_seed,
+                    config=self.config,
+                )
+                q_ev["created_at"] = f"2026-12-13T00:00:0{idx}Z"
+                q_ev["intent"]["created_at"] = q_ev["created_at"]
+                q_ev["intent"]["event_key"] = real_ev["key"]
+                q_ev["intent"]["message"] = real_ev.get("message") or f"wake {tid}"
+                q_ev["intent"]["metadata"] = dict(real_ev.get("metadata") or {})
+                q_ev["intent"]["metadata"]["task_generation"] = 1
+                q_ev["intent"]["metadata"]["recovery_receipt_id"] = f"rcpt-{tid}"
+            # Complete TASK-B first so only TASK-A launches and crashes right after launch_receipt.
+            rt_seed["queue"]["events"]["evt-restore-2"]["status"] = "completed"
+            rt_seed["queue"]["events"]["evt-restore-2"]["run_id"] = "run-b-done"
+            rt_seed["queue"]["events"]["evt-restore-2"]["lease_owner"] = "run-b-done"
+            rt_seed["workers"]["run-b-done"] = {
+                "run_id": "run-b-done",
+                "task_id": "TASK-B",
+                "task_generation": 1,
+                "agent_id": "codex2",
+                "provider": "codex2",
+                "logical_agent_id": "codex2",
+                "queue_event_id": "evt-restore-2",
+                "status": "completed",
+                "exit_code": 0,
+                "recovery_receipt_id": "rcpt-TASK-B",
+            }
+            runtime_state.save_runtime_state(self.config, rt_seed)
+            for t_item in st_seed["tasks"]:
+                if t_item["id"] == "TASK-B":
+                    t_item["status"] = "review"
+                    t_item["generation"] = 2
+            self._seed_canonical(st_seed)
+
+            real_persist_receipt = supervisor._persist_runtime_phase_launch_receipt
+
+            def _persist_then_crash(cfg, state, worker_record):
+                real_persist_receipt(cfg, state, worker_record)
+                raise RuntimeError("simulated crash right after durable launch_receipt")
+
+            stack_crash, _dc, _bc = self._run_cycle_patches(run_id_factory=lambda _req: "run-original")
+            with stack_crash, self._real_ai_status_bridge() as real_drain_crash:
+                with (
+                    mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_crash),
+                    mock.patch.object(supervisor, "_persist_runtime_phase_launch_receipt", side_effect=_persist_then_crash),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "simulated crash right after durable launch_receipt"):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            lambda state: supervisor.process_queue(self.config, state),
+                        )
+
+            rt_now = runtime_state.load_runtime_state(self.config)
+            return str(rt_now["supervisor"]["runtime_phase_reservations"]["process_queue"]["token"])
+
+        # Subcase 2A: Intent A stays queued while exited receipt worker points at unrelated completed B.
+        for receipt_task_id in ("TASK-B", "TASK-A"):
+            with self.subTest(receipt_task_id=receipt_task_id):
+                token_2a = _seed_crash_with_completed_b()
+                rt_2a = runtime_state.load_runtime_state(self.config)
+                res_2a = rt_2a["supervisor"]["runtime_phase_reservations"]["process_queue"]
+                rw_2a = res_2a["launch_receipt"]["worker"]
+                self._mark_worker_exited(rw_2a)
+                rw_2a["queue_event_id"] = "evt-restore-2"
+                rw_2a["task_id"] = receipt_task_id
+                runtime_state.save_runtime_state(self.config, rt_2a)
+
+                binding_2a = supervisor._validate_launch_intent_binding(
+                    intent=res_2a["launch_intent"],
+                    worker=rw_2a,
+                )
+                self.assertTrue(binding_2a["identity_conflict"])
+                self.assertFalse(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+                with mock.patch.object(supervisor, "process_queue", wraps=supervisor.process_queue) as pq_spy_2a:
+                    stack_2a, _d2a, _b2a = self._run_cycle_patches(run_id_factory=lambda req: f"run-{req.task_id}-new")
+                    with stack_2a, self._real_ai_status_bridge() as real_drain_2a:
+                        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_2a):
+                            supervisor.run_once(self.config, quiet=True, once=True)
+                self.assertEqual(pq_spy_2a.call_count, 0)
+
+                rt_2a_after = runtime_state.load_runtime_state(self.config)
+                kept_res_2a = (rt_2a_after.get("supervisor") or {}).get("runtime_phase_reservations", {}).get("process_queue")
+                self.assertIsInstance(kept_res_2a, dict)
+                self.assertEqual(kept_res_2a["token"], token_2a)
+                self.assertEqual(kept_res_2a["launch_intent"]["task_id"], "TASK-A")
+                self.assertEqual(kept_res_2a["launch_intent"]["queue_event_id"], "evt-restore-1")
+                self.assertEqual(kept_res_2a["launch_receipt"]["worker"]["queue_event_id"], "evt-restore-2")
+                self.assertEqual(kept_res_2a["launch_receipt"]["worker"]["task_id"], receipt_task_id)
+                self.assertEqual(rt_2a_after["queue"]["events"]["evt-restore-1"]["status"], "queued")
+                self.assertEqual(rt_2a_after["queue"]["events"]["evt-restore-2"]["status"], "completed")
+                self.assertEqual(rt_2a_after["queue"]["events"]["evt-restore-2"]["run_id"], "run-b-done")
+                self.assertEqual(rt_2a_after["queue"]["events"]["evt-restore-2"]["lease_owner"], "run-b-done")
+                self.assertEqual(rt_2a_after["workers"], {})
+                events_2a = [
+                    json.loads(line)
+                    for line in (self.log_path.read_text(encoding="utf-8").splitlines() if self.log_path.exists() else [])
+                    if line.strip()
+                ]
+                self.assertEqual([e for e in events_2a if e.get("type") == "runtime_phase_launch_reservation_reconciled"], [])
+
+        def _make_winner_worker(status_value: str) -> dict[str, Any]:
+            return {
+                "run_id": "run-winner",
+                "task_id": "TASK-A",
+                "task_generation": 1,
+                "agent_id": "codex",
+                "provider": "codex",
+                "logical_agent_id": "codex",
+                "queue_event_id": "evt-restore-1",
+                "status": status_value,
+                "lease_acquired_at": supervisor.utc_now(),
+                "lease_expires_at": future_iso,
+                "pid": live_pid,
+                "pid_start_ticks": live_ticks,
+                "workspace_path": str(self.root),
+                "recovery_receipt_id": "rcpt-TASK-A",
+                "request_snapshot": {
+                    "reason": supervisor.REASON_OWNED_READY,
+                    "task_generation": 1,
+                    "metadata": {
+                        "task_generation": 1,
+                        "workspace_path": str(self.root),
+                        "recovery_receipt_id": "rcpt-TASK-A",
+                    },
+                },
+            }
+
+        # Subcase 2B: Generation conflict on competing/completed queue preserves conflicting reservation and winner.
+        for label, q_status in (("competing_started", "started"), ("completed_queue", "completed")):
+            with self.subTest(queue_case=label):
+                self.setUp()
+                self._seed_restored_workers(
+                    [
+                        ("TASK-A", "Codex", "Codex2", "todo"),
+                        ("TASK-B", "Codex2", "Codex", "todo"),
+                    ]
+                )
+                rt_seed_2b = runtime_state.load_runtime_state(self.config)
+                st_seed_2b = supervisor.load_status(self.config)
+                task_map_2b = {t["id"]: t for t in st_seed_2b["tasks"]}
+                for idx, (tid, owner) in enumerate((("TASK-A", "Codex"), ("TASK-B", "Codex2")), start=1):
+                    q_ev = rt_seed_2b["queue"]["events"][f"evt-restore-{idx}"]
+                    t_obj = task_map_2b[tid]
+                    real_ev = supervisor.build_dispatch_event(
+                        t_obj,
+                        owner,
+                        supervisor.REASON_OWNED_READY,
+                        task_map_2b,
+                        config=self.config,
+                    )
+                    q_ev["created_at"] = f"2026-12-13T00:00:0{idx}Z"
+                    q_ev["intent"]["created_at"] = q_ev["created_at"]
+                    q_ev["intent"]["event_key"] = real_ev["key"]
+                    q_ev["intent"]["message"] = real_ev.get("message") or f"wake {tid}"
+                    q_ev["intent"]["metadata"] = dict(real_ev.get("metadata") or {})
+                    q_ev["intent"]["metadata"]["task_generation"] = 1
+                    q_ev["intent"]["metadata"]["recovery_receipt_id"] = f"rcpt-{tid}"
+                runtime_state.save_runtime_state(self.config, rt_seed_2b)
+
+                real_persist_2b = supervisor._persist_runtime_phase_launch_receipt
+
+                def _persist_then_crash_2b(cfg, state, worker_record):
+                    real_persist_2b(cfg, state, worker_record)
+                    raise RuntimeError("simulated crash right after durable launch_receipt")
+
+                stack_c2b, _dc2b, _bc2b = self._run_cycle_patches(run_id_factory=lambda _req: "run-original")
+                with stack_c2b, self._real_ai_status_bridge() as real_drain_c2b:
+                    with (
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_c2b),
+                        mock.patch.object(supervisor, "_persist_runtime_phase_launch_receipt", side_effect=_persist_then_crash_2b),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "simulated crash right after durable launch_receipt"):
+                            supervisor._run_reserved_runtime_phase(
+                                self.config,
+                                "process_queue",
+                                lambda state: supervisor.process_queue(self.config, state),
+                            )
+
+                rt_2b = runtime_state.load_runtime_state(self.config)
+                res_2b = rt_2b["supervisor"]["runtime_phase_reservations"]["process_queue"]
+                token_2b = str(res_2b["token"])
+                rw_2b = res_2b["launch_receipt"]["worker"]
+                self._mark_worker_exited(rw_2b)
+                rw_2b["task_generation"] = 2
+                rt_2b["workers"]["run-winner"] = _make_winner_worker(
+                    "running" if q_status == "started" else "completed"
+                )
+                q_a_2b = rt_2b["queue"]["events"]["evt-restore-1"]
+                q_a_2b["status"] = q_status
+                q_a_2b["run_id"] = "run-winner"
+                q_a_2b["lease_owner"] = "run-winner"
+                q_a_2b["lease_expires_at"] = future_iso
+                q_a_2b["recovery_receipt_id"] = "rcpt-TASK-A"
+                runtime_state.save_runtime_state(self.config, rt_2b)
+
+                self.assertFalse(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+                rt_2b_after = runtime_state.load_runtime_state(self.config)
+                kept_res_2b = (rt_2b_after.get("supervisor") or {}).get("runtime_phase_reservations", {}).get("process_queue")
+                self.assertIsInstance(kept_res_2b, dict)
+                self.assertEqual(kept_res_2b["token"], token_2b)
+                self.assertEqual(kept_res_2b["launch_receipt"]["worker"]["task_generation"], 2)
+                if q_status == "started":
+                    self.assertEqual(set(rt_2b_after["workers"]), {"run-winner"})
+                else:
+                    self.assertEqual(rt_2b_after["workers"], {})
+                self.assertEqual(rt_2b_after["queue"]["events"]["evt-restore-1"]["status"], q_status)
+                self.assertEqual(rt_2b_after["queue"]["events"]["evt-restore-1"]["run_id"], "run-winner")
+                self.assertEqual(rt_2b_after["queue"]["events"]["evt-restore-1"]["lease_owner"], "run-winner")
+                events_2b = [
+                    json.loads(line)
+                    for line in (self.log_path.read_text(encoding="utf-8").splitlines() if self.log_path.exists() else [])
+                    if line.strip()
+                ]
+                self.assertEqual([e for e in events_2b if e.get("type") == "runtime_phase_launch_reservation_reconciled"], [])
+
+        # Subcase 2C: Valid exited-worker control with exact matching identity reconciles and launches B.
+        rt_2c = runtime_state.load_runtime_state(self.config)
+        rw_2c = rt_2c["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"]
+        rw_2c["task_generation"] = 1
+        rt_2c["queue"]["events"]["evt-restore-1"]["status"] = "started"
+        rt_2c["workers"]["run-winner"] = _make_winner_worker("running")
+        runtime_state.save_runtime_state(self.config, rt_2c)
+
+        for _ in range(2):
+            stack_2c, _d2c, _b2c = self._run_cycle_patches(run_id_factory=lambda req: f"run-{req.task_id}-new")
+            with stack_2c, self._real_ai_status_bridge() as real_drain_2c:
+                with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_2c):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+
+        rt_2c_after = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_2c_after)
+        self.assertEqual((rt_2c_after.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+        self.assertIn("run-winner", rt_2c_after["workers"])
+        self.assertIn("run-TASK-B-new", rt_2c_after["workers"])
+        self.assertEqual(next(t for t in supervisor.load_status(self.config)["tasks"] if t["id"] == "TASK-B")["status"], "in_progress")
+        events_2c = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len([e for e in events_2c if e.get("type") == "runtime_phase_launch_reservation_reconciled"]), 1)
+
     def test_p1_gen3_recovery_requires_canonical_receipt_exact_queue_and_retry_lineage_under_final_lock(self) -> None:
         def _seed_gen3_pair(*, task_ids: tuple[str, ...] = ("TASK-A", "TASK-B"), with_queue: bool = False) -> dict[str, str]:
             self.setUp()
