@@ -86,7 +86,8 @@
       "Multiple tenants (t1, t2) with decoy matching rows excluded at SQL level.",
       "User, role, and group grants plus immediate revocation removal across both shared and collection scopes.",
       "Partial/infix tokens ('eedle', 'usd_v2'), multi-token ('eedle momen'), CJK ('均線'), Japanese ('日本語'), accented ('café', 'naïv'), decomposed U+0130 ('i\\u0307'), and tsquery metacharacters (\"a'b\\c:*&\").",
-      "Identical-timestamp (Clock frozen) keyset cursor continuity (search_row_id tie-breaker) across 52-row 3-page walks (20+20+12) and limit=2 full MemoryLibraryRepository parity across all 5 scopes (all/mine/collection/shared/tenant)."
+      "Distinct-timestamp keyset cursor continuity across the 260,000-row / 52-match 3-page walk (20+20+12, unique IDs, t2 decoys excluded) in test_pg16_selective_260k_search_uses_gin_for_count_and_page_and_preserves_substring_semantics (test_library_normalized_pg.py:2564,2604-2616).",
+      "Identical-timestamp (frozen Clock '2026-06-22T10:00:00Z') keyset cursor continuity (search_row_id DESC tie-breaker) at limit=2 with full MemoryLibraryRepository parity across all 5 scopes (all/mine/collection/shared/tenant) in test_pg16_search_acl_revoked_grants_partial_multilingual_and_cursor_parity (test_library_normalized_pg.py:2626-2728)."
     ]
   },
   "upgrade_compatibility": {
@@ -131,11 +132,16 @@
       "scale_260k_thin_rows": "Adding '^ng1' + '~' grams across 260,000 thin rows added 74,113,024 B total relation size (~285.1 B/row avg; idx_lib_search_tsv 18,726,912 -> 34,562,048 B)."
     },
     "projection_budget_vs_vector_index_overhead": "library_repository.py:358 (_tenant_retained_bytes_conn) counts ONLY octet_length(projection_json::text) (<=2 KiB canonical / <=3,072 B CHECK; verified delta == proj_b in PG16 regression). It intentionally excludes physical search_vector (TOASTed tsvector up to 154,324 B detoasted), extra.search_text (up to 13,266 UTF-8 B), heap/TOAST framing, and GIN idx_lib_search_tsv index pages; live pg_total_relation_size calibration stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208.",
-    "search_writer_frozen_scale_budget": {
-      "cadence": "Synchronous in-TX upsert/delete inside existing Library write UoW (create/update/delete asset, publish/deprecate/unlist/revoke release, add/update/remove collection); 0 background jobs, 0 replay writes, <=200 mutations/user/day (<=8 search row changes/op).",
-      "count_and_cap_at_N1000": "At frozen N=1,000 users: <=50,000 private_asset (50/user) + <=200,000 collection_entry (200/user) + <=10,000 shared_release (tenant release cap; 0 per-recipient duplication) = <=260,000 retained rows; <=507.82 MiB logical projection_json (2 KiB/row); tenant writes fail closed at 64 GiB tenant cap (429 library_quota_reached).",
-      "growth_per_day": "Gross write churn <= 1,000 * 200 * 8 = <=1.6M row upserts/day (<=3.05 GiB/day logical projection churn). Net retained row growth is 0/day once steady-state caps (<=260,000 rows) are reached because updates use deterministic PK ON CONFLICT (search_row_id) DO UPDATE in place.",
-      "cleanup": "Deterministic synchronous DELETE in source TX on asset hard-delete/tombstone (priv:<id>), release unlist/revoke (rel:<id>), and collection remove (col:<tenant>:<user>:<asset>); in-place upsert on metadata/state updates; PG autovacuum + GIN fastupdate/pending-list cleanup reclaim dead heap/TOAST/GIN tuples with 0 new schedulers."
+    "search_writer_frozen_target_vs_actual": {
+      "frozen_target_sd_and_manifest": "SD_FREEZE_LIBRARY_PERSISTENCE.md §4.2 and docs/operations/storage-manifest.json:7952 declare synchronous in-TX writes with <=8 search row changes/op (<=16 KiB logical projection_json at <=2 KiB/row), <=200 mutations/user/day, 0 per-recipient duplication, <=1.6M upserts/day and <=3.05 GiB/day logical churn at N=1,000, and <=260,000 steady-state retained rows (507.82 MiB logical projection_json).",
+      "actual_code_write_amplification": "Pre-existing library_service.py:768-789 (_reindex_asset) reindexes priv:<asset_id> plus every published/deprecated rel:<release_id> with fresh updated_at=now on asset PATCH (:1003), publish (:1208), release lifecycle (:1369), and grant put/revoke (:1433,:1462). library_pg.py:394-409 unconditionally ON CONFLICT (search_row_id) DO UPDATEs every row, rewriting xmin, updated_at, heap tuple, TOASTed search_vector, and GIN idx_lib_search_tsv entries even for unchanged releases. No explicit <=8 writes/op or per-asset release cap exists (LIBRARY_MAX_METADATA_BYTES_PER_OP=16,384 B checks request metadata only; LIBRARY_MAX_TENANT_RELEASES=10,000 is tenant-wide). Through LibraryService, the only incidental cap is LIBRARY_MAX_REVISIONS_PER_ASSET=20 (library_service.py:884-896: 1 required current_draft_revision_id + <=19 release revisions), bounding _reindex_asset() to <=20 upserts/op (1 priv + <=19 rel, 2.5x frozen <=8/op; _reindex_asset itself has no loop cap).",
+      "pg16_reproduction": "Disposable PG16 (make_workspace + create_widget(title='testbudget')): 9 publishes (tenant_published, releaseVersion 1.0.1..1.0.9, listingTitle='中'*150, listingSummary='文'*400, carrying ETags) all returned 201; publish 8 wrote 9 rows and publish 9 wrote 10 rows. Next-day 3 title-only PATCHes (testbudget1..3, fresh keys, current If-Match) all returned 200 and each mutated xmin and updated_at on all 10/10 rows in 1 TX: 17,402 B canonical projection_json (17,612 B SQL projection_json::text, >16 KiB before vector overhead), 1,802 B stored / 16,436 B detoasted search_vector, 14,941 B extra.search_text. Continuing publishes 1.0.10..1.0.19 (all 201) reached 20 rows; publish 1.0.20 returned 429 library_quota_reached ('Revision limit (20 per asset) reached'). Title-only PATCH at 20 rows (testbudget20) returned 200 and mutated xmin and updated_at on all 20/20 rows: 36,483 B canonical projection_json, 36,903 B SQL text, 3,630 B stored / 34,524 B detoasted search_vector, 31,522 B extra.search_text.",
+      "defensible_actual_churn_bounds_at_N1000": {
+        "steady_state_retained_cap": "Unchanged at <=260,000 rows (50,000 private_asset + 200,000 collection_entry + 10,000 shared_release; <=507.82 MiB logical projection_json; tenant writes fail closed at 64 GiB 429 library_quota_reached); net retained row growth is 0/day at cap because PK ON CONFLICT DO UPDATE updates in place.",
+        "logical_projection_churn_per_op_and_day": "Under LibraryService's incidental <=20 rows/op (1 priv + <=19 rel) * 200 ops/user/day * 1,000 users: <=4,000,000 upserts/day (2.5x frozen 1.6M/day), <=40 KiB/op canonical projection_json (<=60 KiB/op at 3,072 B SQL text CHECK), and <=7.63 GiB/day canonical logical projection churn (<=11.44 GiB/day SQL text CHECK; 2.5x frozen 3.05 GiB/day).",
+        "unresolved_physical_write_amplification_bound": "UNRESOLVED under current pre-existing library_service.py + storage-manifest.json: LIBRARY_MAX_METADATA_BYTES_PER_OP and _tenant_retained_bytes_conn exclude search_vector (<=154,324 B detoasted worst-case/row), extra.search_text (<=12,264 B UTF-8 under 8 KiB listing cap), and GIN idx_lib_search_tsv tuple/pending-list churn. At <=20 upserts/op, worst-case detoasted search_vector rewrite volume reaches <=3,086,480 B (~2.94 MiB/op) and <=574.90 GiB/day detoasted at 4M upserts/day before TOAST compression and GIN/WAL overhead. Closing this bound requires an out-of-scope RC4 service/manifest follow-up (skip unchanged release rows in _reindex_asset and/or enforce a per-op search-write bound, plus hosted pg_total_relation_size/WAL calibration).",
+        "cleanup": "Deterministic synchronous DELETE in source TX on asset hard-delete/tombstone (priv:<id>), release unlist/revoke (rel:<id>), and collection remove (col:<tenant>:<user>:<asset>); in-place upsert on metadata/state updates; PG autovacuum + GIN fastupdate/pending-list cleanup reclaim dead heap/TOAST/GIN tuples with 0 new schedulers."
+      }
     }
   },
   "legacy_cleanup": {
@@ -157,20 +163,24 @@
   ],
   "tests_and_verification": [
     {
+      "cmd": ".venv-pantheon/bin/python3 -c '<disposable PG16 agora-viz-r2-budget-repro: 9 publishes 1.0.1..1.0.9 + 3 next-day PATCHes + publishes 1.0.10..1.0.20 + 20-row PATCH>'",
+      "result": "publish 1..9 -> 201 (publish 8=9 rows, publish 9=10 rows); PATCH 1..3 -> 200 (10/10 xmin & updated_at changed, 17,402 B canonical / 17,612 B SQL projection, 1,802 B stored / 16,436 B detoasted vector, 14,941 B search_text); publish 19 -> 20 rows (201); publish 20 -> 429 library_quota_reached; 20-row PATCH -> 200 (20/20 changed, 36,483 B canonical / 36,903 B SQL, 3,630 B stored / 34,524 B detoasted, 31,522 B search_text) (exit 0)"
+    },
+    {
       "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-search-restore-pg16\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/trading_room/\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
-      "result": "310 passed, 0 failed, 0 skipped, 4 warnings in 519.32s (exit 0)"
+      "result": "310 passed, 0 failed, 0 skipped, 4 warnings in 519.32s (exit 0, at unchanged code head 856f0cf24; no .py/.sql modified after)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_library_persistence.py services/control-plane/bff/agora/trading_room/test_postgres_store.py",
-      "result": "49 passed, 0 failed, 8 skipped (PG-only tests without TEST_DATABASE_URL), 3 warnings in 51.94s (exit 0)"
+      "result": "49 passed, 0 failed, 8 skipped (PG-only tests without TEST_DATABASE_URL), 3 warnings in 54.91s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_bff_test_architecture.py tests/agora_write_owner/ services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/tests/test_agora_shadow_mode.py services/control-plane/bff/agora/test_widget_runtime_status.py",
-      "result": "186 passed, 0 failed, 1 skipped (PG-only test without TEST_DATABASE_URL), 3 warnings in 185.57s (exit 0)"
+      "result": "186 passed, 0 failed, 1 skipped (PG-only test without TEST_DATABASE_URL), 3 warnings in 185.57s (exit 0, at unchanged code head 856f0cf24; no .py/.sql modified after)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_tenant_fallback_audit.py",
-      "result": "140 passed, 0 failed, 1 skipped, 3 warnings in 63.89s (exit 0)"
+      "result": "140 passed, 0 failed, 1 skipped, 3 warnings in 63.89s (exit 0, at unchanged code head 856f0cf24; no .py/.sql modified after)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
@@ -178,10 +188,11 @@
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m unittest scripts/git/test_diff_budget.py",
-      "result": "Ran 13 tests in 2.899s, OK (exit 0)"
+      "result": "Ran 13 tests in 2.800s, OK (exit 0)"
     }
   ],
   "residual_findings": [
-    "Same-pair hosted Library search, scale, and backup/restore operator evidence stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208."
+    "Same-pair hosted Library search, scale, and backup/restore operator evidence stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208.",
+    "RC4 residual (pre-existing service/manifest mismatch, out of scope for this task; coordinator to attach to RC4 in docs/operations/problem-register.md): docs/operations/storage-manifest.json:7952 and SD_FREEZE_LIBRARY_PERSISTENCE.md §4.2 declare <=8 search row changes (<=16 KiB logical projection)/op and <=3.05 GiB/day, whereas library_service.py:768-789,1003,1208,1369,1433,1462 (_reindex_asset) + library_pg.py:394-409 unconditionally rewrite priv:<asset_id> plus all published/deprecated rel:<release_id> rows with fresh updated_at on every asset PATCH/publish/lifecycle/grant op, bounded only incidentally at <=20 rows/op (1 priv + <=19 rel, 2.5x target) by LIBRARY_MAX_REVISIONS_PER_ASSET=20 (PG16 verified: 9 publishes -> 10 rows, title-only PATCH rewrote all 10 rows / 17,402 B canonical / 17,612 B SQL projection + 1,802 B stored / 16,436 B detoasted vector; 19 publishes -> 20 rows, 20th -> 429 library_quota_reached, 20-row PATCH rewrote all 20 rows / 36,483 B canonical projection). Physical heap/TOAST/GIN/WAL rewrite bound remains unresolved until an RC4 owning follow-up narrows _reindex_asset to mutated rows / enforces a per-op search-write bound and reconciles storage-manifest.json without relaxing caps."
   ]
 }
