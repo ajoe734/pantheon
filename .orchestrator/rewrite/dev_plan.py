@@ -1,0 +1,219 @@
+"""Pantheon Dev plan revisions inside the shared supervisor's board transaction."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from copy import deepcopy
+from pathlib import Path
+
+import common
+from runtime_state import runtime_admission_lock_path
+from rewrite.runtime_authority import validate_supervisor_launch_authority
+from rewrite.task_state_store import SnapshotTransaction, TERMINAL_TASK_STATUSES
+
+_PLAN_FIELDS = {"artifacts", "depends_on", "brief", "next"}
+_RESERVED = {
+    "execution_authorization", "execution_authorization_policy", "dev_bridge",
+    "catalog_task_contract_sha256", "artifact_conflict_guard", "proof_ownership",
+    "archive_collision_disposition", "operator_acceptance", "operator_hold",
+    "human_gate", "requires_human_approval", "dispatch_hold_reason", "non_dispatchable",
+    "review_decision_intent", "review_decision_intent_recovery", "review_decision_resume",
+    "review_requeue_intent", "review_binding", "delivery_binding", "review_file",
+    "review_evidence", "github_review_bridge", "integration_receipt", "finalize_intent",
+    "delivery", "merge_sha", "approved_head", "candidate_sha", "approval_binding",
+}
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _authority(api, state):
+    root = Path(__file__).resolve().parents[2]
+    _require(api is sys.modules.get("ai_status") and api.ROOT == root
+             and Path(api.__file__).resolve() == root / "scripts/ai_status.py",
+             "expected the installed ai_status module")
+    markers = (*api.AUTO_WORKER_ENV_MARKERS, "ORCH_TASK_ID", "ORCH_AGENT_ID",
+               "ORCH_HEARTBEAT_PATH", "ORCH_RUNNER_STATUS_PATH", "PANTHEON_WORKER_AGENT")
+    _require(os.getenv("AI_NAME") == api.current_actor() == "Orchestrator"
+             and not any(os.getenv(key) for key in markers)
+             and not getattr(api._STATUS_COMMAND_LEASE_LOCAL, "binding", None),
+             "only the local Orchestrator may revise plans")
+    tx = getattr(api._TASK_STATE_TRANSACTION_LOCAL, "transaction", None)
+    _require(isinstance(tx, SnapshotTransaction)
+             and isinstance(getattr(api._ACTIVITY_TRANSACTION_LOCAL, "events", None), list),
+             "authoritative transaction and buffered activity required")
+    api.validate_status_command_runtime_binding()
+    _require(Path.cwd() == api.STATUS_ROOT and os.getenv(api.STATUS_ROOT_ENV) == str(api.STATUS_ROOT),
+             "wrong local coordination root")
+    live_path = Path(os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"])
+    _require(live_path.is_absolute(), "absolute live supervisor config required")
+    live = json.loads(api.read_regular_file_bytes(live_path, source="Dev plan binding"))
+    binding = common.canonical_task_state_identity(live)
+    _require(binding == common.canonical_task_state_identity_from_environment(
+        status_root=api.STATUS_ROOT, event_log=tx._event_path), "wrong TaskStore binding")
+    _require(live["watchdog"]["supervisor_command"], "missing promoted runtime")
+    validate_supervisor_launch_authority(live, supervisor_path=root / ".orchestrator/supervisor.py")
+    repo = api.resolve_repository(live, "pantheon")
+    _require(state["project"] == "pantheon" and repo["repo"] == "ajoe734/pantheon"
+             and live["branch_workflow"]["dev_branch"] == repo["default_branch"] == "dev",
+             "only Pantheon Dev is supported")
+
+    config = api.load_config()
+    runtime_path = api._resolve_runtime_source_leaf(config, "state_file")
+    _require(runtime_path == common.config_path(live, "state_file"), "wrong runtime source")
+    held, _ = common._stable_lock_state()
+    for plane, path in (("runtime_admission", runtime_admission_lock_path(config)),
+                        ("task_state", common.canonical_task_state_lock_path(api.STATUS_FILE))):
+        lock = held.get(str(path))
+        _require(lock and lock["plane"] == plane and (plane != "task_state" or not lock["shared"]),
+                 f"missing {plane} lock")
+        common._assert_stable_lock_identity(path, lock["handle"].fileno())
+    _require(state == api.load_state(), "plan must start from the current TaskStore snapshot")
+    runtime = json.loads(api.read_regular_file_bytes(runtime_path, source="Dev plan admission"))
+    _require(runtime["version"] == 2, "expected V2 runtime")
+    return live, runtime
+
+
+def _editable(api, live, task):
+    _require(task["status"] in {"todo", "blocked"}, "plan requires pre-dispatch task")
+    _require(api.validate_task_repository_scope(live, task) == "pantheon"
+             and task.get("project", "pantheon") == "pantheon"
+             and task.get("environment", "dev") == "dev"
+             and task.get("target_branch", "dev") == "dev", "outside Pantheon Dev")
+    _require(task["owner"] != "Human/Ops"
+             and task.get("task_class") not in {"release", "external", "human_gate", "security", "live"}
+             and not any(task.get(key) for key in _RESERVED), "reserved task or delivery authority")
+    api._dependency_contract_validate_worker_recovery(task["id"], task)
+
+
+def _strings(value, label):
+    _require(isinstance(value, list) and all(
+        isinstance(item, str) and item and item == item.strip() and item.isprintable()
+        for item in value
+    ) and len(set(value)) == len(value), f"invalid or duplicate {label}")
+    return list(value)
+
+
+def _artifacts(api, live, task, value):
+    paths = _strings(value, "artifacts")
+    previous = set(task.get("artifacts", []))
+    required = set(task.get("required_artifacts", []))
+    required.update(p for p in previous if api._EVIDENCE_MANIFEST_ARTIFACT_RE.search(p))
+    _require(paths and required.issubset(paths), "retain required artifacts and evidence")
+    for raw in set(paths) - previous:
+        _require(api._normalize_contract_artifact(raw) == raw and raw != "."
+                 and not raw.startswith(("-", "~")) and not any(c in raw for c in ":*?[]"),
+                 "expected a literal repository path")
+        path = Path(raw)
+        _require(not {".git", ".ssh", ".codex", ".orchestrator", "ai-task-archive"}.intersection(path.parts)
+                 and not any(part == ".env" or part.startswith(".env.") for part in path.parts)
+                 and raw not in {"ai-status.json", "ai-activity-log.jsonl", "current-work.md"},
+                 "protected path")
+        for root in (api.STATUS_ROOT, api.ROOT):
+            target = root / path
+            _require(target.resolve() == target and not target.is_dir(), "symlink or directory")
+    _require(api.validate_task_repository_scope(live, {**task, "artifacts": paths}) == "pantheon",
+             "cross-repository scope")
+    return paths
+
+
+def _dependencies(api, state, task, candidate, value):
+    old = _strings(task.get("depends_on", []), "existing dependencies")
+    deps = _strings(value, "dependencies")
+    tracks = task.get("dependency_tracks", {})
+    _require(isinstance(tracks, dict) and all(
+        k in old and v in {"functional", "hosted", "terminal"} for k, v in tracks.items()
+    ), "invalid existing dependency tracks")
+    resolver = api.task_resolver(dict(state))
+    _require(len(deps) <= 256 and task["id"] not in deps, "invalid dependency list")
+    for dep in deps:
+        source = resolver.get(dep)
+        _require(source and source.get("terminal_outcome") != "superseded",
+                 "unknown or superseded dependency")
+    for dep in set(old) - set(deps):
+        _require(api.dependency_is_satisfied(resolver, dep, task),
+                 f"unfinished prerequisite: {dep}")
+    candidate["depends_on"] = deps
+    if "dependency_tracks" in task:
+        candidate["dependency_tracks"] = {k: v for k, v in tracks.items() if k in deps}
+
+
+def _validate_writers(api, state, tasks, candidate):
+    key = candidate["id"]
+    api.enforce_artifact_conflict_admission(state, candidate)
+    prospective = {**tasks, key: candidate}
+    api._dependency_contract_reachability(prospective, terminal_only=False)
+    after = api._dependency_contract_reachability(prospective, terminal_only=True)
+    before = api._dependency_contract_reachability(tasks, terminal_only=True)
+    scope = api._normalized_task_artifact_scope(candidate)
+    previous = api._normalized_task_artifact_scope(tasks[key])
+    for other, row in tasks.items():
+        if other == key or row["status"] in TERMINAL_TASK_STATUSES:
+            continue
+        other_scope = api._normalized_task_artifact_scope(row)
+        for repo, path in scope:
+            if not any(repo == r and api._artifact_paths_overlap(path, p) for r, p in other_scope):
+                continue
+            ordered = other in after[key] or key in after[other]
+            if (repo, path) not in previous:
+                _require(ordered and row["status"] in {"todo", "blocked"},
+                         f"conflicting writer: {other}")
+            if other in before[key] or key in before[other]:
+                _require(ordered, f"lost writer ordering: {other}")
+
+
+def _prepare(api, state, task_id, expected_sha256, changes, reason):
+    live, runtime = _authority(api, state)
+    _require(isinstance(changes, dict) and changes and changes.keys() <= _PLAN_FIELDS,
+             "unsupported or empty plan")
+    _require(isinstance(reason, str) and reason.strip() and len(reason) <= 4096, "reason required")
+    tasks = {row["id"]: row for row in state["tasks"]}
+    _require(len(tasks) == len(state["tasks"]) and task_id in tasks
+             and not api.has_terminal_fact(state, task_id), "unknown, duplicate or terminal task")
+    task = tasks[task_id]
+    _require(api.task_mutation_cas_digest(task) == expected_sha256, "stale plan")
+    _editable(api, live, task)
+    api.validate_reassignment_runtime_admission(task_id)
+    api._dependency_contract_runtime_fence(runtime, {task_id}, tasks)
+
+    candidate = deepcopy(task)
+    if "artifacts" in changes:
+        candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"])
+    if "depends_on" in changes:
+        _dependencies(api, state, task, candidate, changes["depends_on"])
+    if "brief" in changes:
+        note = api.validate_task_brief(changes["brief"])
+        original = task.get("brief", "")
+        _require(isinstance(original, str), "invalid original brief")
+        candidate["brief"] = original + "\n\n[Dev engineering supplement]\n" + note
+        api.validate_task_brief(candidate["brief"])
+    if "next" in changes:
+        step = api.validate_task_brief(changes["next"])
+        _require(len(step) <= 6000, "next too long")
+        candidate["next"] = step
+    _require(candidate != task, "no plan change")
+    _validate_writers(api, state, tasks, candidate)
+    candidate.update(generation=api.task_assignment_generation(task) + 1, last_update=api.iso_now())
+    api.validate_state({**deepcopy(state), "tasks": [
+        candidate if key == task_id else deepcopy(row) for key, row in tasks.items()
+    ]})
+    diff = {k: [task.get(k), v] for k, v in candidate.items() if task.get(k) != v}
+    event = {
+        "ts": candidate["last_update"], "agent": api.current_actor(), "type": "dev_plan_revised",
+        "task_id": task_id, "message": reason.strip(), "changes": diff,
+        "expected_sha256": expected_sha256, "result_sha256": api.task_mutation_cas_digest(candidate),
+    }
+    return task, candidate, event
+
+
+def apply_dev_plan(api, state, *, task_id, expected_sha256, changes, reason):
+    """Stage one revision. The caller owns sync_all and aborts on any exception."""
+    try:
+        task, candidate, event = _prepare(api, state, task_id, expected_sha256, changes, reason)
+        api.append_log(event)
+    except (KeyError, AttributeError, TypeError, OSError, RuntimeError) as exc:
+        raise ValueError(f"Dev plan admission failed: {exc}") from exc
+    task.update(candidate)
