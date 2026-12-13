@@ -5706,7 +5706,7 @@ def validated_queue_intent_binding(
         return False, ""
     intent_receipt = top_receipt or meta_receipt
     record_receipt = str(queue_record.get("recovery_receipt_id") or "").strip()
-    if record_receipt and intent_receipt and record_receipt != intent_receipt:
+    if record_receipt and record_receipt != intent_receipt:
         return False, ""
     return True, intent_receipt
 

@@ -5369,6 +5369,17 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     ),
                     (False, ""),
                 )
+        with self.subTest(queue_record_receipt_without_intent_receipt=True):
+            bad_record_receipt = copy.deepcopy(base_record)
+            bad_record_receipt["recovery_receipt_id"] = "rcpt-other"
+            bad_record_receipt["intent"].pop("recovery_receipt_id", None)
+            bad_record_receipt["intent"]["metadata"].pop("recovery_receipt_id", None)
+            self.assertEqual(
+                common.validated_queue_intent_binding(
+                    bad_record_receipt, event_id="evt-1", task_id="TASK-1", task_generation=1
+                ),
+                (False, ""),
+            )
 
         # Metadata-only receipt on queue intent is valid for both validator and lineage check.
         rt_meta_only = self._base_runtime()

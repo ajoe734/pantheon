@@ -2863,6 +2863,82 @@ def worker_execution_context_files(task_id: str | None) -> list[str]:
     return files
 
 
+def _validate_queue_launch_binding(
+    *,
+    record: Mapping[str, Any] | None,
+    event: Mapping[str, Any],
+    event_id: str,
+    task_id: str,
+    expected_task_generation: Any,
+    canonical_status: Mapping[str, Any] | None = None,
+    task: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Validate cross-copy queue/intent/metadata/receipt bindings before worker launch."""
+
+    norm_event_id = str(event_id or "").strip()
+    norm_task_id = str(task_id or "").strip()
+    expected_gen = _strict_positive_int(expected_task_generation)
+    if not norm_event_id or not norm_task_id or expected_gen is None:
+        return False, ""
+    if not isinstance(event, Mapping):
+        return False, ""
+
+    record_map = record if isinstance(record, Mapping) else {}
+    validation_record = (
+        record_map
+        if "intent" in record_map
+        else {**dict(record_map), "intent": event}
+    )
+    intent_ok, validated_receipt = validated_queue_intent_binding(
+        validation_record,
+        event_id=norm_event_id,
+        task_id=norm_task_id,
+        task_generation=expected_gen,
+    )
+    if not intent_ok:
+        return False, ""
+    if "intent" in record_map:
+        event_ok, event_receipt = validated_queue_intent_binding(
+            {**dict(record_map), "intent": event},
+            event_id=norm_event_id,
+            task_id=norm_task_id,
+            task_generation=expected_gen,
+        )
+        if not event_ok or event_receipt != validated_receipt:
+            return False, ""
+
+    if (
+        validated_receipt
+        and isinstance(canonical_status, Mapping)
+        and isinstance(task, Mapping)
+        and (
+            task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, [])
+            or isinstance(
+                canonical_status.get(WORKER_RECOVERY_RECEIPTS_KEY), Mapping
+            )
+        )
+    ):
+        canonical_receipt = _canonical_worker_recovery_receipt(
+            dict(canonical_status), dict(task)
+        )
+        if (
+            not isinstance(canonical_receipt, Mapping)
+            or str(canonical_receipt.get("receipt_id") or "").strip()
+            != validated_receipt
+            or str(canonical_receipt.get("status") or "").strip()
+            not in {"reassigned", "materialized"}
+        ):
+            return False, ""
+        replacement = canonical_receipt.get("replacement")
+        if (
+            not isinstance(replacement, Mapping)
+            or _strict_positive_int(replacement.get("task_generation"))
+            != expected_gen
+        ):
+            return False, ""
+    return True, validated_receipt
+
+
 def build_request(
     config: dict[str, Any],
     event: dict[str, Any],
@@ -2871,7 +2947,10 @@ def build_request(
 ) -> DeliveryRequest:
     logical_agent = agent_config_for(config, event["target_agent"])
     agent = agent_config_for(config, agent_id_override or event["target_agent"])
-    metadata = dict(event.get("metadata", {}) or {})
+    raw_metadata = event.get("metadata")
+    if raw_metadata is not None and not isinstance(raw_metadata, Mapping):
+        raise ValueError("dispatch event metadata must be a mapping")
+    metadata = dict(raw_metadata or {})
     # Only durable queue intents reach build_request, and their single writer,
     # ``_queue_delivery_event_locked``, stores the task under ``metadata.task``.
     event_task = metadata.get("task")
@@ -2887,11 +2966,33 @@ def build_request(
     dispatch_event_key = str(event.get("event_key") or "").strip()
     if dispatch_event_key:
         metadata.setdefault("dispatch_event_key", dispatch_event_key)
+    event_task_id = str(event.get("task_id") or "").strip()
+    meta_task_id = str(metadata.get("task_id") or "").strip()
+    if event_task_id and meta_task_id and meta_task_id != event_task_id:
+        raise ValueError("dispatch event metadata.task_id disagrees with event.task_id")
+    event_id = str(event.get("event_id") or event.get("queue_event_id") or "").strip()
+    for raw_meta_qid in (metadata.get("event_id"), metadata.get("queue_event_id")):
+        meta_qid = str(raw_meta_qid or "").strip()
+        if event_id and meta_qid and meta_qid != event_id:
+            raise ValueError("dispatch event metadata queue_event_id disagrees with event_id")
     if "task_generation" in event:
+        event_gen = _strict_positive_int(event.get("task_generation"))
+        if metadata.get("task_generation") is not None:
+            meta_gen = _strict_positive_int(metadata.get("task_generation"))
+            if event_gen is None or meta_gen != event_gen:
+                raise ValueError(
+                    "dispatch event metadata.task_generation disagrees with event.task_generation"
+                )
         metadata.setdefault("task_generation", event.get("task_generation"))
-    recovery_receipt_id = str(event.get("recovery_receipt_id") or "").strip()
+    top_receipt = str(event.get("recovery_receipt_id") or "").strip()
+    meta_receipt = str(metadata.get("recovery_receipt_id") or "").strip()
+    if top_receipt and meta_receipt and top_receipt != meta_receipt:
+        raise ValueError(
+            "dispatch event metadata.recovery_receipt_id disagrees with event.recovery_receipt_id"
+        )
+    recovery_receipt_id = top_receipt or meta_receipt
     if recovery_receipt_id:
-        metadata.setdefault("recovery_receipt_id", recovery_receipt_id)
+        metadata["recovery_receipt_id"] = recovery_receipt_id
     model_preference = resolve_agent_model_preference(config, agent)
     if model_preference and "model_preference" not in metadata:
         metadata["model_preference"] = model_preference
@@ -3716,8 +3817,8 @@ def promotion_launch_guard(operation):
                 return False, "runtime_promotion_fenced", None
             result = operation(config, state, *args, **kwargs)
         # The recovery projection child acquires runtime admission itself.
-        # Its canonical receipt is already durable; run projection after unlock,
-        # or batch once per delivery cycle when inside run_once.
+        # When inside a reserved phase with deferred materializations, the
+        # phase flush owns canonical commit and projection after CAS succeeds.
         if (
             isinstance(result, tuple)
             and len(result) > 0
@@ -3725,6 +3826,10 @@ def promotion_launch_guard(operation):
             and request is not None
             and getattr(request, "metadata", {}).get("recovery_receipt_id")
             and config.get("paths", {}).get("status_file")
+            and (
+                _RUNTIME_PHASE_RESERVATION.get() is None
+                or _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS.get() is None
+            )
         ):
             deferred_recovery = _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING.get()
             if deferred_recovery is not None:
@@ -3751,6 +3856,93 @@ def start_worker_for_request(
     activity_message: str | None = None,
     latest_task_map: Mapping[str, dict[str, Any]] | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
+    raw_req_meta = getattr(request, "metadata", None)
+    if raw_req_meta is not None and not isinstance(raw_req_meta, Mapping):
+        return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+    req_meta = raw_req_meta if isinstance(raw_req_meta, Mapping) else {}
+    req_task_id = str(getattr(request, "task_id", "") or "").strip()
+    event_task_id = str(dispatch_event.get("task_id") or "").strip()
+    meta_task_id = str(req_meta.get("task_id") or "").strip()
+    task_ids = {v for v in (req_task_id, event_task_id, meta_task_id) if v}
+    if len(task_ids) > 1:
+        return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+    expected_task_id = next(iter(task_ids), "")
+
+    raw_event_gen = dispatch_event.get("task_generation")
+    raw_meta_gen = req_meta.get("task_generation")
+    parsed_gens: set[int] = set()
+    for raw_g in (raw_event_gen, raw_meta_gen):
+        if raw_g is not None:
+            parsed_g = _strict_positive_int(raw_g)
+            if parsed_g is None:
+                return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+            parsed_gens.add(parsed_g)
+    if len(parsed_gens) > 1:
+        return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+    expected_gen = next(iter(parsed_gens), None)
+
+    norm_qid = str(queue_event_id or "").strip()
+    for raw_qid in (
+        dispatch_event.get("event_id"),
+        dispatch_event.get("queue_event_id"),
+        req_meta.get("event_id"),
+        req_meta.get("queue_event_id"),
+    ):
+        qid = str(raw_qid or "").strip()
+        if norm_qid and qid and qid != norm_qid:
+            return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+
+    req_receipt = str(req_meta.get("recovery_receipt_id") or "").strip()
+    event_receipt = str(dispatch_event.get("recovery_receipt_id") or "").strip()
+    if req_receipt and event_receipt and req_receipt != event_receipt:
+        return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+
+    if norm_qid:
+        queue_events_map = (
+            (state.get("queue") or {}).get("events")
+            if isinstance(state.get("queue"), Mapping)
+            else None
+        )
+        q_record = (
+            queue_events_map.get(norm_qid)
+            if isinstance(queue_events_map, Mapping)
+            else None
+        )
+        q_intent = (
+            q_record.get("intent")
+            if isinstance(q_record, Mapping) and isinstance(q_record.get("intent"), Mapping)
+            else None
+        )
+        enforce_queue_binding = (
+            is_execution_dispatch_reason(str(dispatch_event.get("reason") or ""))
+            or event_task_id != ""
+            or raw_event_gen is not None
+            or (
+                q_intent is not None
+                and (
+                    str(q_intent.get("task_id") or "").strip() != ""
+                    or q_intent.get("task_generation") is not None
+                )
+            )
+        )
+        if enforce_queue_binding:
+            if not expected_task_id or expected_gen is None:
+                return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+            binding_ok, validated_receipt = _validate_queue_launch_binding(
+                record=q_record if isinstance(q_record, Mapping) else {},
+                event=dispatch_event,
+                event_id=norm_qid,
+                task_id=expected_task_id,
+                expected_task_generation=expected_gen,
+            )
+            if not binding_ok:
+                return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+            if req_receipt and (
+                (validated_receipt and req_receipt != validated_receipt)
+                or (q_intent is not None and not validated_receipt)
+            ):
+                return False, "Inconsistent queue/metadata/receipt binding before worker launch.", None
+
     agent = agent_config_for(config, request.agent_id)
     adapter_name = delivery_mode_override or str(agent.get("adapter") or "")
     # Admission already consumed the only dispatch health authority.  Adapters
@@ -3986,16 +4178,34 @@ def start_worker_for_request(
         save_runtime_state(config, state)
     else:
         _persist_runtime_phase_launch_receipt(config, state, worker_record)
-    if recovery_receipt_id and config.get("paths", {}).get("status_file"):
-        mark_worker_recovery_materialized(
-            config,
+    expected_gen = _strict_positive_int(request.metadata.get("task_generation"))
+    if (
+        recovery_receipt_id
+        and expected_gen is not None
+        and queue_event_id
+        and config.get("paths", {}).get("status_file")
+    ):
+        mat_item = _WorkerRecoveryMaterialization(
             receipt_id=recovery_receipt_id,
             task_id=str(request.task_id or ""),
-            task_generation=int(request.metadata.get("task_generation") or 0),
-            queue_event_id=str(queue_event_id or ""),
+            expected_generation=expected_gen,
+            queue_event_id=str(queue_event_id),
             worker_run_id=str(worker_run_id),
-            sync_projection=False,
+            require_started_binding=True,
         )
+        deferred_mats = _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS.get()
+        if (
+            _RUNTIME_PHASE_RESERVATION.get() is not None
+            and deferred_mats is not None
+        ):
+            deferred_mats.append(mat_item)
+        else:
+            _commit_worker_recovery_materializations(
+                config,
+                [mat_item],
+                sync_projection=False,
+                runtime_state_snapshot=state,
+            )
     write_activity_log(
         config,
         {
@@ -4118,7 +4328,8 @@ def process_queue(
     if command_runtime_dispatch_block_reason(state):
         return False
     changed = False
-    task_map = task_index_from_status(config, load_status(config))
+    status = load_status(config)
+    task_map = task_index_from_status(config, status)
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     queued_events = sorted(queue_events(state), key=queue_event_sort_key)
     for event in queued_events:
@@ -4292,6 +4503,19 @@ def process_queue(
                                 health_refresh_demand.append(entry)
             changed = True
             continue
+        binding_ok, _ = _validate_queue_launch_binding(
+            record=record,
+            event=event,
+            event_id=str(event_id or ""),
+            task_id=task_id,
+            expected_task_generation=event.get("task_generation"),
+            canonical_status=status,
+            task=task_map.get(task_id),
+        )
+        if not binding_ok:
+            _set_pending_wait_reason(record, "inconsistent_queue_intent_binding")
+            changed = True
+            continue
         request = build_request(config, event, agent_id_override=endpoint_id)
         workspace_ok, workspace_message = prepare_worker_workspace(
             config,
@@ -4328,7 +4552,8 @@ def process_queue(
             record["dirty_tree_guard_at"] = utc_now()
             changed = True
             continue
-        latest_task_map = task_index_from_status(config, load_status(config))
+        latest_status = load_status(config)
+        latest_task_map = task_index_from_status(config, latest_status)
         late_skip_message = stale_dispatch_skip_message(
             config,
             event,
@@ -4339,6 +4564,19 @@ def process_queue(
             record["processed_at"] = utc_now()
             record["skip_reason"] = "task_generation_changed_before_launch"
             record["error"] = late_skip_message
+            changed = True
+            continue
+        late_binding_ok, _ = _validate_queue_launch_binding(
+            record=record,
+            event=event,
+            event_id=str(event_id or ""),
+            task_id=task_id,
+            expected_task_generation=event.get("task_generation"),
+            canonical_status=latest_status,
+            task=latest_task_map.get(task_id),
+        )
+        if not late_binding_ok:
+            _set_pending_wait_reason(record, "inconsistent_queue_intent_binding")
             changed = True
             continue
         # An older runtime may have queued the review, or workspace
@@ -7095,7 +7333,10 @@ def prepare_dispatched_task_status_mutation(
     if current_generation < 1:
         return None
 
-    event_meta = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
+    raw_event_meta = event.get("metadata")
+    if raw_event_meta is not None and not isinstance(raw_event_meta, Mapping):
+        return None
+    event_meta = raw_event_meta if isinstance(raw_event_meta, Mapping) else {}
     meta_task_id = str(event_meta.get("task_id") or "").strip()
     if meta_task_id and meta_task_id != task_id:
         return None
@@ -7420,12 +7661,15 @@ def _flush_deferred_runtime_side_effects(
 
     recovery_changed = False
     if worker_recovery_materializations:
+        deferred_recovery = _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING.get()
         recovery_changed = _commit_worker_recovery_materializations(
             config,
             list(worker_recovery_materializations),
-            sync_projection=True,
+            sync_projection=deferred_recovery is None,
             revalidate_runtime=True,
         )
+        if recovery_changed and deferred_recovery is not None:
+            deferred_recovery.append(True)
 
     sync_changed = sync_dispatched_task_status_batch(
         config,
@@ -8027,39 +8271,49 @@ def _validate_launch_intent_binding(
     """Validate cross-copy consistency of task, generation, queue, and receipt bindings."""
     snapshot = intent.get("request_snapshot")
     snapshot_map = snapshot if isinstance(snapshot, Mapping) else {}
+    raw_snapshot_meta = snapshot_map.get("metadata")
     snapshot_meta = (
-        snapshot_map.get("metadata")
-        if isinstance(snapshot_map.get("metadata"), Mapping)
-        else {}
+        raw_snapshot_meta if isinstance(raw_snapshot_meta, Mapping) else {}
     )
     intent_event = intent.get("event") if isinstance(intent.get("event"), Mapping) else {}
+    raw_intent_event_meta = intent_event.get("metadata")
     intent_event_meta = (
-        intent_event.get("metadata")
-        if isinstance(intent_event.get("metadata"), Mapping)
-        else {}
+        raw_intent_event_meta if isinstance(raw_intent_event_meta, Mapping) else {}
     )
     marker_map = marker if isinstance(marker, Mapping) else {}
     worker_map = worker if isinstance(worker, Mapping) else {}
+    raw_worker_snapshot = worker_map.get("request_snapshot")
     worker_snapshot = (
-        worker_map.get("request_snapshot")
-        if isinstance(worker_map.get("request_snapshot"), Mapping)
+        raw_worker_snapshot if isinstance(raw_worker_snapshot, Mapping) else {}
+    )
+    raw_worker_snapshot_meta = worker_snapshot.get("metadata")
+    worker_snapshot_meta = (
+        raw_worker_snapshot_meta
+        if isinstance(raw_worker_snapshot_meta, Mapping)
         else {}
     )
-    worker_meta = (
-        worker_map.get("metadata")
-        if isinstance(worker_map.get("metadata"), Mapping)
-        else {}
-    )
+    raw_worker_meta = worker_map.get("metadata")
+    worker_meta = raw_worker_meta if isinstance(raw_worker_meta, Mapping) else {}
     q_record = queue_record if isinstance(queue_record, Mapping) else {}
-    q_intent = (
-        q_record.get("intent")
-        if isinstance(q_record.get("intent"), Mapping)
-        else {}
-    )
+    raw_q_intent = q_record.get("intent")
+    q_intent = raw_q_intent if isinstance(raw_q_intent, Mapping) else {}
+    raw_q_intent_meta = q_intent.get("metadata")
     q_intent_meta = (
-        q_intent.get("metadata")
-        if isinstance(q_intent.get("metadata"), Mapping)
-        else {}
+        raw_q_intent_meta if isinstance(raw_q_intent_meta, Mapping) else {}
+    )
+
+    malformed_metadata = any(
+        raw is not None and not isinstance(raw, Mapping)
+        for raw in (
+            snapshot,
+            raw_snapshot_meta,
+            raw_intent_event_meta,
+            raw_worker_snapshot,
+            raw_worker_snapshot_meta,
+            raw_worker_meta,
+            raw_q_intent,
+            raw_q_intent_meta,
+        )
     )
 
     identity_maps = (
@@ -8071,6 +8325,7 @@ def _validate_launch_intent_binding(
         marker_map,
         worker_map,
         worker_snapshot,
+        worker_snapshot_meta,
         worker_meta,
         q_intent,
         q_intent_meta,
@@ -8116,6 +8371,11 @@ def _validate_launch_intent_binding(
             intent_event_meta.get("queue_event_id"),
             marker_map.get("queue_event_id"),
             worker_map.get("queue_event_id"),
+            worker_snapshot.get("queue_event_id"),
+            worker_snapshot_meta.get("queue_event_id"),
+            worker_meta.get("queue_event_id"),
+            q_record.get("event_id"),
+            q_record.get("queue_event_id"),
             q_intent.get("event_id"),
             q_intent.get("queue_event_id"),
             q_intent_meta.get("event_id"),
@@ -8145,7 +8405,12 @@ def _validate_launch_intent_binding(
         "task_conflict": task_conflict,
         "generation_conflict": generation_conflict,
         "queue_conflict": queue_conflict,
-        "identity_conflict": task_conflict or generation_conflict or queue_conflict,
+        "identity_conflict": (
+            task_conflict
+            or generation_conflict
+            or queue_conflict
+            or malformed_metadata
+        ),
         "receipt_conflict": receipt_conflict,
         "has_any_receipt": has_any_receipt,
     }
@@ -8444,6 +8709,32 @@ def _recover_runtime_phase_reservation(
                 current["supervisor"].pop("runtime_phase_reservations", None)
             save_runtime_state(config, current)
             cleared_legacy = True
+        else:
+            snapshot_receipt = reservation_snapshot.get("launch_receipt")
+            snapshot_receipt_worker = (
+                snapshot_receipt.get("worker")
+                if isinstance(snapshot_receipt, Mapping)
+                else None
+            )
+            snapshot_event_id = str(
+                (
+                    snapshot_receipt_worker.get("queue_event_id")
+                    if isinstance(snapshot_receipt_worker, Mapping)
+                    else None
+                )
+                or intent.get("queue_event_id")
+                or ""
+            ).strip()
+            snapshot_queue_events = (
+                (current.get("queue") or {}).get("events")
+                if isinstance(current.get("queue"), Mapping)
+                else None
+            )
+            queue_record_snapshot = (
+                deepcopy(snapshot_queue_events.get(snapshot_event_id))
+                if snapshot_event_id and isinstance(snapshot_queue_events, Mapping)
+                else None
+            )
 
     if cleared_legacy:
         return None
@@ -8541,9 +8832,46 @@ def _recover_runtime_phase_reservation(
             phase_name,
             reservation_token,
         )
-        if current_reservation is None:
+        if (
+            current_reservation is None
+            or current_reservation.get("launch_intent")
+            != reservation_snapshot.get("launch_intent")
+            or current_reservation.get("launch_receipt")
+            != reservation_snapshot.get("launch_receipt")
+        ):
             return False
-        queue_record = queue_status(current, event_id)
+        live_queue_events = (
+            (current.get("queue") or {}).get("events")
+            if isinstance(current.get("queue"), Mapping)
+            else None
+        )
+        queue_record = (
+            live_queue_events.get(event_id)
+            if isinstance(live_queue_events, Mapping)
+            else None
+        )
+        if not isinstance(queue_record, dict):
+            return False
+        if snapshot_event_id and (
+            event_id != snapshot_event_id
+            or queue_record_snapshot is None
+            or queue_record != queue_record_snapshot
+        ):
+            return False
+        q_status = str(queue_record.get("status") or "").strip()
+        q_run_id = str(queue_record.get("run_id") or "").strip()
+        q_lease_owner = str(queue_record.get("lease_owner") or "").strip()
+        if q_status in {"completed", "failed"}:
+            return False
+        if q_status in {"started", "waiting_approval"}:
+            if q_run_id != run_id or q_lease_owner != run_id:
+                return False
+        elif q_status not in {"", "queued", "pending", "retry_backoff"}:
+            return False
+        elif (q_run_id and q_run_id != run_id) or (
+            q_lease_owner and q_lease_owner != run_id
+        ):
+            return False
         adopted_worker = deepcopy(worker)
         binding = _validate_launch_intent_binding(
             intent=intent,
@@ -8552,8 +8880,53 @@ def _recover_runtime_phase_reservation(
             queue_record=queue_record,
             event_id=event_id,
         )
-        if binding["identity_conflict"]:
+        if (
+            binding["identity_conflict"]
+            or not binding["task_id"]
+            or binding["queue_event_id"] != event_id
+        ):
             return False
+        if (
+            isinstance(queue_record.get("intent"), Mapping)
+            and binding["task_generation"] is not None
+        ):
+            q_ok, _ = validated_queue_intent_binding(
+                queue_record,
+                event_id=event_id,
+                task_id=binding["task_id"],
+                task_generation=binding["task_generation"],
+            )
+            if not q_ok:
+                return False
+        active_statuses = normalized_status_set(
+            ready_dispatch_settings(config).get("active_worker_statuses"),
+            ["running", "waiting_approval"],
+        )
+        bound_task_id = str(binding.get("task_id") or "").strip()
+        workers_map = (
+            current.get("workers")
+            if isinstance(current.get("workers"), Mapping)
+            else {}
+        )
+        for existing_run_id, existing_worker in workers_map.items():
+            if not isinstance(existing_worker, Mapping):
+                continue
+            norm_existing_run_id = str(
+                existing_run_id or existing_worker.get("run_id") or ""
+            ).strip()
+            existing_qid = str(existing_worker.get("queue_event_id") or "").strip()
+            existing_tid = str(existing_worker.get("task_id") or "").strip()
+            if norm_existing_run_id == run_id:
+                if (existing_qid and existing_qid != event_id) or (
+                    existing_tid and bound_task_id and existing_tid != bound_task_id
+                ):
+                    return False
+                continue
+            if str(existing_worker.get("status") or "").strip() in active_statuses and (
+                existing_qid == event_id
+                or (bound_task_id and existing_tid == bound_task_id)
+            ):
+                return False
         verified_receipt_id = _verified_adopted_recovery_receipt_id(
             worker=adopted_worker,
             intent=intent,
@@ -11843,6 +12216,7 @@ def _commit_worker_recovery_materializations(
     *,
     sync_projection: bool = True,
     revalidate_runtime: bool = False,
+    runtime_state_snapshot: Mapping[str, Any] | None = None,
 ) -> bool:
     """Backfill matching replacement lineage receipts in one canonical commit."""
     if not materializations:
@@ -11855,7 +12229,11 @@ def _commit_worker_recovery_materializations(
         else nullcontext()
     )
     with runtime_lock:
-        live_runtime = load_runtime_state(config) if revalidate_runtime else None
+        live_runtime = (
+            load_runtime_state(config)
+            if revalidate_runtime
+            else runtime_state_snapshot
+        )
         with canonical_task_state_lock_file(
             status_path,
             shared=False,
