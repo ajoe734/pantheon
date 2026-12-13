@@ -7,7 +7,8 @@
   "independent_review": {"status": "pending"},
   "register_class": "RC3",
   "work_package": "WP3.2",
-  "base_commit": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
+  "base_commit": "ae0e9b9dd50fe4a93f337366bc351c52371d2542",
+  "initial_base_commit": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
   "scope": [
     "scripts/verify_telemetry_14d_keep_set.py",
     "scripts/test_verify_telemetry_14d_keep_set.py"
