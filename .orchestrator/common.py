@@ -5644,6 +5644,126 @@ def to_bool(value: Any) -> bool:
     return bool(value)
 
 
+def _exact_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 1 else None
+
+
+def worker_run_matches_recovery_replacement(
+    runtime_state: Mapping[str, Any] | None,
+    *,
+    receipt_id: str,
+    task_id: str,
+    task_generation: int,
+    queue_event_id: str,
+    replacement_run_id: str,
+    candidate_run_id: str,
+) -> bool:
+    """Verify candidate_run_id matches replacement_run_id directly or via proven retry lineage."""
+    norm_receipt = str(receipt_id or "").strip()
+    norm_task = str(task_id or "").strip()
+    norm_queue = str(queue_event_id or "").strip()
+    norm_replacement = str(replacement_run_id or "").strip()
+    norm_candidate = str(candidate_run_id or "").strip()
+    if (
+        not norm_receipt
+        or not norm_task
+        or not norm_queue
+        or not norm_replacement
+        or not norm_candidate
+        or _exact_positive_int(task_generation) is None
+    ):
+        return False
+    if norm_candidate == norm_replacement:
+        return True
+    if not isinstance(runtime_state, Mapping):
+        return False
+    workers = runtime_state.get("workers")
+    queue_obj = runtime_state.get("queue")
+    queue_events = queue_obj.get("events") if isinstance(queue_obj, Mapping) else None
+    if not isinstance(workers, Mapping) or not isinstance(queue_events, Mapping):
+        return False
+
+    queue_record = queue_events.get(norm_queue)
+    if not isinstance(queue_record, Mapping):
+        return False
+    if (
+        str(queue_record.get("status") or "").strip() not in {"started", "waiting_approval"}
+        or str(queue_record.get("run_id") or "").strip() != norm_candidate
+        or str(queue_record.get("lease_owner") or "").strip() != norm_candidate
+    ):
+        return False
+    record_receipt = str(queue_record.get("recovery_receipt_id") or "").strip()
+    if record_receipt and record_receipt != norm_receipt:
+        return False
+
+    intent = queue_record.get("intent")
+    if not isinstance(intent, Mapping):
+        return False
+    intent_ev = str(intent.get("event_id") or "").strip()
+    if intent_ev and intent_ev != norm_queue:
+        return False
+    if (
+        str(intent.get("task_id") or "").strip() != norm_task
+        or _exact_positive_int(intent.get("task_generation")) != task_generation
+    ):
+        return False
+    intent_meta = intent.get("metadata") if isinstance(intent.get("metadata"), Mapping) else {}
+    intent_receipt = str(
+        intent.get("recovery_receipt_id") or intent_meta.get("recovery_receipt_id") or ""
+    ).strip()
+    if intent_receipt != norm_receipt:
+        return False
+
+    candidate = workers.get(norm_candidate)
+    if not isinstance(candidate, Mapping):
+        return False
+    if (
+        str(candidate.get("run_id") or "").strip() != norm_candidate
+        or str(candidate.get("task_id") or "").strip() != norm_task
+        or _exact_positive_int(candidate.get("task_generation")) != task_generation
+        or str(candidate.get("queue_event_id") or "").strip() != norm_queue
+        or str(candidate.get("recovery_receipt_id") or "").strip() != norm_receipt
+        or str(candidate.get("status") or "").strip() not in {"running", "waiting_approval"}
+    ):
+        return False
+
+    retry_parent = str(queue_record.get("retry_parent_run_id") or "").strip()
+    approval_parent = str(queue_record.get("approval_parent_run_id") or "").strip()
+    if retry_parent and approval_parent and retry_parent != approval_parent:
+        return False
+    queue_parent = retry_parent or approval_parent
+    if not queue_parent:
+        return False
+    worker_parent = str(candidate.get("parent_run_id") or "").strip()
+    if worker_parent and worker_parent != queue_parent:
+        return False
+
+    visited = {norm_candidate}
+    parent_id = queue_parent
+    while parent_id:
+        if parent_id in visited:
+            return False
+        visited.add(parent_id)
+        parent_worker = workers.get(parent_id)
+        if not isinstance(parent_worker, Mapping):
+            return False
+        if (
+            str(parent_worker.get("run_id") or "").strip() != parent_id
+            or str(parent_worker.get("task_id") or "").strip() != norm_task
+            or _exact_positive_int(parent_worker.get("task_generation")) != task_generation
+            or str(parent_worker.get("queue_event_id") or "").strip() != norm_queue
+            or str(parent_worker.get("recovery_receipt_id") or "").strip() != norm_receipt
+            or str(parent_worker.get("status") or "").strip() != "retry_queued"
+        ):
+            return False
+        if parent_id == norm_replacement:
+            return True
+        parent_id = str(parent_worker.get("parent_run_id") or "").strip()
+    return False
+
+
 if __name__ == "__main__":
     print("This module is shared by the orchestrator scripts and is not meant to be run directly.", file=sys.stderr)
     raise SystemExit(1)

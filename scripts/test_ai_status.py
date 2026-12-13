@@ -3042,6 +3042,142 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                 st_held_bad, [mut_held_bad], commands=commands, runtime_snapshot=rt_held_bad, config={}
             )
 
+    def test_batch_authority_revalidation_accepts_proven_retry_lineage_only(self) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        def _retry_fixture(hops: int = 1):
+            st = deepcopy(self.state)
+            st["tasks"][0]["generation"] = 1
+            st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": "rcpt-one",
+                "status": "materialized",
+                "task_generation": 1,
+                "fence_generation": 1,
+                "replacement_generation": 1,
+            }
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY] = {
+                "rcpt-one": {
+                    "receipt_id": "rcpt-one",
+                    "task_id": "BATCH-ONE",
+                    "task_generation": 1,
+                    "status": "materialized",
+                    "replacement": {
+                        "task_generation": 1,
+                        "agent": "Codex",
+                        "owner": "Codex",
+                        "reviewer": "Human/Ops",
+                        "queue_event_id": "evt-one",
+                        "worker_run_id": "run-old",
+                    },
+                }
+            }
+            leaf = f"run-retry-{hops}"
+            mutation = {
+                **self.mutations[0],
+                "run_id": leaf,
+                "queue_event_id": "evt-one",
+                "task_generation": 1,
+                "recovery_receipt_id": "rcpt-one",
+            }
+            workers: dict[str, Any] = {
+                "run-old": {
+                    "run_id": "run-old",
+                    "task_id": "BATCH-ONE",
+                    "task_generation": 1,
+                    "queue_event_id": "evt-one",
+                    "status": "retry_queued",
+                    "recovery_receipt_id": "rcpt-one",
+                }
+            }
+            prev = "run-old"
+            for idx in range(1, hops + 1):
+                rid = f"run-retry-{idx}"
+                workers[rid] = {
+                    "run_id": rid,
+                    "task_id": "BATCH-ONE",
+                    "task_generation": 1,
+                    "queue_event_id": "evt-one",
+                    "status": "running" if idx == hops else "retry_queued",
+                    "lease_expires_at": future_iso,
+                    "recovery_receipt_id": "rcpt-one",
+                    "parent_run_id": prev,
+                }
+                prev = rid
+            runtime = {
+                "workers": workers,
+                "queue": {
+                    "events": {
+                        "evt-one": {
+                            "status": "started",
+                            "run_id": leaf,
+                            "lease_owner": leaf,
+                            "lease_expires_at": future_iso,
+                            "recovery_receipt_id": "rcpt-one",
+                            "retry_parent_run_id": (
+                                "run-old" if hops == 1 else f"run-retry-{hops - 1}"
+                            ),
+                            "intent": {
+                                "event_id": "evt-one",
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 1,
+                                "target_agent": "Codex",
+                                "target_display_name": "Codex",
+                                "recovery_receipt_id": "rcpt-one",
+                            },
+                        }
+                    }
+                },
+            }
+            return st, mutation, runtime
+
+        commands = {"start": ai_status.command_start}
+        for hops in (1, 2):
+            with self.subTest(hops=hops):
+                st, mutation, rt = _retry_fixture(hops=hops)
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st, [mutation], commands=commands, runtime_snapshot=rt, config={}
+                    )
+                self.assertEqual(ai_status.get_task(st, "BATCH-ONE")["status"], "in_progress")
+
+        def _mut_unproven(_st, _mut, rt):
+            rt["queue"]["events"]["evt-one"].pop("retry_parent_run_id")
+            rt["workers"]["run-retry-1"].pop("parent_run_id")
+
+        def _mut_failed_parent(_st, _mut, rt):
+            rt["workers"]["run-old"]["status"] = "failed"
+
+        def _mut_missing_parent(_st, _mut, rt):
+            rt["workers"].pop("run-old")
+
+        def _mut_parent_mismatch(_st, _mut, rt):
+            rt["workers"]["run-retry-1"]["parent_run_id"] = "run-other"
+
+        for label, mutator in (
+            ("unproven_no_retry_parent", _mut_unproven),
+            ("failed_parent", _mut_failed_parent),
+            ("missing_parent", _mut_missing_parent),
+            ("parent_mismatch", _mut_parent_mismatch),
+        ):
+            with self.subTest(reject=label):
+                st, mutation, rt = _retry_fixture(hops=1)
+                mutator(st, mutation, rt)
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaises(RuntimeError),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st, [mutation], commands=commands, runtime_snapshot=rt, config={}
+                    )
+
 
 class TerminalFactRepairTests(unittest.TestCase):
     def test_local_human_ops_records_missing_historical_terminal_dependency(self) -> None:

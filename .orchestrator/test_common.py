@@ -5175,3 +5175,155 @@ class CanonicalStatusPathsFenceTests(unittest.TestCase):
             rendered = common.canonical_status_paths({}, status_root, fill_defaults=True)
             self.assertEqual(rendered["state_file"], str(orch / "state.json"))
             self.assertEqual(rendered["approval_queue"], str(orch / "approval-queue.json"))
+
+
+class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
+    def _base_runtime(self) -> dict[str, Any]:
+        return {
+            "queue": {
+                "events": {
+                    "evt-1": {
+                        "status": "started",
+                        "run_id": "run-retry-2",
+                        "lease_owner": "run-retry-2",
+                        "recovery_receipt_id": "rcpt-1",
+                        "retry_parent_run_id": "run-retry-1",
+                        "intent": {
+                            "event_id": "evt-1",
+                            "task_id": "TASK-1",
+                            "task_generation": 1,
+                            "recovery_receipt_id": "rcpt-1",
+                        },
+                    }
+                }
+            },
+            "workers": {
+                "run-old": {
+                    "run_id": "run-old",
+                    "task_id": "TASK-1",
+                    "task_generation": 1,
+                    "queue_event_id": "evt-1",
+                    "recovery_receipt_id": "rcpt-1",
+                    "status": "retry_queued",
+                    "parent_run_id": None,
+                },
+                "run-retry-1": {
+                    "run_id": "run-retry-1",
+                    "task_id": "TASK-1",
+                    "task_generation": 1,
+                    "queue_event_id": "evt-1",
+                    "recovery_receipt_id": "rcpt-1",
+                    "status": "retry_queued",
+                    "parent_run_id": "run-old",
+                },
+                "run-retry-2": {
+                    "run_id": "run-retry-2",
+                    "task_id": "TASK-1",
+                    "task_generation": 1,
+                    "queue_event_id": "evt-1",
+                    "recovery_receipt_id": "rcpt-1",
+                    "status": "running",
+                    "parent_run_id": "run-retry-1",
+                },
+            },
+        }
+
+    def test_direct_match_and_multi_hop_retry_lineage(self) -> None:
+        self.assertTrue(
+            common.worker_run_matches_recovery_replacement(
+                None,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                candidate_run_id="run-old",
+            )
+        )
+        rt = self._base_runtime()
+        self.assertTrue(
+            common.worker_run_matches_recovery_replacement(
+                rt,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                candidate_run_id="run-retry-2",
+            )
+        )
+        # 1-hop approval lineage also succeeds
+        rt["queue"]["events"]["evt-1"]["run_id"] = "run-retry-1"
+        rt["queue"]["events"]["evt-1"]["lease_owner"] = "run-retry-1"
+        rt["queue"]["events"]["evt-1"].pop("retry_parent_run_id")
+        rt["queue"]["events"]["evt-1"]["approval_parent_run_id"] = "run-old"
+        rt["workers"]["run-retry-1"]["status"] = "running"
+        self.assertTrue(
+            common.worker_run_matches_recovery_replacement(
+                rt,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                candidate_run_id="run-retry-1",
+            )
+        )
+
+    def test_rejects_unproven_and_corrupted_lineages(self) -> None:
+        cases = []
+
+        rt_no_parent = self._base_runtime()
+        rt_no_parent["queue"]["events"]["evt-1"].pop("retry_parent_run_id")
+        rt_no_parent["workers"]["run-retry-2"].pop("parent_run_id")
+        cases.append(("missing_queue_parent", rt_no_parent))
+
+        rt_missing_ancestor = self._base_runtime()
+        rt_missing_ancestor["workers"].pop("run-old")
+        cases.append(("missing_ancestor", rt_missing_ancestor))
+
+        rt_non_retry_parent = self._base_runtime()
+        rt_non_retry_parent["workers"]["run-retry-1"]["status"] = "failed"
+        cases.append(("parent_not_retry_queued", rt_non_retry_parent))
+
+        rt_wrong_task = self._base_runtime()
+        rt_wrong_task["workers"]["run-old"]["task_id"] = "TASK-OTHER"
+        cases.append(("parent_wrong_task", rt_wrong_task))
+
+        rt_wrong_gen = self._base_runtime()
+        rt_wrong_gen["workers"]["run-old"]["task_generation"] = 2
+        cases.append(("parent_wrong_generation", rt_wrong_gen))
+
+        rt_wrong_queue = self._base_runtime()
+        rt_wrong_queue["workers"]["run-old"]["queue_event_id"] = "evt-other"
+        cases.append(("parent_wrong_queue", rt_wrong_queue))
+
+        rt_wrong_receipt = self._base_runtime()
+        rt_wrong_receipt["workers"]["run-old"]["recovery_receipt_id"] = "rcpt-other"
+        cases.append(("parent_wrong_receipt", rt_wrong_receipt))
+
+        rt_worker_parent_conflict = self._base_runtime()
+        rt_worker_parent_conflict["workers"]["run-retry-2"]["parent_run_id"] = "run-old"
+        cases.append(("worker_parent_mismatch", rt_worker_parent_conflict))
+
+        rt_dual_parent_conflict = self._base_runtime()
+        rt_dual_parent_conflict["queue"]["events"]["evt-1"]["approval_parent_run_id"] = "run-other"
+        cases.append(("conflicting_queue_parents", rt_dual_parent_conflict))
+
+        rt_cycle = self._base_runtime()
+        rt_cycle["workers"]["run-retry-1"]["parent_run_id"] = "run-retry-2"
+        cases.append(("parent_cycle", rt_cycle))
+
+        for label, rt in cases:
+            with self.subTest(case=label):
+                self.assertFalse(
+                    common.worker_run_matches_recovery_replacement(
+                        rt,
+                        receipt_id="rcpt-1",
+                        task_id="TASK-1",
+                        task_generation=1,
+                        queue_event_id="evt-1",
+                        replacement_run_id="run-old",
+                        candidate_run_id="run-retry-2",
+                    )
+                )

@@ -221,6 +221,7 @@ from common import (
     validate_status_command_runtime,
     validated_activity_event_digests_unlocked,
     worker_process_generation_id,
+    worker_run_matches_recovery_replacement,
 )
 
 GIT_TOOLS_DIR = ROOT / "scripts" / "git"
@@ -11838,11 +11839,24 @@ def _validate_supervisor_dispatch_batch_authority(
                             f"Supervisor dispatch batch receipt queue mismatch for {task_id}: "
                             f"{replacement.get('queue_event_id')!r} != {queue_event_id!r}"
                         )
-                if str(replacement.get("worker_run_id") or "").strip() != expected_run_id:
-                    raise RuntimeError(
-                        f"Supervisor dispatch batch receipt run mismatch for {task_id}: "
-                        f"{replacement.get('worker_run_id')!r} != {expected_run_id!r}"
-                    )
+                replacement_run_id = str(replacement.get("worker_run_id") or "").strip()
+                if replacement_run_id != expected_run_id:
+                    if not (
+                        has_runtime_binding
+                        and worker_run_matches_recovery_replacement(
+                            runtime_snapshot,
+                            receipt_id=receipt_id,
+                            task_id=task_id,
+                            task_generation=current_generation,
+                            queue_event_id=queue_event_id,
+                            replacement_run_id=replacement_run_id,
+                            candidate_run_id=expected_run_id,
+                        )
+                    ):
+                        raise RuntimeError(
+                            f"Supervisor dispatch batch receipt run mismatch for {task_id}: "
+                            f"{replacement.get('worker_run_id')!r} != {expected_run_id!r}"
+                        )
         else:
             raise RuntimeError(
                 f"Supervisor dispatch batch recovery receipt {receipt_id} is not materialized ({receipt_status}) for {task_id}"
