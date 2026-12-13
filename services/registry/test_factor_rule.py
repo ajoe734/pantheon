@@ -653,6 +653,23 @@ def test_non_daily_input_cannot_borrow_a_bare_field(dataset, field, name, key):
         )
 
 
+def test_registering_a_conflicting_field_disables_an_existing_alias(monkeypatch):
+    from services.registry import factor_rule as fr
+
+    monkeypatch.setattr(fr, "_FEATURE_CATALOGUE", fr._FEATURE_CATALOGUE.copy())
+    monkeypatch.setattr(fr, "_FIELD_OWNER", fr._FIELD_OWNER.copy())
+    spec = {"name": "custom_score", "dataset": "tw_monthly_revenue", "field": "yoy"}
+    features = {"custom_score": [99]}
+    assert _lookup_raw_feature(features, **spec) == [99]
+
+    register_feature_definition(FeatureDefinition(dataset="other_feed", field="custom_score"))
+    assert _lookup_raw_feature(features, **spec) is None
+    register_feature_definition(FeatureDefinition(dataset="tw_monthly_revenue", field="custom_score"))
+    assert _lookup_raw_feature(features, **spec) is None
+    features["tw_monthly_revenue.yoy"] = [2]
+    assert _lookup_raw_feature(features, **spec) == [2]
+
+
 @pytest.mark.parametrize("field", ["close", "vwap"])
 def test_non_daily_input_cannot_borrow_closes_or_derived_vwap(field):
     spec = {"name": "index_px", "dataset": "tw_index_daily", "field": field}

@@ -191,6 +191,9 @@ class FeatureDefinition:
 # Seeded governed feature catalogue (Design §5, §8.5, §9.2 and Plan §3.4).
 # Additional datasets/fields can be registered via register_feature_definition.
 _FEATURE_CATALOGUE: dict[tuple[str, str], FeatureDefinition] = {}
+# Index field ownership at registration, not on every bar of a replay.
+# A shared field has no unique owner and cannot serve as an input alias.
+_FIELD_OWNER: dict[str, str | None] = {}
 
 
 def register_feature_definition(definition: FeatureDefinition) -> None:
@@ -207,7 +210,10 @@ def register_feature_definition(definition: FeatureDefinition) -> None:
         raise FactorRuleValidationError(
             "feature definition min_availability_lag_days must be a non-negative integer"
         )
-    _FEATURE_CATALOGUE[(definition.dataset.strip(), definition.field.strip())] = definition
+    dataset, field = definition.dataset.strip(), definition.field.strip()
+    _FEATURE_CATALOGUE[(dataset, field)] = definition
+    if _FIELD_OWNER.setdefault(field, dataset) != dataset:
+        _FIELD_OWNER[field] = None
 
 
 def get_feature_definition(dataset: str, field: str) -> FeatureDefinition | None:
@@ -365,7 +371,7 @@ def _require_aware_decision_time(decision_time: Any) -> None:
 
 def _require_minute_observations(
     feature_map: Mapping[str, Any], *, name: str, dataset: str, field: str
-) -> None:
+) -> Sequence[Mapping[str, Any]]:
     series = _lookup_raw_feature(feature_map, name=name, dataset=dataset, field=field)
     if not isinstance(series, (list, tuple)) or not series:
         raise FactorRuleValidationError(
@@ -391,6 +397,7 @@ def _require_minute_observations(
                 )
         _require_aware_timestamp(obs["event_time"], f"minute input '{name}[{idx}].event_time'")
         _require_aware_timestamp(obs["available_time"], f"minute input '{name}[{idx}].available_time'")
+    return series
 
 
 def assert_governed_feature_observations(
@@ -1307,8 +1314,9 @@ def _lookup_raw_feature(
     if not daily and alias is not None:
         # Feeds supply aliases such as rev_yoy, but a bar or catalogue field
         # from another dataset cannot establish that binding.
-        if name in {"TradeValue", "trade_value", "TradeVolume", "trade_volume"} or any(
-            name == other_field and dataset != other_ds for other_ds, other_field in _FEATURE_CATALOGUE
+        if (
+            name in {"TradeValue", "trade_value", "TradeVolume", "trade_volume"}
+            or _FIELD_OWNER.get(name, dataset) != dataset
         ):
             alias = None
     # Preserve explicit price overrides, including dated minute replay aliases.
@@ -1529,14 +1537,11 @@ def resolve_point_in_time_inputs(
 
         if dataset in INTRADAY_PRICE_VOLUME_DATASETS:
             _require_aware_decision_time(decision_time)
-        raw_series = _lookup_raw_feature(feature_map, name=name, dataset=dataset, field=field)
-        if raw_series is not None and dataset in INTRADAY_PRICE_VOLUME_DATASETS:
-            _require_minute_observations(feature_map, name=name, dataset=dataset, field=field)
-        if raw_series is None and dataset in INTRADAY_PRICE_VOLUME_DATASETS:
-            raise FactorRuleValidationError(
-                f"needs_data:{dataset}.{field}: missing required minute feature input '{name}'; "
-                "daily/generic close or synthetic vwap fallback is not allowed"
+            raw_series = _require_minute_observations(
+                feature_map, name=name, dataset=dataset, field=field
             )
+        else:
+            raw_series = _lookup_raw_feature(feature_map, name=name, dataset=dataset, field=field)
         if raw_series is None and dataset in _DAILY_PRICE_VOLUME_DATASETS:
             if field == "close" and close_series:
                 env[name] = close_series
