@@ -6,14 +6,17 @@
   "root_cause_class": "RC4 WP4.3 supervisor recovery (#8878 follow-up)",
   "scope_note": "P1 ONLY per operator 2026-12-13T07:16:53Z amendment withdrawing all P2 idle/maintenance/cadence/pruning/scheduler/delivery-health changes (AC3 and idle parts of AC1/AC5). Also fixed undefined verified_parents/log_parent_abs kwargs in common._validated_activity_rotation_resolution_row.",
   "source_base": "36c0597d1f59a2414845d54f683ceb2aba2d3293",
-  "profiled_versions": {"before_commit": "86d5130744f13407da5b715f24b59d88207bbdfe", "after_commit": "56175cfac4317b353421e999fc2d3c9a7dd04a5b"},
+  "profiled_versions": {
+    "before_commit": "86d5130744f13407da5b715f24b59d88207bbdfe",
+    "after_commit": "56175cfac4317b353421e999fc2d3c9a7dd04a5b"
+  },
   "tested_source_blobs": {
-    ".orchestrator/supervisor.py": "347374e07c9fe2f02ea7f4cd4365330747f91125",
-    ".orchestrator/test_supervisor.py": "a5ab56367d7f382155a93ec3be4ded4a229d6f53",
+    ".orchestrator/supervisor.py": "8c3ea9de0f7aa5809d00837dffd6744aef1f4f55",
+    ".orchestrator/test_supervisor.py": "ff4cae3c415a907e6668d2379ddc8d58749a90b3",
     "scripts/ai_status.py": "c3837e69873ac239c06a6c0d5eaa1b627e35d1f4",
     "scripts/test_ai_status.py": "81b91d67efa8de1419bee062a8675022144d27b4",
     ".orchestrator/common.py": "790c73f98193c8a599301a530ffdf53e6e9d6672",
-    ".orchestrator/test_common.py": "6fe65b5aacac858fd43bef84712e8df906964ca"
+    ".orchestrator/test_common.py": "6fe65b5aacac858fd43bef84712e8df9066964ca"
   },
   "incident": "Dispatch brief observed supervisor-worker-recovery-materialized to activity outbox clear at 45/46/50 s and launch to lease at 50/51/55 s (03:40:54Z-03:43:13Z, seq 111291..96), plus 07:00:49Z poll 63 s and process_queue_reserved 78 s for two replacement dispatches.",
   "findings": [
@@ -25,7 +28,8 @@
     "For same-generation non-recovery successor dispatches (review_ready_dispatch and owned_finalize_dispatch) that carry no recovery_receipt_id, common.record_dispatch_retry_lineage_start, common.record_dispatch_retry_lineage_requeue, common.validated_dispatch_retry_lineage, and common.worker_retry_parent_matches_dispatch_lineage maintain bounded O(1) dispatch_retry_lineage on the retried successor queue record across worker history eviction while preserving immutable recovery receipts and fail-closed rejection of missing or conflicting proof.",
     "Reserved phases defer backfill and launch-path recovery materializations via _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS until CAS/lock commit wins. _recover_runtime_phase_reservation validates exact launch intent, receipt/marker worker, and queue task/generation/queue_event_id agreement via _launch_binding_matches_identity and validated_queue_intent_binding before selecting a receipt queue or evaluating obsolete reconciliation, and under the second runtime lock validates persisted workers[run_id] internal run_id, task/generation/queue/receipt bindings and rejects other-key internal run_id collisions before any mutation. _worker_record_from_runtime_launch_marker and _runtime_launch_worker_is_conclusively_exited fail closed on a live PID with inconclusive /proc/<pid>/stat OSError reread while allowing affirmative dead-PID or proven PID-reuse exits.",
     "scripts/ai_status.py recover snapshots committed_state inside locks and runs refresh_derived_status_views_if_current after lock release. .orchestrator/common.py compiles archive regex and lineage key sets once, caches verified archive parent dirs while keeping leaf lstat(), scans recent archives with os.scandir(), and drops undefined kwargs in _validated_activity_rotation_resolution_row.",
-    "When an eligible recovery replacement or retried same-generation successor finalizes failed without an active worker, hold, or lost_lease_receipt_id, reconcile_queue_intents preserves its proven retry_parent_run_id and advances started->retry_queued lineage (via _recovery_retry_parent_from_failed_workers, _dispatch_retry_parent_from_failed_workers, _apply_failed_retry_requeue, and common.mark_recovery_retry_lineage_requeued_from_started / common.mark_dispatch_retry_lineage_requeued_from_started across present, prune_worker_records-pruned, and evicted failed workers), queue_event_sort_key sorts receipt-bound intents ahead of same-second non-receipt duplicates, and _run_reserved_runtime_phase accepts identity-preserving failed->retry_queued stale todo retries without CAS conflict."
+    "When an eligible recovery replacement or retried same-generation successor finalizes failed without an active worker, hold, or lost_lease_receipt_id, reconcile_queue_intents preserves its proven retry_parent_run_id and advances started->retry_queued lineage (via _recovery_retry_parent_from_failed_workers, _dispatch_retry_parent_from_failed_workers, _apply_failed_retry_requeue, and common.mark_recovery_retry_lineage_requeued_from_started / common.mark_dispatch_retry_lineage_requeued_from_started across present, prune_worker_records-pruned, and evicted failed workers), queue_event_sort_key sorts receipt-bound intents ahead of same-second non-receipt duplicates, and _run_reserved_runtime_phase accepts identity-preserving failed->retry_queued stale todo retries without CAS conflict.",
+    "When an eligible recovery replacement exits post-start without handoff (missing_handoff blocker -> blocked) or fails and is retired by reconcile_queue_intents as stale_dispatch_event, _materialized_recovery_allows_review_requeue_dispatch (via _event_matches_review_requeue_record and _released_recovery_run_matches_replacement) admits the exact current same-generation review_requeue_intent after release (with or without a retained retired predecessor), while failing closed on holds, active/suspended replacement workers, wrong event/generation/run, and forged stale-skip rows. queue_event_sort_key stays strictly (created_at, event_id) so inter-task scheduler order is unchanged; _queue_event_precedes narrows same-second receipt preference exclusively to competing duplicate intents for the same task_id."
   ],
   "fixture": {
     "description": "Fresh isolated paired profile on origin/dev (86d5130744f1) vs fixed P1 code (56175cfac431) using synthetic /var/tmp copies (zero live data touched), instrumenting both common.stable_sidecar_lock and runtime_state.stable_sidecar_lock entries (exclusive, shared, and re-entrant task_state checks across 5000 terminal_facts) plus real refresh_derived_status_views and in-process ai_status.main recover.",
@@ -46,91 +50,915 @@
   "paired_profile": {
     "restore0": {
       "before": {
-        "wall_s": 4.826, "cpu_s": 4.73, "launched": 0, "outbox_clear_elapsed_s": [], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": { "runtime_admission": [55, 3.246, 0.266], "task_state": [7, 0.664, 0.209] },
+        "wall_s": 4.826,
+        "cpu_s": 4.73,
+        "launched": 0,
+        "outbox_clear_elapsed_s": [],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "runtime_admission": [
+            55,
+            3.246,
+            0.266
+          ],
+          "task_state": [
+            7,
+            0.664,
+            0.209
+          ]
+        },
         "ops": {},
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 1.159, 1.159], "finalize_runtime_cycle": [1, 0.266, 0.266], "poll_workers_before_plan_reserved": [1, 0.795, 0.795], "process_queue_reserved": [1, 0.482, 0.482] }
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            1.159,
+            1.159
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.266,
+            0.266
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.795,
+            0.795
+          ],
+          "process_queue_reserved": [
+            1,
+            0.482,
+            0.482
+          ]
+        }
       },
       "after": {
-        "wall_s": 4.68, "cpu_s": 4.592, "launched": 0, "outbox_clear_elapsed_s": [], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": { "runtime_admission": [55, 3.235, 0.251], "task_state": [7, 0.636, 0.181] },
+        "wall_s": 4.68,
+        "cpu_s": 4.592,
+        "launched": 0,
+        "outbox_clear_elapsed_s": [],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "runtime_admission": [
+            55,
+            3.235,
+            0.251
+          ],
+          "task_state": [
+            7,
+            0.636,
+            0.181
+          ]
+        },
         "ops": {},
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 1.122, 1.122], "finalize_runtime_cycle": [1, 0.251, 0.251], "poll_workers_before_plan_reserved": [1, 0.778, 0.778], "process_queue_reserved": [1, 0.459, 0.459] }
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            1.122,
+            1.122
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.251,
+            0.251
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.778,
+            0.778
+          ],
+          "process_queue_reserved": [
+            1,
+            0.459,
+            0.459
+          ]
+        }
       }
     },
     "restore1_in_progress": {
       "before": {
-        "wall_s": 9.667, "cpu_s": 9.517, "launched": 1, "outbox_clear_elapsed_s": [5.536], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": { "activity_audit": [8, 2.148, 2.122], "runtime_admission": [72, 9.261, 3.912], "task_state": [5017, 6.628, 3.912] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [1, 1.218, 1.218], "_recent_activity_sources_unlocked": [1, 1.859, 1.859], "ai_status_save_state": [1, 0.194, 0.194], "refresh_derived_status_views": [1, 1.671, 1.671], "sync_status_pipeline": [1, 3.913, 3.913], "write_status": [1, 0.32, 0.32] },
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 0.884, 0.884], "finalize_runtime_cycle": [1, 0.243, 0.243], "poll_workers_before_plan_reserved": [1, 0.635, 0.635], "process_queue_reserved": [2, 5.991, 5.585] }
+        "wall_s": 9.667,
+        "cpu_s": 9.517,
+        "launched": 1,
+        "outbox_clear_elapsed_s": [
+          5.536
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            8,
+            2.148,
+            2.122
+          ],
+          "runtime_admission": [
+            72,
+            9.261,
+            3.912
+          ],
+          "task_state": [
+            5017,
+            6.628,
+            3.912
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            1.218,
+            1.218
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            1.859,
+            1.859
+          ],
+          "ai_status_save_state": [
+            1,
+            0.194,
+            0.194
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.671,
+            1.671
+          ],
+          "sync_status_pipeline": [
+            1,
+            3.913,
+            3.913
+          ],
+          "write_status": [
+            1,
+            0.32,
+            0.32
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.884,
+            0.884
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.243,
+            0.243
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.635,
+            0.635
+          ],
+          "process_queue_reserved": [
+            2,
+            5.991,
+            5.585
+          ]
+        }
       },
       "after": {
-        "wall_s": 9.525, "cpu_s": 9.032, "launched": 1, "outbox_clear_elapsed_s": [5.655], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": { "activity_audit": [8, 1.151, 1.118], "runtime_admission": [74, 7.506, 1.258], "task_state": [5017, 4.166, 1.258] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [1, 0.687, 0.687], "_recent_activity_sources_unlocked": [1, 0.82, 0.82], "ai_status_save_state": [1, 0.222, 0.222], "refresh_derived_status_views": [1, 1.821, 1.821], "sync_status_pipeline": [1, 3.102, 3.102], "write_status": [1, 0.31, 0.31] },
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 0.971, 0.971], "finalize_runtime_cycle": [1, 0.205, 0.205], "poll_workers_before_plan_reserved": [1, 0.719, 0.719], "process_queue_reserved": [2, 2.28, 1.868], "sync_worker_recovery_projection_batch": [1, 3.102, 3.102] }
+        "wall_s": 9.525,
+        "cpu_s": 9.032,
+        "launched": 1,
+        "outbox_clear_elapsed_s": [
+          5.655
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            8,
+            1.151,
+            1.118
+          ],
+          "runtime_admission": [
+            74,
+            7.506,
+            1.258
+          ],
+          "task_state": [
+            5017,
+            4.166,
+            1.258
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.687,
+            0.687
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.82,
+            0.82
+          ],
+          "ai_status_save_state": [
+            1,
+            0.222,
+            0.222
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.821,
+            1.821
+          ],
+          "sync_status_pipeline": [
+            1,
+            3.102,
+            3.102
+          ],
+          "write_status": [
+            1,
+            0.31,
+            0.31
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.971,
+            0.971
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.205,
+            0.205
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.719,
+            0.719
+          ],
+          "process_queue_reserved": [
+            2,
+            2.28,
+            1.868
+          ],
+          "sync_worker_recovery_projection_batch": [
+            1,
+            3.102,
+            3.102
+          ]
+        }
       }
     },
     "restore3_in_progress": {
       "before": {
-        "wall_s": 21.995, "cpu_s": 21.736, "launched": 3, "outbox_clear_elapsed_s": [6.299, 11.972, 17.706], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": { "activity_audit": [24, 6.572, 2.207], "runtime_admission": [106, 21.408, 4.038], "task_state": [15037, 18.788, 4.038] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [3, 3.694, 1.255], "_recent_activity_sources_unlocked": [3, 5.617, 1.908], "ai_status_save_state": [3, 0.675, 0.229], "refresh_derived_status_views": [3, 4.969, 1.711], "sync_status_pipeline": [3, 11.822, 4.039], "write_status": [3, 0.968, 0.331] },
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 0.996, 0.996], "finalize_runtime_cycle": [1, 0.277, 0.277], "poll_workers_before_plan_reserved": [1, 1.152, 1.152], "process_queue_reserved": [4, 17.502, 5.779] }
+        "wall_s": 21.995,
+        "cpu_s": 21.736,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          6.299,
+          11.972,
+          17.706
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            24,
+            6.572,
+            2.207
+          ],
+          "runtime_admission": [
+            106,
+            21.408,
+            4.038
+          ],
+          "task_state": [
+            15037,
+            18.788,
+            4.038
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            3,
+            3.694,
+            1.255
+          ],
+          "_recent_activity_sources_unlocked": [
+            3,
+            5.617,
+            1.908
+          ],
+          "ai_status_save_state": [
+            3,
+            0.675,
+            0.229
+          ],
+          "refresh_derived_status_views": [
+            3,
+            4.969,
+            1.711
+          ],
+          "sync_status_pipeline": [
+            3,
+            11.822,
+            4.039
+          ],
+          "write_status": [
+            3,
+            0.968,
+            0.331
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.996,
+            0.996
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.277,
+            0.277
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            1.152,
+            1.152
+          ],
+          "process_queue_reserved": [
+            4,
+            17.502,
+            5.779
+          ]
+        }
       },
       "after": {
-        "wall_s": 13.151, "cpu_s": 12.93, "launched": 3, "outbox_clear_elapsed_s": [9.37], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": { "activity_audit": [10, 1.155, 1.117], "runtime_admission": [110, 10.854, 1.251], "task_state": [5025, 5.546, 1.251] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [1, 0.689, 0.689], "_recent_activity_sources_unlocked": [1, 0.816, 0.816], "ai_status_save_state": [1, 0.233, 0.233], "refresh_derived_status_views": [1, 1.654, 1.654], "sync_status_pipeline": [1, 2.93, 2.93], "write_status": [3, 0.969, 0.328] },
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 0.975, 0.975], "finalize_runtime_cycle": [1, 0.26, 0.26], "poll_workers_before_plan_reserved": [1, 1.169, 1.169], "process_queue_reserved": [4, 5.715, 1.793], "sync_worker_recovery_projection_batch": [1, 2.93, 2.93] }
+        "wall_s": 13.151,
+        "cpu_s": 12.93,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          9.37
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            10,
+            1.155,
+            1.117
+          ],
+          "runtime_admission": [
+            110,
+            10.854,
+            1.251
+          ],
+          "task_state": [
+            5025,
+            5.546,
+            1.251
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.689,
+            0.689
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.816,
+            0.816
+          ],
+          "ai_status_save_state": [
+            1,
+            0.233,
+            0.233
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.654,
+            1.654
+          ],
+          "sync_status_pipeline": [
+            1,
+            2.93,
+            2.93
+          ],
+          "write_status": [
+            3,
+            0.969,
+            0.328
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.975,
+            0.975
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.26,
+            0.26
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            1.169,
+            1.169
+          ],
+          "process_queue_reserved": [
+            4,
+            5.715,
+            1.793
+          ],
+          "sync_worker_recovery_projection_batch": [
+            1,
+            2.93,
+            2.93
+          ]
+        }
       }
     },
     "restore1_todo": {
       "before": {
-        "wall_s": 12.215, "cpu_s": 12.021, "launched": 1, "outbox_clear_elapsed_s": [5.591, 8.119], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 1,
-        "locks": { "activity_audit": [16, 2.421, 2.164], "runtime_admission": [73, 9.881, 3.976], "task_state": [10023, 8.703, 3.975] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [1, 1.224, 1.224], "_recent_activity_sources_unlocked": [1, 1.872, 1.872], "ai_status_save_state": [3, 0.622, 0.217], "refresh_derived_status_views": [2, 3.361, 1.691], "sync_dispatched_task_status_batch_nonempty": [1, 2.424, 2.424], "sync_status_pipeline": [1, 3.977, 3.977], "write_status": [1, 0.332, 0.332] },
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 0.881, 0.881], "finalize_runtime_cycle": [1, 0.265, 0.265], "poll_workers_before_plan_reserved": [1, 0.633, 0.633], "process_queue_reserved": [2, 8.492, 8.093] }
+        "wall_s": 12.215,
+        "cpu_s": 12.021,
+        "launched": 1,
+        "outbox_clear_elapsed_s": [
+          5.591,
+          8.119
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 1,
+        "locks": {
+          "activity_audit": [
+            16,
+            2.421,
+            2.164
+          ],
+          "runtime_admission": [
+            73,
+            9.881,
+            3.976
+          ],
+          "task_state": [
+            10023,
+            8.703,
+            3.975
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            1.224,
+            1.224
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            1.872,
+            1.872
+          ],
+          "ai_status_save_state": [
+            3,
+            0.622,
+            0.217
+          ],
+          "refresh_derived_status_views": [
+            2,
+            3.361,
+            1.691
+          ],
+          "sync_dispatched_task_status_batch_nonempty": [
+            1,
+            2.424,
+            2.424
+          ],
+          "sync_status_pipeline": [
+            1,
+            3.977,
+            3.977
+          ],
+          "write_status": [
+            1,
+            0.332,
+            0.332
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.881,
+            0.881
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.265,
+            0.265
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.633,
+            0.633
+          ],
+          "process_queue_reserved": [
+            2,
+            8.492,
+            8.093
+          ]
+        }
       },
       "after": {
-        "wall_s": 9.549, "cpu_s": 9.367, "launched": 1, "outbox_clear_elapsed_s": [5.299, 5.78], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 1,
-        "locks": { "activity_audit": [12, 1.349, 1.102], "runtime_admission": [74, 7.113, 1.742], "task_state": [5017, 4.519, 1.71] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [1, 0.707, 0.707], "_recent_activity_sources_unlocked": [1, 0.84, 0.84], "ai_status_save_state": [3, 0.631, 0.236], "refresh_derived_status_views": [1, 1.741, 1.741], "sync_dispatched_task_status_batch_nonempty": [1, 3.673, 3.673], "write_status": [1, 0.312, 0.312] },
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 0.897, 0.897], "finalize_runtime_cycle": [1, 0.244, 0.244], "poll_workers_before_plan_reserved": [1, 0.64, 0.64], "process_queue_reserved": [2, 2.134, 1.754], "sync_dispatched_task_status_batch_delivery": [1, 3.673, 3.673] }
+        "wall_s": 9.549,
+        "cpu_s": 9.367,
+        "launched": 1,
+        "outbox_clear_elapsed_s": [
+          5.299,
+          5.78
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 1,
+        "locks": {
+          "activity_audit": [
+            12,
+            1.349,
+            1.102
+          ],
+          "runtime_admission": [
+            74,
+            7.113,
+            1.742
+          ],
+          "task_state": [
+            5017,
+            4.519,
+            1.71
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.707,
+            0.707
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.84,
+            0.84
+          ],
+          "ai_status_save_state": [
+            3,
+            0.631,
+            0.236
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.741,
+            1.741
+          ],
+          "sync_dispatched_task_status_batch_nonempty": [
+            1,
+            3.673,
+            3.673
+          ],
+          "write_status": [
+            1,
+            0.312,
+            0.312
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.897,
+            0.897
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.244,
+            0.244
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.64,
+            0.64
+          ],
+          "process_queue_reserved": [
+            2,
+            2.134,
+            1.754
+          ],
+          "sync_dispatched_task_status_batch_delivery": [
+            1,
+            3.673,
+            3.673
+          ]
+        }
       }
     },
     "restore3_todo": {
       "before": {
-        "wall_s": 29.676, "cpu_s": 29.291, "launched": 3, "outbox_clear_elapsed_s": [6.262, 8.776, 14.525, 17.076, 22.803, 25.385], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 3,
-        "locks": { "activity_audit": [48, 7.318, 2.2], "runtime_admission": [109, 23.415, 4.003], "task_state": [30055, 24.856, 4.003] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [3, 3.7, 1.293], "_recent_activity_sources_unlocked": [3, 5.649, 1.918], "ai_status_save_state": [9, 1.935, 0.23], "refresh_derived_status_views": [6, 10.107, 1.714], "sync_dispatched_task_status_batch_nonempty": [3, 7.46, 2.507], "sync_status_pipeline": [3, 11.871, 4.004], "write_status": [3, 0.97, 0.346] },
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 1.071, 1.071], "finalize_runtime_cycle": [1, 0.273, 0.273], "poll_workers_before_plan_reserved": [1, 1.193, 1.193], "process_queue_reserved": [4, 25.073, 8.301] }
+        "wall_s": 29.676,
+        "cpu_s": 29.291,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          6.262,
+          8.776,
+          14.525,
+          17.076,
+          22.803,
+          25.385
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 3,
+        "locks": {
+          "activity_audit": [
+            48,
+            7.318,
+            2.2
+          ],
+          "runtime_admission": [
+            109,
+            23.415,
+            4.003
+          ],
+          "task_state": [
+            30055,
+            24.856,
+            4.003
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            3,
+            3.7,
+            1.293
+          ],
+          "_recent_activity_sources_unlocked": [
+            3,
+            5.649,
+            1.918
+          ],
+          "ai_status_save_state": [
+            9,
+            1.935,
+            0.23
+          ],
+          "refresh_derived_status_views": [
+            6,
+            10.107,
+            1.714
+          ],
+          "sync_dispatched_task_status_batch_nonempty": [
+            3,
+            7.46,
+            2.507
+          ],
+          "sync_status_pipeline": [
+            3,
+            11.871,
+            4.004
+          ],
+          "write_status": [
+            3,
+            0.97,
+            0.346
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            1.071,
+            1.071
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.273,
+            0.273
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            1.193,
+            1.193
+          ],
+          "process_queue_reserved": [
+            4,
+            25.073,
+            8.301
+          ]
+        }
       },
       "after": {
-        "wall_s": 14.215, "cpu_s": 13.962, "launched": 3, "outbox_clear_elapsed_s": [9.805, 10.278], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 1,
-        "locks": { "activity_audit": [14, 1.434, 1.148], "runtime_admission": [110, 11.402, 1.796], "task_state": [5025, 6.12, 1.774] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [1, 0.726, 0.726], "_recent_activity_sources_unlocked": [1, 0.851, 0.851], "ai_status_save_state": [3, 0.659, 0.231], "refresh_derived_status_views": [1, 1.771, 1.771], "sync_dispatched_task_status_batch_nonempty": [1, 3.793, 3.793], "write_status": [3, 0.938, 0.325] },
-        "key_phases": { "apply_post_dispatch_maintenance": [1, 0.976, 0.976], "finalize_runtime_cycle": [1, 0.276, 0.276], "poll_workers_before_plan_reserved": [1, 1.16, 1.16], "process_queue_reserved": [4, 5.892, 2.006], "sync_dispatched_task_status_batch_delivery": [1, 3.793, 3.793] }
+        "wall_s": 14.215,
+        "cpu_s": 13.962,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          9.805,
+          10.278
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 1,
+        "locks": {
+          "activity_audit": [
+            14,
+            1.434,
+            1.148
+          ],
+          "runtime_admission": [
+            110,
+            11.402,
+            1.796
+          ],
+          "task_state": [
+            5025,
+            6.12,
+            1.774
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.726,
+            0.726
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.851,
+            0.851
+          ],
+          "ai_status_save_state": [
+            3,
+            0.659,
+            0.231
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.771,
+            1.771
+          ],
+          "sync_dispatched_task_status_batch_nonempty": [
+            1,
+            3.793,
+            3.793
+          ],
+          "write_status": [
+            3,
+            0.938,
+            0.325
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.976,
+            0.976
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.276,
+            0.276
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            1.16,
+            1.16
+          ],
+          "process_queue_reserved": [
+            4,
+            5.892,
+            2.006
+          ],
+          "sync_dispatched_task_status_batch_delivery": [
+            1,
+            3.793,
+            3.793
+          ]
+        }
       }
     },
     "reconcile3_backfill": {
       "before": {
-        "wall_s": 14.12, "cpu_s": 14.015, "launched": 3, "outbox_clear_elapsed_s": [2.891, 7.59, 12.246], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": { "activity_audit": [21, 6.6, 2.232], "runtime_admission": [4, 12.25, 4.141], "task_state": [15021, 17.667, 4.14] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [3, 3.657, 1.226], "_recent_activity_sources_unlocked": [3, 5.649, 1.935], "ai_status_save_state": [3, 0.673, 0.23], "refresh_derived_status_views": [3, 5.304, 1.8], "sync_status_pipeline": [3, 12.193, 4.141], "write_status": [3, 1.003, 0.338] },
+        "wall_s": 14.12,
+        "cpu_s": 14.015,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          2.891,
+          7.59,
+          12.246
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            21,
+            6.6,
+            2.232
+          ],
+          "runtime_admission": [
+            4,
+            12.25,
+            4.141
+          ],
+          "task_state": [
+            15021,
+            17.667,
+            4.14
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            3,
+            3.657,
+            1.226
+          ],
+          "_recent_activity_sources_unlocked": [
+            3,
+            5.649,
+            1.935
+          ],
+          "ai_status_save_state": [
+            3,
+            0.673,
+            0.23
+          ],
+          "refresh_derived_status_views": [
+            3,
+            5.304,
+            1.8
+          ],
+          "sync_status_pipeline": [
+            3,
+            12.193,
+            4.141
+          ],
+          "write_status": [
+            3,
+            1.003,
+            0.338
+          ]
+        },
         "key_phases": {}
       },
       "after": {
-        "wall_s": 3.738, "cpu_s": 3.706, "launched": 3, "outbox_clear_elapsed_s": [1.819], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": { "activity_audit": [7, 1.145, 1.12], "runtime_admission": [2, 1.305, 1.256], "task_state": [5007, 3.045, 1.255] },
-        "ops": { "_load_activity_rotation_lineage_unlocked": [1, 0.734, 0.734], "_recent_activity_sources_unlocked": [1, 0.86, 0.86], "ai_status_save_state": [1, 0.192, 0.192], "refresh_derived_status_views": [1, 1.754, 1.754], "sync_status_pipeline": [1, 3.032, 3.032], "write_status": [1, 0.319, 0.319] },
+        "wall_s": 3.738,
+        "cpu_s": 3.706,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          1.819
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            7,
+            1.145,
+            1.12
+          ],
+          "runtime_admission": [
+            2,
+            1.305,
+            1.256
+          ],
+          "task_state": [
+            5007,
+            3.045,
+            1.255
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.734,
+            0.734
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.86,
+            0.86
+          ],
+          "ai_status_save_state": [
+            1,
+            0.192,
+            0.192
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.754,
+            1.754
+          ],
+          "sync_status_pipeline": [
+            1,
+            3.032,
+            3.032
+          ],
+          "write_status": [
+            1,
+            0.319,
+            0.319
+          ]
+        },
         "key_phases": {}
       }
     }
   },
   "regression_coverage": [
-    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 35 P1 tests): 3-worker in_progress/todo coalescing & fallback; CAS/race rejections; obsolete exact-token launch_receipt reconciliation preserving competing winner & unresolved live evidence while unblocking B; inconclusive /proc/<pid>/stat OSError fail-closed reread + dead-PID/PID-reuse controls; launch_receipt adoption second-lock persisted worker row validation; gen-3 recovery current-receipt/retry-lineage enforcement; paired same-generation successor lifecycle tests after materialized owner/reviewer recovery; post-start g3 todo -> in_progress 5-cycle retry -> review -> review_approved (PR review_binding + integration_receipt hold + landed finalize) with recovered todo without retry & ordinary todo+retry controls and 20 direct/multi-cycle negative bypass rejections; worker history rollover survival (max_worker_history=1 and default 200 with 200 newer retry_queued rows evicted via _finalize_runtime_cycle_locked), combined rollover+finalize, and 6 fail-closed rollover negatives; paired review/finalize successor retry eviction survival at max_worker_history=200 + multi-hop rollover + 8 paired fail-closed negatives; failed waiting_approval-disappeared replacement g3 in_progress/todo relaunch, deterministic same-second receipt sort tie-breaker, multi-hop rollover, paired review/review_approved failed-retry eviction survival, and 10 fail-closed hold/lost-lease/tampered-lineage/mismatched-worker negatives; malformed task_generation isolation; backfill & 0-restored no-op.",
+    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 37 P1 tests): 3-worker in_progress/todo coalescing & fallback; CAS/race rejections; obsolete exact-token launch_receipt reconciliation preserving competing winner & unresolved live evidence while unblocking B; inconclusive /proc/<pid>/stat OSError fail-closed reread + dead-PID/PID-reuse controls; launch_receipt adoption second-lock persisted worker row validation; gen-3 recovery current-receipt/retry-lineage enforcement; paired same-generation successor lifecycle tests after materialized owner/reviewer recovery; post-start g3 todo -> in_progress 5-cycle retry -> review -> review_approved with negative bypass rejections; worker history rollover survival (max_worker_history=1 and 200); paired review/finalize successor retry eviction survival; failed waiting_approval-disappeared replacement/successor redispatch; missing_handoff -> blocked -> same-generation reopen review_requeue_intent paired positives (retired predecessor, evicted predecessor, multi-hop replacement, no-receipt control) + 28 direct & multi-cycle fail-closed negatives; inter-task FIFO preservation on 1 slot (max_dispatches_per_tick=1 and 4) + narrowed same-second duplicate tie-breaker (2-event and 3-event combined); malformed task_generation isolation; backfill & 0-restored no-op.",
     "scripts/test_ai_status.py (SupervisorDispatchBatchTests + recover): recover outbox replay & unlocked view refresh; optional authority-binding schema checks, 6 batch authority race rejections, 7 cross-copy intent/worker metadata conflict rejections + valid metadata-only receipt acceptance, historical materialized/held receipt distinction vs forged receipt_id rejections, 1/2-hop proven retry lineage + evicted-ancestor recovery_retry_lineage acceptance vs 7 unproven/corrupted/tampered rejections.",
     ".orchestrator/test_common.py: symlinked archive parent/leaf rejection; fail-closed missing registered archive; unregistered legacy timestamped archive + multi-archive digest scan; _validated_activity_rotation_resolution_row without NameError; worker_run_matches_recovery_replacement and worker_retry_parent_matches_recovery_replacement (1/2/3-hop, pre-upgrade chain trace, evicted rollover, and fail-closed rejections); validated_recovery_retry_lineage, record_recovery_retry_lineage_start, record_recovery_retry_lineage_requeue, and mark_recovery_retry_lineage_requeued_from_started; validated_dispatch_retry_lineage, record_dispatch_retry_lineage_start, record_dispatch_retry_lineage_requeue, mark_dispatch_retry_lineage_requeued_from_started, and worker_retry_parent_matches_dispatch_lineage (eviction, multi-hop, approval requeue, pre-upgrade present chain, and fail-closed negatives); validated_queue_intent_binding and validated_worker_nested_bindings cross-copy conflict rejections + metadata-only receipt acceptance."
   ],
@@ -138,27 +966,27 @@
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py",
       "exit_code": 0,
-      "result": "517 passed, 367 subtests passed in 318.98s (0:05:18)"
+      "result": "519 passed, 401 subtests passed in 335.85s (0:05:35)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py",
       "exit_code": 0,
-      "result": "729 passed, 572 subtests passed in 64.02s (0:01:04)"
+      "result": "729 passed, 572 subtests passed in 66.89s (0:01:06)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_dispatch_wait.py",
       "exit_code": 0,
-      "result": "23 passed in 0.72s"
+      "result": "23 passed in 0.71s"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/rewrite/test_worker_recovery.py",
       "exit_code": 0,
-      "result": "19 passed, 112 subtests passed in 1.99s"
+      "result": "19 passed, 112 subtests passed in 2.29s"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor_recovery_process_e2e.py .orchestrator/test_recovery_contract_boundaries.py",
       "exit_code": 0,
-      "result": "31 passed in 31.88s"
+      "result": "31 passed in 32.61s"
     },
     {
       "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check && git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range \"origin/dev..HEAD\" && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
