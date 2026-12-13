@@ -1,0 +1,257 @@
+{
+  "schema_version": "gate_market_fundamentals_wiring_evidence.v1",
+  "task_id": "GATE-MARKET-FUNDAMENTALS-WIRING-20261212",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery_state": "in_review",
+  "hosted_proof": "pending_deploy_and_coordinator_probe",
+  "hosted_proof_note": "Delivery is in review only (not merged, deployed, or accepted). Coordinator runs scripts/probe_gate_market_fundamentals.py post-deploy on hosted to capture held (2/60) and served (post-backfill) receipts.",
+  "base_dev_sha": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+  "code_commit_sha": "ece32bc2986a8b388ff1237df2517355fa55e904",
+  "prior_prs": [
+    {
+      "pr": 8889,
+      "merge_sha": "020fa3c94f",
+      "scope": "candidate_pool_market_feed storage-name resolution (tw_quarterly_statements -> tw_financial_statement) and latest-ingest deduplication"
+    },
+    {
+      "pr": 8899,
+      "merge_sha": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+      "scope": "factor_rule._lookup_raw_feature bare-field fallback guard restricting bare fallback to daily price-volume datasets"
+    }
+  ],
+  "scope_files": [
+    "services/research/template_demand_search.py",
+    "services/research/alpha_replication/admission.py",
+    "services/research/alpha_replication/card_production_wiring.py",
+    "services/research/alpha_replication/replication_controller.py",
+    "services/research/alpha_replication/revalidation_worker.py",
+    "services/research/vectorbt/adapter/vectorbt_adapter.py",
+    "scripts/probe_gate_market_fundamentals.py",
+    "services/research/tests/test_gate_market_fundamentals.py",
+    "services/research/tests/test_card_admission_unserved_inputs.py",
+    "docs/deployment/evidence/GATE-MARKET-FUNDAMENTALS-WIRING-20261212/evidence.json"
+  ],
+  "untouched_declared_files": [
+    {
+      "path": "services/source_ingestion/candidate_pool_market_feed.py",
+      "reason": "Already fixed and merged on dev via PR #8889 (020fa3c94f); reused directly via _partitions/_read_observations/_storage_dataset/_canonical."
+    },
+    {
+      "path": "services/registry/factor_rule.py",
+      "reason": "Already fixed and merged on dev via PR #8899 (4fa8f82017d513bcd8bad25dbf9927492db32639)."
+    }
+  ],
+  "amendment_check": {
+    "checked_sources": [
+      ".orchestrator/assistant-dev-packets/sources/gate-market-fundamentals-wiring-20261212/EXECUTION_TASKS.md (mtime 2026-12-12T15:21:03Z)",
+      ".orchestrator/assistant-dev-packets/processed/gate-market-fundamentals-wiring-20261212.json (mtime 2026-12-12T15:21:10Z)",
+      "docs/operations/problem-register.md"
+    ],
+    "finding": "No verifiable 2026-12-12 15:26Z filing-obligation or non-filer amendment exists in canonical sources. Per coordinator instruction, preserved the full 60-symbol governed boundary, 2/60 coverage hold acceptance, and strict vectorbt_adapter._screened_artifact_replay (set(keyed) != set(symbols))."
+  },
+  "runtime_budget_and_memory": {
+    "new_writers_jobs_caches_tables": false,
+    "cache_bound": "market_from_dataset calls candidate_pool_market_feed._partitions and _read_observations directly and does not populate candidate_pool_market_feed._CACHE (which stays bounded at _CACHE_LIMIT = 8 for build_candidate_pool_market only). Per-tick market reuse inside replication_controller._admit_card_specs is closure-local to one tick and released on return.",
+    "hosted_shape_benchmark": {
+      "shape": "60 symbols x 480 daily sessions + 60 symbols x 37 months tw_monthly_revenue across 21 duplicate run-day .jsonl.gz files + 60 symbols x 12 quarters tw_quarterly_statements (normalized/tw_financial_statement) across 20 duplicate run-day .jsonl.gz files, measured in isolated subprocesses at commit ece32bc2986a8b388ff1237df2517355fa55e904",
+      "build_without": {
+        "build_seconds": 0.1164,
+        "rss_before_bytes": 81608704,
+        "rss_after_build_bytes": 93356032,
+        "hwm_after_build_bytes": 93356032,
+        "fundamentals_coverage": {
+          "tw_monthly_revenue": "0/60",
+          "tw_quarterly_statements": "0/60"
+        }
+      },
+      "build_with": {
+        "build_seconds": 5.3964,
+        "rss_before_bytes": 81539072,
+        "rss_after_build_bytes": 101224448,
+        "hwm_after_build_bytes": 101224448,
+        "fundamentals_coverage": {
+          "tw_monthly_revenue": "60/60",
+          "tw_quarterly_statements": "60/60"
+        }
+      },
+      "rss_increase_bytes": 7868416,
+      "rss_increase_mib": 7.504,
+      "hwm_increase_bytes": 7868416,
+      "hwm_increase_mib": 7.504,
+      "rss_target_mib": 32.0,
+      "within_target": true,
+      "eval_daily": {
+        "build_seconds": 5.7214,
+        "eval_seconds": 5.3756,
+        "rss_before_bytes": 81424384,
+        "rss_after_build_bytes": 101109760,
+        "rss_after_eval_bytes": 110010368,
+        "hwm_after_eval_bytes": 110010368
+      },
+      "eval_fund": {
+        "build_seconds": 5.7099,
+        "eval_seconds": 218.4879,
+        "rss_before_bytes": 81584128,
+        "rss_after_build_bytes": 101269504,
+        "rss_after_eval_bytes": 110026752,
+        "hwm_after_eval_bytes": 110026752
+      }
+    }
+  },
+  "existing_test_edits": [
+    {
+      "file": "services/research/tests/test_card_admission_unserved_inputs.py",
+      "reason": "tw_monthly_revenue and tw_quarterly_statements moved into GATE_MARKET_SERVED_DATASETS; static-unserved tests switched from tw_monthly_revenue to tw_margin_transactions while preserving full hold/count/draft coverage assertions.",
+      "edited_items": [
+        "_price_plus_revenue_artifact -> _price_plus_margin_artifact",
+        "test_gate_market_served_datasets_reuses_price_like_and_matches_real_market_lookup",
+        "test_unserved_card_held_as_draft_before_matcher_dataset_registry_and_governance",
+        "test_per_card_hold_continues_to_price_only_card_in_same_tick",
+        "test_77_held_cards_followed_by_price_only_card_admitted_within_two_ticks_and_counted_accurately",
+        "test_price_only_card_at_start_of_pass_still_produces_exact_full_pass_held_counts",
+        "test_held_card_admitted_automatically_after_gate_market_definition_gains_dataset",
+        "test_already_admitted_unserved_card_does_not_end_insufficient_history_spend_trial_or_block_has_waiting",
+        "test_card_admission_switch_default_remains_off_and_unserved_helper_sorts_deduplicates",
+        "test_has_waiting_preserves_last_full_pass_held_counts_and_deferred_mid_pass_still_tallies_all_drafts"
+      ]
+    }
+  ],
+  "validation": {
+    "head_sha": "ece32bc2986a8b388ff1237df2517355fa55e904",
+    "commands": [
+      {
+        "name": "focused_fundamentals_and_unserved",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py --tb=short",
+        "exit": 0,
+        "passed": 25,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 70.04
+      },
+      {
+        "name": "registry_factor_and_candidate_pool",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/test_candidate_pool.py --tb=short",
+        "exit": 0,
+        "passed": 115,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 40.09
+      },
+      {
+        "name": "registry_template_sector_bar_frequency",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_alpha_template.py services/registry/test_sector_features.py services/registry/tests/test_strategy_artifact_bar_frequency.py --tb=short",
+        "exit": 0,
+        "passed": 160,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 20.83
+      },
+      {
+        "name": "registry_tests_dir",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/tests --tb=short",
+        "exit": 0,
+        "passed": 161,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 11.34
+      },
+      {
+        "name": "research_full_4_shards_venv_pantheon",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research (split across 4 disjoint file shards because .venv-pantheon omits pytest-xdist)",
+        "exit": 1,
+        "collected": 1800,
+        "ran": 1800,
+        "passed": 1680,
+        "skipped": 118,
+        "failed": 2,
+        "seconds": 868.0,
+        "shards": [
+          {"shard": 0, "exit": 0, "tests": 502, "failed": 0, "skipped": 0, "seconds": 863.7},
+          {"shard": 1, "exit": 0, "tests": 392, "failed": 0, "skipped": 2, "seconds": 863.7},
+          {"shard": 2, "exit": 0, "tests": 495, "failed": 0, "skipped": 116, "seconds": 863.7},
+          {"shard": 3, "exit": 1, "tests": 411, "failed": 2, "skipped": 0, "seconds": 868.0}
+        ],
+        "note": "Both failures in shard 3 were ModuleNotFoundError: No module named 'mlflow' in services/research/mlflow/test_security_boundary.py because .venv-pantheon does not install services/research/mlflow/requirements.txt."
+      },
+      {
+        "name": "research_mlflow_security_boundary_disposable_venv",
+        "command": "python3 -m venv /tmp/gate-mlflow-venv && /tmp/gate-mlflow-venv/bin/pip install --quiet -r services/research/mlflow/requirements.txt pytest && /tmp/gate-mlflow-venv/bin/python -m pytest -q -p no:cacheprovider services/research/mlflow/test_security_boundary.py --tb=short && rm -rf /tmp/gate-mlflow-venv",
+        "exit": 0,
+        "passed": 9,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 6.24,
+        "note": "Covers both MlflowRuntimeTrackingTests::test_sqlite_tracking_and_artifact_roundtrip and MlflowBasicAuthSecurityBoundaryTests::test_basic_auth_boundary_rejection_and_admission. Combined across all 1800 collected tests in services/research: 1682 passed, 118 skipped, 0 failed. GitHub Actions Research suite executes the unified research-venv on PR head."
+      },
+      {
+        "name": "source_ingestion_full_ci_4_shards",
+        "command": "scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report /tmp/source-ingest-report-GATE.json (with disposable Postgres via scripts.disposable_container.postgres_container)",
+        "exit": 0,
+        "collected": 4284,
+        "ran": 4284,
+        "passed": 4274,
+        "skipped": 10,
+        "failed": 0,
+        "seconds": 995.0,
+        "shards": [
+          {"shard": 0, "exit": 0, "passed": 705, "skipped": 2, "failed": 0, "seconds": 566.91},
+          {"shard": 1, "exit": 0, "passed": 1050, "skipped": 1, "failed": 0, "seconds": 941.50},
+          {"shard": 2, "exit": 0, "passed": 1112, "skipped": 3, "failed": 0, "seconds": 990.41},
+          {"shard": 3, "exit": 0, "passed": 1407, "skipped": 4, "failed": 0, "seconds": 828.84}
+        ],
+        "note": "Verified disposable si-test-pg-* Docker container removed cleanly after exit."
+      },
+      {
+        "name": "ci_inventory_and_wall_clock_checks",
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py --tb=short",
+        "exit": 0,
+        "passed": 44,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 3.08
+      },
+      {
+        "name": "storage_manifest_unittest_and_check",
+        "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-GATE.json",
+        "exit": 0,
+        "unittest_ran": 11,
+        "unittest_seconds": 8.315,
+        "manifest_entries": 394,
+        "manifest_failures": 0
+      },
+      {
+        "name": "market_data_budget_tests",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_market_data_budget.py --tb=short",
+        "exit": 0,
+        "passed": 21,
+        "subtests_passed": 2,
+        "failed": 0,
+        "seconds": 79.46
+      },
+      {
+        "name": "market_data_budget_check",
+        "command": ".venv-pantheon/bin/python3 scripts/check_market_data_budget.py --output /tmp/market-data-budget-GATE.json",
+        "exit": 0,
+        "checks": 46,
+        "passed": 35,
+        "measured": 3,
+        "waived": 8,
+        "failed": 0,
+        "seconds": 119.9
+      },
+      {
+        "name": "diff_and_syntax_checks",
+        "command": "git diff --check origin/dev..HEAD && python3 ast.parse on all 9 changed .py files && .venv-pantheon/bin/python3 scripts/probe_gate_market_fundamentals.py --help",
+        "exit": 0
+      }
+    ]
+  },
+  "residual_findings": [
+    "value_revision=provider_latest_revision_not_first_release: restated quarters can introduce look-ahead bias because statutory available_time does not establish first-released values (market-data owner cb4f6795 decides).",
+    "Fundamentals card evaluation slowdown (218.49 s vs 5.38 s for daily-price card on 60x480 replay_screened_views): services/registry/candidate_pool.py::ScreenReplay.step_env (L530-554) returns None and falls back to the general path (_features / _dated_input_features) whenever extra features match or non-daily-price inputs are declared (file outside this task's 12-file artifact contract).",
+    "Carried DEV-2 finding: services/research/alpha_templates/evaluator.py::_resolve_fast_zero_lag_env (L901-925) independently falls back to bare zero_lag_fields.get(inp['field']) without checking daily-price dataset membership.",
+    "Carried DEV-2 finding: services/registry/candidate_pool.py::_dated_input_features (L407-422) filters only the alias (result[spec['name']]) and leaves raw features keys unfiltered on the copied dict.",
+    "Unverified 2026-12-12 15:26Z filing-obligation/non-filer amendment referenced in prior blocker note was not found in canonical sources (EXECUTION_TASKS.md, processed/gate-market-fundamentals-wiring-20261212.json, docs/operations/problem-register.md); full 60-symbol boundary and 2/60 hold acceptance preserved."
+  ]
+}
