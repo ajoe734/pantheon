@@ -198,7 +198,23 @@ class OnlyBookSourcedKeysDependOnTheBook(unittest.TestCase):
             # Step 2 (changed assertion): positions and lineage now come from the book; every other key is equal.
             sourced = ("positions", "position_count", "positions_by_underlying", "positions_status",
                        "positions_unavailable_reason", "positions_unavailable_error_class",
-                       "paper_account_lineage_binding_ids", "positions_source")
+                       "paper_account_lineage_binding_ids", "positions_source",
+                       # Step 3b-1 (changed assertion): with a used book the cash is the book's.
+                       "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of")
+            if recovery_error:
+                # Step 3b-1 (changed assertion): a used published book still accepts fill facts during a
+                # history recovery error while withholding recompute (_positions_by_symbol, _cost_by_symbol,
+                # _book_fill_log); a summary without a book still gates fills.
+                sourced = (*sourced, "executed_trade_count", "total_trades", "last_fill",
+                           "_counted_fill_ids", "_book_fill_log_complete")
+                self.assertEqual((base["executed_trade_count"], with_book["executed_trade_count"]), (1, 2))
+                self.assertEqual((base["total_trades"], with_book["total_trades"]), (1, 2))
+                self.assertEqual((base["_counted_fill_ids"], with_book["_counted_fill_ids"]),
+                                 (["fill-1"], ["fill-1", "fill-2"]))
+                self.assertEqual((base["last_fill"]["quantity"], with_book["last_fill"]["quantity"]), (10.0, -4.0))
+                self.assertEqual((base["_book_fill_log_complete"], with_book["_book_fill_log_complete"]),
+                                 (True, False))
+                self.assertEqual(base["_positions_by_symbol"], with_book["_positions_by_symbol"])
             self.assertEqual((base["positions_source"], with_book["positions_source"]), ("recompute", "ledger_book"))
             self.assertEqual({k: v for k, v in base.items() if k not in sourced},
                              {k: v for k, v in with_book.items() if k not in sourced})
