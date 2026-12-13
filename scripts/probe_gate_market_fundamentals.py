@@ -25,7 +25,6 @@ from services.registry.candidate_pool import market_survivorship_attested
 from services.research import governed_market_dataset as governed
 from services.research.alpha_replication.admission import (
     _card_strategy_inputs,
-    _card_wiring,
     card_fundamental_coverage_gaps,
     card_unserved_datasets,
 )
@@ -43,6 +42,9 @@ _REGISTRY_TOKEN_VARS = (
     "RESEARCH_REGISTRY_SERVICE_TOKEN",
     "ALPHA_REPLICATION_REGISTRY_SERVICE_TOKEN",
 )
+DISCOVERY_PAGE_SIZE = 50
+DEFAULT_MAX_PAGES = 500
+_EXCLUDED_ARTIFACT_STATES = frozenset({"retired", "rejected"})
 
 
 def _registry_token(env: Mapping[str, str]) -> str:
@@ -56,20 +58,32 @@ def _registry_token(env: Mapping[str, str]) -> str:
     return ""
 
 
-def _fetch_card_drafts(registry_url: str, tenant_id: str, env: Mapping[str, str]) -> list[dict[str, Any]]:
+def _fetch_discovery_candidates(
+    registry_url: str,
+    tenant_id: str,
+    env: Mapping[str, str],
+    *,
+    page_size: int = DISCOVERY_PAGE_SIZE,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> list[dict[str, Any]]:
+    if max_pages < 1:
+        raise ValueError("max_pages must be >= 1")
+    resolved_page_size = max(1, min(int(page_size), DISCOVERY_PAGE_SIZE))
     token = _registry_token(env)
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
     if token:
         headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
     entries: list[dict[str, Any]] = []
     cursor: str | None = None
     seen_cursors: set[str] = set()
+    seen_ids: set[str] = set()
+    pages_fetched = 0
     base = registry_url.rstrip("/")
     while True:
         query: dict[str, Any] = {
-            "view": "card_admission_drafts",
+            "view": "discovery_candidates",
             "tenant_id": tenant_id,
-            "page_size": 50,
+            "page_size": resolved_page_size,
         }
         if cursor:
             query["page_token"] = cursor
@@ -77,14 +91,65 @@ def _fetch_card_drafts(registry_url: str, tenant_id: str, env: Mapping[str, str]
         req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=15) as response:
             page = json.loads(response.read().decode("utf-8"))
-        for item in page.get("items", []):
-            if isinstance(item, Mapping) and isinstance(item.get("entry"), Mapping):
-                entries.append(dict(item["entry"]))
-        cursor = page.get("next_page_token")
-        if not cursor or cursor in seen_cursors:
+        if not isinstance(page, Mapping) or not isinstance(page.get("items"), list):
+            raise RuntimeError("registry_paging_incomplete:invalid_page_shape")
+        pages_fetched += 1
+        items = page["items"]
+        for item in items:
+            if not isinstance(item, Mapping) or not isinstance(item.get("entry"), Mapping):
+                raise RuntimeError("registry_paging_incomplete:invalid_item_shape")
+            entry = dict(item["entry"])
+            rid = str(entry.get("registry_id") or "").strip()
+            if rid:
+                if rid in seen_ids:
+                    raise RuntimeError(f"registry_paging_incomplete:duplicate_registry_id:{rid}")
+                seen_ids.add(rid)
+            entries.append(entry)
+        next_cursor = page.get("next_page_token")
+        if next_cursor is None:
             break
-        seen_cursors.add(cursor)
+        if not isinstance(next_cursor, str) or not next_cursor.strip():
+            raise RuntimeError("registry_paging_incomplete:invalid_next_page_token")
+        if not items:
+            raise RuntimeError("registry_paging_incomplete:empty_page_with_next_token")
+        if next_cursor in seen_cursors:
+            raise RuntimeError("registry_paging_incomplete:repeated_page_token")
+        if pages_fetched >= max_pages:
+            raise RuntimeError(f"registry_paging_incomplete:max_pages_exceeded:{max_pages}")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
     return entries
+
+
+def _is_active_tenant_gate_ready_card(
+    entry: Mapping[str, Any],
+    tenant_id: str,
+    *,
+    enforce_tenant: bool,
+) -> bool:
+    if not isinstance(entry, Mapping):
+        return False
+    artifact_type = entry.get("artifact_type")
+    if artifact_type is not None and str(artifact_type).strip() != "strategy_spec":
+        return False
+    artifact_state = str(entry.get("artifact_state") or "").strip().lower()
+    if artifact_state in _EXCLUDED_ARTIFACT_STATES:
+        return False
+    meta = entry.get("metadata")
+    if not isinstance(meta, Mapping):
+        return False
+    spec = meta.get("strategy_spec")
+    if not isinstance(spec, Mapping):
+        return False
+    if enforce_tenant:
+        entry_tenant = str(meta.get("tenant_id") or spec.get("tenant_id") or "").strip()
+        if entry_tenant != tenant_id:
+            return False
+    spec_meta = spec.get("metadata")
+    if not isinstance(spec_meta, Mapping):
+        return False
+    wiring = spec_meta.get("card_wiring")
+    return isinstance(wiring, Mapping) and wiring.get("status") == "gate_ready"
 
 
 def _load_cards_file(path: Path) -> list[dict[str, Any]]:
@@ -122,6 +187,8 @@ def run_probe(
     as_of: str | None = None,
     cards_file: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    page_size: int = DISCOVERY_PAGE_SIZE,
 ) -> tuple[int, dict[str, Any]]:
     source_env = dict(os.environ if env is None else env)
     if store_root is not None:
@@ -182,21 +249,36 @@ def run_probe(
 
     try:
         if cards_file is not None:
-            drafts = _load_cards_file(Path(cards_file))
+            entries = _load_cards_file(Path(cards_file))
         else:
-            drafts = _fetch_card_drafts(resolved_registry, resolved_tenant, source_env)
+            entries = _fetch_discovery_candidates(
+                resolved_registry,
+                resolved_tenant,
+                source_env,
+                page_size=page_size,
+                max_pages=max_pages,
+            )
     except Exception as exc:  # noqa: BLE001
-        errors.append(f"registry_read_failed:{type(exc).__name__}:{exc}")
+        msg = str(exc)
+        if msg.startswith("registry_paging_incomplete:"):
+            errors.append(msg)
+        else:
+            errors.append(f"registry_read_failed:{type(exc).__name__}:{exc}")
         return 1, report
 
+    enforce_tenant = (cards_file is None) or (tenant_id is not None)
+    gate_ready_total = 0
     fundamental_cards = 0
     served_cards = 0
     held_cards = 0
     invalid_verdicts = 0
 
-    for entry in drafts:
-        if entry.get("artifact_type") != "strategy_spec" or _card_wiring(entry).get("status") != "gate_ready":
+    for entry in entries:
+        if not _is_active_tenant_gate_ready_card(
+            entry, resolved_tenant, enforce_tenant=enforce_tenant
+        ):
             continue
+        gate_ready_total += 1
         inputs = _card_strategy_inputs(entry)
         fund_inputs = [
             {"name": str(i.get("name") or ""), "dataset": str(i.get("dataset") or ""), "field": str(i.get("field") or "")}
@@ -253,7 +335,7 @@ def run_probe(
         })
 
     report["summary"] = {
-        "gate_ready_total": len(drafts),
+        "gate_ready_total": gate_ready_total,
         "fundamental_cards": fundamental_cards,
         "served_cards": served_cards,
         "held_cards": held_cards,
@@ -267,9 +349,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store-root", default=None, help="Governed market store root override.")
     parser.add_argument("--registry-url", default=None, help="Registry base URL.")
-    parser.add_argument("--tenant-id", default=None, help="Tenant id for card_admission_drafts query.")
+    parser.add_argument("--tenant-id", default=None, help="Tenant id for discovery_candidates query.")
     parser.add_argument("--as-of", default=None, help="Evaluation as-of ISO date/timestamp (read-only).")
     parser.add_argument("--cards-file", default=None, help="Optional JSON file of card drafts (offline mode).")
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=DEFAULT_MAX_PAGES,
+        help="Maximum discovery_candidates pages to fetch before failing closed.",
+    )
     args = parser.parse_args(argv)
 
     code, report = run_probe(
@@ -278,6 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tenant_id=args.tenant_id,
         as_of=args.as_of,
         cards_file=args.cards_file,
+        max_pages=args.max_pages,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return code

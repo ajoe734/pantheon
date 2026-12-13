@@ -275,22 +275,23 @@ def needs_data_missing_datasets(reason: str) -> list[str]:
     text = str(reason or "").strip()
     if not text.startswith("needs_data:"):
         return []
-    body = text.removeprefix("needs_data:")
     datasets: set[str] = set()
-    for clause in body.split("; "):
-        clause = clause.strip()
+    for raw_clause in text.split(";"):
+        clause = raw_clause.strip()
         if not clause:
             continue
+        if clause.startswith("needs_data:"):
+            clause = clause.removeprefix("needs_data:").strip()
         head = clause.split(":", 1)[0].strip()
-        if "." in head:
-            ds = head.split(".", 1)[0].strip()
+        if not head:
+            continue
+        for part in head.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            ds = token.split(".", 1)[0].strip()
             if ds:
                 datasets.add(ds)
-        else:
-            for part in head.split(","):
-                ds = part.strip()
-                if ds:
-                    datasets.add(ds)
     return sorted(datasets)
 
 

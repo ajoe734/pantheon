@@ -393,7 +393,7 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
     from services.research.alpha_replication.admission import (
         CardSpecAdmissionOwner,
         _card_wiring,
-        card_fundamental_coverage_reason,
+        card_fundamental_coverage_gaps,
         card_unserved_datasets,
         needs_data_missing_datasets,
     )
@@ -430,11 +430,15 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
                     loaded_resolved = readiness._loaded_resolved()
                     loaded_market = readiness._loaded_market()
                     if loaded_resolved is not None or loaded_market is not None:
-                        cov_reason = card_fundamental_coverage_reason(
+                        gaps = card_fundamental_coverage_gaps(
                             entry, loaded_market, dataset=loaded_resolved
                         )
-                        if cov_reason:
-                            missing = tuple(needs_data_missing_datasets(cov_reason))
+                        if gaps:
+                            missing = tuple(sorted({
+                                str(g.get("dataset") or "").strip()
+                                for g in gaps
+                                if isinstance(g, Mapping) and str(g.get("dataset") or "").strip()
+                            }))
                 if missing and holds is not None:
                     holds.record_held(str(entry.get("registry_id") or ""), missing)
             continue

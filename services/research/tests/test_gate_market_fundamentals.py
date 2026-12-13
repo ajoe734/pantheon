@@ -1913,3 +1913,480 @@ def test_card_spec_admission_owner_default_readiness_none_fails_closed_for_funda
     assert px_out["newly_admitted"] is True
     assert store.get_admission("tenant-a", "reg-no-readiness-px") is not None
     assert len(reg_calls) > 0
+
+
+def test_probe_registry_discovery_candidates_includes_draft_and_approved_and_fails_incomplete_paging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.parse
+    import urllib.request
+
+    from scripts import probe_gate_market_fundamentals as probe
+    from services.registry.models import (
+        BUILTIN_TENANT,
+        ArtifactState,
+        ArtifactType,
+        Lineage,
+        RegistryEntry,
+        StorageBackend,
+        StorageRef,
+    )
+    from services.registry.split_api import RegistryService
+    from services.registry.storage import RegistryStore
+    from services.research import governed_market_dataset as gmd
+
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    store_dir = tmp_path / "store"
+    _write(
+        store_dir, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    _write(
+        store_dir, STATEMENTS, "2026-06-01",
+        *[
+            _filing(STATEMENTS, symbol=sym, event="2026-03-31", available_time="2026-05-15T10:00:00Z", eps=5.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+
+    def _make_reg_entry(
+        registry_id: str,
+        *,
+        tenant_id: str,
+        owner_tenant: str,
+        artifact_type: ArtifactType = ArtifactType.STRATEGY_SPEC,
+        artifact_state: ArtifactState = ArtifactState.DRAFT,
+        artifact: dict[str, Any] | None = None,
+        wiring_status: str = "gate_ready",
+        metadata_override: Any = ...,
+    ) -> RegistryEntry:
+        strategy_id = artifact["strategy_id"] if artifact is not None else f"strat-{registry_id}"
+        if metadata_override is not ...:
+            metadata = metadata_override
+        else:
+            spec = _strategy_spec(strategy_id=strategy_id)
+            spec["data_dependencies"] = [{"ref": "gmd-2026-10-30-aaaaaaaaaaaa", "kind": "dataset"}]
+            spec["metadata"] = {
+                "card_wiring": {"status": wiring_status, "reason": "compiled_rule_bound"},
+                **(
+                    {
+                        "strategy_artifact": artifact,
+                        "strategy_artifact_checksum": strategy_artifact_checksum(artifact),
+                    }
+                    if artifact is not None
+                    else {}
+                ),
+            }
+            metadata = {"tenant_id": tenant_id, "strategy_spec": spec}
+        return RegistryEntry(
+            registry_id=registry_id,
+            artifact_type=artifact_type,
+            strategy_id=strategy_id,
+            version="1.0.0",
+            artifact_state=artifact_state,
+            lineage=Lineage(source_run_ids=[f"run-{registry_id}"]),
+            storage_ref=StorageRef(backend=StorageBackend.INLINE, path="$.entry.metadata.strategy_spec"),
+            checksum=f"sha256:{registry_id}",
+            metadata=metadata,
+            owner_tenant=owner_tenant,
+        )
+
+    reg_store = RegistryStore()
+    entries = [
+        _make_reg_entry(
+            "reg-01-draft-rev",
+            tenant_id="tenant-a",
+            owner_tenant="tenant-a",
+            artifact_state=ArtifactState.DRAFT,
+            artifact=_revenue_card_artifact("strat-01-draft-rev", symbols=symbols),
+        ),
+        _make_reg_entry(
+            "reg-02-approved-rev",
+            tenant_id="tenant-a",
+            owner_tenant="tenant-a",
+            artifact_state=ArtifactState.APPROVED,
+            artifact=_revenue_card_artifact("strat-02-approved-rev", symbols=symbols),
+        ),
+        _make_reg_entry(
+            "reg-03-candidate-stmt",
+            tenant_id="tenant-a",
+            owner_tenant="tenant-a",
+            artifact_state=ArtifactState.CANDIDATE,
+            artifact=_statements_card_artifact("strat-03-candidate-stmt", symbols=symbols),
+        ),
+        _make_reg_entry(
+            "reg-04-draft-px",
+            tenant_id="tenant-a",
+            owner_tenant="tenant-a",
+            artifact_state=ArtifactState.DRAFT,
+            artifact=_price_card_artifact("strat-04-draft-px", symbols=symbols),
+        ),
+        _make_reg_entry(
+            "reg-05-retired-rev",
+            tenant_id="tenant-a",
+            owner_tenant="tenant-a",
+            artifact_state=ArtifactState.RETIRED,
+            artifact=_revenue_card_artifact("strat-05-retired-rev", symbols=symbols),
+        ),
+        _make_reg_entry(
+            "reg-06-research-only",
+            tenant_id="tenant-a",
+            owner_tenant="tenant-a",
+            artifact_state=ArtifactState.DRAFT,
+            artifact=_revenue_card_artifact("strat-06-research-only", symbols=symbols),
+            wiring_status="research_only_draft",
+        ),
+        _make_reg_entry(
+            "reg-07-builtin-rev",
+            tenant_id=BUILTIN_TENANT,
+            owner_tenant=BUILTIN_TENANT,
+            artifact_state=ArtifactState.APPROVED,
+            artifact=_revenue_card_artifact("strat-07-builtin-rev", symbols=symbols),
+        ),
+        _make_reg_entry(
+            "reg-08-other-tenant-rev",
+            tenant_id="tenant-b",
+            owner_tenant="tenant-b",
+            artifact_state=ArtifactState.DRAFT,
+            artifact=_revenue_card_artifact("strat-08-other-tenant-rev", symbols=symbols),
+        ),
+        _make_reg_entry(
+            "reg-09-no-meta",
+            tenant_id="tenant-a",
+            owner_tenant="tenant-a",
+            artifact_state=ArtifactState.DRAFT,
+            metadata_override=None,
+        ),
+        _make_reg_entry(
+            "reg-10-bundle",
+            tenant_id="tenant-a",
+            owner_tenant="tenant-a",
+            artifact_type=ArtifactType.EXECUTION_BUNDLE,
+            artifact_state=ArtifactState.DRAFT,
+            artifact=_revenue_card_artifact("strat-10-bundle", symbols=symbols),
+        ),
+    ]
+    for e in entries:
+        reg_store.put(e)
+    reg_service = RegistryService(reg_store)
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+    seen_requests: list[dict[str, Any]] = []
+
+    def _mock_urlopen(req: Any, timeout: float = 15) -> _FakeResp:
+        parsed = urllib.parse.urlsplit(req.full_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        headers = {k.lower(): v for k, v in req.header_items()}
+        seen_requests.append({"path": parsed.path, "qs": qs, "headers": headers})
+        assert parsed.path == "/api/registry/strategy-specs"
+        assert qs.get("view") == ["discovery_candidates"]
+        req_tenant = qs["tenant_id"][0]
+        assert headers.get("x-tenant-id") == req_tenant
+        assert headers.get("authorization") == "Bearer test-token"
+        page_payload = reg_service.discovery_candidate_page(
+            visible_tenants=frozenset({req_tenant, BUILTIN_TENANT}),
+            tenant_id=req_tenant,
+            page_size=int(qs["page_size"][0]),
+            page_token=qs["page_token"][0] if "page_token" in qs else None,
+        )
+        # Confirm real discovery_candidates projection omits artifact_type.
+        for item in page_payload["items"]:
+            assert "artifact_type" not in item["entry"]
+        return _FakeResp(page_payload)
+
+    env = {"PANTHEON_REGISTRY_SERVICE_TOKEN": "test-token"}
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset), \
+         mock.patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen):
+        rc_held, report_held = probe.run_probe(
+            store_root=store_dir,
+            registry_url="http://registry.test",
+            tenant_id="tenant-a",
+            env=env,
+            page_size=2,
+        )
+
+    assert len(seen_requests) >= 3  # multi-page walk over tenant-a + builtin rows
+    assert rc_held == 0
+    assert report_held["summary"] == {
+        "gate_ready_total": 4,
+        "fundamental_cards": 3,
+        "served_cards": 0,
+        "held_cards": 3,
+        "invalid_verdicts": 0,
+    }
+    assert [c["registry_id"] for c in report_held["cards"]] == [
+        "reg-01-draft-rev",
+        "reg-02-approved-rev",
+        "reg-03-candidate-stmt",
+    ]
+    assert all(c["verdict"] == "held" and ":coverage=2/60:" in c["reason"] for c in report_held["cards"])
+
+    # Cover all 60 symbols on both datasets -> draft, candidate, and approved all served.
+    _write(
+        store_dir, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in symbols
+        ],
+    )
+    _write(
+        store_dir, STATEMENTS, "2026-06-01",
+        *[
+            _filing(STATEMENTS, symbol=sym, event="2026-03-31", available_time="2026-05-15T10:00:00Z", eps=5.0)
+            for sym in symbols
+        ],
+    )
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset), \
+         mock.patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen):
+        rc_served, report_served = probe.run_probe(
+            store_root=store_dir,
+            registry_url="http://registry.test",
+            tenant_id="tenant-a",
+            env=env,
+            page_size=2,
+        )
+    assert rc_served == 0
+    assert report_served["summary"] == {
+        "gate_ready_total": 4,
+        "fundamental_cards": 3,
+        "served_cards": 3,
+        "held_cards": 0,
+        "invalid_verdicts": 0,
+    }
+    assert [c["registry_id"] for c in report_served["cards"]] == [
+        "reg-01-draft-rev",
+        "reg-02-approved-rev",
+        "reg-03-candidate-stmt",
+    ]
+    assert all(c["verdict"] == "served" and c["reason"] is None for c in report_served["cards"])
+
+    # Incomplete paging: hitting max_pages before next_page_token is None fails closed.
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset), \
+         mock.patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen):
+        rc_max, report_max = probe.run_probe(
+            store_root=store_dir,
+            registry_url="http://registry.test",
+            tenant_id="tenant-a",
+            env=env,
+            page_size=2,
+            max_pages=2,
+        )
+    assert rc_max == 1
+    assert report_max["errors"] == ["registry_paging_incomplete:max_pages_exceeded:2"]
+
+    # Incomplete paging: repeated cursor token fails closed.
+    seen_tok: list[str | None] = []
+
+    def _repeated_cursor(req: Any, timeout: float = 15) -> _FakeResp:
+        parsed = urllib.parse.urlsplit(req.full_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        page_payload = reg_service.discovery_candidate_page(
+            visible_tenants=frozenset({"tenant-a", BUILTIN_TENANT}),
+            tenant_id="tenant-a",
+            page_size=2,
+            page_token=qs["page_token"][0] if "page_token" in qs else None,
+        )
+        if not seen_tok:
+            seen_tok.append(page_payload["next_page_token"])
+        else:
+            page_payload["next_page_token"] = seen_tok[0]
+        return _FakeResp(page_payload)
+
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset), \
+         mock.patch.object(urllib.request, "urlopen", side_effect=_repeated_cursor):
+        rc_rep, report_rep = probe.run_probe(
+            store_root=store_dir,
+            registry_url="http://registry.test",
+            tenant_id="tenant-a",
+            env=env,
+            page_size=2,
+        )
+    assert rc_rep == 1
+    assert report_rep["errors"] == ["registry_paging_incomplete:repeated_page_token"]
+
+    # Incomplete paging: transport error on page 2 fails closed.
+    call_count = {"n": 0}
+
+    def _fail_page_two(req: Any, timeout: float = 15) -> _FakeResp:
+        call_count["n"] += 1
+        if call_count["n"] >= 2:
+            raise OSError("connection reset on page 2")
+        return _mock_urlopen(req, timeout=timeout)
+
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset), \
+         mock.patch.object(urllib.request, "urlopen", side_effect=_fail_page_two):
+        rc_err, report_err = probe.run_probe(
+            store_root=store_dir,
+            registry_url="http://registry.test",
+            tenant_id="tenant-a",
+            env=env,
+            page_size=2,
+        )
+    assert rc_err == 1
+    assert any(err.startswith("registry_read_failed:OSError:") for err in report_err["errors"])
+
+
+def test_multi_dataset_coverage_hold_tallies_each_dataset_once_in_both_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.research.alpha_replication.admission import needs_data_missing_datasets
+
+    assert needs_data_missing_datasets(
+        f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered=1100.TW; "
+        f"{QUARTERLY}.eps:coverage=2/60:uncovered=1100.TW"
+    ) == [MONTHLY, QUARTERLY]
+    assert needs_data_missing_datasets(
+        f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered=1100.TW; "
+        f"{QUARTERLY}.eps:coverage=2/60:uncovered=1100.TW; "
+        f"{QUARTERLY}.roe:coverage=2/60:uncovered=1100.TW"
+    ) == [MONTHLY, QUARTERLY]
+    assert needs_data_missing_datasets("needs_data:tw_institutional_flows,tw_margin_transactions") == [
+        "tw_institutional_flows",
+        "tw_margin_transactions",
+    ]
+    assert needs_data_missing_datasets(
+        f"needs_data:tw_institutional_flows; {MONTHLY}.yoy:coverage=2/60:uncovered=1100.TW; "
+        f"needs_data:{QUARTERLY}.eps:coverage=2/60:uncovered=1100.TW"
+    ) == ["tw_institutional_flows", MONTHLY, QUARTERLY]
+    assert needs_data_missing_datasets("no_open_demand_match") == []
+
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    store_dir = tmp_path / "store"
+    _write(
+        store_dir, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    _write(
+        store_dir, STATEMENTS, "2026-06-01",
+        *[
+            _filing(STATEMENTS, symbol=sym, event="2026-03-31", available_time="2026-05-15T10:00:00Z",
+                    eps=5.0, roe=12.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    market_partial = tds.market_from_dataset(dataset, root=store_dir)
+    resolved_payload = {
+        **dataset,
+        "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": market_partial,
+    }
+
+    def _multi_fund_artifact(strategy_id: str) -> dict[str, Any]:
+        return _screened_card_artifact(
+            strategy_id,
+            symbols=symbols,
+            inputs=[
+                {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+                {"name": "rev_yoy", "dataset": MONTHLY, "field": "yoy", "availability_lag_days": 10},
+                {"name": "eps_val", "dataset": QUARTERLY, "field": "eps", "availability_lag_days": 45},
+                {"name": "roe_val", "dataset": QUARTERLY, "field": "roe", "availability_lag_days": 45},
+            ],
+            screen_steps=[
+                {"kind": "filter", "refresh": "monthly",
+                 "expression": {"op": "gt", "args": [{"ref": "rev_yoy"}, {"const_param": "rev_min"}]}},
+                {"kind": "filter", "refresh": "quarterly",
+                 "expression": {"op": "gt", "args": [{"ref": "eps_val"}, {"const_param": "eps_min"}]}},
+                {"kind": "rank", "side": "top", "count": {"const_param": "pool_count"},
+                 "refresh": "quarterly", "expression": {"ref": "roe_val"}},
+            ],
+            signal={"op": "ts_zscore", "args": [{"ref": "close"}, {"const_param": "w"}]},
+            extra_params={"rev_min": 0.0, "eps_min": 0.0},
+            extra_controls=[
+                _ctl("rev_min", 0.0, -10.0, 10.0, 0.5),
+                _ctl("eps_min", 0.0, -10.0, 100.0, 0.5),
+            ],
+        )
+
+    multi_draft_1 = _draft_card_entry("reg-multi-1", _multi_fund_artifact("strat-multi-1"))
+    multi_draft_2 = _draft_card_entry("reg-multi-2", _multi_fund_artifact("strat-multi-2"))
+    px_draft = _draft_card_entry("reg-px-multi", _price_card_artifact("strat-px-multi", symbols=symbols))
+
+    adm_dir_1 = tmp_path / "adm1"
+    adm_dir_1.mkdir()
+    store_1 = ReplicationAdmissionStore(adm_dir_1)
+    registrar_1, reg_calls_1 = _recording_registrar()
+    state_store_1 = ControllerStateStore(adm_dir_1 / "state.json")
+    config_1 = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=adm_dir_1 / "state.json", data_dir=adm_dir_1,
+        seed_store_path=adm_dir_1 / "none.jsonl", authority=FakeAuthority(),
+        admission_store=store_1,
+        card_registrar=registrar_1,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: resolved_payload,
+    )
+    config_1.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[multi_draft_1]):
+        outcomes_1 = rc._admit_card_specs(config_1, "tenant-a")
+    assert outcomes_1 == []
+    assert reg_calls_1 == []
+    assert store_1.list_admissions() == []
+    snap_1 = config_1.card_draft_holds.snapshot()
+    assert snap_1 == {"held_drafts": 1, "missing_datasets": {MONTHLY: 1, QUARTERLY: 1}}
+    assert "needs_data" not in snap_1["missing_datasets"]
+
+    # Both tally paths in one pass: multi_draft_1 (admission loop) + px_draft (admitted, stops admitting) +
+    # multi_draft_2 (post-stop structured gap tally).
+    adm_dir_2 = tmp_path / "adm2"
+    adm_dir_2.mkdir()
+    store_2 = ReplicationAdmissionStore(adm_dir_2)
+    registrar_2, reg_calls_2 = _recording_registrar()
+    ControllerStateStore(adm_dir_2 / "state.json")
+    config_2 = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=adm_dir_2 / "state.json", data_dir=adm_dir_2,
+        seed_store_path=adm_dir_2 / "none.jsonl", authority=FakeAuthority(),
+        admission_store=store_2,
+        card_registrar=registrar_2,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: resolved_payload,
+    )
+    config_2.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    with mock.patch.object(
+        rc, "_list_card_admission_drafts", return_value=[multi_draft_1, px_draft, multi_draft_2]
+    ):
+        outcomes_2 = rc._admit_card_specs(config_2, "tenant-a")
+    assert [o["registry_id"] for o in outcomes_2 if o["status"] == "admitted"] == ["reg-px-multi"]
+    assert store_2.get_admission("tenant-a", "reg-multi-1") is None
+    assert store_2.get_admission("tenant-a", "reg-multi-2") is None
+    assert {c["body"]["target_id"] for c in reg_calls_2 if isinstance(c.get("body"), dict) and "target_id" in c["body"]} == {
+        "reg-px-multi"
+    }
+    snap_2 = config_2.card_draft_holds.snapshot()
+    assert snap_2 == {"held_drafts": 2, "missing_datasets": {MONTHLY: 2, QUARTERLY: 2}}
+    assert "needs_data" not in snap_2["missing_datasets"]
