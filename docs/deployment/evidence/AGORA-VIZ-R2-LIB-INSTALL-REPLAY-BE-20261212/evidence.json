@@ -2,7 +2,7 @@
   "task_id": "AGORA-VIZ-R2-LIB-INSTALL-REPLAY-BE-20261212",
   "delivery_state": "Local verification ready for independent Codex PR review. No hosted actions, deployments, or hosted claims.",
   "base": {
-    "target_dev": "origin/dev 726597529c9367b1865ed925dde1f1fd44c9f549",
+    "target_dev": "origin/dev a09702d334f8e50af7a6b1924aca1fc1aeb8a541",
     "verified_dev_baselines": {
       "pantheon": "9d37dcf7db26d77805a6a84e4ca71864379087e8",
       "execute_plans": "53a0df641a175eee5bae795a2d539153d8aff79a"
