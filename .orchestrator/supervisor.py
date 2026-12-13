@@ -213,6 +213,7 @@ from rewrite import worker_lifecycle as rewrite_worker_lifecycle
 from rewrite.runtime_authority import validate_supervisor_launch_authority
 from rewrite.task_identity import task_generation
 from rewrite.task_contract import (
+    _ai_status_module,
     requires_pr_delivery_binding,
     validate_reassignment_against_acceptance,
 )
@@ -4320,6 +4321,18 @@ def process_queue(
             record["error"] = late_skip_message
             changed = True
             continue
+        # An older runtime may have queued the review, or workspace
+        # preparation may have supplied objects missing during planning.
+        if event.get("reason") == REASON_REVIEW_READY:
+            task = latest_task_map[task_id]
+            conflict = _review_author_conflict(config, task)
+            if conflict:
+                persist_reviewer_authored_head_hold(config, task, conflict)
+                record.update(
+                    status="completed", processed_at=utc_now(), skip_reason="reviewer_authored_head",
+                )
+                changed = True
+                continue
         attempt_count = int(record.get("attempt_count", 0)) + 1
         try:
             ok, worker_outcome, delivery = start_worker_for_request(
@@ -10239,6 +10252,60 @@ def record_failure_loop_blocker(
 
 
 
+def _review_author_conflict(config: dict[str, Any], task: Mapping[str, Any]) -> str:
+    if (
+        task.get("status") != "review"
+        or task.get("waiting_for")
+        or task.get("review_decision_intent")
+    ):
+        return ""
+    return _ai_status_module().reviewer_authored_head_message(
+        task, str(task.get("reviewer") or ""), config=config,
+    )
+
+
+def persist_reviewer_authored_head_hold(
+    config: dict[str, Any], expected: Mapping[str, Any], message: str,
+) -> bool:
+    """CAS the observed review and any active recovery fence together.
+
+    Git runs before taking the task lock. A concurrent decision, reassignment
+    or new handoff invalidates the observation, including same-generation edits.
+    """
+    task_id = str(expected["id"])
+    with canonical_task_state_lock_file(config_path(config, "status_file"), shared=False):
+        status = load_status(config)
+        task = task_index_from_status(config, status).get(task_id)
+        if (
+            task != expected or task.get("status") != "review"
+            or task.get("waiting_for") or task.get("review_decision_intent")
+        ):
+            return False
+        timestamp = utc_now()
+        task.update(waiting_for="Human/Ops", next=message, last_update=timestamp)
+        if task_has_active_worker_recovery(task):
+            receipt = _canonical_worker_recovery_receipt(status, task)
+            if not receipt or receipt.get("recovery_role") != "reviewer":
+                return False
+            receipt.update(status="held", last_attempt_at=timestamp)
+            status[WORKER_RECOVERY_RECEIPTS_KEY][receipt["receipt_id"]] = receipt
+            task[WORKER_RECOVERY_TASK_KEY] = _worker_recovery_pointer(receipt)
+        event = {
+            "event_id": "supervisor-review-author-" + hashlib.sha256(
+                f"{task_id}\0{task_generation(task)}\0{message}".encode()
+            ).hexdigest(),
+            "ts": timestamp, "agent": "Orchestrator", "type": "reviewer_authored_head",
+            "task_id": task_id, "waiting_for": "Human/Ops", "message": message,
+        }
+        outbox = _compose_status_activity_outbox(status.get("status_activity_outbox"), event)
+        if outbox is None:
+            return False
+        status["status_activity_outbox"] = outbox
+        write_status(config, status, source="supervisor-review-author-hold")
+    sync_status_pipeline(config)
+    return True
+
+
 def _persist_worker_recovery_receipt_locked(
     config: dict[str, Any],
     receipt: Mapping[str, Any],
@@ -10298,6 +10365,8 @@ def _persist_worker_recovery_receipt_locked(
     canonical_status = str(canonical.get("status") or "pending")
     if canonical_status not in {"pending", "held", "resolved"}:
         return False
+    if canonical_status == "pending" and _ai_status_module().reviewer_authored_head_hold(task):
+        canonical_status = "held"
     canonical["status"] = canonical_status
     canonical["fence_generation"] = expected_generation + 1
     canonical["last_attempt_at"] = timestamp
@@ -10931,6 +11000,10 @@ def _persist_task_reassignment_locked(
     timestamp = utc_now()
     task = next((item for item in tasks if item.get("id") == task_id), None)
     if task is None or task.get("review_decision_intent") not in (None, {}, []):
+        return False
+
+    if _ai_status_module().reviewer_authored_head_hold(task):
+        # Only an explicit local operator assignment releases this review.
         return False
 
     if expected_rejection is not None and (
@@ -14895,11 +14968,16 @@ def recover_lost_worker_lease(
         worker["lease_fenced_at"] = worker.get("lease_fenced_at") or utc_now()
         finalize_queue_event_record(config, state, worker, "completed")
         return True
-    # A blocked lifecycle is already a durable no-dispatch decision regardless
-    # of whether legacy rows carry waiting_for/blocker/handoff detail. Record
-    # the lost lease as held and release the active recovery fence; after the
-    # block is resolved the normal planner/availability lane owns continuation.
-    held = str(task.get("status") or "").strip().lower() == "blocked"
+    # A reviewer already running at promotion can lose its lease before
+    # the planner has observed this head. Hold it before choosing a fallback.
+    held = (
+        str(task.get("status") or "").strip().lower() == "blocked"
+        or _ai_status_module().reviewer_authored_head_hold(task)
+    )
+    if not held and role == "reviewer":
+        conflict = _review_author_conflict(config, task)
+        if conflict:
+            held = persist_reviewer_authored_head_hold(config, task, conflict)
     receipt = build_lost_lease_receipt(
         config,
         worker,
@@ -15237,6 +15315,28 @@ def reconcile_pending_worker_recoveries(
                     runtime_receipts.pop(str(receipt.get("receipt_id") or ""), None)
                 changed = True
                 status = load_status(config)
+            continue
+        if task_has_active_worker_recovery(task) and receipt.get("recovery_role") == "reviewer":
+            conflict = _review_author_conflict(config, task)
+            if conflict:
+                if not persist_reviewer_authored_head_hold(config, task, conflict):
+                    continue
+                status = load_status(config)
+                task = task_index_from_status(config, status).get(task["id"])
+                receipt = _canonical_worker_recovery_receipt(status, task) if task else None
+                changed = True
+                if not receipt:
+                    continue
+                _adopt_worker_recovery_receipt(state, receipt)
+        if receipt.get("status") == "held":
+            # Also settle a pre-promotion pending lease after a restart.
+            worker = (state.get("workers") or {}).get(receipt.get("worker_run_id"))
+            if (
+                isinstance(worker, dict) and worker.get("status") == "recovery_pending"
+                and worker.get("lost_lease_receipt_id") == receipt["receipt_id"]
+            ):
+                _fence_lost_worker_runtime(config, state, worker, receipt)
+                changed = True
             continue
         if str(receipt.get("status") or "") == "reassigned":
             receipt_id = str(receipt.get("receipt_id") or "")
@@ -16166,6 +16266,8 @@ def task_execution_dispatch_candidate(
     could actually be queued.
     """
 
+    if _ai_status_module().reviewer_authored_head_hold(task):
+        return None
     if task_has_pending_worker_recovery(task):
         # The receipt transaction already fenced the lost generation.  Do not
         # let the ordinary planner redispatch the incumbent while fallback
@@ -17065,6 +17167,7 @@ def dispatch_ready_tasks(
     queue_events_snapshot: list[dict[str, Any]] | None = None,
     live_total_snapshot: int | None = None,
     event_sink: Any | None = None,
+    review_holds: list[tuple[dict[str, Any], str]] | None = None,
 ) -> bool:
     """Plan all currently executable canonical work up to hard capacities.
 
@@ -17326,6 +17429,12 @@ def dispatch_ready_tasks(
                 continue
             task_id = str(task.get(task_id_field) or "")
             reason = str(decision["reason"])
+            if reason == REASON_REVIEW_READY:
+                conflict = _review_author_conflict(config, task)
+                if conflict:
+                    if review_holds is not None:
+                        review_holds.append((task, conflict))
+                    continue
             event = dict(decision["event"])
             queued = event_sink(config, event)
             if not queued:
@@ -17373,6 +17482,7 @@ def build_dispatch_plan(
         events.append(deepcopy(event))
         return True
 
+    review_holds: list[tuple[dict[str, Any], str]] = []
     dispatch_ready_tasks(
         config,
         scratch,
@@ -17380,6 +17490,7 @@ def build_dispatch_plan(
         queue_events_snapshot=queue_snapshot,
         live_total_snapshot=live_total,
         event_sink=capture,
+        review_holds=review_holds,
         activity_events=activity_events,
     )
     refresh_targets = list(scratch.get("delivery_health_refresh_demands") or [])
@@ -17417,6 +17528,7 @@ def build_dispatch_plan(
     )
     return {
         "planned_at": utc_now(),
+        "review_holds": review_holds,
         "events": events,
         "dispatch_cursor": cursor,
         "live_total": max(0, int(live_total)),
@@ -18047,6 +18159,11 @@ def run_once(
         )
         if not isinstance(dispatch_plan, dict):
             dispatch_plan = {"events": []}
+        for task, message in dispatch_plan.get("review_holds", []):
+            changed = bool(_safe_phase(
+                "reviewer_authored_head", persist_reviewer_authored_head_hold,
+                config, task, message, quiet=quiet, critical=True,
+            )) or changed
         dispatch_changed = bool(
             _safe_phase(
                 "dispatch_plan_transaction",
