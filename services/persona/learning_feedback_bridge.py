@@ -22,6 +22,34 @@ class BindingOwnerResolutionError(ValueError):
     """Fail-closed error when a persona_capital_binding_id owner cannot be resolved."""
 
 
+def _clean_optional_str(value: Any, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise BindingOwnerResolutionError(
+            f"{field_name} must be a string, got {type(value).__name__!r}"
+        )
+    cleaned = value.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise BindingOwnerResolutionError(
+            f"{field_name} contains invalid control characters"
+        )
+    return cleaned
+
+
+def _merge_consistent_field(field_name: str, *values: Any) -> str:
+    distinct: List[str] = []
+    for raw in values:
+        cleaned = _clean_optional_str(raw, field_name)
+        if cleaned and cleaned not in distinct:
+            distinct.append(cleaned)
+    if len(distinct) > 1:
+        raise BindingOwnerResolutionError(
+            f"conflicting {field_name} values: {distinct!r}"
+        )
+    return distinct[0] if distinct else ""
+
+
 def _memory_headers() -> Dict[str, str]:
     return {"Content-Type": "application/json", **resolve_runtime_manager_auth(
         token_env_key="PANTHEON_MEMORY_AUTH_TOKEN",
@@ -78,16 +106,20 @@ def resolve_persona_owner_for_binding(
     Fails closed on missing credentials, transport/HTTP errors, malformed payloads,
     or mismatched binding, tenant, capital pool, or claimed persona.
     """
-    binding_key = str(binding_id or "").strip()
+    binding_key = _clean_optional_str(binding_id, "persona_capital_binding_id")
     if not binding_key:
         raise BindingOwnerResolutionError("persona_capital_binding_id is required")
+    if any(ch.isspace() for ch in binding_key):
+        raise BindingOwnerResolutionError(
+            f"persona_capital_binding_id must not contain whitespace: {binding_key!r}"
+        )
     base_url = str(capital_api_url or "").strip().rstrip("/")
     if not base_url:
         raise BindingOwnerResolutionError("Capital API URL is required for binding owner resolution")
 
-    expected_tenant = str(tenant_id or "").strip()
-    expected_pool = str(capital_pool_id or "").strip()
-    claimed_persona = str(expected_persona_id or "").strip()
+    expected_tenant = _clean_optional_str(tenant_id, "tenant_id")
+    expected_pool = _clean_optional_str(capital_pool_id, "capital_pool_id")
+    claimed_persona = _clean_optional_str(expected_persona_id, "expected_persona_id")
     cache_key = (expected_tenant, binding_key)
 
     row: Optional[Mapping[str, Any]] = cache.get(cache_key) if cache is not None else None
@@ -106,12 +138,12 @@ def resolve_persona_owner_for_binding(
             raise BindingOwnerResolutionError(
                 f"Capital binding owner returned malformed payload for {binding_key!r}"
             )
-        actual_binding_id = str(parsed.get("binding_id") or "").strip()
+        actual_binding_id = _clean_optional_str(parsed.get("binding_id"), "binding_id")
         if actual_binding_id != binding_key:
             raise BindingOwnerResolutionError(
                 f"Capital binding key mismatch: expected {binding_key!r}, got {actual_binding_id!r}"
             )
-        actual_tenant_id = str(parsed.get("tenant_id") or "").strip()
+        actual_tenant_id = _clean_optional_str(parsed.get("tenant_id"), "tenant_id")
         if not actual_tenant_id:
             raise BindingOwnerResolutionError(
                 f"Capital binding {binding_key!r} has no non-empty tenant_id"
@@ -121,7 +153,12 @@ def resolve_persona_owner_for_binding(
                 f"Capital binding tenant mismatch for {binding_key!r}: "
                 f"expected {expected_tenant!r}, got {actual_tenant_id!r}"
             )
-        resolved_persona_id = str(parsed.get("persona_id") or "").strip()
+        actual_pool_id = _clean_optional_str(parsed.get("capital_pool_id"), "capital_pool_id")
+        if not actual_pool_id:
+            raise BindingOwnerResolutionError(
+                f"Capital binding {binding_key!r} has no non-empty capital_pool_id"
+            )
+        resolved_persona_id = _clean_optional_str(parsed.get("persona_id"), "persona_id")
         if not resolved_persona_id:
             raise BindingOwnerResolutionError(
                 f"Capital binding {binding_key!r} has no non-empty persona_id"
@@ -130,10 +167,14 @@ def resolve_persona_owner_for_binding(
         if cache is not None:
             cache[cache_key] = row
 
-    actual_binding_id = str(row.get("binding_id") or "").strip()
-    actual_tenant_id = str(row.get("tenant_id") or "").strip()
-    actual_pool_id = str(row.get("capital_pool_id") or "").strip()
-    resolved_persona_id = str(row.get("persona_id") or "").strip()
+    actual_binding_id = _clean_optional_str(row.get("binding_id"), "binding_id")
+    actual_tenant_id = _clean_optional_str(row.get("tenant_id"), "tenant_id")
+    actual_pool_id = _clean_optional_str(row.get("capital_pool_id"), "capital_pool_id")
+    resolved_persona_id = _clean_optional_str(row.get("persona_id"), "persona_id")
+    if not actual_pool_id:
+        raise BindingOwnerResolutionError(
+            f"Capital binding {binding_key!r} has no non-empty capital_pool_id"
+        )
 
     if expected_pool and actual_pool_id != expected_pool:
         raise BindingOwnerResolutionError(
@@ -151,6 +192,111 @@ def resolve_persona_owner_for_binding(
         "tenant_id": actual_tenant_id,
         "capital_pool_id": actual_pool_id,
     }
+
+
+def _resolve_decision_attribution(
+    decision: Mapping[str, Any],
+    *,
+    capital_api_url: str,
+    default_tenant_id: str,
+    binding_cache: Dict[tuple[str, str], Mapping[str, Any]],
+) -> tuple[str, str]:
+    """Resolve and verify (persona_id, tenant_id) for an executed EvolutionDecision."""
+    raw_metadata = decision.get("metadata")
+    if raw_metadata is None:
+        metadata: Mapping[str, Any] = {}
+    elif isinstance(raw_metadata, Mapping):
+        metadata = raw_metadata
+    else:
+        raise BindingOwnerResolutionError(
+            f"metadata must be an object, got {type(raw_metadata).__name__!r}"
+        )
+
+    top_tenant_id = _clean_optional_str(decision.get("tenant_id"), "tenant_id")
+    meta_tenant_id = _clean_optional_str(metadata.get("tenant_id"), "metadata.tenant_id")
+    if top_tenant_id and meta_tenant_id and top_tenant_id != meta_tenant_id:
+        raise BindingOwnerResolutionError(
+            f"conflicting tenant_id values: {[top_tenant_id, meta_tenant_id]!r}"
+        )
+    if default_tenant_id and top_tenant_id and top_tenant_id != default_tenant_id:
+        raise BindingOwnerResolutionError(
+            f"decision tenant_id {top_tenant_id!r} does not match configured tenant {default_tenant_id!r}"
+        )
+    if default_tenant_id and meta_tenant_id and meta_tenant_id != default_tenant_id:
+        raise BindingOwnerResolutionError(
+            f"metadata.tenant_id {meta_tenant_id!r} does not match configured tenant {default_tenant_id!r}"
+        )
+    tenant_id = top_tenant_id or default_tenant_id
+    if meta_tenant_id and not tenant_id:
+        raise BindingOwnerResolutionError(
+            "metadata.tenant_id cannot establish tenant scope without top-level tenant_id or EVOLUTION_DEFAULT_TENANT_ID"
+        )
+
+    top_pcb_id = _clean_optional_str(
+        decision.get("persona_capital_binding_id"), "persona_capital_binding_id"
+    )
+    meta_pcb_id = _clean_optional_str(
+        metadata.get("persona_capital_binding_id"), "metadata.persona_capital_binding_id"
+    )
+    if top_pcb_id and meta_pcb_id and top_pcb_id != meta_pcb_id:
+        raise BindingOwnerResolutionError(
+            f"conflicting persona_capital_binding_id values: {[top_pcb_id, meta_pcb_id]!r}"
+        )
+    pcb_id = top_pcb_id or meta_pcb_id
+    if pcb_id and any(ch.isspace() for ch in pcb_id):
+        raise BindingOwnerResolutionError(
+            f"persona_capital_binding_id must not contain whitespace: {pcb_id!r}"
+        )
+
+    top_pool_id = _clean_optional_str(decision.get("capital_pool_id"), "capital_pool_id")
+    meta_pool_id = _clean_optional_str(
+        metadata.get("capital_pool_id"), "metadata.capital_pool_id"
+    )
+    if top_pool_id and meta_pool_id and top_pool_id != meta_pool_id:
+        raise BindingOwnerResolutionError(
+            f"conflicting capital_pool_id values: {[top_pool_id, meta_pool_id]!r}"
+        )
+    capital_pool_id = top_pool_id or meta_pool_id
+
+    top_persona_id = _clean_optional_str(decision.get("persona_id"), "persona_id")
+    meta_persona_id = _clean_optional_str(metadata.get("persona_id"), "metadata.persona_id")
+    pool_member = (
+        metadata.get("pool_member")
+        if isinstance(metadata.get("pool_member"), Mapping)
+        else {}
+    )
+    pool_member_persona_id = _clean_optional_str(
+        pool_member.get("persona_id"), "metadata.pool_member.persona_id"
+    )
+    claimed_persona_id = _merge_consistent_field(
+        "persona_id", top_persona_id, meta_persona_id, pool_member_persona_id
+    )
+
+    if top_persona_id and not top_pcb_id:
+        return top_persona_id, tenant_id
+    if pcb_id:
+        if not tenant_id:
+            raise BindingOwnerResolutionError(
+                "tenant_id is required for persona_capital_binding_id owner verification"
+            )
+        if not capital_pool_id:
+            raise BindingOwnerResolutionError(
+                "capital_pool_id is required for persona_capital_binding_id owner verification"
+            )
+        resolved = resolve_persona_owner_for_binding(
+            pcb_id,
+            capital_api_url=capital_api_url,
+            tenant_id=tenant_id,
+            capital_pool_id=capital_pool_id,
+            expected_persona_id=claimed_persona_id,
+            cache=binding_cache,
+        )
+        return resolved["persona_id"], resolved["tenant_id"]
+    if claimed_persona_id:
+        raise BindingOwnerResolutionError(
+            "metadata persona_id claim is non-authoritative without persona_capital_binding_id"
+        )
+    raise BindingOwnerResolutionError("has no persona_id or persona_capital_binding_id")
 
 # Setup logs
 log = logging.getLogger("learning-feedback-bridge")
@@ -347,6 +493,9 @@ def run_learning_feedback_bridge(
         if not exec_res:
             report["errors"].append(f"Decision {d.get('decision_id')} has no execution result")
             continue
+        if not isinstance(exec_res, Mapping):
+            report["errors"].append(f"Decision {d.get('decision_id')} has malformed execution result")
+            continue
         status = str(exec_res.get("status") or "").lower()
         # Submitted dispatch intent has no terminal outcome and cannot teach memory.
         if status not in {"succeeded", "failed", "noop"}:
@@ -375,33 +524,20 @@ def run_learning_feedback_bridge(
         log.info("Loaded %d published postmortems from local file %s", len(postmortems), inc_path)
 
     # 4. Process Decisions → write feedback to memory plane
+    default_tenant_id = os.getenv("EVOLUTION_DEFAULT_TENANT_ID", "").strip()
     for d in executed_decisions:
         decision_id = d["decision_id"]
-        tenant_id = str(d.get("tenant_id") or os.getenv("EVOLUTION_DEFAULT_TENANT_ID") or "").strip()
-        pcb_id = str(d.get("persona_capital_binding_id") or "").strip()
-        claimed_persona_id = str(d.get("persona_id") or "").strip()
-        if claimed_persona_id and not pcb_id:
-            persona_id = claimed_persona_id
-        elif pcb_id:
-            try:
-                resolved = resolve_persona_owner_for_binding(
-                    pcb_id,
-                    capital_api_url=cap_url,
-                    tenant_id=tenant_id,
-                    capital_pool_id=str(d.get("capital_pool_id") or "").strip(),
-                    expected_persona_id=claimed_persona_id,
-                    cache=binding_cache,
-                )
-            except BindingOwnerResolutionError as exc:
-                msg = f"Decision {decision_id} binding owner resolution failed: {exc}"
-                report["errors"].append(msg)
-                log.warning("%s", msg)
-                continue
-            persona_id = resolved["persona_id"]
-            tenant_id = resolved["tenant_id"]
-        else:
-            report["errors"].append(f"Decision {decision_id} has no persona attribution")
-            log.warning("Decision %s has no persona_id or persona_capital_binding_id; skipping", decision_id)
+        try:
+            persona_id, tenant_id = _resolve_decision_attribution(
+                d,
+                capital_api_url=cap_url,
+                default_tenant_id=default_tenant_id,
+                binding_cache=binding_cache,
+            )
+        except BindingOwnerResolutionError as exc:
+            msg = f"Decision {decision_id} binding owner resolution failed: {exc}"
+            report["errors"].append(msg)
+            log.warning("%s", msg)
             continue
 
         exec_res = d["execution_result"]
@@ -532,7 +668,15 @@ def run_learning_feedback_bridge(
     # expired hold suppresses nothing, so it is dropped even while a source is down.
     default_tenant = os.getenv("EVOLUTION_DEFAULT_TENANT_ID")
     listed = {
-        (str(row.get("tenant_id") or default_tenant or "").strip(), event_type, row.get(id_field))
+        (
+            str(
+                (row.get("tenant_id") if isinstance(row.get("tenant_id"), str) else "")
+                or default_tenant
+                or ""
+            ).strip(),
+            event_type,
+            row.get(id_field),
+        )
         for event_type, id_field, rows in (
             ("evolution_decision_approved", "decision_id", executed_decisions),
             ("postmortem_published", "postmortem_id", postmortems if "postmortem_published" in listed_sources else []),

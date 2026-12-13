@@ -137,6 +137,19 @@ Source or attribution failures are reported, never replaced with invented
 events. Local-file fallback is available only when explicitly supplied by a caller;
 the deployed worker reads owner APIs and does not sync OpenClaw workspaces.
 
+Executed `EvolutionDecision` (`DecisionResponse`) payloads serialize
+`persona_capital_binding_id` inside `metadata` rather than at the top level.
+When top-level `persona_id` is absent (or top-level
+`persona_capital_binding_id` is present), `learning-feedback-bridge` resolves
+`persona_capital_binding_id` through Capital `GET /api/bindings/{binding_id}`
+while enforcing non-empty same-tenant `tenant_id`, consistent `capital_pool_id`,
+and any claimed `persona_id`; malformed, conflicting, cross-tenant, or
+metadata-only-owner payloads fail closed with retryable errors and never strip
+or guess from `pcb-`. Decisions already carrying Evolution's authoritative
+top-level `persona_id` (without top-level `persona_capital_binding_id`) still
+validate metadata format and cross-field consistency before writing without a
+redundant Capital GET.
+
 **Runtime budget (`learning-feedback-bridge` Capital binding resolution).**
 The worker retains its existing 30 s poll cadence (`<= 2,880` ticks/day) with zero
 new scheduled jobs, volumes, or persistent writers. Within a single tick, a
@@ -163,7 +176,13 @@ declares Docker `logging:` rotation caps in Compose and upstream stores
 (`evolution.decisions`, `incident.postmortems`, `capital.persona_capital_bindings`,
 `memory.*`) have no verified row/age cap; those existing unbounded sinks remain
 tracked under RC3 (`docs/operations/storage-manifest.json`,
-`docs/operations/problem-register.md`).
+`docs/operations/problem-register.md`). Runtime budget delta for executed-decision
+`metadata.persona_capital_binding_id` resolution: zero new jobs, writers, or
+incremental daily persisted bytes; the per-tick `binding_cache` is shared across
+decisions and postmortems (`<= D * 2,880` GETs/day, already within WP4.1);
+newly unblocked valid executed decisions write one persona entry and one
+institutional entry once (`0` bytes/day on replay), and bridge warnings drop
+from `2/tick` to `0/tick` for the two valid hosted executed freeze decisions.
 
 **Historical attribution conflicts.** Receipts written before the Capital owner
 resolution can name a different persona than the current authoritative owner.
