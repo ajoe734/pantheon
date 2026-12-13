@@ -7463,6 +7463,9 @@ def _persist_runtime_phase_launch_intent(
     prepared_at = utc_now()
     prepared_epoch_seconds = time.time()
     prepared_boottime_ticks = _runtime_launch_prepared_boottime_ticks()
+    recovery_receipt_id = str(
+        request.metadata.get("recovery_receipt_id") or ""
+    ).strip()
     intent = {
         "schema_version": 1,
         "status": "prepared",
@@ -7491,6 +7494,9 @@ def _persist_runtime_phase_launch_intent(
             "reason": request.reason,
         },
     }
+    if recovery_receipt_id:
+        intent["recovery_receipt_id"] = recovery_receipt_id
+        intent["event"]["recovery_receipt_id"] = recovery_receipt_id
     if prepared_boottime_ticks is not None:
         # Linux process start ticks and CLOCK_BOOTTIME share the same boot
         # epoch.  Persisting the pre-spawn boundary avoids the one-second
@@ -7983,6 +7989,84 @@ def _runtime_launch_process_candidates(
     return list(unique.values()), conclusive
 
 
+def _intent_recovery_receipt_id(intent: Mapping[str, Any]) -> tuple[str | None, bool]:
+    """Return a single unambiguous recovery receipt ID from a launch intent."""
+    snapshot = intent.get("request_snapshot")
+    snapshot_meta = (
+        snapshot.get("metadata")
+        if isinstance(snapshot, Mapping) and isinstance(snapshot.get("metadata"), Mapping)
+        else {}
+    )
+    intent_event = intent.get("event") if isinstance(intent.get("event"), Mapping) else {}
+    receipts = {
+        str(raw).strip()
+        for raw in (
+            intent.get("recovery_receipt_id"),
+            intent_event.get("recovery_receipt_id"),
+            snapshot_meta.get("recovery_receipt_id"),
+        )
+        if str(raw or "").strip()
+    }
+    if len(receipts) > 1:
+        return None, True
+    if len(receipts) == 1:
+        return next(iter(receipts)), False
+    return None, False
+
+
+def _verified_adopted_recovery_receipt_id(
+    *,
+    worker: Mapping[str, Any],
+    intent: Mapping[str, Any],
+    queue_record: Mapping[str, Any],
+    event_id: str,
+) -> str | None:
+    """Verify recovery receipt binding across adopted worker, launch intent, and queue record."""
+    intent_receipt, intent_conflict = _intent_recovery_receipt_id(intent)
+    if intent_conflict:
+        return None
+    worker_receipt = str(worker.get("recovery_receipt_id") or "").strip()
+    if worker_receipt and intent_receipt and worker_receipt != intent_receipt:
+        return None
+    candidate_receipt = worker_receipt or intent_receipt or ""
+    if not candidate_receipt:
+        return None
+
+    w_task_id = str(worker.get("task_id") or "").strip()
+    w_task_gen = _strict_positive_int(worker.get("task_generation"))
+    w_queue_id = str(worker.get("queue_event_id") or "").strip()
+    if not w_task_id or w_task_gen is None or w_queue_id != event_id:
+        return None
+
+    q_record_receipt = str(queue_record.get("recovery_receipt_id") or "").strip()
+    if q_record_receipt and q_record_receipt != candidate_receipt:
+        return None
+    q_intent = queue_record.get("intent")
+    if not isinstance(q_intent, Mapping):
+        return None
+    q_intent_ev = str(q_intent.get("event_id") or "").strip()
+    if q_intent_ev and q_intent_ev != event_id:
+        return None
+    if (
+        str(q_intent.get("task_id") or "").strip() != w_task_id
+        or _strict_positive_int(q_intent.get("task_generation")) != w_task_gen
+    ):
+        return None
+    q_intent_meta = (
+        q_intent.get("metadata")
+        if isinstance(q_intent.get("metadata"), Mapping)
+        else {}
+    )
+    q_intent_receipt = str(
+        q_intent.get("recovery_receipt_id")
+        or q_intent_meta.get("recovery_receipt_id")
+        or ""
+    ).strip()
+    if q_intent_receipt != candidate_receipt:
+        return None
+    return candidate_receipt
+
+
 def _worker_record_from_runtime_launch_marker(
     config: dict[str, Any],
     intent: Mapping[str, Any],
@@ -8021,6 +8105,46 @@ def _worker_record_from_runtime_launch_marker(
             "launch_recovered": True,
         }
     )
+    task_generation = (
+        snapshot.get("task_generation")
+        if snapshot.get("task_generation") is not None
+        else (
+            metadata.get("task_generation")
+            if metadata.get("task_generation") is not None
+            else intent.get("task_generation")
+        )
+    )
+    candidate_receipt, receipt_conflict = _intent_recovery_receipt_id(intent)
+    recovery_receipt_id: str | None = None
+    if not receipt_conflict and candidate_receipt:
+        task_gen_int = _strict_positive_int(task_generation)
+        intent_task_id = str(intent.get("task_id") or "").strip()
+        snapshot_task_id = str(snapshot.get("task_id") or "").strip()
+        marker_task_id = str(marker.get("task_id") or "").strip()
+        intent_gen = intent.get("task_generation")
+        intent_event = intent.get("event")
+        intent_event_ok = True
+        if isinstance(intent_event, Mapping):
+            ev_id = str(intent_event.get("event_id") or "").strip()
+            ev_task = str(intent_event.get("task_id") or "").strip()
+            ev_gen = intent_event.get("task_generation")
+            if (
+                (ev_id and ev_id != str(queue_event_id or ""))
+                or (ev_task and ev_task != task_id)
+                or (ev_gen is not None and _strict_positive_int(ev_gen) != task_gen_int)
+            ):
+                intent_event_ok = False
+        if (
+            task_id
+            and queue_event_id
+            and task_gen_int is not None
+            and (not intent_task_id or intent_task_id == task_id)
+            and (not snapshot_task_id or snapshot_task_id == task_id)
+            and (not marker_task_id or marker_task_id == task_id)
+            and (intent_gen is None or _strict_positive_int(intent_gen) == task_gen_int)
+            and intent_event_ok
+        ):
+            recovery_receipt_id = candidate_receipt
     provider = str(intent.get("provider") or snapshot.get("provider") or "")
     agent_id = str(intent.get("agent_id") or snapshot.get("agent_id") or provider)
     process_generation = (
@@ -8043,8 +8167,7 @@ def _worker_record_from_runtime_launch_marker(
         "dispatch_slot": metadata.get("dispatch_slot"),
         "account": provider_account_id(config, provider),
         "task_id": task_id,
-        "task_generation": snapshot.get("task_generation")
-        or metadata.get("task_generation"),
+        "task_generation": task_generation,
         "session_id": None,
         "mode": snapshot.get("delivery_mode"),
         "status": worker_status,
@@ -8082,6 +8205,7 @@ def _worker_record_from_runtime_launch_marker(
         "notes": "Recovered from a durable pre-launch reservation intent.",
         "metadata": metadata,
         "request_snapshot": deepcopy(snapshot),
+        "recovery_receipt_id": recovery_receipt_id or None,
         "parent_run_id": intent.get("parent_run_id"),
         "retry_count": max(0, int(intent.get("attempt_count") or 1) - 1),
         "next_retry_at": None,
@@ -8290,9 +8414,19 @@ def _recover_runtime_phase_reservation(
         )
         if current_reservation is None:
             return False
-        current.setdefault("workers", {}).setdefault(run_id, deepcopy(worker))
-        persisted_worker = current["workers"][run_id]
         queue_record = queue_status(current, event_id)
+        adopted_worker = deepcopy(worker)
+        verified_receipt_id = _verified_adopted_recovery_receipt_id(
+            worker=adopted_worker,
+            intent=intent,
+            queue_record=queue_record,
+            event_id=event_id,
+        )
+        adopted_worker["recovery_receipt_id"] = verified_receipt_id
+        current.setdefault("workers", {}).setdefault(run_id, adopted_worker)
+        persisted_worker = current["workers"][run_id]
+        if verified_receipt_id and not str(persisted_worker.get("recovery_receipt_id") or "").strip():
+            persisted_worker["recovery_receipt_id"] = verified_receipt_id
         worker_status = str(persisted_worker.get("status") or "running")
         if worker_status == "waiting_approval":
             queue_record["status"] = "waiting_approval"
@@ -8311,6 +8445,8 @@ def _recover_runtime_phase_reservation(
             int(queue_record.get("attempt_count", 0) or 0),
             int(intent.get("attempt_count", 1) or 1),
         )
+        if verified_receipt_id:
+            queue_record["recovery_receipt_id"] = verified_receipt_id
         record_worker_runtime_measurement(
             config,
             current,
@@ -16770,6 +16906,51 @@ def finalize_queue_event_record(config: dict[str, Any], state: dict[str, Any], w
         record["error"] = error
 
 
+def _recovery_retry_parent_from_stale_workers(
+    event: Mapping[str, Any],
+    record: Mapping[str, Any],
+    related_worker_items: list[tuple[str, dict[str, Any]]],
+) -> tuple[str, dict[str, Any]] | None:
+    """Return the unique recovery retry-parent worker to preserve across stale retry requeue."""
+    event_id = str(event.get("event_id") or "").strip()
+    event_meta = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
+    event_receipt_id = str(
+        event.get("recovery_receipt_id") or event_meta.get("recovery_receipt_id") or ""
+    ).strip()
+    if not event_id or not event_receipt_id:
+        return None
+    record_receipt_id = str(record.get("recovery_receipt_id") or "").strip()
+    if record_receipt_id and record_receipt_id != event_receipt_id:
+        return None
+    event_task_id = str(event.get("task_id") or "").strip()
+    event_task_gen = _strict_positive_int(event.get("task_generation"))
+    if not event_task_id or event_task_gen is None:
+        return None
+    record_run_id = str(record.get("run_id") or "").strip()
+    record_lease_owner = str(record.get("lease_owner") or "").strip()
+    if record_run_id and record_lease_owner and record_run_id != record_lease_owner:
+        return None
+    expected_run_id = record_run_id or record_lease_owner
+    matches: list[tuple[str, dict[str, Any]]] = []
+    for run_id, worker in related_worker_items:
+        norm_run_id = str(run_id or "").strip()
+        if not norm_run_id or str(worker.get("run_id") or "").strip() != norm_run_id:
+            continue
+        if expected_run_id and norm_run_id != expected_run_id:
+            continue
+        if (
+            str(worker.get("task_id") or "").strip() != event_task_id
+            or _strict_positive_int(worker.get("task_generation")) != event_task_gen
+            or str(worker.get("queue_event_id") or "").strip() != event_id
+            or str(worker.get("recovery_receipt_id") or "").strip() != event_receipt_id
+        ):
+            continue
+        matches.append((norm_run_id, worker))
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
 def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bool:
     """Reconcile leases against intents held in the same runtime snapshot.
 
@@ -16827,7 +17008,29 @@ def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bo
             )
         )
         if stale_retry_workers:
+            recovery_parent = _recovery_retry_parent_from_stale_workers(
+                event, record, related_worker_items
+            )
+            recovery_parent_run_id = recovery_parent[0] if recovery_parent is not None else ""
             for run_id, worker in related_worker_items:
+                if recovery_parent is not None and str(run_id or "").strip() == recovery_parent_run_id:
+                    worker["status"] = "retry_queued"
+                    worker["last_event_at"] = utc_now()
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "worker_retry_queued",
+                            "provider": worker.get("provider"),
+                            "task_id": worker.get("task_id"),
+                            "worker_run_id": worker.get("run_id"),
+                            "queue_event_id": event_id,
+                            "message": (
+                                "Returned overdue recovery retry-backoff worker to the "
+                                "durable queue while preserving retry lineage."
+                            ),
+                        },
+                    )
+                    continue
                 workers.pop(run_id, None)
                 write_activity_log(
                     config,
@@ -16849,6 +17052,14 @@ def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bo
             record.pop("lease_owner", None)
             record.pop("lease_acquired_at", None)
             record.pop("lease_expires_at", None)
+            if recovery_parent is not None:
+                record.pop("run_id", None)
+                record.pop("approval_parent_run_id", None)
+                record["retry_parent_run_id"] = recovery_parent_run_id
+                if not str(record.get("recovery_receipt_id") or "").strip():
+                    record["recovery_receipt_id"] = str(
+                        recovery_parent[1].get("recovery_receipt_id") or ""
+                    ).strip()
             changed = True
             continue
 
