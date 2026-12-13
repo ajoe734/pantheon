@@ -699,3 +699,67 @@ def test_unattested_survivorship_defers_before_approval_and_spends_nothing(tmp_p
     result = probe.run(worker)
     _assert_deferred_costs_nothing(queue, authority, probe, payload, "survivorship_unattested")
     assert result["errors"] == []
+
+
+def test_a_card_deferred_for_retained_memory_is_evaluated_once_the_process_image_is_replaced(tmp_path):
+    """Queued small starvation (Dev, actual store): one evaluation leaves the process far above the 243 MiB start
+    line, so the next card was deferred on every tick. Measured residency is modelled as the process RSS; the
+    replacement the controller asks for between ticks resets it. The guard itself (probe, 90%, 448 MiB) is the
+    real one and unchanged."""
+    from services.research.alpha_replication.replication_controller import (
+        MARKET_WORK_DONE,
+        replace_process_image_for_card,
+    )
+
+    image = {"rss": 100 * MIB, "replaced": 0}
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority, probe=lambda: (image["rss"], 768 * MIB))
+    large, large_entry = _card(tmp_path, "large")
+    small, small_entry = _card(tmp_path, "small")
+    for payload in (large, small):
+        queue.enqueue(payload)
+    pr = Probe(tmp_path, {large["strategy_spec_id"]: large_entry, small["strategy_spec_id"]: small_entry})
+
+    def exec_again(*_args: Any) -> None:
+        image.update(rss=100 * MIB, replaced=image["replaced"] + 1)
+        MARKET_WORK_DONE.clear()  # a new image carries no heap and no flag
+
+    MARKET_WORK_DONE.clear()
+    try:
+        with mock.patch.object(replication_controller.os, "execv", exec_again):
+            for _ in range(3):
+                result = pr.run(worker)
+                if result["card_evaluations"]:
+                    image["rss"] = 700 * MIB  # what one real evaluation leaves resident
+                replace_process_image_for_card(
+                    {"reconcile": {"deferred": result["deferred"], "card_evaluations": result["card_evaluations"],
+                                   "card_admissions": []}})
+    finally:
+        MARKET_WORK_DONE.clear()
+    assert image["replaced"] == 1  # once, after the large card was evaluated and the small one was deferred
+    for payload in (large, small):
+        stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+        assert stored["status"] == "rejected" and stored["attempt_count"] == 1  # each evaluated exactly once
+    assert len(pr.gate_requests) == 2 and queue.get_entry("tenant-a", small["strategy_spec_id"])["deferral_count"] == 1
+
+
+def test_without_a_replacement_the_second_card_stays_deferred_on_the_unchanged_guard(tmp_path):
+    image_rss = {"rss": 100 * MIB}
+    authority = FakeAuthority()
+    queue, worker = _worker(tmp_path, authority, probe=lambda: (image_rss["rss"], 768 * MIB))
+    large, large_entry = _card(tmp_path, "large")
+    small, small_entry = _card(tmp_path, "small")
+    for payload in (large, small):
+        queue.enqueue(payload)
+    pr = Probe(tmp_path, {large["strategy_spec_id"]: large_entry, small["strategy_spec_id"]: small_entry})
+    deferred = []
+    for _ in range(3):
+        result = pr.run(worker)
+        if result["card_evaluations"]:
+            image_rss["rss"] = 700 * MIB
+        deferred.append(len(result["deferred"]))
+    assert deferred == [0, 1, 1] and len(pr.gate_requests) == 1
+    # the line is the documented one: refused above 243.2 MiB, started at or below it
+    from services.research.alpha_replication.revalidation_worker import memory_refusal
+
+    assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) and memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None

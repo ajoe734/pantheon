@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from unittest import mock
@@ -861,3 +864,116 @@ def test_failed_and_successful_ticks_leave_the_market_lock_free(tmp_path):
     seed_path.write_text('{"source_id": "a"}\n', encoding="utf-8")
     assert run_controller_tick(config=config, state=state, store=state_store, writer=None)
     assert not MARKET_EVALUATION_LOCK.locked()
+
+
+# --- retained memory: a memory-deferred card starts in a replaced process image ----------------------------------
+# One card evaluation, dataset load or template batch leaves 360-700 MiB resident (measured, backtest stack and
+# allocator arenas), above the unchanged 243 MiB start line at the 768 MiB cap, so a long-lived image could never
+# start a second card. The controller re-execs itself between ticks; everything it needs is on disk.
+
+_OVER_MEMORY = "market_evaluation_over_memory:709439488+469762048:805306368"
+
+
+@pytest.fixture
+def fresh_image():
+    replication_controller.MARKET_WORK_DONE.clear()
+    yield replication_controller.MARKET_WORK_DONE
+    replication_controller.MARKET_WORK_DONE.clear()
+
+
+def _tick(*, deferred=(), admissions=(), card_evaluations=0):
+    return {"reconcile": {"deferred": [{"reason": r} for r in deferred], "card_evaluations": card_evaluations,
+                          "card_admissions": [{"status": "deferred", "reason": r} for r in admissions]}}
+
+
+def test_a_fresh_image_never_asks_to_be_replaced_for_its_own_memory_shortfall(fresh_image):
+    assert not replication_controller.card_blocked_by_retained_memory(_tick(deferred=[_OVER_MEMORY]))
+    assert not replication_controller.card_blocked_by_retained_memory(_tick(admissions=[_OVER_MEMORY]))
+    with mock.patch.object(replication_controller.os, "execv") as execv:
+        replication_controller.replace_process_image_for_card(_tick(deferred=[_OVER_MEMORY]))
+    execv.assert_not_called()
+
+
+@pytest.mark.parametrize("work", ["card_evaluation", "dataset_load", "template_batch"])
+@pytest.mark.parametrize("where", ["queued_card", "admission"])
+def test_memory_deferral_after_market_work_replaces_the_image_once_with_the_same_command(fresh_image, work, where):
+    if work == "card_evaluation":
+        assert not replication_controller.card_blocked_by_retained_memory(_tick(card_evaluations=1))
+    elif work == "dataset_load":
+        assert _readiness(lambda _b: {"records": [1]})({}, {}) is None
+    else:
+        fresh_image.set()  # set by the wrapped template ``_run_batch`` (covered below)
+    tick = _tick(deferred=[_OVER_MEMORY]) if where == "queued_card" else _tick(admissions=[_OVER_MEMORY])
+    assert replication_controller.card_blocked_by_retained_memory(tick)
+    with mock.patch.object(replication_controller.os, "execv") as execv:
+        replication_controller.replace_process_image_for_card(tick)
+    execv.assert_called_once_with(sys.executable, sys.orig_argv)
+    assert not MARKET_EVALUATION_LOCK.locked()
+
+
+@pytest.mark.parametrize("reason", [TEMPLATE_BATCH_RUNNING_REASON, "evaluation_data_unavailable:x", "store_down"])
+def test_only_a_memory_deferral_replaces_the_image(fresh_image, reason):
+    fresh_image.set()
+    with mock.patch.object(replication_controller.os, "execv") as execv:
+        replication_controller.replace_process_image_for_card(_tick(deferred=[reason], admissions=[reason]))
+        replication_controller.replace_process_image_for_card(_tick())
+    execv.assert_not_called()
+
+
+def test_the_image_is_not_replaced_while_a_template_step_holds_the_market_lock(fresh_image):
+    fresh_image.set()
+    with mock.patch.object(replication_controller.os, "execv") as execv, MARKET_EVALUATION_LOCK:
+        replication_controller.replace_process_image_for_card(_tick(deferred=[_OVER_MEMORY]))
+    execv.assert_not_called()
+
+
+def test_a_failed_exec_keeps_the_controller_running_and_frees_the_lock(fresh_image, capsys):
+    fresh_image.set()
+    with mock.patch.object(replication_controller.os, "execv", side_effect=OSError("no exec")):
+        replication_controller.replace_process_image_for_card(_tick(deferred=[_OVER_MEMORY]))
+    assert "alpha_replication_process_replace_failed OSError" in capsys.readouterr().err
+    assert not MARKET_EVALUATION_LOCK.locked()
+
+
+def test_a_refused_or_failed_dataset_load_is_not_market_work(fresh_image):
+    def down(_binding):
+        raise RuntimeError("store unreadable")
+
+    assert _readiness(down)({}, {}).startswith("evaluation_data_unavailable:")
+    config = mock.Mock(memory_probe=lambda: (700 * 1024**2, 768 * 1024**2), dataset_resolver=lambda b: {"records": [1]})
+    assert replication_controller.card_evaluation_readiness(config)({}, {}).startswith("market_evaluation_over_memory:")
+    assert not fresh_image.is_set()
+
+
+def test_a_finished_template_batch_is_market_work_and_a_due_check_is_not(tmp_path, monkeypatch, fresh_image):
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: None)
+    scheduler._due = mock.Mock(wraps=lambda *a, **k: (False, "not_due", None))
+    scheduler._run_batch = mock.Mock(return_value={"action": "batch_evaluated"})
+    replication_controller.start_template_evaluation(mock.Mock(data_dir=tmp_path))  # wraps the two mocks
+    scheduler._due(None, None)
+    assert not fresh_image.is_set()
+    scheduler._run_batch(None, None, None)
+    assert fresh_image.is_set() and not MARKET_EVALUATION_LOCK.locked()
+
+
+def test_the_image_really_is_replaced_in_place_and_resumes_from_disk(tmp_path):
+    """No mock: a first image re-execs itself with the original argv; the second image (same PID) runs on."""
+    script = tmp_path / "image.py"
+    script.write_text(
+        "import os, sys\n"
+        "from services.research.alpha_replication import replication_controller as rc\n"
+        "marker = os.path.join(os.path.dirname(__file__), 'state')\n"
+        "if os.path.exists(marker):\n"
+        "    print('second', os.getpid(), open(marker).read(), flush=True); sys.exit(0)\n"
+        "open(marker, 'w').write('queue-on-disk')\n"
+        "rc.MARKET_WORK_DONE.set()\n"
+        "print('first', os.getpid(), flush=True)\n"
+        "rc.replace_process_image_for_card({'reconcile': {'deferred': [{'reason': 'market_evaluation_over_memory:1+2:3'}]}})\n"
+        "print('not replaced', flush=True); sys.exit(3)\n", encoding="utf-8")
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=120,
+                          env={**os.environ, "PYTHONPATH": str(replication_controller.REPO_ROOT)})
+    lines = done.stdout.splitlines()
+    assert done.returncode == 0, done.stderr
+    assert lines[0].startswith("first ") and lines[1] == "alpha_replication_process_replaced reason=card_memory_deferred_after_market_work"
+    assert lines[2].split()[0] == "second" and lines[2].split()[1] == lines[0].split()[1]  # same PID
+    assert lines[2].endswith("queue-on-disk") and "not replaced" not in done.stdout

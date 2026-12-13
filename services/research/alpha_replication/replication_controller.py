@@ -269,6 +269,12 @@ def _list_card_admission_drafts(config: "ReplicationControllerConfig", tenant_id
     return entries
 
 
+# Set once this process image has read the whole market for a card (readiness load or evaluation) or a template
+# batch: heap a fresh image would not carry. Never set by a refused or deferred step, so a fresh image cannot ask to be replaced
+# for a memory shortfall of its own, and every replacement follows finished work (cards and template batches are finite).
+MARKET_WORK_DONE = threading.Event()
+
+
 def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
     """``readiness(entry, demand)`` for the admission owner: None when a card can be evaluated now, else the reason.
 
@@ -290,7 +296,10 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
             return TEMPLATE_BATCH_RUNNING_REASON
         try:
-            return check_and_load()
+            reason = check_and_load()
+            if reason is None:
+                MARKET_WORK_DONE.set()  # the dataset was loaded: its heap stays behind
+            return reason
         finally:
             MARKET_EVALUATION_LOCK.release()
 
@@ -806,10 +815,13 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
             return None
         scheduler = build_production_scheduler(config.data_dir)
 
-        def exclusive(unit: Any) -> Any:
+        def exclusive(unit: Any, *, batch: bool) -> Any:
             def locked_unit(*args: Any, **kwargs: Any) -> Any:
                 with MARKET_EVALUATION_LOCK:
-                    return unit(*args, **kwargs)
+                    result = unit(*args, **kwargs)
+                    if batch:
+                        MARKET_WORK_DONE.set()  # a finished batch leaves its heap behind (see card_blocked_by_...)
+                    return result
 
             return locked_unit
 
@@ -818,7 +830,7 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
         for name in ("_due", "_run_batch"):
             unit = getattr(scheduler, name, None)
             if unit is not None:
-                setattr(scheduler, name, exclusive(unit))
+                setattr(scheduler, name, exclusive(unit, batch=name == "_run_batch"))
         stop = threading.Event()
         threading.Thread(target=scheduler.run_forever, args=(stop, print), name="alpha-template-evaluation",
                          daemon=True).start()
@@ -826,6 +838,44 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
     except Exception as exc:  # noqa: BLE001
         print(f"alpha template evaluation not started: {type(exc).__name__}: {exc}", file=sys.stderr)
         return None
+
+
+def card_blocked_by_retained_memory(tick: Mapping[str, Any]) -> bool:
+    """True when this tick deferred a card on memory after this process image had already done whole-market work.
+
+    One card evaluation leaves the backtest stack resident (vectorbt, plotly, numba: about 320 MiB RSS even on a tiny
+    store; 700 MiB measured with the real backend) and a template batch or dataset load leaves its allocator arenas,
+    all above the guard's 243 MiB start line at the 768 MiB cap. Nothing in the process can give that back, so
+    without a new process image no later card could ever start (measured: deferred on every tick, indefinitely)."""
+    reconcile = tick.get("reconcile") or {}
+    admissions = reconcile.get("card_admissions") or []
+    if reconcile.get("card_evaluations"):
+        MARKET_WORK_DONE.set()
+    over_memory = any(str(row.get("reason") or "").startswith("market_evaluation_over_memory")
+                      for row in [*(reconcile.get("deferred") or []), *admissions])
+    return over_memory and MARKET_WORK_DONE.is_set()
+
+
+def replace_process_image_for_card(tick: Mapping[str, Any]) -> None:
+    """Exec this same worker again (same PID, container and state files) so a memory-deferred card can start.
+
+    Only between ticks and only while no template read or batch holds ``MARKET_EVALUATION_LOCK``; the queue, the
+    controller state and the template cycle (a finished batch is never repeated) are all on disk. The memory guard
+    is unchanged and checks again in the new image."""
+    if not card_blocked_by_retained_memory(tick):
+        return
+    from services.research.alpha_replication.revalidation_worker import MARKET_EVALUATION_LOCK
+
+    if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
+        return  # a template step is running: a later tick replaces the process
+    try:
+        print("alpha_replication_process_replaced reason=card_memory_deferred_after_market_work", flush=True)
+        sys.stderr.flush()
+        os.execv(sys.executable, sys.orig_argv)
+    except OSError as exc:  # the controller keeps running in this image; the next tick tries again
+        print(f"alpha_replication_process_replace_failed {type(exc).__name__}: {exc}", file=sys.stderr)
+    finally:
+        MARKET_EVALUATION_LOCK.release()  # reached only when exec failed
 
 
 def main() -> int:
@@ -842,8 +892,9 @@ def main() -> int:
     
     tick_count = 0
     while True:
+        tick: Mapping[str, Any] = {}
         try:
-            run_controller_tick(config=config, state=state, store=store, writer=writer)
+            tick = run_controller_tick(config=config, state=state, store=store, writer=writer)
         except Exception as exc:
             print(f"Error in controller tick: {exc}", file=sys.stderr)
             
@@ -853,6 +904,8 @@ def main() -> int:
             break
             
         time.sleep(config.interval_seconds)
+        if config.max_ticks <= 0:  # a bounded run (dry run, test) must not restart its own tick count
+            replace_process_image_for_card(tick)
     return 0
 
 
