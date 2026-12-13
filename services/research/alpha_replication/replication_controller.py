@@ -356,6 +356,28 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig", *,
     return readiness
 
 
+def _has_waiting_card_for_admission(queue: AlphaReplicationQueue, tenant_id: str) -> bool:
+    """True while an admitted card is awaiting evaluation (excluding pending ``needs_data:`` holds).
+
+    An already-admitted card deferred on missing fundamental coverage stays pending so it
+    recovers automatically once coverage arrives, without starving fresh price-only drafts.
+    """
+    if not queue.has_waiting(tenant_id, source_kind="card"):
+        return False
+    return any(
+        entry.get("tenant_id") == tenant_id
+        and str(entry.get("source_kind") or "spec") == "card"
+        and (
+            entry.get("status") == "claimed"
+            or (
+                entry.get("status") == "pending"
+                and not str(entry.get("deferred_reason") or "").startswith("needs_data:")
+            )
+        )
+        for entry in queue.list_all()
+    )
+
+
 def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
                       queue: AlphaReplicationQueue | None = None) -> list[dict[str, Any]]:
     """Research owner: admit card-derived specs the discovery scorer matched to an open demand.
@@ -371,7 +393,7 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
     )
 
     queue = queue or AlphaReplicationQueue(config.data_dir)
-    if queue.has_waiting(tenant_id, source_kind="card"):
+    if _has_waiting_card_for_admission(queue, tenant_id):
         return [{"status": "waiting", "reason": "admitted_card_awaiting_evaluation"}]
     readiness = card_evaluation_readiness(config, reuse_loaded_market=True)
     owner = CardSpecAdmissionOwner(

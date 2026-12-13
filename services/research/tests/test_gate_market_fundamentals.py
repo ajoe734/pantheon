@@ -1317,3 +1317,307 @@ def test_probe_rejects_held_fundamental_card_without_genuine_coverage_gap(
     assert report_partial["summary"]["held_cards"] == 1
     assert report_partial["cards"][0]["verdict"] == "held"
     assert ":coverage=2/60" in report_partial["cards"][0]["reason"]
+
+
+def _approved_card_pair_local(
+    registry_id: str,
+    artifact: dict[str, Any],
+    *,
+    backtest_dataset: Any = "DEFAULT",
+    tenant_id: str = "tenant-a",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    payload = _queue_payload(
+        tenant_id=tenant_id,
+        strategy_spec_id=registry_id,
+        strategy_id=artifact["strategy_id"],
+    )
+    payload["source_kind"] = "card"
+    spec = _strategy_spec(strategy_id=artifact["strategy_id"])
+    spec["data_dependencies"] = [{"ref": "gmd-2026-10-30-aaaaaaaaaaaa", "kind": "dataset"}]
+    meta: dict[str, Any] = {
+        "card_wiring": {"status": "gate_ready", "reason": "compiled_rule_bound"},
+        "strategy_artifact": artifact,
+        "strategy_artifact_checksum": strategy_artifact_checksum(artifact),
+    }
+    if backtest_dataset == "DEFAULT":
+        meta["backtest_dataset"] = {
+            "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "binding": "governed_reference",
+            "scope": "all_governed_tw",
+        }
+    elif backtest_dataset is not None:
+        meta["backtest_dataset"] = backtest_dataset
+    spec["metadata"] = meta
+    return payload, _registry_entry(payload, spec)
+
+
+def test_worker_holds_fundamental_card_for_inline_missing_market_and_no_resolver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.research.alpha_replication.revalidation_worker import _data_deferral_rank
+    from services.research.replication.gate import FamilyTrialCounterStore
+
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    partial_root = tmp_path / "partial"
+    _write(
+        partial_root, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    market_partial = tds.market_from_dataset(dataset, root=partial_root)
+    inline_partial = {
+        **dataset,
+        "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": market_partial,
+    }
+    inline_no_market = {
+        **dataset,
+        "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+    }
+
+    cases = [
+        ("inline_partial", inline_partial, None, f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered="),
+        ("inline_no_market", inline_no_market, None, f"needs_data:{MONTHLY}.yoy:coverage=0/0"),
+        ("ref_no_resolver", "DEFAULT", None, f"needs_data:{MONTHLY}.yoy:coverage=0/0"),
+        ("missing_dataset", None, lambda b: inline_partial, f"needs_data:{MONTHLY}.yoy:coverage=0/0"),
+    ]
+    mib = 1024 * 1024
+    for idx, (label, ds_binding, resolver, expected_prefix) in enumerate(cases):
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        authority = FakeAuthority()
+        queue = AlphaReplicationQueue(case_dir)
+        worker = AlphaRevalidationWorker(
+            queue,
+            case_dir,
+            authority=authority,
+            registry_url="http://registry.test",
+            lease_seconds=300,
+            dataset_resolver=resolver,
+            memory_probe=lambda: (100 * mib, 768 * mib),
+        )
+        worker._backtest_run_store = mock.Mock()
+        art = _revenue_card_artifact(f"strat-{label}-{idx}", symbols=symbols)
+        payload, reg_entry = _approved_card_pair_local(
+            f"reg-{label}-{idx}-1.0.0", art, backtest_dataset=ds_binding
+        )
+        queue.enqueue(payload)
+
+        bt_calls: list[Any] = []
+        gate_calls: list[Any] = []
+        with mock.patch.object(worker, "_fetch_strategy_spec_entry", return_value=reg_entry), \
+             mock.patch(
+                 "services.research.vectorbt.adapter.vectorbt_adapter.run_replication_backtest_protocol",
+                 side_effect=lambda **kw: bt_calls.append(kw) or {"backtest_run_id": kw["run_id"]},
+             ), \
+             mock.patch(
+                 "services.research.replication.gate.ReplicationGate.evaluate_candidate",
+                 side_effect=lambda *a, **kw: gate_calls.append(a) or FakeGateResponse(passed=False, summary="x"),
+             ):
+            result = worker.run_once(tenant_id="tenant-a")
+
+        assert authority.tasks == {}, label
+        assert authority.runs == {}, label
+        assert bt_calls == [], label
+        assert gate_calls == [], label
+        assert result["card_evaluations"] == 0, label
+        assert result["errors"] == [], label
+        assert len(result["deferred"]) == 1, label
+        assert result["deferred"][0]["reason"].startswith(expected_prefix), (label, result["deferred"][0]["reason"])
+        stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+        assert stored is not None and stored["status"] == "pending", label
+        assert stored["attempt_count"] == 0 and stored["deferral_count"] == 1, label
+        assert stored["deferred_reason"].startswith(expected_prefix), label
+        assert _data_deferral_rank(stored) == 1, label
+        assert FamilyTrialCounterStore(case_dir / "family_trial_counts.json").family_total("card-family") == 0, label
+
+
+def test_needs_data_deferred_card_demotes_allows_price_only_admission_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.research.alpha_replication.revalidation_worker import _data_deferral_rank
+
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    store_dir = tmp_path / "store"
+    _write(
+        store_dir, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    market_holder: dict[str, Any] = {
+        "resolved": {
+            **dataset,
+            "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "candidate_pool_market": tds.market_from_dataset(dataset, root=store_dir),
+        }
+    }
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    authority = FakeAuthority()
+    queue = AlphaReplicationQueue(data_dir)
+    adm_store = ReplicationAdmissionStore(data_dir)
+    registrar, reg_calls = _recording_registrar()
+    mib = 1024 * 1024
+
+    rev_art = _revenue_card_artifact("strat-rev-hold", symbols=symbols)
+    rev_payload, rev_reg = _approved_card_pair_local("reg-rev-hold-1.0.0", rev_art)
+    adm_store.create_admission({
+        "tenant_id": "tenant-a",
+        "strategy_spec_id": rev_payload["strategy_spec_id"],
+        "strategy_id": rev_payload["strategy_id"],
+        "spec_version": rev_payload["spec_version"],
+        "checksum": rev_payload["checksum"],
+        "approval_decision_id": rev_payload["approval_decision_id"],
+        "approver": rev_payload["approver"],
+        "approved_at": rev_payload["approved_at"],
+    })
+    queue.enqueue(rev_payload)
+
+    px_art = _price_card_artifact("strat-px-next", symbols=symbols)
+    px_draft = _draft_card_entry("reg-px-next-1.0.0", px_art)
+    px_payload, px_reg = _approved_card_pair_local("reg-px-next-1.0.0", px_art)
+    px_reg["strategy_id"] = px_draft["strategy_id"]
+    px_reg["checksum"] = f"sha256:{px_draft['registry_id']}"
+    # Align registrar approved entry with px_reg
+    px_payload["strategy_id"] = f"strat-{px_draft['registry_id']}"
+    px_payload["checksum"] = f"sha256:{px_draft['registry_id']}"
+    px_art_aligned = _price_card_artifact(px_payload["strategy_id"], symbols=symbols)
+    px_draft = _draft_card_entry("reg-px-next-1.0.0", px_art_aligned)
+    px_reg["strategy_id"] = px_payload["strategy_id"]
+    px_reg["metadata"]["strategy_spec"]["strategy_id"] = px_payload["strategy_id"]
+    px_reg["metadata"]["strategy_spec"]["metadata"]["strategy_artifact"] = px_art_aligned
+    px_reg["metadata"]["strategy_spec"]["metadata"]["strategy_artifact_checksum"] = strategy_artifact_checksum(px_art_aligned)
+
+    approved_by_strategy = {
+        rev_reg["strategy_id"]: [rev_reg],
+        px_reg["strategy_id"]: [px_reg],
+    }
+    entries_by_spec = {
+        rev_reg["registry_id"]: rev_reg,
+        px_reg["registry_id"]: px_reg,
+    }
+
+    state = ControllerState(
+        controller_id="c", controller_name="alpha-replication-controller",
+        environment="test", tenant_id="tenant-a", deployment={"git_sha": "sha"},
+    )
+    state_store = ControllerStateStore(data_dir / "state.json")
+    state_store.save(state)
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=data_dir / "state.json", data_dir=data_dir,
+        seed_store_path=data_dir / "none.jsonl", authority=authority,
+        admission_store=adm_store,
+        card_registrar=registrar,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: market_holder["resolved"],
+    )
+    config.memory_probe = lambda: (100 * mib, 768 * mib)
+
+    bt_calls: list[str] = []
+    gate_calls: list[str] = []
+
+    def fake_bt(**kw: Any) -> dict[str, Any]:
+        bt_calls.append(kw["strategy_artifact"]["strategy_id"])
+        return {
+            "backtest_run_id": kw["run_id"],
+            "strategy_id": kw["strategy_artifact"]["strategy_id"],
+            "status": "completed",
+            "in_sample": {},
+            "out_of_sample": {},
+        }
+
+    def fake_gate(gate: Any, req: Any) -> FakeGateResponse:
+        gate_calls.append(req.research_handoff["strategy_artifact"]["strategy_id"])
+        return FakeGateResponse(passed=False, summary="rejected: oos sharpe")
+
+    draft_lists = [[px_draft], [px_draft], []]
+    tick_idx = {"i": 0}
+
+    def next_drafts(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+        i = tick_idx["i"]
+        tick_idx["i"] += 1
+        return draft_lists[i] if i < len(draft_lists) else []
+
+    with mock.patch.object(rc, "_list_card_admission_drafts", side_effect=next_drafts), \
+         mock.patch.object(rc, "_get_approved_specs_for_strategy", side_effect=lambda _u, sid: approved_by_strategy.get(sid, [])), \
+         mock.patch.object(AlphaRevalidationWorker, "_fetch_strategy_spec_entry", side_effect=lambda _self, sid: entries_by_spec[sid], autospec=True), \
+         mock.patch("services.research.vectorbt.adapter.vectorbt_adapter.run_replication_backtest_protocol", side_effect=fake_bt), \
+         mock.patch("services.research.replication.gate.ReplicationGate.evaluate_candidate", fake_gate), \
+         mock.patch("services.research.alpha_replication.revalidation_worker.AlphaRevalidationWorker._new_backtest_run_store", return_value=mock.Mock()):
+        # Tick 1: fresh pending fundamentals card keeps admission waiting, then worker defers it on needs_data.
+        tick1 = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+        assert tick1["reconcile"]["card_admissions"] == [
+            {"status": "waiting", "reason": "admitted_card_awaiting_evaluation"}
+        ]
+        assert bt_calls == [] and gate_calls == []
+        rev_row1 = queue.get_entry("tenant-a", rev_reg["registry_id"])
+        assert rev_row1 is not None and rev_row1["status"] == "pending"
+        assert rev_row1["deferral_count"] == 1 and _data_deferral_rank(rev_row1) == 1
+        assert rev_row1["deferred_reason"].startswith(f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered=")
+
+        # Non-needs_data deferrals (e.g. memory pressure) still keep admission waiting.
+        assert rc._has_waiting_card_for_admission(queue, "tenant-a") is False
+        with mock.patch.object(
+            queue, "list_all",
+            return_value=[{**rev_row1, "deferred_reason": "market_evaluation_over_memory:1+1:2"}],
+        ):
+            assert rc._has_waiting_card_for_admission(queue, "tenant-a") is True
+
+        # Tick 2: pending needs_data card no longer blocks admission -> price-only draft admitted & evaluated ahead of it.
+        tick2 = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+        assert [a["registry_id"] for a in tick2["reconcile"]["card_admissions"]] == ["reg-px-next-1.0.0"]
+        assert tick2["reconcile"]["card_admissions"][0]["status"] == "admitted"
+        assert tick2["reconcile"]["card_evaluations"] == 1
+        assert bt_calls == [px_payload["strategy_id"]]
+        assert gate_calls == [px_payload["strategy_id"]]
+        px_row2 = queue.get_entry("tenant-a", px_reg["registry_id"])
+        assert px_row2 is not None and px_row2["status"] == "rejected" and px_row2["attempt_count"] == 1
+        rev_row2 = queue.get_entry("tenant-a", rev_reg["registry_id"])
+        assert rev_row2 is not None and rev_row2["status"] == "pending" and rev_row2["deferral_count"] == 1
+
+        # Tick 3: after coverage reaches 60/60, the demoted fundamentals card recovers automatically.
+        _write(
+            store_dir, MONTHLY, "2026-06-01",
+            *[
+                _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                        revenue=100, mom=1.0, yoy=15.0)
+                for sym in symbols
+            ],
+        )
+        market_holder["resolved"] = {
+            **dataset,
+            "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "candidate_pool_market": tds.market_from_dataset(dataset, root=store_dir),
+        }
+        tick3 = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+        assert tick3["reconcile"]["card_evaluations"] == 1
+        assert bt_calls == [px_payload["strategy_id"], rev_art["strategy_id"]]
+        assert gate_calls == [px_payload["strategy_id"], rev_art["strategy_id"]]
+        rev_row3 = queue.get_entry("tenant-a", rev_reg["registry_id"])
+        assert rev_row3 is not None and rev_row3["status"] == "rejected" and rev_row3["attempt_count"] == 1
+        assert "deferred_reason" not in rev_row3
