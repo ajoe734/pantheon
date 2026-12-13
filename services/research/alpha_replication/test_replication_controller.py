@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1147,10 +1148,158 @@ def test_the_card_gets_the_first_tick_unless_a_template_step_is_owed_a_turn(monk
 def test_a_template_turn_ends_after_a_finished_step_not_between_the_due_check_and_its_batch(tmp_path, monkeypatch, due):
     from services.research.alpha_templates import schedule
 
-    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", lambda self, *a: {"action": "batch_evaluated"})
-    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_due", lambda self, *a: (due, "r", None))
-    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: None)
-    scheduler._due(None, None)
-    assert replication_controller.TEMPLATE_STEP_DONE.is_set() is not due
-    scheduler._run_batch(None, None, None)
+    batch_done_state: list[bool] = []
+    boundary = SimpleNamespace(
+        window_start="2025-01-01",
+        window_end="2026-12-10" if due else "2026-12-09",
+        snapshot_id="gmd-2026-12-10-aaaaaaaaaaaa",
+        trade_days=500,
+        liquidity={"2330.TW": 1.0},
+    )
+
+    def run_batch(self, state, cycle, batch):
+        batch_done_state.append(replication_controller.TEMPLATE_STEP_DONE.is_set())
+        return {"action": "batch_evaluated"}
+
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", run_batch)
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_templates",
+                        lambda self: [{"template_id": "t1", "scope": "time_series"}])
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: boundary)
+    _completed_cycle(scheduler, days_ago=30)
+    outcome = scheduler.step()
+    assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+    if due:
+        assert outcome == {"action": "batch_evaluated"}
+        assert batch_done_state == [False]  # still False between _due and _run_batch
+    else:
+        assert outcome["action"] == "not_due"
+        assert batch_done_state == []
+
+
+def test_template_step_signals_done_on_early_exits_and_failures_through_real_scheduler(tmp_path, monkeypatch):
+    """Real wrapped scheduler.step() must signal TEMPLATE_STEP_DONE on early exits (due=True with _templates
+    raising or returning []) and resumed no-batch completion, without entering _run_batch."""
+    from services.research.alpha_templates import schedule
+
+    boundary = SimpleNamespace(
+        window_start="2025-01-01", window_end="2026-12-10",
+        snapshot_id="gmd-2026-12-10-aaaaaaaaaaaa", trade_days=500, liquidity={"2330.TW": 1.0},
+    )
+    run_batch_mock = mock.Mock(return_value={"action": "batch_evaluated"})
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", run_batch_mock)
+
+    # 1. due=True and _templates raises ("Registry unavailable")
+    scheduler = _wrapped_scheduler(tmp_path / "c1", monkeypatch, lambda **kw: boundary)
+    _completed_cycle(scheduler, days_ago=30)
+    monkeypatch.setattr(scheduler, "_templates", mock.Mock(side_effect=RuntimeError("Registry unavailable")))
+    with pytest.raises(RuntimeError, match="Registry unavailable"):
+        scheduler.step()
+    assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+    assert run_batch_mock.call_count == 0 and not MARKET_EVALUATION_LOCK.locked()
+
+    # 2. due=True and _templates returns [] -> cycle_completed with no _run_batch
+    scheduler = _wrapped_scheduler(tmp_path / "c2", monkeypatch, lambda **kw: boundary)
+    _completed_cycle(scheduler, days_ago=30)
+    monkeypatch.setattr(scheduler, "_templates", lambda: [])
+    assert scheduler.step()["action"] == "cycle_completed"
+    assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+    assert run_batch_mock.call_count == 0 and not MARKET_EVALUATION_LOCK.locked()
+
+    # 3. Resumed cycle with all batches done -> _finish -> cycle_completed
+    scheduler = _wrapped_scheduler(tmp_path / "c3", monkeypatch, lambda **kw: boundary)
+    _completed_cycle(scheduler, days_ago=30, cycle={
+        "cycle_id": "c-done", "status": "running", "started_at": "2026-12-01T00:00:00Z",
+        "window_end": "2026-12-09", "governed_snapshot_id": "gmd-2026-12-09-0000",
+        "batches": [{"index": 0}], "done_batches": [0],
+        "evaluated_count": 0, "symbols": ["2330.TW"], "skipped_cross_sectional": {},
+    })
+    assert scheduler.step()["action"] == "cycle_completed"
+    assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+    assert run_batch_mock.call_count == 0 and not MARKET_EVALUATION_LOCK.locked()
+
+    # 4. load_state fails before _due/_run_batch
+    scheduler = _wrapped_scheduler(tmp_path / "c4", monkeypatch, lambda **kw: boundary)
+    monkeypatch.setattr(scheduler, "load_state", mock.Mock(side_effect=ValueError("corrupt state")))
+    with pytest.raises(ValueError, match="corrupt state"):
+        scheduler.step()
+    assert replication_controller.TEMPLATE_STEP_DONE.is_set() and not MARKET_EVALUATION_LOCK.locked()
+
+
+def test_template_turn_wait_refreshes_health_file_and_wakes_on_failed_real_scheduler_step(tmp_path, monkeypatch):
+    """During a template-turn wait after exec, controller_state.json stays fresh inside the compose 240 s
+    health window, and a failed real scheduler step wakes main() immediately instead of waiting 300 s / 3600 s."""
+    state_path = tmp_path / "controller_state.json"
+    store = ControllerStateStore(state_path)
+    state = ControllerState(controller_id="c", controller_name="alpha-replication-controller",
+                            tenant_id="tenant-a", environment="dev", deployment={"git_sha": "t"})
+    store.save(state)
+    stale_time = time.time() - 60.0
+    os.utime(state_path, (stale_time, stale_time))
+
+    save_times: list[float] = []
+    real_save = store.save
+
+    def spying_save(s: ControllerState) -> None:
+        save_times.append(time.monotonic())
+        real_save(s)
+
+    monkeypatch.setattr(store, "save", spying_save)
+    monkeypatch.setattr(replication_controller, "TEMPLATE_TURN_WAIT_SECONDS", 0.22)
+    config = mock.Mock(evaluation_heartbeat_seconds=0.05)
+    assert replication_controller._wait_for_template_turn(config, state, store) is False
+    assert len(save_times) >= 3
+    assert max(b - a for a, b in zip(save_times, save_times[1:])) < 0.15
+    assert state_path.stat().st_mtime > stale_time + 30.0
+
+    # End-to-end main() with real scheduler thread (check_seconds=3600), due=True, _templates raising:
+    from services.research.alpha_templates import schedule
+
+    boundary = SimpleNamespace(
+        window_start="2025-01-01", window_end="2026-12-10",
+        snapshot_id="gmd-2026-12-10-aaaaaaaaaaaa", trade_days=500, liquidity={"2330.TW": 1.0},
+    )
+    real_scheduler = schedule.TemplateEvaluationScheduler(
+        schedule.ScheduleConfig(data_dir=tmp_path / "tpl", check_seconds=3600),
+        registry_service_factory=lambda: None,
+        research_store_factory=lambda path: None,
+        boundary_builder=lambda **kw: boundary,
+    )
+    _completed_cycle(real_scheduler, days_ago=30)
+    monkeypatch.setattr(real_scheduler, "_templates", mock.Mock(side_effect=RuntimeError("Registry unavailable")))
+    monkeypatch.setattr(schedule, "build_production_scheduler", lambda data_dir: real_scheduler)
+    monkeypatch.delenv("ALPHA_TEMPLATE_EVAL_ENABLED", raising=False)
+    monkeypatch.setattr(replication_controller, "TEMPLATE_TURN_WAIT_SECONDS", 300)
+
+    captured_stop: list[threading.Event] = []
+    real_start = replication_controller.start_template_evaluation
+
+    def capture_start(cfg: Any) -> Any:
+        stop = real_start(cfg)
+        if stop is not None:
+            captured_stop.append(stop)
+        return stop
+
+    tick_calls: list[int] = []
+    main_cfg = ReplicationControllerConfig(
+        database_url="", registry_url="http://registry.invalid", interval_seconds=0, max_ticks=1,
+        data_dir=tmp_path / "data", state_path=tmp_path / "main_state.json",
+        seed_store_path=tmp_path / "seeds.jsonl", authority=FakeAuthority(),
+        admission_store=ReplicationAdmissionStore(tmp_path / "data"),
+    )
+    main_cfg.database_url = None
+    main_cfg.memory_probe = lambda: (100 * _MIB, 768 * _MIB)
+    monkeypatch.setattr(replication_controller, "build_production_config", lambda: main_cfg)
+    monkeypatch.setattr(replication_controller, "start_template_evaluation", capture_start)
+    monkeypatch.setattr(replication_controller, "run_controller_tick", lambda **kw: tick_calls.append(1) or {})
+    monkeypatch.setenv(replication_controller._TEMPLATE_TURN_ENV, "1")
+
+    started_at = time.monotonic()
+    try:
+        assert replication_controller.main() == 0
+    finally:
+        for ev in captured_stop:
+            ev.set()
+    elapsed = time.monotonic() - started_at
+    assert elapsed < 5.0
+    assert tick_calls == [1]
     assert replication_controller.TEMPLATE_STEP_DONE.is_set()

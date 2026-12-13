@@ -638,7 +638,7 @@ def run_controller_tick(
             memory_probe=config.memory_probe,
         )
         tick_result = worker.run_once(tenant_id=state.tenant_id)
-        if tick_result.get("card_evaluations"):
+        if tick_result.get("card_evaluations") or tick_result.get("market_evaluations"):
             MARKET_WORK_DONE.set()  # kept even if a later step of this tick fails
         card_registrations: list[dict[str, Any]] = []
         if card_enabled:
@@ -676,6 +676,7 @@ def run_controller_tick(
             "deferred": tick_result.get("deferred", []),
             "rejected_strategy_spec_ids": tick_result.get("rejected_strategy_spec_ids", []),
             "card_evaluations": tick_result.get("card_evaluations", 0),
+            "market_evaluations": tick_result.get("market_evaluations", 0),
             "card_admissions": card_admissions,
             "card_registrations": card_registrations,
             # Readable on the worker health file: why the card path is or is not running, plus the
@@ -851,26 +852,20 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
 
         def exclusive(unit: Any, *, batch: bool) -> Any:
             def locked_unit(*args: Any, **kwargs: Any) -> Any:
-                finished = True
-                try:
-                    with MARKET_EVALUATION_LOCK:
-                        try:
-                            if batch:
-                                refuse_on_card_memory()  # evaluates a cached universe without a boundary read
-                            result = unit(*args, **kwargs)
-                        except BaseException:
-                            note_refused_market_read(config.memory_probe)  # a failed read may have left its heap
-                            raise
+                with MARKET_EVALUATION_LOCK:
+                    try:
                         if batch:
-                            MARKET_WORK_DONE.set()  # a finished batch leaves its heap behind (see card_blocked_by_...)
-                        else:
-                            # A due check keeps its boundary read too, also when it finds nothing to do.
-                            note_refused_market_read(config.memory_probe)
-                            finished = not result[0]  # a due cycle goes straight on to its first batch
-                        return result
-                finally:
-                    if finished:
-                        TEMPLATE_STEP_DONE.set()
+                            refuse_on_card_memory()  # evaluates a cached universe without a boundary read
+                        result = unit(*args, **kwargs)
+                    except BaseException:
+                        note_refused_market_read(config.memory_probe)  # a failed read may have left its heap
+                        raise
+                    if batch:
+                        MARKET_WORK_DONE.set()  # a finished batch leaves its heap behind (see card_blocked_by_...)
+                    else:
+                        # A due check keeps its boundary read too, also when it finds nothing to do.
+                        note_refused_market_read(config.memory_probe)
+                    return result
 
             return locked_unit
 
@@ -887,6 +882,16 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
                 return read_boundary(*args, **kwargs)
 
             scheduler._boundary = guarded_boundary
+        step = getattr(scheduler, "step", None)
+        if step is not None:
+            def tracked_step(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    return step(*args, **kwargs)
+                finally:
+                    TEMPLATE_STEP_DONE.set()
+
+            scheduler.step = tracked_step
+        TEMPLATE_STEP_DONE.clear()
         stop = threading.Event()
         threading.Thread(target=scheduler.run_forever, args=(stop, print), name="alpha-template-evaluation",
                          daemon=True).start()
@@ -907,7 +912,7 @@ def card_blocked_by_retained_memory(tick: Mapping[str, Any]) -> bool:
 
     reconcile = tick.get("reconcile") or {}
     admissions = reconcile.get("card_admissions") or []
-    if reconcile.get("card_evaluations"):
+    if reconcile.get("card_evaluations") or reconcile.get("market_evaluations"):
         MARKET_WORK_DONE.set()
     over_memory = any(str(row.get("reason") or "").startswith("market_evaluation_over_memory")
                       for row in [*(reconcile.get("deferred") or []), *admissions])
@@ -951,6 +956,30 @@ def replace_process_image_for_card(tick: Mapping[str, Any]) -> None:
         MARKET_EVALUATION_LOCK.release()  # reached only when exec failed
 
 
+def _wait_for_template_turn(
+    config: ReplicationControllerConfig,
+    state: ControllerState,
+    store: ControllerStateStore,
+) -> bool:
+    """Wait up to ``TEMPLATE_TURN_WAIT_SECONDS`` for one template step while keeping the health file fresh.
+
+    Refreshes on entry (clearing the prior interval sleep) and every heartbeat interval so a long template
+    turn never ages past the compose 240 s health window."""
+    raw_hb = getattr(config, "evaluation_heartbeat_seconds", 60.0)
+    heartbeat = float(raw_hb) if isinstance(raw_hb, (int, float)) and raw_hb > 0 else 60.0
+    state.heartbeat_at = utc_now()
+    store.save(state)
+    deadline = time.monotonic() + float(TEMPLATE_TURN_WAIT_SECONDS)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return TEMPLATE_STEP_DONE.is_set()
+        if TEMPLATE_STEP_DONE.wait(min(heartbeat, remaining)):
+            return True
+        state.heartbeat_at = utc_now()
+        store.save(state)
+
+
 def main() -> int:
     config = build_production_config()
     store = ControllerStateStore(config.state_path)
@@ -963,7 +992,7 @@ def main() -> int:
     print(f"Starting Alpha Replication Controller loop, interval={config.interval_seconds}s")
     templates_started = bool(os.environ.pop(_TEMPLATE_TURN_ENV, None))
     if templates_started and start_template_evaluation(config) is not None:
-        TEMPLATE_STEP_DONE.wait(TEMPLATE_TURN_WAIT_SECONDS)
+        _wait_for_template_turn(config, state, store)
     
     tick_count = 0
     while True:

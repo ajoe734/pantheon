@@ -149,9 +149,10 @@ class EvaluationDeferred(RuntimeError):
     Governed evaluation data unavailable, memory pressure, the weekly template evaluation running a batch: the
     queue entry stays ``pending`` with ``reason`` on it, and neither an attempt nor a family trial is spent."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, market_scoped: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.market_scoped = market_scoped
 
 
 class TerminalSpecRejection(RuntimeError):
@@ -159,9 +160,10 @@ class TerminalSpecRejection(RuntimeError):
 
     Retrying cannot change it, so the queue entry ends ``rejected`` after one look (never DLQ)."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, market_scoped: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.market_scoped = market_scoped
 
 
 # A dataset refusal that comes from the binding itself and cannot heal when the store catches up.
@@ -245,6 +247,16 @@ def _is_card_spec(spec: Mapping[str, Any]) -> bool:
     return isinstance(meta, Mapping) and isinstance(meta.get("card_wiring"), Mapping)
 
 
+def _needs_dataset_resolution(spec: Mapping[str, Any]) -> bool:
+    """True when ``_lift_card_inputs`` would call ``_dataset_resolver`` (a dataset mapping without inline records)."""
+    if "backtest_dataset" in spec:
+        dataset = spec.get("backtest_dataset")
+    else:
+        meta = spec.get("metadata")
+        dataset = meta.get("backtest_dataset") if isinstance(meta, Mapping) else None
+    return isinstance(dataset, Mapping) and not dataset.get("records")
+
+
 def _gate_result_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
     """The gate verdict as kept on a rejected queue entry: bounded, no raw evaluation."""
     return {
@@ -296,6 +308,7 @@ class AlphaRevalidationWorker:
         )
         self._max_card_evaluations_per_tick = int(max_card_evaluations_per_tick)
         self._card_evaluations = 0  # of the current run_once: cards whose market work happened, succeeded or not
+        self._market_evaluations = 0  # of the current run_once: card or market-dataset spec evaluations
         self._queue = queue
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
@@ -383,13 +396,14 @@ class AlphaRevalidationWorker:
         rejected_strategy_spec_ids: list[str] = []
         deferred: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
-        card_deferred = False
+        market_deferred = False
         processed_count = 0
         attempted: set[tuple[str, str]] = set()
         tick_at = _utc_now()
 
         with self._lock:
             self._card_evaluations = 0
+            self._market_evaluations = 0
             for tenant in tenants:
                 while True:
                     entry = self._queue.claim_next_pending(
@@ -397,10 +411,10 @@ class AlphaRevalidationWorker:
                         claimant=self._worker_id,
                         lease_seconds=self._lease_seconds,
                         ignore_keys=attempted,
-                        # at most max_card_evaluations_per_tick card evaluations a tick: later cards wait pending,
-                        # and after one card is deferred no other card is tried this tick
+                        # at most max_card_evaluations_per_tick market evaluations a tick: later cards wait pending,
+                        # and after one market-scoped deferral no other card is tried this tick
                         exclude_source_kinds=(
-                            {"card"} if card_deferred or self._card_evaluations >= self._max_card_evaluations_per_tick
+                            {"card"} if market_deferred or self._market_evaluations >= self._max_card_evaluations_per_tick
                             else None
                         ),
                     )
@@ -576,16 +590,16 @@ class AlphaRevalidationWorker:
                             }
                         )
                     except EvaluationDeferred as exc:
-                        # Not the spec's fault and not an attempt: stays pending, nothing spent. A card's cause
-                        # (memory, weekly evaluation, its data) must not hold back the plain specs queued behind it;
-                        # any other cause is shared, so the tick stops instead of trying the rest.
+                        # Not the spec's fault and not an attempt: stays pending, nothing spent. A market-scoped cause
+                        # (card or governed-dataset resolver: memory, weekly evaluation, its data) must not hold back
+                        # genuinely lightweight plain specs queued behind it; any other cause is shared, so the tick stops.
                         self._queue.defer_claim(
                             tenant, entry["strategy_spec_id"], claim_token=entry["claim_token"], reason=exc.reason)
                         deferred.append({"tenant_id": tenant, "strategy_spec_id": entry["strategy_spec_id"],
                                          "reason": exc.reason})
-                        if not is_card_entry:
+                        if not (is_card_entry or exc.market_scoped):
                             break
-                        card_deferred = True
+                        market_deferred = True
                     except TerminalSpecRejection as exc:
                         self._queue.mark_rejected(
                             tenant, entry["strategy_spec_id"], claim_token=entry["claim_token"],
@@ -668,6 +682,7 @@ class AlphaRevalidationWorker:
             "rejected_strategy_spec_ids": rejected_strategy_spec_ids,
             "deferred": deferred,
             "card_evaluations": self._card_evaluations,
+            "market_evaluations": self._market_evaluations,
             "errors": errors,
             "dispatch_mode": self._dispatch_mode,
             "configured_mode": self._configured_mode,
@@ -740,6 +755,7 @@ class AlphaRevalidationWorker:
         )
         spec = self._validate_registry_binding(entry, registry_entry)
         is_card = _is_card_spec(spec)
+        uses_market_dataset = is_card or (self._dataset_resolver is not None and _needs_dataset_resolution(spec))
         holds_market_lock = False
         deferred = False
         try:
@@ -751,6 +767,9 @@ class AlphaRevalidationWorker:
                 missing_datasets = card_unserved_datasets(spec)
                 if missing_datasets:
                     raise TerminalSpecRejection("needs_data:" + ",".join(missing_datasets))
+            if uses_market_dataset:
+                if self._market_evaluations >= self._max_card_evaluations_per_tick:
+                    raise EvaluationDeferred("market_evaluation_tick_limit_reached", market_scoped=True)
                 # Before any governed read, task or Governance-visible effect: the evaluation may not start yet.
                 self._begin_card_evaluation(entry)
                 holds_market_lock = True
@@ -783,7 +802,7 @@ class AlphaRevalidationWorker:
                 str(entry["tenant_id"]),
                 str(entry["strategy_spec_id"]),
                 claim_token=str(entry["claim_token"]),
-                lease_seconds=self._card_lease_seconds if is_card else self._lease_seconds,
+                lease_seconds=self._card_lease_seconds if uses_market_dataset else self._lease_seconds,
             ):
                 raise RevalidationAttemptError(
                     "claim lease lost before replication gate evaluation",
@@ -792,7 +811,7 @@ class AlphaRevalidationWorker:
                 )
 
             try:
-                with self._evaluation_guard() if is_card else contextlib.nullcontext():
+                with self._evaluation_guard() if uses_market_dataset else contextlib.nullcontext():
                     run = self._evaluate(
                         task, entry, spec, attempt_number, tick_at=tick_at, raw_spec=raw_spec)
                 run_receipt = self._authority.ensure_run(
@@ -816,7 +835,9 @@ class AlphaRevalidationWorker:
                 CARD_MARKET_READ.set()
                 # Counted here, not on success: a failed receipt, lease or gate has loaded the market all the same.
                 if not deferred:
-                    self._card_evaluations += 1
+                    self._market_evaluations += 1
+                    if is_card:
+                        self._card_evaluations += 1
                 else:  # nothing spent, but the dataset may have been loaded before it was refused
                     note_refused_market_read(self._memory_probe, self._memory_increment_bytes)
                 MARKET_EVALUATION_LOCK.release()
@@ -842,11 +863,11 @@ class AlphaRevalidationWorker:
         (RSS plus a 60-symbol evaluation increment must stay within 90% of the container limit), and lengthens the
         claim lease past the slowest evaluation (screen control run included)."""
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
-            raise EvaluationDeferred(TEMPLATE_BATCH_RUNNING_REASON)
+            raise EvaluationDeferred(TEMPLATE_BATCH_RUNNING_REASON, market_scoped=True)
         try:
             reason = self._memory_refusal()
             if reason:
-                raise EvaluationDeferred(reason)
+                raise EvaluationDeferred(reason, market_scoped=True)
             if not self._queue.renew_claim(
                 str(entry["tenant_id"]), str(entry["strategy_spec_id"]),
                 claim_token=str(entry["claim_token"]), lease_seconds=self._card_lease_seconds,
@@ -1605,9 +1626,10 @@ class AlphaRevalidationWorker:
                 if code in _BINDING_DATASET_CODES:
                     raise TerminalSpecRejection(f"card_dataset_binding_invalid:{exc}"[:500]) from exc
                 raise EvaluationDeferred(
-                    f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500]) from exc
+                    f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500], market_scoped=True) from exc
             if not isinstance(resolved, Mapping) or not resolved.get("records"):
-                raise EvaluationDeferred("evaluation_data_unavailable:dataset_resolver_returned_no_records")
+                raise EvaluationDeferred(
+                    "evaluation_data_unavailable:dataset_resolver_returned_no_records", market_scoped=True)
             bound = dataset.get("dataset_id")
             if resolved.get("dataset_id") != bound and resolved.get("compiled_dataset_ref") != bound:
                 raise TerminalSpecRejection("card_dataset_binding_invalid:resolved_dataset_does_not_answer_binding")

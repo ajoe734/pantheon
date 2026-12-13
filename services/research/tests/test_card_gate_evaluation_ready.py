@@ -993,3 +993,171 @@ def test_unattested_persistent_late_refusal_replaces_at_a_bounded_rate_and_spend
     assert not pr.gate_requests and pr.family_total() == 0
     stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
     assert stored["status"] == "pending" and stored["attempt_count"] == 0
+
+
+@pytest.mark.parametrize("mode", ["template_lock_100mib", "over_memory_700mib"])
+def test_card_deferral_protects_non_card_market_dataset_spec_and_preserves_lightweight_plain_progress(
+        tmp_path, monkeypatch, mode):
+    """After a card defers, the loop continues to plain specs, but any plain spec carrying a governed
+    ``backtest_dataset`` reference must still pass through ``_begin_card_evaluation`` (lock + memory guard)
+    before ``_lift_card_inputs`` can resolve the dataset, while genuinely lightweight plain specs proceed."""
+    root = tmp_path / "store"
+    loader_calls = 0
+
+    def sentinel_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal loader_calls
+        loader_calls += 1
+        raise AssertionError("unexpected load_settled_market_dataset call")
+
+    monkeypatch.setattr(gmd, "load_settled_market_dataset", sentinel_load)
+    resolver = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
+
+    card_payload, card_entry = _card(tmp_path, "card")
+    plain_market_spec = _strategy_spec(strategy_id="strat-plain-market")
+    plain_market_spec["data_dependencies"] = [{"ref": PIN, "kind": "dataset"}]
+    plain_market_spec["metadata"] = {
+        "backtest_dataset": {"dataset_id": PIN, "binding": "governed_reference", "scope": "all_governed_tw"},
+    }
+    plain_market_payload = _queue_payload(
+        strategy_spec_id="reg-plain-market-1.0.0", strategy_id="strat-plain-market")
+    plain_market_entry = _registry_entry(plain_market_payload, plain_market_spec)
+
+    plain_light_spec = _strategy_spec(strategy_id="strat-plain-light")
+    plain_light_payload = _queue_payload(
+        strategy_spec_id="reg-plain-light-1.0.0", strategy_id="strat-plain-light")
+    plain_light_entry = _registry_entry(plain_light_payload, plain_light_spec)
+
+    entries = {
+        card_payload["strategy_spec_id"]: card_entry,
+        plain_market_payload["strategy_spec_id"]: plain_market_entry,
+        plain_light_payload["strategy_spec_id"]: plain_light_entry,
+    }
+    authority = FakeAuthority()
+    probe_mem = (lambda: (100 * MIB, 768 * MIB)) if mode == "template_lock_100mib" else (lambda: (700 * MIB, 768 * MIB))
+    queue, worker = _worker(tmp_path, authority, resolver=resolver, probe=probe_mem)
+    for e in (card_entry, plain_market_entry, plain_light_entry):
+        queue.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+
+    pr = Probe(tmp_path, entries)
+    if mode == "template_lock_100mib":
+        with MARKET_EVALUATION_LOCK:
+            result = pr.run(worker)
+        expected_prefix = TEMPLATE_BATCH_RUNNING_REASON
+    else:
+        result = pr.run(worker)
+        expected_prefix = "market_evaluation_over_memory:"
+
+    assert loader_calls == 0
+    assert result["card_evaluations"] == 0 and result["market_evaluations"] == 0
+    assert [(d["strategy_spec_id"], d["reason"].startswith(expected_prefix)) for d in result["deferred"]] == [
+        (card_payload["strategy_spec_id"], True),
+        (plain_market_payload["strategy_spec_id"], True),
+    ]
+    for spec_id in (card_payload["strategy_spec_id"], plain_market_payload["strategy_spec_id"]):
+        stored = queue.get_entry("tenant-a", spec_id)
+        assert stored["status"] == "pending" and stored["attempt_count"] == 0 and stored["deferral_count"] == 1
+    assert [r.metadata["strategy_spec_id"] for r in pr.gate_requests] == [plain_light_payload["strategy_spec_id"]]
+    light_stored = queue.get_entry("tenant-a", plain_light_payload["strategy_spec_id"])
+    assert light_stored["status"] == "rejected" and light_stored["attempt_count"] == 1
+    assert {t.strategy_spec_id for t in authority.tasks.values()} == {plain_light_payload["strategy_spec_id"]}
+    assert {r.strategy_spec_id for r in authority.runs.values()} == {plain_light_payload["strategy_spec_id"]}
+    assert not MARKET_EVALUATION_LOCK.locked()
+
+
+def test_non_card_market_dataset_retention_accounts_for_memory_and_recovers_via_replacement(tmp_path, monkeypatch):
+    """A plain spec resolving a governed dataset must account for retention (``CARD_MARKET_READ``,
+    ``market_evaluations``, ``MARKET_WORK_DONE``, and ``MARKET_READ_REFUSED`` on late refusal) and trigger
+    image replacement so subsequent market-scoped specs do not stay starved."""
+    root = tmp_path / "store"
+    _market_store(root)
+    state = {"attested": True, "rss": 100 * MIB, "replaced": 0, "clock": 0.0, "loads": 0}
+    monkeypatch.setattr("services.registry.candidate_pool.market_survivorship_attested", lambda market: state["attested"])
+    real_load = gmd.load_settled_market_dataset
+
+    def counting_load(*args: Any, **kwargs: Any) -> Any:
+        state["loads"] += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(gmd, "load_settled_market_dataset", counting_load)
+    real_resolver = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
+
+    def resolver(binding: Any) -> Any:
+        try:
+            return real_resolver(binding)
+        finally:
+            state["rss"] = 700 * MIB
+
+    marker = replication_controller._REPLACED_FOR_REFUSED_READ_ENV
+    monkeypatch.setenv(marker, "")
+    monkeypatch.delenv(marker)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: state["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        state.update(rss=100 * MIB, replaced=state["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", state["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        revalidation_worker.MARKET_READ_REFUSED.clear()
+        revalidation_worker.CARD_MARKET_READ.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+
+    def make_plain_market(name: str):
+        spec = _strategy_spec(strategy_id=f"strat-{name}")
+        spec["data_dependencies"] = [{"ref": PIN, "kind": "dataset"}]
+        spec["metadata"] = {
+            "backtest_dataset": {"dataset_id": PIN, "binding": "governed_reference", "scope": "all_governed_tw"},
+        }
+        payload = _queue_payload(strategy_spec_id=f"reg-{name}-1.0.0", strategy_id=f"strat-{name}")
+        return payload, _registry_entry(payload, spec)
+
+    p1, e1 = make_plain_market("pm1")
+    p2, e2 = make_plain_market("pm2")
+    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=lambda: (state["rss"], 768 * MIB))
+    for entry in (e1, e2):
+        queue.enqueue(replication_controller._queue_payload_from_registry_entry(entry, tenant_id="tenant-a"))
+    pr = Probe(tmp_path, {p1["strategy_spec_id"]: e1, p2["strategy_spec_id"]: e2})
+
+    # Part A: tick 1 evaluates pm1 (100 MiB -> 700 MiB) and bounds pm2 in the same tick; replacement resets RSS for pm2.
+    t1 = pr.run(worker)
+    assert t1["card_evaluations"] == 0 and t1["market_evaluations"] == 1
+    assert state["loads"] == 1
+    assert revalidation_worker.CARD_MARKET_READ.is_set()
+    assert t1["deferred"] == [{"tenant_id": "tenant-a", "strategy_spec_id": p2["strategy_spec_id"],
+                               "reason": "market_evaluation_tick_limit_reached"}]
+    # Replacement condition is armed by market_evaluations via card_blocked_by_retained_memory once a memory deferral happens.
+    assert not replication_controller.card_blocked_by_retained_memory(
+        {"reconcile": {"deferred": [], "card_evaluations": 0, "market_evaluations": t1["market_evaluations"]}})
+    assert replication_controller.MARKET_WORK_DONE.is_set()
+
+    t2 = pr.run(worker)
+    assert t2["deferred"][0]["reason"].startswith("market_evaluation_over_memory:")
+    replication_controller.replace_process_image_for_card(
+        {"reconcile": {"deferred": t2["deferred"], "card_evaluations": t2["card_evaluations"],
+                       "market_evaluations": t2["market_evaluations"], "card_admissions": []}})
+    assert state["replaced"] == 1
+
+    t3 = pr.run(worker)
+    assert t3["market_evaluations"] == 1 and state["loads"] == 2
+    assert queue.get_entry("tenant-a", p2["strategy_spec_id"])["status"] == "rejected"
+
+    # Part B: late refusal (survivorship_unattested) on a plain market spec marks retention and recovers after exec.
+    exec_again()
+    state["attested"] = False
+    p3, e3 = make_plain_market("pm3")
+    pr.entries[p3["strategy_spec_id"]] = e3
+    queue.enqueue(replication_controller._queue_payload_from_registry_entry(e3, tenant_id="tenant-a"))
+    t4 = pr.run(worker)
+    assert "survivorship_unattested" in t4["deferred"][0]["reason"]
+    assert t4["market_evaluations"] == 0 and queue.get_entry("tenant-a", p3["strategy_spec_id"])["attempt_count"] == 0
+    assert revalidation_worker.CARD_MARKET_READ.is_set() and revalidation_worker.MARKET_READ_REFUSED.is_set()
+    state["attested"] = True
+    state["clock"] += 60
+    t5 = pr.run(worker)
+    assert t5["deferred"][0]["reason"].startswith("market_evaluation_over_memory:")
+    replication_controller.replace_process_image_for_card(
+        {"reconcile": {"deferred": t5["deferred"], "card_evaluations": t5["card_evaluations"],
+                       "market_evaluations": t5["market_evaluations"], "card_admissions": []}})
+    assert state["replaced"] == 3
+    t6 = pr.run(worker)
+    assert t6["market_evaluations"] == 1 and queue.get_entry("tenant-a", p3["strategy_spec_id"])["status"] == "rejected"
