@@ -38,14 +38,11 @@ def isolated_search_memory(monkeypatch):
 
 
 @pytest.fixture
-def configured_owners(monkeypatch):
+def configured_owners(monkeypatch, template_search_memory):
     # Local transport fixtures only; never sent to hosted services.
     for name in ('RESEARCH_PERSONA_SERVICE_TOKEN', 'RESEARCH_REGISTRY_SERVICE_TOKEN'):
         monkeypatch.delenv(name + '_FILE', raising=False)
         monkeypatch.setenv(name, 'local-owner-recording-token')
-    # The pytest runner holds the whole service suite in one process; the 384 MiB container memory guard is tested
-    # directly on both sides in test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable_limit.
-    monkeypatch.setenv('RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES', str(2 * 1024**3))
 
 
 # The persona owner's recorded hosted shape: no marketScope symbols, one instrument in traits.
@@ -899,11 +896,18 @@ def test_evaluation_over_the_cost_limit_is_refused_before_any_trial_and_never_tr
                              lock_path=tmp_path / 'l', max_symbol_days=MAX_EVALUATION_SYMBOL_DAYS + 1)
 
 
-def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable_limit(tmp_path, monkeypatch):
+@pytest.fixture
+def live_process_rss():
+    from services.research.template_demand_search import process_rss_bytes
+    return process_rss_bytes
+
+
+def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable_limit(
+    tmp_path, live_process_rss,
+):
     import os
     from services.research.template_demand_search import (
         EVALUATION_MEMORY_INCREMENT_BYTES, MAX_EVALUATION_SYMBOL_DAYS,
-        process_rss_bytes,
     )
     search, store, demand, context = setup_search(tmp_path)
     page_size = int(os.sysconf('SC_PAGE_SIZE'))
@@ -974,7 +978,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
 
     # 4. Within 90% of the limit (first via cgroup memory.max, and also with the real live process RSS), the memory
     #    guard passes and the symbol-day guard remains enforced as a second bound, then the real evaluation runs.
-    live_rss = process_rss_bytes()
+    live_rss = live_process_rss()
     assert live_rss is not None and live_rss > 0
     search.statm_path = Path('/proc/self/statm')
     allow_live_limit = ((live_rss + SEARCH_COLD_BYTES) * 10) // 9 + 64 * 1024 * 1024

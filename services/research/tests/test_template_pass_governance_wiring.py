@@ -224,11 +224,24 @@ def _compose_environment(issued: dict[str, str], principals: Path) -> dict[str, 
     return env
 
 
-def test_orchestrator_compose_environment_registers_a_passed_template_through_real_owners(tmp_path, monkeypatch):
+@pytest.fixture
+def governance_world(tmp_path, monkeypatch):
+    from services.research import template_demand_search as search
     from services.research.tests.test_card_admission_production_integration import World
 
     dataset = _recorded_dataset()
+    # The card worker's World overrides the limit with 768 MiB. The orchestrator
+    # needs OwnerEnvironment's 2 GiB fallback even on the first cold search.
+    limit_reader = search.container_memory_limit_bytes
     world = World(tmp_path, monkeypatch, dataset=dataset)
+    monkeypatch.setattr(search, "container_memory_limit_bytes", limit_reader)
+    return world, dataset
+
+
+def test_orchestrator_compose_environment_registers_a_passed_template_through_real_owners(
+    tmp_path, monkeypatch, governance_world,
+):
+    world, dataset = governance_world
     env = _compose_environment(world.issued, tmp_path / "principals")
 
     # Files only: no governance token value is in the compose environment of the orchestrator.
@@ -298,12 +311,9 @@ def test_orchestrator_compose_environment_registers_a_passed_template_through_re
     assert decision["owner_user_id"] == issuer.CARD_PROPOSER_SUBJECT != issuer.PAPER_SUBJECT
 
 
-def test_governance_refuses_proposal_decided_by_its_own_proposer(tmp_path, monkeypatch):
+def test_governance_refuses_proposal_decided_by_its_own_proposer(tmp_path, monkeypatch, governance_world):
     """Governance still refuses a proposal reviewed or decided by its own proposer principal."""
-    from services.research.tests.test_card_admission_production_integration import World
-
-    dataset = _recorded_dataset()
-    world = World(tmp_path, monkeypatch, dataset=dataset)
+    world, dataset = governance_world
     env = _compose_environment(world.issued, tmp_path / "principals")
     _clear_governance_env(monkeypatch)
     for name in ("RESEARCH_REGISTRY_SERVICE_TOKEN",):
