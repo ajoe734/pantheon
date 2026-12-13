@@ -1,0 +1,113 @@
+{
+  "task_id": "PERSONA-OSS-MCP-INTEGRATION-20261202",
+  "schema_version": 1,
+  "purpose": "Scope/history correction of existing design-only PR #8268; no OSS/MCP runtime delivery.",
+  "pr": "https://github.com/ajoe734/pantheon/pull/8268",
+  "owner": "Codex",
+  "assigned_independent_reviewer": "Antigravity2",
+  "review_status_at_manifest_creation": "pending genuine independent exact-head review; no approval claimed",
+  "delivery_status_at_manifest_creation": "unmerged; no deployed or hosted acceptance claim",
+  "delivery_base_sha": "b2aa279afeb7f8bb4ec9304b4e2c0458f4a0fc81",
+  "original_head_sha": "cf3299f39c26ec1c684facfb9f3f1e223f29f0cc",
+  "original_parent_sha": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+  "original_author": "ajoe734 <bjoe734@gmail.com> 2026-12-02T20:27:59+08:00",
+  "design_source_baseline_sha": "69c00cf5eae7564b4875210ba7c7ae0daf7e10a2",
+  "document_prefix": "docs/04/pantheon_persona_tool_autonomy_2026-12-01/",
+  "intended_document_paths": [
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/00_INDEX.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/01_SA_PERSONA_TOOL_AUTONOMY.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/02_SD_PERSONA_TOOL_AUTONOMY.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/03_PROMPT_SPECIFICATIONS.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/04_CAPABILITY_AND_TOOL_CONTRACTS.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/05_SECURITY_AND_GOVERNANCE.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/06_EXECUTION_TASKS.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/07_TEST_AND_ACCEPTANCE_PLAN.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/11_TOOL_CATALOG_AND_CONNECTOR_ONBOARDING.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/12_STRATEGY_WORKFLOW_AND_ARTIFACT_LINEAGE.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/13_TRACEABILITY_RACI_AND_RELEASE_GATES.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/14_BASELINE_UNKNOWNS_AND_PREIMPLEMENTATION_CHECKLIST.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/15_EXISTING_OSS_CAPABILITY_MAP.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/README.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/P2_MARKET_DATA_AND_RESEARCH_TOOLS.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/P2_SANDBOX_AND_EXPERIMENT.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/TOOL_DELIVERY_AND_RESEARCH_ACCEPTANCE.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/TOOL_DEVELOPMENT_INTAKE.md"
+  ],
+  "document_sha256": {
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/00_INDEX.md": "ef576b971fc7d2b9a911bdf3d962848e5b18137903c1914322303d86880bdbde",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/01_SA_PERSONA_TOOL_AUTONOMY.md": "d97b7bbc2edbd378ec6bda115b7ba6b47810ebb8b2637b1a34481a451d5894c0",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/02_SD_PERSONA_TOOL_AUTONOMY.md": "efc78693d15e4667c3b086928a03314ad5cd9aad197b0ba51cb13d10fbefffe3",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/03_PROMPT_SPECIFICATIONS.md": "83f0f9c6eeec2956e04e8946f9845c55f629f1e30e1d0e54f6c92c7c305c0cda",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/04_CAPABILITY_AND_TOOL_CONTRACTS.md": "ab33bd6b0d362402a441ffac2e60e16ec2a3a1b628921adbdc83211491f6e848",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/05_SECURITY_AND_GOVERNANCE.md": "856320242d5211049bd491495e5dc389a09806dae1359011151178efb30a983a",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/06_EXECUTION_TASKS.md": "1d8adf07f7823f5dee66e7ba37df9486bc87b529fce903e5c0dcb257f2cc2a42",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/07_TEST_AND_ACCEPTANCE_PLAN.md": "f40794920374cd1ec4ba2d38253fdc7ab255889bbe93280b1ea5df6b928a2ed3",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/11_TOOL_CATALOG_AND_CONNECTOR_ONBOARDING.md": "9574135ba44b1d86546f3c4bd7737d31bce12da5ab5c49ab613f680f7d19c021",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/12_STRATEGY_WORKFLOW_AND_ARTIFACT_LINEAGE.md": "ae6c6cf90dedaa4f74dadd81991c0b3e8df57265052955d6a2aa1c7968778d5e",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/13_TRACEABILITY_RACI_AND_RELEASE_GATES.md": "456eeeb88304a2e0fbcb2ad5352b2b094fffea5a71e1f2b26d6033ab37bd63a7",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/14_BASELINE_UNKNOWNS_AND_PREIMPLEMENTATION_CHECKLIST.md": "6950cc3bfd633295399ae55dad31158acefa21061abf8dcad01e016915ca217b",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/15_EXISTING_OSS_CAPABILITY_MAP.md": "857f2d59414b386c66bfd9a48236409cf90f2cd6c068a2e210d270700649b17a",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/README.md": "546afa6f43486d61144bc41bc13ae27846861f7c3662bd11401b1401be6f1a0b",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/P2_MARKET_DATA_AND_RESEARCH_TOOLS.md": "cf532861f4bec7962fb795342278450ce7e9db77046469b32845774dec8a52a8",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/P2_SANDBOX_AND_EXPERIMENT.md": "4f6c2d1728b7b364d11dd46e09563b77dbcc6e3878c626c7a7b97865abd1d7fb",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/TOOL_DELIVERY_AND_RESEARCH_ACCEPTANCE.md": "e24ff1d0d590c30063fc6f2e64d9364efe5cb0c99c33001e5e1344c6d8a91e23",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/TOOL_DEVELOPMENT_INTAKE.md": "1f7f9dfdd2a0c7eb794b6577f74587aa5f7e9e19537fb4727afb051e4fdc531c"
+  },
+  "preserved_current_dev_blobs": {
+    "services/source_ingestion/runtime.py": "fc53dc6924e39205324a9130f3d02f281cd0b59b",
+    "services/source_ingestion/tests/test_refresh_connector_reregistration.py": "6702861e3b2b941ffda8fdd9b45475545f57992b",
+    "docs/deployment/evidence/TW-FINMIND-FUNDAMENTALS-BARE-REGISTRATION-DROPS-MARKER-20261202/evidence.json": "e31f7092e4443f13291f3b7e06e17643f163b871",
+    "docs/operations/problem-register.md": "7ecfe5de2f22eddf7c54924edb4467be935523a6"
+  },
+  "preserved_pr_8265_merge_sha": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+  "authorization": {
+    "source": "Canonical governed task show: next and Human/Ops review_requeue_intent (reopened_at 2026-12-03T04:30:03Z); task-scoped worker brief.",
+    "marker": "OPERATOR_AUTHORIZED_8268_ONE_TIME",
+    "operator_instruction": "趕快做一做阿",
+    "scope": "One history correction on the existing task branch/PR; preserve the 18 original authored deltas and current dev; add only this truthful manifest.",
+    "recovery_ref": "refs/recovery/PERSONA-OSS-MCP-INTEGRATION-20261202/cf3299f",
+    "required_lease": "refs/heads/task/PERSONA-OSS-MCP-INTEGRATION-20261202:cf3299f39c26ec1c684facfb9f3f1e223f29f0cc",
+    "publication_precondition": "Remote PR head must still equal original_head_sha immediately before the sole authorized lease-bound push; abort on movement or wider scope."
+  },
+  "validation": {
+    "scope_preflight": "Original docs patch git apply --check passed against current dev; all 18 resulting file bytes equal the original head.",
+    "command": "python3 -c 'import json; from pathlib import Path; exec(json.loads(Path(\"docs/deployment/evidence/PERSONA-OSS-MCP-INTEGRATION-20261202/evidence.json\").read_text())[\"read_only_acceptance_probe\"])'",
+    "phase": "Precommit run uses PERSONA_DOCS_PROBE_WORKTREE=1; committed-head rerun uses the command unchanged.",
+    "exit_code": 0,
+    "result": "PASS: 18 original documents byte-identical; 19 allowed paths; 4 current-dev paths preserved; #8265 retained; 41 relative and 6 pinned links resolved; baseline/current worker gates deferred; diff whitespace clean. Precommit probe exited 0; owner/reviewer rerun on the committed head.",
+    "upstream_reference_checked": {
+      "url": "https://github.com/modelcontextprotocol/python-sdk",
+      "checked_at": "2026-12-03",
+      "scope": "Official upstream identity/reference confirmed; no SDK version or transport compatibility certified."
+    },
+    "not_run": "Runtime, hosted, trading, worker activation and broad service suites: no runtime changes in this PR."
+  },
+  "read_only_acceptance_probe": "import ast, hashlib, json, os, re, subprocess\nfrom pathlib import Path\nfrom urllib.parse import unquote, urlsplit\n\nmanifest_path = \"docs/deployment/evidence/PERSONA-OSS-MCP-INTEGRATION-20261202/evidence.json\"\nm = json.loads(Path(manifest_path).read_text())\ndef git(*args):\n    return subprocess.check_output([\"git\", *args])\nbase = m[\"delivery_base_sha\"]\nold = m[\"original_head_sha\"]\npaths = m[\"intended_document_paths\"]\nassert len(paths) == 18 and len(set(paths)) == 18\nassert set(paths) == set(git(\"diff-tree\", \"--no-commit-id\", \"--name-only\", \"-r\", old, \"--\", m[\"document_prefix\"]).decode().splitlines())\nlocal_count = pinned_count = 0\nfor p in paths:\n    data = Path(p).read_bytes()\n    assert data == git(\"show\", old + \":\" + p), p\n    assert hashlib.sha256(data).hexdigest() == m[\"document_sha256\"][p], p\n    for target in re.findall(r'\\]\\(([^)\\s]+)(?:\\s+\"[^\"]*\")?\\)', data.decode()):\n        u = urlsplit(target)\n        if not u.scheme:\n            assert (Path(p).parent / unquote(u.path)).exists(), (p, target)\n            local_count += 1\n        elif u.netloc == \"github.com\" and u.path.startswith(\"/ajoe734/pantheon/blob/\"):\n            rev, name = u.path.removeprefix(\"/ajoe734/pantheon/blob/\").split(\"/\", 1)\n            git(\"cat-file\", \"-e\", rev + \":\" + unquote(name))\n            pinned_count += 1\nassert (local_count, pinned_count) == (41, 6)\nfor p, oid in m[\"preserved_current_dev_blobs\"].items():\n    assert git(\"rev-parse\", base + \":\" + p).decode().strip() == oid\n    assert git(\"hash-object\", p).decode().strip() == oid, p\n    assert git(\"diff\", base, \"--\", p) == b\"\", p\nsubprocess.run([\"git\", \"merge-base\", \"--is-ancestor\", m[\"preserved_pr_8265_merge_sha\"], base], check=True)\nif os.environ.get(\"PERSONA_DOCS_PROBE_WORKTREE\") == \"1\":\n    changed = set(git(\"diff\", \"--name-only\", base).decode().splitlines())\n    changed.update(git(\"ls-files\", \"--others\", \"--exclude-standard\").decode().splitlines())\n    subprocess.run([\"git\", \"diff\", \"--check\", base], check=True)\nelse:\n    changed = set(git(\"diff\", \"--name-only\", base, \"HEAD\").decode().splitlines())\n    assert not git(\"status\", \"--porcelain\"), \"worktree must be clean\"\n    subprocess.run([\"git\", \"merge-base\", \"--is-ancestor\", base, \"HEAD\"], check=True)\n    subprocess.run([\"git\", \"diff\", \"--check\", base, \"HEAD\"], check=True)\nassert changed == set(paths) | {manifest_path}, sorted(changed)\nfor rev in (m[\"design_source_baseline_sha\"], base):\n    tree = ast.parse(git(\"show\", rev + \":services/research-worker-gateway/main.py\"))\n    constants = {}\n    for node in tree.body:\n        if isinstance(node, ast.Assign):\n            for target in node.targets:\n                if isinstance(target, ast.Name) and target.id in {\"SAFE_WORKERS\", \"SAFE_DISPATCH_MODES\"}:\n                    constants[target.id] = ast.literal_eval(node.value)\n        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == \"WORKER_REGISTRY\":\n            for k, v in zip(node.value.keys, node.value.values):\n                if ast.literal_eval(k) in {\"qlib\", \"vectorbt\", \"statsmodels\", \"quantlib\", \"finrl\", \"rllib\", \"ray_tune\"}:\n                    fields = {ast.literal_eval(a): b for a, b in zip(v.keys, v.values)}\n                    assert ast.literal_eval(fields[\"status\"]) == \"deferred\"\n    assert constants == {\"SAFE_WORKERS\": {\"stub\", \"handoff_only\", \"manual\"}, \"SAFE_DISPATCH_MODES\": {\"stub\", \"handoff_only\", \"manual\"}}\nassert len(Path(manifest_path).read_bytes()) < 65536\nprint(\"PASS: 18 original documents byte-identical; 19 allowed paths; 4 current-dev paths preserved; #8265 retained; 41 relative and 6 pinned links resolved; baseline/current worker gates deferred; diff whitespace clean\")\n",
+  "runtime_budget": {
+    "recurring_jobs_added_or_changed": 0,
+    "runtime_persistent_writers_added_or_changed": 0,
+    "cadence": "One source documentation correction; no hosted execution cadence.",
+    "hosted_size_and_count": "0 new hosted jobs, objects or writer instances; repository-only 18 original documents plus one static manifest below 64 KiB.",
+    "growth_per_day": "0 bytes/day at hosted scale.",
+    "cap": "No runtime allocation; manifest below 64 KiB; no polling, queue, cache, image or temporary-directory writer added.",
+    "cleanup": "Normal Git retention for source documents and this immutable review artifact; no runtime cleanup required."
+  },
+  "residual_findings": [
+    {
+      "id": "RES-8268-P3-TRACEABILITY",
+      "finding": "13_TRACEABILITY_RACI_AND_RELEASE_GATES.md REQ-010/011 cites L01/L02, but preserved P3 task sheets have prose acceptance and no literal L01/L02 IDs.",
+      "disposition": "Original authored content preserved under one-time correction scope. Independent reviewer must assess these aliases and coordinator must attach clarification to the existing P3 work package before chain closure; no new implementation task opened."
+    },
+    {
+      "id": "RES-8268-ACTIVATION",
+      "finding": "Historical design/P0 evidence is a 2026-12-02 baseline, not proof of current hosted availability. Tool metadata, worker registry and adapter presence do not prove invocability.",
+      "disposition": "Existing P0/P1/P2/OSS execution tasks retain their prerequisites, genuine runtime schema identity, per-worker activation, dataset entitlement and hosted owner readback obligations."
+    },
+    {
+      "id": "RES-8268-SDK-COMPATIBILITY",
+      "finding": "Official SDK URL is unpinned. The authored FastMCP API wording and ASGI/transport compatibility must be verified against the selected SDK and pinned OpenClaw runner during implementation.",
+      "disposition": "Existing OSS-A/P2 owner selects and pins compatible versions through its existing work; this design correction selects no SDK version and enables no runtime."
+    }
+  ],
+  "handoff_contract": "Bind this committed manifest, existing PR #8268 and its exact published head through governed owner handoff to Antigravity2. Only that independent reviewer approves; only the native supervisor integrator merges. Do not change this manifest after exact-head approval."
+}

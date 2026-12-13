@@ -1,0 +1,366 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "RC6-TRADING-PULSE-PNL-SCOPE-WITNESS-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "classification": {
+    "root_cause_class": "RC6",
+    "work_package": "WP6.5"
+  },
+  "stage": "source_tested_ready_for_independent_review",
+  "decision": "The v2 distinct-identity receipt resolves authorized predecessor membership. The independent caller omitted valid quarter-equity PnL when top-level PnL/scope were absent. Recover only an unambiguous latest authorized reconciled valuation, retaining economic time, currency validation, raw provenance and all original browser assertions. No BFF defect is established by these receipts. The officially declared existing operator probe now projects the same independent raw-ledger facts before its consistency gate; metrics, groups, coverage and ranking timestamp/value checks use those facts without removing any assertion.",
+  "lineage": {
+    "predecessor": "RC6-TRADING-PULSE-PNL-SCOPE-READONLY-20261212",
+    "predecessor_outcome": "superseded, not completed",
+    "predecessor_pr": "https://github.com/ajoe734/execute-plans/pull/1228",
+    "predecessor_anchor": "fe4e3c7a684397b0c58e9de854f8f3d8c64458e0",
+    "predecessor_manifest_read_at_anchor": true,
+    "declared_dependencies": [],
+    "separate_scope": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 remains separate; no accounting persistence, FE, BFF runtime, auth or release changes."
+  },
+  "receipts": [
+    {
+      "name": "trading-pulse-failure-1505.json",
+      "directory": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/resume-readonly-20261212",
+      "sha256": "1f66d8ceac09f368f52eaafdb261a48ff99abce6181128b8f6785d3d5ba0a7c7",
+      "digest_verified": true
+    },
+    {
+      "name": "trading-pulse-masked-triad-072815.json",
+      "bytes": 168045,
+      "sha256": "cd710ab0e98e5ce66579a9cedfb3c5515583f18111c9d3fbe9e8e4df80c39684",
+      "digest_verified": true,
+      "capture": "2026-12-12T07:28:16.194Z..2026-12-12T07:28:21.762Z"
+    },
+    {
+      "name": "trading-pulse-ledger-fallback-073606.json",
+      "bytes": 52765,
+      "sha256": "d6b6dbada7e4e49828e49d8acc1fa2afef7a85141c123e415f58030c8d011b90",
+      "digest_verified": true,
+      "capture": "2026-12-12T07:36:06.035950+00:00"
+    },
+    {
+      "name": "trading-pulse-ownership-0707.json",
+      "sha256": "932904afd9fbfa04cff925d3c579b88aab8d3d7d5db78866daf300147c0cf3f1",
+      "digest_verified": true
+    },
+    {
+      "name": "trading-pulse-lineage-identity-v2-080237.json",
+      "bytes": 6137,
+      "sha256": "044ef3a0e2562534aaefcb4953b8a003dd04e9af77fc5a376043be1203c141fd",
+      "digest_verified": true,
+      "capture": "2026-12-12T08:02:35.558142+00:00..2026-12-12T08:02:37.707518+00:00",
+      "supersedes": "intermediate trading-pulse-lineage-identity-080128.json; not used",
+      "semantics": "field-selected; recursively verified field presence; six distinct identities retain six distinct aliases",
+      "source_raw_sha256": "845f84282dbefbb2047f9c7b9ae238da42fa78b4915d454214a95085e6ba8cc3"
+    }
+  ],
+  "historical_served_pair": {
+    "fe": "453e04844f673ecfb2b306f6d9fe89e288409c8e",
+    "bff": "8795433fdc84697dd6b24d63337e264bc23dc250",
+    "pair_id": "1774b0405834af9831124f2919759cd2cdf01be531d81c12fef847a78f9f79ee",
+    "strict": true,
+    "auth_stub": false,
+    "receipt_before_after_stable": true,
+    "current_hosted_identity_claimed": false,
+    "note": "These are the receipts' then-served identities. No new hosted observation or acceptance was run in this continuation."
+  },
+  "original_qa": {
+    "root_run_id": "48930032528",
+    "outcome": "failed",
+    "cli_exit_code": 1,
+    "actions_step_conclusion": "success",
+    "supplementary_not_a_release_gate": true,
+    "cli_sha256": "8d7fe4da24ab26fc30277698554b14a80845aa3ce8982eb8960c286f3ade17fa",
+    "helper_sha256": "39d95904e253efb5410c1e06ef538882a4260aee61f1c91c35c6b6e7b46bcf09",
+    "original_cli_and_helper_fetched_at_predecessor_anchor_and_digests_verified": true,
+    "contexts": [
+      {
+        "locale": "zh-TW",
+        "width": 1440,
+        "entry": "sidebar"
+      },
+      {
+        "locale": "zh-TW",
+        "width": 390,
+        "entry": "command_palette"
+      },
+      {
+        "locale": "en-US",
+        "width": 1440,
+        "entry": "sidebar"
+      }
+    ],
+    "dom_failures": [
+      "row[2]:pnl_value_currency",
+      "unverified_comparable_subtotal"
+    ],
+    "wire_failures": [
+      "row[2]:ledger_values",
+      "row[2]:pnl_scope",
+      "unverified_comparable_subtotal",
+      "rankings_name_or_value",
+      "rankings_unverified_scope"
+    ],
+    "preserved_passing_checks": [
+      "diagnostics_expand_source_and_collapse",
+      "persona_detail_roundtrip_keyboard",
+      "historical_rejection_roundtrip"
+    ],
+    "business_writes": 0,
+    "probe_business_writes": "blocked"
+  },
+  "independent_adjudication": {
+    "source": "fallback receipt raw_telemetry.body, independently collected owner telemetry GET; no Pulse values supply the expected oracle",
+    "source_position": 2,
+    "runtime_id": "runtime_3",
+    "binding_id": "binding_3",
+    "underlying_symbol": "0050.TWSE",
+    "top_level_pnl_and_economic_period": "absent",
+    "top_level_valuation_failure_and_staleness": "v2 confirms absent at every depth of the original raw body; historical economic age alone does not establish heartbeat staleness",
+    "observation_count": 18,
+    "known_observation_count": 3,
+    "latest_known_observation": {
+      "index": 17,
+      "event_id": "d260bf9c-a0da-47aa-9754-2c9b8d619aa3",
+      "runtime_id": "runtime_3",
+      "binding_id": "id_87c85ad9b5ea0920",
+      "status": "known",
+      "currency": null,
+      "initial_cash": 100000.0,
+      "equity": 116455.28419624998,
+      "pnl": 16455.28419624998,
+      "fill_count": 8,
+      "period_start_at": "2026-11-10T07:01:46Z",
+      "as_of": "2026-12-03T23:36:20Z",
+      "valuation_method": "fill_cash_ledger_mark_to_market"
+    },
+    "arithmetic": {
+      "equity_equals_initial_cash_plus_pnl": true,
+      "ledger_cash_equals_equity_with_no_positions": true,
+      "ledger_realized_pnl_minus_total_costs_equals_observed_pnl": true,
+      "cash": 116455.28419624998,
+      "realized_pnl": 16614.850000000002,
+      "total_costs": 159.56580375,
+      "positions": [],
+      "tolerance": 1e-06,
+      "conclusion": "Arithmetic alone does not verify binding ownership, currency, economic continuity or source freshness."
+    },
+    "chronology": "All delivered unknown observations (invalid_ledger, then marks_unavailable) precede the final known observation. No later observation is present in this extract. The 2026-12-12 collection/book event times cannot replace the 2026-12-03 economic valuation end.",
+    "source_rule_readback": {
+      "commit": "8795433fdc84697dd6b24d63337e264bc23dc250",
+      "path": "services/control-plane/bff/management_read_models/trading_performance.py",
+      "functions": [
+        "record_lineage_binding_ids",
+        "_extract_known_ledger_observations"
+      ],
+      "finding": "Existing product read logic accepts predecessor binding observations only with paper_account_lineage_binding_ids. It does not infer lineage from numeric agreement or a collapsed mask. This was a source diagnostic, not an imported expected-value selector.",
+      "bff_defect_proven": false
+    },
+    "initial_identity_gap_at_investigation_anchor": {
+      "all_18_observation_bindings": "[other identity]",
+      "supplement_ledger_binding_lineage": [
+        "[other identity]",
+        "[other identity]",
+        "[other identity]",
+        "binding_3"
+      ],
+      "triad_ledger_binding_lineage": [
+        "binding_id_2",
+        "binding_id_6",
+        "binding_id_7",
+        "binding_3"
+      ],
+      "paper_account_lineage_binding_ids": "not present in delivered raw_telemetry.body",
+      "conclusion": "The supplement collapses multiple retired or foreign identities into one placeholder. Equality of placeholders does not prove equality of original bindings or membership in verified lineage. Triad has distinct lineage aliases but omits observations; cross-receipt retired-observation mapping is unavailable."
+    },
+    "identity_resolution": {
+      "receipt": "trading-pulse-lineage-identity-v2-080237.json",
+      "all_18_observation_bindings": "id_87c85ad9b5ea0920",
+      "paper_account_lineage_binding_ids": [
+        "id_a3df8cf03609e037",
+        "id_364087cabf6712c2",
+        "id_87c85ad9b5ea0920",
+        "binding_3"
+      ],
+      "ledger_book_account_facts_binding_lineage_matches": true,
+      "conclusion": "Same runtime and explicit owner lineage authorize the retained predecessor observation. Collapsed aliases in the broader masked receipts are not used as identity proof."
+    },
+    "oracle_requirements": [
+      "Independent owner evidence must establish same tenant/runtime and exact current binding or a verified predecessor binding. Preserve distinct identities when masking.",
+      "A known sample must reconcile finite equity, positive initial cash and PnL, with exact economic start/end and valuation method. Do not use collection time as the economic period.",
+      "Currency must come from compatible independent ledger/mark facts; mixed or unknown facts stay unverified.",
+      "Explicit source staleness and later invalid or unavailable observations must be evaluated separately from a legitimate retained historical valuation.",
+      "Different economic starts remain separate subtotal groups; retained historical valuation never supplies permission to weaken ranking, scope or original browser assertions."
+    ],
+    "implementation": {
+      "helper": "acceptance.trading_pulse_facts.ledger_pnl_facts",
+      "caller": "Caller.build_sources",
+      "existing_scalars": "Unchanged, including known zero. Fallback only when PnL is absent/null.",
+      "identity": "Require source tenant/runtime/current binding; current observation or explicit top-level lineage containing the current and predecessor bindings; ledger-book lineage alone grants nothing. Reject conflicting selected-observation tenant and ledger-book identity.",
+      "sample": "Select latest owned timestamp independent of array order. Every simultaneous latest sample must be known, have a compatible method and economic interval, positive finite capital, finite equity/PnL and equity=capital+PnL. Reject undated owned records, later unknown/invalid records and conflicting simultaneous valuations.",
+      "currency": "Require independent ledger_currency resolution and compatible selected observation currency if supplied; never infer from a Pulse field, market symbol alone or empty positions.",
+      "reconciliation": "Check top-level capital, economic time/method and fill count when present; compatible book capital/fill count and, for a flat book, cash=equity and realized PnL minus costs=PnL.",
+      "freshness": "Explicit stale heartbeat or valuation failure prevents missing-scalar recovery. Valid collection time cannot precede valuation. The existing top-level after-close last-valued-sample handling is unchanged.",
+      "representation": "Recovered cash PnL is independently computed/reconciled then rounded to six decimals, matching the existing ledger-performance wire representation. Original observations and raw digest retain full precision; this is not a tolerance change.",
+      "scope": "Retain selected observation start and as_of as economic boundaries; distinct starts stay distinct groups; no collection-time substitution.",
+      "provenance": "Digest the untouched raw telemetry map; keep projected facts separately in memory for rows/groups. No product selector imports or Pulse reads.",
+      "operator_probe": "Project ledger_pnl_facts for each independent raw summary before the bounded consistency loop compares latest_report_at and pnl_at. Reuse this unchanged evidence-bearing projection for scalar metrics, PnL groups, metric coverage, ranking scope/eligibility, ranking pnl_at and return/cash values. Original identity, freshness, timestamp equality, retries, unchanged-source failure and ranking-change unverifiable checks remain. No Pulse value supplies expected cash or time; no product selector imported. Projection leaves original source dict untouched and retains original observations, ledger and collection fields for comparisons."
+    }
+  },
+  "verification": [
+    {
+      "command": "SHA-256 of all four supplied receipts and original CLI/helper fetched at fe4e3c7a684397b0c58e9de854f8f3d8c64458e0",
+      "exit_code": 0,
+      "result": "all expected digests matched; embedded unmasked provenance digests were not recomputed from masked bytes"
+    },
+    {
+      "command": "node --input-type=module; import unchanged assessOverview/assessWire from verified original helper, replay triad, assert both failure arrays equal receipt",
+      "exit_code": 0,
+      "result": "reproduced original 2 DOM and 5 wire failures; this is a successful diagnostic replay of failed QA, not acceptance"
+    },
+    {
+      "command": "python3 stdlib assertions over fallback raw_telemetry.body: observation count/identity, missing lineage field, equity/capital/PnL, flat cash, realized PnL less costs",
+      "exit_code": 0,
+      "result": "18 observations, 3 known; arithmetic reconciles within 1e-6; identity remains unverified"
+    },
+    {
+      "command": "python3 -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py",
+      "exit_code": 1,
+      "result": "system Python has no pytest; validation rerun in isolated temporary venv"
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py",
+      "exit_code": 0,
+      "result": "233 passed in 11.15s; existing baseline only, no source correction or new regression claimed"
+    },
+    {
+      "command": "focused caller/operator pytest after initial oracle anchor",
+      "exit_code": 0,
+      "result": "265 passed in 20.49s; prior baseline was 233"
+    },
+    {
+      "command": "focused caller/operator pytest after ledger-book consistency checks",
+      "exit_code": 0,
+      "result": "271 passed in 13.31s; final precision and tenant checks are validated in the subsequent final run"
+    },
+    {
+      "command": "python3 /tmp/rc6-witness-replay.py followed by node --input-type=module importing the SHA-verified unchanged original assessOverview/assessWire",
+      "exit_code": 0,
+      "result": "Three receipt digests verified; all 18 identity/time/status projections agree; original 2 DOM and 5 wire failures reproduced; repaired sources give zero DOM/wire failures. Historical offline replay only, with explicit independent currency-input limitation."
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py",
+      "exit_code": 0,
+      "result": "273 passed in 12.64s (233 existing baseline plus 40 focused regressions); final oracle includes book consistency, tenant checks, six-decimal recovered-cash representation, known zero, exact scopes, no Pulse requests and untouched raw provenance."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q acceptance/test_trading_pulse_operator.py -k retained_valuation_passes",
+      "exit_code": 1,
+      "result": "Before probe change: new legitimate retained-valuation regression failed with ranking_sample_changed_during_read against original 4f47 probe. This expected red regression is not a passed acceptance check."
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q acceptance/test_trading_pulse_operator.py -k retained_valuation --tb=short",
+      "exit_code": 0,
+      "result": "17 passed, 146 deselected in 0.59s. Legitimate retained sample passes consistency, scalar metrics, groups, coverage and return rankings with untouched raw provenance. Invalid lineage/runtime/tenant/binding/currency/status/later failure/ambiguity/staleness/equity cannot validate; changed economic start fails group comparison; changed valuation/ranking timestamps, continuously moving source and unchanged-source stale pulse remain detected."
+    },
+    {
+      "command": "/tmp/rc6-witness-validation-venv/bin/python -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py --tb=short",
+      "exit_code": 0,
+      "result": "290 passed in 12.96s: 273 previous tests unchanged plus 17 probe regressions."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Provisioned checkout-scoped .venv-pantheon from supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd import verification passed. No shared interpreter modified."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py --tb=short",
+      "exit_code": 0,
+      "result": "290 passed in 14.99s in the provisioned checkout interpreter; all 273 previous tests plus 17 new probe regressions."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed for the continuation diff; only the officially declared probe, its existing test file and the task evidence manifest changed after reviewed 4f47."
+    }
+  ],
+  "residual_findings": [
+    {
+      "class": "RC6 / WP6.5 diagnostic evidence fidelity",
+      "finding": "Historical collapsed binding aliases could not prove lineage membership.",
+      "disposition": "Resolved by final v2 distinct-identity receipt in this same task; superseded intermediate receipt is not used."
+    },
+    {
+      "class": "RC6 / WP6.5 independent release witness",
+      "finding": "The separate existing acceptance/probes/trading-pulse-operator still directly compares top-level raw PnL/pnl_at before shared fact helpers; missing-scalar observation recovery in the browser caller does not make that separate probe recover absent scalars. This pre-existing source limitation was found by code inspection, not a new hosted failure.",
+      "disposition": "Resolved in source in this same task after official one-path artifact-contract addition. The existing operator probe uses shared independent ledger facts before its consistency and ranking checks. 17 focused regressions include observed retained-valuation shape and invalid/changed-source negatives. New exact-head Claude2 review, merge, unique Dev deployment and hosted proof remain pending."
+    }
+  ],
+  "delivery": {
+    "source_repaired": true,
+    "source_tests": "290 passed in 14.99s in provisioned checkout interpreter; 273 previous tests unchanged plus 17 operator-probe regressions.",
+    "new_observed_shape_regression": true,
+    "independent_review": "New exact-head handoff to assigned independent Claude2 on existing PR 8828 pending; historical 4f47 approval is not reused.",
+    "merged": false,
+    "deployed": false,
+    "hosted_accepted": false,
+    "business_writes_attempted": 0,
+    "runtime_writers_added": 0,
+    "runtime_budget": "Existing supplementary release QA cadence, at most 200 runtimes, one in-memory projection per runtime, bounded by the existing telemetry payload. No new recurring job/emitter/runtime writer. Existing per-run evidence cap: one sanitized summary and at most two masked screenshots, total <=5 MiB; temporary browser/caller data cleaned by existing finally/close; existing release retention, daily retained growth 0. One static task evidence.json; no accumulating task runtime storage. Operator probe retains existing cadence (one read-only stage check), <=200 runtimes, <=5 MiB/response, 30s/request, <=6 read attempts within 240s; adds <=200 in-memory fact projections per attempt, zero new requests/files/queues/caches/jobs. No recurring storage growth or cleanup obligation added; existing stdout receipt retention remains stage-owned."
+  },
+  "investigation_anchor": "1cb7205f3ca31e41078c49527ceafe440c6f1c95",
+  "repair_anchor": "beac68f08",
+  "offline_replay": {
+    "hosted_acceptance": false,
+    "historical_pair_only": true,
+    "helper_unchanged_sha256": "39d95904e253efb5410c1e06ef538882a4260aee61f1c91c35c6b6e7b46bcf09",
+    "inputs": "Original triad plus raw fallback amounts/times and final v2 identity; assert all 18 runtime/as_of/status/reason/period/method projections agree before replacing collapsed masks.",
+    "currency_limitation": "The field-selected raw extracts omit currency maps. Replay uses only the already captured independent witness currency TWD as an explicit separate input; no Pulse currency/PnL/scope/ranking value supplies expected facts. Tests separately verify unknown/mixed/conflicting raw currency stays unverified. This replay does not substitute for a new full-raw hosted capture.",
+    "independent_unrounded_pnl": 16455.28419624998,
+    "wire_precision_pnl": 16455.284196,
+    "period_start_at": "2026-11-10T07:01:46Z",
+    "period_end_at": "2026-12-03T23:36:20Z",
+    "return_on_capital": 0.16455284196,
+    "groups_before": 2,
+    "groups_after": 3,
+    "before_dom_failures": [
+      "row[2]:pnl_value_currency",
+      "unverified_comparable_subtotal"
+    ],
+    "before_wire_failures": [
+      "row[2]:ledger_values",
+      "row[2]:pnl_scope",
+      "unverified_comparable_subtotal",
+      "rankings_name_or_value",
+      "rankings_unverified_scope"
+    ],
+    "after_dom_failures": [],
+    "after_wire_failures": [],
+    "captured_locale": "zh-TW",
+    "all_three_new_browser_contexts_executed": false,
+    "first_full_precision_replay": {
+      "exit_code": 1,
+      "dom_failures": [],
+      "wire_failures": [
+        "row[2]:ledger_values",
+        "group[2]:wire_scope_sum",
+        "rankings_name_or_value"
+      ],
+      "resolution": "Preserve exact assertions and apply established six-decimal representation to independently recovered cash amounts."
+    }
+  },
+  "prior_source_review": {
+    "head": "4f47bf75687fe6f77abe87b893df963716c7a2b4",
+    "reviewer": "Claude2",
+    "scope": "Historical approval of the original five artifacts; not approval of this continuation head.",
+    "probe_contract_added_by": "Human/Ops",
+    "probe_contract_added_at": "2026-12-12T08:43:01Z",
+    "probe_anchor": "886d3f6e2"
+  }
+}

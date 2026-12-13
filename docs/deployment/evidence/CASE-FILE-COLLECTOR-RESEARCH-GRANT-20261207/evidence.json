@@ -1,0 +1,70 @@
+{
+  "task": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "class": "RC2 case-file: persona case-file Search reader cannot read collector_public_web research rows",
+  "decision": "Operator 2026-12-07 (~14:5xZ): grant all four source types to the persona-internal case-file Search read identity, dev only. External Agora participants stay blocked; staging/production out of scope; not a reclassification of collector_public_web as open and not a tenant grant change.",
+  "change": {
+    "issuer": "scripts/issue_dev_paper_principals.py: token() gains license_scopes and entitlements; PERSONA_SEARCH_SERVICE_TOKEN (SEARCH_SCOPED_VARIABLES only) carries license_scopes [internal, open, collector_public_web] and entitlements [news-research, social-research, macro-research, paper-research, collector-research]; healthy_files expects the same claims, so a file without them is reissued and a correct file is not.",
+    "consultation_delivery": "Meeting case files (services/consultation/meetings.py Owners.from_env) resolve the identity PERSONA_SEARCH_SERVICE_TOKEN (sub persona_cycle_controller, same principal as the daily cycle) through configured_service_token('PANTHEON_SEARCH_SERVICE_TOKEN'). Before: a deploy-written env value, no rotating file, so claims would reach it only on a redeploy. Now: CONSUMER_FILES['consultation-svc'] also holds PERSONA_SEARCH_SERVICE_TOKEN (existing dev-paper-consultation-tokens volume, already mounted read-only at /run/pantheon-principals) and docker-compose.yml consultation-svc sets PANTHEON_SEARCH_SERVICE_TOKEN_FILE and PERSONA_SEARCH_SERVICE_TOKEN_FILE to it; the file wins over the env value, which becomes a dead fallback. The issuer rewrites the file every refresh pass (REFRESH_SECONDS 1h, TTL 24h), read per request, so reissued claims arrive within one refresh with no restart. No new principal and no new signing secret.",
+    "untouched": [
+      "services/knowledge/case_file.py",
+      "services/search/*",
+      "problem register"
+    ]
+  },
+  "claims_names_and_values_only": {
+    "license_scopes": [
+      "internal",
+      "open",
+      "collector_public_web"
+    ],
+    "entitlements": [
+      "news-research",
+      "social-research",
+      "macro-research",
+      "paper-research",
+      "collector-research"
+    ],
+    "access_scopes": [
+      "operator",
+      "research",
+      "public"
+    ],
+    "roles": [
+      "researcher",
+      "persona_session"
+    ],
+    "sub": "persona_cycle_controller",
+    "scope": "pantheon:dev-owner-read"
+  },
+  "acceptance_mapping": {
+    "1": "scripts/test_issue_dev_paper_principals.py (exact claims); services/search/tests/test_case_file_collector_grant.py::test_issued_claims_are_exact_and_only_on_the_persona_search_principal (no other issued JWT has either claim); scripts/test_dev_paper_principal_renewal.py::test_search_reader_grant_claims_are_checked_by_healthy_files_and_reach_consultation (stripped file unhealthy then reissued).",
+    "2": "Same renewal test (persona and consultation-svc files carry identical claims) plus test_consultation_svc_search_token_is_the_rotating_file_not_the_env_value; services/knowledge/test_case_file.py::test_both_case_file_readers_present_the_granted_search_claims (stale env value overridden by the file).",
+    "3": "test_case_file_collector_grant.py with tokens minted by the real issuer and hosted row shapes (news news-research; social social-research and social with collector-research+social-research; macro; paper; all collector_public_web, tenant-dev): ranking returns all five, E2E row excluded (rejected test_origin 1), exact citation resolve of the news row eligible, social row needing both entitlements dropped when only one is granted, token without the claims gets none, legacy internal/open unchanged, external-only role 403 and external riding on researcher yields no rows.",
+    "4": "test_issuance_still_refuses_other_environments (staging, prod, other tenant raise); test_body_cannot_exceed_verified_token (403 'exceed verified token licenses' / 'entitlements').",
+    "5": "This file lists claim names and values only.",
+    "6": "No new job, table, queue or persistent writer. Rotating credential files stay one per consumer directory; each grows by about 150 bytes (the two claims); consultation-svc directory gains one file of the same principal (one more write per hourly pass). Refresh cadence unchanged. Search query volume unchanged: no caller or request change.",
+    "7": "acceptance/probes/case-file-research-evidence (owner header, executable). Reads GET /bff/meetings(+detail) and /bff/ooda/packets(+detail) only; never queries Search or convenes a meeting; exit 77 with reason no_natural_case_file_after_release or a missing variable. Needs ACCEPTANCE_CASE_FILE_AFTER (ISO instant of the dev deployment success serving this change), supplied by the acceptance owner. Tests in scripts/test_dev_acceptance_stage.py.",
+    "8": "Pending: hosted acceptance by the operator acceptance task after a dev release; no manual Search query or meeting."
+  },
+  "changed_existing_assertions": [
+    {
+      "file": "scripts/test_dev_acceptance_stage.py",
+      "change": "expected repo probe id list gains probe:case-file-research-evidence",
+      "why": "the new shipped probe is discovered by the stage; nothing weakened"
+    }
+  ],
+  "tests_run": {
+    "scripts/test_issue_dev_paper_principals.py + test_dev_paper_principal_renewal.py + services/search/tests/test_case_file_collector_grant.py": "141 passed",
+    "services/knowledge/test_case_file.py": "32 passed",
+    "scripts/test_dev_acceptance_stage.py": "81 passed"
+  },
+  "residual_findings": [
+    "2026-12-07 衡岳 daily-cycle case file reported its evidence group unavailable reason search_gateway:owner_timeout:8s while retrieval_query_log recorded that query at 859 ms with 0 rows. Not fixed here; needs an owner (client timeout vs gateway-side latency before the log row).",
+    "Owned elsewhere: 青禾 and 澄川 daily cycles on 2026-12-07 ended pool_cycle_failed TypeError (persona-loop owner).",
+    "Probe cannot prove retrieval_query_log rows > 0 (not exposed by a read-only product read); acceptance item 8 needs the operator's own log read."
+  ],
+  "rebase_note": "EVOLUTION-MEMORY-VERIFIED-INGRESS-20261204 also edits the issuer; this change touches token(), SEARCH_* constants, CONSUMER_FILES['consultation-svc'] and healthy_files only. Rebase on current dev before review.",
+  "no_vm_ssh_or_operator_keys": true
+}

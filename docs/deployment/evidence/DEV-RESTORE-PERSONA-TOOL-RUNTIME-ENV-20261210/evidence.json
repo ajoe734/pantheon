@@ -1,0 +1,19 @@
+{
+  "task_id": "DEV-RESTORE-PERSONA-TOOL-RUNTIME-ENV-20261210",
+  "root_cause": "nonprod-deploy run 48490847004 compensated via run_dev_artifact_driver restore; baseline compose recreated the openclaw adapter without the host-persistent non-JWT Persona Tool Broker and P2 MCP env, resetting broker/MCP flags and tokens (tool_broker_unavailable:broker_http_404 at the 2026-12-10 10:00Z cycles).",
+  "change": {
+    "scripts/issue_dev_paper_principals.py": "new mutually exclusive --output-runtime-env PATH mode; dev-only; read-only over existing 0600 secret files (no create/rotate, no JWT, no grants); broker group and P2 MCP group (all 3 files required) emitted independently via write_environment.",
+    "scripts/deploy_nonprod_vm.sh": "prepare_dev_restore_runtime_env invoked in run_dev_artifact_driver only for restore/restore-final on dev, before with_dev_bff_runtime_env; temp env file in fresh mktemp -d is sourced then removed immediately."
+  },
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_permanent_files": 0,
+    "notes": "Reads existing 0600 host secret files; the temporary env file (a few hundred bytes, one per restore) is removed immediately. Growth per day: 0. Cap/cleanup: rm in the same function."
+  },
+  "validation": {
+    "bash -n scripts/deploy_nonprod_vm.sh": "pass",
+    "pytest (4 files)": "see handoff; first run 480 passed, 1 failed (comment text matched assertion), fixed and rerun",
+    "residual_findings": []
+  }
+}

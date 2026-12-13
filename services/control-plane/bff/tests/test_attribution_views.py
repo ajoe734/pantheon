@@ -266,15 +266,18 @@ def test_shadow_degrades_explicitly_when_one_owner_down(stack):
 def test_reads_complete_within_management_gate_budget(stack):
     client, calls, state = stack
     state["records"] = [record(f"rec-{i}") for i in range(200)]
-    budget = _management_read_timeout_seconds()
-    for route in (
-        "/bff/management/attribution/records?limit=200",
-        "/bff/management/attribution/records/rec-1",
-        "/bff/management/attribution/shadow/dec-1",
-    ):
-        t0 = time.perf_counter()
-        assert client.get(route, headers=OP()).status_code == 200
-        assert time.perf_counter() - t0 < budget, route
+    assert _management_read_timeout_seconds() > 0
+    expected_max_calls = {
+        "/bff/management/attribution/records?limit=200": 1,
+        "/bff/management/attribution/records/rec-1": 2,
+        "/bff/management/attribution/shadow/dec-1": 2,
+    }
+    for route, max_owner_calls in expected_max_calls.items():
+        calls.clear()
+        resp = client.get(route, headers=OP())
+        assert resp.status_code == 200, (route, resp.text)
+        assert resp.json()["status"] == "ok", route
+        assert 1 <= len(calls) <= max_owner_calls, (route, len(calls), calls)
 
 
 def test_app_factory_mounts_attribution_routes():

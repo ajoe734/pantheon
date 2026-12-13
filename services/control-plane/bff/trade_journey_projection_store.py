@@ -242,7 +242,7 @@ class TradeJourneyProjectionStore:
         terminal = ', '.join("'" + status + "'" for status in sorted(TERMINAL_STATUSES))
         return f"(status NOT IN ({terminal}) AND {reference} < statement_timestamp() - interval '900 seconds')"
 
-    def _journey_where(self, *, tenant_id: str, environment: str, filters: Mapping[str, Any]) -> tuple[list[str], list[Any]]:
+    def _journey_where(self, *, tenant_id: str, environment: str, filters: Mapping[str, Any], probe_exclusion_sink: Optional[list[Any]] = None) -> tuple[list[str], list[Any]]:
         clauses = ["tenant_id=%s", "environment=%s"]
         params: list[Any] = [tenant_id, environment]
         for key in ("status",):
@@ -261,6 +261,8 @@ class TradeJourneyProjectionStore:
             params.append(str(filters["reconciliation_state"]))
         if filters.get("exclude_persona_ids"):
             persona_ref = "COALESCE(current_identity_summary -> 'identifiers', current_identity_summary) -> 'persona_id'"
+            if probe_exclusion_sink is not None:
+                probe_exclusion_sink.append((len(clauses), len(params), [str(item) for item in filters["exclude_persona_ids"]]))
             clauses.append(f"NOT COALESCE({persona_ref} ?| %s::text[], false)")
             params.append([str(item) for item in filters["exclude_persona_ids"]])
         attention = filters.get("attention")
@@ -401,6 +403,36 @@ class TradeJourneyProjectionStore:
                         params.extend([tenant_id, environment, pat, tenant_id, environment, pat])
         return clauses, params
 
+    def _journey_total_query(self, base_clauses: Sequence[str], base_params: Sequence[Any], probe_sink: Sequence[Any]) -> tuple[str, list[Any]]:
+        """Exact page total. The probe persona exclusion has no index, so it is counted
+        as (rows matching the other filters) - (those rows whose identity summary
+        contains a probe persona id), the latter served by idx_journeys_summary_gin.
+        """
+        journeys = f"{self.schema}.journeys"
+        if not probe_sink:
+            return f"SELECT COUNT(*) AS total FROM {journeys} WHERE {' AND '.join(base_clauses)}", list(base_params)
+        clause_index, param_index, ids = probe_sink[0]
+        clauses = [c for i, c in enumerate(base_clauses) if i != clause_index]
+        params = [p for i, p in enumerate(base_params) if i != param_index]
+        if not ids:
+            return f"SELECT COUNT(*) AS total FROM {journeys} WHERE {' AND '.join(clauses)}", params
+        summary_ref = "(COALESCE(current_identity_summary -> 'identifiers', current_identity_summary))"
+        match = " OR ".join(f"{summary_ref} @> %s::jsonb OR {summary_ref} @> %s::jsonb" for _ in ids)
+        match_params: list[Any] = []
+        for item in ids:
+            match_params.extend((json.dumps({"persona_id": [item]}), json.dumps({"persona_id": item})))
+        where = ' AND '.join(clauses)
+        # The single ?| test is the exact exclusion predicate and is cheap, so non-probe rows
+        # short-circuit under a status filter; the containment OR is kept so the default view
+        # can still use idx_journeys_summary_gin.
+        persona_ref = f"({summary_ref} -> 'persona_id')"
+        cheap = f"COALESCE({persona_ref} ?| %s::text[], false)"
+        sql = (
+            f"SELECT (SELECT COUNT(*) FROM {journeys} WHERE {where}) - "
+            f"(SELECT COUNT(*) FROM {journeys} WHERE {where} AND {cheap} AND ({match})) AS total"
+        )
+        return sql, [*params, *params, [str(item) for item in ids], *match_params]
+
     def _journey_page_query(self, clauses: Sequence[str], params: Sequence[Any], *, sort: str, page_size: int) -> tuple[str, list[Any]]:
         """Build the actual bounded list read, also used by capacity EXPLAIN."""
         field, direction, _ = _SORTS[sort]
@@ -418,7 +450,8 @@ class TradeJourneyProjectionStore:
         # and ``stalled=false`` are filters, not equivalent to an omitted filter.
         active_filters = {key: value for key, value in dict(filters or {}).items() if value is not None and value != ""}
         scope = self._cursor_scope(tenant_id=tenant_id, environment=environment, sort=sort, filters=active_filters, kind="journeys")
-        base_clauses, base_params = self._journey_where(tenant_id=tenant_id, environment=environment, filters=active_filters)
+        probe_sink: list[Any] = []
+        base_clauses, base_params = self._journey_where(tenant_id=tenant_id, environment=environment, filters=active_filters, probe_exclusion_sink=probe_sink)
         clauses, params = list(base_clauses), list(base_params)
         field, direction, comparator = _SORTS[sort]
         if page_token:
@@ -430,7 +463,8 @@ class TradeJourneyProjectionStore:
             params.extend((values[0], values[1]))
         sql, query_params = self._journey_page_query(clauses, params, sort=sort, page_size=page_size)
         rows = self._rows(sql, query_params)
-        count_row = self._one(f"SELECT COUNT(*) AS total FROM {self.schema}.journeys WHERE {' AND '.join(base_clauses)}", base_params)
+        total_sql, total_params = self._journey_total_query(base_clauses, base_params, probe_sink)
+        count_row = self._one(total_sql, total_params)
         total = int((count_row or {}).get("total") or 0)
         page_rows, has_more = rows[: int(page_size)], len(rows) > int(page_size)
         stages_by_journey = self._latest_stages_for_page(tenant_id=tenant_id, environment=environment, journey_ids=[str(row.get("journey_id") or "") for row in page_rows])

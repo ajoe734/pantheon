@@ -1,0 +1,14 @@
+{
+  "task": "OPENCLAW-ANTHROPIC-TWO-KEYS-OPUS55-CHAIN-20261209",
+  "status": "implemented_pending_deploy_and_hosted_probe",
+  "default_chain": [
+    "anthropic-api/claude-opus-5-5",
+    "anthropic-api-2/claude-opus-5-5",
+    "openai-api/gpt-6.2-sol",
+    "openai-api-2/gpt-6.2-sol",
+    "openai/gpt-5.6-sol"
+  ],
+  "local_tests": "services/persona/test_runtime_profile.py + scripts/test_openclaw_shared_model_pool_contract.py pass; scripts/test_deploy_nonprod_env_parity.py: 3 failures identical on unmodified HEAD (DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN unbound; bridge_line compressed-assignment) are pre-existing",
+  "scope_notes": "scripts/openclaw_isolated_model_bootstrap.py, scripts/run_isolated_l12_runtime_e2e.py and their tests do not exist in this tree; not changed.",
+  "hosted_probe": "pending: post-deploy read-only openclaw config validate + Opus 5.5 failover to be recorded"
+}

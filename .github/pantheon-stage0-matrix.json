@@ -70,10 +70,11 @@
       ],
       "verify": {
         "setup": [
-          "python3 -m pip install -r services/control-plane/persona/requirements.txt"
+          "python3 -m pip install -r dependencies/locks/services-control-plane-persona.txt -r dependencies/locks/root-tests.txt",
+          "python3 -m pip install --require-hashes -r dependencies/locks/services-research-vectorbt.txt"
         ],
         "commands": [
-          "python3 -m unittest discover -s services/control-plane/persona -p 'test_*.py'",
+          "python3 -m pytest -q services/control-plane/persona",
           "python3 services/control-plane/persona/smoke_test_persona_registry.py"
         ]
       },
@@ -105,22 +106,17 @@
       ],
       "verify": {
         "setup": [
-          "python3 -m pip install -r services/control-plane/bff/requirements.txt"
+          "python3 -m pip install -r dependencies/locks/services-control-plane-bff.txt -r dependencies/locks/root-tests.txt"
         ],
         "commands": [
-          "python3 -m py_compile services/control-plane/bff/main.py services/control-plane/bff/read_store.py services/frontend/sse_reconciler.py services/frontend/adapter.py",
+          "python3 -m py_compile services/control-plane/bff/main.py services/frontend/sse_reconciler.py services/frontend/adapter.py",
           "python3 -m py_compile scripts/audit_management_list_contract.py services/control-plane/bff/test_management_list_contract_guardrail.py",
           "python3 scripts/audit_management_list_contract.py --baseline docs/architecture/management-list-contract-baseline.json --fail-on-new --format summary",
           "python3 -m pytest scripts/test_audit_management_list_contract.py services/control-plane/bff/test_management_list_contract_guardrail.py -q",
           "python3 -m pytest services/control-plane/bff/tests/test_auth_jwks_strict.py -q",
-          "python3 services/control-plane/bff/test_command_executor.py",
-          "python3 services/control-plane/bff/test_read_store_deployment.py",
-          "python3 services/control-plane/bff/test_read_store_incident.py",
-          "python3 services/control-plane/bff/test_persona_management.py",
-          "python3 services/control-plane/bff/test_w3_surfaces.py",
-          "python3 services/control-plane/bff/test_w4_remaining_catalog.py",
+          "python3 -m pytest services/control-plane/bff/test_command_executor.py services/control-plane/bff/test_read_store_deployment.py services/control-plane/bff/test_read_store_incident.py services/control-plane/bff/test_persona_management.py services/control-plane/bff/test_w3_surfaces.py services/control-plane/bff/test_w4_remaining_catalog.py -q",
           "python3 -m services.control_plane.bff.smoke_test",
-          "python3 services/control-plane/bff/smoke_test_incident.py"
+          "python3 -m services.control_plane.bff.smoke_test_incident"
         ]
       }
     },
@@ -173,15 +169,10 @@
       ],
       "verify": {
         "setup": [
-          "python3 -m pip install pytest"
+          "python3 -m pip install -r dependencies/locks/root-tests.txt -r dependencies/locks/services-governance.txt"
         ],
         "commands": [
-          "python3 -m pytest services/control-plane/governance/test_capital_pool.py services/control-plane/governance/test_persona_capital_binding.py -q",
-          "python3 -m unittest discover -s services/control-plane/governance -p 'test_approval_decision.py'",
-          "python3 -m unittest discover -s services/control-plane/governance -p 'test_deployment_plan.py'",
-          "python3 -m unittest discover -s services/control-plane/governance -p 'test_deployment_saga.py'",
-          "python3 -m unittest discover -s services/control-plane/governance -p 'test_evolution_decision.py'",
-          "python3 -m unittest discover -s services/control-plane/governance -p 'test_evolution_controller.py'",
+          "python3 -m pytest services/control-plane/governance/test_capital_pool.py services/control-plane/governance/test_persona_capital_binding.py services/control-plane/governance/test_approval_decision.py services/control-plane/governance/test_deployment_plan.py services/control-plane/governance/test_deployment_saga.py services/control-plane/governance/test_evolution_decision.py services/control-plane/governance/test_evolution_controller.py -q",
           "python3 services/control-plane/governance/smoke_test_approval_decision.py",
           "python3 services/control-plane/governance/smoke_test_capital_pool.py",
           "python3 services/control-plane/governance/smoke_test_deployment_plan.py",
@@ -273,10 +264,10 @@
       ],
       "verify": {
         "setup": [
-          "python3 -m pip install jsonschema"
+          "python3 -m pip install -r dependencies/locks/root-tests.txt -r dependencies/locks/services-openclaw-gateway-adapter.txt"
         ],
         "commands": [
-          "python3 -m unittest discover -s services/control-plane/cron -p 'test_*.py'",
+          "python3 -m pytest -q services/control-plane/cron/test_cron.py services/control-plane/cron/test_exact_run_wait.py services/control-plane/cron/test_persona_cron_registrar.py services/control-plane/cron/test_service.py",
           "python3 services/control-plane/cron/smoke_test.py"
         ]
       }
@@ -402,7 +393,7 @@
         "services/research/requirements.txt"
       ],
       "build": {
-        "context": "services/research",
+        "context": ".",
         "dockerfile": "services/research/Dockerfile",
         "tag": "pantheon-stage0/research-base"
       }

@@ -29,7 +29,7 @@ Environment variables consumed by the reconciler:
   PANTHEON_SOURCE_INGEST_URL        market-mark source forwarded to each worker
   PANTHEON_PERFORMANCE_MARK_MAX_AGE_SECONDS
                                      maximum accepted market-mark age (default 172800)
-  PANTHEON_PERFORMANCE_STATE_ROOT   persistent per-binding ledger directory
+  PANTHEON_PERFORMANCE_STATE_ROOT   persistent paper account ledger directory
   SIGNAL_STORE_URL                  forwarded to each worker
   WORKER_SCRIPT_PATH                override path to paper_runtime.py
   HOST / PORT                       reconciler HTTP interface (default 0.0.0.0/8011)
@@ -70,7 +70,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import fcntl
 
-from services.execution.lean_runtime.paper_runtime import _extract_verified_bridge
+from services.execution.lean_runtime.paper_runtime import (
+    _extract_verified_bridge, paper_account_identity, paper_account_state_filename,
+)
 from services.foundation.reliable_delivery import atomic_write_text, sweep_stale_temp_siblings
 from services.runtime_auth import RuntimeManagerAuthConfig, resolve_runtime_manager_auth
 
@@ -1349,7 +1351,25 @@ class PaperFleetReconciler:
             # are intentionally kept so MemberVirtualBooks can lazily carry in
             # recorded marks after a binding replacement; new books live under
             # member-books/ so no new per-binding book file is written.
-            targets = [state, outbox]
+            # A retired publication is not a retired account. In particular,
+            # protect the legacy ledger until the account file proves it has
+            # adopted this binding. A live successor may not have started yet.
+            # The shared account file is never a per-binding cleanup target.
+            adopted = False
+            try:
+                account_state = root / paper_account_state_filename(binding)
+                account = json.loads(account_state.read_text(encoding="utf-8"))
+                adopted = (
+                    isinstance(account, dict)
+                    and account.get("schema_version") == "paper_performance_ledger.v1"
+                    and account.get("paper_account") == paper_account_identity(binding)
+                    and binding_id in account.get("binding_lineage", [])
+                )
+            except (OSError, ValueError, TypeError):
+                pass
+            targets = [outbox]
+            if adopted:
+                targets.append(state)
             for target in targets:
                 sweep_stale_temp_siblings(target)
                 for extra in (
@@ -1458,7 +1478,13 @@ class PaperFleetReconciler:
         if binding_id:
             env["PANTHEON_SIGNAL_QUEUE_KEY"] = f"pantheon:signals:pending:{binding_id}"
             env["PANTHEON_PERFORMANCE_STATE_PATH"] = str(
-                self._performance_state_root / _binding_state_filename(binding_id)
+                self._performance_state_root / paper_account_state_filename(binding)
+            )
+            env["PANTHEON_PAPER_ACCOUNT_LEDGER"] = "1"
+            # Publication delivery remains binding-scoped; a successor must not
+            # consume another worker's outbox or race its atomic replacement.
+            env["PANTHEON_LIFECYCLE_OUTBOX_PATH"] = str(
+                self._performance_state_root / (f"{_binding_state_filename(binding_id)}.lifecycle-outbox.json")
             )
         for k in ("PANTHEON_ENGINE_BRIDGE_REMOTE", "PANTHEON_ENGINE_BRIDGE_REPO", "PANTHEON_ENGINE_BRIDGE_SOURCE_PATH", "PANTHEON_ENGINE_BRIDGE_PATH", "PANTHEON_ENGINE_BRIDGE_COMMIT", "PANTHEON_RUNTIME_ADAPTER_VERSION", "PANTHEON_CONTEXT_SOURCE"):
             env.pop(k, None)

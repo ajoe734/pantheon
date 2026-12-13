@@ -56,7 +56,7 @@ def test_deploy_script_keeps_dev_isolated_and_staging_layout_stable() -> None:
         in script
     )
     assert 'root="${HOME}/pantheon-ci-deploy/managed-deploy-worktrees"' in script
-    assert 'root="${HOME}/pantheon-ci-deploy"' in script
+    assert 'root="${HOME}/pantheon-ci-deploy"' not in script  # staging layout deleted
     assert '[[ "${PANTHEON_DEPLOY_ENV}" == "dev" ]]' in script
     assert "BEGIN_DEV_DEPLOY_PATH_ISOLATION_PY" in script
     assert "PANTHEON_DEV_SUPERVISOR_COMMAND_ROOT" not in script

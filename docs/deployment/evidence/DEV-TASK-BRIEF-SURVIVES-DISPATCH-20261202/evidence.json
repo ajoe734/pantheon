@@ -1,0 +1,125 @@
+{
+  "task_id": "DEV-TASK-BRIEF-SURVIVES-DISPATCH-20261202",
+  "title": "Keep the brief a task is created with in its own field and send it with every dispatch",
+  "owner": "Antigravity2",
+  "reviewer": "Codex2",
+  "change_class": "development_tooling",
+  "delivery_state": "ready_for_review",
+  "hosted_acceptance_note": "Functional evidence only; hosted dev acceptance (creating a post-deploy task, verifying brief survives dispatch + note via show and second dispatch payload, and applying recover-briefs --apply to open tasks) is owned by the later operator acceptance step. Until then this chain is reported as merged.",
+  "summary": "Preserve each task's creation TASK_NEXT text in a dedicated immutable `brief` field (16 KB UTF-8 cap) untouched by lifecycle transitions, add explicit coordinator `set-brief` (audited `brief_replaced` event) and `recover-briefs [--apply]` (dry-run by default; TaskStore-only writes on apply), and emit `brief` alongside `next` in supervisor worker briefs and dispatch payloads for owner, re-dispatch, reviewer, and finalize dispatches.",
+  "scoped_artifacts": [
+    "scripts/ai_status.py",
+    ".orchestrator/supervisor.py",
+    "scripts/test_ai_status.py",
+    ".orchestrator/test_supervisor.py",
+    "docs/deployment/evidence/DEV-TASK-BRIEF-SURVIVES-DISPATCH-20261202/evidence.json"
+  ],
+  "runtime_budget": {
+    "surface": "existing canonical task state (`ai-status.json` / TaskStore V2 journal) and per-task archive snapshots (`ai-task-archive/tasks/<task-id>.json`)",
+    "new_files_queues_or_jobs": "none",
+    "cadence": "written once at task creation (`assign`), optionally replaced only by explicit coordinator `set-brief`, or backfilled once by `recover-briefs --apply`",
+    "per_task_cap_bytes": 16384,
+    "per_task_cap_label": "16 KB UTF-8 enforced on assign, set-brief, and recover-briefs",
+    "hosted_scale_observed": {
+      "open_tasks": 83,
+      "recoverable_with_real_brief": 60,
+      "placeholder_rows_without_brief": 23,
+      "max_observed_brief_bytes": 7544,
+      "estimated_active_board_addition_bytes": "< 160 KB total across all 60 recoverable open tasks"
+    },
+    "growth_per_day": "bounded by new tasks/day * <= 16 KB (at ~20-40 tasks/day, <= 640 KB/day before archival)",
+    "cleanup": "leaves active task state when the task transitions to terminal (`done`/`superseded`) and is archived into its existing per-task snapshot under `ai-task-archive/tasks/<task-id>.json`"
+  },
+  "acceptance_coverage": {
+    "1_assign_and_lifecycle_preservation": "command_assign stores TASK_NEXT in `task['brief']` on creation (omitting placeholder 'Assignment created' when TASK_NEXT is empty), refuses `TASK_METADATA_JSON` brief injection so metadata merge cannot overwrite or bypass validation, and start, progress, note, milestone, handoff, blocker, reopen, reassignment, approve, and done never overwrite `brief` while `next` retains its existing meaning.",
+    "2_explicit_replace_and_16kb_cap": "Coordinator-only `set-brief <task-id> <brief> [reason]` replaces `brief` without modifying `next`, records a `brief_replaced` activity event (hashes + byte counts) plus TaskStore commit, and `validate_task_brief` refuses texts > 16384 UTF-8 bytes on both `assign` and `set-brief` with a clear error; `assign` refuses `TASK_METADATA_JSON.brief` injection and refuses reassignment with `TASK_BRIEF`.",
+    "3_worker_brief_and_dispatch_payload": "`supervisor._generated_worker_task_brief` includes `## Brief` next to `## Task` (`- Next:`), `supervisor.materialize_worker_context_files` carries current canonical `brief` next to `next` across all Pantheon context paths (generated briefs, untracked status-root static briefs via enriched ignored runtime copies, and git-tracked reviewed briefs via read-only preservation plus an ignored companion runtime context file), `supervisor.bind_external_worker_context` inlines canonical `brief` next to `next` even when a static status-root brief exists without dirtying external repos, and `supervisor.build_dispatch_event` includes `task['brief']` next to `task['next']` on every owner, re-dispatch, reviewer, and finalize dispatch.",
+    "4_show_and_archive": "`show` prints `brief` for active tasks (`task.brief`) and archived tasks (`snapshot.task.brief`); archive snapshots deep-copy the full task row and retain `brief`.",
+    "5_recovery_command_and_copy_dry_run": "`recover-briefs` defaults to dry-run (read-only shared lock, zero writes) and streams the V2 TaskStore event log to locate each open task's first recorded row, accepting it only when `status=='todo'`, `generation in (None, 1)`, non-placeholder/non-lifecycle `next`, and <= 16 KB; `--apply` requires explicit local Human/Ops + authoritative TaskStore mode and commits only through `authoritative_task_state_transaction` / `sync_all`.",
+    "6_runtime_budget": "Documented in `runtime_budget` above.",
+    "7_tests_and_red_on_base": "Covered by `scripts/test_ai_status.py::TaskBriefLifecycleAndRecoveryTests` (5 tests incl. TASK_METADATA_JSON brief-injection regression) and `.orchestrator/test_supervisor.py::TaskBriefDispatchPersistenceTests` (4 tests incl. tracked brief, untracked status-root static brief, and external-repo static brief materialization across owner/redispatch/set-brief/reviewer/finalize); red-on-base proof recorded below against unmodified base `61046bd01`.",
+    "8_hosted_acceptance": "Deferred to the development-host operator acceptance step after merge; chain reported as merged until then.",
+    "9_no_weakened_tests": "Zero existing tests were weakened, modified, or deleted."
+  },
+  "review_rework_generation_2": {
+    "reopened_from_head": "7db3b703cc4259fbb0052f65a5eb89a4bca0add0",
+    "finding_1_p1_materialization": "Fixed `materialize_worker_context_files` (tracked brief emits ignored companion runtime context without mutating tracked files; untracked status-root static brief enriches ignored runtime copy without mutating source) and `bind_external_worker_context` (inlines canonical brief even when static status-root brief exists); added 3 materialization/dispatch regression tests covering owner, start+note redispatch, explicit set-brief, reviewer, and finalize.",
+    "finding_2_p2_metadata_brief": "Rejected `brief` key in `TASK_METADATA_JSON` in `command_assign` and placed `task['brief'] = initial_brief` after `task.update(metadata)` as defense-in-depth; added regression test covering oversized, overriding, and non-string metadata `brief` injection."
+  },
+  "red_on_base_proof": {
+    "base_commit": "61046bd01",
+    "test_1_dispatch_and_lifecycle": {
+      "commands": [
+        ".venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py -k TaskBriefDispatchPersistenceTests",
+        ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py -k test_assign_stores_brief_and_lifecycle_transitions_preserve_it"
+      ],
+      "exit_codes": [1, 1],
+      "failures": [
+        "AssertionError: None != 'Operator decision 2026-12-02: keep this ...'",
+        "KeyError: 'brief'"
+      ]
+    },
+    "test_3_size_cap": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py -k test_brief_size_cap_16kb_refuses_oversized_text",
+      "exit_code": 1,
+      "failure": "AssertionError: SystemExit not raised (assign accepted > 16 KB TASK_NEXT without error)"
+    }
+  },
+  "recovery_dry_run_on_copy": {
+    "source": "Isolated temporary copy of coordination-root/ai-status.json + task-state-events-v2.jsonl + head.json (live state untouched; temp copy deleted after run)",
+    "command": "ai_status.main(['ai_status.py', 'recover-briefs']) on authoritative copy",
+    "exit_code": 0,
+    "mode": "dry_run",
+    "committed": false,
+    "copy_unchanged": true,
+    "copy_event_log_bytes": 3125063157,
+    "scan_seconds": 5.7,
+    "open_task_count": 83,
+    "recoverable_count": 60,
+    "recoverable_next_changed_count": 59,
+    "recoverable_next_unchanged_count": 1,
+    "applied_count": 0,
+    "skipped_count": 23,
+    "skipped_by_reason": {
+      "default_placeholder": 23
+    },
+    "max_recoverable_brief_bytes": 7544,
+    "notable_recovered_instances": [
+      {
+        "task_id": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201",
+        "creation_sequence": 91618,
+        "creation_committed_at": "2026-12-01T08:03:14Z",
+        "brief_bytes": 4467,
+        "brief_sha256": "9b1707382da93fc665b779cc28e663ae9cb6f4ab9e701ab6060184e4df4df3aa",
+        "next_changed": true
+      },
+      {
+        "task_id": "DEV-TASK-BRIEF-SURVIVES-DISPATCH-20261202",
+        "creation_sequence": 95179,
+        "creation_committed_at": "2026-12-02T22:55:58Z",
+        "brief_bytes": 2299,
+        "brief_sha256": "c77a2b6680cbaaa3a9ac3c2040b5875b26d197daffb3891ebaea54cd2bf52722",
+        "next_changed": true
+      }
+    ]
+  },
+  "verification": {
+    "test_supervisor": {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py",
+      "exit_code": 0,
+      "result": "447 passed, 168 subtests passed in 83.81s"
+    },
+    "test_ai_status": {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py",
+      "exit_code": 0,
+      "result": "554 passed, 416 subtests passed in 60.04s"
+    },
+    "test_rewrite_watch_and_boundary": {
+      "command": "PYTHONPATH=.orchestrator timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_task_state_store.py .orchestrator/rewrite/test_task_contract.py .orchestrator/test_watch_events.py .orchestrator/test_supervisor_import_boundary.py",
+      "exit_code": 0,
+      "result": "78 passed in 8.76s"
+    }
+  },
+  "existing_tests_modified": [],
+  "residual_findings": []
+}

@@ -296,9 +296,24 @@ _TASK_STATE_TRANSACTION_LOCAL = local()
 _STATUS_COMMAND_LEASE_LOCAL = local()
 _EXTERNAL_MUTATION_PREFLIGHT_LOCAL = local()
 LOCAL_HUMAN_OPS_ENV = "PANTHEON_LOCAL_HUMAN_OPS"
+TASK_BRIEF_MAX_BYTES = 16 * 1024
+DEFAULT_ASSIGNMENT_NEXT = "Assignment created"
+NON_CREATION_NEXT_EXACT = frozenset(
+    {
+        DEFAULT_ASSIGNMENT_NEXT,
+        "Ownership updated",
+    }
+)
+NON_CREATION_NEXT_PREFIXES = (
+    "Supervisor auto-started ",
+    "Supervisor resumed ",
+    "Supervisor re-dispatched ",
+)
 LOCAL_HUMAN_OPS_ACTIONS = frozenset(
     {
         "assign",
+        "set-brief",
+        "recover-briefs",
         "milestone",
         "dependency-track",
         "dependency-contract",
@@ -667,6 +682,7 @@ def status_command_metadata() -> dict[str, Any] | None:
 
 TASK_ID_COMMAND_ARG_INDEX: dict[str, int] = {
     "assign": 0,
+    "set-brief": 0,
     "milestone": 0,
     "dependency-track": 0,
     "execution-resource": 0,
@@ -3239,6 +3255,14 @@ def _validate_delivery_workspace_repository(
         )
 
 
+def _live_supervisor_config_path() -> Path:
+    raw = str(os.environ.get("PANTHEON_LIVE_SUPERVISOR_CONFIG") or "").strip()
+    if raw:
+        return Path(raw)
+    deploy = Path(os.environ.get("PANTHEON_DEPLOY_ROOT") or Path.home() / "pantheon-ci-deploy")
+    return deploy.expanduser() / "runtime" / "live-supervisor-mainroot-config.json"
+
+
 def _done_delivery_repository_root(
     config: dict[str, Any],
     task: dict[str, Any],
@@ -3280,17 +3304,7 @@ def _done_delivery_repository_root(
             raise SystemExit(f"Cannot {action} task: {exc}.") from exc
     else:
         if action == "handoff":
-            raw = str(os.environ.get("PANTHEON_LIVE_SUPERVISOR_CONFIG") or "").strip()
-            live_path = (
-                Path(raw)
-                if raw
-                else Path(
-                    os.environ.get("PANTHEON_DEPLOY_ROOT")
-                    or Path.home() / "pantheon-ci-deploy"
-                ).expanduser()
-                / "runtime"
-                / "live-supervisor-mainroot-config.json"
-            )
+            live_path = _live_supervisor_config_path()
             try:
                 live_config = json.loads(live_path.read_text(encoding="utf-8"))
                 if not isinstance(live_config, dict):
@@ -4648,6 +4662,25 @@ def validate_reassignment_runtime_admission(task_id: str) -> None:
                 reject(f"unsettled {key}")
 
 
+def validate_task_brief(value: Any, *, allow_empty: bool = False) -> str:
+    """Validate task brief text and enforce the 16 KB UTF-8 size budget."""
+
+    if not isinstance(value, str):
+        raise SystemExit("Task brief must be a string")
+    text = value.strip()
+    if not text:
+        if allow_empty:
+            return ""
+        raise SystemExit("Task brief cannot be empty")
+    byte_len = len(text.encode("utf-8"))
+    if byte_len > TASK_BRIEF_MAX_BYTES:
+        raise SystemExit(
+            f"Task brief exceeds {TASK_BRIEF_MAX_BYTES} bytes "
+            f"(16 KB cap; got {byte_len} bytes)"
+        )
+    return text
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
     if len(args) < 3:
         raise SystemExit("Usage: assign <task-id> <owner> <reviewer> [title]")
@@ -4655,6 +4688,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
     title = args[3] if len(args) > 3 else os.environ.get("TASK_TITLE")
     summary_zh = os.environ.get("TASK_SUMMARY_ZH")
     assignment_next = os.environ.get("TASK_NEXT", "").strip()
+    assignment_brief_env = os.environ.get("TASK_BRIEF", "").strip()
     metadata = task_metadata_from_env()
     if "dev_bridge" in metadata and not bool(
         getattr(_DEV_BRIDGE_MATERIALIZATION_LOCAL, "active", False)
@@ -4662,6 +4696,11 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
         raise SystemExit(
             "Bridge provenance can only be created by "
             f"{DEV_BRIDGE_BATCH_MATERIALIZE_COMMAND}."
+        )
+    if "brief" in metadata:
+        raise SystemExit(
+            "Task brief cannot be set via TASK_METADATA_JSON; "
+            "use TASK_NEXT (or TASK_BRIEF) on creation or the explicit set-brief command."
         )
     ensure_agent(owner)
     ensure_agent(reviewer)
@@ -4832,6 +4871,10 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             raise SystemExit(
                 f"Task {task_id} is terminal. Create a new follow-up task instead of reusing the terminal task id."
             )
+        raw_initial_brief = assignment_brief_env or assignment_next
+        initial_brief = (
+            validate_task_brief(raw_initial_brief) if raw_initial_brief else ""
+        )
         task = {
             "id": task_id,
             "generation": 1,
@@ -4846,15 +4889,22 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             "execution_resources": execution_resources,
             "artifacts": artifacts,
             "acceptance": acceptance,
-            "next": assignment_next or "Assignment created",
+            "next": assignment_next or DEFAULT_ASSIGNMENT_NEXT,
             "last_update": timestamp,
         }
         if target_repo:
             task["target_repo"] = str(target_repo).strip()
         task.update(metadata)
+        if initial_brief:
+            task["brief"] = initial_brief
         review_exception = _coordinator_review_independence_exception(owner, reviewer, task)
         state["tasks"].append(task)
     else:
+        if assignment_brief_env and assignment_brief_env != task.get("brief"):
+            raise SystemExit(
+                f"Task {task_id} brief cannot be replaced via assign; "
+                "use the explicit set-brief command."
+            )
         if bridge is not None:
             existing_bridge = task.get("dev_bridge")
             if not isinstance(existing_bridge, dict):
@@ -4887,6 +4937,9 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             raise SystemExit(
                 f"Cannot reassign task {task_id}: task is already terminal/archived"
             )
+        conflict = reviewer_authored_head_message(task, reviewer)
+        if conflict:
+            raise SystemExit(f"Cannot reassign task {task_id}: {conflict}")
         if task_has_active_worker_recovery(task):
             raise SystemExit(
                 f"Task {task_id} has active supervisor worker recovery; wait for "
@@ -4928,6 +4981,10 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
         validate_reassignment_runtime_admission(task_id)
         review_exception = _coordinator_review_independence_exception(owner, reviewer, task)
         old_generation = task_assignment_generation(task)
+        if reviewer_authored_head_hold(task):
+            if reviewer == old_reviewer:
+                raise SystemExit(f"Cannot reassign task {task_id}: {task['next']}")
+            task.pop("waiting_for")
         task["owner"] = assignment.new_owner
         task["reviewer"] = assignment.new_reviewer
         task["generation"] = old_generation + 1
@@ -5045,7 +5102,10 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     timestamp = iso_now()
     task["last_update"] = timestamp
-    task["next"] = message
+    # A note remains auditable without erasing the operator's assignment
+    # instructions or the identity of the hold that assign must release.
+    if not reviewer_authored_head_hold(task):
+        task["next"] = message
     append_log(
         {
             "ts": timestamp,
@@ -5056,6 +5116,469 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
             **local_human_ops_audit_fields(),
         }
     )
+
+
+def command_set_brief(state: dict[str, Any], args: list[str]) -> None:
+    """Explicitly replace a task's immutable creation brief under coordinator authority."""
+
+    if len(args) >= 2:
+        task_id = args[0]
+        raw_brief = args[1]
+        reason = args[2].strip() if len(args) > 2 else os.environ.get("TASK_BRIEF_REASON", "").strip()
+    elif len(args) == 1 and os.environ.get("TASK_BRIEF") is not None:
+        task_id = args[0]
+        raw_brief = os.environ.get("TASK_BRIEF", "")
+        reason = os.environ.get("TASK_BRIEF_REASON", "").strip()
+    else:
+        raise SystemExit("Usage: set-brief <task-id> <brief> [reason]")
+
+    if current_actor() != "Human/Ops":
+        raise SystemExit("Only Human/Ops can replace a task brief")
+
+    task = get_task(state, task_id)
+    if task is None:
+        raise SystemExit(f"Unknown task: {task_id}")
+    if (
+        is_terminal_task(task)
+        or has_terminal_fact(state, task_id)
+        or load_archived_snapshot(task_id) is not None
+    ):
+        raise SystemExit(
+            f"Cannot replace brief for task {task_id}: task is already terminal/archived"
+        )
+
+    new_brief = validate_task_brief(raw_brief)
+    previous_brief = task.get("brief")
+    timestamp = iso_now()
+    task["brief"] = new_brief
+    task["last_update"] = timestamp
+    append_log(
+        {
+            "ts": timestamp,
+            "agent": "Human/Ops",
+            "type": "brief_replaced",
+            "task_id": task_id,
+            "message": reason or f"Replaced brief for {task_id}",
+            "previous_brief_sha256": (
+                hashlib.sha256(previous_brief.encode("utf-8")).hexdigest()
+                if isinstance(previous_brief, str) and previous_brief
+                else None
+            ),
+            "brief_sha256": hashlib.sha256(new_brief.encode("utf-8")).hexdigest(),
+            "previous_brief_bytes": (
+                len(previous_brief.encode("utf-8"))
+                if isinstance(previous_brief, str)
+                else 0
+            ),
+            "brief_bytes": len(new_brief.encode("utf-8")),
+            **local_human_ops_audit_fields(),
+        }
+    )
+
+
+def _is_open_task_row(task: Any) -> bool:
+    if not isinstance(task, Mapping):
+        return False
+    status = str(task.get("status") or "").strip().lower()
+    return status not in {"done", "superseded", "supersede", "cancelled", "canceled"}
+
+
+def _compile_task_id_scan_regex(task_ids: set[str]) -> re.Pattern[bytes]:
+    encoded = [
+        re.escape(json.dumps(tid, ensure_ascii=False).encode("utf-8"))
+        for tid in sorted(task_ids)
+    ]
+    return re.compile(b'"id"\\s*:\\s*(' + b"|".join(encoded) + b")")
+
+
+def _extract_event_task_rows(event: Mapping[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    delta = event.get("delta")
+    if isinstance(delta, Mapping):
+        tasks_delta = delta.get("tasks")
+        if isinstance(tasks_delta, Mapping):
+            upserts = tasks_delta.get("upsert")
+            if isinstance(upserts, list):
+                rows.extend(row for row in upserts if isinstance(row, dict))
+        ops = delta.get("ops")
+        if isinstance(ops, list):
+            for op in ops:
+                if (
+                    isinstance(op, Mapping)
+                    and op.get("op") == "set"
+                    and op.get("path") == ["tasks"]
+                    and isinstance(op.get("value"), list)
+                ):
+                    rows.extend(row for row in op["value"] if isinstance(row, dict))
+    if not rows:
+        embedded_state = event.get("state")
+        if isinstance(embedded_state, Mapping) and isinstance(embedded_state.get("tasks"), list):
+            rows.extend(row for row in embedded_state["tasks"] if isinstance(row, dict))
+    return rows
+
+
+def _scan_event_log_for_first_task_rows(
+    event_path: Path,
+    target_ids: set[str],
+    *,
+    start_offset: int = 0,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Stream the V2 task-state event log to find each target task's first recorded row."""
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(event_path, flags)
+    except OSError as exc:
+        raise SystemExit(f"Unable to read task-state event log {event_path}: {exc}") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"Task-state event log must be a regular file: {event_path}")
+        file_size = int(info.st_size)
+        if not target_ids or start_offset >= file_size:
+            return {}, file_size
+        remaining = set(target_ids)
+        pattern = _compile_task_id_scan_regex(remaining)
+        first_seen: dict[str, dict[str, Any]] = {}
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            if start_offset > 0:
+                stream.seek(start_offset)
+            for raw_line in stream:
+                if not remaining:
+                    break
+                if not raw_line.strip():
+                    continue
+                hits: set[str] = set()
+                for match in pattern.finditer(raw_line):
+                    try:
+                        matched_id = json.loads(match.group(1).decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if matched_id in remaining:
+                        hits.add(matched_id)
+                if not hits:
+                    continue
+                try:
+                    event = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise SystemExit(
+                        f"Task-state event log contains malformed JSON: {exc}"
+                    ) from exc
+                if not isinstance(event, Mapping):
+                    continue
+                found_here = False
+                for row in _extract_event_task_rows(event):
+                    row_id = str(row.get("id") or "").strip()
+                    if row_id in remaining:
+                        first_seen[row_id] = {
+                            "sequence": event.get("sequence"),
+                            "committed_at": event.get("committed_at"),
+                            "source": event.get("source"),
+                            "status": row.get("status"),
+                            "generation": row.get("generation"),
+                            "next": row.get("next"),
+                        }
+                        remaining.remove(row_id)
+                        found_here = True
+                if found_here and remaining:
+                    pattern = _compile_task_id_scan_regex(remaining)
+        return first_seen, file_size
+    finally:
+        os.close(descriptor)
+
+
+def _evaluate_brief_recovery_for_state(
+    state: Mapping[str, Any],
+    first_seen: Mapping[str, Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    """Classify every open task for brief recovery without mutating state."""
+
+    recoverable: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    recovered_texts: dict[str, str] = {}
+
+    open_tasks = [
+        task
+        for task in (state.get("tasks") or [])
+        if _is_open_task_row(task) and str(task.get("id") or "").strip()
+    ]
+    for task in sorted(open_tasks, key=lambda row: str(row.get("id") or "")):
+        task_id = str(task.get("id") or "").strip()
+        existing_brief = task.get("brief")
+        if isinstance(existing_brief, str) and existing_brief.strip():
+            skipped.append({"task_id": task_id, "reason": "already_has_brief"})
+            continue
+        if pending_review_decision_intent(task) is not None:
+            skipped.append(
+                {"task_id": task_id, "reason": "pending_review_decision_intent"}
+            )
+            continue
+        if task.get("archive_collision_disposition") is not None:
+            skipped.append({"task_id": task_id, "reason": "archive_collision_fence"})
+            continue
+
+        record = first_seen.get(task_id)
+        if record is None:
+            skipped.append({"task_id": task_id, "reason": "not_found_in_event_log"})
+            continue
+
+        first_status = str(record.get("status") or "").strip().lower()
+        first_generation = record.get("generation")
+        raw_next = record.get("next")
+        next_text = raw_next.strip() if isinstance(raw_next, str) else ""
+
+        if first_status != "todo" or first_generation not in (None, 1):
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": "first_event_not_creation",
+                    "creation_sequence": record.get("sequence"),
+                }
+            )
+            continue
+        if not next_text or next_text == DEFAULT_ASSIGNMENT_NEXT:
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": "default_placeholder",
+                    "creation_sequence": record.get("sequence"),
+                }
+            )
+            continue
+        if next_text in NON_CREATION_NEXT_EXACT or next_text.startswith(
+            NON_CREATION_NEXT_PREFIXES
+        ):
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": "first_event_not_creation",
+                    "creation_sequence": record.get("sequence"),
+                }
+            )
+            continue
+        byte_len = len(next_text.encode("utf-8"))
+        if byte_len > TASK_BRIEF_MAX_BYTES:
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": "exceeds_brief_size_cap",
+                    "creation_sequence": record.get("sequence"),
+                    "brief_bytes": byte_len,
+                }
+            )
+            continue
+
+        current_next = str(task.get("next") or "").strip()
+        recovered_texts[task_id] = next_text
+        recoverable.append(
+            {
+                "task_id": task_id,
+                "creation_sequence": record.get("sequence"),
+                "creation_committed_at": record.get("committed_at"),
+                "brief_bytes": byte_len,
+                "brief_sha256": hashlib.sha256(next_text.encode("utf-8")).hexdigest(),
+                "next_changed": current_next != next_text,
+            }
+        )
+
+    return recoverable, skipped, recovered_texts
+
+
+def _brief_recovery_report(
+    *,
+    mode: str,
+    event_path: Path,
+    recoverable: list[dict[str, Any]],
+    skipped: list[dict[str, Any]],
+    applied_count: int,
+    committed: bool,
+) -> dict[str, Any]:
+    skipped_by_reason: dict[str, int] = {}
+    for item in skipped:
+        reason = str(item.get("reason") or "unknown")
+        skipped_by_reason[reason] = skipped_by_reason.get(reason, 0) + 1
+    return {
+        "mode": mode,
+        "event_log": str(event_path),
+        "open_task_count": len(recoverable) + len(skipped),
+        "recoverable_count": len(recoverable),
+        "applied_count": applied_count,
+        "committed": committed,
+        "skipped_count": len(skipped),
+        "skipped_by_reason": dict(sorted(skipped_by_reason.items())),
+        "recoverable": recoverable,
+        "skipped": skipped,
+    }
+
+
+def run_recover_briefs(args: list[str]) -> int:
+    """Restore open tasks' `brief` from their first creation `next` in the TaskStore journal."""
+
+    if args == []:
+        apply_changes = False
+    elif args == ["--apply"]:
+        apply_changes = True
+    else:
+        raise SystemExit("Usage: recover-briefs [--apply]")
+
+    store_mode = str(os.environ.get(TASK_STATE_STORE_MODE_ENV) or "").strip().lower()
+    if apply_changes:
+        if (
+            current_actor() != "Human/Ops"
+            or not local_human_ops_requested()
+            or any(str(os.environ.get(key) or "").strip() for key in AUTO_WORKER_ENV_MARKERS)
+        ):
+            raise SystemExit(
+                "recover-briefs --apply requires explicit local Human/Ops, never a worker"
+            )
+        if store_mode != "authoritative":
+            raise SystemExit("recover-briefs --apply requires authoritative TaskStore mode")
+
+    event_path = _task_state_event_path(store_mode or "authoritative")
+
+    if not apply_changes:
+        try:
+            with canonical_task_state_lock(shared=True, nonblocking=True):
+                state = load_state()
+                pending_planes = [
+                    key
+                    for key in (
+                        STATUS_ARCHIVE_OUTBOX_KEY,
+                        STATUS_ACTIVITY_OUTBOX_KEY,
+                    )
+                    if state.get(key) not in (None, {}, [])
+                ]
+                if pending_planes:
+                    raise ActivityAuditInvariantError(
+                        "canonical status recovery is pending",
+                        invariant="status_recovery_pending",
+                        evidence={"pending_planes": pending_planes},
+                    )
+                snapshot_state = deepcopy(state)
+        except BlockingIOError:
+            _emit_fail_closed(
+                ActivityAuditInvariantError(
+                    "canonical task-state lock is busy",
+                    invariant="status_task_lock_busy",
+                    evidence={
+                        "command": "recover-briefs",
+                        "lock_path": str(canonical_task_state_lock_path(STATUS_FILE)),
+                    },
+                )
+            )
+            return 75
+        except ActivityAuditInvariantError as exc:
+            _emit_fail_closed(exc)
+            return 2
+
+        target_ids = {
+            str(task.get("id") or "").strip()
+            for task in (snapshot_state.get("tasks") or [])
+            if _is_open_task_row(task)
+            and str(task.get("id") or "").strip()
+            and not (isinstance(task.get("brief"), str) and task["brief"].strip())
+            and pending_review_decision_intent(task) is None
+            and task.get("archive_collision_disposition") is None
+        }
+        first_seen, _ = _scan_event_log_for_first_task_rows(event_path, target_ids)
+        recoverable, skipped, _ = _evaluate_brief_recovery_for_state(
+            snapshot_state, first_seen
+        )
+        report = _brief_recovery_report(
+            mode="dry_run",
+            event_path=event_path,
+            recoverable=recoverable,
+            skipped=skipped,
+            applied_count=0,
+            committed=False,
+        )
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    # Pre-scan the immutable journal prefix outside the exclusive write lock so
+    # multi-gigabyte journals do not stall active workers during recovery.
+    with canonical_task_state_lock(shared=True):
+        prescan_state = load_state()
+        prescan_targets = {
+            str(task.get("id") or "").strip()
+            for task in (prescan_state.get("tasks") or [])
+            if _is_open_task_row(task)
+            and str(task.get("id") or "").strip()
+            and not (isinstance(task.get("brief"), str) and task["brief"].strip())
+            and pending_review_decision_intent(task) is None
+            and task.get("archive_collision_disposition") is None
+        }
+    first_seen, scanned_bytes = _scan_event_log_for_first_task_rows(
+        event_path, prescan_targets
+    )
+
+    config = load_config()
+    committed_state: dict[str, Any] | None = None
+    applied_ids: list[str] = []
+    with runtime_state_lock(config, shared=True):
+        with canonical_task_state_lock(shared=False):
+            validate_active_status_command_lease("recover-briefs", args)
+            with authoritative_task_state_transaction():
+                state = load_state()
+                recover_status_archive_outbox(state)
+                recover_status_activity_outbox(state)
+                missing_targets = {
+                    str(task.get("id") or "").strip()
+                    for task in (state.get("tasks") or [])
+                    if _is_open_task_row(task)
+                    and str(task.get("id") or "").strip()
+                    and not (isinstance(task.get("brief"), str) and task["brief"].strip())
+                    and pending_review_decision_intent(task) is None
+                    and task.get("archive_collision_disposition") is None
+                    and str(task.get("id") or "").strip() not in first_seen
+                }
+                if missing_targets:
+                    tail_seen, _ = _scan_event_log_for_first_task_rows(
+                        event_path, missing_targets, start_offset=scanned_bytes
+                    )
+                    first_seen.update(tail_seen)
+                recoverable, skipped, recovered_texts = _evaluate_brief_recovery_for_state(
+                    state, first_seen
+                )
+                if recovered_texts:
+                    timestamp = iso_now()
+                    with buffer_activity_events():
+                        for task in state.get("tasks", []):
+                            task_id = str(task.get("id") or "").strip()
+                            if task_id in recovered_texts:
+                                task["brief"] = recovered_texts[task_id]
+                                task["last_update"] = timestamp
+                                applied_ids.append(task_id)
+                        applied_ids.sort()
+                        append_log(
+                            {
+                                "ts": timestamp,
+                                "agent": "Human/Ops",
+                                "type": "briefs_recovered",
+                                "task_ids": applied_ids,
+                                "applied_count": len(applied_ids),
+                                "message": (
+                                    f"Recovered creation brief for {len(applied_ids)} "
+                                    "open task(s) from task-state event log"
+                                ),
+                                **local_human_ops_audit_fields(),
+                            }
+                        )
+                        sync_all(state, refresh_views=False)
+                    committed_state = deepcopy(state)
+
+    if committed_state is not None:
+        refresh_derived_status_views_if_current(committed_state)
+    report = _brief_recovery_report(
+        mode="applied",
+        event_path=event_path,
+        recoverable=recoverable,
+        skipped=skipped,
+        applied_count=len(applied_ids),
+        committed=committed_state is not None,
+    )
+    print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+    return 0
 
 
 def command_milestone(state: dict[str, Any], args: list[str]) -> None:
@@ -5355,23 +5878,39 @@ def _dependency_contract_validate_worker_recovery(
         raise DependencyContractBusy(f"{task_id} has pending {WORKER_RECOVERY_TASK_KEY}")
 
 
-def _dependency_contract_validate_materialized_review_requeue(
-    task_id: str, task: Mapping[str, Any]
-) -> None:
-    """Allow only a settled reopen outbox record on an operator-held task.
+def _dependency_contract_validate_review_requeue(
+    task_id: str,
+    task: Mapping[str, Any],
+    *,
+    allow_pending_unschedulable: bool = False,
+) -> bool:
+    """Validate a reopen record and return whether its generation must move.
 
-    A review reopen is materialized before the owner receives the queue event.
-    When that owner later records a real blocker, the completed outbox record is
-    historical state rather than live dispatch authority.  The runtime fence
-    above still rejects active workers, queued events, leases, and off-lock
-    reservations; this narrow exception only lets Human/Ops revise the blocked
-    task's dependency contract.
+    A review reopen is normally materialized before the owner receives the
+    queue event.  When that owner later records a real blocker, the completed
+    outbox record is historical state rather than live dispatch authority.  A
+    narrower race is possible when Human/Ops corrects an unsatisfied stale
+    dependency after the reviewer has reopened the task but before the
+    supervisor has materialized that reopen.  The runtime fence above proves
+    there is no active worker, queue event, lease, or off-lock reservation in
+    that case; carrying the pending intent to the new assignment generation
+    preserves the existing outbox instead of stranding the owner or creating a
+    second reopen mechanism.
     """
-    if task.get("status") != "blocked":
-        raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
     record = task_review_requeue_record(task)
-    if record is None or record.get("status") != "materialized":
+    if record is None:
         raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+    if record.get("status") == "materialized":
+        if task.get("status") != "blocked":
+            raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
+        return False
+    if (
+        allow_pending_unschedulable
+        and record.get("status") == "pending"
+        and task.get("status") == "in_progress"
+    ):
+        return True
+    raise DependencyContractBusy(f"{task_id} has pending {REVIEW_REQUEUE_INTENT_KEY}")
 
 
 
@@ -5406,6 +5945,7 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
             raise SystemExit(f"dependency-contract requires admitted nonterminal task: {task_id}")
         if task_mutation_cas_digest(task) != row["expected_sha256"]:
             raise SystemExit(f"dependency-contract expected-state CAS failed: {task_id}")
+        unschedulable_in_progress = False
         if task.get("status") == "in_progress":
             # Unschedulable in_progress: at least one current dependency is
             # unsatisfied/superseded. Runtime fence and pending-intent checks
@@ -5416,8 +5956,10 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
                 dependency_is_satisfied(resolver, dep, task) for dep in current_deps
             ):
                 raise DependencyContractBusy(f"{task_id} is in_progress with all dependencies satisfied")
+            unschedulable_in_progress = True
         elif task.get("status") not in {"todo", "blocked"}:
             raise DependencyContractBusy(f"{task_id} is not pre-dispatch todo/blocked")
+        carry_pending_review_requeue = False
         for field in ("review_decision_intent", "review_decision_intent_recovery", "review_decision_resume", "review_requeue_intent", "worker_recovery", "finalize_intent"):
             value = task.get(field)
             if value not in (None, {}, []):
@@ -5425,7 +5967,11 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
                     _dependency_contract_validate_worker_recovery(task_id, task)
                     continue
                 if field == REVIEW_REQUEUE_INTENT_KEY:
-                    _dependency_contract_validate_materialized_review_requeue(task_id, task)
+                    carry_pending_review_requeue = _dependency_contract_validate_review_requeue(
+                        task_id,
+                        task,
+                        allow_pending_unschedulable=unschedulable_in_progress,
+                    )
                     continue
                 raise DependencyContractBusy(f"{task_id} has pending {field}")
         bridge = task.get("dev_bridge")
@@ -5456,12 +6002,20 @@ def revise_dependency_contracts(state: dict[str, Any], batch: Mapping[str, Any],
         revised = prospective[task_id]
         revised["depends_on"] = list(row["depends_on"])
         revised["dependency_tracks"] = {dep: track for dep, track in tracks.items() if dep in row["depends_on"]}
-        revised["generation"] = task_assignment_generation(task) + 1
+        revised_generation = task_assignment_generation(task) + 1
+        revised["generation"] = revised_generation
+        if carry_pending_review_requeue:
+            carried_requeue = deepcopy(task[REVIEW_REQUEUE_INTENT_KEY])
+            carried_requeue["task_generation"] = revised_generation
+            revised[REVIEW_REQUEUE_INTENT_KEY] = carried_requeue
         change = {
             "task_id": task_id, "expected_sha256": row["expected_sha256"],
             "previous": {"depends_on": old_deps, "dependency_tracks": tracks, "generation": task_assignment_generation(task)},
             "current": {key: deepcopy(revised[key]) for key in ("depends_on", "dependency_tracks", "generation")},
         }
+        if carry_pending_review_requeue:
+            change["previous"]["review_requeue_task_generation"] = task[REVIEW_REQUEUE_INTENT_KEY]["task_generation"]
+            change["current"]["review_requeue_task_generation"] = revised_generation
         revised["contract_revision"] = {
             "kind": "dependency_contract", "request_sha256": digest,
             "reason": batch["reason"], "updated_at": timestamp, "updated_by": "Human/Ops",
@@ -5911,10 +6465,16 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     timestamp = iso_now()
     task.pop(REVIEW_DECISION_INTENT_KEY, None)
     task.pop(REVIEW_DECISION_INTENT_RECOVERY_KEY, None)
+    # Authorship holds expire with the frozen head. Identify them while
+    # status and next still describe the review being reopened.
+    preserve_hold = (
+        actor != "Human/Ops"
+        and task.get("waiting_for") == "Human/Ops"
+        and not reviewer_authored_head_hold(task)
+    )
     # A held todo has never started: use the existing START transition after
     # the operator-only preflight, then the same durable requeue intent below.
     apply_task_lifecycle_transition(task, "start" if task.get("status") == "todo" else "reopen")
-    preserve_hold = actor != "Human/Ops" and task.get("waiting_for") == "Human/Ops"
     generation = max(1, int(task.get("generation", 1) or 1))
     landed = integration_receipt.parse_integration_receipt(task.get("integration_receipt"))
     if landed is not None and landed["task_generation"] == generation:
@@ -5944,7 +6504,6 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     task[REVIEW_REQUEUE_INTENT_KEY] = deepcopy(requeue_intent)
     task["generation"], task["last_update"] = generation, timestamp
     task["next"] = message
-    # Only an explicit operator reopen may release an operator stop/hold.
     if not preserve_hold:
         task.pop("waiting_for", None)
     # A reviewer rejection returns the work to the owner.  A subsequent
@@ -6125,6 +6684,93 @@ def reject_stale_reviewer_trailer_at_handoff(
     )
 
 
+def _task_commit_agents(
+    task_id: str, binding: Mapping[str, Any], *, repository_root: Path | None = None,
+) -> list[tuple[str, str, str]]:
+    """Read (commit, LLM-Agent, committer time) for this exact task delivery."""
+    head = str(binding.get("head_sha") or "").strip().lower()
+    if not APPROVAL_HEAD_SHA_RE.fullmatch(head) or not task_id:
+        return []
+    base = str(binding.get("base_sha") or "").strip().lower()
+    revisions = (
+        ["--no-merges", f"{base}..{head}"]
+        if APPROVAL_HEAD_SHA_RE.fullmatch(base) else ["-1", head]
+    )
+    # One local read per binding, including the timestamps needed by the
+    # handoff audit. Git separates records with NUL, never a message newline.
+    try:
+        history = subprocess.run(
+            ["git", "log", "--no-notes", "-z", "--format=%H%n%cI%n%b", *revisions, "--"],
+            cwd=repository_root or Path.cwd(), capture_output=True, text=True,
+            check=True, timeout=10 if repository_root else None,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        ).stdout
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return []
+    checker = _commit_trailer_checker()
+    result: list[tuple[str, str, str]] = []
+    for record in history.split("\0"):
+        if not record:
+            continue
+        sha, commit_ts, body = record.split("\n", 2)
+        trailers = checker.parse_trailers(body.strip())
+        if str(trailers.get("Task-ID") or "").strip() != task_id:
+            continue
+        found = str(trailers.get("LLM-Agent") or "").strip()
+        if found:
+            result.append((sha, found, commit_ts))
+    return result
+
+
+REVIEWER_AUTHORED_HEAD = "reviewer_authored_head"
+
+
+def reviewer_authored_head_hold(task: Mapping[str, Any]) -> bool:
+    return (
+        task.get("status") == "review"
+        and task.get("waiting_for") == "Human/Ops"
+        and str(task.get("next") or "").startswith(REVIEWER_AUTHORED_HEAD + ":")
+    )
+
+
+def reviewer_authored_head_message(
+    task: Mapping[str, Any], reviewer: str, *, config: dict[str, Any] | None = None,
+) -> str:
+    """Use the registered source checkout, independent of the command runtime."""
+    if task.get("status") != "review" or not task_machine.delivery_binding_is_current(task):
+        return ""
+    binding = task[DELIVERY_BINDING_KEY]
+    if binding["kind"] != "pull_request":
+        return ""
+    try:
+        if config is None:
+            config = load_config()
+            # Human/Ops runs in the command checkout. Its template can point
+            # at a state-only root instead of the supervisor's Git database.
+            if local_human_ops_requested():
+                live = json.loads(_live_supervisor_config_path().read_text(encoding="utf-8"))
+                if isinstance(live, dict) and live.get("coordination"):
+                    config = live
+        source = repository_local_path(config, validate_task_repository_scope(config, task))
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    if source is None:
+        return ""
+    reviewer = canonical_agent_name(reviewer)
+    commits = [
+        sha for sha, agent, _ in _task_commit_agents(
+            str(task["id"]), binding, repository_root=source
+        )
+        if canonical_agent_name(agent) == reviewer
+    ]
+    if not commits:
+        return ""
+    return (
+        f"{REVIEWER_AUTHORED_HEAD}: {reviewer} authored {', '.join(commits)} "
+        f"on head {binding['head_sha']}. Human/Ops must assign another reviewer."
+    )
+
+
 def reject_owner_trailer_mismatch_at_handoff(
     task: Mapping[str, Any], binding: Mapping[str, Any]
 ) -> None:
@@ -6138,50 +6784,14 @@ def reject_owner_trailer_mismatch_at_handoff(
     effort on unavailable git data; done-time verification stays unchanged.
     """
 
-    head = str(binding.get("head_sha") or "").strip().lower()
     owner = canonical_agent_name(task.get("owner"))
     task_id = str(task.get("id") or "").strip()
-    if not APPROVAL_HEAD_SHA_RE.fullmatch(head) or not owner or not task_id:
-        return
-    base = str(binding.get("base_sha") or "").strip().lower()
-    checker = _commit_trailer_checker()
-    try:
-        repository_root = Path.cwd()
-        if APPROVAL_HEAD_SHA_RE.fullmatch(base):
-            listing = run_git_command(
-                ["rev-list", "--no-merges", f"{base}..{head}"],
-                cwd=repository_root,
-                required=False,
-            )
-            commits = listing.split()
-        else:
-            commits = [head]
-        commit_messages = [
-            (
-                sha,
-                run_git_command(
-                    ["show", "-s", "--format=%b", sha],
-                    cwd=repository_root,
-                    required=False,
-                ),
-                run_git_command(
-                    ["show", "-s", "--format=%cI", sha],
-                    cwd=repository_root,
-                    required=False,
-                ).strip(),
-            )
-            for sha in commits
-        ]
-    except OSError:
+    if not owner:
         return
     # The handoff holds the task lock. Reuse this task's audit for each commit.
     audit_cache: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
-    for sha, body, commit_ts in commit_messages:
-        trailers = checker.parse_trailers(body)
-        if str(trailers.get("Task-ID") or "").strip() != task_id:
-            continue
-        found = str(trailers.get("LLM-Agent") or "").strip()
-        if not found or canonical_agent_name(found) == owner:
+    for sha, found, commit_ts in _task_commit_agents(task_id, binding):
+        if canonical_agent_name(found) == owner:
             continue
         try:
             _verified_done_owner_reassignment(
@@ -11115,6 +11725,9 @@ def main(argv: list[str]) -> int:
     if command == "dependency-contract":
         return run_dependency_contract_batch(args)
 
+    if command == "recover-briefs":
+        return run_recover_briefs(args)
+
     read_only_commands = {
         "prompt": command_prompt,
         "show": command_show,
@@ -11122,6 +11735,7 @@ def main(argv: list[str]) -> int:
 
     commands = {
         "assign": command_assign,
+        "set-brief": command_set_brief,
         "start": command_start,
         "progress": command_progress,
         "note": command_note,

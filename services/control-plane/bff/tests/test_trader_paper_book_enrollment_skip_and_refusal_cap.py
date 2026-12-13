@@ -623,6 +623,7 @@ def servant_paper_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         "max_leverage": 0.25,
         "max_single_name_weight": 0.10,
         "min_cash_reserve_pct": 0.50,
+        "drawdown_actions": {"warn": 0.04, "risk_off": 0.08},
     }
     draft = DraftResult(
         True,
@@ -793,11 +794,22 @@ def test_paper_enrollment_reconcile_never_acts_on_trader_servant_paper_book_reco
     after_direct = coordinator.reconcile_paper_enrollment(stored_record)
     assert "paper_enrollment" not in (after_direct.references or {})
 
-    # Zero pool publish calls, zero lifecycle/pool/harness owner calls, and zero HTTP calls.
+    # Zero pool publish calls, zero lifecycle/pool/harness owner calls, and zero HTTP mutations.
+    # On the first pass, _reconcile_paper_enrollment_once performs only read-only GET checks
+    # to confirm the P-4 approval is not yet due for renewal and caches next_check_at.
     assert publish_calls == []
     assert world.persona_owner.seed_calls == []
     assert world.persona_owner.advance_calls == []
     assert world.persona_owner.harness_calls == []
+    assert [(owner, method, path) for owner, method, path in world.seen_http if method != "GET"] == []
+    refreshed_record = world.provisioning_store.get(TENANT, current_record.idempotency_key)
+    assert refreshed_record is not None
+    renewal_ref = (refreshed_record.references or {}).get("paper_risk_policy_renewal")
+    assert isinstance(renewal_ref, dict) and renewal_ref["status"] == "not_due"
+
+    # Second pass while validity is above threshold makes zero HTTP calls at all.
+    world.seen_http.clear()
+    assert _reconcile_paper_enrollment_once() == 0
     assert world.seen_http == []
 
     # CapitalPool, PersonaCapitalBinding, and RuntimeBinding are completely unchanged.
@@ -1244,3 +1256,860 @@ def test_p4_risk_policy_gate_enforced_without_drafter_and_replays_existing_appro
         for owner, method, path in world.seen_http
         if method != "GET"
     ] == []
+
+
+# ---------------------------------------------------------------------------
+# PAPER-TRADER-BOOK-RISK-RENEWAL-AND-GATE-WRITEBACK-20261206 (AC1 & AC2)
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_paper_enrollment_auto_renews_24h_expired_servant_paper_book_approval_and_admits_order(
+    servant_paper_world: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC1 & AC2: _reconcile_paper_enrollment_once skips strategy-pool enrollment
+    (0 refusals/day) while renewing expiring and 24h-expired apv-risk-renew P-4
+    approvals on active provisioned trader_servant_paper_book records so
+    PaperExecutionAlgorithm.EvaluateOrderRiskGate admits orders without
+    policy_approval_expired."""
+    import datetime as _stdlib_datetime
+    import gc
+    from datetime import timedelta
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
+    world = servant_paper_world
+    real_datetime = datetime
+
+    class _SimClock:
+        def __init__(self) -> None:
+            self.offset = timedelta(0)
+            self.base = real_datetime.now(timezone.utc)
+
+        @property
+        def now(self) -> datetime:
+            return self.base + self.offset
+
+        def advance(self, **kwargs: Any) -> None:
+            self.offset += timedelta(**kwargs)
+
+    sim_clock = _SimClock()
+
+    class _Meta(type):
+        def __instancecheck__(cls, obj: Any) -> bool:
+            return isinstance(obj, real_datetime)
+
+    class _FakeDatetime(real_datetime, metaclass=_Meta):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            current = sim_clock.now
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+        @classmethod
+        def utcnow(cls) -> datetime:
+            return cls.now(timezone.utc).replace(tzinfo=None)
+
+    monkeypatch.setattr(_stdlib_datetime, "datetime", _FakeDatetime)
+    repo_prefix = str(ROOT)
+    for namespace in [
+        obj
+        for obj in gc.get_objects()
+        if isinstance(obj, dict) and obj.get("datetime") is real_datetime
+    ]:
+        if str(namespace.get("__file__") or "").startswith(repo_prefix):
+            monkeypatch.setitem(namespace, "datetime", _FakeDatetime)
+
+    # Re-issue longer-lived dev paper principals so simulated 48h clock advance stays authenticated.
+    monkeypatch.setattr(issuer, "TTL_SECONDS", 96 * 60 * 60)
+    reissued = issuer.issue_environment(
+        {
+            "PANTHEON_ENV": "dev",
+            "PANTHEON_DEV_BFF_TENANT_ID": TENANT,
+            "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true",
+            "PANTHEON_DEV_BFF_JWT_SECRET": "g" * 40,
+            "PANTHEON_DEV_BFF_JWT_ISSUER": "iss-test",
+            "PANTHEON_DEV_BFF_JWT_AUDIENCE": "aud-test",
+        }
+    )
+    for env_key in (
+        "CAPITAL_GOVERNANCE_SERVICE_TOKEN",
+        "PANTHEON_PERSONA_GOVERNANCE_SERVICE_TOKEN",
+        "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN",
+    ):
+        monkeypatch.setenv(env_key, reissued[env_key])
+
+    publish_calls: List[Tuple[str, str]] = []
+    orig_publish = PersonaPoolPublisher.publish
+
+    def _spy_publish(self: PersonaPoolPublisher, **kwargs: Any) -> Dict[str, Any]:
+        publish_calls.append((str(kwargs.get("tenant_id")), str(kwargs.get("persona_id"))))
+        return orig_publish(self, **kwargs)
+
+    monkeypatch.setattr(PersonaPoolPublisher, "publish", _spy_publish)
+
+    # T+0: Provision trader servant paper book -> initial P-4 apv-risk-profile-* approval.
+    book = ensure_trader_paper_book(
+        TENANT,
+        SERVANT_PERSONA,
+        requested_by="trader-user-1",
+        agora_user_id="trader-user-1",
+        persona_record=world.persona_owner.get_persona(SERVANT_PERSONA),
+        persona_write_owner=world.persona_owner,
+        runtime_client=world.rm_client,
+    )
+    pool_id = book["capital_pool_id"]
+    first_approval_id = book["risk_policy_resolution"]["profile_mapping_approval_id"]
+    assert first_approval_id.startswith("apv-risk-profile-")
+    ledger_key = f"trader-paper-book:{TENANT}:{SERVANT_PERSONA}"
+
+    # T+0 reconcile: approval is fresh -> not_due, 0 renewals, 0 strategy-pool publishes.
+    assert _reconcile_paper_enrollment_once() == 0
+    assert publish_calls == []
+    assert (world.provisioning_store.get(TENANT, ledger_key).references or {})[
+        "paper_risk_policy_renewal"
+    ]["status"] == "not_due"
+
+    # T+17h: fewer than 8h remain -> _reconcile_paper_enrollment_once renews to apv-risk-renew-*.
+    sim_clock.advance(hours=17)
+    assert _reconcile_paper_enrollment_once() == 1
+    assert publish_calls == []
+    assert "paper_enrollment" not in (
+        world.provisioning_store.get(TENANT, ledger_key).references or {}
+    )
+    second_approval_id = world.cap_main.pool_store.get(pool_id).metadata["profile_mapping_approval_id"]
+    assert second_approval_id.startswith("apv-risk-renew-")
+    assert second_approval_id != first_approval_id
+
+    # T+42h (+25h after renewal): the 24h apv-risk-renew-* approval has NOW EXPIRED.
+    sim_clock.advance(hours=25)
+    algo = PaperExecutionAlgorithm(
+        initial_cash=10_000_000.0,
+        deployment_stage="paper",
+        capital_pool_id=pool_id,
+        risk_policy=None,
+        risk_policy_id=None,
+        capital_pool_reader=lambda pid: (
+            world.cap_main.pool_store.get(pid).to_dict()
+            if world.cap_main.pool_store.get(pid) is not None
+            else None
+        ),
+    )
+    expired_verdict = algo.EvaluateOrderRiskGate(
+        symbol="2330.TW",
+        side="buy",
+        quantity=100,
+        price=600.0,
+        instrument_id="eq:2330",
+    )
+    assert expired_verdict["accepted"] is False
+    assert expired_verdict["reason"] == "risk_policy_unavailable"
+    assert "policy_approval_expired" in str(expired_verdict.get("available") or "")
+
+    # Next reconcile pass automatically renews the expired apv-risk-renew-* approval.
+    assert _reconcile_paper_enrollment_once() == 1
+    assert publish_calls == []
+    assert world.persona_owner.seed_calls == []
+    assert world.persona_owner.advance_calls == []
+    assert world.persona_owner.harness_calls == []
+    third_approval_id = world.cap_main.pool_store.get(pool_id).metadata["profile_mapping_approval_id"]
+    assert third_approval_id.startswith("apv-risk-renew-")
+    assert third_approval_id != second_approval_id
+    renewal_ref = (world.provisioning_store.get(TENANT, ledger_key).references or {})[
+        "paper_risk_policy_renewal"
+    ]
+    assert renewal_ref["status"] == "renewed"
+    assert renewal_ref["approval_id"] == third_approval_id
+
+    # EvaluateOrderRiskGate now admits subsequent paper orders without policy_approval_expired.
+    admitted_verdict = algo.EvaluateOrderRiskGate(
+        symbol="2330.TW",
+        side="buy",
+        quantity=100,
+        price=600.0,
+        instrument_id="eq:2330",
+    )
+    assert admitted_verdict["accepted"] is True, admitted_verdict
+    assert admitted_verdict["risk_status"] == "succeeded"
+
+    # Subsequent tick while above threshold does zero HTTP calls and zero renewals.
+    world.seen_http.clear()
+    assert _reconcile_paper_enrollment_once() == 0
+    assert world.seen_http == []
+
+
+def test_reconcile_paper_enrollment_uses_active_generation_pool_and_repairs_on_redraft_requested(
+    servant_paper_world: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify two edge cases for servant paper book renewal in _reconcile_paper_enrollment_once:
+    1. A generation-2 trader_servant_paper_book row resolves its active generation's capital_pool_id
+       from record.result/book_generation (never stale generation-1 ids).
+    2. When renew_paper_risk_policy_approval returns redraft_requested, the reconcile step invokes
+       coordinator.repair_paper_pool_risk_policy for that exact pool while keeping strategy-pool
+       enrollment skipped."""
+    from services.control_plane.bff.personas.trader_paper_book import (
+        trader_paper_book_generation_ids,
+    )
+
+    world = servant_paper_world
+    gen2_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 2)
+    gen1_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 1)
+    assert gen2_ids.capital_pool_id != gen1_ids.capital_pool_id
+
+    starting = resolve_trader_paper_starting_capital(as_of="2026-12-06T00:00:00Z")
+    rec = trader_paper_book_provisioning_record(
+        TENANT,
+        SERVANT_PERSONA,
+        requested_by="trader-user-1",
+        starting_capital=starting,
+        created_at="2026-12-06T00:00:00Z",
+    )
+    reserved, _ = world.provisioning_store.reserve(
+        tenant_id=rec.tenant_id,
+        idempotency_key=rec.idempotency_key,
+        request_hash=rec.request_hash,
+        normalized_name=rec.normalized_name,
+        persona_id=rec.persona_id,
+        request_payload=rec.request_payload,
+    )
+    leased = world.provisioning_store.acquire(
+        reserved.tenant_id,
+        reserved.idempotency_key,
+        lease_owner="seed-gen2",
+        lease_seconds=180,
+    )
+    assert leased is not None
+    leased.state = "succeeded"
+    leased.current_step = "trader_paper_book_provisioned"
+    leased.result = {
+        "status": "trader_paper_book_provisioned",
+        "book_kind": "trader_servant_paper_book",
+        "capital_pool_id": gen2_ids.capital_pool_id,
+        "book_generation": 2,
+    }
+    leased.references["book_generation"] = {"generation": 2}
+    world.provisioning_store.release(leased, lease_owner="seed-gen2", lease_seconds=180)
+
+    renew_calls: List[str] = []
+    repair_calls: List[Tuple[str, str]] = []
+
+    def _fake_renew(self: PersonaProvisioningCoordinator, **kwargs: Any) -> Dict[str, Any]:
+        renew_calls.append(str(kwargs.get("pool_id") or ""))
+        return {
+            "status": "redraft_requested",
+            "capital_pool_id": kwargs["pool_id"],
+            "approval_id": "apv-risk-renew-old",
+            "reason": "approved policy no longer validates",
+        }
+
+    def _fake_repair(self: PersonaProvisioningCoordinator, **kwargs: Any) -> Dict[str, Any]:
+        repair_calls.append(
+            (str(kwargs.get("capital_pool_id") or ""), str(kwargs.get("binding_id") or ""))
+        )
+        return {
+            "after_resolution": {
+                "resolved": True,
+                "profile_mapping_approval_id": "apv-risk-profile-repaired-gen2",
+            },
+            "approval_renewal": {
+                "status": "renewed",
+                "approval_expires_at": "2026-12-07T12:00:00Z",
+            },
+            "owner_decision_request": {
+                "governance_proposal_status": "decided_approved_by_automated_gate",
+            },
+        }
+
+    monkeypatch.setattr(PersonaProvisioningCoordinator, "renew_paper_risk_policy_approval", _fake_renew)
+    monkeypatch.setattr(PersonaProvisioningCoordinator, "repair_paper_pool_risk_policy", _fake_repair)
+
+    assert _reconcile_paper_enrollment_once() == 1
+    assert renew_calls == [gen2_ids.capital_pool_id]
+    assert repair_calls == [(gen2_ids.capital_pool_id, gen2_ids.persona_capital_binding_id)]
+    assert repair_calls[0][1] != gen1_ids.persona_capital_binding_id
+    stored = world.provisioning_store.get(TENANT, rec.idempotency_key)
+    assert stored is not None
+    assert "paper_enrollment" not in (stored.references or {})
+    ref = (stored.references or {})["paper_risk_policy_renewal"]
+    assert ref["status"] == "renewed"
+    assert ref["approval_id"] == "apv-risk-profile-repaired-gen2"
+
+
+# ---------------------------------------------------------------------------
+# PAPER-TRADER-BOOK-GEN2-BINDING-REDRAFT-20261207 (AC1, AC2, AC3)
+# ---------------------------------------------------------------------------
+
+
+def test_trader_paper_book_binding_id_resolution_order() -> None:
+    """AC1: _trader_paper_book_binding_id_for_record resolves active generation binding_id in
+    priority order: result.persona_capital_binding_id -> references.book_generation.persona_capital_binding_id
+    -> trader_paper_book_generation_ids(tenant_id, persona_id, generation).persona_capital_binding_id."""
+    from services.control_plane.bff.personas.service import (
+        _trader_paper_book_binding_id_for_record,
+    )
+    from services.control_plane.bff.personas.trader_paper_book import (
+        trader_paper_book_generation_ids,
+    )
+
+    gen1_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 1)
+    gen2_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 2)
+    assert gen2_ids.capital_pool_id == "pool-persona-paper-9a93b9d77c9fb6cbafb8"
+    assert gen2_ids.persona_capital_binding_id == "pcb-persona-paper-9a93b9d77c9fb6cbafb8"
+    assert gen2_ids.persona_capital_binding_id != gen1_ids.persona_capital_binding_id
+
+    rec = ProvisioningRecord(
+        tenant_id=TENANT,
+        idempotency_key=f"trader-paper-book:{TENANT}:{SERVANT_PERSONA}",
+        request_hash="h" * 64,
+        normalized_name=f"agora-servant-{SERVANT_PERSONA}",
+        persona_id=SERVANT_PERSONA,
+        request_payload={"mandate": "user_private_agora_servant_paper_book"},
+        state="succeeded",
+        result={"persona_capital_binding_id": "pcb-from-result"},
+        references={"book_generation": {"generation": 2, "persona_capital_binding_id": "pcb-from-marker"}},
+    )
+    assert _trader_paper_book_binding_id_for_record(rec) == "pcb-from-result"
+
+    rec.result = {"capital_pool_id": gen2_ids.capital_pool_id}
+    assert _trader_paper_book_binding_id_for_record(rec) == "pcb-from-marker"
+
+    rec.references = {"book_generation": {"generation": 2}}
+    assert _trader_paper_book_binding_id_for_record(rec) == gen2_ids.persona_capital_binding_id
+
+
+def test_gen2_servant_paper_book_drawdown_actions_redraft_passes_gen2_binding_id_and_renews(
+    servant_paper_world: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC1/AC2/AC3: Real Capital + Governance + Coordinator regression for Hosted Dev gen-2
+    trader_servant_paper_book (agora-servant-799a3ce8c021b91cbb54 /
+    pool-persona-paper-9a93b9d77c9fb6cbafb8 / pcb-persona-paper-9a93b9d77c9fb6cbafb8).
+
+    1. Retired gen-1 pool + gen-1 PersonaCapitalBinding still exist in Capital (exact post-migration
+       Hosted Dev state that triggers PersonaCapitalBinding mismatch when binding_id falls back to gen-1).
+    2. Active gen-2 pool holds an approved v1.0 RiskPolicy missing drawdown_actions whose approval has
+       expired, so renew_paper_risk_policy_approval returns redraft_requested with
+       risk_policy_draft_missing_limit:drawdown_actions.
+    3. _reconcile_paper_enrollment_once resolves and passes gen-2 binding_id to
+       coordinator.repair_paper_pool_risk_policy, passes _check_binding_identity, drafts v2.0 with
+       drawdown_actions and gen-2 symbols (2330.TW), completes P-4 automated gate approval and binds it
+       onto the gen-2 CapitalPool so EvaluateOrderRiskGate admits orders.
+    4. Direct coordinator.repair_paper_pool_risk_policy without explicit binding_id on a gen-2 book
+       whose unexpired (within 8h window) policy is missing drawdown_actions resolves gen-2 binding_id
+       from the ledger (zero gen-1 assumptions) and triggers redraft cleanly."""
+    from datetime import timedelta
+
+    from services.capital.risk_policy import capital_pool_approval_digest, risk_policy_digest
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+    from services.governance import main as gov_main
+    from services.control_plane.bff.personas.trader_paper_book import (
+        trader_paper_book_generation_ids,
+    )
+
+    world = servant_paper_world
+    gen1_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 1)
+    gen2_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 2)
+    assert gen2_ids.capital_pool_id == "pool-persona-paper-9a93b9d77c9fb6cbafb8"
+    assert gen2_ids.persona_capital_binding_id == "pcb-persona-paper-9a93b9d77c9fb6cbafb8"
+
+    coordinator = personas_service._chain_paper_capital_coordinator(TENANT)
+
+    # 1. Create and retire generation-1 pool + PCB in real Capital so gen-1 PCB readback exists
+    #    pointing to gen-1 pool_id (exact Hosted Dev failure precondition).
+    coordinator.ensure_chain_paper_capital(
+        tenant_id=TENANT,
+        persona_id=SERVANT_PERSONA,
+        capital_pool_id=gen1_ids.capital_pool_id,
+        binding_id=gen1_ids.persona_capital_binding_id,
+        requested_by="trader-user-1",
+        currency="TWD",
+        name=f"{SERVANT_PERSONA} trader paper pool",
+        budget=10_000_000.0,
+        mandate="user_private_agora_servant_paper_book",
+        labels={"paper_only": True},
+    )
+    coordinator.retire_chain_paper_capital(
+        tenant_id=TENANT,
+        persona_id=SERVANT_PERSONA,
+        capital_pool_id=gen1_ids.capital_pool_id,
+        binding_id=gen1_ids.persona_capital_binding_id,
+    )
+    gen1_pcb = world.cap_main.binding_store.get(gen1_ids.persona_capital_binding_id)
+    assert gen1_pcb is not None
+    assert gen1_pcb.capital_pool_id == gen1_ids.capital_pool_id
+
+    # 2. Create active generation-2 pool + PCB in real Capital.
+    coordinator.ensure_chain_paper_capital(
+        tenant_id=TENANT,
+        persona_id=SERVANT_PERSONA,
+        capital_pool_id=gen2_ids.capital_pool_id,
+        binding_id=gen2_ids.persona_capital_binding_id,
+        requested_by="trader-user-1",
+        currency="TWD",
+        name=f"{SERVANT_PERSONA} trader paper pool",
+        budget=10_000_000.0,
+        mandate="user_private_agora_servant_paper_book",
+        labels={"paper_only": True},
+    )
+
+    # 3. Seed the gen-2 ledger row (legacy pre-#7983 payload without symbols; gen-2 symbols in book_generation).
+    starting = resolve_trader_paper_starting_capital(as_of="2026-12-02T04:02:00Z")
+    base_rec = trader_paper_book_provisioning_record(
+        TENANT,
+        SERVANT_PERSONA,
+        requested_by="trader-user-1",
+        starting_capital=starting,
+        created_at="2026-12-02T04:02:00Z",
+    )
+    legacy_payload = {k: v for k, v in base_rec.request_payload.items() if k != "symbols"}
+    reserved, _ = world.provisioning_store.reserve(
+        tenant_id=base_rec.tenant_id,
+        idempotency_key=base_rec.idempotency_key,
+        request_hash=base_rec.request_hash,
+        normalized_name=base_rec.normalized_name,
+        persona_id=base_rec.persona_id,
+        request_payload=legacy_payload,
+    )
+    leased = world.provisioning_store.acquire(
+        reserved.tenant_id,
+        reserved.idempotency_key,
+        lease_owner="seed-gen2-hosted",
+        lease_seconds=180,
+    )
+    assert leased is not None
+    leased.state = "succeeded"
+    leased.current_step = "trader_paper_book_provisioned"
+    leased.result = {
+        "status": "trader_paper_book_provisioned",
+        "book_kind": "trader_servant_paper_book",
+        "capital_pool_id": gen2_ids.capital_pool_id,
+        "persona_capital_binding_id": gen2_ids.persona_capital_binding_id,
+        "book_generation": 2,
+    }
+    leased.references = {
+        "book_generation": {
+            "generation": 2,
+            "previous_generation": 1,
+            "symbols": ["2330.TW"],
+            "currency": "TWD",
+        }
+    }
+    world.provisioning_store.release(leased, lease_owner="seed-gen2-hosted", lease_seconds=180)
+
+    # 4. Attach a pre-drawdown_actions v1.0 RiskPolicy + expired approved Governance decision onto gen-2 pool.
+    old_policy = {
+        "risk_policy_id": f"rp-{gen2_ids.capital_pool_id}",
+        "version": "1.0",
+        "status": "active",
+        "allowed_stages": ["paper"],
+        "allowed_asset_classes": ["equity", "future"],
+        "gross_limit": 0.25,
+        "net_limit": 0.25,
+        "max_leverage": 0.25,
+        "max_single_name_weight": 0.10,
+        "min_cash_reserve_pct": 0.50,
+    }
+    assert "drawdown_actions" not in old_policy
+    old_policy_digest = risk_policy_digest(old_policy)
+    old_approval_id = "apv-risk-profile-gen2-v1-no-drawdown"
+
+    def _seed_gen2_legacy_approval(expires_at_dt: datetime, created_at_dt: datetime, decision_id: str) -> None:
+        pool_obj = world.cap_main.pool_store.get(gen2_ids.capital_pool_id)
+        assert pool_obj is not None
+        patched_meta = {
+            **dict(pool_obj.metadata or {}),
+            "tenant_id": TENANT,
+            "persona_id": SERVANT_PERSONA,
+            "execution_context": "paper",
+            "requested_risk_profile": "low",
+            "require_approved_profile_mapping": True,
+            "profile_mapping_approval_id": decision_id,
+            "risk_policy": copy.deepcopy(old_policy),
+        }
+        pool_obj = world.cap_main.pool_store.patch(
+            gen2_ids.capital_pool_id,
+            patch={"metadata": patched_meta},
+            updated_at=created_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        pool_digest = capital_pool_approval_digest(pool_obj.to_dict())
+        gov_main.store.rows[decision_id] = {
+            "decision_id": decision_id,
+            "event_id": f"evt-{decision_id}",
+            "tenant_id": TENANT,
+            "owner_user_id": "pantheon-dev-persona-enrollment-proposer",
+            "risk_level": "low",
+            "capital_pool_id": gen2_ids.capital_pool_id,
+            "persona_id": SERVANT_PERSONA,
+            "target_type": "capital_pool_activation",
+            "target_id": gen2_ids.capital_pool_id,
+            "target_version": pool_digest,
+            "decision_state": "decided",
+            "decision": "approved",
+            "actor_role": "automated_gate",
+            "actor_id": "pantheon-dev-paper-provisioner",
+            "rationale": "Legacy pre-drawdown_actions paper gate approval",
+            "conditions": [],
+            "evidence_refs": [],
+            "candidate_digest": old_policy_digest,
+            "created_at": created_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "decided_at": created_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "updated_at": created_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expires_at": expires_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "version": 2,
+            "metadata": {
+                "subject": {
+                    "pool_id": gen2_ids.capital_pool_id,
+                    "requested_risk": "low",
+                    "risk_policy_id": old_policy["risk_policy_id"],
+                    "risk_policy_version": "1.0",
+                    "risk_policy_digest": old_policy_digest,
+                    "risk_direction": "neutral",
+                    "risk_comparison": {},
+                    "risk_officer_draft": {
+                        "provenance": {"source": "risk_officer_draft", "input_digest": "legacy-v1"},
+                        "policy": copy.deepcopy(old_policy),
+                    },
+                }
+            },
+        }
+
+    now = datetime.now(timezone.utc)
+    _seed_gen2_legacy_approval(
+        expires_at_dt=now - timedelta(hours=2),
+        created_at_dt=now - timedelta(hours=26),
+        decision_id=old_approval_id,
+    )
+
+    # 5. Wire a version-aware drafter that drafts a valid policy WITH drawdown_actions, and spy on calls.
+    draft_inputs_seen: List[Any] = []
+
+    def _version_aware_drafter(inputs: Any) -> DraftResult:
+        draft_inputs_seen.append(inputs)
+        return DraftResult(
+            True,
+            policy={
+                "risk_policy_id": inputs.policy_id,
+                "version": inputs.version,
+                "status": "active",
+                "allowed_stages": ["paper"],
+                "allowed_asset_classes": ["equity", "future"],
+                "gross_limit": 0.25,
+                "net_limit": 0.25,
+                "max_leverage": 0.25,
+                "max_single_name_weight": 0.10,
+                "min_cash_reserve_pct": 0.50,
+                "drawdown_actions": {"warn": 0.04, "risk_off": 0.08},
+            },
+            provenance={
+                "source": "risk_officer_draft",
+                "risk_persona_id": "persona-risk-officer",
+                "input_digest": f"gen2-redraft-{inputs.version}",
+            },
+        )
+
+    monkeypatch.setattr(
+        PersonaProvisioningCoordinator,
+        "_drafter",
+        lambda self: _version_aware_drafter,
+    )
+
+    repair_invocations: List[Dict[str, Any]] = []
+    orig_repair = PersonaProvisioningCoordinator.repair_paper_pool_risk_policy
+
+    def _spy_repair(self: PersonaProvisioningCoordinator, **kwargs: Any) -> Dict[str, Any]:
+        repair_invocations.append(dict(kwargs))
+        return orig_repair(self, **kwargs)
+
+    monkeypatch.setattr(PersonaProvisioningCoordinator, "repair_paper_pool_risk_policy", _spy_repair)
+
+    # 6. Run real _reconcile_paper_enrollment_once(): must pass gen-2 binding_id, redraft v2.0 with
+    #    drawdown_actions, bind the new P-4 approval onto gen-2 pool, and renew cleanly in one tick.
+    renewed_count = _reconcile_paper_enrollment_once()
+    assert renewed_count == 1, (
+        (world.provisioning_store.get(TENANT, base_rec.idempotency_key).references or {}).get(
+            "paper_risk_policy_renewal"
+        ),
+        repair_invocations,
+    )
+    assert len(repair_invocations) == 2
+    assert all(call.get("capital_pool_id") == gen2_ids.capital_pool_id for call in repair_invocations)
+    assert all(call.get("binding_id") == gen2_ids.persona_capital_binding_id for call in repair_invocations)
+    assert all(call.get("binding_id") != gen1_ids.persona_capital_binding_id for call in repair_invocations)
+    assert len(draft_inputs_seen) == 1
+    assert draft_inputs_seen[0].version == "2.0"
+    assert draft_inputs_seen[0].instruments == ("2330.TW",)
+
+    updated_pool = world.cap_main.pool_store.get(gen2_ids.capital_pool_id)
+    assert updated_pool is not None
+    new_approval_id = updated_pool.metadata["profile_mapping_approval_id"]
+    assert new_approval_id != old_approval_id
+    assert new_approval_id.startswith("apv-risk-profile-")
+    assert updated_pool.metadata["risk_policy"]["version"] == "2.0"
+    assert updated_pool.metadata["risk_policy"]["drawdown_actions"] == {"warn": 0.04, "risk_off": 0.08}
+
+    stored = world.provisioning_store.get(TENANT, base_rec.idempotency_key)
+    assert stored is not None
+    assert "paper_enrollment" not in (stored.references or {})
+    renewal_ref = (stored.references or {})["paper_risk_policy_renewal"]
+    assert renewal_ref["status"] == "renewed"
+    assert renewal_ref["approval_id"] == new_approval_id
+    assert renewal_ref["approval_expires_at"]
+    assert datetime.fromisoformat(renewal_ref["next_check_at"].replace("Z", "+00:00")) > now + timedelta(hours=10)
+
+    # Order-time EvaluateOrderRiskGate now admits orders on the redrafted gen-2 pool.
+    algo = PaperExecutionAlgorithm(
+        initial_cash=10_000_000.0,
+        deployment_stage="paper",
+        capital_pool_id=gen2_ids.capital_pool_id,
+        risk_policy=None,
+        risk_policy_id=None,
+        capital_pool_reader=lambda pid: (
+            world.cap_main.pool_store.get(pid).to_dict()
+            if world.cap_main.pool_store.get(pid) is not None
+            else None
+        ),
+    )
+    verdict = algo.EvaluateOrderRiskGate(
+        symbol="2330.TW",
+        side="buy",
+        quantity=100,
+        price=600.0,
+        instrument_id="eq:2330",
+    )
+    assert verdict["accepted"] is True, verdict
+    assert verdict["risk_status"] == "succeeded"
+
+    # Next reconcile pass costs zero HTTP calls because next_check_at is ~16h in the future.
+    world.seen_http.clear()
+    assert _reconcile_paper_enrollment_once() == 0
+    assert world.seen_http == []
+
+
+def test_repair_paper_pool_risk_policy_gen2_unexpired_missing_drawdown_actions_has_no_gen1_assumptions(
+    servant_paper_world: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC2: Direct coordinator.repair_paper_pool_risk_policy WITHOUT explicit binding_id on an active
+    generation-2 trader_servant_paper_book whose unexpired (within 8h renewal window) v1.0 policy is
+    missing drawdown_actions must resolve generation-2 binding_id from the ledger (zero gen-1
+    PersonaCapitalBinding mismatch even when retired gen-1 binding still exists) and redraft v2.0
+    instead of no-oping on the unexpired broken policy."""
+    from datetime import timedelta
+
+    from services.capital.risk_policy import capital_pool_approval_digest, risk_policy_digest
+    from services.control_plane.bff.personas.trader_paper_book import (
+        trader_paper_book_generation_ids,
+    )
+    from services.governance import main as gov_main
+
+    world = servant_paper_world
+    gen1_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 1)
+    gen2_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 2)
+    coordinator = personas_service._chain_paper_capital_coordinator(TENANT)
+
+    # Create and retire gen-1 pool + PCB, then create active gen-2 pool + PCB.
+    coordinator.ensure_chain_paper_capital(
+        tenant_id=TENANT,
+        persona_id=SERVANT_PERSONA,
+        capital_pool_id=gen1_ids.capital_pool_id,
+        binding_id=gen1_ids.persona_capital_binding_id,
+        requested_by="trader-user-1",
+        currency="TWD",
+        name=f"{SERVANT_PERSONA} trader paper pool",
+        budget=10_000_000.0,
+        mandate="user_private_agora_servant_paper_book",
+        labels={"paper_only": True},
+    )
+    coordinator.retire_chain_paper_capital(
+        tenant_id=TENANT,
+        persona_id=SERVANT_PERSONA,
+        capital_pool_id=gen1_ids.capital_pool_id,
+        binding_id=gen1_ids.persona_capital_binding_id,
+    )
+    coordinator.ensure_chain_paper_capital(
+        tenant_id=TENANT,
+        persona_id=SERVANT_PERSONA,
+        capital_pool_id=gen2_ids.capital_pool_id,
+        binding_id=gen2_ids.persona_capital_binding_id,
+        requested_by="trader-user-1",
+        currency="TWD",
+        name=f"{SERVANT_PERSONA} trader paper pool",
+        budget=10_000_000.0,
+        mandate="user_private_agora_servant_paper_book",
+        labels={"paper_only": True},
+    )
+
+    starting = resolve_trader_paper_starting_capital(as_of="2026-12-02T04:02:00Z")
+    base_rec = trader_paper_book_provisioning_record(
+        TENANT,
+        SERVANT_PERSONA,
+        requested_by="trader-user-1",
+        starting_capital=starting,
+        created_at="2026-12-02T04:02:00Z",
+    )
+    reserved, _ = world.provisioning_store.reserve(
+        tenant_id=base_rec.tenant_id,
+        idempotency_key=base_rec.idempotency_key,
+        request_hash=base_rec.request_hash,
+        normalized_name=base_rec.normalized_name,
+        persona_id=base_rec.persona_id,
+        request_payload=base_rec.request_payload,
+    )
+    leased = world.provisioning_store.acquire(
+        reserved.tenant_id,
+        reserved.idempotency_key,
+        lease_owner="seed-gen2-ac2",
+        lease_seconds=180,
+    )
+    assert leased is not None
+    leased.state = "succeeded"
+    leased.current_step = "trader_paper_book_provisioned"
+    leased.result = {
+        "status": "trader_paper_book_provisioned",
+        "book_kind": "trader_servant_paper_book",
+        "capital_pool_id": gen2_ids.capital_pool_id,
+        "persona_capital_binding_id": gen2_ids.persona_capital_binding_id,
+        "book_generation": 2,
+    }
+    leased.references = {
+        "book_generation": {
+            "generation": 2,
+            "previous_generation": 1,
+            "symbols": ["2330.TW"],
+            "currency": "TWD",
+        }
+    }
+    world.provisioning_store.release(leased, lease_owner="seed-gen2-ac2", lease_seconds=180)
+
+    old_policy = {
+        "risk_policy_id": f"rp-{gen2_ids.capital_pool_id}",
+        "version": "1.0",
+        "status": "active",
+        "allowed_stages": ["paper"],
+        "allowed_asset_classes": ["equity", "future"],
+        "gross_limit": 0.25,
+        "net_limit": 0.25,
+        "max_leverage": 0.25,
+        "max_single_name_weight": 0.10,
+        "min_cash_reserve_pct": 0.50,
+    }
+    old_policy_digest = risk_policy_digest(old_policy)
+    unexpired_old_id = "apv-risk-profile-gen2-v1-unexpired-no-drawdown"
+    now = datetime.now(timezone.utc)
+    pool_obj = world.cap_main.pool_store.get(gen2_ids.capital_pool_id)
+    assert pool_obj is not None
+    pool_obj = world.cap_main.pool_store.patch(
+        gen2_ids.capital_pool_id,
+        patch={
+            "metadata": {
+                **dict(pool_obj.metadata or {}),
+                "tenant_id": TENANT,
+                "persona_id": SERVANT_PERSONA,
+                "execution_context": "paper",
+                "requested_risk_profile": "low",
+                "require_approved_profile_mapping": True,
+                "profile_mapping_approval_id": unexpired_old_id,
+                "risk_policy": copy.deepcopy(old_policy),
+            }
+        },
+        updated_at=(now - timedelta(hours=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    pool_digest = capital_pool_approval_digest(pool_obj.to_dict())
+    gov_main.store.rows[unexpired_old_id] = {
+        "decision_id": unexpired_old_id,
+        "event_id": f"evt-{unexpired_old_id}",
+        "tenant_id": TENANT,
+        "owner_user_id": "pantheon-dev-persona-enrollment-proposer",
+        "risk_level": "low",
+        "capital_pool_id": gen2_ids.capital_pool_id,
+        "persona_id": SERVANT_PERSONA,
+        "target_type": "capital_pool_activation",
+        "target_id": gen2_ids.capital_pool_id,
+        "target_version": pool_digest,
+        "decision_state": "decided",
+        "decision": "approved",
+        "actor_role": "automated_gate",
+        "actor_id": "pantheon-dev-paper-provisioner",
+        "rationale": "Legacy pre-drawdown_actions paper gate approval",
+        "conditions": [],
+        "evidence_refs": [],
+        "candidate_digest": old_policy_digest,
+        "created_at": (now - timedelta(hours=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "decided_at": (now - timedelta(hours=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": (now - timedelta(hours=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expires_at": (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "version": 2,
+        "metadata": {
+            "subject": {
+                "pool_id": gen2_ids.capital_pool_id,
+                "requested_risk": "low",
+                "risk_policy_id": old_policy["risk_policy_id"],
+                "risk_policy_version": "1.0",
+                "risk_policy_digest": old_policy_digest,
+                "risk_direction": "neutral",
+                "risk_comparison": {},
+                "risk_officer_draft": {
+                    "provenance": {"source": "risk_officer_draft", "input_digest": "legacy-v1"},
+                    "policy": copy.deepcopy(old_policy),
+                },
+            }
+        },
+    }
+
+    monkeypatch.setattr(
+        PersonaProvisioningCoordinator,
+        "_drafter",
+        lambda self: (
+            lambda inputs: DraftResult(
+                True,
+                policy={
+                    "risk_policy_id": inputs.policy_id,
+                    "version": inputs.version,
+                    "status": "active",
+                    "allowed_stages": ["paper"],
+                    "allowed_asset_classes": ["equity", "future"],
+                    "gross_limit": 0.25,
+                    "net_limit": 0.25,
+                    "max_leverage": 0.25,
+                    "max_single_name_weight": 0.10,
+                    "min_cash_reserve_pct": 0.50,
+                    "drawdown_actions": {"warn": 0.04, "risk_off": 0.08},
+                },
+                provenance={
+                    "source": "risk_officer_draft",
+                    "risk_persona_id": "persona-risk-officer",
+                    "input_digest": f"gen2-redraft-unexpired-{inputs.version}",
+                },
+            )
+        ),
+    )
+
+    # Omit binding_id explicitly: coordinator must resolve gen-2 binding_id from the gen-2 ledger row.
+    direct_pass1 = coordinator.repair_paper_pool_risk_policy(
+        tenant_id=TENANT,
+        persona_id=SERVANT_PERSONA,
+        capital_pool_id=gen2_ids.capital_pool_id,
+        requested_by="direct-repair-check",
+    )
+    assert direct_pass1["persona_capital_binding_id"] == gen2_ids.persona_capital_binding_id
+    assert direct_pass1["repaired"] is False
+    owner_req = direct_pass1["owner_decision_request"]
+    assert owner_req["paper_gate_status"] == "decided_approved_by_automated_gate", owner_req
+    assert "risk_policy_draft_missing_limit:drawdown_actions" in str(
+        owner_req.get("risk_officer_redraft_requested") or ""
+    )
+    direct_pass2 = coordinator.repair_paper_pool_risk_policy(
+        tenant_id=TENANT,
+        persona_id=SERVANT_PERSONA,
+        capital_pool_id=gen2_ids.capital_pool_id,
+        requested_by="direct-repair-check",
+        approval_decision_id=owner_req["governance_proposal_id"],
+        risk_policy_version=owner_req["candidate_risk_policy_version"],
+    )
+    assert direct_pass2["persona_capital_binding_id"] == gen2_ids.persona_capital_binding_id
+    assert direct_pass2["repaired"] is True
+    assert direct_pass2["after_resolution"]["resolved"] is True
+    assert direct_pass2["after_resolution"]["profile_mapping_approval_id"] == owner_req["governance_proposal_id"]
+    repaired_pool = world.cap_main.pool_store.get(gen2_ids.capital_pool_id)
+    assert repaired_pool is not None
+    assert repaired_pool.metadata["risk_policy"]["version"] == "2.0"
+    assert repaired_pool.metadata["risk_policy"]["drawdown_actions"] == {"warn": 0.04, "risk_off": 0.08}

@@ -194,22 +194,25 @@ class TestExactRunCorrelation:
 
     def test_hung_dispatch_process_is_killed_without_resubmission(self):
         import subprocess
-        import time
 
         calls = []
+        run_timeouts = []
 
         def runner(cmd, **kwargs):
             calls.append(cmd[3])
             if cmd[3] == "cron.add":
                 return _run_result('{"id":"job-1"}')
-            return subprocess.run([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+            run_timeouts.append(kwargs.get("timeout"))
+            # The child outlives any sane deadline (60 s); only the forwarded subprocess
+            # timeout can end it, by killing it and raising TimeoutExpired. A transport that
+            # dropped the timeout would return normally after the child and not raise.
+            return subprocess.run([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
 
         transport = _make_transport(run_func=runner, poll_timeout=0.1)
-        started = time.monotonic()
         with pytest.raises(subprocess.TimeoutExpired):
             transport(_build_dispatch_request())
-        assert time.monotonic() - started < 1.0
         assert calls == ["cron.add", "cron.run"]
+        assert run_timeouts and run_timeouts[0] is not None and run_timeouts[0] < 60
 
     def test_rpc_that_never_returns_terminal_status_hits_timeout_not_wrong_run(self):
         """The target run never reaches a terminal status within the

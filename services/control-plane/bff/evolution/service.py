@@ -14,6 +14,10 @@ import json
 import logging
 import os
 import re
+import sys
+import time
+from collections import OrderedDict
+from threading import Lock
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from services.control_plane.bff.research import discovery_projection
@@ -1096,6 +1100,59 @@ EVOLUTION_JOURNAL_UNCLASSIFIED = "unclassified"
 EVOLUTION_JOURNAL_MAX_INCIDENT_READS = 100
 
 
+class JournalIncidentClassCache:
+    """Only derived classes, scoped by caller/tenant; never retains owner records.
+
+    Lazy expiry and LRU eviction bound each router process to 2048 entries and
+    1 MiB of accounted memory. Thirty seconds is an absolute, non-sliding TTL.
+    """
+
+    max_entries = 2048
+    max_bytes = 1024 * 1024
+    ttl = 30.0
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._entries: OrderedDict[Tuple[str, str], Tuple[float, str, int]] = OrderedDict()
+        self._bytes = 0
+        self._lock = Lock()
+
+    def _expire(self, now: float) -> None:
+        for key, (expires, _, size) in list(self._entries.items()):
+            if expires <= now:
+                del self._entries[key]
+                self._bytes -= size
+
+    def get(self, scope: str, incident_id: str) -> Optional[str]:
+        with self._lock:
+            self._expire(self._clock())
+            key = (scope, incident_id)
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry[1]
+
+    def put(self, scope: str, incident_id: str, subject_class: str) -> None:
+        key = (scope, incident_id)
+        # Include tuple, strings, timestamp, integer and conservative map-node
+        # overhead; arbitrary-length ids are accounted before admission.
+        size = sum(sys.getsizeof(v) for v in (key, scope, incident_id, subject_class, 0.0, 0)) + 256
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            previous = self._entries.pop(key, None)
+            if previous:
+                self._bytes -= previous[2]
+            if size > self.max_bytes:
+                return
+            while self._entries and (len(self._entries) >= self.max_entries or self._bytes + size > self.max_bytes):
+                _, evicted = self._entries.popitem(last=False)
+                self._bytes -= evicted[2]
+            self._entries[key] = (now + self.ttl, subject_class, size)
+            self._bytes += size
+
+
 def evolution_journal_incident_ref(decision: Dict[str, Any]) -> str:
     meta = _meta_dict(decision)
     return str(
@@ -1150,6 +1207,7 @@ def evolution_journal_subject_class(
     incidents_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
     personas_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
     unresolved_incident_ids: Optional[Collection[str]] = None,
+    incident_classes: Optional[Mapping[str, str]] = None,
 ) -> str:
     """strategy | infrastructure | deployment | test | unclassified from recorded owner fields.
 
@@ -1163,6 +1221,8 @@ def evolution_journal_subject_class(
     if own:
         return own
     incident_ref = evolution_journal_incident_ref(decision)
+    if incident_ref and incident_ref in (incident_classes or {}):
+        return incident_classes[incident_ref]
     incident = (incidents_by_id or {}).get(incident_ref) if incident_ref else None
     if isinstance(incident, dict):
         return _incident_subject_class(incident) or "strategy"
@@ -1335,18 +1395,27 @@ def evolution_journal_surfaces(
     *,
     snapshot_at: str,
     dataset_surface_status_fn: Callable[..., Dict[str, Any]],
+    parallel_map: Optional[Callable[[Callable[[Any], Any], List[Any]], List[Any]]] = None,
 ) -> Dict[str, Any]:
-    source_surfaces = {
-        "evolution_decisions": dataset_surface_status_fn("evolution_decisions", snapshot_at=snapshot_at),
-        "postmortems": dataset_surface_status_fn("postmortems", snapshot_at=snapshot_at),
-        "freeze_orders": dataset_surface_status_fn("freeze_orders", snapshot_at=snapshot_at),
-        "rollbacks": dataset_surface_status_fn("all_rollbacks", snapshot_at=snapshot_at),
-        "approval_decisions": dataset_surface_status_fn("approval_decisions", snapshot_at=snapshot_at),
-        "personas": dataset_surface_status_fn("personas", snapshot_at=snapshot_at),
-        "persona_bindings": dataset_surface_status_fn("persona_bindings", snapshot_at=snapshot_at),
-        "runtime_bindings": dataset_surface_status_fn("runtime_bindings", snapshot_at=snapshot_at),
-        "incidents": dataset_surface_status_fn("incidents", snapshot_at=snapshot_at),
-    }
+    datasets = (
+        ("evolution_decisions", "evolution_decisions"),
+        ("postmortems", "postmortems"),
+        ("freeze_orders", "freeze_orders"),
+        ("rollbacks", "all_rollbacks"),
+        ("approval_decisions", "approval_decisions"),
+        ("personas", "personas"),
+        ("persona_bindings", "persona_bindings"),
+        ("runtime_bindings", "runtime_bindings"),
+        ("incidents", "incidents"),
+    )
+
+    def _status(pair: Tuple[str, str]) -> Dict[str, Any]:
+        return dataset_surface_status_fn(pair[1], snapshot_at=snapshot_at)
+
+    # ``parallel_map`` preserves input order and re-raises the first error, so
+    # the result equals the sequential evaluation.
+    statuses = list((parallel_map or (lambda fn, items: [fn(i) for i in items]))(_status, list(datasets)))
+    source_surfaces = {key: status for (key, _), status in zip(datasets, statuses)}
     # Composed mutation_review surface
     mutation_statuses = [
         source_surfaces["evolution_decisions"].get("status", "ok"),

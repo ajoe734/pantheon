@@ -381,6 +381,10 @@ COLLECTOR_SOURCE_SPECS: tuple[dict[str, Any], ...] = (
      "type": "market", "class": "market_daily", "dataset": "tw_trading_holidays", "attribution": True, "cadence": 86400},
     {"id": "collector-tw-trading-suspension", "provider": "TWSE TWTAWU and TPEx sprcHis official trading suspension records (web, collector host)",
      "type": "market", "class": "market_daily", "dataset": "tw_trading_suspension", "attribution": True, "cadence": 86400},
+    {"id": "collector-tw-corporate-actions", "provider": "TWSE and TPEx official capital-event reference prices and halt windows (collector host)",
+     "type": "market", "class": "market_daily", "dataset": "tw_corporate_action",
+     "extra_datasets": ("tw_corporate_action_capture",), "attribution": True, "cadence": 86400,
+     "max_records": 1000},
     {"id": "collector-tw-twse-taiex-history", "provider": "TWSE MI_5MINS_HIST TAIEX daily OHLC history (web, collector host)",
      "type": "market", "class": "market_daily", "dataset": "tw_index_daily", "attribution": True, "cadence": 86400},
     {"id": "collector-library-books", "provider": "Operator book library (collector host)", "type": "paper", "class": ("news", "book"),
@@ -1288,6 +1292,21 @@ TW_CHIP_REFRESH_PROFILES = {
         "venues": ["TPEx"],
         "max_records": TW_OFFICIAL_CHIP_FULL_MARKET_MAX_RECORDS, "full_market": True,
     },
+    # TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210: the official company profile (industry code) of each venue.
+    # Not a trading session: no publication schedule, at most one fetch per venue and Taipei day, whole market in
+    # one run (TWSE ~1100 / TPEx ~900 companies; a larger response FAILS the run instead of being cut).
+    "tw-official-twse-industry-classification": {
+        "base": "tw-twse-tpex-official-market", "dataset": "tw_industry_classification",
+        "schema_hash": "tw_industry_classification.v1",
+        "venues": ["TWSE"],
+        "max_records": TW_OFFICIAL_CHIP_FULL_MARKET_MAX_RECORDS, "whole_market": True, "company_profile": True,
+    },
+    "tw-official-tpex-industry-classification": {
+        "base": "tw-twse-tpex-official-market", "dataset": "tw_industry_classification",
+        "schema_hash": "tw_industry_classification.v1",
+        "venues": ["TPEx"],
+        "max_records": TW_OFFICIAL_CHIP_FULL_MARKET_MAX_RECORDS, "whole_market": True, "company_profile": True,
+    },
     "tw-taifex-institutional-positions": {
         "base": "tw-taifex-futures-options-chip", "dataset": "taifex_futures_chip",
         "schema_hash": "tw_taifex_futures_chip.v1",
@@ -1325,6 +1344,7 @@ _CANONICAL_DEFINITIONS += tuple(
             test_manifest_ref=(
                 "evidence://TW-FUNDAMENTAL-FEATURES-HOSTED-20261114" if profile["base"] == "tw-finmind-fundamentals"
                 else "evidence://REGIME-DATA-TAIFEX-TX-DAILY-20261114" if profile["dataset"] == "taifex_tx_daily"
+                else "evidence://TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210" if profile.get("company_profile")
                 else "evidence://REGIME-DATA-TW-CHIP-SCHEDULE-20261114"),
             metadata={**_BASE_DEFINITIONS[profile["base"]].metadata,
                       "refresh_profile": profile})

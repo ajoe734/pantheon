@@ -1,0 +1,225 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "DEV-ACCEPT-HOSTED-INPUT-PROBES-20261203",
+  "title": "Run release probes that need hosted-internal inputs inside their hosted container",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "generated_at": "2026-12-03T19:25:00Z",
+  "base_commit_sha": "8b643bdf39b70dc18650bc648baca1602dca0ca1",
+  "delivery_state": "source_ready_for_review",
+  "hosted_acceptance": {
+    "claimed": false,
+    "status": "pending_hosted_root_verdict",
+    "note": "Functional source evidence only; worker has no dev VM or SSH access. Hosted acceptance will be read by the remediation mechanisms owner on the verdict artifact of the first Root serving this change. Until then this chain stays merged or deployed, never accepted."
+  },
+  "register_class": {
+    "file": "docs/operations/problem-register.md",
+    "row": "Chain acceptance probes that need hosted-internal inputs are skipped on every Root",
+    "register_modified": false
+  },
+  "changed_files": [
+    "scripts/dev_acceptance_stage.py",
+    "scripts/test_dev_acceptance_stage.py",
+    "acceptance/README.md",
+    "acceptance/probes/paper-ledger-carry-across-bindings",
+    "acceptance/probes/paper-parked-decision-superseded",
+    "acceptance/probes/paper-parked-operator-pause",
+    "acceptance/probes/daily-bars-volume",
+    "acceptance/daily_bars_volume.py",
+    "acceptance/test_daily_bars_volume.py",
+    "docs/deployment/evidence/DEV-ACCEPT-HOSTED-INPUT-PROBES-20261203/evidence.json"
+  ],
+  "unchanged_scoped_files": {
+    ".github/workflows/nonprod-deploy.yml": "No change needed: job dev-acceptance-stage step 'Run acceptance checks and probes' (lines 4106-4107 and 4329-4355) already exports DEV_DEPLOY_SSH_HOST, DEV_DEPLOY_SSH_USER, DEV_DEPLOY_SSH_KEY_FILE, DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE, and safe_path with ssh/scp/ssh-keygen, and remains advisory (continue-on-error: true, exit 0)."
+  },
+  "compose_service_proof": {
+    "compose_file": "docker-compose.yml",
+    "compose_project": "pantheon",
+    "env_vars_or_secrets_added_to_any_service": 0,
+    "tokens_minted": 0,
+    "probes": {
+      "probe:paper-ledger-carry-across-bindings": {
+        "file": "acceptance/probes/paper-ledger-carry-across-bindings",
+        "declared_service": "paper-fleet-reconciler",
+        "compose_lines": "3001-3073",
+        "profiles": ["execution", "root"],
+        "restart": "unless-stopped",
+        "inputs_verified_in_compose": {
+          "PANTHEON_PERFORMANCE_STATE_ROOT": "/data/runtime/paper-performance (line 3049; volume runtime-data:/data/runtime line 3053)",
+          "PANTHEON_RUNTIME_MANAGER_URL": "http://runtime-manager:8081 (line 3018)",
+          "PANTHEON_RUNTIME_MANAGER_TOKEN": "${PANTHEON_RUNTIME_MANAGER_TOKEN:-runtime-control-internal} (line 3019)",
+          "PANTHEON_TELEMETRY_URL": "http://telemetry:8083 (line 3033)",
+          "PANTHEON_TELEMETRY_SERVICE_TOKEN": "${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal} (line 3026)",
+          "PANTHEON_TENANT_ID": "${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}} (line 3027)"
+        },
+        "probe_code_changes": "header_only"
+      },
+      "probe:paper-parked-decision-superseded": {
+        "file": "acceptance/probes/paper-parked-decision-superseded",
+        "declared_service": "paper-signal-producer",
+        "compose_lines": "3074-3148",
+        "profiles": ["execution", "root"],
+        "restart": "unless-stopped",
+        "inputs_verified_in_compose": {
+          "SIGNAL_STORE_URL": "redis://signal-store:6379 (line 3086)",
+          "PANTHEON_RUNTIME_MANAGER_URL": "http://runtime-manager:8081 (line 3088; plus existing runtime-manager auth lines 3089-3095)",
+          "PANTHEON_TELEMETRY_API_URL": "http://telemetry:8083 (line 3099)",
+          "PANTHEON_TELEMETRY_SERVICE_TOKEN": "${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal} (line 3096)",
+          "PANTHEON_TENANT_ID": "${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}} (line 3111)"
+        },
+        "probe_code_changes": "Added compose-service header and _telemetry_config() fallback from PANTHEON_TELEMETRY_URL to PANTHEON_TELEMETRY_API_URL and from ACCEPTANCE_TELEMETRY_READ_TOKEN to configured_service_token('PANTHEON_TELEMETRY_SERVICE_TOKEN'), plus X-Tenant-Id header from PANTHEON_TENANT_ID required by services/telemetry/auth.py:192 (matching acceptance/probes/paper-risk-policy-binding:78-83 inside pantheon-paper-signal-producer-1). Missing inputs still exit 77 with 'missing read-only probe configuration'."
+      },
+      "probe:paper-parked-operator-pause": {
+        "file": "acceptance/probes/paper-parked-operator-pause",
+        "declared_service": "paper-signal-producer",
+        "compose_lines": "3074-3148",
+        "profiles": ["execution", "root"],
+        "restart": "unless-stopped",
+        "inputs_verified_in_compose": {
+          "SIGNAL_STORE_URL": "redis://signal-store:6379 (line 3086)",
+          "PANTHEON_RUNTIME_MANAGER_URL": "http://runtime-manager:8081 (line 3088; plus existing runtime-manager auth lines 3089-3095 and PANTHEON_TENANT_ID line 3111)"
+        },
+        "probe_code_changes": "header_only (merged with PAPER-PAUSED-PARKED-RETENTION-20261203 #8371; retains PAPER-PAUSED-PARKED-RETENTION-20261203 owner and all deadline, frozen-window, receipt, and no-fill checks alongside acceptance-compose-service: paper-signal-producer)"
+      },
+      "probe:daily-bars-volume": {
+        "file": "acceptance/probes/daily-bars-volume",
+        "helper": "acceptance/daily_bars_volume.py",
+        "declared_service": "source-ingest-scheduler",
+        "compose_lines": "433-495",
+        "profiles": ["root", "workers"],
+        "restart": "${SOURCE_INGEST_CONTROLLER_RESTART_POLICY:-unless-stopped}",
+        "inputs_verified_in_compose": {
+          "SOURCE_INGEST_API_URL": "http://source-ingest:8097 (line 446; GET /api/source-ingest/health requires no auth token per services/source_ingestion/routers/observability.py:74)"
+        },
+        "probe_code_changes": "Added compose-service header to acceptance/probes/daily-bars-volume; acceptance/daily_bars_volume.py resolve_base_url() prefers ACCEPTANCE_SOURCE_INGEST_URL and falls back to SOURCE_INGEST_API_URL, exiting 77 when neither is set."
+      }
+    }
+  },
+  "transport_and_isolation_contract": {
+    "header_name": "acceptance-compose-service",
+    "header_window_lines": 20,
+    "transport": "scripts/dev_vm_ssh.sh exec",
+    "container_lookup": "docker ps --filter label=com.docker.compose.project=pantheon --filter label=com.docker.compose.service=<service> --filter status=running (skips com.docker.compose.oneoff=True)",
+    "runner_secrets_forwarded_to_container": false,
+    "runner_env_allowlist": [
+      "PATH", "HOME", "LANG",
+      "RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+      "DEV_DEPLOY_SSH_HOST", "DEV_DEPLOY_SSH_USER", "REMOTE_USER",
+      "DEV_DEPLOY_SSH_PORT", "DEV_DEPLOY_SSH_TIMEOUT",
+      "DEV_DEPLOY_SSH_KEY_FILE", "DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE"
+    ],
+    "container_filesystem_writes": 0,
+    "in_container_timeout_watchdog": "CONTAINER_TIMEOUT_WATCHDOG (POSIX sh inside docker exec -i, zero disk writes) runs each probe in its own session/process group (setsid when available), preserves stdin via fd 3, enforces the per-probe timeout inside the container via SIGALRM -> SIGTERM -> up to 2s grace -> SIGKILL to the entire probe process group (exiting 124), kills its timer process group immediately on fast exit, and traps TERM/INT/HUP. VM-side timeout(1) wraps docker exec at timeout + 12s only as a safety bound against a wedged daemon.",
+    "stdin_streaming": "Probe source and AST-discovered acceptance/*.py helpers are streamed as JSON on stdin to an in-memory MetaPathFinder/Loader bootstrap; services/* modules are loaded from the deployed image at container WORKDIR.",
+    "output_redaction": "Two-layer redaction: container bootstrap redacts container env values ending in _SECRET/_TOKEN/_PASSWORD before leaving the container; runner stage redacts runner env secrets (including partial output on exit 124) and clips to DETAIL_LIMIT (2000 chars).",
+    "failure_reasons": {
+      "missing_running_container": "probe_container_unavailable (status=failed, never skipped)",
+      "transport_or_ssh_error": "probe_transport_failed (status=failed, never skipped)"
+    },
+    "verdict_semantics_unchanged": true,
+    "new_blocking_deploy_gate_added": false
+  },
+  "runtime_budget": {
+    "recurring_jobs_added": 0,
+    "persistent_writers_added": 0,
+    "daily_storage_growth_bytes": 0,
+    "container_disk_writes_bytes": 0,
+    "cadence": "per dev Root release acceptance stage (on-demand post-switch, never scheduled)",
+    "sessions_per_root": "at most 1 SSH + docker exec session per container-declared probe (currently 4 probes)",
+    "per_probe_timeout_seconds": 300,
+    "in_container_kill_grace_seconds": 2,
+    "vm_outer_timeout_seconds": 312,
+    "local_transport_timeout_seconds": 317,
+    "max_bundle_modules": 32,
+    "max_bundle_bytes": 2097152,
+    "stage_time_bound": "Worst-case ceiling for the 4 declared container probes is 4 x (300s + 2s in-container kill grace) = 1208s (~20.1 min), bounded externally at 312s per VM docker exec and 317s per runner SSH call, well within the existing 120-minute dev-acceptance-stage job budget alongside the 720s crawl deadline; typical read-only probe runtime is <2s each (<10s total).",
+    "cleanup": "In-container POSIX sh watchdog (CONTAINER_TIMEOUT_WATCHDOG) isolates each probe in its own setsid session/process group, sends SIGTERM then SIGKILL (after up to 2s grace) to the entire probe process group on timeout and exits 124, and immediately kills its own timer process group on early exit; VM-side timeout(1) at timeout + 12s bounds only a wedged docker exec client/daemon; zero temporary files or persistent state created inside containers (verified with docker diff unchanged) or on the dev VM."
+  },
+  "acceptance_criteria_verification": {
+    "AC1_header_and_readme": "passed - # and // acceptance-compose-service parsed in first 20 lines; documented next to acceptance-owner in acceptance/README.md; probes without it run on runner unchanged.",
+    "AC2_dev_vm_ssh_stdin_streaming_no_secrets_no_writes": "passed - verified by test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets, test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_names, and test_container_timeout_terminates_in_container_probe_and_children_without_disk_writes (plus real-Docker docker diff unchanged).",
+    "AC3_exit_mapping_redaction_clipping_timeout_failure_reasons": "passed - verified by test_container_probe_exit_mapping_timeout_and_verdict, test_container_timeout_terminates_in_container_probe_and_children_without_disk_writes (proving probe PID, SIGTERM-ignoring grandchild PID, and streamed Python probe PID are gone after timeout with exit 124 and partial-output redaction), test_container_unavailable_and_transport_failures_are_failed_never_skipped, test_container_probe_without_configured_ssh_transport_fails_closed_never_skips, and test_container_probe_output_is_redacted_and_clipped.",
+    "AC4_four_probes_proven_from_docker_compose": "passed - all four probes declare services whose docker-compose.yml environment already holds every input read; zero env vars or secrets added; zero tokens minted.",
+    "AC5_verdict_semantics_and_advisory_stage": "passed - verdict_status unchanged, nonprod-deploy.yml stays advisory with no blocking gate.",
+    "AC6_runtime_budget": "passed - documented in runtime_budget above (0 recurring jobs, 0 persistent writers, <=1 docker exec per declared probe bounded and terminated inside the container at 300s + <=2s kill grace, zero leftover probe or timer processes).",
+    "AC7_focused_tests_and_previous_head_failures": {
+      "status": "passed",
+      "previous_head_sha": "1bb00fb6239dbec4ff715e648ee8e67893d29c52",
+      "previous_head_failures": [
+        {
+          "test": "scripts/test_dev_acceptance_stage.py::test_compose_service_header_parsing_and_repo_declarations",
+          "exit_code": 1,
+          "error": "KeyError: 'compose_service'"
+        },
+        {
+          "test": "scripts/test_dev_acceptance_stage.py::test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets",
+          "exit_code": 1,
+          "error": "TypeError: run_stage() got an unexpected keyword argument 'container_transport'"
+        }
+      ],
+      "p2_reopen_regression_previous_head_sha": "a2f1a3d66ffa3046917a8edf889190496c49e929",
+      "p2_reopen_regression_previous_head_failure": {
+        "test": "scripts/test_dev_acceptance_stage.py::test_container_timeout_terminates_in_container_probe_and_children_without_disk_writes",
+        "error": "Failed: in-container probe process 731 survived timeout"
+      }
+    },
+    "AC8_hosted_acceptance": "pending_hosted_root_verdict - to be read by remediation mechanisms owner on the first Root verdict artifact serving this change.",
+    "AC9_no_weakened_tests_changed_assertions_justified": {
+      "weakened_or_deleted_tests": 0,
+      "changed_assertions": [
+        {
+          "test": "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+          "justification": "All existing assertions (full probe id list including probe:cockpit-roster-under-concurrent-reads, exit 77 skips, ledger owner, pause_probe owner PAPER-PAUSED-PARKED-RETENTION-20261203 merged from #8371, paper_account_read_only_inputs_unavailable detail, persona-day excluded, verdict_status == 'passed') remain intact and an assertion verifying the 4 compose services dispatched was added. The test now supplies a local container_transport shim executing CONTAINER_PYTHON_BOOTSTRAP with the test's stripped env because container-declared probes intentionally fail closed with probe_transport_failed when SSH transport is unconfigured (tested directly by test_container_probe_without_configured_ssh_transport_fails_closed_never_skips)."
+        },
+        {
+          "test": "acceptance/test_daily_bars_volume.py::test_main_skips_when_the_service_url_is_unset",
+          "justification": "Also clears SOURCE_INGEST_API_URL alongside ACCEPTANCE_SOURCE_INGEST_URL so the skip test remains deterministic even if a host environment defines SOURCE_INGEST_API_URL."
+        }
+      ]
+    }
+  },
+  "validation": {
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py acceptance/test_daily_bars_volume.py services/execution/lean_runtime/test_paper_parked_operator_pause.py scripts/test_acceptance_workflows_truthful.py",
+        "exit_code": 0,
+        "result": "110 passed, 1 warning in 22.76s (verified on merged origin/dev head)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py -k retirement_hosted_probe",
+        "exit_code": 0,
+        "result": "1 passed, 180 deselected in 1.09s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k \"test_probe_reads_account_bytes_and_detects_a_reset or test_verified_closed_ancestor_segments_rebuild_all_three_hosted_shapes_and_pass_probe\"",
+        "exit_code": 0,
+        "result": "2 passed, 175 deselected in 1.03s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+        "exit_code": 0,
+        "result": "1 passed, 1 warning in 6.79s (local check confirming PR #8381 run 47176378282 job 144509970500 failure was an unrelated GitHub runner CPU-timing flake)"
+      },
+      {
+        "command": "python3 scripts/dev_acceptance_stage.py plan",
+        "exit_code": 0,
+        "result": "{\"checks\": 0, \"probes\": 22, \"container_probes\": 4, \"redacts_output\": true, \"mutating\": false}"
+      },
+      {
+        "command": "Real-Docker verification on redis:7-alpine (BusyBox ash) and pgvector/pgvector:0.8.0-pg16 (Debian dash) using build_container_remote_command(timeout=1, exec_argv=['sh','-c','sleep 20']), SIGTERM-ignoring grandchild, stdin+exit77 with timeout=30, docker top, docker diff, and docker rm -f (verified at commit 37a39fd54; scripts/dev_acceptance_stage.py unchanged across origin/dev merges)",
+        "exit_code": 0,
+        "result": "Both Alpine and Debian containers returned exit 124 on sleep 20 (1.21-1.23s) and SIGTERM-ignoring grandchild (3.14-3.16s) with docker top showing zero leftover sleep/watchdog processes and docker diff unchanged; stdin+exit77 returned 77 in 0.12s with timer cleaned up; temporary container cleanup exited 0 for both."
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "CI-REGISTRY-STRATEGY-SUMMARY-CPU-REDUCTION-FLAKE-20261203",
+      "scope": "outside_task_scope",
+      "location": "services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "observed_in": "PR #8381 head 98902f10024d9bf182eae2300e1a7359bde0df59, Branch CI Gate run 47176378282, job Service suites (misc) 144509970500 (2026-12-03T19:13:57Z)",
+      "symptom": "AssertionError: Expected >= 70% CPU reduction for default first page, got 63.2% (legacy=407.93ms, bounded=150.12ms); caused auto-integrator ci-red return on PR #8381 while passing locally (1 passed in 6.79s) and with all other Branch CI Gate test shards passing.",
+      "recommended_disposition": "Coordinator to attach to CI test-determinism / timing-flake class in docs/operations/problem-register.md or open a register entry for noisy GitHub runner CPU-ratio benchmark assertions."
+    }
+  ]
+}

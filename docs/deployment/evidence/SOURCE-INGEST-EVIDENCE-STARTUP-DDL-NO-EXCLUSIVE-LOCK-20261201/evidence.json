@@ -1,0 +1,47 @@
+{
+  "task_id": "SOURCE-INGEST-EVIDENCE-STARTUP-DDL-NO-EXCLUSIVE-LOCK-20261201",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "domain_owner": "cb4f6795",
+  "base": "origin/dev c0a4710b9 (branch task/SOURCE-INGEST-EVIDENCE-STARTUP-DDL-NO-EXCLUSIVE-LOCK-20261201), after PR 8154",
+  "hosted_behavior_claimed": false,
+  "hosted_proof_pending": "acceptance 5: quote the evidence_repository stage line of the first start after deploy and of the next Taiwan refresh restore showing ddl_skipped true, and the postgres log for that window showing no lock timeout from the bootstrap. No worker has hosted access; nothing was deployed or dispatched.",
+  "instance": "refresh run 46630518286, first start 2026-12-01 11:22:52Z: evidence_repository elapsed_s 15.26 error LockNotAvailable (ALTER TABLE ADD COLUMN IF NOT EXISTS, lock_timeout 15s), exit 11:23:24Z, second start 11:23:25Z succeeded; holder unknown (log_lock_waits off).",
+  "acceptance_1_catalog_check": "_bootstrap reads pg_attribute + pg_attrdef (attgenerated='s', col_description) for the seven projection columns; when all exist and the evidence_verified comment equals verification-record-v2 no ALTER TABLE and no COMMENT ON is issued. Stage facts: ddl_skipped, ddl_statements, ddl_attempts, ddl_lock_wait_s, ddl_lock_timeout_s, ddl_lock_budget_s. Generation expressions are compared from the catalog only: the stored pg_get_expr text and the expected source text are both normalized (casts, parentheses, whitespace, quoting and the link-types function schema removed) with no DDL and no temp table; a difference is reported as ddl_expression_drift and logged, never rewritten at start (a rewrite is a full table rewrite).",
+  "acceptance_2_indexes": "source_evidence_page_idx, source_evidence_summary_idx, source_evidence_linked_types_idx are created only when pg_index does not show them valid and ready. The concurrent lookup index path (_ensure_concurrent_lookup_indexes) is unchanged.",
+  "acceptance_3_bounded_retry": "A needed statement runs under SET lock_timeout per attempt (default 5 s, env SOURCE_INGEST_EVIDENCE_DDL_LOCK_TIMEOUT_S); SOURCE_INGEST_EVIDENCE_DDL_LOCK_BUDGET_S (default 60 s) is a monotonic deadline from the first DDL attempt. Each attempt's lock_timeout is clamped to the time left, LockNotAvailable (sqlstate 55P03) is retried with backoff 0.5 s doubling to 8 s and clamped to half the time left, and once the time left is under 10 ms the start raises EvidenceBootstrapLockTimeout(statement, attempts, waited_s, budget_s, timeout_s). The exception carries startup_facts (ddl_skipped false, ddl_failed_statement, ddl_attempts, ddl_lock_wait_s, ddl_lock_timeout_s, ddl_lock_budget_s, ddl_statements already executed), which runtime StartupClock merges into the failing evidence_repository stage line. Index statements use the same retry (before: no lock_timeout at all).",
+  "acceptance_4_tests": {
+    "file": "services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py",
+    "database": "real PostgreSQL 16 (docker postgres:16-alpine)",
+    "tests": [
+      "current schema: no ALTER TABLE, no COMMENT ON, no CREATE INDEX captured, and the bootstrap completes while another transaction holds ROW EXCLUSIVE (which would block ALTER and CREATE INDEX)",
+      "missing column still issues ALTER ... ADD COLUMN IF NOT EXISTS",
+      "stale marker issues the DROP/ADD rewrite once, then a restart skips",
+      "injected LockNotAvailable on the first ALTER is retried and the second attempt succeeds",
+      "lock held past the budget raises EvidenceBootstrapLockTimeout inside the stated budget",
+      "lock released within the budget: retry succeeds",
+      "expression drift is reported from the catalog with no DDL",
+      "budget shorter than one lock_timeout (0.8 s / 0.2 s) fails after one attempt inside the budget",
+      "late attempt clamped to the remaining budget (0.5 s / 1.2 s: 2 attempts, wait under 1.35 s)",
+      "unit: attempt timeout and backoff clamp to the remaining deadline",
+      "failed bootstrap: captured evidence_repository stage line carries error, ddl_attempts, ddl_lock_wait_s, ddl_lock_timeout_s, ddl_lock_budget_s"
+    ],
+    "against_origin_dev_pg_store": "6 failed (run with the old pg_store plus a shim for the new names so the file collects)",
+    "after": "11 passed; with test_source_evidence_lookup_plans, test_pg_store, test_pg_connection_reuse, test_cold_start_construction_stages, test_cold_start_stage_bounds, test_evidence_read_cost, test_quarter_evidence_owner_read: 144 passed, 1 skipped (exit 0, 62.7 s)",
+    "against_rejected_head_66321c49": "6 failed, 5 passed (current-schema temp-table assertion, drift, both budget tests, budget unit, failure stage line)"
+  },
+  "acceptance_6_register": "docs/operations/problem-register.md row 'Same class, construction stages that still grow after #8123'. No new persistent writer and no catalog write at start when the schema is current.",
+  "files": [
+    "services/source_ingestion/pg_store.py",
+    "services/source_ingestion/runtime.py",
+    "services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/SOURCE-INGEST-EVIDENCE-STARTUP-DDL-NO-EXCLUSIVE-LOCK-20261201/evidence.json"
+  ],
+  "review_rework_8240": {
+    "rejected_head": "66321c490525140fff39c43552f6cea1845bf2bf",
+    "fix_1_budget": "pg_store _DdlLockBudget: deadline, attempt_timeout(), next_backoff() clamp; reviewer repro (timeout 0.8 s, budget 0.2 s, ROW EXCLUSIVE held) now fails after one attempt within the 0.2 s budget",
+    "fix_2_failure_facts": "EvidenceBootstrapLockTimeout.startup_facts + runtime._StartupStage.__exit__ merges exc.startup_facts into the stage line",
+    "fix_3_catalog_only": "temp reference table (DROP TABLE / CREATE TEMP TABLE) removed; current-schema capture test asserts no TEMP TABLE and no DROP TABLE statement"
+  }
+}

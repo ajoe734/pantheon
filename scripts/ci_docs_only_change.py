@@ -54,6 +54,8 @@ IGNORED_MENTION_PATHSPECS = (
 DATA_ONLY_MENTIONS = {
     ("docs/operations/problem-register.md", "scripts/test_auto_deploy_dev_pair.py"):
         "compare-API fixture file names and is_non_build_input cases; never opened",
+    ("docs/operations/problem-register.md", "scripts/git/test_task_review_merge_gate.py"):
+        "a recorded handoff note in an audit-event fixture names the register; never opened",
 }
 
 

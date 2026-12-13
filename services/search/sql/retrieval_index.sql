@@ -58,6 +58,14 @@ BEGIN
     END IF;
 END $$;
 
+-- One active row per page (news, social, paper): an older capture of the same
+-- metadata.source_dedupe_key is deactivated, loses its embedding and points at the kept row.
+ALTER TABLE search_retrieval_index ADD COLUMN IF NOT EXISTS superseded_by VARCHAR(128);
+CREATE INDEX IF NOT EXISTS idx_search_retrieval_page_dedupe_key
+    ON search_retrieval_index (tenant_id, is_active, (NULLIF(btrim(metadata ->> 'source_dedupe_key'), '')))
+    WHERE source_type IN ('news', 'social', 'paper')
+      AND NULLIF(btrim(metadata ->> 'source_dedupe_key'), '') IS NOT NULL;
+
 -- Lexical Full-Text Search Index (GIN)
 CREATE INDEX IF NOT EXISTS idx_search_retrieval_tsv
     ON search_retrieval_index USING gin (tsv);

@@ -89,15 +89,15 @@ def evaluate(art, *, attest=True, with_dataset=True, **config):
 
 
 def test_screen_that_beats_whole_boundary_control_is_measured_and_both_variants_count():
-    gate, request, response, result = evaluate(artifact("top"))
+    # Excluding non-selected (non-trading) symbols from the aggregate Sharpe yields
+    # a finite screened OOS Sharpe, so the primary oos_sharpe comparison applies.
+    gate, request, response, result = evaluate(artifact("top", pool_count=2))
     contribution = result.details["screen_contribution"]
     assert contribution["status"] == "contributes"
-    # the recorded OOS window has zero-variance returns for the screened run, so the
-    # comparison falls back to after-cost total return
-    assert contribution["comparison_metric"] == "oos_total_return"
-    assert contribution["screened_oos_total_return"] > contribution["control_oos_total_return"]
+    assert contribution["comparison_metric"] == "oos_sharpe"
+    assert contribution["screened_oos_sharpe"] > contribution["control_oos_sharpe"]
     assert contribution["oos_improvement"] == pytest.approx(
-        contribution["screened_oos_total_return"] - contribution["control_oos_total_return"])
+        contribution["screened_oos_sharpe"] - contribution["control_oos_sharpe"])
     assert contribution["boundary_symbols"] == ["0050.TW", "2317.TW", "2330.TW"]
     # screen variant + entry variant each incremented the family counter
     assert contribution["trial_accounting"] == {
@@ -279,3 +279,135 @@ def test_colliding_selection_input_still_gets_contribution_comparison():
         build_request(art, dataset(recorded_market(attest_coverage=True))),
         {"artifact_bundle": {}},
     ) is not None
+
+
+# --- Unmodified default screen is selection-free (GATE-DEFAULT-SCREEN-SELECTION-FREE-20261205) ---
+
+TEMPLATE_FIXTURE = (Path(__file__).parents[2] / "tests" / "fixtures" / "template_demand_tw_bars.json")
+
+
+def _compiled_default_artifact():
+    from services.registry.alpha_template import load_library_templates
+    from services.research.template_demand_search import compile_template
+
+    ds = json.loads(TEMPLATE_FIXTURE.read_text())["dataset"]
+    template = next(t for t in load_library_templates() if t["template_id"] == "qlib_alpha158:KMID")
+    art = compile_template(
+        template, universe=["2330.TW", "0050.TW"],
+        demand={"tenant_id": "t", "demand_id": "rd-1"}, source_ref="registry:x", dataset=ds,
+    )
+    return art
+
+
+def _inputs(art):
+    request = build_request(art, dataset(recorded_market(attest_coverage=True)))
+    return ReplicationGate._screen_inputs(request, {})
+
+
+def test_compiled_template_default_screen_has_no_screen_inputs():
+    assert _inputs(_compiled_default_artifact()) is None
+
+
+def test_default_screen_with_real_selection_step_is_still_compared():
+    art = _compiled_default_artifact()
+    art["strategy_logic"]["screen"]["steps"].append(
+        {"kind": "rank", "side": "top", "refresh": "daily",
+         "count": {"const_param": "hc_default_min_size"}, "expression": {"ref": "hc_default_close"}})
+    assert _inputs(art) is not None
+
+
+def test_modified_default_constant_is_still_compared():
+    art = _compiled_default_artifact()
+    art["parameters"]["hc_default_min_size"] = 5
+    assert _inputs(art) is not None
+
+
+def _hypothesis_compiler_default_artifact():
+    """Gate artifact built through the real HypothesisCompiler for a card without screen_idea.
+
+    The proposer is a stub returning a valid proposal (the template's own signal rules, no
+    screen); the compiler pairs the code-owned default screen. Only the registry shell and the
+    TW execution parameters are taken from the template artifact.
+    """
+    from services.source_ingestion.hypothesis_compiler import COMPILED, CompilerStore, HypothesisCompiler
+
+    base = _compiled_default_artifact()
+    logic = copy.deepcopy(base["strategy_logic"])
+    for key in ("screen",):
+        logic.pop(key)
+    logic["inputs"] = [i for i in logic["inputs"] if not i["name"].startswith("hc_default_")]
+    execution_keys = {"market", "symbols", "bar_frequency", "data_source", "order_quantity",
+                      "quantity_type"}
+    params = {k: v for k, v in base["parameters"].items()
+              if not k.startswith("hc_default_") and k not in execution_keys}
+    controls = [c for c in base["mutation_surface"]["controls"]
+                if not c["parameter_key"].startswith("hc_default_")]
+    proposal = {"outcome": "factor_rule", "strategy_logic": logic, "parameters": params,
+                "mutation_surface": {"controls": controls, "immutable_parameters": []}}
+    span = "span 1"
+    card = {"claim": "claim 1", "testability": "testable",
+            "cited_spans": [{"source_record_id": "src-1", "start": 0, "end": len(span),
+                             "exact_text": span}]}
+    assert "screen_idea" not in card
+    outcome = HypothesisCompiler(lambda c, cat: copy.deepcopy(proposal), CompilerStore()).compile(card)
+    assert outcome.status == COMPILED, outcome.reason
+    draft = outcome.artifact
+    assert draft["default_pairing"]["screen"] == "whole_governed_tw_boundary.v1"
+    art = copy.deepcopy(base)
+    art["strategy_logic"] = draft["strategy_logic"]
+    art["parameters"] = {**draft["parameters"],
+                         **{k: base["parameters"][k] for k in execution_keys}}
+    art["mutation_surface"] = {
+        "controls": draft["mutation_surface"]["controls"],
+        "immutable_parameters": [k for k in art["parameters"] if k in execution_keys],
+    }
+    return art
+
+
+def test_hypothesis_compiler_default_draft_matches_template_candidate():
+    art = _hypothesis_compiler_default_artifact()
+    assert ReplicationGate._is_unmodified_default_screen(art)
+    assert _inputs(art) is None
+    art["parameters"]["symbols"] = ["2330.TW"]
+    gate, request, response, result = evaluate(art)
+    assert result.details.get("status") != "screen_dropped"
+    assert "screen_contribution" not in result.details
+    assert {
+        "oos_sharpe_exceeds_deflated_threshold",
+        "oos_max_drawdown_within_mandate",
+        "oos_minimum_round_trips_met",
+    } <= set(result.details["checks"])
+    assert gate.get_family_trial_count(result.details["family_id"]) == 1
+
+
+def test_default_screen_with_real_selection_step_can_still_be_screen_dropped():
+    # Default screen plus a real rank step that keeps the whole 3-symbol boundary: the screened
+    # pool equals the control pool, so the contribution is exactly zero and the screen is dropped.
+    art = _compiled_default_artifact()
+    art["parameters"]["symbols"] = ["2330.TW"]
+    art["strategy_logic"]["screen"]["steps"].append(
+        {"kind": "rank", "side": "bottom", "refresh": "daily",
+         "count": {"const_param": "hc_default_min_size"}, "expression": {"ref": "hc_default_close"}})
+    assert _inputs(art) is not None
+    gate, request, response, result = evaluate(art)
+    contribution = result.details["screen_contribution"]
+    assert contribution["oos_improvement"] <= 0.0
+    assert contribution["status"] == "screen_dropped"
+    assert not result.passed and result.details["status"] == "screen_dropped"
+    assert contribution["trial_accounting"]["family_trial_count_after"] == 2
+    assert gate.get_family_trial_count(result.details["family_id"]) == 2
+
+
+def test_default_screened_candidate_reaches_criteria_with_one_family_trial():
+    art = _compiled_default_artifact()
+    art["parameters"]["symbols"] = ["2330.TW"]
+    gate, request, response, result = evaluate(art)
+    assert result.details.get("status") != "screen_dropped"
+    assert "screen_contribution" not in result.details
+    assert {
+        "oos_sharpe_exceeds_deflated_threshold",
+        "oos_max_drawdown_within_mandate",
+        "oos_minimum_round_trips_met",
+    } <= set(result.details["checks"])
+    # before: 2 (screen + entry variant); after: one trial for the single evaluation
+    assert gate.get_family_trial_count(result.details["family_id"]) == 1

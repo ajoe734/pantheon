@@ -1,0 +1,63 @@
+{
+  "task": "PAPER-RISK-ADV-OFFICIAL-DAILY-BARS-20261210",
+  "register_class": "RC2",
+  "status": "source_complete_hosted_pending",
+  "hosted_state": "not deployed; reported as merged or deployed only after a release that contains this task. Hosted acceptance (item 9) belongs to the operator acceptance task; no VM or SSH access was used here.",
+  "change": {
+    "function": "services/execution/lean_runtime/instrument_candidates.py read_avg_daily_volume",
+    "reads": "DailyBarsReader.read_close_window(code, end_date, window_days, any_form=True, columns=[symbol, trade_date, close, volume]) only",
+    "deleted": [
+      "import of services.data_plane.daily_bars (module never existed) and the except Exception: pass around it",
+      "fallback over normalized/tw_price_daily run files (64 files, 20000 rows limits)",
+      "parameters max_partitions, max_files, max_rows, max_file_bytes (they served only the fallback); constant DAILY_PRICE_DATASET"
+    ],
+    "result": "mean of the positive volumes of the last window_days (20) stored trade dates up to and including as_of_trading_day; fewer stored bars give the mean of those that exist; none gives None",
+    "errors": "any failure (missing store or root, missing pyarrow, corrupt store, reader limit, unparsable as_of or symbol) returns None and logs one logger.warning with the error class and the symbol; an error result is not cached",
+    "cache": "key carries the modification time (ns) of daily_bars/_manifest: the writer renames the manifest of a day over the old one last, so an added or rewritten day changes the key; one DailyBarsReader per store root (at most 4) keeps parsed manifests and footers",
+    "production_lines": {"instrument_candidates.py": {"added": 48, "removed": 161, "net": -113}, "requirements.txt": {"added": 1, "removed": 0}, "lock": {"added": 3, "removed": 0, "note": "dependency pin, not code"}},
+    "behaviour_kept_from_before": "a bar with zero or missing volume is skipped when averaging (the old reader path did the same); callers expression_inputs.py, build_candidates and paper_runtime.py are unchanged and keep treating None as liquidity unavailable"
+  },
+  "dependency": {
+    "requirements": "pyarrow>=15,<30 (same range as services/paper_fleet_reconciler/requirements.txt)",
+    "lock": "pyarrow==26.0.1, the version of dependencies/locks/services-paper_fleet_reconciler.txt; pyarrow 26.0.1 has no further required packages",
+    "image_test": "scripts/test_paper_image_dependencies.py: ENTRY_MODULES now include instrument_candidates.py, daily_bars_reader.py and daily_bars_store.py (imports counted in every scope, lazy ones included, so pyarrow is required in both locks); new check missing_first_party_modules fails for a first party import whose module file does not exist; a probe test shows it finds services.data_plane.daily_bars and the check fails on the code before this change"
+  },
+  "acceptance": {
+    "1": "met: only DailyBarsReader is read; net production code lines -113",
+    "2": "met: test_adv_is_the_mean_of_the_last_20_stored_trade_dates_for_every_symbol_form and test_adv_with_fewer_stored_bars_is_their_mean_and_without_any_is_none",
+    "3": "met: test_adv_unreadable_store_returns_none_logs_one_warning_and_is_not_cached and test_adv_missing_pyarrow_corrupt_store_and_reader_limit_log_the_error_class (FileNotFoundError, DailyBarsReadLimit, DailyBarsCorrupt, DailyBarsError)",
+    "4": "met: hosted_shaped_store fixture writes 25 trade dates x 320 symbols per date through DailyBarsStore.write_records (stored as <code>.TWSE); the 20 day mean is shown for 2330, 2330.TW, 2330.TWSE and EQ:2330; with the previous implementation 7 of the tests in test_instrument_candidates.py fail (verified by running the new tests against HEAD~1 code), among them the 20 day mean test",
+    "5": "met: test_adv_cache_key_changes_when_a_day_is_added_or_a_stored_day_is_rewritten (a new day, then a rewrite of that day, new mean each time, no cache clear)",
+    "6": "met: see dependency",
+    "7": "met: see image_memory; peak is below 70 percent of 256m, so the compose default is not raised",
+    "8": "met: see runtime_budget",
+    "9": "pending: hosted acceptance by the operator task; functional parity was shown in the built image (see image_memory.values)",
+    "10": "met: no test deleted or weakened; see changed_tests"
+  },
+  "image_memory": {
+    "method": "docker build of services/execution/lean_runtime/Dockerfile for HEAD~1 (before) and HEAD (after), build context = services/ and dependencies/ of that commit; container run with --memory 256m; one process imports services.execution.lean_runtime.paper_signal_producer, then reads the 20 day average of 2330, 2317 and 0050 as of 2026-12-08 from a generated store written by DailyBarsStore.write_day: 25 trade dates 2026-11-04..2026-12-08, 22,503 symbols per date, 24 MB",
+    "before": {"rss_after_import_mib": 50, "peak_rss_after_3_reads_mib": 50, "values": {"2330": null, "2317": null, "0050": null}, "note": "no pyarrow in the image: the store cannot be read"},
+    "after": {"rss_after_import_mib": 50, "peak_rss_after_3_reads_mib": 121, "peak_share_of_256m": 0.473, "cold_read_seconds_3_symbols": [0.266, 0.276, 0.244], "cached_read_seconds": 0.0004, "values": {"2330": 37989002.0, "2317": 37132989.0, "0050": 142681365.0}, "values_equal_to_DailyBarsReader_directly": true, "runs": 3, "cgroup_memory_peak_mib": 74, "cgroup_note": "memory.peak read inside the container was lower than VmHWM and is not used"},
+    "hosted_projection": {"hosted_producer_rss_mib": 84, "measured_read_delta_mib": 71, "projected_peak_mib": 155, "projected_share_of_256m": 0.605, "rule": "below 70 percent (179 mib) and below limit/1.5 = 170 mib of scripts/test_compose_memory_limits.py; compose default stays 256m"},
+    "risk_for_hosted_acceptance": "the task brief measured a separate reader process on hosted at 120 MiB against 10 MiB before (+110 MiB). If the producer really grows by that much, 84 + 110 = 194 MiB (75.8 percent) is above 70 percent. The measured delta inside the producer image is 71 MiB, so the limit is not raised here; the limit is pinned by docs/deployment/evidence/DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117/evidence.json, which is outside this task's artifact contract, so a raise needs its own task if hosted acceptance shows the peak above 179 MiB."
+  },
+  "runtime_budget": {
+    "new_writer": 0,
+    "new_job": 0,
+    "new_table": 0,
+    "image_size_growth": {"before_bytes": 72162757, "after_bytes": 129471671, "growth_mb": 57.3, "growth_mib": 54.7, "cause": "pyarrow 26.0.1 wheel"},
+    "store_reads_per_producer_cycle": "at most one read per distinct (underlying, as_of day) and 0 on a cycle that hits the cache: entries live 300 s (FACT_CACHE_TTL_SECONDS) and the key changes only when the manifest directory changes; with PAPER_PRODUCER_INTERVAL_SECONDS=60 that is at most 1 read per underlying per 5 cycles; 3 underlyings cost 3 reads (about 0.27 s cold in total) on the first cycle and about 0.0004 s on a cached one. The paper runtime workers (reconciler image, own process) keep their own cache.",
+    "memory_of_cache": "unchanged bound: 256 entries; the key is a short tuple, the value a float or None"
+  },
+  "changed_tests": [
+    {"test": "test_instrument_candidates.py::test_industry_classification_and_20d_adv_readers_with_bounded_cache_and_sector_cap", "change": "the 20 days of 2330 volume are now written through the real daily bars store writer instead of one run file; every assertion (sectors, 20 day mean, None for 9999, cache entries >= 2, sector cap 10 units, liquidity) is unchanged", "why": "the run file fallback it exercised is deleted"},
+    {"test": "test_expression_inputs.py::ProducerComposeEnvironmentTest::test_blueprint_limits_sector_turnover_and_liquidity_facts_surface_in_risk_budget", "change": "price fixture written through the store writer; assertions unchanged (2330 average 500000.0)", "why": "same"},
+    {"test": "test_paper_runtime.py::...::test_blueprint_limits_enforced_on_real_hosted_shaped_data_and_reduce_only", "change": "price fixture written through the store writer (close 100.5 instead of 200.0 in the stored rows; the test sets its own market prices); assertions unchanged", "why": "same"}
+  ],
+  "verification": {
+    "environment": "python 3.12.3 venv with services/source_ingestion, broker and paper_fleet_reconciler requirements, pytest 9.1.1, pyyaml; pyarrow 26.0.1",
+    "command": "python -m pytest -q -p no:cacheprovider services/execution/lean_runtime services/trade_journey/test_canonical_paper_lifecycle_integration.py scripts/test_paper_image_dependencies.py scripts/test_compose_memory_limits.py",
+    "result": "1172 passed, 1 skipped",
+    "not_run_or_red_before_and_after": "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory and scripts/test_cleanup_market_run_files.py (5 tests) fail in this checkout identically before and after this change (33 unaudited reader entries, none for instrument_candidates.py); not caused by this task and not touched. The build-input inventory still lists the deleted run-file walks of instrument_candidates.py as audited_non_reader."
+  }
+}

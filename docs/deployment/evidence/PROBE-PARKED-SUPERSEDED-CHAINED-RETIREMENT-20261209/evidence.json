@@ -1,0 +1,81 @@
+{
+  "task_id": "PROBE-PARKED-SUPERSEDED-CHAINED-RETIREMENT-20261209",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_sha": "bc2f3e02a5a35cd28db3d55a54f51ab9cdd0e5f1",
+  "defect": {
+    "root_run": "48358542477",
+    "backend": "ba77aa46b",
+    "failure": "replacement_superseded:dec-rb-d2ad01c55c6b4d249260c1f93f74def5-efe835fd743204694ae173d6",
+    "source": "task acceptance record (reported by f4c32790, re-read by 77b586b6); not re-read from hosted by this worker"
+  },
+  "change": [
+    "check() successor loop: a superseded successor decision is accepted only when its settlement retired_binding_id equals the successor and the successor is in this run's retired set",
+    "probe added to acceptance/state_probes.json with this task as owner",
+    "probe acceptance-owner header changed to this task, because test_state_probe_ids_match_probe_files_with_owner requires it to equal the state_probes.json owner"
+  ],
+  "verification": [
+    {
+      "command": "python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py scripts/test_dev_acceptance_stage.py -p no:cacheprovider",
+      "result": "322 passed, 15 subtests passed, exit 0"
+    },
+    {
+      "command": "chained A->B->C test fixture run against the probe at base_sha",
+      "result": "exit_code 1, failures [replacement_superseded:dec-rb-d2ad01c55c6b4d249260c1f93f74def5-efe835fd743204694ae173d6]"
+    }
+  ],
+  "scripts_test_dev_acceptance_stage": "unchanged; the state-probe move requires no expected-list edit",
+  "runtime_budget": "none",
+  "hosted_check": {
+    "status": "passed",
+    "read_by": "77b586b6; this worker checked the saved output, did not re-run it on hosted",
+    "read_finished_at": "2026-12-10T02:19:04Z",
+    "root_run": "48448775114",
+    "served_backend": "f497a72e9b23a29bd6a2f7d6e0d326b8a30710ec",
+    "contains_merge_commit": "00356f7506fea34739a7aed1616a942e0ef6fb9f",
+    "command": "python3 run_container_probe.py code paper-parked-decision-superseded parked-after-deploy.json",
+    "command_detail": "read-only helper (run by after_deploy.sh): builds the call with scripts/dev_acceptance_stage.py _probe_exec_plan and build_container_remote_command, then runs it over ssh with docker exec in the hosted paper-signal-producer container",
+    "probe_sha256": "8cd7f9c8b595cdaed12974ace9e929bc0ae9e5bf2ed30f613905dc061d7999bb (same at 00356f750 and the served backend)",
+    "output_file": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/persona-loop-check-20261210/parked-after-deploy.json",
+    "output_sha256": "07ebeb18111699e5ef2fd633f973772cd48274835f6b1f9ca818c29ba5e8bb52",
+    "output_excerpt": {
+      "exit_code": 77,
+      "failures": [],
+      "waiting": [
+        "replacement_settlement_pending:rb-2a0ee9b30df6470685761d85511e188f"
+      ],
+      "retired_bindings": [
+        "rb-23c9d71a91c5420dae77ca14eea9f988",
+        "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
+        "rb-eb74118dd3ca4b169496b1c239087512",
+        "rb-2b0df30559154a93902c209b0318d95c",
+        "rb-d2ad01c55c6b4d249260c1f93f74def5"
+      ],
+      "chained_decision": {
+        "decision_id": "dec-rb-d2ad01c55c6b4d249260c1f93f74def5-efe835fd743204694ae173d6",
+        "replacement_binding_id": "rb-2a0ee9b30df6470685761d85511e188f",
+        "retired_at": "2026-12-09T10:07:41Z",
+        "retired_binding_id": "rb-d2ad01c55c6b4d249260c1f93f74def5",
+        "target_day": "2026-12-10"
+      }
+    },
+    "scheduled_state_run": {
+      "run": "48595965745",
+      "generated_at": "2026-12-10T16:44:50Z",
+      "served_backend": "f497a72e9b23a29bd6a2f7d6e0d326b8a30710ec",
+      "probe_exit_code": 77,
+      "probe_status": "skipped",
+      "waiting": [
+        "replacement_settlement_pending:rb-2a0ee9b30df6470685761d85511e188f"
+      ],
+      "note": "this probe's result only; the run's overall acceptance field is failed"
+    }
+  },
+  "delivery": {
+    "merged": true,
+    "merged_pr": 8711,
+    "merge_commit": "00356f7506fea34739a7aed1616a942e0ef6fb9f",
+    "deployed": true,
+    "accepted": true
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "task_id": "DEV-HOSTED-ALL12-FORMAL-VERDICT-20261204",
+  "register_class": "RC1",
+  "work_package": "WP1.2",
+  "owner": "Claude",
+  "reviewer": "Claude2",
+  "delivery_state": "source_ready_for_review",
+  "hosted_acceptance_note": "Source and offline regressions only. No GitHub dispatch, hosted stage, VM/SSH, provider call, deploy, credential or financial action was executed by this worker.",
+  "change": {
+    "workflow": "hosted-all12-chain-phase gains step 'Require formal acceptance verdict for the served pair' after the identity step and before prior-receipt, lease and phase steps; the identity step also persists the exact served manifest.",
+    "authority": "verify_formal_acceptance_verdict / parse_formal_acceptance / read_formal_verdict_from_artifact_zip in tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py; run_hosted_phase_from_env rejects before any owner call when the sidecar lacks a passed formal_acceptance (non-E_close) or the prior sidecar's formal admission differs.",
+    "contract": "controller run from served FE releaseAdmission.controller (trusted repo + nonprod-deploy.yml, numeric runId); run completed; expected attempt = run_attempt; exactly one nonexpired artifact dev-acceptance-verdict-<run>-<attempt>; schema pantheon.dev-acceptance-verdict.v1; evidenceRun run/attempt and deployment FE/BFF equal served pair; acceptance == 'passed' and no failed entries. Read-only actions:read only; no new gate in the normal deploy path; E_close cleanup is exempt."
+  },
+  "root62_regression": {
+    "source": "root62-product-verdict-authoritative-summary.json (artifact 15863555768)",
+    "backend_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
+    "frontend_sha": "244849e91cf381db8d9d930030eaebac60b2ea48",
+    "run_id": "47352408894",
+    "run_attempt": "1",
+    "captured_acceptance": "failed",
+    "captured_failed": [
+      "probe:discovery-pipeline"
+    ],
+    "result": "rejected offline by test_formal_verdict_rejects_root62_captured_failed_verdict"
+  },
+  "validation": [
+    "tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py: 17 passed, 2 skipped",
+    "scripts/test_dev_environment_lease_deploy_contract.py + scripts/test_acceptance_workflows_truthful.py: 279 passed"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "task_id": "AGORA-VIZ-SD-SCHEMA-REGISTRY-20261207",
+  "scope": "documentation_only",
+  "contract_label": "SPECIFIED",
+  "pantheon_base_sha": "d541fac0b7c7268667c5cff8138fa8fa42e3a6f9",
+  "execute_plans_dev_ref": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+  "execute_plans_note": "local origin/dev ref; fetch blocked by read-only .git",
+  "registry_v1_blob": "7a31dde1cb6df3e3040d8c6e31a38c83f982afe6",
+  "registry_v1_entries": 42,
+  "deliverable": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_SCHEMA_REGISTRY.md",
+  "frozen": ["WidgetSpec 2.1", "ChartSpec 2.0", "widget_registry.v2"],
+  "not_claimed": ["schema files exist", "fixtures executed", "consumer integration", "runtime acceptance"]
+}

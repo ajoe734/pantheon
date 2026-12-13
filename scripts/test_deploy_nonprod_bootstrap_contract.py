@@ -158,20 +158,6 @@ def _source_profile_budget(*, outer=1800, bounded=True, override=None):
     return subprocess.run(["bash", "-c", command], cwd=ROOT, env=env, capture_output=True, text=True, timeout=20)
 
 
-VALID_NEUTRAL_STAGING_ENV = {
-    "PROJECT_ID": "neutral-staging-project",
-    "REMOTE_USER": "deployer",
-    "STAGING_CONTROL_VM": "neutral-staging-control",
-    "STAGING_CONTROL_ZONE": "asia-east1-b",
-    "STAGING_CONTROL_REMOTE_DIR": "/home/deployer/pantheon",
-    "STAGING_EXEC_VM": "neutral-staging-exec",
-    "STAGING_EXEC_ZONE": "asia-east1-b",
-    "STAGING_EXEC_REMOTE_DIR": "/home/deployer/pantheon",
-    "STAGING_EXEC_HEALTH_URL": "http://10.0.0.1:28081",
-    "STAGING_BFF_CANONICAL_CORS_ORIGIN": "https://neutral-staging-fe.example.com",
-    "STAGING_BFF_CORS_ORIGINS": "https://neutral-staging-fe.example.com",
-}
-
 VALID_NEUTRAL_DEV_ENV = {
     "PROJECT_ID": "synthetic-dev-project",
     "REMOTE_USER": "synthetic-user",
@@ -205,172 +191,15 @@ def _extract_job(workflow: str, start_job: str, next_job: str | None = None) -> 
     return workflow[start:]
 
 
-def test_workflow_declares_dev_only_bootstrap_inputs() -> None:
-    workflow = _workflow_text()
-    inputs_block = workflow[: workflow.index("permissions:")]
-
-    assert "bootstrap_empty_host:" in inputs_block
-    assert "bootstrap_predecessor_backend_sha:" in inputs_block
-    assert "bootstrap_predecessor_frontend_sha:" in inputs_block
-
-    assert "default: false" in inputs_block
-    assert 'default: ""' in inputs_block
-
-
-def test_workflow_target_step_rejects_bootstrap_on_non_dev_environment() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    target_step = dev_job[
-        dev_job.index("- name: Resolve and validate dev payload") :
-        dev_job.index("- name: Resolve exact execute-plans dev payload")
-    ]
-
-    assert 'if [[ "${BOOTSTRAP_EMPTY_HOST}" == "true" ]]; then' in target_step
-    assert 'if [[ "${TARGET_ENV}" != "dev" ]]; then' in target_step
-    assert "Bootstrap input is only permitted for dev environment" in target_step
-
-
-def test_workflow_target_step_rejects_malformed_bootstrap_shas() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    target_step = dev_job[
-        dev_job.index("- name: Resolve and validate dev payload") :
-        dev_job.index("- name: Resolve exact execute-plans dev payload")
-    ]
-
-    assert '[[ "${BOOTSTRAP_PREDECESSOR_BACKEND_SHA,,}" =~ ^[0-9a-f]{40}$ ]]' in target_step
-    assert "bootstrap_predecessor_backend_sha must be one exact lowercase 40-character commit SHA" in target_step
-    assert '[[ "${BOOTSTRAP_PREDECESSOR_FRONTEND_SHA,,}" =~ ^[0-9a-f]{40}$ ]]' in target_step
-    assert "bootstrap_predecessor_frontend_sha must be one exact lowercase 40-character commit SHA" in target_step
-
-
-def test_workflow_rollback_baseline_rejects_missing_manifest_when_not_bootstrapping() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    baseline_step = dev_job[
-        dev_job.index("- name: Capture exact hosted FE and BFF rollback baseline") :
-        dev_job.index("- name: Seal exact-pair admission artifact")
-    ]
-
-    assert 'if [[ "${BOOTSTRAP_EMPTY_HOST:-false}" == "true" ]]; then' in baseline_step
-    assert 'else' in baseline_step
-    assert '"${DEV_FE_URL%/}/deployment.json" > "${deployment_json}"' in baseline_step
-
-
-def test_workflow_rollback_baseline_rejects_repeated_bootstrap_when_manifest_exists() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    baseline_step = dev_job[
-        dev_job.index("- name: Capture exact hosted FE and BFF rollback baseline") :
-        dev_job.index("- name: Seal exact-pair admission artifact")
-    ]
-
-    assert 'manifest_status="$(curl --silent --show-error' in baseline_step
-    assert '--output "${deployment_json}" --write-out \'%{http_code}\'' in baseline_step
-    assert 'if [[ "${manifest_status}" != "404" ]]; then' in baseline_step
-    assert "expected explicit HTTP 404" in baseline_step
-    assert "deployment.json was unreachable" in baseline_step
-
-
-def test_workflow_rollback_baseline_requires_ancestor_commits_for_bootstrap() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    baseline_step = dev_job[
-        dev_job.index("- name: Capture exact hosted FE and BFF rollback baseline") :
-        dev_job.index("- name: Seal exact-pair admission artifact")
-    ]
-
-    assert 'git -C .agora-gate-controller merge-base --is-ancestor \\\n              "${bootstrap_backend}" refs/remotes/origin/dev' in baseline_step
-    assert 'git -C .agora-frontend merge-base --is-ancestor \\\n              "${bootstrap_frontend}" refs/remotes/origin/dev' in baseline_step
-    assert "Bootstrap predecessor backend commit ${bootstrap_backend} is not contained in Pantheon dev." in baseline_step
-    assert "Bootstrap predecessor frontend commit ${bootstrap_frontend} is not contained in execute-plans dev." in baseline_step
-
-
-def test_workflow_rollback_baseline_admits_predecessor_via_agora_compat_manifest() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    baseline_step = dev_job[
-        dev_job.index("- name: Capture exact hosted FE and BFF rollback baseline") :
-        dev_job.index("- name: Seal exact-pair admission artifact")
-    ]
-
-    assert "bootstrap-predecessor-compatibility-manifest.json" in baseline_step
-    assert "bootstrap-predecessor-candidate-ledger.json" in baseline_step
-    assert "python3 .target/scripts/agora_compat_manifest.py write" in baseline_step
-    assert "python3 .target/scripts/agora_compat_manifest.py deployment-gate" in baseline_step
-    assert "python3 scripts/agora_compat_manifest.py" not in baseline_step
-    assert "bootstrap predecessor pair is not compatible" in baseline_step
-    assert 'baseline_source="bootstrap_predecessor_pair"' in baseline_step
-
-
-def test_workflow_deploys_predecessor_pair_under_lease_in_strict_read_only_mode() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-
-    step_marker = "- name: Deploy bootstrap predecessor pair in strict live read-only mode under lease"
-    assert step_marker in dev_job
-    bootstrap_step = dev_job[
-        dev_job.index(step_marker) :
-        dev_job.index("- name: Deploy dev VM stack under lease")
-    ]
-
-    assert "if: ${{ env.BOOTSTRAP_EMPTY_HOST == 'true' }}" in bootstrap_step
-    assert "deploy_nonprod_vm.sh" in bootstrap_step
-    assert '--component bff' in bootstrap_step
-    assert '--sha "${BOOTSTRAP_PREDECESSOR_BACKEND_SHA}"' in bootstrap_step
-    assert "cross_repo_release_controller.py" in bootstrap_step
-    assert '--candidate-profile "read-only"' in bootstrap_step
-    assert "mismatched served identity" in bootstrap_step
-    assert "bootstrap FE profile must be read-only" in bootstrap_step
-    assert 'PANTHEON_DEV_LEASE_EXPECTED_BACKEND_SHA: ${{ steps.target.outputs.sha }}' in bootstrap_step
-    assert 'PANTHEON_DEV_BOOTSTRAP_PREDECESSOR: "true"' in bootstrap_step
-    assert 'DEV_BFF_JWT_SECRET: ${{ secrets.DEV_BFF_JWT_SECRET }}' in bootstrap_step
-    assert 'DEV_BFF_OIDC_CLIENT_SECRET: ${{ secrets.DEV_BFF_OIDC_CLIENT_SECRET }}' in bootstrap_step
-    assert 'DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET }}' in bootstrap_step
-    assert 'DEV_OPENCLAW_ADAPTER_SERVICE_TOKEN: ${{ secrets.DEV_OPENCLAW_ADAPTER_SERVICE_TOKEN }}' in bootstrap_step
-    assert 'export DEV_BFF_AUTH_MODE=strict' in bootstrap_step
-
-
-def test_deploy_script_allows_only_explicit_bootstrap_lease_identity_override() -> None:
+def test_deploy_script_allows_lease_identity_override_only_for_sealed_artifact_restore() -> None:
     script = (ROOT / "scripts" / "deploy_nonprod_vm.sh").read_text(encoding="utf-8")
     contract = script[
         script.index("verify_dev_environment_lease_contract()") :
         script.index("usage()", script.index("verify_dev_environment_lease_contract()"))
     ]
     assert 'PANTHEON_DEV_LEASE_EXPECTED_BACKEND_SHA:-${DEPLOY_SHA}' in contract
-    assert 'PANTHEON_DEV_BOOTSTRAP_PREDECESSOR:-false' in contract
-    assert "dev lease expected backend override is only permitted for an explicit bootstrap predecessor" in contract
-
-
-def test_workflow_candidate_deploy_requires_predecessor_served_identity_readback() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-
-    pred_step_index = dev_job.index("- name: Deploy bootstrap predecessor pair in strict live read-only mode under lease")
-    deploy_step_index = dev_job.index("- name: Deploy dev VM stack under lease")
-
-    assert pred_step_index < deploy_step_index
-    deploy_step = dev_job[
-        deploy_step_index :
-        dev_job.index("- name: Ensure governed dev paper baseline under lease", deploy_step_index)
-    ]
-    assert "PANTHEON_DEV_ROLLBACK_BACKEND_SHA: ${{ steps.rollback_baseline.outputs.sha }}" in deploy_step
-    assert '--rollback-sha "${{ steps.rollback_baseline.outputs.sha }}"' in deploy_step
-
-
-def test_workflow_twse_and_taifex_refreshes_run_after_candidate_deploy_and_before_paper_baseline() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-
-    twse_refresh_index = dev_job.index("- name: Refresh Taiwan market session under lease after candidate stack deploy")
-    pred_step_index = dev_job.index("- name: Deploy bootstrap predecessor pair in strict live read-only mode under lease")
-    deploy_step_index = dev_job.index("- name: Deploy dev VM stack under lease")
-    taifex_refresh_index = dev_job.index("- name: Refresh TAIFEX contract dataset under lease after candidate stack deploy")
-    paper_bootstrap_index = dev_job.index("- name: Ensure governed dev paper baseline under lease")
-
-    capture_index = dev_job.index("- name: Capture actual prior artifacts under pinned dev lease")
-    # The pre-mutation phase must not refresh from the previous release's source-ingest image.
-    assert pred_step_index < capture_index < deploy_step_index < twse_refresh_index < taifex_refresh_index < paper_bootstrap_index
+    assert "PANTHEON_DEV_BOOTSTRAP_PREDECESSOR" not in script
+    assert "dev lease expected backend override is only permitted for sealed artifact restore or verify" in contract
 
 
 def test_workflow_coordinate_release_passes_predecessor_pair_shas() -> None:
@@ -383,45 +212,6 @@ def test_workflow_coordinate_release_passes_predecessor_pair_shas() -> None:
     assert '--predecessor-bff-sha "${PREVIOUS_BACKEND_SHA}"' in coordinate_job
 
 
-def test_workflow_bootstrap_requires_dev_variables() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    bootstrap_step = dev_job[
-        dev_job.index("- name: Deploy bootstrap predecessor pair in strict live read-only mode under lease") :
-        dev_job.index("- name: Deploy dev VM stack under lease")
-    ]
-
-    assert "for var_name in DEV_VM DEV_ZONE GCP_DEPLOY_PROJECT_ID DEV_BFF_URL DEV_FE_URL DEV_DEPLOY_DEADLINE_SECONDS; do" in bootstrap_step
-    assert 'echo "Required bootstrap variable ${var_name} is unset or empty; refusing to deploy." >&2' in bootstrap_step
-    assert "exit 1" in bootstrap_step
-
-
-def test_workflow_rollback_baseline_requires_dev_urls_when_bootstrapping() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    baseline_step = dev_job[
-        dev_job.index("- name: Capture exact hosted FE and BFF rollback baseline") :
-        dev_job.index("- name: Seal exact-pair admission artifact")
-    ]
-
-    assert 'if [[ -z "${DEV_FE_URL:-}" || -z "${DEV_BFF_URL:-}" ]]; then' in baseline_step
-    assert 'Empty-host bootstrap requires DEV_FE_URL and DEV_BFF_URL to be set.' in baseline_step
-
-
-def test_workflow_contains_no_retired_project_or_host_fallbacks_in_bootstrap_or_staging() -> None:
-    workflow = _workflow_text()
-    dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-
-    # In dev bootstrap steps
-    bootstrap_step = dev_job[
-        dev_job.index("- name: Deploy bootstrap predecessor pair in strict live read-only mode under lease") :
-        dev_job.index("- name: Deploy dev VM stack under lease")
-    ]
-    assert "pantheon-lupin-dev-20260719" not in bootstrap_step
-    assert "sslip.io" not in bootstrap_step
-    assert "35.201.204.12" not in bootstrap_step
-
-
 def test_deploy_script_contains_no_retired_fallbacks_in_source() -> None:
     script_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     assert "pantheon-lupin-staging-control" not in script_text
@@ -430,80 +220,6 @@ def test_deploy_script_contains_no_retired_fallbacks_in_source() -> None:
     assert "pantheon-lupin-staging-fe.104.155.223.192.sslip.io" not in script_text
     assert "pantheon-lupin-dev-bff.35.201.204.12.sslip.io" not in script_text
     assert "pantheon-lupin-dev-fe.35.201.204.12.sslip.io" not in script_text
-
-
-def test_deploy_script_staging_live_rejects_missing_target_identity() -> None:
-    proc = subprocess.run(
-        [str(DEPLOY_SCRIPT), "--environment", "staging-live", "--sha", DUMMY_SHA, "--dry-run"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 1
-    assert "staging-live deployment requires --project-id or PROJECT_ID to be set" in proc.stderr
-
-
-def test_deploy_script_staging_live_rejects_missing_remote_user() -> None:
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment",
-            "staging-live",
-            "--project-id",
-            "neutral-project",
-            "--sha",
-            DUMMY_SHA,
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 1
-    assert "staging-live deployment requires REMOTE_USER to be set" in proc.stderr
-
-
-@pytest.mark.parametrize(
-    "missing_var",
-    [
-        "STAGING_CONTROL_VM",
-        "STAGING_CONTROL_ZONE",
-        "STAGING_CONTROL_REMOTE_DIR",
-        "STAGING_EXEC_VM",
-        "STAGING_EXEC_ZONE",
-        "STAGING_EXEC_REMOTE_DIR",
-        "STAGING_EXEC_HEALTH_URL",
-        "STAGING_BFF_CORS_ORIGINS",
-    ],
-)
-def test_deploy_script_staging_live_rejects_missing_required_variable(missing_var: str) -> None:
-    env = dict(VALID_NEUTRAL_STAGING_ENV)
-    del env[missing_var]
-    if missing_var == "STAGING_BFF_CORS_ORIGINS":
-        env.pop("STAGING_BFF_CANONICAL_CORS_ORIGIN", None)
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment",
-            "staging-live",
-            "--component",
-            "all",
-            "--sha",
-            DUMMY_SHA,
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(env),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 1
-    assert f"staging-live deployment requires {missing_var} to be set; refusing to deploy with missing target identity" in proc.stderr
 
 
 @pytest.mark.parametrize(
@@ -533,46 +249,6 @@ def test_deploy_script_rejects_retired_project(retired_project: str) -> None:
     )
     assert proc.returncode == 1
     assert f"GCP project {retired_project} is retired; refusing to deploy" in proc.stderr
-
-
-@pytest.mark.parametrize(
-    ("var_name", "retired_value"),
-    [
-        ("DEV_BFF_PUBLIC_HOST", "pantheon-lupin-dev-bff.35.201.204.12.sslip.io"),
-        ("DEV_DEPLOY_SSH_HOST", "35.201.204.12"),
-        ("DEV_DEPLOY_SSH_HOST", "35.201.239.38"),
-        ("DEV_DEPLOY_SSH_HOST", "34.81.75.241"),
-        ("DEV_DEPLOY_SSH_HOST", "35.236.178.81"),
-        ("STAGING_CONTROL_VM", "pantheon-benjamin-20260528-control"),
-        ("STAGING_CONTROL_VM", "pantheon-lupin-dev"),
-        ("STAGING_BFF_CORS_ORIGINS", "https://pantheon-lupin-staging-fe.104.155.223.192.sslip.io"),
-        ("STAGING_CONTROL_REMOTE_DIR", "/home/lupin/code/pantheon"),
-        ("STAGING_EXEC_REMOTE_DIR", "/home/lupin/pantheon"),
-        ("REMOTE_USER", "lupin"),
-    ],
-)
-def test_deploy_script_rejects_retired_target_identity(var_name: str, retired_value: str) -> None:
-    env = dict(VALID_NEUTRAL_STAGING_ENV)
-    env[var_name] = retired_value
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment",
-            "staging-live",
-            "--component",
-            "all",
-            "--sha",
-            DUMMY_SHA,
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(env),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 1
-    assert f"{var_name} contains retired target identity" in proc.stderr
 
 
 @pytest.mark.parametrize(
@@ -613,46 +289,6 @@ def test_deploy_script_dev_rejects_retired_target_identity(var_name: str, retire
     )
     assert proc.returncode == 1
     assert f"{var_name} contains retired target identity" in proc.stderr
-
-
-def test_deploy_script_staging_live_accepts_valid_neutral_fixtures() -> None:
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment",
-            "staging-live",
-            "--component",
-            "all",
-            "--sha",
-            DUMMY_SHA,
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(VALID_NEUTRAL_STAGING_ENV),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 0, f"Staging dry run failed: {proc.stderr}"
-    assert "environment=staging-live" in proc.stdout
-    assert "component=all" in proc.stdout
-    assert "staging_exec_health_url=http://10.0.0.1:28081" in proc.stdout
-    assert "staging_bff_cors_origins=https://neutral-staging-fe.example.com" in proc.stdout
-
-    for retired in [
-        "sslip.io",
-        "104.155.223.192",
-        "35.201.204.12",
-        "35.201.239.38",
-        "34.81.75.241",
-        "35.236.178.81",
-        "pantheon-benjamin-20260528",
-        "pantheon-lupin-dev-20260719",
-        "pantheon-lupin-dev",
-        "/home/lupin",
-    ]:
-        assert retired not in proc.stdout
-        assert retired not in proc.stderr
 
 
 def test_deploy_script_dev_dry_run_accepts_valid_neutral_fixtures() -> None:
@@ -898,49 +534,6 @@ exit 0
     assert not args_file.exists(), "invalid target reached SSH"
 
 
-def test_deploy_script_staging_live_executes_beyond_dry_run_with_stubbed_gcloud_and_no_dev_vars(tmp_path: Path) -> None:
-    """Staging-live deployment beyond dry-run executes cleanly with stubbed gcloud without requiring dev variables."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    stub_gcloud = bin_dir / "gcloud"
-    cmd_file = tmp_path / "gcloud_cmd.txt"
-    stub_gcloud.write_text(
-        f"""#!/bin/sh
-printf '%s\\n' "$@" > '{cmd_file}'
-exit 0
-""",
-        encoding="utf-8",
-    )
-    stub_gcloud.chmod(0o755)
-
-    env = dict(VALID_NEUTRAL_STAGING_ENV)
-    env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
-    # Ensure no DEV variables are in the environment
-    for k in list(env.keys()):
-        if k.startswith("DEV_"):
-            del env[k]
-
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment", "staging-live",
-            "--component", "control",
-            "--sha", DUMMY_SHA,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-        cwd=ROOT,
-    )
-    assert proc.returncode == 0, f"deploy_nonprod_vm.sh staging-live failed: {proc.stderr}"
-    assert f"deployment complete: staging-live/control {DUMMY_SHA}" in proc.stdout
-    assert cmd_file.exists()
-    gcloud_args = cmd_file.read_text(encoding="utf-8")
-    assert "--project=neutral-staging-project" in gcloud_args
-    assert "deployer@neutral-staging-control" in gcloud_args
-
-
 def _run_validate_source_refresh_profile(
     connector_id: str,
     allowed_hosts: str,
@@ -1113,17 +706,12 @@ def test_validate_source_refresh_profile_rejects_invalid_hosts_wildcards_or_conn
 def test_workflow_and_preflight_paper_expression_layer_contract(tmp_path: Path) -> None:
     workflow = _workflow_text()
     dev_job = _extract_job(workflow, "deploy-dev", "coordinate-dev-release")
-    bootstrap_step = dev_job[
-        dev_job.index("- name: Deploy bootstrap predecessor pair in strict live read-only mode under lease") :
-        dev_job.index("- name: Deploy dev VM stack under lease")
-    ]
     deploy_step_index = dev_job.index("- name: Deploy dev VM stack under lease")
     deploy_step = dev_job[
         deploy_step_index :
-        dev_job.index("- name: Ensure governed dev paper baseline under lease", deploy_step_index)
+        dev_job.index("- name: Validate retained candidate image seal for evidence upload", deploy_step_index)
     ]
     expected_line = "PANTHEON_DEV_PAPER_EXPRESSION_LAYER: ${{ vars.DEV_PAPER_EXPRESSION_LAYER || 'off' }}"
-    assert expected_line in bootstrap_step
     assert expected_line in deploy_step
 
     bin_dir = tmp_path / "bin"

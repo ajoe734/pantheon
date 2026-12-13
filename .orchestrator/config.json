@@ -117,6 +117,13 @@
     "force_remove_archived_dirty": true,
     "archive_root": "/tmp/pantheon-worker-worktree-archive",
     "archive_max_file_bytes": 20971520,
+    "archive_max_total_bytes": 1073741824,
+    "archive_failure_retry_seconds": 21600,
+    "archive_retention_days": 14,
+    "archive_max_total_gb": 20,
+    "worker_temp_idle_hours": 72,
+    "antigravity_cli_retention_days": 14,
+    "host_storage_max_deletions_per_pass": 2000,
     "max_removals_per_tick": 25,
     "orphan_prune_interval_seconds": 600,
     "orphan_unmerged_max_age_days": 14
@@ -286,7 +293,7 @@
     "claude2": {
       "display_name": "Claude2",
       "provider": "claude2",
-      "max_parallel": 3,
+      "max_parallel": 4,
       "adapter": "claude_cli",
       "wake_template": ".orchestrator/templates/wakeup.txt"
     },
@@ -493,12 +500,14 @@
       },
       "antigravity": {
         "cli": ".orchestrator/bin/agy",
+        "model": "gemini-pro-orchestrator",
         "include_directories": true,
         "output_format": "stream-json",
         "print_timeout": "2h"
       },
       "model_rotation": {
         "enabled": true,
+        "primary": "gemini-pro-orchestrator",
         "fallback": "claude-sonnet-5-5-medium",
         "cooldown_seconds": 900
       },
@@ -515,7 +524,7 @@
     },
     "antigravity2": {
       "delivery_mode": "antigravity",
-      "account": "antigravity",
+      "account": "antigravity2",
       "runtime": {
         "env": {
           "AGY_CLI_DISABLE_AUTO_UPDATE": "true"
@@ -523,6 +532,7 @@
       },
       "antigravity": {
         "cli": ".orchestrator/bin/agy",
+        "model": "gemini-pro-orchestrator",
         "config_home": "~/.gemini-agy2",
         "home": "~/.gemini-agy2",
         "env": {
@@ -534,6 +544,7 @@
       },
       "model_rotation": {
         "enabled": true,
+        "primary": "gemini-pro-orchestrator",
         "fallback": "claude-sonnet-5-5-medium",
         "cooldown_seconds": 900
       },
@@ -554,7 +565,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "api_key_env": "OPENAI_API_KEY",
         "ask_for_approval": "never",
@@ -574,7 +585,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex2",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
         "sandbox_mode": "workspace-write",
@@ -593,7 +604,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "api_key_env": "OPENAI_API_KEY",
         "ask_for_approval": "never",
@@ -613,7 +624,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "api_key_env": "OPENAI_API_KEY",
         "ask_for_approval": "never",
@@ -633,7 +644,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "api_key_env": "OPENAI_API_KEY",
         "ask_for_approval": "never",
@@ -653,7 +664,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "api_key_env": "OPENAI_API_KEY",
         "ask_for_approval": "never",
@@ -673,7 +684,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex-lupin",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
         "sandbox_mode": "workspace-write",
@@ -692,7 +703,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex2",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
         "sandbox_mode": "workspace-write",
@@ -711,7 +722,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex2",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
         "sandbox_mode": "workspace-write",
@@ -730,7 +741,7 @@
       "codex": {
         "cli": ".orchestrator/bin/codex",
         "codex_home": "~/.codex2",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
         "sandbox_mode": "workspace-write",
@@ -820,14 +831,15 @@
     "max_active_workers_per_task": 1,
     "max_concurrent_per_account": {
       "claude1": 6,
-      "claude2": 3,
+      "claude2": 4,
       "antigravity": 6,
       "antigravity2": 4,
       "codex1": 7,
       "lupinchen": 1,
       "copilot": 0
     },
-    "max_concurrent_workers": 18
+    "max_concurrent_workers": 18,
+    "min_host_disk_free_gb": 30
   },
   "branch_workflow": {
     "enabled": true,

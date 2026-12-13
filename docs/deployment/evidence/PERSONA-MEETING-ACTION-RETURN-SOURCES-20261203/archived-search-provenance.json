@@ -1,0 +1,112 @@
+{
+  "scope": "Historical GET-only provenance receipts and rejected-head replay; tests reconstruct Source objects with these recorded identities, not full hosted objects.",
+  "owner_receipt": {
+    "at": "2026-12-03T16:41:18.416407+00:00",
+    "purpose": "GET the three exact frozen citation IDs via the existing ordinary Persona source reader; no search or product writes",
+    "rows": [
+      {
+        "source_id": "ko-evi-04275e27f59d0886-15f6d52a7ec6",
+        "archived_bundle": "evbundle-ingest-33375b32af27-cd936292e16f",
+        "status": "read_back",
+        "bound_bundle": true,
+        "tenant_metadata_matches": true,
+        "materialized_classifier": true,
+        "marked_as_test_by_installed_policy": true,
+        "metadata_fields": [
+          "connector_id",
+          "content_ref"
+        ],
+        "connector_id": "hosted-all12-h12-claude-20261027-4923-conn",
+        "content_ref": "urn:pantheon:l12-e2e:h12-claude-20261027-4923"
+      },
+      {
+        "source_id": "ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+        "archived_bundle": "evbundle-ingest-f098cf134f2f-621abc7c6e63",
+        "status": "read_back",
+        "bound_bundle": true,
+        "tenant_metadata_matches": true,
+        "materialized_classifier": true,
+        "marked_as_test_by_installed_policy": true,
+        "metadata_fields": [
+          "connector_id",
+          "content_ref"
+        ],
+        "connector_id": "hosted-all12-h12-01a11-20261023-9aeb-conn",
+        "content_ref": "urn:pantheon:l12-e2e:h12-01a11-20261023-9aeb"
+      },
+      {
+        "source_id": "ko-evi-7cc5f89d925599f2-8a53b61dd533",
+        "archived_bundle": "evbundle-ingest-3301673d8257-4eda66b3e981",
+        "status": "read_back",
+        "bound_bundle": true,
+        "tenant_metadata_matches": true,
+        "materialized_classifier": true,
+        "marked_as_test_by_installed_policy": true,
+        "metadata_fields": [
+          "connector_id",
+          "content_ref"
+        ],
+        "connector_id": "hosted-all12-h12-01a11-20261026-d834-conn",
+        "content_ref": "urn:pantheon:l12-e2e:h12-01a11-20261026-d834"
+      }
+    ]
+  },
+  "prior_replay": {
+    "scope": "offline frozen source reader only; no new notes or meetings. Fixture identity matches three original provenance-confirmed IDs in the register, independent of wording.",
+    "read_at": "2026-12-03T16:38:01.559164+00:00",
+    "checked_at": "2026-12-03T17:01:16.894454+00:00",
+    "source_commit": "28cf8f455d8f6d1cee708cb97f2f38b4008e20d5",
+    "cases": [
+      {
+        "meeting": "mtg-4aa14e1dff8715bf",
+        "case_items_matching_issue": 3,
+        "flattened_matches": 3,
+        "checked": [
+          {
+            "record": "ko-evi-04275e27f59d0886-15f6d52a7ec6",
+            "case_checksum": "7f7ad55a92d2926680b9993a22f48f0ba812e409269d9bc7513304be110a231b",
+            "outcome": "admitted_as_research_source"
+          },
+          {
+            "record": "ko-evi-7cc5f89d925599f2-8a53b61dd533",
+            "case_checksum": "7f7ad55a92d2926680b9993a22f48f0ba812e409269d9bc7513304be110a231b",
+            "outcome": "admitted_as_research_source"
+          },
+          {
+            "record": "ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+            "case_checksum": "7f7ad55a92d2926680b9993a22f48f0ba812e409269d9bc7513304be110a231b",
+            "outcome": "admitted_as_research_source"
+          }
+        ]
+      },
+      {
+        "meeting": "mtg-b6daec0bc86b1651",
+        "case_items_matching_issue": 0,
+        "flattened_matches": 0,
+        "checked": []
+      },
+      {
+        "meeting": "mtg-c7bc36c4e4522551",
+        "case_items_matching_issue": 3,
+        "flattened_matches": 3,
+        "checked": [
+          {
+            "record": "ko-evi-7cc5f89d925599f2-8a53b61dd533",
+            "case_checksum": "59896545a6af809923c9ada9c34d4d7aa09a7aa4811beef771f0f687c677e267",
+            "outcome": "admitted_as_research_source"
+          },
+          {
+            "record": "ko-evi-04275e27f59d0886-15f6d52a7ec6",
+            "case_checksum": "59896545a6af809923c9ada9c34d4d7aa09a7aa4811beef771f0f687c677e267",
+            "outcome": "admitted_as_research_source"
+          },
+          {
+            "record": "ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+            "case_checksum": "59896545a6af809923c9ada9c34d4d7aa09a7aa4811beef771f0f687c677e267",
+            "outcome": "admitted_as_research_source"
+          }
+        ]
+      }
+    ]
+  }
+}

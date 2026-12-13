@@ -27,11 +27,13 @@ reached so the caller can return HTTP 503, never a silent 404.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
 import urllib.error
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from contextvars import copy_context
 from dataclasses import dataclass, field
@@ -92,6 +94,12 @@ class JobSourceSpec:
     # query, ``page_info.next_page_token`` in the body). The BFF then never asks
     # for the unbounded list.
     bounded_list: bool = False
+    # Largest page_size the bounded owner accepts (None: ``_OWNER_PAGE_SIZE``).
+    owner_max_page_size: Optional[int] = None
+    # Keep the per-status active read (control-room shell-summary count path:
+    # ``statuses`` without ``limit``) on the owner's legacy list form; only
+    # ``limit`` (jobs list) reads page the bounded owner newest first.
+    legacy_active_status_reads: bool = False
 
 
 # Native ID prefixes and env vars mirror downstream_health_monitor.py's
@@ -121,6 +129,9 @@ _JOB_SOURCES: Tuple[JobSourceSpec, ...] = (
         list_path="/api/training/preview-jobs",
         get_path_template="/api/training/preview-jobs/{native_id}",
         native_id_field="job_id",
+        bounded_list=True,
+        owner_max_page_size=200,
+        legacy_active_status_reads=True,
     ),
     JobSourceSpec(
         prefix="job-ingest-",
@@ -182,6 +193,29 @@ def _default_http_get(url: str) -> Tuple[bool, Any]:
         return False, None
     try:
         tenant_id = bound_tenant({}, tenant_id=selected_tenant.get(), auth_token=caller_token)
+        # The research worker gateway authenticates internal callers with its own service token
+        # (fail-closed) and takes the tenant from the verified BFF binding; the end-user token
+        # is never valid there.
+        if "/api/research-worker-gateway/" in url:
+            service_token = (os.getenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN") or "").strip()
+            if not service_token:
+                log.warning("job source GET %s failed: gateway service token not configured", url)
+                return False, None
+            # The service token is opaque (no tenant claims), so the verified BFF tenant binding
+            # is forwarded explicitly instead of being re-derived from the token.
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/json",
+                    "X-Pantheon-Service": "control-plane-bff",
+                    "X-Pantheon-Tenant-Id": tenant_id,
+                    "Authorization": f"Bearer {service_token}",
+                },
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=_timeout_seconds()) as resp:
+                raw = resp.read()
+                return True, (json.loads(raw.decode("utf-8")) if raw else None)
         _, _, body = http_request_json_with_headers(
             url,
             method="GET",
@@ -312,7 +346,27 @@ class JobReadPort:
         kept). ``owner_total`` is the bounded owner's reported ``page_info.total``
         and ``None`` when the owner did not report one.
         """
-        if not spec.bounded_list:
+        if not spec.bounded_list or (spec.legacy_active_status_reads and statuses and limit is None):
+            if statuses:
+                # These owners accept ONE exact status, not a comma-separated
+                # union. Query each active state and decode no terminal history.
+                records = []
+                flag = ""
+                owner_limit = 200 if spec.name in {"training_session", "research_orchestrator"} else None
+                for state in sorted(statuses):
+                    query = {"status": state}
+                    if owner_limit is not None:
+                        query["limit"] = owner_limit
+                    ok, payload = self.http_get(f"{base}{spec.list_path}?{urllib.parse.urlencode(query)}")
+                    if not ok:
+                        return (True, records, "partial", None) if records else (False, [], "", None)
+                    page = _extract_list(payload)
+                    records.extend(page)
+                    # Training cannot page; exactly the cap is ambiguous even
+                    # if it happens to be the complete set. Never claim exact.
+                    if owner_limit is not None and len(page) >= owner_limit:
+                        flag = "partial"
+                return True, records, flag, None
             ok, payload = self.http_get(f"{base}{spec.list_path}")
             return ok, (_extract_list(payload) if ok else []), "", None
         # Bounded owner form. ``limit``: read only the newest ``limit`` rows (the
@@ -326,11 +380,12 @@ class JobReadPort:
         records: List[Dict[str, Any]] = []
         owner_total: Optional[int] = None
         token: Optional[str] = None
+        cap = spec.owner_max_page_size or _OWNER_PAGE_SIZE
         for _ in range(max_pages):
             if limit is not None:
-                size = min(max(limit - len(records), 1), _OWNER_PAGE_SIZE)
+                size = min(max(limit - len(records), 1), cap)
             else:
-                size = page_size or _OWNER_PAGE_SIZE
+                size = min(page_size or cap, cap)
             page_query = {**query, "page_size": size}
             if token:
                 page_query["page_token"] = token
@@ -444,7 +499,12 @@ class JobReadPort:
                 native_id = str(record.get(spec.native_id_field) or record.get("id") or "").strip()
                 if not native_id:
                     continue
-                source_jobs.append(_project_job(spec, native_id, record))
+                projected = _project_job(spec, native_id, record)
+                if not projected.get("created_at") and record.get("requested_at"):
+                    # Preview jobs carry only ``requested_at``; without a
+                    # timestamp they would sort after every dated job.
+                    projected["created_at"] = record["requested_at"]
+                source_jobs.append(projected)
             if wanted:
                 source_jobs = [j for j in source_jobs if j.get("status") in wanted]
             jobs.extend(source_jobs)

@@ -278,6 +278,7 @@ def job_test_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[Dict[str, Any]]:
     monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", _ISS)
     monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", _AUD)
     monkeypatch.setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "2.0")
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", "bff-jobs-newest-first-gateway-token")
     for env_name in _ALL_ENVS:
         monkeypatch.delenv(env_name, raising=False)
 

@@ -1,0 +1,23 @@
+{
+  "task_id": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208",
+  "scope": "backend_schema_registry_bundle_source",
+  "changes": {
+    "registry_v2_restored": "widget_registry.v2.json restored byte-exact from 0038be159 (42 entries) sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225; release manifest v2 pin reverted from the mutated a58865fa... value",
+    "registry_v3": "widget_registry.v3.json (43 entries = every v2 entry unchanged + factor_series with echarts|vega_lite adapters and closed vega subset descriptor); schema v3_1/widget_registry_v3.schema.json; manifest pins v1/v2/v3 exact-byte sha256: digests; new-record default stays widget_registry.v2",
+    "loader": "widget_registry.py: v1/v2/v3 REGISTRY_RELEASE_FILES, per-version schema map, resolve_registry_pin() (prefixed exact-byte pin, fail-closed codes), generic cross-file schema bundling, drift check over every schema-bearing release",
+    "schemas": "ChartSpec 2.1 (params only), WidgetSpec 2.2 (ChartSpec 2.1 + Data V2 query + ^widget_registry.vN$ pins), Data V2 (WidgetDataQueryRequestV2, TradingSourceQueryV2, FactorSeriesQueryV2/ResultV2 with evaluator_semantics_version factor_rule_eval.v2 + per-point validity_reason, error codes), plugin_v1 (PluginArtifactManifestV1, PluginRuntimeStatusRequestV1/ResponseV1 / widget_runtime_status.v1), Library v1_1 (prefixed registry pin; v1 retained)",
+    "bundle": "bundle_index.v1_16.json extends v1_15 (v1_15 already occupied by Library P0), carries v1_14 OpenAPI member, lists all new/old schema + registry members and registry_releases digests; scripts/agora_schema_bundle.py --verify passes"
+  },
+  "tests": {
+    "tests/contracts/test_agora_registry_v3_bundle.py": "v2 original-bytes pin re-validation, v3 pin, mismatch/malformed/unknown negatives, schema positives/negatives, bundle completeness",
+    "bff/tests/test_agora_widget_contracts_v2_1.py": "updated: v2 is 42 entries, factor_series lives in v3, WidgetSpec 2.1 cannot pin v3",
+    "result": "tests/contracts + test_agora_widget_contracts_v2_1 + scripts/test_agora_bundle_digests: 78 passed; trading_data, bff architecture, trading_room, winner_branch e2e: passed"
+  },
+  "limits": [
+    "Source-level only; no hosted/deployed evidence.",
+    "Vega runtime package versions are not pinned here: SD_FREEZE_VEGA_LITE leaves the exact tuple to the FE dependency owner; v3 records only the closed subset/explicit-adapter descriptor.",
+    "No plugin entry added to v3: plugin activation requires a later reviewed release (WP7).",
+    "WidgetSpec 2.2 / ChartSpec 2.1 are schema-published; semantic validators/producers are consumer-owned follow-ups.",
+    "Library freeze names a v16/ directory; the Library schema stays in v3_1 per the existing v1_15 reconciliation."
+  ]
+}

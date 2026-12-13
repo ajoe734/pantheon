@@ -1,0 +1,89 @@
+{
+  "task_id": "PAPER-TRADER-BOOK-GEN2-BINDING-REDRAFT-20261207",
+  "title": "Pass active generation binding_id during trader servant paper book risk-policy redraft",
+  "generated_at": "2026-12-07T03:31:30Z",
+  "delivery_state": "open",
+  "base_commit": "29e9a8fef9656a6be5fd814f041ca6f7383f86f2",
+  "source_commit": "a530b7a8714bf383149d98c4ac105d4e1aae16ba",
+  "owner": {
+    "agent": "Antigravity2",
+    "model_family": "antigravity"
+  },
+  "reviewer": {
+    "agent": "Antigravity",
+    "model_family": "antigravity",
+    "cross_family_verified": false,
+    "review_independence_exception": {
+      "recorded": true,
+      "reason": "Cross-family review capacity exception recorded in canonical task summary: claude1/claude2 and codex1/codex2 endpoints are quota_terminal."
+    }
+  },
+  "root_cause_classes": [
+    "RC2/T8 & RC4 Agora servant paper book (unblocks AGORA-PAPER-INTENT-EXECUTION-20261127 Hosted Dev AC5 after #8521 deployed on 79b7a75de729)"
+  ],
+  "incident_summary": {
+    "observed_after_deploy": "79b7a75de729 (PR #8521)",
+    "hosted_persona_id": "agora-servant-799a3ce8c021b91cbb54",
+    "hosted_capital_pool_id": "pool-persona-paper-9a93b9d77c9fb6cbafb8",
+    "hosted_persona_capital_binding_id": "pcb-persona-paper-9a93b9d77c9fb6cbafb8",
+    "book_generation": 2,
+    "root_causes": [
+      "_reconcile_trader_paper_book_risk_policy_renewal hit risk_policy_draft_missing_limit:drawdown_actions -> redraft_requested and invoked coordinator.repair_paper_pool_risk_policy without passing the active generation binding_id, causing repair_paper_pool_risk_policy to fall back to deterministic_provisioning_ids(ledger_record) (generation-1) and fail _check_binding_identity with 'PersonaCapitalBinding readback does not match paper admission'.",
+      "A single-pass repair_paper_pool_risk_policy redraft returns repaired=False after P-4 automated-gate approval until Pass 2 binds the approved v2.0 policy with explicit approval_decision_id and risk_policy_version (otherwise discover_approved_profile_risk_policy skips v2.0 when the pool still holds v1.0), and outcome.approval_expires_at needed refresh from Governance readback so next_check_at does not remain anchored to the expired v1.0 timestamp.",
+      "repair_paper_pool_risk_policy also retained generation-1 defaults when called without explicit binding_id on a generation-2 trader paper book ledger row, could short-circuit onto an unexpired policy missing drawdown_actions under force_redraft_reason, and did not overlay references.book_generation.symbols onto draft inputs."
+    ]
+  },
+  "ac1_active_generation_binding_id_and_two_pass_redraft": {
+    "file": "services/control-plane/bff/personas/service.py",
+    "changes": [
+      "Added _trader_paper_book_binding_id_for_record(record) resolving active generation binding_id in priority order: result.persona_capital_binding_id -> references.book_generation.persona_capital_binding_id -> trader_paper_book_generation_ids(tenant_id, persona_id, generation).persona_capital_binding_id.",
+      "Updated _reconcile_trader_paper_book_risk_policy_renewal to pass binding_id to coordinator.repair_paper_pool_risk_policy, execute Pass 2 with explicit approval_decision_id and risk_policy_version when Pass 1 finishes with paper_gate_status='decided_approved_by_automated_gate' and unresolved after_resolution, and refresh outcome.approval_expires_at from Governance readback so next_check_at moves to the new approval window."
+    ]
+  },
+  "ac2_repair_paper_pool_risk_policy_gen1_assumption_audit": {
+    "file": "services/control-plane/bff/persona_provisioning_coordinator.py",
+    "changes": [
+      "Resolved default_pool_id and default_binding_id for trader paper book ledger rows using active generation (result -> references.book_generation -> trader_paper_book_generation_ids) instead of generation-1 deterministic_provisioning_ids(ledger_record).",
+      "Prevented discover_approved_profile_risk_policy from short-circuiting onto an unexpired policy that fails validate_drafted_pool_risk_policy (e.g. missing drawdown_actions) when force_redraft_reason is set, and ensured the redraft branch runs.",
+      "Overlaid references.book_generation.symbols and currency onto draft_request when redrafting a trader paper book ledger row, stripped stale v1.0 pin metadata on candidate_owner_meta when repair_draft is generated, and promoted an already-approved candidate_baseline into auto_discovered_policy on Pass-2 retry recovery."
+    ]
+  },
+  "ac3_regression_tests": {
+    "file": "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py",
+    "tests_added_or_updated": [
+      "test_reconcile_paper_enrollment_uses_active_generation_pool_and_repairs_on_redraft_requested (updated to assert gen-2 binding_id passed and != gen-1)",
+      "test_trader_paper_book_binding_id_resolution_order (verifies 3-level fallback order and exact Hosted Dev gen-2 IDs)",
+      "test_gen2_servant_paper_book_drawdown_actions_redraft_passes_gen2_binding_id_and_renews (real Capital + Governance + Coordinator + EvaluateOrderRiskGate end-to-end repro with retired gen-1 binding present)",
+      "test_repair_paper_pool_risk_policy_gen2_unexpired_missing_drawdown_actions_has_no_gen1_assumptions (direct repair without binding_id arg on unexpired v1.0 missing drawdown_actions)"
+    ]
+  },
+  "ac4_runtime_budget_and_problem_register": {
+    "new_recurring_jobs": 0,
+    "new_tables": 0,
+    "new_persistent_writers": 0,
+    "runtime_budget_unchanged": true,
+    "problem_register_file": "docs/operations/problem-register.md",
+    "problem_register_row": "RC4 Agora / RC2 T8 row (line 1027, immediately following PAPER-TRADER-BOOK-RISK-RENEWAL-AND-GATE-WRITEBACK-20261206)"
+  },
+  "validation": {
+    "commands": [
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py services/control-plane/bff/tests/test_paper_book_gen2_owner_refusals.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_persona_provisioning_coordinator.py -k 'repair_paper_pool_risk_policy or renewal or redraft or risk_policy'",
+      "python3 scripts/git/diff_budget.py --base origin/dev"
+    ],
+    "results": [
+      "11 passed, 3 warnings in 8.71s (exit code 0, verified on rebased source_commit a530b7a8714bf383149d98c4ac105d4e1aae16ba)",
+      "101 passed, 3 warnings in 59.09s (exit code 0)",
+      "4 passed, 146 deselected, 1 warning in 4.87s (exit code 0)",
+      "production +194/-19 (+175), test +587/-3 (+584), docs/evidence +1/-1 (before adding evidence.json; exit code 0)"
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-TASK-ARTIFACT-PATH-TYPO-20261207",
+      "scope": "task_packet_metadata",
+      "observed": "Canonical task artifacts list named services/control-plane/bff/personas/test_trader_paper_book_enrollment_skip_and_refusal_cap.py, whereas the repository's real test module lives at services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py. Regression tests were added to the real tests/ path rather than creating a duplicate test file under personas/."
+    }
+  ]
+}

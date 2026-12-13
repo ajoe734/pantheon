@@ -66,8 +66,9 @@ DATASET = "tw_price_daily"
 STATE_FILENAME = "daily_bars_completion_state.json"
 STATE_SCHEMA = "daily_bars_completion_state.v1"  # ``indexing`` (partial partitions) is optional: v1 states load
 STAGE_DIRNAME = "daily_bars_completion_stage"
-STAGE_SCHEMA = "daily_bars_completion_stage.v1"
+STAGE_SCHEMA = "daily_bars_completion_stage.v3"  # v3: collector price copies carry their publication time; older stages restart
 _PRICE_FIELDS = ("open", "high", "low", "close", "volume", "traded_value")
+_STAGE_FIELDS = (*_PRICE_FIELDS, "available_time")
 MAX_DAYS = int(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_DAYS", "3"))
 MAX_SECONDS = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_SECONDS", "20"))
 # Memory: the call may GROW the process by MAX_GROWTH_MB over its RSS at the start (the source-ingest process is already
@@ -77,6 +78,7 @@ MAX_SECONDS = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_SECONDS",
 MAX_GROWTH_MB = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_GROWTH_MB", "768"))
 MAX_RSS_MB = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_RSS_MB", "5120"))
 MAX_PARTITIONS = int(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_PARTITIONS", "40"))
+MAX_SURVIVORSHIP_DAYS = int(os.getenv("SOURCE_INGEST_SURVIVORSHIP_SUMMARY_MAX_DAYS", "20"))
 UNRETAINED_LIST_LIMIT = 500
 # SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129: venue capture repair (see ``run``). Off unless the operator sets
 # SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on (hosted: after the 2026-11-30 full-day acceptance).
@@ -85,7 +87,7 @@ CAPTURE_REPAIR_ENV = "SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR"
 # file next to the state file (hosted: /data/source-ingest/market_data_store/) and removes it to switch the pass off.
 CAPTURE_REPAIR_FLAG = "daily_bars_capture_repair.on"
 CAPTURE_STAGE_DIRNAME = "daily_bars_capture_stage"
-CAPTURE_STAGE_SCHEMA = "daily_bars_capture_stage.v2"  # v2: all venues staged (review R2 B1); a v1 stage restarts
+CAPTURE_STAGE_SCHEMA = "daily_bars_capture_stage.v3"  # v2: all venues staged; v3: publication times. Older stages restart
 CAPTURE_SCHEME = 2  # state["captures"] entries of an older scheme (a recorded venue was never compared) are redone
 CAPTURE_PARTIAL_LIST_LIMIT = 200
 CAPTURE_VENUES = ("TWSE", "TPEx")
@@ -230,28 +232,42 @@ class DailyBarsCompleter:
 
     # -- what a stored day still lacks ---------------------------------------------------------
     def missing_values(self, trade_date: str) -> dict[str, int] | None:
-        """Traded rows (close present) of a stored day with no volume / no traded value; None when no manifest."""
+        """Priced rows (close present, trading_status not not_traded) of a stored day with no volume,
+        no traded value, or no available_time; None when no manifest."""
         manifest = self.store.read_manifest(trade_date)
         if manifest is None:
             return None
         _, pq = _require_pyarrow()
-        traded = no_volume = no_value = 0
+        traded = no_volume = no_value = no_available_time = 0
         for entry in manifest.get("files", ()):
             if entry.get("kind"):
                 continue  # status-only part: no close, no traded row
-            table = pq.read_table(self.store.bars_dir / entry["path"], columns=["close", "volume", "traded_value"])
-            for close, volume, value in zip(*(table.column(n).to_pylist() for n in ("close", "volume", "traded_value"))):
-                if close is None:
+            parquet = pq.ParquetFile(self.store.bars_dir / entry["path"])
+            names = set(parquet.schema_arrow.names)  # v1 partitions lack traded_value, available_time, trading_status
+            want = [c for c in ("close", "volume", "traded_value", "available_time", "trading_status") if c in names]
+            table = parquet.read(columns=want)
+            n = table.num_rows
+            if not n:
+                continue
+            close_null = table.column("close").is_null().to_pylist() if "close" in names else [True] * n
+            vol_null = table.column("volume").is_null().to_pylist() if "volume" in names else [True] * n
+            val_null = table.column("traded_value").is_null().to_pylist() if "traded_value" in names else [True] * n
+            at_null = table.column("available_time").is_null().to_pylist() if "available_time" in names else [True] * n
+            statuses = table.column("trading_status").to_pylist() if "trading_status" in names else [None] * n
+            for c_null, v_null, tv_null, t_null, status in zip(close_null, vol_null, val_null, at_null, statuses):
+                if c_null or status == "not_traded":
                     continue
                 traded += 1
-                no_volume += volume is None
-                no_value += value is None
+                no_volume += v_null
+                no_value += tv_null
+                no_available_time += t_null
         return {"traded_rows": traded, "no_volume": no_volume, "no_value": no_value,
-                "digest": manifest.get("content_digest")}
+                "no_available_time": no_available_time, "digest": manifest.get("content_digest")}
 
     # -- one bounded call ----------------------------------------------------------------------
     def run(self, *, max_days: int = MAX_DAYS, max_seconds: float = MAX_SECONDS, max_rss_mb: float = MAX_RSS_MB,
             max_growth_mb: float = MAX_GROWTH_MB, max_partitions: int = MAX_PARTITIONS,
+            max_survivorship_days: int | None = None,
             capture_repair: bool | None = None) -> dict[str, Any]:
         if capture_repair is None:
             capture_repair = self.capture_repair_enabled()
@@ -264,7 +280,9 @@ class DailyBarsCompleter:
             "staged_files": 0, "examined_days": 0, "progress": 0, "filled_rows": 0,
             "conflicts": 0, "rejected": {}, "stopped": None, "peak_rss_mb": 0.0,
             "capture_repaired_days": [], "capture_complete_days": 0, "capture_rows_added": 0,
-            "capture_partial_days": {}}
+            "capture_partial_days": {},
+            "survivorship_daily_bars_summarized": [],
+        }
 
         def out_of_budget() -> str | None:
             report["peak_rss_mb"] = max(report["peak_rss_mb"], round(self._rss(), 1))
@@ -285,10 +303,16 @@ class DailyBarsCompleter:
             if report["stopped"]:
                 break
             day = state["days"].get(trade_date, {})
-            if day.get("status") in ("complete", "unretained", "source_has_no_values"):
-                manifest = self.store.read_manifest(trade_date) or {}
-                if day.get("digest") == manifest.get("content_digest"):
+            old_final = day.get("status") in ("complete", "unretained", "source_has_no_values")
+            same_digest = False
+            if old_final:
+                manifest_digest = self.store._manifest_digest(trade_date)
+                same_digest = bool(manifest_digest) and day.get("digest") == manifest_digest
+                if same_digest and _has_available_time_count(day):
                     continue
+            if len(report["completed_days"]) + len(report["unchanged_days"]) + report["examined_days"] >= max_days:
+                report["stopped"] = "days"
+                break
             # eligible once every partition with write date >= trade_date is indexed (newest first)
             for part in root_parts:
                 if part.name[5:] < trade_date:
@@ -304,15 +328,23 @@ class DailyBarsCompleter:
                     break
             if report["stopped"]:
                 break
-            if len(report["completed_days"]) + len(report["unchanged_days"]) >= max_days:
-                report["stopped"] = "days"
+            reason = out_of_budget()
+            if reason:
+                report["stopped"] = reason
                 break
             missing = self.missing_values(trade_date)
             if missing is None:
                 continue
-            if missing["no_volume"] == 0 and missing["no_value"] == 0:
+            if missing["no_volume"] == 0 and missing["no_value"] == 0 and missing["no_available_time"] == 0:
                 state["days"][trade_date] = {"status": "complete", "digest": missing["digest"], **missing}
                 self._drop_stage(trade_date)
+                report["examined_days"] += 1
+                report["progress"] += 1
+                continue
+            if day.get("status") in ("unretained", "source_has_no_values") and same_digest and missing["no_available_time"] == 0:
+                # Re-examining an old-version final day (unretained / source_has_no_values) once for available_time:
+                # volume/value were already resolved for this digest and no priced row lacks available_time.
+                state["days"][trade_date] = {**day, **missing}
                 report["examined_days"] += 1
                 report["progress"] += 1
                 continue
@@ -334,15 +366,31 @@ class DailyBarsCompleter:
             # Every retained file of the day was staged, so a row still null has no usable source value (unit
             # mismatch, bad close, conflict, absent): re-reading the same files cannot fill it. The old "partial"
             # status re-read a whole day (up to 350 MB on hosted) on the next call for nothing.
-            status = "complete" if after["no_volume"] == 0 and after["no_value"] == 0 else "source_has_no_values"
+            status = (
+                "complete"
+                if after["no_volume"] == 0 and after["no_value"] == 0 and after["no_available_time"] == 0
+                else "source_has_no_values"
+            )
             state["days"][trade_date] = {
                 "status": status, "digest": after["digest"], "filled_rows": result["filled_rows"],
                 "conflicts": result["conflicts"], "rejected": result["rejected"], "traded_rows": after["traded_rows"],
-                "no_volume": after["no_volume"], "no_value": after["no_value"]}
+                "no_volume": after["no_volume"], "no_value": after["no_value"],
+                "no_available_time": after["no_available_time"]}
             (report["completed_days"] if result["written"] else report["unchanged_days"]).append(trade_date)
             report["progress"] += 1
             self._save(state)  # resumable after every day
         self._save(state)
+        if not report["stopped"]:
+            effective_summary_limit = (
+                max_survivorship_days
+                if max_survivorship_days is not None
+                else (MAX_SURVIVORSHIP_DAYS if max_days == MAX_DAYS else min(max_days, MAX_SURVIVORSHIP_DAYS))
+            )
+            daily_pending = self._fill_survivorship_summaries(
+                stored, report, out_of_budget, effective_summary_limit,
+            )
+        else:
+            daily_pending = sum(1 for d in stored if not self.store.has_fresh_survivorship_evidence(d))
         if capture_repair and not report["stopped"]:
             self._repair_captures(state, root_parts, set(stored), report, out_of_budget, max_days, max_partitions)
             self._save(state)
@@ -351,7 +399,16 @@ class DailyBarsCompleter:
         unretained = sorted(d for d, v in days.items() if v.get("status") == "unretained")
         report["unretained_count"] = len(unretained)
         report["unretained_days"] = unretained[:UNRETAINED_LIST_LIMIT]
-        report["pending_days"] = sum(1 for d in stored if d not in days or days[d].get("status") == "partial")
+        report["pending_days"] = sum(
+            1 for d in stored
+            if d not in days
+            or days[d].get("status") == "partial"
+            or not _has_available_time_count(days[d])
+            or not (digest := self.store._manifest_digest(d))
+            or days[d].get("digest") != digest
+        )
+        report["survivorship_daily_bars_pending"] = daily_pending
+        report["survivorship_pending_total"] = daily_pending
         report["capture_pending_days"] = (
             sum(1 for d in set(stored) | set(state["files_by_date"]) if (state["captures"].get(d) or {}).get("status") is None)
             if capture_repair else None)
@@ -373,9 +430,60 @@ class DailyBarsCompleter:
         state["last_run"]["capture_repaired_days"] = len(report["capture_repaired_days"])
         state["last_run"]["capture_partial_total"] = report["capture_partial_total"]
         state["last_run"]["completed_days"] = len(report["completed_days"])
+        state["last_run"]["survivorship_daily_bars_summarized"] = len(report["survivorship_daily_bars_summarized"])
+        state["last_run"]["survivorship_daily_bars_pending"] = report["survivorship_daily_bars_pending"]
+        state["last_run"]["survivorship_pending_total"] = report["survivorship_pending_total"]
         state["last_run"]["finished_at"] = time.time()
         self._save(state)
         return report
+
+    # -- survivorship evidence summary fill (SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204) --
+    def _fill_survivorship_summaries(
+        self,
+        stored: list[str],
+        report: dict[str, Any],
+        out_of_budget,
+        max_summary_days: int,
+    ) -> int:
+        """Bounded, newest-first fill of missing/stale per-day daily_bars manifest survivorship summaries.
+
+        Updates only existing ``daily_bars/_manifest/date=YYYY-MM-DD.json`` files in place (zero new
+        file families), never rewrites Parquet, and never changes manifest generation or ``content_digest``.
+        Returns the remaining unsummarized ``daily_bars`` day count in one pass.
+        """
+        done = 0
+        daily_pending = 0
+        for trade_date in stored:
+            if self.store.has_fresh_survivorship_evidence(trade_date):
+                continue
+            if report["stopped"]:
+                daily_pending += 1
+                continue
+            if max_summary_days <= 0:  # fill disabled: pending only, no stop, capture repair proceeds
+                daily_pending += 1
+                continue
+            if done >= max_summary_days:
+                report["stopped"] = "days"
+                daily_pending += 1
+                continue
+            reason = out_of_budget()
+            if reason:
+                report["stopped"] = reason
+                daily_pending += 1
+                continue
+            try:
+                res = self.store.summarize_day_survivorship(trade_date)
+            except Exception:
+                report.setdefault("survivorship_failed", []).append(trade_date)
+                daily_pending += 1
+                continue
+            if res.get("written"):
+                report["survivorship_daily_bars_summarized"].append(trade_date)
+                done += 1
+                report["progress"] += 1
+            elif not self.store.has_fresh_survivorship_evidence(trade_date):
+                daily_pending += 1
+        return daily_pending
 
     # -- venue capture repair ------------------------------------------------------------------
     def capture_repair_enabled(self) -> bool:
@@ -636,15 +744,15 @@ class DailyBarsCompleter:
             key = _key(row)
             if key in conflicted or key in file_conflicts:
                 continue
-            compact = {f: row.get(f) for f in _PRICE_FIELDS}
+            compact = {f: row.get(f) for f in _STAGE_FIELDS}
             if key in merged:
-                keep = DailyBarsStore._merge_copies(dict(zip(_PRICE_FIELDS, merged[key])), compact)
+                keep = DailyBarsStore._merge_copies(_load_stage_row(merged[key]), compact)
                 if keep is None:  # copies in two files disagree on open, high, low or close: no choice is made
                     del merged[key]
                     new_conflicts.add(key)
                     continue
                 compact = keep
-            merged[key] = [compact.get(f) for f in _PRICE_FIELDS]
+            merged[key] = _dump_stage_vals(compact)
         for key in new_conflicts:
             merged.pop(key, None)
         if new_conflicts:
@@ -674,13 +782,29 @@ class DailyBarsCompleter:
         rows = []
         for key, vals in stage["rows"].items():
             market, symbol, day = key.split("|", 2)
-            rows.append({"market": market, "symbol": symbol, "trade_date": day, **dict(zip(_PRICE_FIELDS, vals))})
+            rows.append({"market": market, "symbol": symbol, "trade_date": day, **_load_stage_row(vals)})
         out = self.store.complete_day_values(trade_date, rows)
         self._drop_stage(trade_date)
         rejected = dict(stage["rejected"])
         refused = rejected.get("conflicting_duplicate", 0)
         return {"filled_rows": out["filled_rows"], "conflicts": out["conflicts"] + refused, "written": out["written"],
                 "rejected": rejected}
+
+
+def _has_available_time_count(day: Mapping[str, Any]) -> bool:
+    val = day.get("no_available_time")
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _dump_stage_vals(row: Mapping[str, Any]) -> list[Any]:
+    return [row.get(f) for f in _PRICE_FIELDS] + [_utc_text(row.get("available_time"))]
+
+
+def _load_stage_row(vals: list[Any]) -> dict[str, Any]:
+    row = dict(zip(_PRICE_FIELDS, vals))
+    text = vals[len(_PRICE_FIELDS)] if len(vals) > len(_PRICE_FIELDS) else None
+    row["available_time"] = datetime.fromisoformat(text) if text else None
+    return row
 
 
 def _key(row: Mapping[str, Any]) -> str:

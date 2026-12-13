@@ -6,11 +6,11 @@ import os
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 from services.foundation.health import register_fastapi_health_routes
 from services.foundation.persistence_posture import require_persistence_posture
 
@@ -59,12 +59,18 @@ from .meetings import (
     get_meeting_detail_view,
     list_meeting_proposals_view,
     list_meetings_view,
+    merge_owner_chair_evidence,
+    freeze_chair_evidence,
     record_chair_new_evidence,
     record_meeting_operator_review,
     resolve_meeting_type_spec,
 )
 from services.persona import consult_triggers
-from .store import build_consultation_store
+from .store import (
+    MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS,
+    build_consultation_store,
+    extract_meeting_failed_chair_reviews,
+)
 from .auth import (
     ConsultationAuthError,
     authenticate,
@@ -1649,6 +1655,156 @@ def get_persona_meeting_catalogue() -> Dict[str, Any]:
     return get_meeting_catalogue_view(store, tenant_id=identity.tenant_id)
 
 
+class ActionReviewFailureLookupKey(BaseModel):
+    model_config = {"extra": "forbid"}
+    action_id: str = Field(min_length=1, max_length=256)
+    origin_meeting_id: str = Field(min_length=1, max_length=256)
+    meeting_type: str = Field(min_length=1, max_length=64)
+    subject_ref: str = Field(min_length=1, max_length=256)
+    submitted_revision: StrictInt = Field(ge=0)
+
+
+class ActionReviewFailureLookupRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    items: List[ActionReviewFailureLookupKey] = Field(default_factory=list, max_length=MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS)
+
+
+def _enrich_meeting_detail_failed_chair_reviews(
+    store_obj: Any,
+    *,
+    tenant_id: str,
+    detail: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Attach read-only failed chair review references from the store's in-memory index."""
+    meeting_id = str(detail.get("meeting_id") or "").strip()
+    series = detail.get("meeting_series")
+    series_type = str(series.get("meeting_type") or "").strip() if isinstance(series, Mapping) else ""
+    series_subject = str(series.get("subject_ref") or "").strip() if isinstance(series, Mapping) else ""
+    has_series = bool(series_type and series_subject)
+
+    own_failures_fn = getattr(store_obj, "get_meeting_failed_chair_reviews", None)
+    if callable(own_failures_fn):
+        detail["prior_action_review_failures"] = own_failures_fn(
+            tenant_id=tenant_id,
+            meeting_id=meeting_id,
+        )
+    else:
+        own_failures = extract_meeting_failed_chair_reviews(detail)
+        detail["prior_action_review_failures"] = [entry["ref"] for _key, entry in own_failures]
+    lookup_fn = getattr(store_obj, "get_latest_failed_chair_review", None)
+
+    def _apply_to_item(act: Dict[str, Any], *, is_issuing: bool) -> None:
+        act.pop("last_failed_chair_review", None)
+        if not has_series or not callable(lookup_fn):
+            return
+        aid = str(act.get("ticket_id") or act.get("action_id") or "").strip()
+        live = act.get("live_owner_status")
+        if not aid or not isinstance(live, Mapping) or live.get("status") != "ok":
+            return
+        ticket = live.get("ticket")
+        if not isinstance(ticket, Mapping):
+            return
+        ticket_state = ticket.get("state") if "state" in ticket else ticket.get("action_state")
+        ticket_rev = ticket.get("revision")
+        if ticket_state != "submitted" or type(ticket_rev) is not int or ticket_rev < 0:
+            return
+        rd = ticket.get("review_decision")
+        if isinstance(rd, Mapping) and rd.get("submission_revision") == ticket_rev:
+            return
+        ticket_aid = str(ticket.get("ticket_id") or ticket.get("action_id") or "").strip()
+        if ticket_aid and ticket_aid != aid:
+            return
+        if is_issuing:
+            origin_mid = str(ticket.get("meeting_id") or meeting_id).strip()
+            if not origin_mid or origin_mid != meeting_id:
+                return
+        else:
+            snap_origin = str(act.get("meeting_id") or "").strip()
+            ticket_origin = str(ticket.get("meeting_id") or "").strip()
+            if snap_origin and ticket_origin and snap_origin != ticket_origin:
+                return
+            origin_mid = ticket_origin or snap_origin
+            if not origin_mid or origin_mid == meeting_id:
+                return
+        ref = lookup_fn(
+            tenant_id=tenant_id,
+            action_id=aid,
+            origin_meeting_id=origin_mid,
+            meeting_type=series_type,
+            subject_ref=series_subject,
+            submitted_revision=ticket_rev,
+        )
+        if ref is not None:
+            act["last_failed_chair_review"] = ref
+
+    current_actions = detail.get("actions")
+    if isinstance(current_actions, list):
+        for act in current_actions:
+            if isinstance(act, dict):
+                _apply_to_item(act, is_issuing=True)
+    synth = detail.get("synthesis")
+    if isinstance(synth, dict) and isinstance(synth.get("actions"), list):
+        by_id = {
+            str(a.get("ticket_id") or a.get("action_id") or "").strip(): a.get("last_failed_chair_review")
+            for a in (current_actions if isinstance(current_actions, list) else [])
+            if isinstance(a, dict)
+        }
+        for act in synth["actions"]:
+            if not isinstance(act, dict):
+                continue
+            aid = str(act.get("ticket_id") or act.get("action_id") or "").strip()
+            ref = by_id.get(aid)
+            if ref is not None:
+                act["last_failed_chair_review"] = dict(ref)
+            else:
+                act.pop("last_failed_chair_review", None)
+    prior_actions = detail.get("prior_actions")
+    if isinstance(prior_actions, list):
+        for pa in prior_actions:
+            if isinstance(pa, dict):
+                _apply_to_item(pa, is_issuing=False)
+    detail["chair_review_readback"] = {"status": "ok", "source": "consultation"}
+    return detail
+
+
+@app.post("/api/consult/meetings/action-review-failures/lookup")
+def post_lookup_action_review_failures(
+    req: ActionReviewFailureLookupRequest,
+) -> Dict[str, Any]:
+    identity = current_identity()
+    queries: List[Dict[str, Any]] = []
+    unique_keys = set()
+    for item in req.items:
+        action_id = item.action_id.strip()
+        origin_meeting_id = item.origin_meeting_id.strip()
+        meeting_type = item.meeting_type.strip()
+        subject_ref = item.subject_ref.strip()
+        if not (action_id and origin_meeting_id and meeting_type and subject_ref):
+            raise HTTPException(status_code=422, detail="Lookup key fields must be non-empty strings")
+        key = (action_id, origin_meeting_id, meeting_type, subject_ref, item.submitted_revision)
+        if key in unique_keys:
+            continue
+        unique_keys.add(key)
+        queries.append(
+            {
+                "action_id": action_id,
+                "origin_meeting_id": origin_meeting_id,
+                "meeting_type": meeting_type,
+                "subject_ref": subject_ref,
+                "submitted_revision": item.submitted_revision,
+            }
+        )
+    matches = store.lookup_failed_chair_reviews(
+        tenant_id=identity.tenant_id,
+        queries=queries,
+    )
+    return {
+        "status": "ok",
+        "checked_count": len(unique_keys),
+        "items": matches,
+    }
+
+
 @app.get("/api/consult/meetings/{meeting_id}")
 def get_persona_meeting_detail(meeting_id: str) -> Dict[str, Any]:
     identity = current_identity()
@@ -1660,7 +1816,11 @@ def get_persona_meeting_detail(meeting_id: str) -> Dict[str, Any]:
     )
     if detail is None:
         raise HTTPException(status_code=404, detail="Persona meeting not found")
-    return detail
+    return _enrich_meeting_detail_failed_chair_reviews(
+        store,
+        tenant_id=identity.tenant_id,
+        detail=detail,
+    )
 
 
 @app.post("/api/consult/meetings/{meeting_id}/evidence")
@@ -1682,7 +1842,19 @@ def post_persona_meeting_evidence(
             raise HTTPException(status_code=404, detail="Persona meeting not found") from exc
         except MeetingRefusedError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.reason) from exc
-    return get_meeting_detail_view(store, tenant_id=identity.tenant_id, meeting_id=updated["meeting_id"], workflow_state=workflow_state) or updated
+    detail = get_meeting_detail_view(
+        store,
+        tenant_id=identity.tenant_id,
+        meeting_id=updated["meeting_id"],
+        workflow_state=workflow_state,
+    )
+    if detail is not None:
+        return _enrich_meeting_detail_failed_chair_reviews(
+            store,
+            tenant_id=identity.tenant_id,
+            detail=detail,
+        )
+    return updated
 
 
 class RecordMeetingOperatorReviewRequest(BaseModel):
@@ -1813,6 +1985,12 @@ def post_persona_meeting_operator_review(
         )
         or updated
     )
+    if isinstance(detail, dict):
+        detail = _enrich_meeting_detail_failed_chair_reviews(
+            store,
+            tenant_id=identity.tenant_id,
+            detail=detail,
+        )
     detail["replayed"] = replayed
     return JSONResponse(status_code=200, content=detail)
 
@@ -1824,13 +2002,23 @@ def sync_persona_meeting_from_executor(
 ) -> Dict[str, Any]:
     identity = _require_actor("service", "operator")
     with _REQUEST_COMMAND_LOCK:
+        # Tenant is validated against the stored record before any write.
+        stored_meeting = store.get_meeting(meeting_id)
+        if stored_meeting and stored_meeting.get("tenant_id") != identity.tenant_id:
+            raise HTTPException(status_code=404, detail="Persona meeting not found")
         meeting_data = payload.get("meeting")
         if isinstance(meeting_data, dict):
             if str(meeting_data.get("tenant_id") or identity.tenant_id) != identity.tenant_id:
                 raise HTTPException(status_code=403, detail="Tenant mismatch")
             meeting_data["meeting_id"] = meeting_id
             meeting_data["tenant_id"] = identity.tenant_id
-            store.put_meeting(meeting_data)
+            # Owner guard: never overwrite chair evidence acknowledged after the executor's snapshot.
+            store.put_meeting(merge_owner_chair_evidence(stored_meeting, meeting_data))
+        if payload.get("freeze_evidence"):
+            frozen = freeze_chair_evidence(store, meeting_id)
+            if frozen is None:
+                raise HTTPException(status_code=404, detail="Persona meeting not found")
+            return {"status": "ok", "meeting_id": meeting_id, "meeting": frozen}
         recovery = payload.get("action_review_recovery")
         if recovery is not None:
             # Narrow owner merge onto the authoritative stored record; never a

@@ -1,0 +1,118 @@
+{
+  "scope": "Local controlled broker input and stand-in data owners; real registered broker paths, recorded proposal, controller output, meeting trigger, persisted Consultation/Workflow stores, restarted owner read and normal operator BFF shape. No hosted opening and no actual model decision.",
+  "source_files": {
+    "acceptance/persona_day.py": "82be2e2840b866bb6e96282f255232b6767eacd311599fdc9806717cc01562a9",
+    "services/control-plane/bff/meetings/client.py": "ae7e5005727f5a90651ec35e0f8d531fffbf58077b03cd32f13829e25be435a4",
+    "integrations/openclaw/persona_ooda_runtime.py": "e6c6f7875a83fd3144aac94ad4f211eb85624439158dab4ea3d686e5e76c7b49"
+  },
+  "cases": [
+    {
+      "control": "pool_version",
+      "source_kind": "strategy_pool",
+      "question": "Does version six of the pool include the member under review?",
+      "assessment": "Pool version six includes this strategy's artifact in its members.",
+      "item_id": "facts:strategy_pool:persona-alpha@6",
+      "public_owner_fields": {
+        "members": [
+          {
+            "artifact_ref": "artifact-persona-paper-039ad01f8bcd2b4aa466"
+          }
+        ],
+        "pool_version": 6
+      },
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": true,
+      "unproven": [],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "empty",
+      "proposal_source": {
+        "kind": "strategy_pool",
+        "source_owner": "persona",
+        "source_id": "persona-alpha@6",
+        "retrieval_mode": "owner_read"
+      },
+      "recorded_question": true
+    },
+    {
+      "control": "registry_strategy_description",
+      "source_kind": "registry_entry",
+      "question": "Is the registered member a momentum strategy?",
+      "assessment": "The Registry entry for the current member identifies its strategy family as momentum.",
+      "item_id": "facts:registry_entry:artifact-persona-paper-039ad01f8bcd2b4aa466",
+      "public_owner_fields": {
+        "strategy_family": "momentum",
+        "strategy_id": "artifact-persona-paper-039ad01f8bcd2b4aa466"
+      },
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": true,
+      "unproven": [],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "empty",
+      "proposal_source": {
+        "kind": "registry_entry",
+        "source_owner": "registry",
+        "source_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+        "retrieval_mode": "owner_read"
+      },
+      "recorded_question": true
+    },
+    {
+      "control": "member_observation",
+      "source_kind": "member_virtual_book",
+      "question": "Does this member's paper ledger contain six observations?",
+      "assessment": "The member ledger reports six observations for this exact artifact.",
+      "item_id": "facts:member_virtual_book:artifact-persona-paper-039ad01f8bcd2b4aa466",
+      "public_owner_fields": {
+        "member_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+        "observation_count": 6
+      },
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": true,
+      "unproven": [],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "empty",
+      "proposal_source": {
+        "kind": "member_virtual_book",
+        "source_owner": "telemetry",
+        "source_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+        "retrieval_mode": "owner_read"
+      },
+      "recorded_question": true
+    },
+    {
+      "control": "unavailable_member_observation",
+      "source_kind": "member_virtual_book",
+      "question": "Does this member's paper ledger contain six observations?",
+      "assessment": "The member ledger reports six observations for this exact artifact.",
+      "item_id": "facts:member_virtual_book:artifact-persona-paper-039ad01f8bcd2b4aa466",
+      "public_owner_fields": {
+        "member_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+        "observation_count": 0,
+        "status": "unavailable",
+        "unavailable_reason": "zero_observations"
+      },
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": null,
+      "unproven": [
+        "relevance_unproven:not_test_or_unavailable"
+      ],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "empty",
+      "proposal_source": {
+        "kind": "member_virtual_book",
+        "source_owner": "telemetry",
+        "source_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+        "retrieval_mode": "owner_read"
+      },
+      "recorded_question": true
+    }
+  ]
+}

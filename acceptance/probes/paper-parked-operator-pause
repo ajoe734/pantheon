@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+# acceptance-owner: PAPER-PAUSED-PARKED-RETENTION-20261203
+# acceptance-compose-service: paper-signal-producer
+"""Read-only operator-window, hold deadline and paused-successor proof.
+
+Run in the paper producer environment with SIGNAL_STORE_URL and
+PANTHEON_RUNTIME_MANAGER_URL and its existing read authentication. Never ticks
+production, reads a queue, mints credentials, pauses a runtime or writes Redis.
+Reads at most 45 day indexes and 2000 decisions per binding; excess fails.
+Exit 77 until an operator-window or paused-successor parked decision exists.
+Retains the R2 resume/replacement checks and checks standalone deadline closes
+using their frozen operator window, settlement, journey and accepted event receipt.
+Scope rules: (1) on an operator-window chain (when not a paused successor),
+decisions whose decision_out timestamp is at or after the window's resumed_at
+are ordinary post-resume trading and are skipped; (2) pre-R2 retired-binding
+superseded_by_publication settlements written without the
+target_open_before_retirement key are reported in the separate legacy list
+instead of failing or counting as an in-scope sample.
+"""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from services.execution.lean_runtime.intraday_settlement import (
+    PENDING_DISCOVERY_DAYS, index_slot_id, operator_pause_covers_target, parse_ts,
+)
+from services.execution.lean_runtime.instrument_candidates import TAIPEI_TZ
+from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer, fetch_eligible_paper_bindings
+from services.execution.lean_runtime.pending_signal_store import RedisPendingSignalStore, binding_queue_key
+
+
+def indexed(store, bid, now):
+    count = 0
+    today = now.astimezone(TAIPEI_TZ).date()
+    for back in range(PENDING_DISCOVERY_DAYS):
+        slot = 0
+        while True:
+            entry = store.get_decision_record(index_slot_id(bid, (today - timedelta(days=back)).isoformat(), slot))
+            if entry is None:
+                break
+            slot += 1
+            count += 1
+            if count > 2000:
+                raise ValueError("indexed decision bound exceeded")
+            yield str(entry["decision_id"])
+
+
+def _is_legacy_pre_r2_superseded(binding, settled, marker):
+    if (binding.get("status") != "retired"
+            or settled.get("status") != "expired_no_price"
+            or settled.get("reason") != "superseded_by_publication"
+            or settled.get("fill") is not None
+            or marker is not None
+            or "target_open_before_retirement" in settled
+            or settled.get("retired_binding_id") != binding["binding_id"]
+            or not settled.get("retired_at")
+            or not binding.get("retired_at")):
+        return False
+    try:
+        return parse_ts(settled["retired_at"]) == parse_ts(binding["retired_at"])
+    except ValueError:
+        return False
+
+
+def check(bindings, store_for, *, now):
+    by_id = {b["binding_id"]: b for b in bindings}
+    rows, failures, waiting, legacy = [], [], [], []
+    for binding in bindings:
+        bid = binding["binding_id"]
+        retired = binding.get("status") == "retired"
+        destination = PaperSignalProducer._shared_successor(binding, by_id) if retired else binding
+        if destination is None:
+            continue
+        window = (destination.get("metadata") or {}).get("operator_pause_window")
+        operator_window = (window and window.get("reason_code") == "operator_requested_pause" and
+                           (not window.get("resumed_at") or
+                            parse_ts(window["resumed_at"]) >= now - timedelta(days=PENDING_DISCOVERY_DAYS)))
+        paused_successor = retired and destination.get("status") == "paused"
+        if not operator_window and not paused_successor:
+            continue
+        store = store_for(bid)
+        for did in indexed(store, bid, now):
+            pending = store.get_decision_record(did + "#intraday-pending")
+            if pending is None:
+                continue
+            decided_at = (pending.get("decision_out") or {}).get("timestamp")
+            if (operator_window and window.get("resumed_at") and not paused_successor
+                    and decided_at and parse_ts(decided_at) >= parse_ts(window["resumed_at"])):
+                continue
+            settled = store.get_decision_record(did + "#intraday-settlement")
+            marker = store.get_decision_record(did + "#intraday-enqueued")
+            target = parse_ts(pending["plan"]["execution_target_bar_start"])
+            pre = not retired or target < parse_ts(binding["retired_at"])
+            covered = operator_pause_covers_target(pending, window if operator_window else None)
+            # Already executed before the relevant pause is not a parked sample.
+            observed = ((settled or {}).get("fill") or {}).get("price_observed_at")
+            if marker and observed and operator_window and parse_ts(observed) < parse_ts(window["paused_at"]):
+                continue
+            rows.append({"binding_id": bid, "decision_id": did, "target_day": pending["plan"]["target_day"],
+                         "successor_status": destination.get("status"), "operator_window_covers_target": covered,
+                         "reason": (settled or {}).get("reason")})
+            held_expiry = (settled or {}).get("reason") == "held_past_discovery_window"
+            if held_expiry and (not retired or not settled.get("expired_at") or
+                    not PaperSignalProducer._hold_deadline_reached(binding, pending, parse_ts(settled["expired_at"]))
+                    or marker is not None or settled.get("fill") is not None):
+                failures.append("invalid_hold_expiry:" + did)
+            if pre and paused_successor and settled and settled.get("reason") == "superseded_by_publication":
+                failures.append("pre_retirement_superseded:" + did)
+            if (settled or {}).get("hold_reason") == "operator_paused_hold":
+                frozen_window = settled.get("operator_pause_window") or {}
+                held_source = {**binding, "status": "paused", "metadata": {
+                    "operator_pause_window": frozen_window}}
+                closed_at = parse_ts(settled["expired_at"]) if settled.get("expired_at") else None
+                covered_at_close = (operator_pause_covers_target(pending, frozen_window)
+                                    and closed_at is not None and target <= closed_at)
+                expected_reason = "operator_paused" if covered_at_close else "held_past_retention"
+                journey = store.get_decision_record(did + "#journey") or {}
+                terminal_event = store.get_decision_record(did + "#lifecycle-sent:expired_no_price") or {}
+                if (retired or closed_at is None or not PaperSignalProducer._hold_deadline_reached(held_source, pending, closed_at)
+                        or frozen_window.get("resumed_at") or not frozen_window.get("paused_at")
+                        or closed_at < parse_ts(frozen_window["paused_at"])
+                        or settled.get("status") != "expired_no_price" or settled.get("reason") != expected_reason
+                        or marker is not None or settled.get("fill") is not None
+                        or settled.get("target_day") != pending["plan"]["target_day"]
+                        or (journey.get("metadata") or {}).get("target_day") != pending["plan"]["target_day"]):
+                    failures.append("invalid_operator_hold_expiry:" + did)
+                if not terminal_event:
+                    waiting.append("expiry_event_pending:" + did)
+                elif (terminal_event.get("reason_code") != expected_reason
+                        or terminal_event.get("target_day") != pending["plan"]["target_day"]):
+                    failures.append("operator_hold_expiry_event:" + did)
+                continue
+            if destination.get("status") == "paused":
+                pause_start = (window or {}).get("paused_at") or (destination.get("metadata") or {}).get("session_admission", {}).get("paused_at")
+                released_at = (marker or {}).get("released_at")
+                if marker and (not pause_start or not released_at or parse_ts(released_at) >= parse_ts(pause_start)):
+                    failures.append("paused_enqueued:" + did)
+                if settled and not marker and settled.get("reason") != "held_past_discovery_window":
+                    failures.append("settled_while_paused:" + did)
+                if not settled and PaperSignalProducer._hold_deadline_reached(binding, pending, now):
+                    failures.append("held_past_limit_without_outcome:" + did)
+                continue
+            if not pre:
+                if not settled:
+                    waiting.append("supersession_pending:" + did)
+                elif settled.get("reason") != "superseded_by_publication":
+                    failures.append("post_retirement_not_superseded:" + did)
+                continue
+            if not settled:
+                waiting.append("settlement_pending:" + did)
+                continue
+            if settled.get("reason") == "held_past_discovery_window":
+                if marker or settled.get("fill") is not None:
+                    failures.append("held_expiry_enqueued:" + did)
+                continue
+            if covered:
+                journey = store.get_decision_record(did + "#journey") or {}
+                detail = journey.get("metadata") or {}
+                terminal_event = store.get_decision_record(did + "#lifecycle-sent:expired_no_price") or {}
+                if (settled.get("status") != "expired_no_price" or settled.get("reason") != "operator_paused"
+                        or settled.get("fill") is not None or marker is not None
+                        or settled.get("target_day") != pending["plan"]["target_day"]
+                        or detail.get("target_day") != pending["plan"]["target_day"]):
+                    failures.append("operator_expiry:" + did)
+                if not terminal_event:
+                    waiting.append("expiry_event_pending:" + did)
+                elif terminal_event.get("reason_code") != "operator_paused" or terminal_event.get("target_day") != pending["plan"]["target_day"]:
+                    failures.append("operator_expiry_event:" + did)
+            elif settled.get("reason") == "superseded_by_publication" and _is_legacy_pre_r2_superseded(binding, settled, marker):
+                rows.pop()
+                legacy.append("pre_r2_superseded:" + did)
+            elif settled.get("reason") in {"operator_paused", "superseded_by_publication"}:
+                failures.append("eligible_open_expired:" + did)
+            elif settled.get("status") == "settled":
+                fill = settled.get("fill") or {}
+                if (not fill or parse_ts(fill["bar_start"]) != target
+                        or parse_ts(fill["price_observed_at"]) > parse_ts(pending["plan"]["expires_at"])):
+                    failures.append("official_open:" + did)
+                if not marker or marker.get("released_to_binding_id") != destination["binding_id"]:
+                    waiting.append("release_pending:" + did)
+                elif window and window.get("resumed_at") and target < parse_ts(window["paused_at"]):
+                    origin = marker.get("decision_origin") or {}
+                    if (not marker.get("released_at") or parse_ts(marker["released_at"]) < parse_ts(window["resumed_at"])
+                            or origin.get("decision_time") != pending["decision_out"]["timestamp"]):
+                        failures.append("resume_release_clock:" + did)
+            elif settled.get("reason") != "target_session_not_reconciled_by_expiry":
+                failures.append("unknown_outcome:" + did)
+    code = 1 if failures else 77 if not rows or waiting else 0
+    return {"exit_code": code, "decisions": rows, "failures": failures, "waiting": waiting, "legacy": legacy}
+
+
+def main():
+    if not os.getenv("SIGNAL_STORE_URL") or not os.getenv("PANTHEON_RUNTIME_MANAGER_URL"):
+        print(json.dumps({"exit_code": 77, "waiting": ["missing read-only probe configuration"]}))
+        return 77
+    now = datetime.now(timezone.utc)
+    try:
+        bindings = fetch_eligible_paper_bindings(os.environ["PANTHEON_RUNTIME_MANAGER_URL"],
+            raise_on_error=True, now_iso=now.isoformat(), require_retired_complete=True,
+            include_paused_for_acceptance=True)
+        report = check(bindings, lambda bid: RedisPendingSignalStore(os.environ["SIGNAL_STORE_URL"],
+                       queue_key=binding_queue_key(bid)), now=now)
+    except Exception as exc:
+        report = {"exit_code": 1, "failure": type(exc).__name__}
+    print(json.dumps(report, sort_keys=True))
+    return report["exit_code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

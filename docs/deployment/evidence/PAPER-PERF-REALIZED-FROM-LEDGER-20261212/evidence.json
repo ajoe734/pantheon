@@ -1,0 +1,53 @@
+{
+  "task_id": "PAPER-PERF-REALIZED-FROM-LEDGER-20261212",
+  "kind": "functional (no hosted access; hosted acceptance is the operator task)",
+  "status": "implemented_pending_review",
+  "design": {
+    "positions_source": "runtime_summary._rebuild_positions sets ledger_book, ledger_book_unavailable or recompute where it chooses the book or the recompute. Cleared on a binding rollover with the other position keys. A summary with a stored book and no key (stored before this change, flat) is rebuilt on its next event. backfill_open_position_costs now passes book_superseded so it cannot mark a superseded book as used.",
+    "bff": "trading_performance._extract_fill_ledger_realized_pnl: ledger_book gives account_facts.realized_pnl minus total_costs (before any summary level realized_pnl); ledger_book_unavailable gives no value with reason ledger_book_unavailable; recompute or no key keeps the previous order. unavailable_reasons.realized_pnl is set only for the book reasons. No book gross or cost value is published.",
+    "not_changed": "_positions_by_symbol, _cost_by_symbol, the account recovery and pool_risk_snapshot.py. No summary key realized_pnl is written."
+  },
+  "probe": {
+    "positions_source": "acceptance/probes/paper-ledger-published-positions requires ledger_book for every current paper account.",
+    "bff_realized_pnl": "The same probe (paper-fleet-reconciler; its image holds the whole repository and it has read-only telemetry GETs) loads trading_performance.py and compares extract_binding_ledger_performance realized_pnl with the ledger file realized_pnl minus total_costs. It runs the release's BFF code over the served summary; it does not call the running operator-bff. The module imports with only the reconciler dependency lock installed (checked in a venv built from that lock).",
+    "cockpit_values": "Acceptance 9's cockpit value check of the running BFF stays a read-only management API check by the coordinator."
+  },
+  "tests": {
+    "services/telemetry (whole directory)": "788 passed, 3 skipped",
+    "BFF consumers and task tests: ledger book, portfolio_book_flat_exposure, cockpit_tenant_read_model, trading_performance_account_lineage, cockpit_trading_overview, quarterly_rank_ledger_gaps, control_room_cpu_inventory, persona_health_single_owner, p0_tw_paper_activate_honesty, plus acceptance/test_paper_ledger_published_positions.py": "123 passed, 1 skipped, 1 failed (the pre-existing failure below)",
+    "pm12 consumers: portfolio_book_contract, positions_unavailable, holding_mark_reason_no_quote, persona_league, request_scoped_reads": "165 passed",
+    "pre_existing_failure": "services/control-plane/bff/test_p0_tw_paper_activate_honesty.py::test_build_persona_health_items_binds_telemetry_and_seed_flags fails with AttributeError '_EmptyReadStore' object has no attribute 'count_strategy_persona_bindings', also on a clean export of origin/dev without this change.",
+    "scripts/check_test_wall_clock.py check": "ok",
+    "post_dev_refresh_verification": "On merged origin/dev (9ee6005b3): task tests (telemetry ledger/positions, BFF ledger_book, acceptance probe) 75 passed; services/telemetry 788 passed, 3 skipped; test_control_room_cpu_inventory.py 3 passed, 1 skipped solo; PM12 persona_league + holdings_serving_binding 60 passed; scripts/check_test_wall_clock.py check ok."
+  },
+  "pinned_accounts": "services/control-plane/bff/tests/test_trading_performance_ledger_book.py builds the four 2026-12-12 accounts through the real telemetry store. The net realized values are the hosted ones; gross/cost and per-symbol splits, pool grouping and the persona mark (unrealized 100.0) are synthetic.",
+  "changed_existing_assertions": [
+    {
+      "file": "services/telemetry/test_runtime_summary_ledger_book.py",
+      "test": "OnlyBookSourcedKeysDependOnTheBook.test_every_other_summary_key_is_identical_with_and_without_the_new_fields",
+      "change": "positions_source added to the tuple of book-sourced keys, with a new assertion that it is recompute without a book and ledger_book with one.",
+      "why": "Acceptance 1 makes positions_source depend on the book. Every other key is still required to be equal. Artifact contract amended by Human/Ops on 2026-12-12 to include this file."
+    }
+  ],
+  "runtime_budget": "One short string key (positions_source) per rebuilt summary. Summary writes per day unchanged apart from at most one extra field write per stored book summary after the release. No new job, writer, table or file.",
+  "residual_findings": [
+    {
+      "domain": "Agora",
+      "finding": "These read a telemetry summary realized_pnl that no service writes, so they get nothing today.",
+      "readers": [
+        "services/control-plane/bff/agora/interaction/provider.py",
+        "services/control-plane/bff/agora/performance/service.py",
+        "services/control-plane/bff/agora/trading_room/paper_book_readback.py"
+      ]
+    },
+    {
+      "domain": "PM12 persona league",
+      "finding": "_pm12_aggregate_runtime_ledger_perf does not sum realized_pnl or unrealized_pnl across runtimes: it keeps the primary runtime's values (pnl, capital, portfolio value, cash and fill count are summed). This predates the task and is unchanged; the task note describing it as a sum of those two is inaccurate."
+    },
+    {
+      "domain": "BFF control-room test stability (CI Test sweep shard 1)",
+      "finding": "services/control-plane/bff/tests/test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds flakes under concurrent CPU load when the loopback research client times out on /api/research/tickets during one half of a paired round (causing degraded vs ok mismatch between legacy and embedded snapshots); passes cleanly when run solo (3 passed, 1 skipped) and passed on CI run 48972762143."
+    }
+  ],
+  "hosted_acceptance": "Not performed."
+}

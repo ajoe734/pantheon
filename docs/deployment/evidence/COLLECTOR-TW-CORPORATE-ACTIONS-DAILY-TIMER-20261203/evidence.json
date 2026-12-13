@@ -1,0 +1,161 @@
+{
+  "task_id": "COLLECTOR-TW-CORPORATE-ACTIONS-DAILY-TIMER-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "status": "ready_for_independent_review",
+  "updated_at": "2026-12-03T07:55:00Z",
+  "task_base_commit": "58473fd5e2fb20fdef1294991ffaad9e5590b44e",
+  "operator_decision": "2026-12-03 ~07:50Z (once-daily timer after 18:30 Asia/Taipei for collector-tw-corporate-actions; market-data owner cb4f6795 installs after merge; two-year backfill command unaffected)",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "collector_or_hosted_touched": false,
+    "install_owner_after_merge": "cb4f6795 (under operator approval of 2026-12-03)"
+  },
+  "timer_unit": {
+    "path": "deploy/collector/systemd/pantheon-collector-daily@.timer",
+    "sha256": "263d094238a4d7ba700b8ef94551ba059e2dcff1bad59c325821d9854ab4d292",
+    "on_calendar": "*-*-* 10:45:00 UTC",
+    "taipei_equivalent": "18:45:00 Asia/Taipei (fixed UTC+8, no DST)",
+    "slots_per_day": 1,
+    "persistent": true,
+    "randomized_delay_sec": 300,
+    "unit": "pantheon-collector@%i.service",
+    "wanted_by": "timers.target",
+    "unchanged_units": {
+      "deploy/collector/systemd/pantheon-collector@.timer": "5a6639f337eedf8b2814535cd02b2142f709f26d9dfe5ade011648248771e444",
+      "deploy/collector/systemd/pantheon-collector@.service": "738ab8b48ddfdf8c592ae69a714f8e053a255993742bfa67dc8dacdb1e87b388"
+    }
+  },
+  "acceptance": {
+    "1_daily_timer_unit": {
+      "result": "verified_offline",
+      "evidence": [
+        "deploy/collector/systemd/pantheon-collector-daily@.timer",
+        "deploy/collector/tests/test_compose_and_docs.py::test_daily_timer_unit_and_corporate_actions_readme",
+        "systemd-analyze calendar --iterations=4 --base-time='2026-12-03 00:00:00 UTC' '*-*-* 10:45:00 UTC'"
+      ],
+      "note": "Single daily OnCalendar=*-*-* 10:45:00 UTC (18:45 Asia/Taipei), Persistent=true, RandomizedDelaySec=300 (<=300), Unit=pantheon-collector@%i.service; no other timer or service file changed."
+    },
+    "2_readme_install_step": {
+      "result": "verified_offline",
+      "evidence": [
+        "deploy/collector/README.md (## Taiwan corporate actions)",
+        "deploy/collector/tests/test_compose_and_docs.py::test_daily_timer_unit_and_corporate_actions_readme"
+      ],
+      "note": "Names `systemctl enable --now pantheon-collector-daily@collector-tw-corporate-actions.timer`, disables 6-hourly/hourly units first, and explicitly warns never to enable the 6-hourly `pantheon-collector@` timer for this source because `collector_stack` has no cadence gate."
+    },
+    "3_red_before_green_test": {
+      "result": "verified_offline",
+      "red_on_origin_dev": {
+        "command": "PYTHONPATH=deploy/collector .venv-pantheon/bin/python3 -m pytest -v deploy/collector/tests/test_compose_and_docs.py",
+        "exit_code": 1,
+        "summary": "1 failed, 4 passed in 0.33s (test_daily_timer_unit_and_corporate_actions_readme failed with AssertionError: pantheon-collector-daily@.timer must exist; test_documented_source_timers_match_enabled_policy_cadences stayed green)"
+      },
+      "green_after_change": {
+        "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest -v deploy/collector/tests/test_compose_and_docs.py deploy/collector/tests/test_tw_corporate_action_reports.py",
+        "exit_code": 0,
+        "summary": "33 passed in 1.12s (including test_daily_timer_unit_and_corporate_actions_readme and test_documented_source_timers_match_enabled_policy_cadences)"
+      }
+    },
+    "4_runtime_budget": {
+      "result": "verified_offline",
+      "cadence": "1 collector run/day for collector-tw-corporate-actions at 10:45 UTC (18:45 Asia/Taipei) + up to 300s randomized delay (down from 4 runs/day under the 6-hourly pantheon-collector@.timer)",
+      "existing_run_caps": {
+        "max_requests_per_run": 1024,
+        "max_response_bytes_per_run": 67108864,
+        "max_action_rows_per_run": 12000,
+        "connections_per_host": 1,
+        "min_interval_seconds": 5.0
+      },
+      "seven_day_lookback_from_recorded_fixtures": {
+        "fixture_provenance": "services/source_ingestion/tests/fixtures/tw_corporate_action/provenance.json",
+        "fixture_provenance_sha256": "93df2f3d904af4002672e9e6a6ed9b385e57566b68ac64261dd16aade6af4c7d",
+        "evaluated_windows": "746 rolling seven-calendar-day windows (start = end - 6d) across 2024-11-17..2026-12-02 sliced from the 9 full-range official report fixtures (5,621 rows) plus the 2 unmodified TWSE preview fixtures (twse-etf-ann.json 459 B + twse-par-preview.json 651 B = 1,110 B) and recorded detail/notice fixture sizes (TWT49UDetail 485 B, TWTAVUDetail 487 B, TWSE par search+detail mean 2,141 B across 7 rows, ETF archive page 31,550 B, ETF split notice 26,126 B)",
+        "base_requests_per_run": 11,
+        "base_requests_breakdown": "9 date-filtered official report tables (4 TWSE + 5 TPEx) + 2 current TWSE previews (TWTC9U, TWTB7U)",
+        "requests_per_run": {
+          "min": 11,
+          "median": 13,
+          "p95": 22,
+          "max": 31,
+          "max_window": "2026-08-27..2026-09-02 (11 base + 20 TWSE stock-dividend details; 104 rows)",
+          "base_only_days": "182 / 746"
+        },
+        "response_bytes_per_run": {
+          "min_bytes": 7141,
+          "min_window": "2025-01-29 (0 rows, 11 base requests)",
+          "median_bytes": 16835,
+          "median_window": "2025-03-25 (46 rows, 12 requests: 11 base + 1 stock-dividend detail)",
+          "p95_bytes": 80617,
+          "p95_window": "2025-06-13 (75 rows, 15 requests incl. 1 ETF split archive/notice)",
+          "max_bytes": 110904,
+          "max_window": "2025-10-23 (90 rows, 18 requests incl. 2 ETF split notices; peak-row window 2026-07-16 has 230 rows / 16 requests / 54,871 B)",
+          "full_two_year_11_base_fixtures_bytes": 1140102
+        }
+      },
+      "growth_per_day": {
+        "collector_bundles": "1 daily bundle/day (<=64 MiB raw responses/run cap); pruned at 90 days by existing pantheon-collector-prune.timer (<=90 daily runs retained)",
+        "hosted_sqlite": "~33 KiB/calendar day target (at 6,000 events/year and ~2 KiB/event; capped at 128 MiB / 100,000 revisions; identical/older replays add 0 revisions)",
+        "hosted_jsonl_run_files": "~0.94 MiB/day target with 7-day lookback before write-time oldest-first pruning (capped at 128 MiB / 4,096 files / 90 days; raw bundle cache capped at 128 MiB / 120 bundles / 90 days)"
+      },
+      "new_writer": false,
+      "storage_manifest_reference": "docs/operations/storage-manifest.json (existing corporate-action entries registered by SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202; check_storage_manifest.py passed=true, 389 entries, 0 failures)"
+    },
+    "5_problem_register": {
+      "result": "verified_offline",
+      "evidence": [
+        "docs/operations/problem-register.md (line 455: raw governed daily prices / corporate-action source row)"
+      ]
+    },
+    "6_host_boundary": {
+      "result": "boundary_preserved",
+      "note": "No SSH, no collector-host file edit or systemctl invocation, and no hosted runtime action was performed or claimed; cb4f6795 installs the timer after merge under operator approval of 2026-12-03."
+    }
+  },
+  "validation": [
+    {
+      "name": "Red baseline on origin/dev before adding pantheon-collector-daily@.timer",
+      "command": "PYTHONPATH=deploy/collector .venv-pantheon/bin/python3 -m pytest -v deploy/collector/tests/test_compose_and_docs.py",
+      "exit_code": 1,
+      "result": "1 failed (test_daily_timer_unit_and_corporate_actions_readme), 4 passed in 0.33s"
+    },
+    {
+      "name": "Focused compose/docs and corporate-action report tests after change",
+      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest -v deploy/collector/tests/test_compose_and_docs.py deploy/collector/tests/test_tw_corporate_action_reports.py",
+      "exit_code": 0,
+      "result": "33 passed in 1.12s"
+    },
+    {
+      "name": "Full deploy/collector/tests offline suite",
+      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests",
+      "exit_code": 0,
+      "result": "375 passed, 6 skipped in 33.22s"
+    },
+    {
+      "name": "systemd-analyze calendar verification of OnCalendar=*-*-* 10:45:00 UTC",
+      "command": "systemd-analyze calendar --iterations=4 --base-time='2026-12-03 00:00:00 UTC' '*-*-* 10:45:00 UTC'",
+      "exit_code": 0,
+      "normalized_form": "*-*-* 10:45:00 UTC",
+      "trigger_times_utc": [
+        "2026-12-03T10:45:00Z",
+        "2026-12-04T10:45:00Z",
+        "2026-12-05T10:45:00Z",
+        "2026-12-06T10:45:00Z"
+      ]
+    },
+    {
+      "name": "Storage manifest guard and whitespace check",
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && git diff --check",
+      "exit_code": 0,
+      "result": "passed=true (389 entries, 0 failures, 4 waivers); git diff --check clean"
+    }
+  ],
+  "residual_findings": [],
+  "limits": [
+    "Offline tests, fixture slicing, and systemd-analyze calendar verification do not establish collector-host installation or hosted activation.",
+    "collector-tw-corporate-actions remains disabled in fetch-policy.json; market-data owner cb4f6795 installs and activates the daily timer after merge under the operator approval of 2026-12-03.",
+    "Six existing optional browser/image-build tests in deploy/collector/tests remain skipped as on origin/dev."
+  ]
+}

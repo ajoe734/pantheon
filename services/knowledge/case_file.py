@@ -21,11 +21,14 @@ import base64
 import hashlib
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from services.service_token_file import configured_service_token
@@ -71,6 +74,12 @@ class Subject:
     regime_tag: str = ""
     strategy_families: tuple = ()
     missing_datasets: tuple = ()
+    # The actual question being decided (e.g. a meeting topic). Used only to
+    # build the Search evidence query; "" keeps every existing consumer's query.
+    question: str = ""
+
+
+MAX_QUESTION_CHARS = 500
 
 
 @dataclass(frozen=True)
@@ -315,11 +324,16 @@ def _item(group: str, kind: str, owner: str, source_id: str, excerpt: Any, *,
 class _Group:
     def __init__(self, name: str):
         self.name, self.items, self.unavailable, self.truncated = name, [], [], False
+        self.search = None  # the bounded Search request actually sent (question-driven queries only)
+        self.reason = ""  # set on an empty group that was deliberately not queried (evidence: no_question)
+        self.question: Optional[dict] = None  # evidence only: the typed question the request was built from
+        self.known_underlyings: list = []  # facts only: codes read from registry entries
+        self.known_mechanisms: list = []  # facts only: strategy logic kinds read from registry entries
 
     def missing(self, owner: str, reason: str) -> None:
         self.unavailable.append({"owner": owner, "reason": reason})
 
-    def render(self, budgets: Budgets) -> dict:
+    def render(self, budgets: Budgets, with_search: bool = False) -> dict:
         items = self.items[: budgets.max_items_per_group]
         truncated = self.truncated or len(self.items) > len(items)
         if self.unavailable and not items:
@@ -332,6 +346,12 @@ class _Group:
                "unavailable": list(self.unavailable)}
         if status == "unavailable":
             out["reason"] = "; ".join(f"{u['owner']}:{u['reason']}" for u in self.unavailable)
+        elif status == "empty" and self.reason:
+            out["reason"] = self.reason
+        if self.question:
+            out["question"] = self.question
+        if with_search and self.search:
+            out.update(self.search)
         return out
 
 
@@ -360,6 +380,134 @@ def lesson_query(subject: Subject) -> tuple:
     if subject.regime_tag:
         tags.append(f"regime:{subject.regime_tag}")
     return " ".join(t for t in terms if t), tags
+
+
+QUESTION_VERSION = "evidence_question.v1"
+NO_QUESTION_REASON = "no_question"
+_MAX_QUESTION_UNDERLYINGS = 4
+_MAX_KEYWORD_TERMS = 8
+_MECHANISM_FILLER = frozenset({"close", "to", "of", "and", "the", "on", "by", "based", "for", "in", "a"})
+_SECURITY_VOCABULARY = Path(__file__).resolve().parents[1] / "source_ingestion" / "l2_relevance_vocabulary.json"
+_CODE_RE = re.compile(r"^(?:[0-9]{4,6}[A-Z]?|[A-Z]{1,5})$")
+# Internal identifiers that must never reach a Search query: persona/strategy/artifact/meeting/run ids, ISO weeks,
+# meeting type codes, snake_case names (families, dataset keys), long hex/uuid fragments.
+INTERNAL_ID_PATTERNS = (
+    re.compile(r"(?i)\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8,}[a-z0-9-]*\b"),
+    re.compile(r"(?i)\b(?:persona|strategy|artifact|meeting|casefile|backtest|demand|packet|decision|run|pcb)[-_:][\w:-]{3,}"),
+    re.compile(r"(?i)\b\d{4}-?W\d{2}\b"),
+    re.compile(r"\bMT-\d\b"),
+    re.compile(r"\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b"),
+    re.compile(r"(?i)\b[0-9a-f]{12,}\b"),
+)
+
+
+def contains_internal_id(text: Any) -> bool:
+    return any(p.search(str(text or "")) for p in INTERNAL_ID_PATTERNS)
+
+
+def _scrub_internal_ids(text: Any) -> str:
+    out = str(text or "")
+    for pattern in INTERNAL_ID_PATTERNS:
+        out = pattern.sub(" ", out)
+    return " ".join(out.replace("()", " ").split())
+
+
+@lru_cache(maxsize=1)
+def _security_names_by_code() -> Mapping[str, str]:
+    """code -> name from the checked-in L2 vocabulary (no new list, no model); unreadable file => codes only."""
+    try:
+        raw = json.loads(_SECURITY_VOCABULARY.read_text(encoding="utf-8")).get("security_names") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out: dict = {}
+    for name, code in raw.items():
+        out.setdefault(str(code).strip(), str(name).strip())
+    return out
+
+
+def normalize_underlying(value: Any) -> str:
+    """``2330.TWSE`` -> ``2330``; anything that is not a plausible bare security code -> ""."""
+    code = str(value or "").strip().split(".")[0].upper()
+    return code if _CODE_RE.match(code) else ""
+
+
+def _mechanism_terms(kind: str) -> list:
+    return [w for w in str(kind or "").lower().replace("-", "_").split("_")
+            if len(w) >= 3 and w not in _MECHANISM_FILLER and w.isalpha()]
+
+
+def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[str] = (),
+                            registry_mechanisms: Sequence[str] = (),
+                            persona_instruments: Optional[Callable[[], Sequence[str]]] = None) -> dict:
+    """The one place the Search evidence question is built (all composing call sites).
+
+    Underlyings: the subject, then registry entries already read by the facts group, then - only when both are
+    empty - the persona record (``persona_instruments`` is called at most once).  Returns ``{"query": "", ...,
+    "missing": [...]}`` when neither an underlying nor a mechanism is known: the caller then sends nothing.
+    """
+    codes: list = []
+    source = ""
+    for label, values in (("subject", subject.underlyings), ("registry", registry_underlyings)):
+        for v in values:
+            c = normalize_underlying(v)
+            if c and c not in codes:
+                codes.append(c)
+                source = source or label
+    if not codes and persona_instruments is not None:
+        for v in persona_instruments() or ():
+            c = normalize_underlying(v)
+            if c and c not in codes:
+                codes.append(c)
+                source = "persona_record"
+    codes = codes[:_MAX_QUESTION_UNDERLYINGS]
+    kinds = list(dict.fromkeys(str(k).strip() for k in registry_mechanisms if str(k).strip()))[:2]
+    mechanism_words = list(dict.fromkeys(w for k in kinds for w in _mechanism_terms(k)))
+    phrases = [" ".join(str(k).lower().replace("-", "_").split("_")) for k in kinds]
+    typed = _scrub_internal_ids(" ".join(str(subject.question or "").split()))[:200] if subject.question else ""
+    if len(typed.replace(" ", "")) < 4:
+        typed = ""
+    out: dict = {"version": QUESTION_VERSION, "query": "", "keyword_terms": [], "underlyings": codes,
+                 "mechanism_terms": mechanism_words, "underlying_source": source}
+    if not codes and not mechanism_words:
+        out["missing"] = ["underlying", "mechanism"]
+        return out
+    names = _security_names_by_code()
+    labels = [f"{names[c]} ({c})" if c in names else c for c in codes]
+    keyword_terms: list = []
+    for c in codes:
+        for term in ((names[c],) if c in names else ()) + (c,):
+            if term not in keyword_terms:
+                keyword_terms.append(term)
+    mechanism = " and ".join(phrases)
+    if labels:
+        sentence = "Recent news, filings and research about " + ", ".join(labels)
+        if mechanism:
+            sentence += f" and {mechanism} strategies"
+    else:
+        sentence = f"Research and evidence on {mechanism} strategies"
+    if typed:
+        sentence += f": {typed}"
+    out["query"] = sentence[:MAX_QUESTION_CHARS]
+    out["keyword_terms"] = keyword_terms[:_MAX_KEYWORD_TERMS]
+    return out
+
+
+def _entry_underlyings(entry: Mapping[str, Any]) -> list:
+    meta = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+    art = meta.get("strategy_artifact") if isinstance(meta.get("strategy_artifact"), Mapping) else {}
+    params = art.get("parameters") if isinstance(art.get("parameters"), Mapping) else (
+        entry.get("parameters") if isinstance(entry.get("parameters"), Mapping) else {})
+    raw = list(meta.get("underlyings") or []) + list(params.get("symbols") or [])
+    return [c for c in (normalize_underlying(v) for v in raw) if c]
+
+
+def _entry_mechanism(entry: Mapping[str, Any]) -> str:
+    meta = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+    art = meta.get("strategy_artifact") if isinstance(meta.get("strategy_artifact"), Mapping) else (
+        entry.get("strategy_artifact") if isinstance(entry.get("strategy_artifact"), Mapping) else {})
+    logic = art.get("strategy_logic") if isinstance(art.get("strategy_logic"), Mapping) else (
+        entry.get("strategy_logic") if isinstance(entry.get("strategy_logic"), Mapping) else {})
+    return str(logic.get("kind") or "").strip()
 
 
 def subject_anchors(subject: Subject) -> list:
@@ -764,6 +912,11 @@ def _facts(subject: Subject, owners: Owners, budgets: Budgets, g: _Group) -> Sub
             g.missing("telemetry", exc.reason)
     else:
         g.missing("telemetry", "persona_capital_binding_id_not_supplied")
+    for e in resolved_entries:
+        g.known_underlyings.extend(c for c in _entry_underlyings(e) if c not in g.known_underlyings)
+        kind = _entry_mechanism(e)
+        if kind and kind not in g.known_mechanisms:
+            g.known_mechanisms.append(kind)
     return subject
 
 
@@ -915,7 +1068,17 @@ def _history(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets,
 
 # ---- evidence ----------------------------------------------------------------
 
-def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -> tuple[str, list[str]]:
+def _claim_strings(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        values = [s.strip() for s in raw.split(",") if s.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        values = [str(s).strip() for s in raw if str(s).strip()]
+    else:
+        values = []
+    return list(dict.fromkeys(values))
+
+
+def _search_token_claims(endpoint: Optional[OwnerEndpoint]) -> dict[str, Any]:
     token = str(getattr(endpoint, "token", "") or "").strip()
     if token.startswith(("Bearer ", "bearer ")):
         token = token.split(None, 1)[1].strip()
@@ -925,24 +1088,215 @@ def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -
             padded = parts[1] + "=" * (-len(parts[1]) % 4)
             claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
             if isinstance(claims, Mapping):
-                actor = str(claims.get("actor_id") or claims.get("sub") or claims.get("service") or "").strip()
-                raw_roles = claims.get("roles") if claims.get("roles") is not None else claims.get("role")
-                if isinstance(raw_roles, str):
-                    roles = [r.strip() for r in raw_roles.split(",") if r.strip()]
-                elif isinstance(raw_roles, (list, tuple, set)):
-                    roles = [str(r).strip() for r in raw_roles if str(r).strip()]
-                else:
-                    roles = []
-                if actor and roles:
-                    return actor, roles
-                if actor:
-                    return actor, list(caller.actor_roles)
+                return dict(claims)
         except Exception:
             pass
+    return {}
+
+
+def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -> tuple[str, list[str]]:
+    claims = _search_token_claims(endpoint)
+    if claims:
+        actor = str(claims.get("actor_id") or claims.get("sub") or claims.get("service") or "").strip()
+        raw_roles = claims.get("roles") if claims.get("roles") is not None else claims.get("role")
+        roles = _claim_strings(raw_roles)
+        if actor and roles:
+            return actor, roles
+        if actor:
+            return actor, list(caller.actor_roles)
     return caller.actor_id, list(caller.actor_roles)
 
 
+def _search_caller_grants(endpoint: Optional[OwnerEndpoint]) -> tuple[list[str], list[str], list[str]]:
+    """Return (access_scopes, license_scopes, entitlements) for CaseFile Search calls.
+
+    Keeps the standard CaseFile access_scopes request so Search cryptographically
+    rejects under-scoped tokens with HTTP 403. Presents the token's own
+    license_scopes/entitlements when explicitly claimed, staying on the baseline
+    internal/open + [] ceiling when omitted; Search enforces the verified token
+    as an upper bound on every request.
+    """
+    claims = _search_token_claims(endpoint)
+    access_scopes = list(CASE_FILE_SEARCH_ACCESS_SCOPES)
+
+    if claims.get("license_scopes") is not None:
+        license_scopes = _claim_strings(claims.get("license_scopes"))
+    else:
+        license_scopes = list(CASE_FILE_SEARCH_LICENSE_SCOPES)
+
+    if claims.get("entitlements") is not None:
+        entitlements = _claim_strings(claims.get("entitlements"))
+    else:
+        entitlements = []
+
+    return access_scopes, license_scopes, entitlements
+
+
+_ALLOWED_SEARCH_INCOMPLETE_REASONS = frozenset({
+    "refill_time_budget_exceeded",
+    "refill_round_limit_reached",
+    "refill_excluded_id_cap_reached",
+})
+
+
 _MAX_SOURCE_EVENT_CHARS = 256
+CASE_FILE_SEARCH_PURPOSE = "decision_case_file"
+CASE_FILE_SEARCH_SOURCE_TYPES = ("news", "social", "paper", "filing", "macro", "internal_note")
+CASE_FILE_SEARCH_ENVIRONMENT = "paper"
+CASE_FILE_SEARCH_ACCESS_SCOPES = ("operator", "research", "public")
+CASE_FILE_SEARCH_LICENSE_SCOPES = ("internal", "open")
+CASE_FILE_SEARCH_SENSITIVITY_SCOPES = ("public", "internal")
+CITATION_RESOLVE_PATH = "/api/search/v2/citations/resolve"
+CITATION_RESOLVE_MAX_REPLY_BYTES = 65536
+_CITATION_REASON_MAP = {
+    "test_origin": "test_source_forbidden",
+    "bundle_mismatch": "search_source_bundle_mismatch",
+    "citation_not_accessible": "search_source_not_accessible",
+    "source_type": "search_source_type_ineligible",
+    "missing_citation": "search_source_missing_citation",
+}
+
+
+def search_owner_from_env(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    persona_reader: bool = False,
+) -> Optional[OwnerEndpoint]:
+    """Resolve the existing CaseFile Search endpoint using configured credentials only."""
+    token_keys = {"search": "PERSONA_SEARCH_SERVICE_TOKEN"} if persona_reader else None
+    return Owners.from_env(env, token_keys=token_keys).search
+
+
+def resolve_search_citation(
+    endpoint: Optional[OwnerEndpoint],
+    *,
+    knowledge_object_id: str,
+    evidence_bundle_id: str,
+    tenant_id: str,
+    persona_id: str = "committee",
+    timeout: Optional[float] = None,
+    max_reply_bytes: int = CITATION_RESOLVE_MAX_REPLY_BYTES,
+    env: Optional[Mapping[str, str]] = None,
+) -> dict[str, Any]:
+    """Bounded exact-identity citation eligibility check via authenticated Search.
+
+    Reuses the CaseFile Search endpoint, principal identity, purpose, source
+    types and shared visibility rules. Never returns raw source text, URLs or
+    upstream exception bodies.
+    """
+    ko_id = str(knowledge_object_id or "").strip()
+    bundle_id = str(evidence_bundle_id or "").strip()
+    tenant = str(tenant_id or "").strip()
+    effective_persona = str(persona_id or "").strip() or "committee"
+    if not ko_id or len(ko_id) > 256 or not bundle_id or len(bundle_id) > 256 or not tenant:
+        raise ValueError("search_source_identity_unavailable")
+    if endpoint is None or not endpoint.base_url or not endpoint.token:
+        raise ValueError("search_source_owner_unconfigured")
+
+    effective_timeout = search_timeout_seconds(env) if timeout is None else float(timeout)
+    if effective_timeout <= 0 or effective_timeout != effective_timeout:
+        raise ValueError("search_source_read_budget_exceeded")
+    effective_timeout = min(effective_timeout, SEARCH_TIMEOUT_BOUNDS[1])
+
+    request_id = f"cite-{hashlib.sha256(f'{tenant}:{ko_id}:{bundle_id}'.encode('utf-8')).hexdigest()[:16]}"
+    actor_ref, role_refs = _search_caller_identity(
+        endpoint,
+        Caller(actor_id="case-file-citation-reader", actor_roles=("researcher",), session_id=request_id),
+    )
+    access_scopes, license_scopes, entitlements = _search_caller_grants(endpoint)
+    body = {
+        "schema_version": "governed_search_citation_request.v1",
+        "request_id": request_id,
+        "trace_id": request_id,
+        "knowledge_object_id": ko_id,
+        "evidence_bundle_id": bundle_id,
+        "actor_ref": actor_ref,
+        "role_refs": role_refs,
+        "purpose": CASE_FILE_SEARCH_PURPOSE,
+        "persona_id": effective_persona,
+        "workspace_id": tenant,
+        "source_types": list(CASE_FILE_SEARCH_SOURCE_TYPES),
+        "environment": CASE_FILE_SEARCH_ENVIRONMENT,
+        "require_citations": True,
+        "shared_visibility_only": True,
+        "access_context": {
+            "actor_ref": actor_ref,
+            "persona_id": effective_persona,
+            "workspace_id": tenant,
+            "role_refs": role_refs,
+            "environment": CASE_FILE_SEARCH_ENVIRONMENT,
+            "access_scopes": access_scopes,
+            "license_scopes": license_scopes,
+            "sensitivity_scopes": list(CASE_FILE_SEARCH_SENSITIVITY_SCOPES),
+            "entitlements": entitlements,
+            "tenant_id": tenant,
+        },
+    }
+    raw_token = endpoint.token.strip()
+    auth_header = raw_token if raw_token.lower().startswith("bearer ") else f"Bearer {raw_token}"
+    data = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    headers = {
+        "Authorization": auth_header,
+        "X-Tenant-Id": tenant,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    request = urllib.request.Request(
+        endpoint.base_url.rstrip("/") + CITATION_RESOLVE_PATH,
+        data=data,
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=effective_timeout) as response:
+            raw = response.read(max_reply_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"search_source_owner_http_{exc.code}") from None
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        if _is_timeout(exc):
+            raise ValueError("search_source_read_budget_exceeded") from None
+        raise ValueError("search_source_owner_unavailable") from None
+
+    if len(raw) > max_reply_bytes:
+        raise ValueError("search_source_response_budget_exceeded")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise ValueError("search_source_owner_invalid_response") from None
+    if not isinstance(payload, Mapping):
+        raise ValueError("search_source_owner_invalid_response")
+    if (
+        payload.get("knowledge_object_id") != ko_id
+        or payload.get("evidence_bundle_id") != bundle_id
+        or payload.get("shared_visibility") is not True
+        or not isinstance(payload.get("eligible"), bool)
+    ):
+        raise ValueError("search_source_owner_invalid_response")
+
+    if payload["eligible"] is True:
+        if payload.get("reason") is not None:
+            raise ValueError("search_source_owner_invalid_response")
+        source_type = payload.get("source_type")
+        if source_type not in CASE_FILE_SEARCH_SOURCE_TYPES:
+            raise ValueError("search_source_owner_invalid_response")
+        return {
+            "eligible": True,
+            "knowledge_object_id": ko_id,
+            "evidence_bundle_id": bundle_id,
+            "source_type": source_type,
+        }
+
+    mapped_reason = _CITATION_REASON_MAP.get(str(payload.get("reason") or "").strip())
+    if not mapped_reason:
+        raise ValueError("search_source_owner_invalid_response")
+    return {
+        "eligible": False,
+        "knowledge_object_id": ko_id,
+        "evidence_bundle_id": bundle_id,
+        "reason": mapped_reason,
+    }
 
 
 def source_event_ref(value: Any) -> Optional[str]:
@@ -959,18 +1313,58 @@ def source_event_ref(value: Any) -> Optional[str]:
     return ref
 
 
-def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group) -> None:
-    query, _tags = lesson_query(subject)
+def _persona_instruments_reader(owners: Owners, subject: Subject) -> Callable[[], list]:
+    """One narrow owner read of the persona's watched instruments; a failure means "none known"."""
+    def read() -> list:
+        try:
+            body = http_json(owners.pool, f"/api/personas/{urllib.parse.quote(subject.persona_id, safe='')}/instruments",
+                             tenant_id=subject.tenant_id)
+        except OwnerUnavailable:
+            return []
+        items = body.get("instruments") if isinstance(body, Mapping) else None
+        return list(items) if isinstance(items, list) else []
+    return read
+
+
+def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group,
+              facts: Optional[_Group] = None) -> None:
+    question = build_evidence_question(
+        subject,
+        registry_underlyings=facts.known_underlyings if facts else (),
+        registry_mechanisms=facts.known_mechanisms if facts else (),
+        persona_instruments=_persona_instruments_reader(owners, subject))
+    query = question["query"]
+    g.question = {k: v for k, v in question.items() if k != "query"} | {"search_query": query}
+    if not query:
+        g.reason = NO_QUESTION_REASON
+        g.question = {k: v for k, v in g.question.items() if k != "search_query"}
+        return
     actor_ref, role_refs = _search_caller_identity(owners.search, caller)
-    body = {"query": query, "retrieval_mode": "hybrid", "actor_ref": actor_ref,
-            "role_refs": role_refs, "purpose": "decision_case_file",
+    access_scopes, license_scopes, entitlements = _search_caller_grants(owners.search)
+    body = {"query": query, "keyword_terms": list(question["keyword_terms"]),
+            "retrieval_mode": "hybrid", "actor_ref": actor_ref,
+            "role_refs": role_refs, "purpose": CASE_FILE_SEARCH_PURPOSE,
             "persona_id": subject.persona_id, "workspace_id": subject.tenant_id,
             "request_id": f"case-file-{caller.session_id}", "trace_id": f"case-file-{caller.session_id}",
             "top_k": budgets.max_items_per_group, "require_citations": True,
-            "source_types": ["internal_note", "research_finding", "source_document"],
+            "source_types": list(CASE_FILE_SEARCH_SOURCE_TYPES),
+            "access_context": {
+                "actor_ref": actor_ref,
+                "persona_id": subject.persona_id,
+                "workspace_id": subject.tenant_id,
+                "role_refs": role_refs,
+                "environment": CASE_FILE_SEARCH_ENVIRONMENT,
+                "access_scopes": access_scopes,
+                "license_scopes": license_scopes,
+                "sensitivity_scopes": list(CASE_FILE_SEARCH_SENSITIVITY_SCOPES),
+                "entitlements": entitlements,
+                "tenant_id": subject.tenant_id,
+            },
             # Existing nullable Search query-log attribution fields.
             "caller_decision_type": subject.decision_type,
             "source_event_id": source_event_ref(caller.source_event_id)}
+    # Keep the request that was actually sent even when Search returns nothing or is unavailable.
+    g.search = {"search_query": query, "search_request_id": body["request_id"]}
     try:
         resp = http_json(owners.search, "/api/search/v2/query", tenant_id=subject.tenant_id,
                          method="POST", body=body, timeout=search_timeout_seconds()) or {}
@@ -986,7 +1380,27 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
                                  m.get("excerpt") or m.get("text") or m.get("summary") or res.get("answer_context"),
                                  score=res.get("relevance_score"), mode=mode, budgets=budgets,
                                  citations=list(res.get("citations") or []),
-                                 evidence_bundle_id=res.get("evidence_bundle_id")))
+                                 evidence_bundle_id=res.get("evidence_bundle_id"),
+                                 subject_fields={"search_query": query},
+                                 page_ref=_page_ref(m, res)))
+    if resp.get("results_incomplete") is True:
+        raw_reason = str(resp.get("incomplete_reason") or "").strip()
+        reason_code = (
+            raw_reason
+            if raw_reason in _ALLOWED_SEARCH_INCOMPLETE_REASONS
+            else "search_refill_incomplete"
+        )
+        g.truncated = True
+        g.missing("search_gateway", f"search_incomplete:{reason_code}")
+
+
+def _page_ref(matched: Mapping[str, Any], result: Mapping[str, Any]) -> str:
+    """Best identity of the page an excerpt came from, so repeated copies of one page can be told apart."""
+    for key in ("source_dedupe_key", "canonical_url", "source_url", "url", "content_ref", "source_id"):
+        v = str(matched.get(key) or result.get(key) or "").strip()
+        if v:
+            return v[:256]
+    return ""
 
 
 # ---- composer ----------------------------------------------------------------
@@ -998,15 +1412,19 @@ def _digest(body: dict) -> str:
 
 def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
                       budgets: Budgets = Budgets(),
-                      now: Optional[Callable[[], datetime]] = None) -> dict:
-    """Compose a schema-valid case file; raises CaseFileError when the subject is unusable."""
+                      now: Optional[Callable[[], datetime]] = None,
+                      record_search_request: bool = False) -> dict:
+    """Compose a schema-valid case file; raises CaseFileError when the subject is unusable.
+
+    ``record_search_request`` (meeting composer only) adds the bounded Search request actually sent to the
+    evidence group even when it returned nothing; the default output stays exactly schema-conformant."""
     _validate(subject, caller)
     groups = {n: _Group(n) for n in GROUPS}
     subject = _facts(subject, owners, budgets, groups["facts"]) or subject
     _history(subject, caller, owners, budgets, groups["similar_history"])
     _lessons(subject, caller, owners, budgets, groups["lessons"])
-    _evidence(subject, caller, owners, budgets, groups["evidence"])
-    rendered = {n: g.render(budgets) for n, g in groups.items()}
+    _evidence(subject, caller, owners, budgets, groups["evidence"], groups["facts"])
+    rendered = {n: g.render(budgets, record_search_request) for n, g in groups.items()}
     # total character budget: trim tail items from the largest group until it fits
     def size() -> int:
         return sum(_item_char_size(i) for g in rendered.values() for i in g["items"])
@@ -1020,6 +1438,8 @@ def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
     for g in rendered.values():  # re-derive status after trimming
         if not g["items"] and g["status"] in {"ok", "partial"}:
             g["status"] = "unavailable" if g["unavailable"] else "empty"
+            if g["status"] == "unavailable" and "reason" not in g:
+                g["reason"] = "; ".join(f"{u['owner']}:{u['reason']}" for u in g["unavailable"])
     query, tags = lesson_query(subject)
     body = {
         "schema_version": SCHEMA_VERSION,

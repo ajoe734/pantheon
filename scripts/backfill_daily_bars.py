@@ -9,7 +9,8 @@ Design of record: SD_MARKET_DATA_ONE_WRITE_PER_DAY_2026-11-16 sections 4.3 and 7
 * copies of one (symbol, trade date) collapse by the rule of the evaluator read (design 4.1a item 3) when
   they agree on open, high, low and close: the copy with the largest volume supplies volume and traded
   value (a tie takes the newer run: partition write date, file mtime, file name, then line order) and the
-  available time is the latest of all copies. Keys whose copies disagree are counted separately (price
+  available time is the latest of all copies, each read by the store's rule (a collector price-history copy is
+  available from its publication time, not from the time it was fetched). Keys whose copies disagree are counted separately (price
   conflicts: open/high/low/close; volume only) and listed in the report, and a trade date that holds
   one is still NOT published by default (unchanged from the merged task; the volume only case is resolved
   by the rule above when the flag publishes the date).
@@ -48,11 +49,11 @@ from services.source_ingestion.daily_bars_store import (  # noqa: E402
     DAILY_BARS_SCHEMA_VERSION,
     DailyBarsBudgetExceeded,
     DailyBarsStore,
-    _available_time,
     _body_of,
     _number,
     _traded_value,
     _volume,
+    price_available_time,
     validate_trade_date,
 )
 from services.source_ingestion.security_listing import ListingState, bare_symbol  # noqa: E402
@@ -183,11 +184,12 @@ def _ohlcv(row: Mapping[str, Any]) -> tuple[float | None, ...]:
     return (*prices, _volume(sources), _traded_value(sources))
 
 
-def _avail(row: Mapping[str, Any]):
+def _avail(row: Mapping[str, Any], trade_date: str):
+    """(available time, capture time kept) of one copy, by the store's own rule."""
     meta = effective_metadata(row)
     normalized = meta.get("normalized_row")
     body = normalized if isinstance(normalized, Mapping) else meta
-    return _available_time((body, _body_of(meta), meta))
+    return price_available_time((body, _body_of(meta), meta), meta, trade_date)
 
 
 def collect_day(trade_date: str, files: Sequence[Path], state: ListingState) -> dict[str, Any]:
@@ -198,6 +200,7 @@ def collect_day(trade_date: str, files: Sequence[Path], state: ListingState) -> 
     first_seen: dict[str, tuple[float | None, ...]] = {}
     conflicts: dict[str, str] = {}  # symbol -> "price" | "volume"
     rows = 0
+    capture_kept = 0  # collector copies with no valid publication time: their capture time stays
     for path in files:  # oldest first, so a later copy overwrites
         for row in _iter_rows(path):
             day, symbol = row_fields(row)
@@ -215,7 +218,8 @@ def collect_day(trade_date: str, files: Sequence[Path], state: ListingState) -> 
             volume = values[4] if values[4] is not None else 0.0
             if symbol not in best or volume >= best[symbol][1]:
                 best[symbol] = (row, volume)
-            avail = _avail(row)
+            avail, kept = _avail(row, trade_date)
+            capture_kept += kept
             if avail is not None and (symbol not in latest or avail > latest[symbol]):
                 latest[symbol] = avail
     classes = {"keep_listed": 0, "keep_delisted_share": 0, "review": 0, "delete": 0}
@@ -235,6 +239,7 @@ def collect_day(trade_date: str, files: Sequence[Path], state: ListingState) -> 
     return {
         "rows": rows, "unique": len(newest), "duplicates": rows - len(newest),
         "classes": classes, "records": carried, "conflicts": conflicts,
+        "capture_time_without_publication": capture_kept,
     }
 
 
@@ -278,6 +283,7 @@ def backfill(
         entry: dict[str, Any] = {
             "rows": day["rows"], "unique": day["unique"], "duplicates": day["duplicates"],
             "classes": day["classes"], "run_files": len(plans[trade_date].files),
+            "capture_time_without_publication": day["capture_time_without_publication"],
         }
         rows, rejected, _evidence = store.extract_rows(
             day["records"], ingest_run_id=f"backfill-{trade_date}", default_market="TW")

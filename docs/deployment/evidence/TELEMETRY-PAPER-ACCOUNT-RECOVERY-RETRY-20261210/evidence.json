@@ -1,0 +1,65 @@
+{
+  "task": "TELEMETRY-PAPER-ACCOUNT-RECOVERY-RETRY-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "delivery_state": "source only; not merged, deployed or accepted. Hosted acceptance (acceptance 6) belongs to the coordinator.",
+  "defect": "As recorded in the task brief (hosted, read-only, 2026-12-10; not re-observed by this worker): one paper_account_history_page_timeout after the 08:21:11Z restart left rt-3b65a843, rt-3252fa75 and rt-ad81501b with positions unavailable until at least 16:47Z, because the attempt was recorded before the read and never repeated.",
+  "change": {
+    "file": "services/telemetry/runtime_summary.py",
+    "retry": "A transient failure is read again on a later event of the same binding, not sooner than 60 s after the failed attempt ended, then 120, 240, 480 and 900 s (cap). State is in memory, keyed (summary_key, binding_id), so a late predecessor event does not reset it. A success clears it; a new binding is read at once. No thread, job or setting added.",
+    "transient": [
+      "paper_account_durable_history_read_failed",
+      "paper_account_durable_history_unavailable",
+      "paper_account_history_deadline",
+      "paper_account_history_page_timeout",
+      "paper_account_history_owner_unavailable",
+      "any exception raised by binding_store.get_binding or binding_store.list_by_pool"
+    ],
+    "note_binding_adapter": "The hosted _RuntimeBindingAdapter.get_binding returns None on connectivity errors instead of raising; that ends as paper_account_history_owner_unavailable and is therefore retried too (a 404 also, at the same bounded rate).",
+    "unchanged": "SQL, the 5 s limits, the 30 s overall deadline, the paper runtime and BFF readers. Every other reason keeps one attempt per binding and process."
+  },
+  "lineage": {
+    "rule": "paper_account_lineage_binding_ids is published when the catalog verified the lineage in this attempt and only the history read failed transiently. It is removed when the lineage or identity check fails, the history contradicts the account, the reason is not transient, or the binding store raises. Positions stay unavailable until the book is recovered.",
+    "readers": [
+      {
+        "reader": "services/telemetry/runtime_summary.py _bound_account_series",
+        "use": "Drops quarter_equity_observations and order_execution_observations rows whose binding_id is outside the lineage, then trims to the current and previous UTC quarter.",
+        "safe_without_book": "Reads only binding ids and timestamps, never positions, cash or cost. The lineage comes from the same verified_paper_account_lineage call as on success, so it removes the same rows a healthy process would."
+      },
+      {
+        "reader": "services/control-plane/bff/personas/service.py _pm12_record_lineage_binding_ids (about 16501), used by _pm12_lineage_normalized_records and _pm12_quarter_metrics",
+        "use": "Lets order facts and quarter equity observations from predecessor bindings of the same account count.",
+        "safe_without_book": "Both series are retained per-event observations (equity valuations are the runtime ledger's own), not derived from the telemetry book being recovered. Conflicting, foreign or incomplete samples still fail closed on their own checks. Order facts not retained locally are merged only on a later success, the same as when the separate order history read fails today."
+      },
+      {
+        "reader": "services/control-plane/bff/management_read_models/trading_performance.py record_lineage_binding_ids (about 510), used by _extract_known_ledger_observations",
+        "use": "Accepts known ledger valuation observations from predecessor bindings of the same account.",
+        "safe_without_book": "Each sample is checked for runtime id, valuation method and equity = initial_cash + pnl, independently of the telemetry book. The lineage only widens the accepted binding ids to verified predecessors of this account."
+      }
+    ],
+    "verdict": "safe for all three; no blocker"
+  },
+  "load": {
+    "lock": "Recovery runs inside project_event under the store lock, as before, so one attempt delays event projection for every runtime.",
+    "longest_failed_attempt": "About 40.5 s: binding get (5 s urllib timeout) + catalog list (5 s urllib timeout) + account history overall deadline 30.5 s. The urllib timeouts are per socket operation, so they are not a strict wall-clock bound against a peer that trickles bytes. A page timeout like the one observed ends after about 5 s per timed-out step.",
+    "longest_successful_attempt": "The above plus the order history deadline 10.5 s (about 51 s) plus in-memory replay of fewer than 5000 rows.",
+    "attempts_at_cap": "At most 4 per account per hour, 12 per hour for three accounts (worst case about 486 s of lock time per hour if every attempt used the full 40.5 s).",
+    "attempts_first_hour": "At most 7 per account (t = 0, 60, 180, 420, 900, 1800, 2700 s), 21 for three accounts.",
+    "heartbeats": "test_failing_database_is_not_read_on_every_heartbeat: 720 heartbeats over one fake-clock hour cause exactly those 7 reads."
+  },
+  "tests": {
+    "new_file": "services/telemetry/test_paper_account_recovery_retry.py",
+    "no_double_count": [
+      "test_fill_during_outage_is_counted_once_after_retry (fresh and restarted summary)",
+      "test_fill_is_counted_once_when_first_retry_also_fails (fresh and restarted summary)",
+      "test_retry_triggered_by_a_fill_not_yet_in_history_counts_it_once"
+    ],
+    "command": "python -X faulthandler -m pytest -q -p no:cacheprovider -o faulthandler_timeout=180 services/telemetry",
+    "result": "exit 0; 733 passed, 3 skipped, 167 subtests passed in 185.67s",
+    "existing_tests": "none edited or deleted"
+  },
+  "residual": [
+    "If a retry's history snapshot does not yet hold a fill the summary has already counted from a snapshot or fill event (not yet written to the database), it ends paper_account_projection_history_behind, which is not transient and so stands until restart. Left as specified.",
+    "A transient failure on the first event of a replacement binding does not carry the predecessor's account series across the rollover (carry still requires a recovered book), same as before this change."
+  ]
+}

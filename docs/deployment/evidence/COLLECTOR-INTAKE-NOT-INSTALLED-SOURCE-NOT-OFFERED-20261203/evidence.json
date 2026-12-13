@@ -1,0 +1,135 @@
+{
+  "schema_version": "collector_not_installed_offering_evidence.v1",
+  "task_id": "COLLECTOR-INTAKE-NOT-INSTALLED-SOURCE-NOT-OFFERED-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "delivery_state": "source and tests ready for independent review; not merged, deployed or accepted",
+  "base_sha": "5b4fbd2dfb2ef9b5cfbe0f830536e61d2a793328",
+  "anchor_commit": "36646e148139dc9f6fc88403eaf22c2aa291554f",
+  "problem_register_row": "Collector intake re-verifies six whole-day TPEx bundles (RC2 collector intake; market-data owner cb4f6795; docs/operations/problem-register.md)",
+  "reproduction": {
+    "hosted_facts_20261203": {
+      "source": "Read-only hosted facts recorded by market-data owner cb4f6795 in the task brief (served commit aec6ccbf0, Root 51 run 47058752143, including #8298); worker never touched the collector host or hosted.",
+      "window_utc": "2026-12-03T08:19:36Z..2026-12-03T10:20:47Z",
+      "connector_id": "collector-tw-corporate-actions",
+      "measured_frontiers": 33,
+      "measured_frontier_max_attempts": 2,
+      "measured_dlq_lines": 66,
+      "error": "collector empty outcome is not verified no-new-data: collector_status_missing_source; collector_source_status_unverified:missing; collector_last_run_missing",
+      "host_resolution": "cb4f6795 installed collector-tw-corporate-actions on the collector host at 2026-12-03T10:21Z under operator approval; this generic fix prevents recurrence for any future collector source merged before its host install."
+    },
+    "code_cause": "runtime._collector_offerings called collector_bundle.source_offering(documents[host], source_id), which treated an absent source entry in a readable status.json identically to an unreadable/legacy status and returned offered=None (collector_offering_unverified). The scheduler therefore kept enqueuing and running the never-consumed connector on every due sweep, failing in configured.py near line 591 and minting a new frontier and two DLQ entries per sweep that resolve_pending_dlq_for_completed_frontiers never cleared."
+  },
+  "resolution_contract": {
+    "files_changed": [
+      "services/source_ingestion/connectors/collector_bundle.py",
+      "services/source_ingestion/runtime.py",
+      "services/source_ingestion/tests/test_collector_paused_recovery.py",
+      "services/source_ingestion/tests/test_scheduled_connector.py",
+      "docs/operations/problem-register.md",
+      "docs/deployment/evidence/COLLECTOR-INTAKE-NOT-INSTALLED-SOURCE-NOT-OFFERED-20261203/evidence.json"
+    ],
+    "change_summary": "Reuses the existing source_offering availability snapshot (COLLECTOR-HOST-PAUSED-SOURCES-NEVER-RESUME-20261128; no second hold mechanism). source_offering accepts keyword-only has_consumed (default True, fail-closed) and returns {'offered': False, 'reason': 'collector_source_not_installed'} only when status_doc is a readable Mapping with a valid 'sources' mapping/list of mappings, source_id is non-empty and absent from sources, and has_consumed is False. runtime._collector_offerings computes has_consumed via _collector_has_consumed from store watermark, completed receipts, configured request cursor/watermark/next_watermark, and fetch_state collector_outcome.next_cursor, reusing the single snapshot already read by _controller_connector_readbacks with zero extra per-connector store reads.",
+    "preserved_invariants": [
+      "Unreadable or malformed status documents (documents[host] is None, missing 'sources', non-mapping/non-list 'sources', or non-mapping entries in 'sources') keep offered=None (collector_offering_unverified) and fail closed.",
+      "A source absent from a readable status after it has ever consumed a collector bundle (non-empty store watermark, completed receipt, configured cursor/watermark/next_watermark, or fetch_state collector_outcome.next_cursor) keeps offered=None and fails closed with frontier and DLQ.",
+      "A present status entry lacking a boolean 'offered' field (including null/empty entry) keeps offered=None (collector_offering_unverified).",
+      "Direct and manual pulls via ConfiguredConnectorFetcher.fetch_batch / trigger_ingest_job retain the empty-outcome fail-closed rule in configured.py.",
+      "Controller readback exposes collector_offering={'offered': False, 'reason': 'collector_source_not_installed'} alongside non-healthy freshness ('never_ingested') and source_health (None or prior failed health), and re-admits immediately on the next snapshot once status.json includes the source without requiring a restart.",
+      "Existing paused/partial offering hold and controller readback single-read store bounds are unchanged; accumulated historical DLQ/frontier rows are untouched."
+    ]
+  },
+  "validation": {
+    "baseline_on_origin_dev": {
+      "head": "9956b60321096afcb7d259e57a5e8cfe279b9bd4 (collector_bundle.py and runtime.py identical on 5b4fbd2dfb2ef9b5cfbe0f830536e61d2a793328)",
+      "commands": [
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_paused_recovery.py -k not_installed",
+          "exit_status": 1,
+          "result": "17 failed, 13 deselected in 3.93s (source_offering had no has_consumed handling and returned offered=None for uninstalled sources)."
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_scheduled_connector.py -k \"not_installed_collector_source or missing_collector_source_after_prior_consumption or unreadable_or_malformed_collector_status or not_installed_collector_with_prior_failed\"",
+          "exit_status": 1,
+          "result": "2 failed, 7 passed, 75 deselected in 6.72s (both not-installed tests failed because collector_offering returned collector_offering_unverified and sweeps created failed frontiers/DLQ; the 7 fail-closed cases passed as expected)."
+        }
+      ]
+    },
+    "pre_rebase_full_suites": {
+      "base": "9956b60321096afcb7d259e57a5e8cfe279b9bd4",
+      "batches": [
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_source_registry_read_cost.py",
+          "exit_status": 0,
+          "result": "136 passed in 41.36s"
+        },
+        {
+          "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_scheduled_connector.py",
+          "exit_status": 0,
+          "result": "84 passed, 1 skipped in 182.78s"
+        },
+        {
+          "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_controller_worker.py -k \"collector_offering or select_collector or steady\"",
+          "exit_status": 0,
+          "result": "23 passed, 200 deselected in 20.04s"
+        }
+      ]
+    },
+    "post_rebase_on_current_dev": {
+      "base": "5b4fbd2dfb2ef9b5cfbe0f830536e61d2a793328",
+      "tested_commit": "36646e148139dc9f6fc88403eaf22c2aa291554f",
+      "batches": [
+        {
+          "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_paused_recovery.py",
+          "exit_status": 0,
+          "result": "30 passed in 6.34s"
+        },
+        {
+          "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_scheduled_connector.py -k \"host_offering or not_installed_collector_source or missing_collector_source_after_prior_consumption or unreadable_or_malformed_collector_status or not_installed_collector_with_prior_failed\"",
+          "exit_status": 0,
+          "result": "11 passed, 74 deselected in 11.49s"
+        },
+        {
+          "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/test_service.py -k \"controller_readback or registry_reads\"",
+          "exit_status": 0,
+          "result": "3 passed, 39 deselected in 4.78s"
+        },
+        {
+          "command": "python3 scripts/check_storage_manifest.py",
+          "exit_status": 0,
+          "result": "passed; 389 entries, 0 failures, 4 waivers; 0 new writers"
+        },
+        {
+          "command": "git diff --check origin/dev...HEAD",
+          "exit_status": 0,
+          "result": "clean"
+        }
+      ]
+    }
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_files": 0,
+    "new_jobs": 0,
+    "new_caps": 0,
+    "cadence": "Unchanged: reuses the existing per-host 2 s bounded status.json read inside runtime._collector_offerings on controller readback and scheduler sweeps.",
+    "expected_growth_per_day_not_installed": {
+      "frontiers": 0,
+      "ingest_runs": 0,
+      "failed_receipts": 0,
+      "dead_letters": 0,
+      "baseline_hosted_20261203": "33 crawl_frontier_item rows and 66 DLQ entries in 2 hours (~396 frontiers and ~792 DLQ/day extrapolated) for collector-tw-corporate-actions on Root 51 (aec6ccbf0)."
+    },
+    "accumulated_rows_disposition": "Existing accumulated frontier and DLQ rows are left untouched; their disposition remains a separate operator decision."
+  },
+  "hosted_acceptance": {
+    "status": "pending independent review, merge, and first Root serving the change",
+    "owner": "market-data owner cb4f6795 (read-only; worker never touches hosted or the collector host)",
+    "criteria": [
+      "When a future collector source is merged and deployed before host installation (readable status.json without the source and no cursor/watermark or completed receipt), controller readback reports collector_offering={'offered': False, 'reason': 'collector_source_not_installed'} with non-healthy freshness/health.",
+      "Across scheduler sweeps prior to host installation, zero frontiers, zero ingest runs, zero failed receipts, and zero DLQ lines are created for that source.",
+      "Once the source is installed and appears in status.json, the next availability snapshot re-admits it without a service restart."
+    ]
+  },
+  "residual_findings": []
+}

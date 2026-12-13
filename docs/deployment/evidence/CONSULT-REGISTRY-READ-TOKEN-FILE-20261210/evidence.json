@@ -1,0 +1,25 @@
+{
+  "task": "CONSULT-REGISTRY-READ-TOKEN-FILE-20261210",
+  "status": "implemented_not_merged_not_deployed",
+  "change": {
+    "new_principal": {"variable": "CONSULTATION_REGISTRY_READ_TOKEN", "subject": "pantheon-dev-consultation-registry-reader", "roles": ["registry-reader"], "consumers": ["consultation-svc"]},
+    "compose": "consultation-svc: CONSULTATION_REGISTRY_READ_TOKEN_FILE and PANTHEON_REGISTRY_SERVICE_TOKEN_FILE -> the new file; bare PANTHEON_REGISTRY_SERVICE_TOKEN removed. PERSONA_RESEARCH_SERVICE_TOKEN_FILE and PANTHEON_RESEARCH_SERVICE_TOKEN_FILE -> existing PERSONA_RESEARCH_SERVICE_TOKEN principal; bare PANTHEON_RESEARCH_SERVICE_TOKEN removed.",
+    "issuer": "CONSUMER_FILES['consultation-svc'] gains CONSULTATION_REGISTRY_READ_TOKEN and PERSONA_RESEARCH_SERVICE_TOKEN; withdrawal clears the new variable (revoked_environment iterates CONSUMER_FILES); issuer export for other services unchanged."
+  },
+  "consultation_callers_before_after": [
+    {"caller": "panel case file registry read (workflow_executor._compose_panel_case_file)", "before": "PANTHEON_REGISTRY_SERVICE_TOKEN bare, persona-registry principal (PERSONA_REGISTRY_SERVICE_TOKEN: registry-reader + regime-evaluator), 24h, not renewed, empty after artifact restore", "after": "pantheon-dev-consultation-registry-reader / registry-reader from rotating file (narrower: no regime-evaluator)"},
+    {"caller": "queue redrive probe registry read (_probe_case_file_credentials)", "before": "same bare registry value", "after": "same file as above"},
+    {"caller": "persona meeting case files (meetings.py ~1206, Owners.from_env without override) registry", "before": "bare registry value", "after": "same rotating registry file"},
+    {"caller": "persona meeting case files research read", "before": "PANTHEON_RESEARCH_SERVICE_TOKEN bare = PERSONA_RESEARCH_SERVICE_TOKEN (persona-pool-cycle / viewer)", "after": "same principal persona-pool-cycle / viewer via PANTHEON_RESEARCH_SERVICE_TOKEN_FILE (rotates)"},
+    {"caller": "meeting outputs opening a research demand (meeting_outputs.py ~380)", "before": "same bare research value", "after": "same file; identity unchanged"},
+    {"caller": "panel case file research read", "before": "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN file (service, own subject)", "after": "unchanged"}
+  ],
+  "note_registry_subject": "The registry subject changes from the persona principal to the new dedicated reader (stated in the brief); the role set is a subset of what it had. Research identity is unchanged; only the value now rotates.",
+  "tests": {
+    "scripts/test_issue_dev_paper_principals.py": ["test_consultation_registry_read_principal_is_registry_reader_only_file_delivered_and_mounted", "test_consultation_research_value_is_the_same_principal_delivered_as_a_file", "test_consultation_svc_receives_no_issuer_minted_token_as_a_bare_value_without_a_file"],
+    "services/consultation/tests/test_panel_case_file.py": ["test_registry_read_uses_issued_token_file_against_strict_registry_and_follows_rotation", "test_unreadable_registry_token_file_ends_in_named_credential_missing_reason", "test_registry_credential_missing_dead_letter_is_auth_class_and_redrive_is_existing_code"],
+    "recovery_existing_test": "services/consultation/test_workflow_executor.py::test_hosted_shape_recovers_only_after_probes_pass_and_converges (no redrive code change; nobody replays the two panels by hand)"
+  },
+  "runtime_budget": "two more token files (~1 KB each) in the existing dev-paper-consultation-tokens volume, rewritten at the existing 3600 s issuer refresh; no new job, table or queue.",
+  "hosted_acceptance": "pending; done by the coordinator after a release containing this task. Reported as not merged and not deployed."
+}

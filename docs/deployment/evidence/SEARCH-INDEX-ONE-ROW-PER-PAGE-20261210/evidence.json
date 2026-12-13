@@ -1,0 +1,117 @@
+{
+  "schema_version": "task_functional_evidence.v1",
+  "task_id": "SEARCH-INDEX-ONE-ROW-PER-PAGE-20261210",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "root_cause_class": "problem register RC4 row New class 2026-12-10 case-file research evidence",
+  "design": "docs/04/pantheon_case_file_research_evidence_2026-12-10/SD_CASE_FILE_RESEARCH_EVIDENCE_2026-12-10.md sections 2.2 and 3.2 (step 1c)",
+  "evidence_level": "functional (source and live PostgreSQL + pgvector tests); hosted acceptance is the separate operator acceptance task and is NOT claimed here",
+  "hosted_access": "none: no VM, SSH, or operator key was accessed; the 2026-12-10 read-only hosted inventory facts in the task brief were taken as given",
+  "deterministic_order": {
+    "sql": "event_time DESC NULLS LAST, available_time DESC NULLS LAST, id COLLATE \"C\" DESC",
+    "python_twin": "services.search.pg_retrieval.capture_order_key(event_time, available_time, row_id) -> (event_time is not None, event_time or _MIN_DT, available_time is not None, available_time or _MIN_DT, str(row_id))",
+    "rationale": "Uses canonical row event_time, then available_time, then deterministic C-collation id tie-breaker. Deliberately excludes indexed_at (which changes on rebuilds) and metadata.pit times (identical 2026-11-12T06:18:44Z across all three real cmoney rows)."
+  },
+  "acceptance": {
+    "1_one_active_row_per_tenant_and_page_key": {
+      "status": "met",
+      "how": "PostgresRetrievalBackend enforces at most one active row per (tenant_id, NULLIF(btrim(metadata ->> 'source_dedupe_key'), '')) across source_type IN ('news', 'social', 'paper'). test_three_real_cmoney_rows_keep_the_newest_in_any_arrival_order tests all 6 permutations of the three real cmoney rows (single-record and whole-batch) with identical metadata.pit 2026-11-12T06:18:44Z and keeps ko-evi-005121a7a7b5855b-7229d5c27dd7 every time. test_deterministic_tie_breaking_and_pre_epoch_vs_null_timestamps verifies identical-timestamp DOI tie-breaking (id DESC) and pre-1970 vs NULL event_time ordering."
+    },
+    "2_same_transaction_supersession_and_excluded_types": {
+      "status": "met",
+      "how": "PostgresRetrievalBackend._upsert_documents_impl holds a per-tenant pg_advisory_xact_lock and recomputes supersession inside the same transaction as the upsert. Indexing a newer capture deactivates older captures and repoints previously superseded rows in the same commit; indexing an older capture after a newer one skips embedding it and keeps the newer capture active. test_untouched_rows_without_key_and_other_source_types proves macro, market, internal_note, and news rows with missing/blank source_dedupe_key are never collapsed, while tenant isolation stays intact."
+    },
+    "3_superseded_row_keeps_audit_content_drops_embedding": {
+      "status": "met",
+      "how": "Supersession sets is_active = FALSE, embedding = NULL, superseded_by = winner_id while preserving id, title, and search_text for audit. _superseded_record_ids skips embedding older captures before writing them. Proven by test_superseded_rows_keep_id_and_content_but_no_embedding."
+    },
+    "4_audit_update_sweep_and_force_full_no_reactivation_or_reembedding": {
+      "status": "met",
+      "how": "PostgresRetrievalBackend.indexed_document_states and indexed_document_eligibility_states project superseded rows via _PROJECTED_ACTIVE_SQL (CASE WHEN superseded_by IS NOT NULL AND NOT is_active THEN _META_DESIRED_ACTIVE_SQL ELSE is_active END), so the rolling audit treats superseded rows as in-sync. _superseded_record_ids skips embedding losers during update sweeps and force_full. Proven on both streaming (_run_streaming Phases A/B/C + force_full) in test_streaming_pipeline_audit_update_sweep_and_force_full_never_reactivate_or_reembed_superseded and non-streaming JsonlEvidenceRepository in test_non_streaming_pipeline_runs_twice_without_reactivating_or_reembedding_superseded_rows."
+    },
+    "5_bounded_pipeline_backlog_retirement_no_manual_sql": {
+      "status": "met",
+      "how": "IncrementalIndexPipeline._retire_duplicate_pages calls PostgresRetrievalBackend.retire_superseded_duplicates(tenant, budget) in Phase D (streaming) and after indexing (non-streaming), bounded by SEARCH_INDEX_RETIRE_BATCH_SIZE (default 500) and the existing run deadline (time_budget_seconds default 15.0s). _RETIRE_SQL first finds keys with HAVING count(*) > 1 via partial index idx_search_retrieval_page_dedupe_key so steady state with zero duplicates does no window sorting. Proven by test_backlog_is_retired_in_bounded_batches_and_keeps_newest and test_pipeline_retires_existing_duplicates_without_manual_sql.",
+      "hosted_backlog_runs": {
+        "duplicate_rows_hosted_20261210": 3557,
+        "breakdown": {
+          "news": "6895 active - 5681 keys = 1214 duplicates",
+          "social": "3536 active - 1692 keys = 1844 duplicates",
+          "paper": "663 active - 164 keys = 499 duplicates"
+        },
+        "retire_batch_size_default": 500,
+        "runs_needed": 8,
+        "formula": "ceil(3557 / 500) = 8 pipeline runs (at default 300s scheduler interval: ~35-40 minutes, zero manual SQL)"
+      }
+    },
+    "6_real_postgres_pgvector_and_concurrency": {
+      "status": "met",
+      "how": "All 13 tests in services/search/tests/test_index_one_active_row_per_page.py run against a disposable pgvector/pgvector:pg16 container with services/search/sql/retrieval_index.sql applied (including RLS and pantheon_retrieval role). test_concurrent_captures_of_one_page_end_with_one_active_row races 8 threads across 5 attempts behind a Barrier and proves every attempt ends with exactly one active row (the deterministic newest capture) and 7 superseded rows with NULL embeddings."
+    },
+    "7_search_citations_query_log_and_owner_store_unchanged": {
+      "status": "met",
+      "how": "test_search_results_citations_query_log_and_owner_store_unchanged verifies keyword, semantic, and hybrid search return only ko-evi-005121a7a7b5855b-7229d5c27dd7 and its citation_label (cite-7229d5c27dd7), retrieval_query_log records only that id and evidence_item_id, and all 3 SourceRecord/EvidenceItem/EvidenceBundle/KnowledgeObject records in the owner repository remain completely unchanged."
+    },
+    "8_runtime_budget": {
+      "status": "stated",
+      "new_writers_tables_or_jobs": "none: reuses existing IncrementalIndexPipeline run and search_retrieval_index table",
+      "schema_addition": "nullable superseded_by VARCHAR(128) column and partial B-tree index idx_search_retrieval_page_dedupe_key on (tenant_id, is_active, NULLIF(btrim(metadata ->> 'source_dedupe_key'), '')) for news/social/paper rows (~1 MiB for ~11,000 rows)",
+      "cadence": "runs on existing search-index-scheduler cadence (default SEARCH_INDEX_SCHEDULER_INTERVAL_SECONDS=300s) and on-demand refresh ticks",
+      "hosted_scale_and_cap": "one-time retirement of ~3,557 active duplicate rows capped at SEARCH_INDEX_RETIRE_BATCH_SIZE=500 rows/run and bounded by existing 15.0s time_budget_seconds; steady-state new captures of an existing key replace the active slot instead of accumulating active embedded rows",
+      "growth_per_day": "zero active embedded row growth for re-captures of existing keys; superseded audit rows store metadata/text only with embedding = NULL",
+      "cleanup": "retire_superseded_duplicates drains existing backlog in 8 runs and becomes a fast index-only no-op (0 retired) thereafter; PostgreSQL autovacuum reclaims dead tuple/HNSW space",
+      "embedding_bytes_released": {
+        "vector_dimension": 1024,
+        "bytes_per_vector_payload_float32": 4096,
+        "bytes_per_vector_with_pgvector_8b_header": 4104,
+        "hosted_retired_rows": 3557,
+        "raw_float32_bytes_released": 14569472,
+        "pgvector_value_bytes_released": 14597928,
+        "human_readable": "~13.89 MiB raw float32 payload (~13.92 MiB with 8-byte pgvector headers) released from retired rows, plus HNSW index entries reclaimed on vacuum/reindex"
+      }
+    },
+    "9_hosted_acceptance": {
+      "status": "not claimed",
+      "note": "Requires a dev release serving this change and >= 8 scheduler ticks on hosted dev; verified later by the read-only operator hosted acceptance task."
+    },
+    "10_no_existing_test_weakened": {
+      "status": "met",
+      "how": "git diff --numstat on services/search/test_index_pipeline.py (+102/-0) and services/search/tests/test_pg_retrieval.py (+46/-0) shows pure additions only; zero existing assertions were weakened, modified, or deleted."
+    },
+    "additional_20261210_rekey_requirement": {
+      "status": "met",
+      "how": "Before upserting, _upsert_documents_impl reads each touched row's previous page_dedupe_key under the per-tenant advisory lock and recomputes supersession for BOTH old and new keys in the same transaction. If the old key's winner moved away (or was deleted), _recompute_page_key promotes the next-newest eligible previously-superseded capture and _embed_promoted_winners embeds it before commit so it is immediately searchable in keyword, semantic, and hybrid modes. Additionally, indexed_document_page_keys lets IncrementalIndexPipeline Phase C rolling audit detect in-place source_dedupe_key updates even without an updated_at bump. Proven by test_rekeying_three_cmoney_rows_activates_all_three_and_leaves_no_stale_old_key (winner-first, losers-first, single-batch, and target-has-newer-row) and test_rekeying_through_streaming_pipeline_activates_all_three_without_manual_step."
+    }
+  },
+  "verification": {
+    "python_interpreter": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py from $PANTHEON_DEPENDENCY_PYTHON)",
+    "real_pgvector_one_row_per_page_suite": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_index_one_active_row_per_page.py",
+      "container": "pgvector/pgvector:pg16 via scripts.disposable_container.label_args('search-one-row-per-page-test'), removed in fixture finally block",
+      "result": "13 passed in 10.58s (exit 0)"
+    },
+    "search_core_and_pipeline_regression_batch": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/test_index_pipeline.py services/search/tests/test_pg_retrieval.py services/search/tests/test_index_one_active_row_per_page.py services/search/tests/test_retrieval_activation.py services/search/tests/test_search_refresh.py services/search/tests/test_retrieval_query_log.py services/search/tests/test_memory_projection_removed.py services/search/tests/test_search_memory_bound.py services/search/test_index_scheduler_worker.py",
+      "result": "182 passed, 25 skipped in 69.82s (exit 0; skipped tests are opt-in external-DSN integration tests)"
+    },
+    "search_store_and_query_path_batch": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/test_postgres_store.py services/search/test_retriever_mixed_tz_sort.py services/search/tests/test_query_path_statements.py services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_embedding_cpu_bound.py",
+      "result": "50 passed, 6 skipped in 5.89s (exit 0)"
+    },
+    "search_http_and_contract_batch": {
+      "command": "PANTHEON_SEARCH_BACKEND=jsonl .venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_case_file_collector_grant.py services/search/tests/test_citation_resolve.py services/search/tests/test_contracts.py services/search/tests/test_e2e_record_exclusion.py services/search/tests/test_governed_search.py services/search/tests/test_governed_search_v2.py services/search/tests/test_http_service.py services/search/tests/test_local_retrieval_isolation.py services/search/tests/test_materialized_index.py services/search/tests/test_retrieval_rank_filter_cutoff_contract.py services/search/tests/test_service_activation_contract.py services/search/tests/test_structured_alpha.py",
+      "result": "139 passed, 5 skipped, 4 subtests passed in 13.45s (exit 0; test_qdrant_backend.py and test_zh_segmentation.py require optional qdrant_client/jieba packages absent from base worker-test-python)"
+    }
+  },
+  "not_changed": [
+    "services/source_ingestion/* and services/knowledge/evidence/normalization.py (owned by cb4f6795)",
+    "no connector exclusions or per-connector/per-key special cases",
+    "docs/operations/problem-register.md",
+    "source_ingest.source_evidence writes or owner reads",
+    "SEARCH-QUERY-NO-FULL-TABLE-SUMMARY-20261210 changes in services/search/pg_retrieval.py (preserved on top of origin/dev ad2b8761b)"
+  ],
+  "residual_findings": [
+    "Mis-keyed cmoney and Instagram posts (normalize_url dropping URL fragments, tracked under market-data/source owner cb4f6795) stay collapsed to one active row per board key until cb4f6795 fixes normalization and re-keys historical rows; once re-keyed in source_evidence, this task's re-key supersession recomputation and Phase C key-drift audit automatically reactivate and embed all distinct posts without manual steps.",
+    "Non-unique partial index idx_search_retrieval_page_dedupe_key is created in retrieval_index.sql so startup schema setup succeeds against the live hosted DB before the 8-run bounded backlog drain completes; transactional uniqueness during concurrent writes is enforced by per-tenant pg_advisory_xact_lock + recomputation. Adding a partial UNIQUE constraint can optionally follow after hosted backlog reaches 0."
+  ]
+}

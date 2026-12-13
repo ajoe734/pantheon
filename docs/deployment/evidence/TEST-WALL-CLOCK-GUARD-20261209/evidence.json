@@ -1,0 +1,152 @@
+{
+ "task": "TEST-WALL-CLOCK-GUARD-20261209",
+ "reproduce": {
+  "base": "frozen base efc599788 (dev, PR #8663 merge) plus this branch; baseline regenerated at review round 2 with `generate`",
+  "prior_one_at_a_time_fixes": [
+   "SOURCE-INGEST-MULTIPROCESS-TEST-FLAKE-20261008",
+   "SOURCE-INGEST-FULL-SIZE-CLOSE-TEST-DETERMINISTIC-20261117 (and R2)",
+   "SOURCE-INGEST-TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC-20261118",
+   "SOURCE-SNAPSHOT-STORE-TEST-TIMING-OPT-IN-20261118",
+   "TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC-20261119",
+   "CI-REQUIRED-CHECK-TIMING-FLAKES-20261123 (R2, R3)",
+   "SOURCE-EVIDENCE-READ-COST-TEST-PLAN-DETERMINISTIC-20261127",
+   "TRADE-JOURNEY-CAPACITY-TEST-NO-WALL-CLOCK-20261128",
+   "CI-PERSONA-LIST-CPU-RATIO-20261128",
+   "CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129",
+   "OPS-REGISTER-MARKET-BUDGET-TIMING-20261201",
+   "MARKET-DATA-BUDGET-TIMING-OFF-REQUIRED-PATH-20261203",
+   "about 14 fixture-clock fixes RECON-LISTENER-TICK-TEST-CLOCK-20261106 .. CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204"
+  ],
+  "mgmt_load_005_flagged": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py: 13 functions, 15 assertions in bff.json including test_jobs_router_returns_narrow_port_records_without_legacy_reader (line 244, `elapsed < 0.25`, the 0.252 s / 0.258 s failures of 2026-12-08)",
+  "command": "python3 scripts/check_test_wall_clock.py report"
+ },
+ "baseline_by_area": {
+  "bff": {
+   "entries": 46,
+   "assertions": 62,
+   "allowed_assertions": 3,
+   "files": 24
+  },
+  "source-data": {
+   "entries": 45,
+   "assertions": 52,
+   "allowed_assertions": 1,
+   "files": 29
+  },
+  "other": {
+   "entries": 36,
+   "assertions": 44,
+   "allowed_assertions": 9,
+   "files": 21
+  },
+  "tooling": {
+   "entries": 20,
+   "assertions": 22,
+   "allowed_assertions": 0,
+   "files": 15
+  }
+ },
+ "total_flagged_assertions": 180,
+ "total_flagged_files": 89,
+ "coordinator_inventory_2026-12-09": "about 188 assertions in 81 files (taint scan on 95b9b82f8)",
+ "comparison_with_sweep_artifact_lists": {
+  "bff": {
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209",
+   "sweep_test_files": 24,
+   "flagged_files": 24,
+   "flagged_not_in_sweep_list": [
+    "services/control-plane/bff/tests/test_meetings_human_inbox.py",
+    "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py"
+   ],
+   "in_sweep_list_not_flagged": [
+    "services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py",
+    "services/control-plane/bff/tests/test_strategies_list_fanout_read.py"
+   ],
+   "allowed_only_files": [
+    "services/control-plane/bff/tests/test_meetings_human_inbox.py",
+    "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py"
+   ],
+   "explanation": {
+    "flagged_not_in_sweep_list": "test_meetings_human_inbox.py (deadline equality) and test_trader_paper_book_enrollment_skip_and_refusal_cap.py (next_check_at timestamp) are allowed entries: they compare stored timestamps, not elapsed time. test_artifact_catalog_indexed_paging.py (line 468) and test_bff_lifespan_background_work.py (120,121,191,298) ARE flagged and in the sweep list. test_persona_fleet_current_latency.py::test_delayed_defaults_league_and_pools_overlap_instead_of_serializing is a real bound (`assert elapsed < _DELAY * 4`, line 53) and has no allowed flag.",
+    "in_sweep_list_not_flagged": "test_event_loop_owner_reads_guard.py and test_strategies_list_fanout_read.py take elapsed from nested closures / zip loops over result tuples that the static rules do not follow: known false negatives, reported to the coordinator for the BFF sweep to check by hand."
+   }
+  },
+  "source-data": {
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209",
+   "sweep_test_files": 27,
+   "flagged_files": 29,
+   "flagged_not_in_sweep_list": [
+    "services/search/tests/test_embedding_cpu_bound.py",
+    "services/source_ingestion/test_postgres_store.py",
+    "services/source_ingestion/tests/test_retention.py"
+   ],
+   "in_sweep_list_not_flagged": [
+    "services/search/test_index_pipeline.py"
+   ],
+   "allowed_only_files": [
+    "services/search/tests/test_embedding_cpu_bound.py"
+   ],
+   "explanation": {
+    "flagged_not_in_sweep_list": "test_embedding_cpu_bound.py is an allowed entry (asserts samples exist). test_postgres_store.py asserts `time.monotonic() < deadline` in polling waits. test_retention.py (max(batch_ms) < 250) is a real elapsed bound missing from the sweep list: report to coordinator. test_collector_bundle_connector.py, test_collector_newest_session_progress.py (228, 243), test_ingest_schedule_incremental_replay.py (361) and test_reconciliation_drift_consumer.py (480) are flagged and are in the sweep list.",
+    "in_sweep_list_not_flagged": "services/search/test_index_pipeline.py has no clock read the rules recognise: possible false negative, reported to the coordinator."
+   }
+  },
+  "other": {
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209",
+   "sweep_test_files": 18,
+   "flagged_files": 21,
+   "flagged_not_in_sweep_list": [
+    "services/consultation/tests/test_persona_meeting_action_loop.py",
+    "services/execution/lean_runtime/test_signal_isolation.py",
+    "services/execution/lean_runtime/test_signal_producer.py",
+    "services/research/tests/test_research_single_owner_routes.py",
+    "services/research/tests/test_retrain_executor_real_auth.py"
+   ],
+   "in_sweep_list_not_flagged": [
+    "tests/deployment/test_production_release.py",
+    "tests/deployment/test_staging_release.py"
+   ],
+   "allowed_only_files": [
+    "services/consultation/tests/test_persona_meeting_action_loop.py",
+    "services/execution/lean_runtime/test_signal_isolation.py",
+    "services/execution/lean_runtime/test_signal_producer.py"
+   ],
+   "explanation": {
+    "flagged_not_in_sweep_list": "test_persona_meeting_action_loop.py, test_signal_isolation.py and test_signal_producer.py are allowed entries (stored timestamps between before/after captures). test_research_single_owner_routes.py and test_retrain_executor_real_auth.py assert `time.monotonic() < deadline` in polling helpers: real clock assertions missing from the sweep list, reported to coordinator. test_workflow_executor.py (lines 1096 `durations[\"obtain\"] >= 35.0`, 1103 `called_at < previous_expiry`) is flagged: it does not patch the clock.",
+    "in_sweep_list_not_flagged": "test_production_release.py and test_staging_release.py are exempt in ci-test-inventory.json so not scanned."
+   }
+  },
+  "tooling": {
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209",
+   "sweep_test_files": 17,
+   "flagged_files": 15,
+   "flagged_not_in_sweep_list": [
+    "scripts/test_promote_supervisor_runtime.py"
+   ],
+   "in_sweep_list_not_flagged": [
+    "scripts/test_cross_repo_release_controller.py",
+    "scripts/test_dev_environment_lease_guard.py",
+    "scripts/test_dev_tw_market_refresh.py"
+   ],
+   "allowed_only_files": [],
+   "explanation": {
+    "flagged_not_in_sweep_list": "scripts/test_promote_supervisor_runtime.py asserts `time.monotonic() < deadline` in a polling wait: missing from the sweep list, reported to coordinator.",
+    "in_sweep_list_not_flagged": "test_cross_repo_release_controller.py and test_dev_tw_market_refresh.py use injected clocks (monotonic_fn); test_dev_environment_lease_guard.py uses clocks only in polling waits with no assertion on them."
+   }
+  }
+ },
+ "scope_notes": [
+  "no test file was edited",
+  "polling-wait `assert time.monotonic() < deadline` lines are flagged (they are assertions on a clock) although the register treats polling waits as out of scope; sweeps may replace them with a failing wait",
+  "static heuristic with known false negatives (reported above) and some over-approximation: a local name bound from a tainted tuple list can flag a neighbouring assertion in the same function",
+  "review round 2: Await/asyncio.run/wait_for/gather/all/any are followed, nested-function writes to free variables propagate, and a clock patch counts only when its target is the time module"
+ ],
+ "runtime": "`python3 scripts/check_test_wall_clock.py check` takes about 18 s on the loaded development host; the 18 unit tests take under 1 s; CI step = both",
+ "ci": ".github/workflows/branch-ci.yml job test-inventory-guard (name unchanged) runs pytest of scripts/test_check_test_wall_clock.py then the check after ci_test_inventory.py check; no new job",
+ "tests": {
+  "scripts/test_check_test_wall_clock.py": "24 passed",
+  "scripts/test_branch_ci_gate_selection.py": "29 passed (53 passed together with the check unit tests)",
+  "check": "ok, about 20 s on the development host"
+ },
+ "total_flagged_entries": 147
+}

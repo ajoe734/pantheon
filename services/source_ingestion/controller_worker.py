@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
@@ -33,6 +33,7 @@ from .chip_publication_schedule import (
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
+    latest_closed_trading_session,
 )
 from .connectors.collector_bundle import (
     COLLECTOR_REQUEST_READ_BUDGET_SECONDS,
@@ -783,6 +784,10 @@ def _collector_cover_event_time(trade_date: str) -> datetime:
     return datetime(day.year, day.month, day.day, 6, 30, tzinfo=timezone.utc)
 
 
+# Collector same-day close cover lands ~12:1xZ (after the 05:30Z close); prior session holds before.
+COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS = 7 * 3600
+
+
 def _collector_cover_session_close(trade_date: str) -> datetime:
     day = datetime.fromisoformat(trade_date)
     return datetime(day.year, day.month, day.day, 5, 30, tzinfo=timezone.utc)  # 13:30 Asia/Taipei
@@ -1278,7 +1283,21 @@ def _validate_terminal_readback(
                     if cid in actual_connectors
                 ]
                 if len(venue_receipts) == len(cover_ids) and all(r is not None and r <= now_dt for r in venue_receipts):
-                    staleness_seconds = int((now_dt - collector_close_cover["receipt_at"]).total_seconds())
+                    # Judge the cover by the governed trading calendar, not its receipt age:
+                    # a Friday cover is current on Monday morning and after an exchange holiday.
+                    # The collector close lands COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS after the
+                    # 13:30 close, so judge against the latest session whose cover is due, and
+                    # never accept a cover newer than the latest closed session.
+                    try:
+                        cover_day = date.fromisoformat(str(collector_close_cover["trade_date"])[:10])
+                        expected_day = latest_closed_trading_session(
+                            now_dt - timedelta(seconds=COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS)
+                        )
+                        cover_current = expected_day <= cover_day <= latest_closed_trading_session(now_dt)
+                    except ValueError:
+                        cover_current = False
+                    if cover_current:
+                        staleness_seconds = 0
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
             if not isinstance(record, Mapping) or record.get("status") != "normalized":
@@ -1427,8 +1446,9 @@ def _validate_terminal_readback(
                     # Slow FinMind fundamentals: age is decided by the statutory publication
                     # schedule (same rule as runtime freshness), not the generic cadence limit.
                     if (
+                        # An early-published newer period carries a future statutory timestamp;
+                        # that is fresh, so only an implausibly far-future stamp is rejected.
                         available_at is None
-                        or (available_at - now_dt).total_seconds() > 300
                         or not finmind_fundamental_publication_fresh(
                             FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS[connector_id],
                             available_at,
@@ -1747,10 +1767,13 @@ def limit_collector_pull_batch(actual: Mapping[str, Any], selected: Sequence[str
     """Bound one steady tick to what the scheduler can claim (its max concurrency).
 
     The scheduler claims at most ``limit`` exclusively selected connectors per tick and reports the
-    rest as failed, so more due Collector sources than slots must be spread over ticks. The
-    least recently attempted sources go first (latest of last success and last failure from the
-    readback), so a source that keeps failing rotates behind the others instead of monopolising
-    the slots; the remainder stay due and are picked up on the next tick.
+    rest as failed, so more due Collector sources than slots must be spread over ticks. Healthy
+    ``tw_price_daily`` connectors with a newest session pending (due or continuing) share the top
+    priority tier ahead of other due Collector connectors; within each tier, the least recently
+    attempted sources go first (latest of last success and last failure from the readback). That
+    lets two venues with pending newest sessions alternate tick by tick (and gives a newly due
+    venue its first pull within two ticks while the other venue is continuing), keeps a single
+    continuing venue ahead of non-price backlog, and rotates failing sources behind the others.
     """
 
     from .connector_definitions import deployed_connector_definitions
@@ -1758,7 +1781,6 @@ def limit_collector_pull_batch(actual: Mapping[str, Any], selected: Sequence[str
     definitions = deployed_connector_definitions()
     last_attempt: dict[str, str] = {}
     newest_pending: set[str] = set()
-    newest_continuing: set[str] = set()
     for item in actual.get("connectors") or []:
         if isinstance(item, Mapping):
             freshness = item.get("freshness") if isinstance(item.get("freshness"), Mapping) else {}
@@ -1793,10 +1815,7 @@ def limit_collector_pull_batch(actual: Mapping[str, Any], selected: Sequence[str
                           and not (continuing and observed.get("newest_session_pending") is False))
                          or (continuing and observed.get("newest_session_pending") is not False))):
                 newest_pending.add(cid)
-                if continuing and observed.get("newest_session_pending") is True:
-                    newest_continuing.add(cid)
-    ranked = sorted(selected, key=lambda connector_id: (connector_id not in newest_continuing,
-                                                       connector_id not in newest_pending,
+    ranked = sorted(selected, key=lambda connector_id: (connector_id not in newest_pending,
                                                        last_attempt.get(connector_id, ""), connector_id))
     return sorted(ranked[: max(int(limit), 1)])
 

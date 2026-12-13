@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -68,6 +69,10 @@ def validate_compose_contract(repo_root: Path = ROOT) -> dict:
 
 
 def runtime_contract(rendered: dict, bff_image: str) -> None:
+    # Host side only: this file also runs inside the BFF image as the paper probe.
+    sys.path.insert(0, str(ROOT))
+    from scripts.disposable_container import label_args
+
     name = "journal-contract-" + uuid.uuid4().hex[:10]
     network, database = name + "-net", name + "-pg"
     bff_env = rendered["services"]["operator-bff"]["environment"]
@@ -80,7 +85,7 @@ def runtime_contract(rendered: dict, bff_image: str) -> None:
         try:
             run("docker", "network", "create", "--internal", network)
             network_created = True
-            run("docker", "run", "-d", "--name", database, "--network", network,
+            run("docker", "run", "-d", *label_args("journal-contract-pg"), "--name", database, "--network", network,
                 "--network-alias", "postgres", "-e", "POSTGRES_USER=pantheon_app",
                 "-e", "POSTGRES_PASSWORD=pantheon_app", "-e", "POSTGRES_DB=pantheon", "postgres:16-alpine")
             database_created = True
@@ -95,7 +100,7 @@ def runtime_contract(rendered: dict, bff_image: str) -> None:
 
             def paper(phase: str):
                 container = name + "-" + phase
-                args = ["docker", "run", "--rm", "--name", container, "--network", network, "--read-only", "--cap-drop", "ALL",
+                args = ["docker", "run", "--rm", *label_args("journal-contract-probe"), "--name", container, "--network", network, "--read-only", "--cap-drop", "ALL",
                         "--security-opt", "no-new-privileges:true", "--user", f"{os.getuid()}:{os.getgid()}",
                         "--tmpfs", "/tmp", "-v", f"{ROOT}:/workspace:ro",
                         "-v", f"{consumer}:/data/governance:ro", "-v", f"{writer}:/data/bff:rw",

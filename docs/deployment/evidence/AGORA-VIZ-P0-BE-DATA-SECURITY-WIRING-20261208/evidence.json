@@ -1,0 +1,24 @@
+{
+  "task_id": "AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208",
+  "scope": "backend_code_and_route_snapshots",
+  "changes": {
+    "tenant_scope": "SignalDecisionQueueWidgetAdapter passes scope={tenant_id,user_id}; regression test_signal_decision_queue_does_not_leak_across_tenants",
+    "live_wiring": "create_trading_data_router/TradingDataService receive trading_room_store and research_store from agora/router.py; broken research.router._get_store ImportError-swallow fallback removed (unwired store => explicit empty/unavailable)",
+    "entitlement": "make_fail_closed_entitlement_fn wired as library_entitlement_fn; no provider/None/error => empty allowlist (deny); optional library_entitlement_provider param",
+    "wp3": "create_workspace_proposal forwards strategyLens/installedTemplate/recipientBindings; _WINNER_BRANCH_VIEW_IDS hardcode replaced by non-empty/unique view check; common.py registry_version follows pinned version",
+    "retirements": "Alias A GET /bff/agora/trading-room/strategies/{id}/workspace removed (404 regression test); widget_registry.py single-version globals removed, _validate_widget_spec(widget, registry_version) uses load_registry",
+    "snapshots": "backend_routes_manifest.json (729 routes) and route-diff-baseline.json regenerated incl. /bff/agora/library/*"
+  },
+  "verification": {
+    "pytest": "Exact-head rerun after Round 3 fix (services/control-plane/bff/agora + tests/test_agora_widget_contracts_v2_1.py + scripts/test_bff_route_diff.py): 559 passed, 20 skipped, 0 failed. test_widget_data_query_active_widgets_and_unwired_unavailable now injects explicit TradingRoomStore/MemoryResearchPlanStore; TradingDataService remains fail-closed on None stores. Residual out of scope: pre-existing test_agora_workshop_dev_deploy_config failure (nonprod-deploy.yml workflow count).",
+    "route_manifest_check": "bff_route_manifest_backend.py --check: routes match snapshot"
+  },
+  "not_claimed": [
+    "bff_route_diff.py --mode fail-hard exits 1 (597 backend_missing_frontend vs frontend manifest); not compared against pre-change HEAD",
+    "full-repo run of the whole test suite",
+    "production entitlement provider: default deployment denies all library data-source entitlements until a provider is supplied",
+    "execute-plans FE e2e Alias A stub not touched (other repo)",
+    "StrategyPerformance/AccountPositions/RiskMetrics/FactorSeries data providers are not wired to a live source in create_trading_data_router; they return explicit unavailable until a provider is supplied",
+    "review round 2: evidence_trace reads plans via trading_data._read_scoped_plans over Memory/Postgres research stores (tenant+user scoped; research/store.py outside artifact contract, untouched); adapters return status=unavailable/SOURCE_UNAVAILABLE on unwired or failing stores on all profiles; installedTemplate string ids rejected 400; validate_widget_spec_any honors pinned registry_version (unknown -> REGISTRY_VERSION_UNKNOWN)"
+  ]
+}

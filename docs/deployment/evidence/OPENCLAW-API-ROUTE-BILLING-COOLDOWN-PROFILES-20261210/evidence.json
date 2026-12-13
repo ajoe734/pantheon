@@ -1,0 +1,18 @@
+{
+  "task": "OPENCLAW-API-ROUTE-BILLING-COOLDOWN-PROFILES-20261210",
+  "contract_tests": {
+    "file": "scripts/test_openclaw_shared_model_pool_contract.py",
+    "tests": [
+      "test_present_routes_get_one_keyref_only_auth_profile_and_rerun_is_idempotent",
+      "test_route_without_key_has_its_profile_and_order_removed"
+    ],
+    "result": "passed locally; the real configure script and real node run against a stub provider-auth SDK. Sentinel key values never appear in argv, output, store or config.",
+    "note": "6 pre-existing adapter-admission tests could not run locally (httpx not installed); unrelated to this change."
+  },
+  "gateway_level_cooldown_proof": {
+    "status": "pending_post_deploy",
+    "reason": "The pinned Gateway 2026.7.1 image and hosted Dev are not reachable from this worker. The SDK export names come from the task brief and were not verified against the image locally.",
+    "to_record": "After deploy: read-only readback that each present route has <provider>:pantheon-env in the agent auth store (keyRef only), and that after one billing failure the log shows profile=<provider>:pantheon-env cooldown and the next call goes to the next route. Primary probe throttling of the pinned gateway is documented in model-pool-and-persona-routing.md."
+  },
+  "runtime_budget": "0 new jobs, daemons, tables or writers; one keyRef profile row per route in the existing agent auth store"
+}

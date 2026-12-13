@@ -1,0 +1,148 @@
+{
+  "task_id": "CI-PYTHON-OPENTELEMETRY-COMPAT-20261204",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "base": "origin/dev e3420aad00e6702a5ab8e24559d448e37d2223be",
+  "problem_register": "docs/operations/problem-register.md RC1 WP1.4 required-check row ('Same class, incompatible transitive OpenTelemetry upgrade on the required path')",
+  "affected_prs": [
+    {
+      "pr": 8453,
+      "branch": "task/SUP-CODEX-WORKER-CATALOG-CLEANUP-20261204",
+      "run_id": 47383910000,
+      "smoke_job_id": 145222713396,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47383910000/job/145222713396",
+      "resolved_versions": {
+        "fastapi": "0.165.1",
+        "opentelemetry-api": "1.46.0"
+      },
+      "failure": "TypeError: get_logger() takes 1 positional argument but 3 positional arguments (and 1 keyword-only argument) were given"
+    },
+    {
+      "pr": 8450,
+      "branch": "task/INTRADAY-EXISTING-OWNER-WRITER-20261204",
+      "run_id": 47384872185,
+      "smoke_job_id": 145233873169,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47384872185/job/145233873169",
+      "resolved_versions": {
+        "fastapi": "0.165.1",
+        "opentelemetry-api": "1.46.0"
+      },
+      "failure": "TypeError: get_logger() takes 1 positional argument but 3 positional arguments (and 1 keyword-only argument) were given"
+    }
+  ],
+  "green_baseline_ci": {
+    "job_id": 145198282753,
+    "run_id": 47374171239,
+    "resolved_versions": {
+      "fastapi": "0.165.1",
+      "opentelemetry-api": "1.45.3"
+    }
+  },
+  "upstream_root_cause": {
+    "opentelemetry_release": "https://github.com/open-telemetry/opentelemetry-python/releases/tag/v1.46.0",
+    "published_at": "2026-12-04T17:21:00Z",
+    "breaking_change": "PR #5934 made optional arguments of opentelemetry._logs.get_logger and LoggerProvider.get_logger keyword-only: (name: str, *, version: str | None = None, schema_url: str | None = None, attributes: Attributes = None, logger_provider: LoggerProvider | None = None) -> Logger",
+    "fastapi_caller": "https://github.com/fastapi/fastapi/blob/0.165.1/fastapi/telemetry/_asgi.py#L332-L337",
+    "fastapi_call_site": "_logs.get_logger(\"fastapi\", __version__, config[\"logger_provider\"], schema_url=_SCHEMA_URL)",
+    "fastapi_dependency_spec": "opentelemetry-api>=1.44.0 (no upper bound in fastapi 0.165.1)"
+  },
+  "fix": {
+    "file": "requirements.txt",
+    "change": "Add `opentelemetry-api<1.46.0` under the root shared test requirements so CI and worker test interpreters resolve a FastAPI-compatible 1.45.x opentelemetry-api release without breaking pinned service lockfiles (e.g., services/research/mlflow/requirements.txt pins opentelemetry-api==1.45.0)."
+  },
+  "not_changed": [
+    "All service runtime lockfiles (services/**/requirements*.txt, including services/control-plane/bff/requirements.txt, services/research/runtime-requirements.txt, services/research/mlflow/requirements.txt)",
+    "Required CI checks and .github/workflows/branch-ci.yml",
+    "Product runtime and Supervisor source code (no Pantheon wrapper for upstream OpenTelemetry signature)",
+    "Affected PR branches (#8453 and #8450 resume with their original owners after merge)"
+  ],
+  "isolated_venv_comparison": {
+    "python_version": "3.12.3",
+    "known_bad_unmodified_requirements": {
+      "install_command": "python3 -m pip install -r requirements.txt",
+      "resolved_versions": {
+        "fastapi": "0.165.1",
+        "starlette": "1.10.0",
+        "opentelemetry-api": "1.46.0",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "pytest": "9.2.0"
+      },
+      "get_logger_signature": "(name: 'str', *, version: 'str | None' = None, schema_url: 'str | None' = None, attributes: 'Attributes' = None, logger_provider: 'LoggerProvider | None' = None) -> 'Logger'",
+      "pip_check": {
+        "exit_code": 0,
+        "output": "No broken requirements found."
+      },
+      "bff_architecture_smoke": {
+        "command": "python -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 1,
+        "summary": "6 failed, 33 passed, 4 warnings in 39.79s",
+        "failed_tests": [
+          "test_five_domain_routers_preserve_two_instance_isolation",
+          "test_five_domain_trading_room_isolation_provenance_and_negative_tenant",
+          "test_research_router_notes_timeout_maps_to_dependency_unavailable",
+          "test_research_router_missing_port_method_maps_to_dependency_unavailable",
+          "test_research_mounted_persona_attachment_regressions",
+          "test_mounted_research_router_oss_preactivation_with_read_surface_ports"
+        ],
+        "error": "fastapi/telemetry/_asgi.py:332: TypeError: get_logger() takes 1 positional argument but 3 positional arguments (and 1 keyword-only argument) were given"
+      }
+    },
+    "fixed_constrained_requirements": {
+      "install_command": "python3 -m pip install -r requirements.txt",
+      "resolved_versions": {
+        "fastapi": "0.165.1",
+        "starlette": "1.10.0",
+        "opentelemetry-api": "1.45.3",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "pytest": "9.2.0",
+        "uvicorn": "0.55.0",
+        "flask": "3.1.3",
+        "asyncpg": "0.32.0",
+        "jsonschema": "4.26.0",
+        "psycopg": "3.3.9",
+        "cryptography": "51.0.1",
+        "pyyaml": "6.0.4"
+      },
+      "get_logger_signature": "(instrumenting_module_name: 'str', instrumenting_library_version: 'str' = '', logger_provider: 'LoggerProvider | None' = None, schema_url: 'str | None' = None, attributes: 'Attributes' = None) -> 'Logger'",
+      "pip_check": {
+        "exit_code": 0,
+        "output": "No broken requirements found."
+      },
+      "bff_architecture_smoke": {
+        "command": "python -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "summary": "39 passed, 3 warnings in 38.75s"
+      },
+      "additional_checks": {
+        "branch_ci_gate_selection": {
+          "command": "python -m unittest scripts.test_branch_ci_gate_selection",
+          "exit_code": 0,
+          "summary": "Ran 28 tests in 8.763s - OK"
+        },
+        "worker_test_python_combo_dry_run": {
+          "command": "python -m pip install --dry-run -r requirements.txt -r services/control-plane/bff/requirements.txt -r services/research/runtime-requirements.txt",
+          "exit_code": 0
+        },
+        "mlflow_research_combo_dry_run": {
+          "command": "python -m pip install --dry-run -r requirements.txt -r services/research/mlflow/requirements.txt",
+          "exit_code": 0
+        },
+        "storage_manifest_check": {
+          "command": "python -m unittest scripts.test_check_storage_manifest && python scripts/check_storage_manifest.py",
+          "exit_code": 0,
+          "summary": "11 tests OK; passed=true"
+        }
+      }
+    }
+  },
+  "residual_findings": [
+    {
+      "area": "advisory build-input reader inventory guard (pre-existing on dev baseline)",
+      "details": "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory and test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 report three pre-existing unaudited reader sites on dev (deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, services/source_ingestion/survivorship_attestation.py:371); unrelated to this task and advisory (continue-on-error: true) in Branch CI Gate."
+    }
+  ],
+  "hosted_behavior_claimed": false,
+  "no_service_restart_deploy_or_recurring_writer": true
+}

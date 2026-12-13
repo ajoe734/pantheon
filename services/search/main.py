@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from fastapi import Body, FastAPI, Header, HTTPException, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from services.runtime_auth_inbound import AuthContext, AuthError, validate_request_auth
@@ -27,6 +29,7 @@ from services.source_ingestion.connectors import SourceRecord
 from services.source_search_posture import require_source_search_posture
 
 from .filters import (
+    CitationResolutionRequest,
     SearchAccessContext,
     SearchCapabilityUnavailableError,
     SearchFilters,
@@ -35,7 +38,7 @@ from .filters import (
 )
 from .gateway import SearchGateway
 from .hybrid_retriever import HybridRetriever
-from .index_adapter import KeywordIndexAdapter
+from .index_adapter import KeywordIndexAdapter, recorded_index_adapter_view
 from .index_pipeline import IncrementalIndexPipeline, JsonlIndexPipelineStore
 from .index_store import JsonlSearchIndexStore
 from .pg_store import build_search_evidence_repository, build_search_index_store
@@ -67,6 +70,7 @@ FRESHNESS_SLA_SECONDS = max(1, int(os.getenv("SEARCH_FRESHNESS_SLA_SECONDS", "36
 PIPELINE_RETENTION_RUNS = max(1, int(os.getenv("SEARCH_PIPELINE_RETENTION_RUNS", "500")))
 DURABLE_INDEX_ONLY = os.getenv("SEARCH_DURABLE_INDEX_ONLY", "false").strip().lower() in ("1", "true", "yes")
 VECTOR_EMBEDDING_ENABLED = os.getenv("SEARCH_VECTOR_EMBEDDING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+SCHEMA_RETRY_INTERVAL_SECONDS = 5.0
 PRODUCTION_POSTURE = require_source_search_posture("search")
 
 
@@ -79,10 +83,12 @@ class JsonlMaterializedIndexStore:
         self.reload()
 
     def reload(self) -> None:
-        self._last = None
-        if not self.path.exists():
-            return
+        # Built aside and swapped in with one assignment: a query reading get_last() concurrently
+        # never sees a transient "nothing recorded".
         last_entry: dict[str, Any] | None = None
+        if not self.path.exists():
+            self._last = None
+            return
         for line in self.path.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if stripped:
@@ -167,7 +173,9 @@ class AccessContextBody(BaseModel):
         )
 
 
-_SEARCH_READ_ROLES = ("researcher", "operator", "admin", "system", "analyst")
+# case_file_search_reader: read-only research demand case-file principal (dev, operator decision 2026-12-08);
+# deliberately absent from _SEARCH_ADMIN_ROLES and from every memory/Agora/owner write role list.
+_SEARCH_READ_ROLES = ("researcher", "operator", "admin", "system", "analyst", "case_file_search_reader")
 _SEARCH_ADMIN_ROLES = ("operator", "admin", "system", "ingest-writer")
 _REQUIRED_JWT_CLAIMS = ("sub", "exp")
 _TENANT_CLAIM_NAMES = ("tenant", "tenant_id")
@@ -273,11 +281,26 @@ def _authenticate_search_request(
 
 
 def _resolve_search_access_context(
-    body: SearchQueryBody | StructuredAlphaQueryBody,
+    body: SearchQueryBody | StructuredAlphaQueryBody | CitationResolveBody,
     auth_ctx: AuthContext | None,
 ) -> SearchAccessContext:
     if auth_ctx is None:
         context = body.access_context.to_domain()
+        if not context.persona_id and getattr(body, "persona_id", None):
+            context = SearchAccessContext(
+                actor_ref=context.actor_ref or getattr(body, "actor_ref", None),
+                persona_id=getattr(body, "persona_id", None),
+                workspace_id=context.workspace_id or getattr(body, "workspace_id", None),
+                role_refs=context.role_refs,
+                environment=context.environment,
+                access_scopes=context.access_scopes,
+                license_scopes=context.license_scopes,
+                sensitivity_scopes=context.sensitivity_scopes,
+                capital_pool_scopes=context.capital_pool_scopes,
+                entitlements=context.entitlements,
+                as_of=context.as_of,
+                tenant_id=context.tenant_id,
+            )
         context.require_persona_workspace()
         return context
 
@@ -338,19 +361,36 @@ def _resolve_search_access_context(
         effective_access = tuple(body.access_context.access_scopes)
 
     token_licenses = auth_ctx.claims.get("license_scopes")
-    if token_licenses:
+    if token_licenses is not None:
         if isinstance(token_licenses, str):
             token_licenses = [s.strip() for s in token_licenses.split(",") if s.strip()]
-        token_license_set = set(token_licenses)
-        req_license_set = set(body.access_context.license_scopes)
-        if not req_license_set.issubset(token_license_set):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Requested license scopes {sorted(req_license_set - token_license_set)} exceed verified token licenses",
-            )
-        effective_licenses = tuple(body.access_context.license_scopes)
+        token_license_set = {str(s).strip() for s in token_licenses if str(s).strip()}
     else:
-        effective_licenses = tuple(body.access_context.license_scopes)
+        # Verified tokens without an explicit license_scopes claim stay bounded
+        # to the baseline internal/open ceiling; caller bodies may never widen it.
+        token_license_set = {"internal", "open"}
+    req_license_set = {str(s).strip() for s in body.access_context.license_scopes if str(s).strip()}
+    if not req_license_set.issubset(token_license_set):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Requested license scopes {sorted(req_license_set - token_license_set)} exceed verified token licenses",
+        )
+    effective_licenses = tuple(body.access_context.license_scopes)
+
+    token_entitlements = auth_ctx.claims.get("entitlements")
+    if token_entitlements is not None:
+        if isinstance(token_entitlements, str):
+            token_entitlements = [s.strip() for s in token_entitlements.split(",") if s.strip()]
+        token_entitlement_set = {str(s).strip() for s in token_entitlements if str(s).strip()}
+    else:
+        token_entitlement_set = set()
+    req_entitlements = tuple(str(s).strip() for s in (body.access_context.entitlements or ()) if str(s).strip())
+    if req_entitlements and not set(req_entitlements).issubset(token_entitlement_set):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Requested entitlements {sorted(set(req_entitlements) - token_entitlement_set)} exceed verified token entitlements",
+        )
+    effective_entitlements = req_entitlements
 
     token_sens = auth_ctx.claims.get("sensitivity_scopes") or auth_ctx.claims.get("sensitivity")
     if token_sens:
@@ -400,7 +440,7 @@ def _resolve_search_access_context(
         license_scopes=effective_licenses,
         sensitivity_scopes=effective_sens,
         capital_pool_scopes=tuple(body.access_context.capital_pool_scopes),
-        entitlements=tuple(body.access_context.entitlements),
+        entitlements=effective_entitlements,
         as_of=body.access_context.as_of,
         tenant_id=effective_tenant,
     )
@@ -447,6 +487,9 @@ class SearchQueryBody(KnowledgeSearchBody):
     access_context: AccessContextBody = Field(default_factory=AccessContextBody)
     caller_decision_type: str | None = None
     source_event_id: str | None = None
+    # Optional keyword leg terms: any one term matches. The count/length bounds are enforced by
+    # SearchRequest and answered with HTTP 400 (not a schema 422).
+    keyword_terms: list[Any] | None = None
 
 
 class StructuredAlphaQueryBody(KnowledgeSearchBody):
@@ -459,6 +502,25 @@ class StructuredAlphaQueryBody(KnowledgeSearchBody):
     limit: int = 50
     request_id: str = "alpha-service-query"
     trace_id: str = "trace-alpha-query"
+    access_context: AccessContextBody = Field(default_factory=AccessContextBody)
+
+
+class CitationResolveBody(KnowledgeSearchBody):
+    schema_version: str = "governed_search_citation_request.v1"
+    request_id: str = "search-citation-resolve"
+    trace_id: str = "trace-search-citation-resolve"
+    knowledge_object_id: str
+    evidence_bundle_id: str
+    actor_ref: str | None = None
+    role_refs: list[str] = Field(default_factory=lambda: ["researcher"])
+    purpose: str = "decision_case_file"
+    persona_id: str | None = None
+    workspace_id: str | None = None
+    source_types: list[str] = Field(default_factory=list)
+    environment: str = "paper"
+    filters: dict[str, Any] | None = None
+    require_citations: bool = True
+    shared_visibility_only: bool = True
     access_context: AccessContextBody = Field(default_factory=AccessContextBody)
 
 
@@ -609,14 +671,19 @@ class _CapturingBackend:
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self.candidates: list[Any] = []
+        self._candidates_by_id: dict[str, Any] = {}
+
+    @property
+    def candidates(self) -> list[Any]:
+        return list(self._candidates_by_id.values())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
     def search(self, *args: Any, **kwargs: Any) -> Any:
         hits = self._inner.search(*args, **kwargs)
-        self.candidates = list(hits)
+        for hit in hits:
+            self._candidates_by_id[hit.id] = hit
         return hits
 
 
@@ -648,10 +715,18 @@ def create_app(
     vector_embedding_backend: Any | None = None,
     alpha_engine: StructuredAlphaEngine | None = None,
     retrieval_backend: Any | None = None,
+    evidence_repository: InMemoryEvidenceRepository | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Pantheon Search Service", version="0.2.0")
+    # Source of the logged query latency (seconds). Injectable so a test can prove which work it covers.
+    _clock = clock or time.perf_counter
     store = build_search_index_store(index_store_path or INDEX_STORE_PATH)
-    durable_repository = build_search_evidence_repository(evidence_store_path or EVIDENCE_STORE_PATH)
+    durable_repository = (
+        evidence_repository
+        if evidence_repository is not None
+        else build_search_evidence_repository(evidence_store_path or EVIDENCE_STORE_PATH)
+    )
     def _refresh_evidence() -> None:
         """Incremental, single-flight evidence load; never a whole-table re-read."""
         refresh = getattr(durable_repository, "refresh", None)
@@ -682,12 +757,83 @@ def create_app(
     elif retrieval_backend is None and backend_mode != "jsonl":
         activation_error = "retrieval_backend_unknown"
 
+    # The retrieval schema is applied by the service itself before it serves any index or search
+    # route (initdb only covers a fresh volume). The first pass runs here, at start; if it fails the
+    # service reports not ready with the exact error and keeps /api/search/* closed. A failed step
+    # is retried from the readiness probes (no thread, no job) until it succeeds once.
+    schema_log = logging.getLogger("uvicorn.error")
+    schema_setup = getattr(retrieval_backend, "setup_schema", None) if retrieval_backend is not None else None
+    schema_state: dict[str, Any] = {"ready": schema_setup is None, "error": None, "last_attempt": None}
+    schema_attempt_lock = threading.Lock()
+
+    def _describe_error(exc: BaseException) -> str:
+        parts: list[str] = []
+        current: BaseException | None = exc
+        while current is not None and len(parts) < 4:
+            parts.append(f"{type(current).__name__}: {current}")
+            current = current.__cause__ or current.__context__
+        return " <- ".join(parts)
+
+    def _apply_retrieval_schema() -> None:
+        if schema_setup is None or schema_state["ready"]:
+            return
+        if not schema_attempt_lock.acquire(blocking=False):
+            return  # another probe is already running the step
+        try:
+            if schema_state["ready"]:
+                return
+            last = schema_state["last_attempt"]
+            if last is not None and time.monotonic() - last < SCHEMA_RETRY_INTERVAL_SECONDS:
+                return
+            started = time.monotonic()
+            try:
+                applied = schema_setup(skip_if_current=True)
+            except Exception as exc:  # noqa: BLE001 - reported verbatim through readiness and the gate
+                schema_state["error"] = _describe_error(exc)
+                schema_log.error("search retrieval schema step failed: %s", schema_state["error"])
+            else:
+                schema_state["ready"] = True
+                schema_state["error"] = None
+                schema_log.info(
+                    "search retrieval schema step completed: %s in %.3fs",
+                    "applied" if applied else "already current (no DDL)",
+                    time.monotonic() - started,
+                )
+            finally:
+                schema_state["last_attempt"] = time.monotonic()
+        finally:
+            schema_attempt_lock.release()
+
+    _apply_retrieval_schema()
+
     def retrieval_status() -> dict[str, Any]:
         if activation_error:
             return {"status": "unavailable", "backend": backend_mode, "reason": activation_error}
         if retrieval_backend is not None:
+            _apply_retrieval_schema()
+            if not schema_state["ready"]:
+                return {
+                    "status": "unavailable",
+                    "backend": "postgres_pgvector",
+                    "reason": "retrieval_schema_unavailable",
+                    "error": schema_state["error"],
+                }
             return retrieval_backend.check_health()
         return {"status": "ok", "backend": "jsonl", "reason": "explicit_jsonl_fallback"}
+
+    @app.middleware("http")
+    async def close_routes_until_schema_ready(request, call_next):
+        path = request.url.path
+        if (
+            not schema_state["ready"]
+            and path.startswith("/api/search/")
+            and path != "/api/search/capabilities"
+        ):
+            return JSONResponse(
+                status_code=503,
+                content={"detail": {"reason": "retrieval_schema_unavailable", "error": schema_state["error"]}},
+            )
+        return await call_next(request)
 
     @app.middleware("http")
     async def report_retrieval_mode(request, call_next):
@@ -1017,7 +1163,12 @@ def create_app(
         *,
         allow_request_documents_compat: bool = False,
         auth_ctx: AuthContext | None = None,
+        started: float | None = None,
     ) -> dict[str, Any]:
+        # ``started`` is taken by the route before authentication so the logged latency covers the
+        # request from authentication to the finished response body (everything but the log write).
+        if started is None:
+            started = _clock()
         try:
             if activation_error:
                 raise SearchCapabilityUnavailableError(activation_error)
@@ -1033,17 +1184,18 @@ def create_app(
                         "allow_request_documents_compat=true or /api/search/query/request-documents-compat"
                     )
                 repository = _repository_from_documents(body.documents)
-                adapter_state = "request_documents_compat"
+                # The request's own in-memory documents: a bounded, local summary (no database).
+                index_adapter: KeywordIndexAdapter | None = KeywordIndexAdapter(
+                    repository,
+                    source_watermarks=_source_watermarks(repository),
+                    adapter_state="request_documents_compat",
+                )
             else:
                 _refresh_evidence()
                 repository = durable_repository
-                adapter_state = "durable"
-
-            index_adapter = KeywordIndexAdapter(
-                repository,
-                source_watermarks=_source_watermarks(repository),
-                adapter_state=adapter_state,
-            )
+                # No whole-table summary on the query path: the diagnostic field is read from the
+                # last recorded materialize snapshot below.
+                index_adapter = None
             context = _resolve_search_access_context(body, auth_ctx)
 
             request = SearchRequest(
@@ -1065,22 +1217,28 @@ def create_app(
                 require_citations=body.require_citations,
                 trace_id=body.trace_id,
                 filters_applied=body.filters_applied,
+                keyword_terms=body.keyword_terms or (),
             )
 
             gateway = _build_gateway(repository, adapter=index_adapter, query_body=body)
-            started = time.perf_counter()
             response = gateway.search(request, context)
-            if isinstance(gateway.retrieval_backend, _CapturingBackend):
-                _record_served_query(retrieval_backend, gateway.retrieval_backend, response, context, body,
-                                     (time.perf_counter() - started) * 1000.0)
             snapshot = store.get_snapshot(response.request_id)
-            return {
+            payload = {
                 **response.to_dict(),
                 "retrieval_backend": "postgres_pgvector" if retrieval_backend is not None else "jsonl",
                 "capabilities": capabilities(),
-                "index_adapter": index_adapter.snapshot().to_dict(),
+                "index_adapter": (
+                    index_adapter.snapshot().to_dict()
+                    if index_adapter is not None
+                    else recorded_index_adapter_view(materialize_store.get_last(), adapter_state="durable")
+                ),
                 "index_snapshot": snapshot.to_dict() if snapshot else None,
             }
+            if isinstance(gateway.retrieval_backend, _CapturingBackend):
+                # The body is finished: the log write is the only work left out of the latency.
+                _record_served_query(retrieval_backend, gateway.retrieval_backend, response, context, body,
+                                     (_clock() - started) * 1000.0)
+            return payload
         except SearchCapabilityUnavailableError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except (EvidenceValidationError, SearchPolicyError, ValueError) as exc:
@@ -1091,16 +1249,58 @@ def create_app(
         body: SearchQueryBody,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        started = _clock()
         auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
-        return _query_search(body, auth_ctx=auth_ctx)
+        return _query_search(body, auth_ctx=auth_ctx, started=started)
 
     @app.post("/api/search/v2/query")
     def query_search_v2(
         body: SearchQueryBody,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        started = _clock()
         auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
-        return _query_search(body, auth_ctx=auth_ctx)
+        return _query_search(body, auth_ctx=auth_ctx, started=started)
+
+    @app.post("/api/search/v2/citations/resolve")
+    def resolve_citation(
+        body: CitationResolveBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Exact bounded per-tenant citation eligibility check without ranking or logging."""
+        auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
+        # Validate caller request/policy before touching the evidence repository so
+        # owner-read parsing errors can never be echoed as HTTP 400 details.
+        try:
+            context = _resolve_search_access_context(body, auth_ctx)
+            request = CitationResolutionRequest(
+                schema_version=body.schema_version,
+                request_id=body.request_id,
+                trace_id=body.trace_id,
+                knowledge_object_id=body.knowledge_object_id,
+                evidence_bundle_id=body.evidence_bundle_id,
+                actor_ref=context.actor_ref,
+                persona_id=context.persona_id,
+                workspace_id=context.workspace_id,
+                role_refs=context.role_refs,
+                environment=context.environment,
+                purpose=body.purpose,
+                source_types=body.source_types,
+                filters=body.filters,
+                require_citations=body.require_citations,
+                shared_visibility_only=body.shared_visibility_only,
+            )
+        except HTTPException:
+            raise
+        except (SearchPolicyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            _refresh_evidence()
+            gateway = _build_gateway(durable_repository)
+            return gateway.resolve_citation(request, context).to_dict()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="search_evidence_repository_unavailable") from exc
 
     @app.post("/api/search/v2/alpha-query")
     def query_structured_alpha(
@@ -1153,10 +1353,11 @@ def create_app(
         response: Response,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        started = _clock()
         auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
         response.headers["Deprecation"] = "true"
         response.headers["X-Search-Path"] = "request_documents_compat"
-        return _query_search(body, allow_request_documents_compat=True, auth_ctx=auth_ctx)
+        return _query_search(body, allow_request_documents_compat=True, auth_ctx=auth_ctx, started=started)
 
     @app.get("/api/search/snapshots/{request_id}")
     def get_snapshot(request_id: str) -> dict[str, Any]:

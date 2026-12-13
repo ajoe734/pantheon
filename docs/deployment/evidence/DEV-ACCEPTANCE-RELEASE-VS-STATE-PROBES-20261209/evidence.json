@@ -1,0 +1,197 @@
+{
+  "task": "DEV-ACCEPTANCE-RELEASE-VS-STATE-PROBES-20261209",
+  "criterion": "A release probe is answered by the release itself right after the switch from data that existed before it. A probe whose answer waits for or depends on the daily cycle, a daily ledger, a natural market or meeting event, data accumulated after the deploy, or an operator decision is a state probe.",
+  "recordedVerdictsReplayed": {
+    "48108108342": {
+      "failedProbes": [
+        "case-file-research-evidence",
+        "discovery-pipeline",
+        "persona-member-book-official-open",
+        "persona-tool-gap-intake-readback"
+      ]
+    },
+    "48149274124": {
+      "failedProbes": [
+        "case-file-research-evidence",
+        "discovery-pipeline",
+        "persona-tool-gap-intake-readback"
+      ]
+    }
+  },
+  "replayResult": "after classification both recorded release verdicts are passed; reduced verdicts (id/kind/status/owner) stored in recordedVerdicts; test test_recorded_release_verdicts_pass_once_state_probes_are_classified",
+  "stateClassification": [
+    {
+      "id": "discovery-pipeline",
+      "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125",
+      "reason": "judges the latest discovery daily-cycle outcome (strategies passed, last success); answer comes from the daily cycle, not the release"
+    },
+    {
+      "id": "case-file-research-evidence",
+      "owner": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207",
+      "reason": "needs case files created by daily cycles or meetings after a fixed instant citing research excerpts; accumulates after the deploy"
+    },
+    {
+      "id": "case-file-research-demand-evidence",
+      "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208",
+      "reason": "waits for a natural research-demand citation after a fixed instant"
+    },
+    {
+      "id": "persona-member-book-official-open",
+      "owner": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201",
+      "reason": "depends on official daily bars and session settlement of member books, a daily ledger"
+    },
+    {
+      "id": "meeting-action-followthrough",
+      "owner": "MEETING-ACTION-TWO-MEETING-PROOF-20261123",
+      "reason": "needs two natural meetings to be observed; pending until they happen"
+    },
+    {
+      "id": "paper-corporate-action-quantity",
+      "owner": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202",
+      "reason": "waits for a natural corporate-action event on a held or parked position"
+    },
+    {
+      "id": "paper-risk-journey",
+      "owner": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
+      "reason": "proof of a risk journey across daily ledgers and operator decisions; not answerable at switch time"
+    },
+    {
+      "id": "persona-tool-gap-intake-readback",
+      "owner": "PERSONA-TOOL-DEV-A-20261202",
+      "reason": "reads capability-gap intake produced by persona daily cycles; fails until a cycle records one"
+    },
+    {
+      "id": "persona-tool-mcp-registration-readback",
+      "owner": "PERSONA-TOOL-DEV-B-20261202",
+      "reason": "depends on persona MCP registration state set by operator decision and later cycles"
+    },
+    {
+      "id": "persona-tool-profile-revision-readback",
+      "owner": "PERSONA-TOOL-P1-B-20261201",
+      "reason": "needs persona tool-profile revision evidence produced after the deploy by cycles"
+    },
+    {
+      "id": "persona-risk-profile-change",
+      "owner": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123",
+      "reason": "needs operator-named isolated paper Personas (ACCEPTANCE_EXPECTED_PERSONA_IDS); an operator decision"
+    },
+    {
+      "id": "agora-viz-v22-hosted-acceptance",
+      "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207",
+      "reason": "waits for hosted runs to produce per-area evidence for the exact pair, accumulated after the deploy"
+    },
+    {
+      "id": "daily-bars-volume",
+      "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125",
+      "reason": "judges stored days collected after the fix date; depends on the daily bars ledger"
+    }
+  ],
+  "releaseProbesUnchanged": {
+    "count": 19,
+    "basis": "checked one by one against the criterion; each passed in both recorded runs (48108108342, 48149274124) right after the switch, so each is answered by the release from pre-existing data or the release's own contract, not by a later cycle, ledger, event or operator decision",
+    "probes": [
+      "cockpit-roster-under-concurrent-reads: passed in both recorded runs at switch time; answers from existing data/contract of this release (cockpit roster under concurrent reads)",
+      "meeting-review-disposition: passed in both recorded runs at switch time; answers from existing data/contract of this release (meeting review disposition)",
+      "mgmt-evolution-pages-readable: passed in both recorded runs at switch time; answers from existing data/contract of this release (mgmt evolution pages readable)",
+      "mgmt-registry-pages-readable: passed in both recorded runs at switch time; answers from existing data/contract of this release (mgmt registry pages readable)",
+      "mgmt-strategy-meeting-research-readable: passed in both recorded runs at switch time; answers from existing data/contract of this release (mgmt strategy meeting research readable)",
+      "paper-ledger-carry-across-bindings: passed in both recorded runs at switch time; answers from existing data/contract of this release (paper ledger carry across bindings)",
+      "paper-parked-decision-superseded: passed in both recorded runs at switch time; answers from existing data/contract of this release (paper parked decision superseded)",
+      "paper-parked-operator-pause: passed in both recorded runs at switch time; answers from existing data/contract of this release (paper parked operator pause)",
+      "paper-pool-drawdown-ladder: passed in both recorded runs at switch time; answers from existing data/contract of this release (paper pool drawdown ladder)",
+      "paper-producer-functional: passed in both recorded runs at switch time; answers from existing data/contract of this release (paper producer functional)",
+      "paper-risk-policy-binding: passed in both recorded runs at switch time; answers from existing data/contract of this release (paper risk policy binding)",
+      "persona-member-book-admission: passed in both recorded runs at switch time; answers from existing data/contract of this release (persona member book admission)",
+      "persona-pool-member-rules: passed in both recorded runs at switch time; answers from existing data/contract of this release (persona pool member rules)",
+      "persona-research-authority-readback: passed in both recorded runs at switch time; answers from existing data/contract of this release (persona research authority readback)",
+      "persona-tool-capability-request-readback: passed in both recorded runs at switch time; answers from existing data/contract of this release (persona tool capability request readback)",
+      "trade-journey-parked-expired: passed in both recorded runs at switch time; answers from existing data/contract of this release (trade journey parked expired)",
+      "trade-journey-quantity-adjustment: passed in both recorded runs at switch time; answers from existing data/contract of this release (trade journey quantity adjustment)",
+      "trade-journey-readable: passed in both recorded runs at switch time; answers from existing data/contract of this release (trade journey readable)",
+      "trading-pulse-operator: passed in both recorded runs at switch time; answers from existing data/contract of this release (trading pulse operator)"
+    ]
+  },
+  "deliveryState": "implemented; merged/deployed/accepted pending hosted check (acceptance item 10: first Root release verdict without stateProbes, next weekday state run artifact)",
+  "tests": "scripts/test_dev_acceptance_stage.py + scripts/test_acceptance_workflows_truthful.py: 124 passed",
+  "recordedVerdicts": {
+    "48108108342": {
+      "acceptance": "failed",
+      "deployment": {"backendSha": "9a8c0750491857ee43c8e599c934b04e47e0ac3a", "frontendSha": "1f228445b71639d45729e6420c54a040d8726f6b"},
+      "checks": [
+        {"id": "check:deployed-pair-identity", "kind": "check", "status": "passed", "owner": "DEV-DEPLOY-ACCEPTANCE-STAGE-20261117"},
+        {"id": "probe:agora-viz-v22-hosted-acceptance", "kind": "probe", "status": "skipped", "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207"},
+        {"id": "probe:case-file-research-evidence", "kind": "probe", "status": "failed", "owner": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207"},
+        {"id": "probe:cockpit-roster-under-concurrent-reads", "kind": "probe", "status": "passed", "owner": "ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207"},
+        {"id": "probe:daily-bars-volume", "kind": "probe", "status": "passed", "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125"},
+        {"id": "probe:discovery-pipeline", "kind": "probe", "status": "failed", "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125"},
+        {"id": "probe:meeting-action-followthrough", "kind": "probe", "status": "skipped", "owner": "MEETING-ACTION-TWO-MEETING-PROOF-20261123"},
+        {"id": "probe:meeting-review-disposition", "kind": "probe", "status": "passed", "owner": "MEETING-REVIEW-DISPOSITION-20261121"},
+        {"id": "probe:mgmt-evolution-pages-readable", "kind": "probe", "status": "passed", "owner": "BFF-EVO-JOURNAL-POOL-VERSIONS-20261125"},
+        {"id": "probe:mgmt-registry-pages-readable", "kind": "probe", "status": "passed", "owner": "REGISTRY-PAGES-ACCEPTANCE-PROBE-20261125"},
+        {"id": "probe:mgmt-strategy-meeting-research-readable", "kind": "probe", "status": "passed", "owner": "BFF-STRATEGY-SYNTHETIC-STUBS-20261120"},
+        {"id": "probe:paper-corporate-action-quantity", "kind": "probe", "status": "skipped", "owner": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202"},
+        {"id": "probe:paper-ledger-carry-across-bindings", "kind": "probe", "status": "passed", "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202"},
+        {"id": "probe:paper-parked-decision-superseded", "kind": "probe", "status": "passed", "owner": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130"},
+        {"id": "probe:paper-parked-operator-pause", "kind": "probe", "status": "passed", "owner": "PAPER-PAUSED-PARKED-RETENTION-20261203"},
+        {"id": "probe:paper-pool-drawdown-ladder", "kind": "probe", "status": "passed", "owner": "PAPER-POOL-DRAWDOWN-LADDER-20261205"},
+        {"id": "probe:paper-producer-functional", "kind": "probe", "status": "passed", "owner": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201"},
+        {"id": "probe:paper-risk-journey", "kind": "probe", "status": "skipped", "owner": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121"},
+        {"id": "probe:paper-risk-policy-binding", "kind": "probe", "status": "passed", "owner": "PAPER-RISK-POLICY-PROVENANCE-20261121"},
+        {"id": "probe:persona-member-book-admission", "kind": "probe", "status": "passed", "owner": "POOL-MEMBER-JOINED-AT-CARRY-20261126"},
+        {"id": "probe:persona-member-book-official-open", "kind": "probe", "status": "failed", "owner": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201"},
+        {"id": "probe:persona-pool-member-rules", "kind": "probe", "status": "passed", "owner": "BFF-PERSONA-STRATEGY-VISIBILITY-20261119"},
+        {"id": "probe:persona-research-authority-readback", "kind": "probe", "status": "passed", "owner": "PERSONA-TOOL-P2-C-20261201"},
+        {"id": "probe:persona-risk-profile-change", "kind": "probe", "status": "skipped", "owner": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123"},
+        {"id": "probe:persona-tool-capability-request-readback", "kind": "probe", "status": "passed", "owner": "PERSONA-TOOL-P1-A-20261201"},
+        {"id": "probe:persona-tool-gap-intake-readback", "kind": "probe", "status": "failed", "owner": "PERSONA-TOOL-DEV-A-20261202"},
+        {"id": "probe:persona-tool-mcp-registration-readback", "kind": "probe", "status": "skipped", "owner": "PERSONA-TOOL-DEV-B-20261202"},
+        {"id": "probe:persona-tool-profile-revision-readback", "kind": "probe", "status": "skipped", "owner": "PERSONA-TOOL-P1-B-20261201"},
+        {"id": "probe:trade-journey-parked-expired", "kind": "probe", "status": "passed", "owner": "TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127"},
+        {"id": "probe:trade-journey-quantity-adjustment", "kind": "probe", "status": "passed", "owner": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128"},
+        {"id": "probe:trade-journey-readable", "kind": "probe", "status": "passed", "owner": "BFF-TRADE-JOURNEY-READABLE-20261120"},
+        {"id": "probe:trading-pulse-operator", "kind": "probe", "status": "passed", "owner": "BFF-TRADING-PULSE-OPERATOR-FACTS-20261122"},
+        {"id": "check:management-crawl", "kind": "check", "status": "passed", "owner": "ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126"}
+      ]
+    },
+    "48149274124": {
+      "acceptance": "failed",
+      "deployment": {"backendSha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8", "frontendSha": "0568a17c4b2a23deef8da1df801a819bca151c0f"},
+      "checks": [
+        {"id": "check:deployed-pair-identity", "kind": "check", "status": "passed", "owner": "DEV-DEPLOY-ACCEPTANCE-STAGE-20261117"},
+        {"id": "probe:agora-viz-v22-hosted-acceptance", "kind": "probe", "status": "skipped", "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207"},
+        {"id": "probe:case-file-research-demand-evidence", "kind": "probe", "status": "skipped", "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208"},
+        {"id": "probe:case-file-research-evidence", "kind": "probe", "status": "failed", "owner": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207"},
+        {"id": "probe:cockpit-roster-under-concurrent-reads", "kind": "probe", "status": "passed", "owner": "ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207"},
+        {"id": "probe:daily-bars-volume", "kind": "probe", "status": "passed", "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125"},
+        {"id": "probe:discovery-pipeline", "kind": "probe", "status": "failed", "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125"},
+        {"id": "probe:meeting-action-followthrough", "kind": "probe", "status": "skipped", "owner": "MEETING-ACTION-TWO-MEETING-PROOF-20261123"},
+        {"id": "probe:meeting-review-disposition", "kind": "probe", "status": "passed", "owner": "MEETING-REVIEW-DISPOSITION-20261121"},
+        {"id": "probe:mgmt-evolution-pages-readable", "kind": "probe", "status": "passed", "owner": "BFF-EVO-JOURNAL-POOL-VERSIONS-20261125"},
+        {"id": "probe:mgmt-registry-pages-readable", "kind": "probe", "status": "passed", "owner": "REGISTRY-PAGES-ACCEPTANCE-PROBE-20261125"},
+        {"id": "probe:mgmt-strategy-meeting-research-readable", "kind": "probe", "status": "passed", "owner": "BFF-STRATEGY-SYNTHETIC-STUBS-20261120"},
+        {"id": "probe:paper-corporate-action-quantity", "kind": "probe", "status": "skipped", "owner": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202"},
+        {"id": "probe:paper-ledger-carry-across-bindings", "kind": "probe", "status": "passed", "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202"},
+        {"id": "probe:paper-parked-decision-superseded", "kind": "probe", "status": "passed", "owner": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130"},
+        {"id": "probe:paper-parked-operator-pause", "kind": "probe", "status": "passed", "owner": "PAPER-PAUSED-PARKED-RETENTION-20261203"},
+        {"id": "probe:paper-pool-drawdown-ladder", "kind": "probe", "status": "passed", "owner": "PAPER-POOL-DRAWDOWN-LADDER-20261205"},
+        {"id": "probe:paper-producer-functional", "kind": "probe", "status": "passed", "owner": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201"},
+        {"id": "probe:paper-risk-journey", "kind": "probe", "status": "skipped", "owner": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121"},
+        {"id": "probe:paper-risk-policy-binding", "kind": "probe", "status": "passed", "owner": "PAPER-RISK-POLICY-PROVENANCE-20261121"},
+        {"id": "probe:persona-member-book-admission", "kind": "probe", "status": "passed", "owner": "POOL-MEMBER-JOINED-AT-CARRY-20261126"},
+        {"id": "probe:persona-member-book-official-open", "kind": "probe", "status": "skipped", "owner": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201"},
+        {"id": "probe:persona-pool-member-rules", "kind": "probe", "status": "passed", "owner": "BFF-PERSONA-STRATEGY-VISIBILITY-20261119"},
+        {"id": "probe:persona-research-authority-readback", "kind": "probe", "status": "passed", "owner": "PERSONA-TOOL-P2-C-20261201"},
+        {"id": "probe:persona-risk-profile-change", "kind": "probe", "status": "skipped", "owner": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123"},
+        {"id": "probe:persona-tool-capability-request-readback", "kind": "probe", "status": "passed", "owner": "PERSONA-TOOL-P1-A-20261201"},
+        {"id": "probe:persona-tool-gap-intake-readback", "kind": "probe", "status": "failed", "owner": "PERSONA-TOOL-DEV-A-20261202"},
+        {"id": "probe:persona-tool-mcp-registration-readback", "kind": "probe", "status": "skipped", "owner": "PERSONA-TOOL-DEV-B-20261202"},
+        {"id": "probe:persona-tool-profile-revision-readback", "kind": "probe", "status": "skipped", "owner": "PERSONA-TOOL-P1-B-20261201"},
+        {"id": "probe:trade-journey-parked-expired", "kind": "probe", "status": "passed", "owner": "TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127"},
+        {"id": "probe:trade-journey-quantity-adjustment", "kind": "probe", "status": "passed", "owner": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128"},
+        {"id": "probe:trade-journey-readable", "kind": "probe", "status": "passed", "owner": "BFF-TRADE-JOURNEY-READABLE-20261120"},
+        {"id": "probe:trading-pulse-operator", "kind": "probe", "status": "passed", "owner": "BFF-TRADING-PULSE-OPERATOR-FACTS-20261122"},
+        {"id": "check:management-crawl", "kind": "check", "status": "passed", "owner": "ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126"}
+      ]
+    }
+  }
+}

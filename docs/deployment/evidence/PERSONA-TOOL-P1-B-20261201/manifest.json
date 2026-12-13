@@ -1,0 +1,296 @@
+{
+  "task_id": "PERSONA-TOOL-P1-B-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Antigravity2",
+  "review_independence_note": "Capacity exception for RES-P1B-001 recorded by Human/Ops on 2026-12-07T04:39:18Z per AGENTS.md Review Independence: claude1/claude2 (quota_terminal until 2026-12-07T12:00:00Z) and codex1/lupinchen (quota_terminal until 2026-12-11T14:12:00Z) currently lack capacity, so assigned reviewer remains Antigravity2.",
+  "base_branch": "dev",
+  "base_dev_sha": "4263cd2e1701f6460053ac146b94f8158a33fb0c",
+  "source_head": "da95f0e13e6d5c8a98c8404af9ab53d90e80073d",
+  "manifest_note": "source_head records the verified code+test+probe+storage-manifest commit immediately preceding this evidence-manifest commit; PR handoff freezes the exact PR head containing this manifest.",
+  "design_prs": [8196, 8268],
+  "prerequisite_tasks": ["PERSONA-TOOL-P1-A-20261201"],
+  "requirements": ["REQ-004", "REQ-011", "REQ-013", "REQ-014", "G01", "G02", "V05", "P1-01", "SEC-01", "SEC-02", "CLEAN-01"],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "changed_files_and_symbols": {
+    "services/governance/models.py": [
+      "DecideRequest.grant_scope (optional locked grant_scope wire field for tool_capability_request decisions, Field(default=None, exclude=True) so OpenAPI/validation keep it while model_dump() stays compatible with ApprovalDecision.decide())"
+    ],
+    "services/governance/approval_targets.py": [
+      "TOOL_CAPABILITY_DECISION_KINDS (tool_use_grant, engineering_approval, worker_activation, data_entitlement)",
+      "is_forbidden_grant_tool (rejects shell/exec/secret/admin/order/trade/capital/runtime_binding/live_execute)",
+      "grant_scope_of",
+      "grant_scope_errors (enforces decision_kind separation, exact tenant/persona/request/version/digest binding, no scope/read_write widening, non-unknown tool_version/schema_digest/server_id)",
+      "evidence_errors (re-validates locked metadata.grant_scope on canonical ApprovalEvidence readback)"
+    ],
+    "services/governance/main.py": [
+      "_approval_command (requires future expires_at on tool_capability_request approvals, validates and persists locked metadata.grant_scope, rejects grant_scope on non-tool_capability_request targets)"
+    ],
+    "services/governance/test_lesson_rule_targets.py": [
+      "test_tool_capability_grant_scope_separation_and_forbidden_surface"
+    ],
+    "services/control-plane/persona/persona_policy_resolver.py": [
+      "ToolProfile (extended with revision, base_revision, approved_delta, governance_decision_id, tenant_id, persona_id, state, tool_pins)",
+      "PersonaPolicyResolver.resolve (fails closed when ToolProfile.state != 'effective'; emits revision & decision source_refs)",
+      "_extract_effective_profile_grants (admits ONLY effective synced grants; enforces revoked_decisions, grant expiry, forbidden-tool guard, and kill switch)",
+      "_evaluate_single_snapshot_action_capability (separates approved/applied vs effective, enforces revocation/expiry/kill-switch over historical snapshots while preserving Harness guardrails and old-session isolation)",
+      "evaluate_participant_action_capability (propagates revoked_tools, revoked_decisions, active_profile_revision, pending_profile_revision, profile_activation_state, kill_switch_active across bound ∩ current intersection)"
+    ],
+    "integrations/openclaw/persona_agent_sync.py": [
+      "is_forbidden_persona_tool",
+      "persona_tool_profile_config_digest",
+      "assert_persona_agent_tool_profile (supports extra_allowed_tools for Governance-granted safe read-only tools while keeping forbidden markers, required denies, and exec deny immutable)",
+      "build_governed_persona_tool_profile",
+      "readback_agent_tool_profile (reads Gateway agents.list under agent_registry_lock)",
+      "sync_and_verify_persona_tool_profile (atomic sync + readback verification of profile_revision, config_digest, tenant_id, and pantheon_tool_grants under agent_registry_lock)"
+    ],
+    "integrations/openclaw/test_persona_agent_sync.py": [
+      "test_p1b_governed_tool_profile_sync_and_verified_readback"
+    ],
+    "services/persona/tool_profile_revisions.py": [
+      "PROFILE_STATE_KEY, MAX_PROFILE_REVISIONS_PER_PERSONA=50, MAX_REVOKED_DECISIONS_PER_PERSONA=200, MAX_APPLIED_DECISIONS_PER_PERSONA=200",
+      "apply_grants_enabled, grant_kill_switch_active",
+      "PersistentToolProfileRevisionOwner (get_profile_state, verify_decision_for_request, apply_approved_decision CAS deriving extra_tools solely from merged_grants.keys(), sync_and_activate_revision rejecting non-applied/non-monotonic revisions pre-sync & in _activate_guard with pre+post Governance check, reconcile_revocation, rollback_to_safe_revision with non-resurrection, set_grant_controls, live_verify_active_grants failing closed on dynamic grants when Governance reader is unconfigured)",
+      "build_tool_profile_revision_owner",
+      "register_tool_profile_revision_routes (GET /tool-profile, POST /tool-profile/apply, /sync, /reconcile-revocation, /rollback, /controls)"
+    ],
+    "services/persona/tool_capability_requests.py": [
+      "PersistentToolCapabilityRequestOwner.record_apply_transition (CAS lifecycle updates across applied, effective, apply_failed, revoked)"
+    ],
+    "services/persona/write_owner.py": [
+      "PersistentPersonaOwner.create & _patched_record (protects metadata.tool_profile_state from direct persona create/patch)",
+      "create_app (wires active_tool_profile_owner, mounts tool-profile routes on persona-svc and services/control-plane/persona/main.py, calls live_verify_active_grants inside GET /api/personas/{persona_id}/action-capability)"
+    ],
+    "services/persona/harness.py": [
+      "_HARNESS_PERMISSION_KEYS (+tool_profile_state defense-in-depth)"
+    ],
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": [
+      "_Store (SQLite runs columns parent_persona_id/parent_run_ref/parent_snapshot_id/child_run_id + is_child_revoked)",
+      "PersonaToolBroker.invalidate_registry_cache & resolve_agent (validates pantheon_tool_grants and profile_revision)",
+      "PersonaToolBroker._verify_daily_cycle_owner_payload (enforces revoked_tools and kill_switch_active)",
+      "PersonaToolBroker._verify_live_run_tool_authority (enforces live revocation on research_child via child revoke marker + parent live owner readback, plus daily_cycle kill switch)",
+      "PersonaToolBroker.handle & _capability_snapshot (returns profile_revision on /authorize, verifies tool_version_mismatch pin, surfaces revoked_tools in unknown_or_degraded)"
+    ],
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
+      "test_p1b_broker_child_session_revocation_kill_switch_and_version_pin"
+    ],
+    "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts": [
+      "SINGLE_TOOL_DENIAL_REASONS (+tool_version_mismatch)",
+      "before_tool_call (routes all non-Pantheon tools on llm_input-observed Persona sessions with cold cache as well as dynamically granted tools in known.tools through /authorize so first calls, cache clears, and post-restart revocations always enforce live authority)"
+    ],
+    "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts": [
+      "P1-B: dynamically granted tool re-verifies live authority on warm cache and blocks immediately on revoke",
+      "P1-B security: cold-cache and post-restart observed Persona sessions route non-Pantheon tools through /authorize"
+    ],
+    "services/persona/test_tool_profile_revisions.py": [
+      "6 service-bound HTTP E2E tests (using internal services.runtime_auth_inbound.encode_jwt_hs256, zero external PyJWT dependency) driving real Persona FastAPI + real Governance FastAPI + real sync_and_verify_persona_tool_profile + real SQLite PersonaToolBroker, including regressions for expired-tool stripping, superseded sync rejection, and unconfigured Governance reader fail-closed enforcement"
+    ],
+    "services/persona/probe_tool_profile_revision_readback.py": [
+      "Executable read-only acceptance probe verifying request -> Governance decision -> Persona profile revision -> action-capability readback (exits 77 skipped when hosted probe env vars are absent)"
+    ],
+    "docs/operations/storage-manifest.json": [
+      "Registered changed persistent writers per AGENTS.md Runtime Budget: updated schema_table persona.personas (metadata.tool_profile_state caps 50/200/200, _prune_bounded_state cleanup, bound_proof), table runs & sqlite_connect persona_tool_broker.py (4 research_child lineage TEXT columns under MAX_RUNS=500 & 3600s TTL), schema_table governance.approval_decisions (in-place metadata.grant_scope), schema_table persona.tool_capability_requests (in-place apply transitions), and added two structured runtime_budgets entries."
+    ]
+  },
+  "existing_implementation_inventory_and_reuse_matrix": {
+    "baseline_sha": "29e9a8fef9656a6be5fd814f041ca6f7383f86f2",
+    "search_scope": [
+      "services/governance/",
+      "services/persona/",
+      "services/control-plane/persona/",
+      "integrations/openclaw/",
+      "services/openclaw-gateway-adapter/"
+    ],
+    "matrix": [
+      {
+        "surface": "services/governance/main.py + approval_targets.py + approval_authority.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "governance-svc",
+        "notes": "Reused existing propose/review/decide/revoke endpoints and ApprovalEvidence.require_valid; added locked grant_scope validation and decision_kind separation."
+      },
+      {
+        "surface": "services/persona/write_owner.py::PersistentPersonaOwner + PersistentCapabilitySnapshotOwner",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "persona-svc",
+        "notes": "Stored bounded versioned tool_profile_state inside existing persona.personas metadata via atomic try_metadata_cas and issued immutable snapshots via PersistentCapabilitySnapshotOwner; zero parallel capability database created."
+      },
+      {
+        "surface": "services/control-plane/persona/persona_policy_resolver.py::ToolProfile + evaluate_participant_action_capability",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaPolicyResolver",
+        "notes": "Added versioned fields (revision, base_revision, approved_delta, governance_decision_id, state, tool_pins) to ToolProfile and live effective/revoked/kill-switch evaluation."
+      },
+      {
+        "surface": "integrations/openclaw/persona_agent_sync.py::sync_persona_agents + agent_registry_lock",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "persona_agent_sync",
+        "notes": "Reused shared flock agent_registry_lock and _sync_persona_agents_locked; added atomic readback verification via sync_and_verify_persona_tool_profile."
+      },
+      {
+        "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py + integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaToolBroker + pantheon-persona-tools plugin",
+        "notes": "Closed warm-cache bypass for dynamically granted tools in plugin and added live parent/child revocation + kill switch + tool_version pin enforcement in broker."
+      }
+    ]
+  },
+  "legacy_removal_report": {
+    "deleted_or_replaced_legacy_paths": [
+      "Replaced warm-cache allow shortcut in integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts (before_tool_call) that previously permitted non-builtin tools in known.tools without re-verifying live broker/owner revocation.",
+      "Replaced static-only ToolProfile resolution in services/control-plane/persona/persona_policy_resolver.py that previously had no revision/state/revocation awareness and intersected daily_cycle tools solely against static PERSONA_AGENT_TOOL_PROFILE.",
+      "Closed child-session live-authority gap in services/openclaw-gateway-adapter/persona_tool_broker.py::_verify_live_run_tool_authority where research_child runs previously skipped live parent/revocation checks."
+    ],
+    "retained_consumers_with_retirement_conditions": [
+      {
+        "surface": "services/control-plane/persona/main.py::_DEFAULT_POLICY_RESOLVER (static in-memory ToolProfile('persona-default'))",
+        "named_consumers": [
+          "services/control-plane/persona/main.py legacy in-memory /api/sessions and /invoke routes (outside this task's artifact contract)"
+        ],
+        "owner": "Persona control-plane owner",
+        "retirement_condition": "Retire after legacy in-memory session-smoke endpoints are migrated to persistent Persona owner records (tracked as RES-P1B-004); production trading persona capability authority already routes exclusively through PERSONA_OWNER_API (write_owner.py)."
+      }
+    ],
+    "duplicate_writer_audit": "Full grep across services/ and integrations/ confirmed zero duplicate tool-profile revision writers; metadata.tool_profile_state is blocked on POST/PATCH /api/personas and HarnessPatch so PersistentToolProfileRevisionOwner is the sole writer."
+  },
+  "verification": {
+    "service_integration_and_e2e_tests": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_profile_revisions.py services/control-plane/bff/tests/test_persona_governance_caller_contract.py services/governance/test_lesson_rule_targets.py services/control-plane/bff/test_bff_approvals_decide_contract.py",
+        "result": "176 passed, 0 failed (exit 0; includes all 6 tests in test_tool_profile_revisions.py and test_persona_governance_caller_contract.py)",
+        "proves": "Real Persona FastAPI + real Governance FastAPI + real sync_and_verify_persona_tool_profile (under agent_registry_lock) + real SQLite PersonaToolBroker: request -> Governance approve -> apply CAS -> Gateway sync/readback -> new session first real allowed call on matching revision/version -> old session non-widening -> read-only probe pass -> Governance revoke immediately denying old, registered child, and new sessions across cache clear & broker restart; invalid/expired/revoked/superseded/conditional/wrong-scope/cross-persona/cross-tenant/consultation/engineering-approval rejections; two-thread CAS race (201+409, zero lost updates); Gateway outage retry & revoke-during-sync rollback; rollback/freeze/non-resurrection of revoked grants; Harness guardrails enforcement; expired-tool strip on next apply; superseded revision sync rejection without Gateway write or downgrade; unconfigured Governance reader fail-closed on dynamic grants; Governance DecideRequest wire/caller-contract compatibility; control-plane persona main.py route mount; probe exit-77 skip contract."
+      }
+    ],
+    "unit_and_contract_regression_suites": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_capability_requests.py services/persona/test_harness.py services/control-plane/persona/test_persona_policy_resolver.py integrations/openclaw/test_persona_agent_sync.py services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+        "result": "193 passed, 4 skipped, 0 failed (exit 0)"
+      },
+      {
+        "command": "PYTHONPATH=\"$PWD/services/control-plane/governance\" .venv-pantheon/bin/python3 -m pytest -q services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey'",
+        "result": "92 passed, 4 deselected (PG-DSN-only tests verified green in CI Service suites (postgres)), 0 failed (exit 0)"
+      },
+      {
+        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm test",
+        "result": "34 passed, 0 failed (tsc build + node --test, exit 0; includes cold-cache & post-restart non-Pantheon /authorize security test)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; test_check_storage_manifest 11 passed; ci_stage0 validate passed)"
+      },
+      {
+        "command": "env -i PATH=\"/usr/bin:/bin\" .venv-pantheon/bin/python3 services/persona/probe_tool_profile_revision_readback.py",
+        "result": "exited 77 (skipped with missing_env names)"
+      }
+    ]
+  },
+  "negative_samples": [
+    "Proposer deciding its own Governance proposal -> 400/403 (decider must not be the proposer).",
+    "Governance approval missing expires_at, expired, or carrying forbidden tools (exec/shell/order/capital/runtime_binding/secret/admin) or widening read_only/data_classes -> 400 rejected in Governance.",
+    "Applying proposed/under_review (409 approval_not_decided), rejected (422 approval_rejected), approved_with_conditions (422 approval_conditions_unsatisfied), expired (409 approval_expired), revoked (409 approval_revoked), or superseded (409 approval_superseded) decisions -> rejected before any profile write.",
+    "Applying engineering_approval, worker_activation, or data_entitlement decisions to a Persona profile -> 422 decision_not_tool_use_grant.",
+    "Reusing a valid decision across personas or tenants -> 404; consultation/panel persona -> 403 consultation_or_non_trading_persona_forbidden.",
+    "Direct PATCH /api/personas/{id} with metadata.tool_profile_state or HarnessPatch attempting guardrails/tool_profile_state mutation -> 422 refused.",
+    "Stale or concurrent expected_base_revision -> 409 base_revision_conflict (request marked apply_failed; zero silent widening or lost updates).",
+    "Gateway outage during sync -> 503 gateway_sync_unavailable (revision remains applied, not effective); revoke-during-sync race -> 409 approval_revoked_during_sync with immediate Gateway rollback to safe revision.",
+    "Revoked grant calls from old session, registered research_child session, and new session (including after warm plugin cache, cache clear, and broker SQLite restart) -> 403 capability_access_revoked.",
+    "Tool version drift between owner pin and Gateway catalog -> degraded tool_version_mismatch."
+  ],
+  "rollback_and_readback": {
+    "mechanisms": [
+      "POST /api/personas/{persona_id}/tool-profile/rollback restores a safe target revision with monotonic revision number, sets frozen_new_grants=true, records durable tombstones in revoked_decisions, issues a safe CapabilitySnapshot, and re-syncs Gateway; revoked grants can NEVER be resurrected even when rolling back to an earlier revision that once held them.",
+      "Set PANTHEON_TOOL_PROFILE_GRANT_APPLY_ENABLED=false on persona-svc to freeze all new grant applications (HTTP 503 tool_profile_grants_frozen) while preserving reads and revocations.",
+      "Set PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH=true (or POST /api/personas/{persona_id}/tool-profile/controls with kill_switch_active=true) to immediately strip all dynamically granted tools across every session while keeping baseline tools and audit records intact."
+    ],
+    "verified_by": [
+      "services/persona/test_tool_profile_revisions.py::test_p1b_rollback_freeze_non_resurrection_harness_enforcement_and_probe_skip",
+      "services/persona/test_tool_profile_revisions.py::test_p1b_control_plane_mount_concurrent_threads_env_freeze_controls_and_bounded_pruning"
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "storage_manifest_registered": true,
+    "storage_manifest_path": "docs/operations/storage-manifest.json",
+    "new_recurring_jobs": 0,
+    "new_storage_tables": 0,
+    "changed_existing_writers": [
+      {
+        "surface": "persona.personas (metadata.tool_profile_state via PersistentPersonaOwner.try_metadata_cas)",
+        "storage_manifest_entries": [
+          "entries[kind=schema_table,name=persona.personas]",
+          "runtime_budgets[name=Persona versioned tool_profile_state (key metadata.tool_profile_state inside persona.personas)]"
+        ],
+        "cadence": "event-driven on Governance tool_use_grant apply, sync, revoke, rollback, or operator freeze/kill-switch control change (0 recurring jobs; <= 1-2/persona/week typical)",
+        "hosted_scale_estimate": "3 enrolled dev personas -> <= 1-2 revisions/week (~2-4 KB/revision; <= 50 KB/persona steady-state typical, <= ~250 KB/persona absolute worst-case ceiling; ~1-2 KB/day across all 3 personas prior to cap and 0 B/day net steady-state)",
+        "cap": "MAX_PROFILE_REVISIONS_PER_PERSONA=50, MAX_REVOKED_DECISIONS_PER_PERSONA=200, MAX_APPLIED_DECISIONS_PER_PERSONA=200",
+        "cleanup": "_prune_bounded_state synchronously prunes oldest superseded/revoked/rolled_back revisions above 50 on write while preserving baseline r1, active_revision, and pending_revision; revoked/applied decision maps capped at 200."
+      },
+      {
+        "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py (SQLite runs table: 4 TEXT columns parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id)",
+        "storage_manifest_entries": [
+          "entries[kind=table,name=runs]",
+          "entries[kind=sqlite_connect,name=services/openclaw-gateway-adapter/persona_tool_broker.py]",
+          "runtime_budgets[name=PersonaToolBroker research_child lineage columns (parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id inside SQLite runs table)]"
+        ],
+        "cadence": "event-driven on research_child run registration (0 recurring jobs)",
+        "hosted_scale_estimate": "adds <= ~120 bytes per research_child run row (<= ~2 KB/day at hosted scale before 3600s TTL pruning); already governed by existing MAX_RUNS=500, MAX_CALLS=10000 and run TTL pruning in _Store._prune_locked",
+        "cap": "MAX_RUNS=500, MAX_CALLS=10000, MAX_AUTHORIZATIONS=2000, run_ttl_seconds=3600s (registered in docs/operations/storage-manifest.json)",
+        "cleanup": "Existing _Store._prune_locked deletes expired runs/calls and evicts oldest runs over cap."
+      },
+      {
+        "surface": "governance.approval_decisions (in-place metadata.grant_scope on tool_capability_request approval) and persona.tool_capability_requests (in-place record_apply_transition status updates)",
+        "storage_manifest_entries": [
+          "entries[kind=schema_table,name=governance.approval_decisions]",
+          "entries[kind=schema_table,name=persona.tool_capability_requests]"
+        ],
+        "cadence": "event-driven on Governance approval decide and Persona apply/sync/revoke transitions (0 recurring jobs; 0 new rows)",
+        "hosted_scale_estimate": "~400-800 B in-place metadata.grant_scope per approved request (<= ~1 KB/day across 3 personas); request transitions stay within existing MAX_REQUEST_BYTES=16384",
+        "cap": "In-place updates on existing rows; request table capped at MAX_REQUESTS_PER_PERSONA=200, MAX_TOTAL_REQUESTS=2000, MAX_REQUEST_BYTES=16384; governance whole-table historical retention remains tracked under RC3 WP3.1",
+        "cleanup": "In-place keyed updates; request terminal retention 90 days via _prune_terminal_if_needed; governance whole-table retention remains RC3 WP3.1."
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P1B-001",
+      "category": "review_independence",
+      "severity": "governance_policy",
+      "status": "capacity_exception_recorded",
+      "summary": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family. Capacity exception recorded on the canonical task by Human/Ops at 2026-12-07T04:39:18Z per AGENTS.md Review Independence: claude1/claude2 (quota_terminal until 2026-12-07T12:00:00Z) and codex1/lupinchen (quota_terminal until 2026-12-11T14:12:00Z) currently lack capacity, so reviewer remains Antigravity2.",
+      "recommended_owner": "Human/Ops"
+    },
+    {
+      "id": "RES-P1B-002",
+      "category": "hosted_deployment_and_acceptance",
+      "severity": "delivery_state",
+      "status": "open_post_merge",
+      "summary": "This PR delivers source code, service-bound HTTP E2E tests, storage-manifest registrations, and executable read-only probe services/persona/probe_tool_profile_revision_readback.py. Live hosted dev deployment (persona-svc, governance-svc, openclaw-gateway-adapter, openclaw-gateway plugin) and hosted readback acceptance with release SHA/digest and trace IDs follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages complete.",
+      "recommended_owner": "Deployment coordinator / Persona & Governance owners"
+    },
+    {
+      "id": "RES-P1B-003",
+      "category": "governance_postgres_test_env",
+      "severity": "ci_verification",
+      "status": "verified_in_ci_postgres",
+      "summary": "4 PG-DSN-only tests in services/governance/test_approval_targets.py (test_scheduled_paper_candidacy_inbox_decision_journey) were deselected in local non-Postgres execution and verified green in CI Service suites (postgres) on PR #8526; re-verified by CI on the refreshed head.",
+      "recommended_owner": "CI / Governance reviewer"
+    },
+    {
+      "id": "RES-P1B-004",
+      "category": "legacy_cleanup_followup",
+      "severity": "low",
+      "status": "open_followup",
+      "summary": "services/control-plane/persona/main.py::_DEFAULT_POLICY_RESOLVER still provides an in-memory static ToolProfile('persona-default') for legacy session-smoke routes outside this task's artifact contract. Track retirement once those legacy routes migrate to persistent Persona owner records.",
+      "recommended_owner": "Persona control-plane owner"
+    },
+    {
+      "id": "RES-P1B-005",
+      "category": "storage_manifest_registration",
+      "severity": "governance_policy",
+      "status": "resolved",
+      "summary": "Resolved: Human/Ops amended the task artifact contract at 2026-12-07T04:39:10Z to add docs/operations/storage-manifest.json, and commit da95f0e13e6d5c8a98c8404af9ab53d90e80073d registered all changed persistent writers (persona.personas metadata.tool_profile_state, broker runs child-lineage columns, governance.approval_decisions metadata.grant_scope, persona.tool_capability_requests apply transitions, plus runtime_budgets entries) with check_storage_manifest.py and test_check_storage_manifest.py passing.",
+      "recommended_owner": "Antigravity (resolved)"
+    }
+  ]
+}

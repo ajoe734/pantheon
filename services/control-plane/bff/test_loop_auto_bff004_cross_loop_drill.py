@@ -41,6 +41,8 @@ from services.incident.pg_store import build_incident_store
 from services.incidents.consumer import ThresholdTelemetryIncidentConsumer
 from services.postmortems.consumer import ResolvedIncidentPostmortemDraftConsumer
 import importlib
+
+import pytest
 evo_main = importlib.import_module("services.evolution.main")
 
 # ---- Constants ----
@@ -288,6 +290,26 @@ class TestDrill2RuntimeToIncidentToEvolutionProposal:
            → EvolutionDecision proposed (evolution service)
            → proposal links incident_id, postmortem_id, is_active=True
     """
+
+    @pytest.fixture(autouse=True)
+    def _fake_capital_binding_owner(self, monkeypatch):
+        """Proposal admission requires the Capital binding reader; fake only the external owner GET."""
+        monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_URL", "http://capital.test")
+        monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_TOKEN", "synthetic-capital-reader")
+        monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", raising=False)
+
+        def capital_get(method, url, headers, body):
+            assert method == "GET" and body is None
+            assert url == "http://capital.test/api/bindings/pcb-bff004-drill-001"
+            return 200, {
+                "binding_id": "pcb-bff004-drill-001",
+                "tenant_id": headers["X-Tenant-Id"],
+                "capital_pool_id": "pool-bff004-drill-001",
+                "persona_id": "persona-bff004-drill",
+                "status": "active",
+            }
+
+        monkeypatch.setattr(evo_main, "_binding_owner_transport", capital_get)
 
     def test_full_runtime_to_evolution_proposal_chain(self, monkeypatch, tmp_path):
         """

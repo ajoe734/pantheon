@@ -1,0 +1,30 @@
+{
+  "task": "PAPER-RISK-RENEWAL-PASS-LIVENESS-20261210",
+  "status": "implemented_not_merged_not_deployed",
+  "call_inventory": {
+    "provisioning_once": "owner/registry reads via _PersonaOwnerHttpTransport (urlopen timeout PANTHEON_COMMAND_TIMEOUT_SECONDS, default 30 s); provisioning store (ledger) DB calls have no explicit statement timeout -> cannot be bounded in code here; now only able to stall its own pass, not renewal",
+    "paper_enrollment_once": "same owner HTTP transport (30 s) plus ledger store calls; same residual for DB calls",
+    "paper_risk_renewal_once": "ledger list (store, no explicit DB timeout), coordinator owner GET/POST/PATCH via transport (30 s each), lease acquire/release (store). Whole pass bounded by PANTHEON_PAPER_RISK_RENEWAL_PASS_TIMEOUT_SECONDS (default 120 s)"
+  },
+  "isolation": {
+    "mechanism": "renewal removed from _reconcile_persona_provisioning_pass; own asyncio loop _paper_risk_renewal_loop (started from _persona_provisioning_reconciler_loop in service.py, no lifespan edit) runs each pass on a dedicated daemon thread, awaited with asyncio.wait_for; timed-out pass is abandoned and next pass starts on a fresh thread (max 4 stuck threads, then passes are skipped and reported)",
+    "worst_case_delay_seconds": "check interval 15 + pass bound 120 = 135 s per hung pass, plus owner calls <=30 s each; unaffected by provisioning/enrollment raising or hanging",
+    "lease_and_idempotency": "unchanged (coordinator.reconcile_paper_risk_policy_renewal untouched)",
+    "unchanged": "approval validity and the 8 h threshold"
+  },
+  "visibility": {
+    "surface": "GET /bff/healthz and /bff/readyz payload key paper_risk_renewal (informational; not in readiness status computation)",
+    "fields": "last_completed_check_at, stale (>30 min, or none completed 30 min after process start), per-pool last_checked_at/stale, last_error, abandoned_passes"
+  },
+  "runtime_budget": "in-memory process state only; no stored field, table, job or container",
+  "tests": {
+    "new": "services/control-plane/bff/tests/test_paper_risk_renewal_pass_liveness.py (4 pass)",
+    "regression": "test_paper_risk_policy_renewal, test_persona_provisioning_reconcile, test_cockpit_idle_and_routes_cpu: 67 passed"
+  },
+  "residual": [
+    "single-process in-memory visibility: each BFF replica reports its own last check",
+    "Main provisioning pass can still hang on a blocked DB call (no statement timeout); out of scope, no longer affects renewal",
+    "Early renewal when an unexpired approval stops validating and trader paper book renewal path: out of scope",
+    "Acceptance item 9 (two hosted renewal cycles) is for the coordinator; only merged/deployed may be reported until then"
+  ]
+}

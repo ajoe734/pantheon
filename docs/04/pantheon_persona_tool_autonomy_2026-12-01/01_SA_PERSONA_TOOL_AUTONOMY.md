@@ -1,36 +1,66 @@
-# 系統分析｜Persona 如何把策略構想做成可驗證的工作
+# 系統分析｜Persona 自主研究與既有 OSS 能力工具化
 
-版本 1.0 · 2026-12-01 · 產品責任與驗收範圍
+版本 2.0 · 2026-12-02 · 取代 2026-12-01 版本中將 MCP 視為新研究引擎的描述。
 
-## 使用場景
+## 1. 產品目標
 
-澄川發現某類股票的動能在高波動日失效。它先寫下可被推翻的假說、資料時點和驗證條件，再詢問本次工作階段能讀哪些行情、能運行哪些統計或回測工具。行情不足時，它可縮小問題、向其他 Persona 或訓練師求助，或提出具體的工具能力需求。資料足夠時，它能親自計算或委派受限子代理實驗，檢查結果是否能重現，最後決定放棄、追加研究或送審。可重現的反例同樣是研究成果。
+Persona 是策略研究 owner：自行發現交易假說、識別研究缺口、找尋可用工具、選擇並組合既有能力、判讀證據、尋求其他 Persona／人類協助，必要時提出可重用工具開發需求。Persona 不應只輸出文字建議；它應能在授權範圍內實際調用 Pantheon 已整合的 OSS，完成可重現的研究工作。
 
-| 階段 | Persona 可以自行決定 | 對產品可觀察的結果 |
+Pantheon 已有 Qlib、vectorbt、statsmodels、QuantLib、FinRL、RLlib、Ray Tune 等 OSS adapter / worker。開發目標不是重寫這些元件，而是補足「既有能力 → Agent 可發現的契約 → OpenClaw 可調用 → Research owner 可驗收」的接縫。
+
+## 2. 使用者故事
+
+Persona 發現動能策略在高波動 Regime 表現下降：
+1. 形成可否證假說、指定 universe、資料時點、基準與失效條件。
+2. 查詢自身 session 的 capability snapshot，使用 OpenClaw native Tool Search 找到已授權工具。
+3. 發現可用的 Source/Market Store、statsmodels、Qlib、vectorbt 工具；讀 schema、資料限制、版本、成本及 evidence level。
+4. 若工具有權限且 worker 已通過 activation gate，直接呼叫；否則分辨是「缺授權」「worker 尚未啟用」「資料不足」「缺 MCP wrapper」「底層 OSS 沒有能力」。
+5. 只需一次計算時使用既有受限研究計算環境；需要共用能力時提交 ToolCapabilityRequest。若缺資料向 Source owner 求助；方法不確定時向其他 Persona／訓練師請教。
+6. 取得結果後由 Research owner 保存 dataset/code/env/tool version、參數、輸出與重跑證據。Persona 判斷策略假說成立、被反證或需要下一輪。
+7. 若多個研究工作重複需要同一介面，Persona 可提出「新增 MCP wrapper」需求。開發決議核准後，由既有 supervisor/autoworker 開發，獨立 reviewer 驗收，部署後由原 Persona 重跑原案例。
+
+## 3. 缺口類型必須正確分類
+
+| 缺口 | 正確處置 | 不應做的事 |
 |---|---|---|
-| P0 發現 | 選擇研究問題、搜尋能力、看輸入輸出與限制、委派已獲准的唯讀子工作 | 呼叫紀錄能對應目前租戶、工作階段、版本與原始研究問題 |
-| P1 申請 | 描述能力缺口、可替代方法、資料範圍、成本及需要期限，追蹤核准結果 | 核准者、profile revision 及生效時間可查；拒絕理由可供下一輪規劃 |
-| P2 實作 | 選工具、取資料、做原型、指定檢定、解讀結果，必要時發起會診 | 可重跑資料／程式／環境版本、實驗收據、結果及反證；候選種子可追到原始證據 |
-| P3 學習 | 將成本、等待、失敗、重現性、證據品質納入下一輪選擇，提出工具保留或退役建議 | 可對照前後兩次 OODA、經驗引用、治理最終處置與撤權結果 |
+| 已有 OSS / Adapter，Persona 看不到 | 補 Tool Profile、MCP facade / Tool Search binding | 重寫演算法或再建一個研究服務 |
+| 已有 MCP tool，但 Persona 無權使用 | 走 P1 capability grant | 直接改 allowlist 或讓 Agent 自行擴權 |
+| OSS worker 存在但 activation gate deferred | 走該元件既有 activation task / governance | 將 worker 登錄狀態當成可執行 |
+| 有 adapter function，但缺穩定 service/API 契約 | 由 owner 補最小受治理 API，再以 thin MCP wrapper 暴露 | MCP server 直接 import 其他服務內部 Python module，跨越服務邊界 |
+| 缺少 MCP wrapper | 新增薄 wrapper，呼叫既有 owner API | 新建行情、統計、回測引擎 |
+| 既有 adapter 缺功能 | 原地擴充既有 adapter/worker，保留同一 owner | 另建同功能 adapter |
+| 底層 OSS 本身缺功能 | Persona 提供證據與原型；工程端評估既有 OSS 擴充或引入新 OSS | 直接把研究原型當 production tool |
+| 原始資料缺漏／授權不足 | 求助資料 owner 或申請資料權限 | 用程式推測不存在的市場事實 |
 
-## 唯一責任歸屬
+## 4. 權責
 
-| 責任 | 決策或寫入者 | 消費端與約束 |
-|---|---|---|
-| 假說、研究方法、採用研究結果 | 普通 Persona | Harness 提供可驗證的判斷原則。使用者可從 case file 追到資料與選擇理由 |
-| 工作階段內的工具發現、執行與原生子代理生命週期 | 該 runner 的 OpenClaw 整合與原生機制 | Adapter 傳入受控身分、處理 run 關聯。現有 owner 重驗授權與用途 |
-| 核准能力、撤權、profile revision | 既有 Governance 與 Persona 政策 owner 各自負責決議與套用 | Persona 只可提出需求；授權含租戶、用途、資料範圍、有效期 |
-| 觀察、行情與產品資料 | Source Ingestion 與既有資料 owner | 研究取得有時間界線及授權的資料集，原始資料與秘密保留在 owner |
-| 研究、實驗、策略種子與發行 | Research、Seed Review、Registry 與既有發布 owner | 依各自契約持久化。OpenClaw 持有研究工作權限，資金、RuntimeBinding、交易提交保留給現有權責服務 |
-| 會議及經驗 | Consultation、Agora、Memory、Harness | 會中使用獨立意見。既有 MT-1～MT-6 與 Persona 自主 consult_request 皆可發起會診 |
-| OSS 發布與升級 | 元件維護者與既有 CI／發布流程 | 定期比較版本及相容性，授權的工程 PR 才能改 pin；研究模型僅能建議 |
+| 責任 | Owner |
+|---|---|
+| 假說、能力缺口分類、工具選擇、研究結果解讀、求助決策 | Persona |
+| 當次 runner tool discovery、MCP client、subagent lifecycle | OpenClaw |
+| MCP facade 的 protocol transport 與薄映射 | Research Worker Gateway / 指定既有服務 owner |
+| OSS 演算法與資料處理 | 現有 OSS Adapter / Worker owner |
+| 資料授權、point-in-time、tenant scope | Source / Data owner |
+| Tool Profile、request、grant、revoke | Persona policy owner + Governance |
+| 研究證據、正式 Experiment | Research / Experiment owner |
+| 工程派工與程式修改 | 既有 supervisor / autoworker / 獨立 reviewer |
+| 策略核准、paper/live、資金及交易 | 原 Registry / Governance / Capital / Runtime owner |
 
-## 策略生命週期
+## 5. 非目標與硬限制
 
-新構想先形成研究案例與可重現的探索證據。Persona 可自行請另一個 Persona 提出反證，或由既有 trigger 要求正式會診。核准與發布所需的 panel memo、資料 lineage、seed review、Registry gate 與 paper trial 條件繼續由各自 owner 驗證。已核准的不可變 StrategySpec 可供正式 Experiment 重跑；新構想要先經種子審查及 spec 核准。paper pool 是下游治理結果，P2 的研究工具沒有建立部位或下單的權限。
+- 不建立第二套 Dispatcher、Orchestrator、Scheduler、Tool Catalog、Research Engine 或 Backtest Engine。
+- 不讓 MCP wrapper 直接連接 broker、capital、RuntimeBinding、paper/live order。
+- 不讓 Persona 直接安裝 MCP server、修改 OpenClaw config、取得 secret 或改權限。
+- 不把 BFF 的 mcp_servers/mcp_tools 登錄資料當成 OpenClaw 已連線或可呼叫的證據。
+- 不把 Research Worker Gateway 的 worker registry entrypoint 當成 production activation。
+- 不把 `services/persona/oss_runtime.py` 的矩陣／fixture / offline backend 測試視為所有 OSS 已有 hosted 真實呼叫。
+- Consultation agent 保持 deny-all；日常 Persona 的自主研究與 consult_request 不受影響。
 
-訓練師指導、Agora 互動與交易檢討皆可成為假說來源。互動資料先經意圖分類、脫敏、可見範圍檢查與負面記憶比對，再提交可供審查的候選。保留來源授權及版本，使下一個 Persona 僅取得可共享的研究證據。[互動來源規格](../pantheon_data_strategy_source_design_2026-06-09/EPIC_INTERACTION_DERIVED_SEEDS.md)
+## 6. 成功指標
 
-## 設計決策與排除範圍
-
-部署證據優先於上游功能表；目錄可見、已獲授權、當下可執行各有獨立條件。並行與回件交給 OpenClaw，產品側只保留可追溯工作關聯。本案排除建立第二套 dispatcher、orchestrator、scheduler、工具管理服務或 MCP 協定實作。會中 consultation agent 維持 deny-all；會前由原 Persona 作受限解讀的階段另行驗證。工程範圍見 [執行清單](06_EXECUTION_TASKS.md)。
+1. 普通 Persona 能在真實 OpenClaw session 找到已核准的既有 OSS tool，且每次調用有 profile revision、runner、server/tool schema digest 與 owner receipt。
+2. 一個市場資料能力、一個統計／量化能力、一個回測能力，分別透過薄 MCP 介面呼叫既有 Pantheon owner / OSS adapter，沒有複製演算法。
+3. 新假說先形成 exploratory Research artifact；正式 Experiment 僅接受核准 immutable StrategySpec。
+4. 工具缺口能分流到 grant、activation、data request、wrapper development 或底層 OSS gap。
+5. 工具使用經驗進下一輪 OODA；撤權後舊 session/child 無法調用。
+6. 每個實作 PR 都有 Legacy Removal Report，重複程式與失效路徑確實刪除。

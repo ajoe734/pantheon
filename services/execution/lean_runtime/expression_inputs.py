@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
 from services.capital.risk_policy import (
@@ -459,53 +460,39 @@ def _ledger_has_fills(summary: Mapping[str, Any]) -> bool:
     return False
 
 
-def _turnover_notional_from_summary(
-    summary: Mapping[str, Any],
-    policy: RiskPolicy,
-    *,
-    as_of_trading_day: Any = None,
-) -> float | None:
-    """Resolve rolling window turnover notional from virtual book / ledger summary."""
-    from services.execution.lean_runtime.instrument_candidates import _optional_date
+def turnover_window_sessions(policy: RiskPolicy) -> int:
+    """Trading sessions the turnover limit counts; defaults to 1."""
+    raw = _finite(policy.metadata.get("turnover_window_days")) if isinstance(policy.metadata, Mapping) else None
+    return int(raw) if raw is not None and raw >= 1 else 1
 
-    for key in ("turnover_notional", "traded_notional", "rolling_turnover_notional", "window_turnover_notional"):
-        val = _finite(summary.get(key))
-        if val is not None and val >= 0.0:
-            return float(val)
-    raw_fills = (
-        summary.get("fills")
-        if isinstance(summary.get("fills"), list)
-        else (
-            summary.get("virtual_book_fills")
-            if isinstance(summary.get("virtual_book_fills"), list)
-            else (summary.get("recent_fills") if isinstance(summary.get("recent_fills"), list) else None)
-        )
-    )
-    if raw_fills is not None:
-        window_days = 1
-        if isinstance(policy.metadata, Mapping) and policy.metadata.get("turnover_window_days") is not None:
-            w = _finite(policy.metadata.get("turnover_window_days"))
-            if w is not None and w >= 1:
-                window_days = int(w)
-        ref_day = _optional_date(as_of_trading_day or summary.get("as_of_trading_day") or summary.get("trading_day"))
-        total = 0.0
-        for item in raw_fills:
-            if not isinstance(item, Mapping):
-                continue
-            if ref_day is not None:
-                raw_ts = item.get("trade_date") or item.get("filled_at") or item.get("timestamp")
-                fill_day = _optional_date(str(raw_ts)[:10]) if raw_ts else None
-                if fill_day is not None and (ref_day - fill_day).days >= window_days:
-                    continue
-            notional = _finite(item.get("notional") if item.get("notional") is not None else item.get("gross_notional"))
-            if notional is None:
-                qty = abs(_finite(item.get("quantity") if item.get("quantity") is not None else item.get("units")) or 0.0)
-                mult = _finite(item.get("multiplier") if item.get("multiplier") is not None else item.get("unit")) or 1.0
-                px = _finite(item.get("fill_price") if item.get("fill_price") is not None else item.get("price")) or 0.0
-                notional = qty * mult * px
-            total += max(0.0, float(notional))
-        return round(total, 2)
-    return None
+
+def used_turnover_notional(by_session: Any, session: Any, window: int) -> float | None:
+    """Traded notional of ``window`` trading sessions ending with ``session``.
+
+    The one reader of ``turnover_by_session`` for the decision and the order gate. ``None`` when the
+    book is not published (null) or the session is unknown; a session without an entry is zero.
+    """
+    from services.execution.lean_runtime.instrument_candidates import _optional_date, previous_trading_day
+
+    day = _optional_date(session)
+    if not isinstance(by_session, Mapping) or day is None:
+        return None
+    total = 0.0
+    for _ in range(max(int(window), 1)):
+        value = _finite(by_session.get(day.isoformat()))
+        total += max(value, 0.0) if value is not None else 0.0
+        day = previous_trading_day(day)
+    return round(total, 6)
+
+
+def target_fill_session(now: datetime | None = None) -> date:
+    """Session whose open fills a decision made now: today before the open, else the next trading day."""
+    from services.execution.lean_runtime.instrument_candidates import is_trading_day, next_trading_day
+
+    local = (now or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=8)))
+    if is_trading_day(local.date()) and (local.hour, local.minute) < (9, 0):
+        return local.date()
+    return next_trading_day(local.date())
 
 
 def build_expression_inputs(
@@ -515,6 +502,8 @@ def build_expression_inputs(
     summary: Mapping[str, Any],
     normalized_root: Any = None,
     as_of_trading_day: Any = None,
+    fill_session: Any = None,
+    symbols: Any = None,
 ) -> dict[str, Any]:
     """Pure assembly of ``{"persona_book", "risk_budget"}`` from the three truths."""
     from services.execution.lean_runtime.instrument_candidates import (
@@ -586,39 +575,23 @@ def build_expression_inputs(
         if normalized_root is not None
         else (os.getenv("PANTHEON_TAIFEX_SSF_NORMALIZED_ROOT") or "").strip() or None
     )
-    pool_meta = pool.get("metadata") if isinstance(pool.get("metadata"), Mapping) else {}
-
-    # 1. Sector classification & exposures
+    # 1. Sector classification: the official list only, kept for held symbols and the decided symbols.
+    wanted: set[str] | None = None
+    if symbols is not None:
+        wanted = set(book["underlying_gross_by_code"])
+        for raw_u in symbols:
+            try:
+                wanted.add(normalize_underlying_code(str(raw_u)))
+            except Exception:
+                wanted.add(str(raw_u).strip())
     sector_by_underlying: dict[str, str] = {}
     if effective_root is not None and (policy.max_sector_exposure not in (None, {}) or normalized_root is not None):
         disk_sectors = read_industry_classifications(effective_root, as_of_trading_day=as_of_trading_day)
         if isinstance(disk_sectors, Mapping):
-            sector_by_underlying.update({str(k): str(v) for k, v in disk_sectors.items() if v is not None})
-    for source_map in (
-        pool_meta.get("sector_by_underlying"),
-        pool.get("sector_by_underlying"),
-        summary.get("sector_by_underlying"),
-    ):
-        if isinstance(source_map, Mapping):
-            for raw_u, raw_sec in source_map.items():
-                if raw_sec in (None, ""):
-                    continue
-                try:
-                    u_code = normalize_underlying_code(str(raw_u))
-                except Exception:
-                    u_code = str(raw_u).strip()
-                if u_code:
-                    sector_by_underlying[u_code] = str(raw_sec).strip()
-    for row in (summary.get("positions") or []):
-        if isinstance(row, Mapping) and (row.get("sector") or row.get("industry_code")):
-            raw_u = row.get("symbol") or row.get("underlying")
-            if raw_u:
-                try:
-                    u_code = normalize_underlying_code(str(raw_u))
-                except Exception:
-                    u_code = str(raw_u).strip()
-                if u_code and u_code not in sector_by_underlying:
-                    sector_by_underlying[u_code] = str(row.get("sector") or row.get("industry_code")).strip()
+            sector_by_underlying = {
+                str(k): str(v) for k, v in disk_sectors.items()
+                if v is not None and (wanted is None or str(k) in wanted)
+            }
 
     sector_exposures: dict[str, float] = {}
     missing_sector_underlyings: list[str] = []
@@ -634,20 +607,14 @@ def build_expression_inputs(
     # 2. Turnover over policy window
     turnover_limit_val = float(policy.turnover_limit) if policy.turnover_limit is not None else None
     turnover_limit_notional = round(turnover_limit_val * equity, 2) if turnover_limit_val is not None else None
-    explicit_turnover_ratio = _finite(
-        summary.get("turnover") if summary.get("turnover") is not None else summary.get("turnover_ratio")
+    ledger_book = summary.get("ledger_book")
+    refused = isinstance(ledger_book, Mapping) and bool(ledger_book.get("refusal"))
+    facts = ledger_book.get("account_facts") if isinstance(ledger_book, Mapping) and not refused else None
+    base_turnover_notional = used_turnover_notional(
+        facts.get("turnover_by_session") if isinstance(facts, Mapping) else None,
+        fill_session,
+        turnover_window_sessions(policy),
     )
-    summary_turnover_notional = _turnover_notional_from_summary(
-        summary, policy, as_of_trading_day=as_of_trading_day
-    )
-    if explicit_turnover_ratio is not None and explicit_turnover_ratio >= 0.0:
-        base_turnover_notional: float | None = round(explicit_turnover_ratio * equity, 2)
-    elif summary_turnover_notional is not None:
-        base_turnover_notional = summary_turnover_notional
-    elif not _ledger_has_fills(summary):
-        base_turnover_notional = 0.0
-    else:
-        base_turnover_notional = None
 
     if base_turnover_notional is not None:
         turnover_used_notional: float | None = round(base_turnover_notional + book["reserved_gross_notional"], 2)
@@ -660,27 +627,11 @@ def build_expression_inputs(
 
     # 3. Liquidity constraints & ADV
     avg_daily_volume_by_underlying: dict[str, float] = {}
-    for adv_src in (
-        pool_meta.get("avg_daily_volume_by_underlying"),
-        pool.get("avg_daily_volume_by_underlying"),
-        summary.get("avg_daily_volume_by_underlying"),
-    ):
-        if isinstance(adv_src, Mapping):
-            for raw_u, raw_adv in adv_src.items():
-                adv_num = _finite(raw_adv)
-                if adv_num is not None and adv_num > 0.0:
-                    try:
-                        u_code = normalize_underlying_code(str(raw_u))
-                    except Exception:
-                        u_code = str(raw_u).strip()
-                    if u_code:
-                        avg_daily_volume_by_underlying[u_code] = float(adv_num)
     if effective_root is not None and policy.liquidity_constraints:
-        for u_code in sorted(book["underlying_gross_by_code"].keys()):
-            if u_code not in avg_daily_volume_by_underlying:
-                adv_disk = read_avg_daily_volume(effective_root, u_code, as_of_trading_day=as_of_trading_day)
-                if adv_disk is not None and adv_disk > 0.0:
-                    avg_daily_volume_by_underlying[u_code] = float(adv_disk)
+        for u_code in sorted(wanted if wanted is not None else book["underlying_gross_by_code"]):
+            adv_disk = read_avg_daily_volume(effective_root, u_code, as_of_trading_day=as_of_trading_day)
+            if adv_disk is not None and adv_disk > 0.0:
+                avg_daily_volume_by_underlying[u_code] = float(adv_disk)
 
     risk_budget: dict[str, Any] = {
         "equity": round(equity, 2),
@@ -746,7 +697,9 @@ class ExpressionInputsProvider:
         *,
         capital_pool_reader: Callable[[str], Any] | None,
         runtime_summary_reader: Callable[[str], Mapping[str, Any]] | None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
+        self._clock = clock
         self._capital_pool_reader = capital_pool_reader
         self._runtime_summary_reader = runtime_summary_reader
 
@@ -786,7 +739,14 @@ class ExpressionInputsProvider:
             raise ExpressionInputsUnavailable("ledger", "telemetry service is not configured")
         runtime_id = str(binding.get("runtime_id") or "").strip()
         summary = self._runtime_summary_reader(runtime_id)
-        return build_expression_inputs(pool=pool, policy=policy, summary=summary)
+        from services.execution.lean_runtime.instrument_candidates import previous_trading_day
+
+        session = target_fill_session(self._clock() if self._clock else None)
+        return build_expression_inputs(
+            pool=pool, policy=policy, summary=summary,
+            as_of_trading_day=previous_trading_day(session), fill_session=session,
+            symbols=binding.get("decision_symbols"),
+        )
 
 
 def build_production_expression_inputs(

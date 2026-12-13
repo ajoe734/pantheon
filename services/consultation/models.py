@@ -452,6 +452,9 @@ class ConvenePersonaMeetingRequest(BaseModel):
     trace_id: Optional[str] = None
     idempotency_key: Optional[str] = None
     run_immediately: Optional[bool] = None
+    # Explicit named continuation of one original Research ticket (and its submitted version).
+    continue_ticket_id: Optional[str] = None
+    submission_revision: Optional[int] = Field(default=None, ge=1)
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 

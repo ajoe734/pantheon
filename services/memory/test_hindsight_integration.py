@@ -225,6 +225,8 @@ def layered_stack():
     with socket.socket() as sock:
         sock.bind(("0.0.0.0", 0))
         port = sock.getsockname()[1]
+    from scripts.disposable_container import label_args
+
     mp = pytest.MonkeyPatch()
     with GatewayDouble(reply) as double:
         provider = AssistantOpenClawProvider(gateway_url=double.url, token=double.token)
@@ -244,7 +246,7 @@ def layered_stack():
         assert server.started
         try:
             sh("docker", "network", "create", net)
-            sh("docker", "run", "-d", "--name", pg, "--network", net, "-e", "POSTGRES_USER=u",
+            sh("docker", "run", "-d", *label_args("hindsight-it-pg"), "--name", pg, "--network", net, "-e", "POSTGRES_USER=u",
                "-e", "POSTGRES_PASSWORD=p", "-e", "POSTGRES_DB=mem", pg_image)
             for _ in range(60):
                 if sh("docker", "exec", pg, "pg_isready", "-U", "u", "-d", "mem", check=False).returncode == 0:
@@ -267,7 +269,7 @@ def layered_stack():
             for op in ("RETAIN", "CONSOLIDATION", "REFLECT", "MENTAL_MODEL_REFRESH"):
                 env.update({f"HINDSIGHT_API_{op}_LLM_PROVIDER": "openai", f"HINDSIGHT_API_{op}_LLM_MODEL": "memory-index",
                             f"HINDSIGHT_API_{op}_LLM_API_KEY": bridge_token, f"HINDSIGHT_API_{op}_LLM_BASE_URL": base})
-            args = ["docker", "run", "-d", "--name", hsc, "--network", net, "-p", "127.0.0.1::8888",
+            args = ["docker", "run", "-d", *label_args("hindsight-it"), "--name", hsc, "--network", net, "-p", "127.0.0.1::8888",
                     "--add-host", "host.docker.internal:host-gateway"]
             for k, v in env.items():
                 args += ["-e", f"{k}={v}"]
@@ -285,7 +287,7 @@ def layered_stack():
             yield {"url": url, "key": api_key, "double": double, "state": state, "container": hsc}
         finally:
             for c in (hsc, pg):
-                sh("docker", "rm", "-f", c, check=False)
+                sh("docker", "rm", "-f", "-v", c, check=False)
             sh("docker", "network", "rm", net, check=False)
             server.should_exit = True
             thread.join(timeout=5)

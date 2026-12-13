@@ -1,0 +1,28 @@
+{
+  "task_id": "CARD-ADMISSION-DEV-DEPLOY-SWITCH-20261210",
+  "changes": [
+    ".github/workflows/nonprod-deploy.yml: DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED from the GitHub variable (default 'false'), dev deploy step only",
+    "scripts/deploy_nonprod_vm.sh: default false, true|false validation before any service change, PANTHEON_DEV_* remote pass-through, compose env ALPHA_REPLICATION_CARD_ADMISSION_ENABLED",
+    "scripts/fetch_dev_artifact_evidence.py: same pass-through for the artifact restore path",
+    "scripts/test_card_admission_deploy_switch_contract.py: contract test",
+    "docker-compose.yml unchanged (default 0, alpha-replication-worker only)"
+  ],
+  "coordinator_commands": {
+    "turn_on": "gh variable set DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED --repo ajoe734/pantheon --body true",
+    "turn_off": "gh variable set DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED --repo ajoe734/pantheon --body false",
+    "note": "Repository-level variable, like DEV_L2_EXTRACTION_ENABLED (checked 2026-12-10; no dev environment variable of this name overrides it). Takes effect on the next dev deploy."
+  },
+  "runtime_budget": "Unchanged code limits: CARD_ADMISSION_PAGE_SIZE=20, CARD_ADMISSION_MAX_PAGES_PER_TICK=3; no new store",
+  "commands": [
+    {"cmd": "bash -n scripts/deploy_nonprod_vm.sh", "result": "ok"},
+    {"cmd": "python -c yaml.safe_load nonprod-deploy.yml", "result": "ok"},
+    {"cmd": "pytest -q scripts/test_card_admission_deploy_switch_contract.py scripts/test_l2_extraction_deploy_switch_contract.py scripts/test_memory_llm_bridge_deploy_switch_contract.py scripts/test_deploy_nonprod_env_parity.py scripts/test_fetch_dev_artifact_evidence.py scripts/test_persona_cycle_owner_ports_compose_contract.py", "result": "162 passed, 3 failed (all 3 in test_deploy_nonprod_env_parity.py, also failing on base 75f4395b7)"},
+    {"cmd": "pytest -q scripts/test_deploy_nonprod_artifact_restore.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_dev_environment_lease_deploy_contract.py scripts/test_deploy_runtime_state_contract.py scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py scripts/test_capture_dev_artifact_baseline.py", "result": "744 passed, 7 failed (same 7 test names fail on a copy of base 75f4395b7)"}
+  ],
+  "residual_findings": [
+    "10 tests already fail on base 75f4395b7: 3 in test_deploy_nonprod_env_parity.py (DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN unbound variable), 6 in test_deploy_nonprod_artifact_restore.py, 1 test_dev_root_phase_failure_prevents_release_admission_and_switch. Not changed here."
+  ],
+  "hosted_touched": false,
+  "github_variable_set": false,
+  "credentials_included": false
+}

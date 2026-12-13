@@ -1,0 +1,38 @@
+{
+  "scope": "local candidate validation, simulated page boundary, no writes or new hosted event",
+  "head": "a1fde34752f55e829c2615f79b0c9849cb543572",
+  "historical_original": "rt-action-978778a2e816de5292558b64c31fb79e",
+  "cases": {
+    "loaded_original": {
+      "new_work": [],
+      "reviews": 0,
+      "rejected": [
+        {
+          "index": 0,
+          "reason": "source_action_id_is_prior_ticket_use_action_reviews"
+        }
+      ]
+    },
+    "original_on_next_page": {
+      "new_work": [
+        "rt-action-978778a2e816de5292558b64c31fb79e"
+      ],
+      "reviews": 0,
+      "rejected": []
+    },
+    "typed_original_on_next_page": {
+      "new_work": [
+        "meeting_action:rt-action-978778a2e816de5292558b64c31fb79e"
+      ],
+      "reviews": 0,
+      "rejected": []
+    },
+    "independent_source_with_original_on_next_page": {
+      "new_work": [
+        "independent-v14-valuation"
+      ],
+      "reviews": 0,
+      "rejected": []
+    }
+  }
+}

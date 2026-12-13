@@ -1,0 +1,10 @@
+....................................................{"elapsed_s": 0.004, "error": null, "event": "source_ingest_distillation_queue_integrity", "path": "/tmp/pantheon/source-ingest/distillation_job_queue.sqlite3", "state": "ok"}
+.................... [ 67%]
+...................................                                      [100%]
+=============================== warnings summary ===============================
+../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+107 passed, 1 warning in 37.21s

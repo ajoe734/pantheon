@@ -1,0 +1,154 @@
+{
+  "task_id": "PERSONA-OODA-PROMPT-BUDGET-REGRESSION-20261207",
+  "owner": "Antigravity",
+  "reviewer": "Antigravity2",
+  "review_independence_exception": {
+    "same_model_family": true,
+    "owner_family": "Antigravity",
+    "reviewer_family": "Antigravity",
+    "reason": "No other model family has active review capacity: claude1/claude2 are quota_terminal until 2026-12-07T12:00:00Z and codex1/lupinchen are quota_terminal until 2026-12-11T14:12:00Z. Recorded per AGENTS.md Review Independence exception rule."
+  },
+  "register_class": "RC3 (Unbounded data reaches the model)",
+  "attached_to": [
+    "docs/operations/problem-register.md (RC3 Unbounded data reaches the model row)",
+    "Branch CI Gate run 47756776988 on origin/dev f71deaeace20cfe6b48b6b524931582d8bf04fc1",
+    "PR #8523 (PERSONA-TOOL-P1-A-20261201) / PR #8526 (PERSONA-TOOL-P1-B-20261201)"
+  ],
+  "merge_target": "dev",
+  "base_sha": "f71deaeace20cfe6b48b6b524931582d8bf04fc1",
+  "delivery_state": "source_ready_for_independent_review",
+  "independent_review": "Pending assigned reviewer (Antigravity2) exact-head decision in canonical TaskStore; no approval manufactured.",
+  "hosted_acceptance": "Not claimed; source fix and deterministic regression test only. Hosted dev deployment and natural cycle checks follow merge via the release/persona-loop coordinators.",
+  "root_cause": {
+    "ci_run_id": 47756776988,
+    "ci_head_sha": "f71deaeace20cfe6b48b6b524931582d8bf04fc1",
+    "symptom": "Service suites (misc) failed two persona prompt-budget tests on origin/dev f71deaeac: (1) services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page failed with failure_reason='turn_input_budget_exceeded'; (2) services/persona/test_persona_cycle_controller.py::test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history failed with KeyError: 'excerpt_truncated'.",
+    "cause": "Static instruction prose in build_brokered_cycle_prompt (integrations/openclaw/persona_ooda_runtime.py) grew by +2,107 UTF-8 bytes after #8447 (0f4d09dd8: 6,385 B -> P0-C 83c5f5d97: 7,415 B [+1,030 B] -> P1-A bbad94d1e: 8,492 B [+1,077 B]). Because this fixed prose is prepended to every daily-cycle prompt under TURN_INPUT_BYTES_BUDGET=65536: (1) test_return_feedback_budget_at_full_runnable_page's zero-source-excerpt floor reached 66,744 B (+1,208 B over 65,536 B), causing _fit_prompt_within_budget to fail closed with turn_input_budget_exceeded; (2) test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history dropped to only 3,012 B of zero-prior headroom in isolation (93 B per prior excerpt) and exceeded 65,536 B when run in the full module with accumulated module-scoped memory_service entries, triggering _compact_action_snapshot_fields (excerpts_omitted=True, popping excerpt_truncated) and raising KeyError: 'excerpt_truncated'.",
+    "fix": "Compacted build_brokered_cycle_prompt static instruction prose in integrations/openclaw/persona_ooda_runtime.py from 8,492 B to 5,573 B (-2,919 B vs f71deaeac; -812 B vs pre-P0-C 0f4d09dd8) while preserving every P0-B/P0-C capability/tool-search/child-delegation/continuation rule and every P1-A tool_capability_request schema field, gap-type enum, and policy prohibition. TURN_INPUT_BYTES_BUDGET (65,536) and all existing test assertions remain completely unchanged. Added strengthened P1-A prompt assertions and a deterministic 4-return prompt-budget headroom regression test in integrations/openclaw/test_persona_ooda_runtime.py."
+  },
+  "before_after_byte_measurements": {
+    "budget_cap_bytes": 65536,
+    "empty_build_brokered_cycle_prompt_bytes": {
+      "pre_p0c_0f4d09dd8": 6385,
+      "p0b_a9bff8e98": 6385,
+      "p0c_83c5f5d97": 7415,
+      "p1a_head_f71deaeac": 8492,
+      "compacted_after_fix": 5573,
+      "delta_vs_head_bytes": -2919,
+      "delta_vs_pre_p0c_bytes": -812
+    },
+    "test_return_feedback_budget_at_full_runnable_page": {
+      "before_zero_src_bytes": 66744,
+      "before_overage_bytes": 1208,
+      "before_outcome": "FAILED (turn_input_budget_exceeded)",
+      "after_zero_src_bytes": 63825,
+      "after_headroom_bytes": 1711,
+      "after_outcome": "PASSED"
+    },
+    "test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history": {
+      "before_isolated_zero_prior_bytes": 62524,
+      "before_isolated_per_ref_kept_bytes": 93,
+      "before_full_module_outcome": "FAILED (KeyError: 'excerpt_truncated')",
+      "after_isolated_zero_prior_bytes": 59605,
+      "after_isolated_headroom_bytes": 5931,
+      "after_isolated_per_ref_kept_bytes": 183,
+      "after_full_module_outcome": "PASSED"
+    },
+    "deterministic_four_return_headroom_regression_fixture": {
+      "empty_prompt_bytes": 5573,
+      "static_prose_ceiling_bytes": 6000,
+      "zero_prior_bytes": 52858,
+      "zero_prior_headroom_bytes": 12678,
+      "required_min_headroom_bytes": 4096,
+      "fitted_bytes": 65498,
+      "per_ref_excerpt_kept_bytes": 393,
+      "prior_refs_with_nonempty_truncated_excerpts": 32
+    }
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_tables": 0,
+    "new_persistent_writers": 0,
+    "added_storage_bytes_per_day": 0,
+    "notes": "Prompt string compaction and unit tests only; runtime storage, cadence, caps, and cleanup are completely unchanged."
+  },
+  "scoped_artifacts": [
+    {
+      "path": "integrations/openclaw/persona_ooda_runtime.py",
+      "sha256": "fe92eeb777f9324a8d8aa0505a905f54f985e15fcfac4fa2265ae5e255432c70"
+    },
+    {
+      "path": "integrations/openclaw/test_persona_ooda_runtime.py",
+      "sha256": "2f23d7222779c493bef184e90bb29dc07de110b47ac82848ae4c770634e93cb7"
+    },
+    {
+      "path": "docs/operations/problem-register.md",
+      "sha256": "d9a2dbf0d0158a60d8b5302647ceea4e68a5affcbd5e1a89553a44ab1162b7ad"
+    },
+    {
+      "path": "docs/deployment/evidence/PERSONA-OODA-PROMPT-BUDGET-REGRESSION-20261207/evidence.json",
+      "sha256": "self"
+    }
+  ],
+  "reproduction": [
+    {
+      "batch": "baseline-reproduction-on-f71deaeac",
+      "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_meeting_action_execution.py services/persona/test_persona_cycle_controller.py",
+      "exit_status": 1,
+      "result": "2 failed, 317 passed, 1 skipped in 240.82s: reproduced exact CI failures test_return_feedback_budget_at_full_runnable_page (AssertionError: 'turn_input_budget_exceeded' is None) and test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history (KeyError: 'excerpt_truncated')."
+    }
+  ],
+  "validation": [
+    {
+      "batch": "primary-four-suite-verification",
+      "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_meeting_action_execution.py services/persona/test_persona_cycle_controller.py services/persona/test_tool_capability_requests.py",
+      "exit_status": 0,
+      "result": "335 passed, 1 skipped (PG-only), 1 warning in 247.74s."
+    },
+    {
+      "batch": "ooda-runtime-verbose",
+      "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest -vv integrations/openclaw/test_persona_ooda_runtime.py",
+      "exit_status": 0,
+      "result": "47 passed in 6.57s, including strengthened P1-A checks and deterministic 4-return headroom regression test."
+    },
+    {
+      "batch": "meeting-triggers-consultation-followthrough",
+      "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_triggers.py services/consultation/tests/test_persona_meeting_action_loop.py acceptance/test_meeting_action_followthrough.py",
+      "exit_status": 0,
+      "result": "302 passed, 18 skipped (PG-only), 1 warning in 45.65s."
+    },
+    {
+      "batch": "persona-tool-broker",
+      "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+      "exit_status": 0,
+      "result": "56 passed, 4 skipped, 1 warning in 19.36s."
+    },
+    {
+      "batch": "p1b-profile-revisions-and-agent-sync",
+      "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_profile_revisions.py integrations/openclaw/test_persona_agent_sync.py",
+      "exit_status": 0,
+      "result": "42 passed, 1 warning in 6.84s."
+    },
+    {
+      "batch": "harness-and-lesson-rule-proposals",
+      "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest -q services/persona/test_harness.py services/persona/test_lesson_rule_proposals.py",
+      "exit_status": 0,
+      "result": "72 passed, 1 warning in 11.99s."
+    },
+    {
+      "batch": "storage-manifest-ci-stage0-and-syntax",
+      "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && TMPDIR=/tmp .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && TMPDIR=/tmp .venv-pantheon/bin/python3 -m py_compile integrations/openclaw/persona_ooda_runtime.py integrations/openclaw/test_persona_ooda_runtime.py && git diff --check",
+      "exit_status": 0,
+      "result": "storage_manifest passed (entries=390, bounded=40, failures=[]); ci_stage0 passed; py_compile and git diff --check clean."
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "RES-OODA-BUDGET-001",
+      "scope": "outside_task_scope",
+      "source": "Branch CI Gate run 47756776988 (Smoke acceptance job) on origin/dev f71deaeac",
+      "summary": "Unrelated Smoke acceptance failure observed in dev Branch CI Gate run 47756776988: services/source_ingestion/tests/test_scheduled_connector.py::test_run_scheduled_frontier_retry_backoff_and_dlq_replay_are_durable failed (assert 1 == 0). Outside this task's Persona OODA prompt-budget scope; flagged for coordinator triage and register attachment under source-ingestion / CI timing-flake class."
+    }
+  ]
+}

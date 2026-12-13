@@ -1,0 +1,254 @@
+{
+ "task": "TW-GOVERNED-CALENDAR-2027-COVERAGE-20261210",
+ "fetched_at": "2026-12-10T01:00:00Z",
+ "source_url": "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+ "official_response_raw_sha256": "df6e0f8fac14030c1cd2d7fd49ee915f9365d49b9d833c588d121567d49c0281",
+ "official_response_canonical_sha256": "0733a84186e650cd984236aa926546564a60cd949237325cbb2a81cff91001ea",
+ "official_response": [
+  {
+   "Name": "中華民國開國紀念日",
+   "Date": "1160101",
+   "Weekday": "五",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "國曆新年開始交易日",
+   "Date": "1160104",
+   "Weekday": "一",
+   "Description": "國曆新年開始交易。"
+  },
+  {
+   "Name": "農曆春節前最後交易日",
+   "Date": "1160201",
+   "Weekday": "一",
+   "Description": "農曆春節前最後交易。<br>2月2日及2月3日市場無交易，僅辦理結算交割作業。<br>"
+  },
+  {
+   "Name": "市場無交易，僅辦理結算交割作業。",
+   "Date": "1160202",
+   "Weekday": "二",
+   "Description": ""
+  },
+  {
+   "Name": "市場無交易，僅辦理結算交割作業。",
+   "Date": "1160203",
+   "Weekday": "三",
+   "Description": ""
+  },
+  {
+   "Name": "農曆除夕及春節",
+   "Date": "1160204",
+   "Weekday": "四",
+   "Description": "依規定於2月4日至2月10日放假7日。2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+  },
+  {
+   "Name": "農曆除夕及春節",
+   "Date": "1160205",
+   "Weekday": "五",
+   "Description": "依規定於2月4日至2月10日放假7日。2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+  },
+  {
+   "Name": "農曆除夕及春節",
+   "Date": "1160206",
+   "Weekday": "六",
+   "Description": "依規定於2月4日至2月10日放假7日。2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+  },
+  {
+   "Name": "農曆除夕及春節",
+   "Date": "1160207",
+   "Weekday": "日",
+   "Description": "依規定於2月4日至2月10日放假7日。2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+  },
+  {
+   "Name": "農曆除夕及春節",
+   "Date": "1160208",
+   "Weekday": "一",
+   "Description": "依規定於2月4日至2月10日放假7日。2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+  },
+  {
+   "Name": "農曆除夕及春節",
+   "Date": "1160209",
+   "Weekday": "二",
+   "Description": "依規定於2月4日至2月10日放假7日。2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+  },
+  {
+   "Name": "農曆除夕及春節",
+   "Date": "1160210",
+   "Weekday": "三",
+   "Description": "依規定於2月4日至2月10日放假7日。2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+  },
+  {
+   "Name": "農曆春節後開始交易日",
+   "Date": "1160211",
+   "Weekday": "四",
+   "Description": "農曆春節後開始交易。"
+  },
+  {
+   "Name": "和平紀念日",
+   "Date": "1160228",
+   "Weekday": "日",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "和平紀念日",
+   "Date": "1160301",
+   "Weekday": "一",
+   "Description": "和平紀念日為2月28日適逢星期日，於3月1日（星期一）補假1日。"
+  },
+  {
+   "Name": "兒童節及民族掃墓節",
+   "Date": "1160404",
+   "Weekday": "日",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "兒童節及民族掃墓節",
+   "Date": "1160405",
+   "Weekday": "一",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "兒童節及民族掃墓節",
+   "Date": "1160406",
+   "Weekday": "二",
+   "Description": "兒童節為4月4日適逢星期日，於4月6日（星期二）補假1日。"
+  },
+  {
+   "Name": "勞動節",
+   "Date": "1160430",
+   "Weekday": "五",
+   "Description": "勞動節為5月1日適逢星期六，於4月30日（星期五）補假1日。"
+  },
+  {
+   "Name": "勞動節",
+   "Date": "1160501",
+   "Weekday": "六",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "端午節",
+   "Date": "1160609",
+   "Weekday": "三",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "中秋節",
+   "Date": "1160915",
+   "Weekday": "三",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "孔子誕辰紀念日/ 教師節",
+   "Date": "1160928",
+   "Weekday": "二",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "國慶日",
+   "Date": "1161010",
+   "Weekday": "日",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "國慶日",
+   "Date": "1161011",
+   "Weekday": "一",
+   "Description": "國慶日為10月10日適逢星期日，於10月11日（星期一）補假1日。"
+  },
+  {
+   "Name": "臺灣光復暨金門古寧頭大捷紀念日",
+   "Date": "1161025",
+   "Weekday": "一",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "行憲紀念日",
+   "Date": "1161224",
+   "Weekday": "五",
+   "Description": "行憲紀念日為12月25日適逢星期六，於12月24日（星期五）補假1日。"
+  },
+  {
+   "Name": "行憲紀念日",
+   "Date": "1161225",
+   "Weekday": "六",
+   "Description": "依規定放假1日。"
+  },
+  {
+   "Name": "117年中華民國開國紀念日",
+   "Date": "1161231",
+   "Weekday": "五",
+   "Description": "中華民國開國紀念日為117年1月1日適逢星期六，於116年12月31日（星期五）補假1日。"
+  }
+ ],
+ "derived": {
+  "weekdays": 261,
+  "closures": 19,
+  "sessions": 242,
+  "closure_dates": [
+   "2027-01-01",
+   "2027-02-02",
+   "2027-02-03",
+   "2027-02-04",
+   "2027-02-05",
+   "2027-02-08",
+   "2027-02-09",
+   "2027-02-10",
+   "2027-03-01",
+   "2027-04-05",
+   "2027-04-06",
+   "2027-04-30",
+   "2027-06-09",
+   "2027-09-15",
+   "2027-09-28",
+   "2027-10-11",
+   "2027-10-25",
+   "2027-12-24",
+   "2027-12-31"
+  ]
+ },
+ "pins": {
+  "twse-2027-schedule-v1": "fb91e9f52b8ae5998e2f39dd254ef93170bcee7cb050cc0a047fe3cec7b8715e",
+  "twse-2026-2027-year-boundary-v1": "1febf0b6732beba8c309ca11b1ed516345bc34a40acf9c30ed47d30aed29bc7b"
+ },
+ "payload_size_bytes": {
+  "per_snapshot_before": 3784,
+  "per_snapshot_after_2027": 4399,
+  "per_snapshot_after_year_boundary": 518,
+  "note": "each snapshot carries exactly one payload; no new job, writer or hosted file"
+ },
+ "year_boundary": {
+  "version": "twse-2026-2027-year-boundary-v1",
+  "trade_dates": [
+   "2026-12-28",
+   "2026-12-31"
+  ],
+  "coverage": [
+   "2026-12-28",
+   "2027-01-08"
+  ],
+  "note": "bounded superseding window; twse-2026-schedule-v1 unchanged and still returned for other 2026 dates; admission rule unchanged"
+ },
+ "tpex_note": "governed_taiwan_calendar_evidence returns None for any non-TWSE venue (before and after). A TPEx symbol carries no governed calendar evidence at the year boundary today and is not relabelled; recorded as residual finding R1.",
+ "validation": {
+  "passed": [
+   "services/execution/test_market_snapshot_admission.py",
+   "services/source_ingestion/tests/test_taiwan_official_connectors.py",
+   "services/source_ingestion/tests/test_chip_publication_schedule.py",
+   "deploy/collector/tests/test_backfill.py",
+   "services/source_ingestion/tests/test_controller_worker.py -k 2027/latest_eligible",
+   "scripts/test_dev_tw_market_refresh.py -k coverage_notice",
+   "scripts/test_tw_official_reconcile_after_collector.py (-k reconcile)",
+   "scripts/test_source_ingest_deploy_diagnostics_contract.py (-k diagnostics, 58 of 60 selected)"
+  ],
+  "preexisting_failures_identical_on_base_commit": [
+   "scripts/test_source_ingest_deploy_diagnostics_contract.py::test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale",
+   "scripts/test_source_ingest_deploy_diagnostics_contract.py::test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session"
+  ],
+  "not_completed": "full scripts/test_dev_tw_market_refresh.py and test_controller_worker.py in one run exceeded the 280s bounded batch (timeout, not counted as passed)"
+ },
+ "residual_findings": [
+  "R1: TPEx symbols have no governed calendar evidence at all (writer returns None for non-TWSE); at the year boundary they rely on whatever the consumer does without evidence. Needs a register class in market-data.",
+  "R2: two taifex_preflight tests in scripts/test_source_ingest_deploy_diagnostics_contract.py fail identically on the base commit in this worker environment (subprocess python3 preflight exits 1); cause not investigated.",
+  "R3: the collector-host copy of tw_exchange_holidays.json is not updated by this task (repo change only); hosted install needs its own step before 2027-01-04."
+ ]
+}

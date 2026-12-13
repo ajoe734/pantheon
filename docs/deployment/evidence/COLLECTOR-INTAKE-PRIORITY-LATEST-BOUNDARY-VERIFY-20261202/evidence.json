@@ -1,0 +1,128 @@
+{
+  "task_id": "COLLECTOR-INTAKE-PRIORITY-LATEST-BOUNDARY-VERIFY-20261202",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "source_review": "pending independent exact-head review",
+  "delivery": {
+    "state": "implemented_pending_review",
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "hosted_access": "none; worker did not touch hosted dev or the collector host; 24 h read-only hosted proof belongs to market-data owner cb4f6795"
+  },
+  "root_cause": {
+    "register_row": "The evaluation dataset authority refuses every dataset while any connector has an unresolved dead letter",
+    "domain_owner": "cb4f6795",
+    "register_pr": 8283,
+    "exact_code_path": {
+      "connectors": [
+        "collector-tw-twse-price-history",
+        "collector-tw-tpex-price-history"
+      ],
+      "connector_definitions": "services/source_ingestion/connector_definitions.py:371-376 (type='market', dataset='tw_price_daily', cadence=600 <= PRIORITY_LATEST_MAX_CADENCE_SECONDS=3600 -> _priority_latest_enabled() is True because PRIORITY_LATEST_DATASETS={'tw_price_daily'})",
+      "close_bundle_path": "On the day's close-* bundle, _pull_priority_latest (services/source_ingestion/connectors/collector_bundle.py:1243-1529) finds all N items pending against empty delivered_items for that trade_date, verifies all N raw files via _verify_raw_window, and calls _write_raw (lines 1509, 2933-2953), writing all N raw files plus manifest.json into raw/<connector_id>/tw_price_daily/date=<date>/bundle-close-*. When _pull_ordered advances cursor to close-*, acknowledge() writes persisted_boundary.json. Because every manifest item has its raw file in bundle-close-*, a caught-up empty pull on close-* passes _has_verified_boundary.",
+      "run_bundle_delivery_path": "When a six-hourly run-* bundle arrives for the same trade_date, _pull_priority_latest computes pending_ids = {item_id for item_id, (_, _, sha, _) in session_item_owners.items() if delivered_items.get(item_id) != sha} (lines 1461-1465) against state/<connector_id>/latest_priority.json. Only changed items (e.g. 6 of 13,711 on TPEx run-20261202T122030Z, or 0 if unchanged) are fetched and written by _write_raw into bundle-run-*. _pull_ordered (lines 1672-1682) then traverses run-* as acknowledged_only (items=(), raw_bytes={}), writes manifest.json if absent, and acknowledge() writes persisted_boundary.json and advances the scheduler watermark to latest_key.",
+      "caught_up_empty_pull_failure_path": "On every subsequent scheduled pull while cursor == latest_key (the caught-up empty pull), _pull_priority_latest returns None (line 1421 or _PRIORITY_DELIVERED_MEMO at line 1308), so _pull_bounded falls through to _pull_ordered (line 991). With pending=[], verified=[], records=[], _pull_ordered verifies boundary metadata with item_window=(0, 0) (lines 1805-1809) and enters the cursor == latest_key check (lines 1828-1844), which calls _has_verified_boundary(boundary, persisted_only=_DEFER_ACK.get()) (line 1840). Prior to this fix, _has_verified_boundary required every manifest item's raw file to exist inside boundary's own bundle-run-* directory, so the first unchanged item raised FileNotFoundError -> returned False -> no_new_data=False -> observed.reasons += ('collector_consumed_boundary_unverified',). ConfiguredConnectorFetcher.fetch_batch (services/source_ingestion/configured.py:585-592) raises SourceEvidenceError on empty non-no_new_data outcomes, and IngestionScheduler.run_once (services/source_ingestion/scheduler.py:1912-1965) exhausts retries and writes a dead letter tagged ('source_ingestion', 'scheduled_ingest', 'retry_exhausted') to /data/source-ingest/source_ingest_dlq.jsonl."
+    }
+  },
+  "implementation": [
+    "services/source_ingestion/connectors/collector_bundle.py: keep exact persisted_boundary.json and manifest.json verification on root = _raw_bundle_path(bundle) unchanged, and keep single-directory strictness unchanged for all non-priority-latest connectors.",
+    "For priority-latest bundles (_priority_latest_enabled() is True), _has_verified_boundary verifies every item present in root directly (failing closed immediately on any tampered own-directory file without falling back) and resolves items absent from root via _verify_priority_latest_inherited_raw_files.",
+    "_verify_priority_latest_inherited_raw_files resolves boundary trade_date via _bundle_trade_date(bundle.manifest, bundle.items), scans only local date directories in [trade_date, bundle.date] under this connector's raw/<connector_id>/<dataset> root, skips status-recollect-* and zero-overlap directories without parsing their manifests, and validates each candidate earlier bundle's local manifest.json (source_id, status=='complete', schema_version, run_id matching directory name, valid started_at/finished_at, cursor < bundle.cursor, bundle_sha256, and matching trade_date header/run_id).",
+    "Checking eligible earlier verified bundles newest-first, each missing item must match by exact (item_id, content_sha256, bytes) in the earlier bundle's manifest and pass _verify_local_raw_file (regular file stat, size <= MAX_RAW_BYTES and == expected bytes, full read and SHA-256 match); for earlier run-* bundles without a header/run_id trade date, JSON raw payloads carrying a differing record.trade_date or compact date are rejected. Any tampered local raw file or unresolved item fails closed immediately. Zero network raw reads, zero file copies, zero new writers or state/index files."
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "new_index_or_state_files": 0,
+    "raw_file_copies": 0,
+    "dead_letter_growth_change": "collector_consumed_boundary_unverified DLQ growth for collector-tw-twse-price-history and collector-tw-tpex-price-history drops from about 300-450 rows/day (4,132 rows from 2026-11-20 to 2026-12-02) to 0 rows/day once deployed. Accumulated historical DLQ rows are untouched by this task.",
+    "local_hosted_scale_read_cost": {
+      "twse_1300_items_2_changed": {
+        "source_id": "collector-tw-twse-price-history",
+        "total_items": 1300,
+        "changed_items_in_run_dir": 2,
+        "unchanged_items_in_close_dir": 1298,
+        "run_dir_file_count": 4,
+        "close_dir_file_count": 1302,
+        "manifest_bytes": 432072,
+        "metadata_files_read_per_empty_pull": 3,
+        "raw_files_stat_and_hashed_per_empty_pull": 1300,
+        "raw_bytes_hashed_per_empty_pull": 573300,
+        "run_bundle_verify_wall_seconds": 0.2158,
+        "close_bundle_verify_baseline_wall_seconds": 0.2235,
+        "network_raw_reads": 0
+      },
+      "tpex_13711_items_6_changed": {
+        "source_id": "collector-tw-tpex-price-history",
+        "total_items": 13711,
+        "changed_items_in_run_dir": 6,
+        "unchanged_items_in_close_dir": 13705,
+        "run_dir_file_count": 8,
+        "close_dir_file_count": 13713,
+        "manifest_bytes": 4703345,
+        "metadata_files_read_per_empty_pull": 3,
+        "raw_files_stat_and_hashed_per_empty_pull": 13711,
+        "raw_bytes_hashed_per_empty_pull": 6046551,
+        "run_bundle_verify_wall_seconds": 1.984,
+        "close_bundle_verify_baseline_wall_seconds": 1.6257,
+        "network_raw_reads": 0
+      }
+    }
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_status": 0,
+      "result": "checkout-scoped .venv-pantheon provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON"
+    },
+    {
+      "command": "Isolated git archive origin/dev (61046bd01) + services/source_ingestion/tests/test_collector_priority_latest_boundary_verify.py via $PANTHEON_DEPENDENCY_PYTHON -m pytest -q",
+      "exit_status": 1,
+      "expected_failure": true,
+      "result": "3 failed, 13 passed in 8.18s: TWSE caught-up empty pull, TPEx caught-up empty pull, and zero-change/cross-UTC-date/chained-runs all fail on origin/dev with collector_consumed_boundary_unverified and DLQ entries"
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -v services/source_ingestion/tests/test_collector_priority_latest_boundary_verify.py",
+      "exit_status": 0,
+      "result": "16 passed in 4.22s (TWSE and TPEx close->run->caught-up empty pull with 0 DLQ, 0 copies, 0 network raw reads; 0-change + cross-UTC-date + chained runs; tampered close/run raw files wrong sha & wrong size; tampered own-dir file no fallback; missing local sha fails; wrong trade_date/partial/later/corrupt sibling bundles fail; pre-close run-* with wrong raw trade_date fails; strict manifest/persisted_boundary; non-priority daily connector strictness)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/test_collector_priority_latest_boundary_verify.py test_collector_priority_metadata_reads.py test_collector_empty_attempt_recovery.py test_collector_held_symbols_live.py test_collector_index_row_event_time.py test_collector_market_early_fetch_pit.py test_collector_partial_bundle_resolution.py test_collector_paused_recovery.py test_collector_raw_reads_pooled.py test_collector_source_alignment_contract.py test_collector_outcome_truth.py",
+      "exit_status": 0,
+      "result": "278 passed in 68.29s (11 collector test files)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_bundle_whole_market_day.py",
+      "exit_status": 0,
+      "result": "144 passed, 1 skipped in 170.78s (2 collector test files)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/test_collector_market_provenance_bound.py",
+      "exit_status": 0,
+      "result": "9 passed, 3 skipped in 35.15s (PostgreSQL-only tests skipped locally)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/test_collector_newest_session_progress.py services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py",
+      "exit_status": 0,
+      "result": "28 passed in 106.13s (2 collector test files); aggregate across all 16 test_collector_*.py files: 459 passed, 4 skipped, 0 failed"
+    },
+    {
+      "command": ".venv-pantheon/bin/python scripts/check_storage_manifest.py --output /tmp/collector-boundary-storage-check.json",
+      "exit_status": 0,
+      "result": "passed=true, 386 entries, 0 failures (0 new writers added)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python -m compileall -q services/source_ingestion/connectors/collector_bundle.py services/source_ingestion/tests/test_collector_priority_latest_boundary_verify.py && git diff --check",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending first Root serving this change; worker does not touch hosted",
+    "owner": "cb4f6795",
+    "read_only_check": "For 24 h after the first Root switch serving this commit, verify zero new source_ingest_dlq.jsonl rows with collector_consumed_boundary_unverified for collector-tw-twse-price-history and collector-tw-tpex-price-history while both cursors stay at the newest complete bundle; accumulated historical DLQ rows remain untouched by this task."
+  },
+  "residual_findings": []
+}

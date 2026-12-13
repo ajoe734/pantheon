@@ -1,0 +1,66 @@
+{
+ "task_id": "TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210",
+ "owner": "Claude",
+ "reviewer": "Antigravity2",
+ "repairs": "TW-INDUSTRY-CLASSIFICATION-DATASET-20261112 (#7245); register RC2, market-data owner cb4f6795, PR #8739",
+ "delivery_state": "merged-ready (not deployed, not accepted: nothing was run on hosted)",
+ "changes": {
+  "profiles": "TW_CHIP_REFRESH_PROFILES gains tw-official-twse-industry-classification and tw-official-tpex-industry-classification (base tw-twse-tpex-official-market, dataset tw_industry_classification, schema tw_industry_classification.v1, one venue each, max_records 3000, whole_market, company_profile). Provisioned by default_desired_state.json like the margin profiles; same adapter, same egress hosts (openapi.twse.com.tw, www.tpex.org.tw), no new scheduler, timer, workflow or allowlist entry.",
+  "workflow": ".github/workflows/dev-tw-market-refresh.yml lists both profiles in the existing chip step loop (one failing profile is recorded in chip-refresh-failed-profiles.txt and the loop goes on, so price, chip and broker steps are unaffected) and in the outcome artifact; scripts/tw_refresh_outcome_summary.py reports them per profile.",
+  "freshness": "company_profile_collected_today (chip_publication_schedule.py): the deploy preflight proceeds only when the last successful fetch of the venue is not on the current Taipei day; otherwise it emits noop already_fresh before any container change. Profiles have no publication schedule and are not in CHIP_PUBLICATION_SCHEDULES.",
+  "whole_market": "records_from_payload stores every company with a valid two-digit non-zero code, counts the rest (metadata provider_row_count, rejected_invalid_industry_code_count) and raises SourceEvidenceError 'refusing to truncate a whole-market dataset' when the valid rows exceed max_records.",
+  "stored_form": "normalize_industry_classification_rows no longer carries the 32-33 provider fields (raw_row removed); body is not built; raw run file is gzip; no features/ file. Kept: symbol, symbol_canonical, venue, name, industry_code, industry_code_raw, observed_at/available_time/ingest_time, event_time/date, source_dataset, api_endpoint, source_report_date.",
+  "unchanged_content": "MarketDataStorageWriter._drop_unchanged_company_profiles compares {symbol: industry_code_raw} of the run with the newest stored list of the venue (report date and observation times are not content). Identical: no raw, normalized or feature file. Changed (any company, listing, delisting): every record of the run, i.e. the complete list of that venue, under the new observation time. Source identity (source_id, content_ref, title) of an industry row no longer contains the observation day, so an unchanged company is the same source record across days.",
+  "history_cap": "prune_industry_history keeps the newest 60 lists per venue (INDUSTRY_RETAINED_LISTS_PER_VENUE) and deletes older normalized and raw run files.",
+  "deploy_script": "scripts/deploy_nonprod_vm.sh: 12 added lines. Preflight: is_company_profile branch (Taipei-day rule). Terminal verifier: a company profile does not judge a session date and accepts the stored record of an earlier run for an unchanged venue, but the receipt must still bind the new run, the dataset, schema, venue and a valid source time. Needed because the previous checks demand a record bound to this run and a trading-session date."
+ },
+ "criteria": {
+  "1": "test_industry_profiles_are_whole_market_company_profiles_in_the_existing_chip_path; test_default_chip_requirements_provision_independent_idempotent_daily_instances (loops over every profile incl. the two new, idempotent second pass); test_chip_and_fundamentals_profile_hosts_match_the_plan_table (hosts unchanged: no allowlist change)",
+  "2": "test_whole_market_is_stored_in_one_run_and_invalid_codes_are_counted_not_stored (TWSE 1098 and TPEx 900 + 4 invalid rows each; all valid stored, 4 counted, none of the invalid stored); test_response_larger_than_the_profile_budget_fails_instead_of_being_cut (3001 fails, nothing written; 3000 stored)",
+  "3": "test_company_profile_preflight_is_one_fetch_per_venue_and_taipei_day (noop although the stored record is 9 days old; Taipei day not UTC day; yesterday proceeds; never collected proceeds)",
+  "4": "test_unchanged_classification_writes_no_new_file_and_a_change_stores_the_complete_list (14 unchanged days: file list identical; one company changed: complete 1098-row list under the new date; TPEx judged independently); test_point_in_time_read_before_a_change_still_returns_the_old_code (as_of 2026-12-19 -> 24, 2026-12-20 -> 25)",
+  "5": "test_point_in_time_and_readers_on_a_hosted_shaped_store_after_30_days (as_of the day before the first observation -> {}, classification_at before the first observation instant -> empty; nothing backfilled)",
+  "6": "Reader inventory below",
+  "7": "chip step loop records a failed profile in the failed-profiles file and continues (test_chip_workflow_executes_every_profile_under_lease_and_preserves_failures, now 8 profiles); the failure is a row of the refresh summary (STEP_PROFILES chip_refresh lists both outcome files; test_summary_* now include them)",
+  "8": "runtime_budget below; writer registered in docs/operations/storage-manifest.json runtime_budgets",
+  "9": "NOT DONE HERE. Hosted acceptance is for the market-data coordinator after the serving Root deploys; checklist in pending_hosted_verification"
+ },
+ "reader_inventory": {
+  "fixture": "hosted-shaped: TWSE 1098 + TPEx 900 companies (1998), 33/32 provider fields, 2330 -> 24 (TWSE), 6488 -> 24 (TPEx), written by the real MarketDataStorageWriter after the real provider-owned adapter run",
+  "services/execution/lean_runtime/instrument_candidates.py read_industry_classifications": "returns {'2330': '24', '6488': '24', ...1998 symbols} and underlying='2330' -> {'2330': '24'}; after 30 simulated days without change the store still holds 4 files and the result is identical. No reader change needed; services/execution is untouched.",
+  "services/registry/sector_features.py classification_at (via feature_catalogue.observations_from_row on the stored normalized_row)": "'2330.TWSE' -> 24 and '6488.TPEX' -> 24 at decision time 2027-01-10; empty at 2026-12-09 and at 2026-12-10T01:59:59Z",
+  "finding_for_the_reader_owner": "read_industry_classifications reads only the newest MAX_PARTITIONS = 3 date partitions and MAX_FILES = 6 files. Each venue is stored as its own file, so after 3 distinct change days of ONE venue while the other venue did not change, the other venue's list sits in a 4th partition and its companies disappear from the reader (TPEx 6488 would resolve to nothing). Not reproduced on hosted and not fixed here (the reader belongs to another conversation); possible fixes there: read the newest file per venue, or raise the partition bound by the venue count. Until then the effect is only on a venue unchanged for 3+ partitions while the other changes on 3 distinct days."
+ },
+ "runtime_budget": {
+  "basis": "local measurement on the hosted-shaped fixture through the real adapter and MarketDataStorageWriter; nothing was run on hosted, so provider network time and container start are NOT measured",
+  "provider_requests_per_day": "2 (1 per venue) on the first slot of a Taipei day; 0 on the later slots of the same day (preflight noop reads only the local controller readback); a failed fetch is retried by the next slot: at most 4 slots/day (crons 07:00, 08:00, 10:30, 12:30 UTC on weekdays) so at most 8 provider GETs/day",
+  "provider_bytes_per_day": "about 2.4 MB (public responses 2026-12-10: TWSE 1.33 MB, TPEx 1.08 MB; the fixture is 1.54 + 1.21 MB)",
+  "added_refresh_seconds": "process work per changed venue 0.27 s TWSE / 0.16 s TPEx for normalize + 1098/900 records + write (fixture); an unchanged day 0.15-0.33 s for both venues (normalize, compare, no write); plus one bounded runtime per profile as every chip profile (existing measured worst case 9.5 min/profile; chip step timeout 90 min >= 8 x 9.5 = 76 min; job timeout 150 min). A noop day costs the preflight only",
+  "files_and_bytes_per_day": {
+   "first_day_both_venues": "4 files, 3,506,438 B (TWSE normalized 1,859,676 + raw.gz 57,296; TPEx normalized 1,542,228 + raw.gz 47,238)",
+   "unchanged_day": "0 files, 0 B (measured: 4 files / 3,506,438 B before and after)",
+   "changed_day_both_venues": "4 files, 3,506,435 B; one venue only: 2 files, 1.6-1.9 MB",
+   "features_lineage": "0 files (feature file and daily_bars lineage are not written for this dataset); raw 4 -> 2 gz files per venue-day; evidence repository: an unchanged company keeps the same source_id/content_ref/dedupe key (verified: identical ids across two days), so no new source record is expected; the Postgres row count is part of hosted acceptance"
+  },
+  "growth_per_year": "1.9 MB x (TWSE days with any change) + 1.6 MB x (TPEx days with any change); at most one write per venue per Taipei day and never above the cap",
+  "cap": "60 complete lists per venue: about 211 MB for both venues (0.21 GB) against 13 GB free (94 percent full on 2026-12-10); margin files of this shape are 4-6 MB per venue and day every day",
+  "cleaned_by": "prune_industry_history after each write (test_stored_history_is_capped_per_venue_and_cleaned_with_its_raw_file: 63 changes leave 60 normalized + 60 raw)"
+ },
+ "pending_hosted_verification": [
+  "both venues collected in one normal refresh by tw-official-{twse,tpex}-industry-classification (run summary rows completed)",
+  "stored company count of each venue equals the valid rows of the official response (the rejected_invalid_industry_code_count in the record metadata gives the difference to the response row count)",
+  "2330 resolves to 24 through read_industry_classifications in a serving paper container",
+  "the next day without a change: summary row noop, no new file under normalized/tw_industry_classification and raw/*/tw_industry_classification, evidence repository source_record count unchanged",
+  "free disk and the Postgres source_record count before and after"
+ ],
+ "validation": {
+  "pytest (repo venv)": "services/source_ingestion/tests: test_taiwan_official_connectors, test_chip_publication_schedule, test_persona_source_reconciler, test_tw_official_chip_full_market, test_tw_margin_session_chain_wired, test_scheduled_connector, test_refresh_connector_reregistration, test_controller_worker_dlq_backlog (498 passed, 2 skipped); services/execution/lean_runtime/test_instrument_candidates.py + services/registry/test_sector_features.py + test_market_data_storage.py (70 passed); scripts/test_dev_tw_market_refresh.py (244 passed); scripts/test_dev_tw_market_refresh_workflow.py (96 passed); scripts/test_deploy_nonprod_vm.py -k 'chip or profile or bounded or industry' (98 passed, 204 deselected)",
+  "scripts/check_storage_manifest.py": "passed, no failures",
+  "bash -n scripts/deploy_nonprod_vm.sh": "ok"
+ },
+ "out_of_scope_findings": [
+  "reader partition bound above (instrument_candidates.read_industry_classifications)",
+  "scripts/check_market_data_budget.py checks only the design-document 6A keyed datasets; this run-file dataset is bounded by the storage-manifest entry and the tests instead, so that script was not changed",
+  "a provider response that shrinks (outage returning a partial list) is a 'changed' list and is stored as the complete list of that response; no minimum-size guard was added (only the upper budget is required)"
+ ]
+}

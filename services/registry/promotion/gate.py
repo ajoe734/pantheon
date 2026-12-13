@@ -244,8 +244,12 @@ class PromotionGate:
                 raise PromotionError("backtest_evaluation fails the gate's history/protocol/cost/benchmark prerequisites.")
             oos, ins = ev["out_of_sample"], ev["in_sample"]
             bench = ev["benchmarks"]["buy_and_hold_same_symbols"]
+            tw0050 = ev["benchmarks"]["tw_0050"]
             folds = ev["walk_forward"]["folds"]
+            is_sharpe = float(ins["sharpe_ratio"])
             sharpe = float(oos["sharpe_ratio"])
+            bh_sharpe = float(bench["sharpe_ratio"])
+            tw0050_sharpe = float(tw0050["sharpe_ratio"])
             drawdown = abs(float(oos["max_drawdown"]))
             trips = int(oos["round_trips"])
             fold_sharpes = [float(f["sharpe_ratio"]) for f in folds]
@@ -260,23 +264,36 @@ class PromotionGate:
                     or (isinstance(preset_trials, int) and trial_count < preset_trials)):
                 raise PromotionError("replication_proof policy context is looser than the authoritative gate policy.")
             threshold = float(deflation["deflated_sharpe_threshold"])
-            positive = [r for r in fold_returns if r > 0.0]
+            positive = [r for r in fold_returns if math.isfinite(r) and r > 0.0]
             share = max(positive) / sum(positive) if positive and sum(positive) > 0.0 else 1.0
+            sharpe_values_finite = (
+                math.isfinite(is_sharpe)
+                and math.isfinite(sharpe)
+                and math.isfinite(bh_sharpe)
+                and math.isfinite(tw0050_sharpe)
+                and all(math.isfinite(x) for x in fold_sharpes)
+            )
             expected_checks = {
-                "oos_sharpe_positive_after_costs": sharpe > 0.0,
-                "oos_sharpe_exceeds_deflated_threshold": sharpe > threshold,
-                "oos_sharpe_beats_buy_and_hold": sharpe > float(bench["sharpe_ratio"]),
-                "oos_max_drawdown_within_mandate": drawdown <= mandate,
+                "sharpe_values_finite": sharpe_values_finite,
+                "oos_sharpe_positive_after_costs": math.isfinite(sharpe) and sharpe > 0.0,
+                "oos_sharpe_exceeds_deflated_threshold": (
+                    math.isfinite(sharpe) and math.isfinite(threshold) and sharpe > threshold
+                ),
+                "oos_sharpe_beats_buy_and_hold": (
+                    math.isfinite(sharpe) and math.isfinite(bh_sharpe) and sharpe > bh_sharpe
+                ),
+                "oos_max_drawdown_within_mandate": math.isfinite(drawdown) and drawdown <= mandate,
                 "oos_minimum_round_trips_met": trips >= cfg.min_oos_round_trips,
                 "walk_forward_consistent_across_folds": (
-                    len(folds) >= cfg.walk_forward_folds and all(x > 0.0 for x in fold_sharpes)
+                    len(folds) >= cfg.walk_forward_folds
+                    and all(math.isfinite(x) and x > 0.0 for x in fold_sharpes)
                     and len(positive) >= 2 and share < 1.0),
             }
             derived = {
                 "out_of_sample_sharpe_ratio": sharpe, "out_of_sample_max_drawdown": drawdown,
-                "out_of_sample_round_trips": trips, "in_sample_sharpe_ratio": float(ins["sharpe_ratio"]),
+                "out_of_sample_round_trips": trips, "in_sample_sharpe_ratio": is_sharpe,
                 "out_of_sample_total_return": float(oos["total_return"]),
-                "buy_and_hold_sharpe_ratio": float(bench["sharpe_ratio"]),
+                "buy_and_hold_sharpe_ratio": bh_sharpe,
                 "walk_forward_fold_sharpes": fold_sharpes,
             }
         except (KeyError, TypeError, ValueError) as exc:

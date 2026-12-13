@@ -5,7 +5,7 @@ Rule: every test file (test_*.py and *_test.py, tracked by git, outside vendored
 code) must be collected by a required CI job, or be listed in
 docs/operations/ci-test-inventory.json with a reason and an owner.
 
-What a job collects is derived from the workflow and stage-0 matrix definitions
+What a job collects is derived from the required workflow definitions
 themselves: every `pytest` / `unittest` / `unittest discover` command found in
 the sources below is parsed and its path arguments are expanded against the
 checkout (a directory argument covers every test file below it). There is no
@@ -46,12 +46,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INVENTORY_PATH = "docs/operations/ci-test-inventory.json"
-# Required-CI definitions the guard reads. Add a file here when a new required
-# workflow starts running tests.
+# Required-CI definitions the guard reads (workflows that run on dev pull
+# requests and dev pushes). Stage-0 sources (.github/workflows/stage-0-ci.yml
+# and .github/pantheon-stage0-matrix.json) are intentionally excluded because
+# stage 0 does not run on the dev PR/push path.
 WORKFLOW_SOURCES = (
     ".github/workflows/branch-ci.yml",
-    ".github/workflows/stage-0-ci.yml",
-    ".github/pantheon-stage0-matrix.json",
 )
 # Extra import roots that unittest commands run with (PYTHONPATH=.orchestrator).
 IMPORT_ROOTS = (".", ".orchestrator")
@@ -373,7 +373,9 @@ HEAVY_SOLO_FILES: frozenset[str] = frozenset({
     "tests/telemetry/test_ingest_load_10x.py",
     "docs/04/pantheon_full_product_operation_audit_2026-08-29/test_mutations.py",
     "services/control-plane/bff/test_bff_approvals_decide_contract.py",
+    "scripts/test_dev_tw_market_refresh.py",
     "scripts/test_dev_tw_market_refresh_workflow.py",
+    "services/control-plane/persona/test_persona_strategy_pool.py",
     ".orchestrator/rewrite/test_worker_workspace.py",
     "services/control-plane/bff/tests/test_command_adapters_router.py",
     "scripts/test_issue_dev_paper_principals.py",

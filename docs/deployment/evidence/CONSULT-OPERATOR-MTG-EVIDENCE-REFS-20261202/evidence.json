@@ -1,0 +1,26 @@
+{
+  "task_id": "CONSULT-OPERATOR-MTG-EVIDENCE-REFS-20261202",
+  "title": "Operator-convened meetings resolve cited case-file item ids",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "source": "recorded hosted row shapes mtg-4aa14e1dff8715bf (7 evidence_refs for persona-2448c7053e33ea48da47), mtg-b6daec0bc86b1651 (8 case_file_items: 1 strategy_pool + 7 unavailable http_404 registry_entry items), and mtg-c7bc36c4e4522551 (cycle-convened 7 resolved items); functional evidence only, no VM/SSH access",
+  "acceptance": {
+    "1_recorded_mtg4aa1_refs": "test_operator_convene_route_resolves_recorded_mtg4aa1_evidence_refs_without_404_registry_items[False|True] in services/consultation/tests/test_persona_meeting_routes.py convenes MT-2 for persona-2448c7053e33ea48da47 via POST /api/consult/meetings with all 7 recorded evidence_refs of mtg-4aa14e1dff8715bf; the composed case file contains strategy_pool (@11), registry_entry (artifact-persona-paper-06d4775a9b6a8f63b311), member_virtual_book, and all 3 search_excerpt items, with zero facts:registry_entry unavailable/http_404 items and zero broken mtg-b6daec0bc86b1651 item shapes",
+    "2_unrecognised_refused_422": "test_operator_convene_route_refuses_unrecognised_and_mtg_b6da_corrupted_refs_without_spending_budget refuses both unrecognised/404 bare refs and the 7 double-wrapped mtg-b6daec0bc86b1651 item IDs at convene time with HTTP 422 reason unresolved_evidence_refs:<refs> naming each ref; store.list_meetings() and store.list_meeting_refusals() are unchanged and the 3rd weekly budget slot remains available",
+    "3_existing_flows_unchanged": "test_cycle_empty_evidence_refs_and_operator_bare_registry_id_compose_normally_via_route plus all existing consultation, BFF meetings, knowledge case_file, and persona meeting_triggers tests pass unchanged",
+    "4_citations_preserved": "Every cited ref is attached to its matching or cited_case_ref case-file item via cited_refs and citations, collected into GET /api/consult/meetings/{meeting_id} evidence_refs and ConsultRequest.evidence_refs, and allowed in participant round citations; pool version shift (@11 cited when @12 current) verified in test_compose_meeting_case_file_recognises_case_file_item_ids_pool_shift_and_refuse_flag",
+    "5_recorded_shapes_via_route": "Route tests exercise POST /api/consult/meetings and GET /api/consult/meetings/{meeting_id} with the exact recorded mtg-4aa14e1dff8715bf evidence_refs and mtg-b6daec0bc86b1651 case_file_items shapes, alongside helper tests in test_persona_meetings.py",
+    "6_contract": "services/control-plane/bff/BFF_API_CONTRACT.md Operator meeting owner writes section documents all accepted evidence_refs forms and HTTP 422 reason unresolved_evidence_refs:<ref1>,<ref2>,...",
+    "7_runtime_budget": "No new writer, recurring job, or persistent storage surface. Owner reads per convene stay strictly within existing decision_case.Budgets caps: <=1 persona directory GET (when participants omitted), 1 strategy-pool GET, <=8 Registry entry GETs (1 real GET for the 7 recorded mtg-4aa14e1dff8715bf refs vs 7 failing 404 GETs before), <=1 telemetry runtime-summaries GET, <=8 Registry family entries GETs (1 per strategy family), 1 strategy-pool versions GET, 3 memory retrieve GETs, 1 search query POST.",
+    "8_hosted_acceptance": "Pending read-only operator check on hosted dev after a release containing this task; reported as merged/deployed only until hosted acceptance passes.",
+    "9_tests_changed": "No existing test was weakened, modified, or deleted."
+  },
+  "verification": {
+    "commands": [
+      "PANTHEON_PY -m pytest -q services/consultation/tests/test_persona_meeting_routes.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meetings_owner_writes.py services/persona/test_meeting_triggers.py -> 139 passed",
+      "PANTHEON_PY -m pytest -q services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_panel_case_file.py services/consultation/tests/test_persona_meeting_action_loop.py -> 157 passed, 6 skipped",
+      "PANTHEON_PY -m pytest -q services/consultation/tests/ (remaining suites) -> 135 passed",
+      "PANTHEON_PY -m pytest -q services/knowledge/ -k case_file -> 28 passed, 1 skipped, 7 subtests passed"
+    ]
+  }
+}

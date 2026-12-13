@@ -428,56 +428,51 @@ def test_post_events_non_transient_error_still_raises() -> None:
 
 
 def test_tick_budget_bounds_slow_downstream_and_drains_across_ticks(monkeypatch) -> None:
-    import http.server
-    import threading
-    import time
+    from types import SimpleNamespace
 
     consumer = _load_consumer_module()
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            time.sleep(0.4)
-            body = b'{"status": "ok", "drift_report_count": 1}'
-            self.send_response(201)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    # Injected clock: every downstream post "takes" 0.4s of fake time; nothing really waits.
+    clock = [0.0]
+    monkeypatch.setattr(
+        consumer,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda seconds: None),
+    )
+    posts_per_tick: list[int] = []
 
-        def log_message(self, *args) -> None:
-            pass
+    def slow_post_events(service_url, events):
+        posts_per_tick[-1] += 1
+        clock[0] += 0.4
+        return {"status": "ok", "drift_report_count": 1}
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("RECONCILIATION_DRIFT_CONSUMER_POST_TIMEOUT_SECONDS", "2")
     summaries = []
     for index in range(4):
         summary = _runtime_summary()
         summary["runtime_id"] = f"runtime-{index}"
         summary["last_event_id"] = f"evt-{index}"
         summaries.append(summary)
-    try:
-        with tempfile.TemporaryDirectory() as data_dir:
-            state = consumer.ConsumerWorkerState(Path(data_dir) / "state.json")
-            ticks = []
-            with mock.patch.object(consumer, "fetch_runtime_summaries", return_value=summaries):
-                for _ in range(6):
-                    started = time.monotonic()
-                    result = consumer.run_runtime_summary_consumer_once(
-                        service_url=f"http://127.0.0.1:{server.server_port}",
-                        telemetry_url="http://telemetry:8083",
-                        state=state,
-                        tick_budget_seconds=0.5,
-                        now_fn=lambda: datetime(2026, 7, 15, 1, 1, tzinfo=timezone.utc),
-                    )
-                    ticks.append((time.monotonic() - started, result))
-                    if not state.pending:
-                        break
-    finally:
-        server.shutdown()
+    with tempfile.TemporaryDirectory() as data_dir:
+        state = consumer.ConsumerWorkerState(Path(data_dir) / "state.json")
+        with mock.patch.object(consumer, "fetch_runtime_summaries", return_value=summaries), mock.patch.object(
+            consumer, "post_events", slow_post_events
+        ):
+            for _ in range(6):
+                posts_per_tick.append(0)
+                consumer.run_runtime_summary_consumer_once(
+                    service_url="http://reconciliation-drift-svc:8102",
+                    telemetry_url="http://telemetry:8083",
+                    state=state,
+                    tick_budget_seconds=0.5,
+                    now_fn=lambda: datetime(2026, 7, 15, 1, 1, tzinfo=timezone.utc),
+                )
+                if not state.pending:
+                    break
     assert not state.pending
-    assert len(ticks) >= 2  # backlog drained across ticks, not in one
-    assert all(elapsed < 0.5 + 2 for elapsed, _ in ticks)  # budget plus one post
+    assert len(posts_per_tick) >= 2  # backlog drained across ticks, not in one
+    assert sum(posts_per_tick) == 4
+    # budget 0.5s with 0.4s posts: a tick may start a post only while under budget -> at most 2 posts
+    assert max(posts_per_tick) <= 2, posts_per_tick
     assert not state.dead_letters
 
 

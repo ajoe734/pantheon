@@ -65,6 +65,9 @@ TW_GOVERNED_CALENDAR_PINS: Mapping[str, str] = {
     "twse-2026-schedule-v1": "69c1a9b5f8cd347faca498ea3ecbc63fc3fe7a7bbb49d1ddb2b50f4cef0c35eb",
     # TWSE 2026-10-22 announcement: whole 2026-10-23 session closed (typhoon).
     "twse-2026-emergency-closure-20261023-v2": "48e8d89449b436d936cb4a25c9860141b11a838d4f873deb2717af9fd896df99",
+    # TW-GOVERNED-CALENDAR-2027-COVERAGE-20261210: official ROC 116 schedule and the bounded year-boundary window.
+    "twse-2027-schedule-v1": "fb91e9f52b8ae5998e2f39dd254ef93170bcee7cb050cc0a047fe3cec7b8715e",
+    "twse-2026-2027-year-boundary-v1": "1febf0b6732beba8c309ca11b1ed516345bc34a40acf9c30ed47d30aed29bc7b",
 }
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 

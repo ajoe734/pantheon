@@ -1,0 +1,18 @@
+{
+  "task_id": "BFF-EVO-JOURNAL-CONCURRENT-PHASES-20261208",
+  "acceptance": {
+    "1_server_timing": "router.py _JournalPhases emits Server-Timing with owner_lists, incident_classes, pool_versions, surfaces, page_projection, compose; test_journal_phases.py::test_server_timing_lists_each_phase_once; BFF_API_CONTRACT.md documents it",
+    "2_overlap": "decision/postmortem/freeze/rollback/persona lists, dataset surface statuses and pool version reads run on one per-request ThreadPoolExecutor(max_workers=8) with copy_context() per task; test_independent_owner_phases_overlap (200 ms fakes, each phase < 400 ms) and test_forbidden_surface_read_keeps_unavailable_result and test_pool_version_failure_is_reported_per_persona",
+    "3_page_projection": "mutation-review projection runs concurrently on the same executor through the request-scoped once reader; test_journal_owner_reads.py unchanged and passing",
+    "4_incident_gets": {
+      "measurement": "services/incidents/test_read_sweep_cost.py::test_single_incident_get_cost_sequential_vs_eight_threads, 2600-incident/2000-postmortem JSON fixture, 58 GETs: before throttle sequential wall 469 ms (7.9 ms median), 8 threads wall 607 ms (80.7 ms median per GET) i.e. the owner process does not overlap GETs; after throttle sequential 334 ms (5.6 ms), 8 threads 413 ms",
+      "choice": "stale-finding pass for GET /api/incidents/{id} at most once per INCIDENTS_SINGLE_READ_SWEEP_INTERVAL_SECONDS (default 5, 0 = every GET) per process; same resolution result; documented maximum delay 5 s for the single-record GET only (list, operator-payload, consume and outbox paths still sweep every call)",
+      "tests": "test_single_incident_get_runs_stale_pass_once_per_interval; EVOLUTION_JOURNAL_MAX_INCIDENT_READS and unclassified result unchanged (test_cap_failures_and_unclassified_unchanged passes)",
+      "residual": "owner-side per-GET cost remains CPU-bound in one process; the hosted effect is acceptance 6 and is measured after deploy"
+    },
+    "5_bodies": "GOLDEN_DIGESTS response characterization (54 view/include_system/filter/page_size cases) passes unchanged; no assertion changed or removed",
+    "6_hosted": "pending: coordinator records five reads each at page_size 200 and 20 after deploy",
+    "7_runtime_budget": "no new writer, job, service or workflow input; executor is per request, bounded at 8, shut down with the request (shutdown(wait=True)); no cache added or changed (class cache from #8434 unchanged, so storage-manifest.json is unchanged); the throttle keeps one monotonic float per process with no growth"
+  },
+  "tests_run": "pytest services/incidents services/control-plane/bff/evolution: 219 passed; services/postmortems incident route tests: 42 passed"
+}

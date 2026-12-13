@@ -1225,3 +1225,22 @@ def test_v2_queue_intent_reserves_endpoint_before_worker_launch(status):
         agent_loads={}, active_account_loads={}, pending_account_loads={},
     )
     assert consumed.reserved_endpoint_ids == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("record", "blocked"),
+    [
+        (None, False),
+        ({"low": False, "free_gb": 80.0}, False),
+        ({"low": True, "free_gb": 12.0}, True),
+        ({"low": "true"}, False),
+        ("low", False),
+    ],
+)
+def test_snapshot_reads_host_storage_gate_from_supervisor_state(record, blocked):
+    state = {} if record is None else {"host_storage": record}
+    snapshot = dispatch_policy.build_delivery_admission_snapshot(
+        {}, state, active_task_ids=set(), pending_task_ids=set(),
+        agent_loads={}, active_account_loads={}, pending_account_loads={},
+    )
+    assert snapshot.host_storage_low is blocked

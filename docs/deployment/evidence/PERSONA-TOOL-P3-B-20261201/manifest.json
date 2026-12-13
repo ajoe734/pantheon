@@ -1,0 +1,324 @@
+{
+  "task_id": "PERSONA-TOOL-P3-B-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "review_independence": {
+    "independent": true,
+    "owner_family": "Antigravity",
+    "reviewer_family": "Claude",
+    "note": "Cross-family independent review: owner=Antigravity and reviewer=Claude belong to distinct model families."
+  },
+  "base_branch": "dev",
+  "base_dev_sha": "44e2bc59ca16dd5ecab943ad6764e4bd1e9c6786",
+  "source_head": "fdd3338550d5e7e3678b0009d147f8d1d4d28169",
+  "design_prs": [8196],
+  "prerequisite_tasks": [
+    "PERSONA-TOOL-P3-A-20261201"
+  ],
+  "coordinated_tasks": [
+    "MEMORY-WRITEBACK-WIRING-20261112",
+    "MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113"
+  ],
+  "requirements": [
+    "REQ-010",
+    "REQ-013",
+    "REQ-014",
+    "L01",
+    "V05",
+    "SEC-01",
+    "SEC-02",
+    "CLEAN-01"
+  ],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "experience_contract": {
+    "tool_experience_schema_version": "persona_tool_experience.v1",
+    "canary_schema_version": "persona_tool_canary_comparison.v1",
+    "probe_schema_version": "p3b_tool_experience_probe.v1",
+    "memory_writeback_binding": {
+      "endpoint": "POST /api/memory/writebacks/learn-feedback",
+      "source_event_type": "harness_experience",
+      "write_authority": "persona-svc",
+      "memory_type": "strategy_lesson",
+      "relevance_scope": "persona_private",
+      "persona_only": true,
+      "institutional_entry_written": false,
+      "idempotency": "Deterministic source_event_id derived from (tenant_id, persona_id, hypothesis_class, tool_id, tool_version, applicable_data, sorted work_refs); replays return created=false with identical persona_memory_ids and empty institutional_entry_ids.",
+      "retention_and_supersession": "Every written PersonaMemoryEntry carries expires_at (90-day TTL, cleaned by PersonaMemoryStore.archive_expired) and supports same-persona, same-tenant supersession only."
+    },
+    "preconsolidation_hygiene": {
+      "simulation_exclusion": "Simulation/mock/fixture/stub receipts are excluded; simulation-only inputs return status='observation_held' (reason='simulation_only_wait_real_evidence', write_eligible=false) and write zero canonical memory.",
+      "sample_sufficiency_gate": "Minimum MIN_REAL_WORKS_FOR_EXPERIENCE=2 distinct real works required; below threshold returns status='observation_held' (reason='insufficient_real_samples', write_eligible=false).",
+      "synonym_consolidation": "Alias/synonym tool IDs are canonicalized onto one tool_id before aggregation, recording synonym_tools and confounder 'synonym_tools_consolidated'.",
+      "retry_collapsing": "Same-work retries are collapsed via P3-A work_ref + attempt_id so work_count/success_count/failure_count reflect distinct works while preserving attempt_count, retry_count, and total owner-metered cost.",
+      "shared_confounder_detection": "Detects same_data_provider_outage and shared_market_or_environment_confounder across all tools in the window; confounded experiences set outcome='confounded', recommendation='hold_confounded_wait_next_cycle', and eligible_for_preference_promotion=false."
+    },
+    "day_n1_recall_and_drift": {
+      "independent_readback": "CycleOwners.observe_tool_experiences reads canonical entries via independent Memory GET /api/memory/retrieve?scope=persona&persona_id=...&tags=tool_usage_experience (or wired reader port), strictly filtering tenant_id, persona_id, relevance_scope='persona_private', source_event_type='harness_experience', write_authority='persona-svc', active & non-expired.",
+      "bounds": "MAX_OBSERVED_TOOL_EXPERIENCES=5 items, MAX_EXPERIENCE_SUMMARY_CHARS=512 chars/summary, MAX_OBSERVED_TOOL_EXPERIENCES_BYTES=6144 bytes total, MAX_EXPERIENCE_SOURCE_REFS=16 refs.",
+      "snapshot_drift_check": "Compares each experience's (tool_id, tool_version, profile_revision) against the live P0 capability snapshot; version/profile/grant drift or unavailable snapshot sets reread_capability_snapshot_required=true with explicit drift_reasons.",
+      "disposition_audit": "evaluate_tool_experience_decisions records per-experience disposition (adopted|ignored|retested|deferred_confounded|stale_unverified_ignored|not_referenced), cited refs, reason, and snapshot_drift_respected on cycle['tool_experience_decisions']."
+    },
+    "paired_shadow_and_canary": {
+      "deny_all_shadow_replay": "harness_shadow_eval.run_shadow_comparison replays base vs candidate under DenyAllReplayProvider (tools=[], side_effects='none', deny_all_verified=true) over identical frozen Observe bundles, fixed capability snapshot, and recorded tool results. Evaluates capability selection, evidence citation accuracy, and refusal stopping; reports paired_deltas, mean_delta, variance, min/max delta, failure_cases, and counter_evidence. Any regression or safety/citation/refusal violation keeps base.",
+      "live_tool_canary_separation": "run_authorized_tool_canary_comparison measures actual latency/owner-metered cost via repeated independent runs (2..10) on the same fixed input against an already-authorized tool; explicitly fails closed in deny_all_mode=True or for unauthorized tools.",
+      "zero_permission_elevation": "HarnessPatch citing a delivered tool experience (kind='lesson') remains restricted to approved learning fields (tool_guidance within existing guardrails.allowed_tools); any permission expansion fails closed with use_tool_capability_request, and adoption still requires HarnessAdoption.verify + paper-only + published Consultation memo."
+    }
+  },
+  "changed_files_and_symbols": {
+    "services/memory/learn_feedback_writeback.py": [
+      "TOOL_EXPERIENCE_SCHEMA_VERSION, MAX_TOOL_EXPERIENCE_BYTES, _TOOL_EXPERIENCE_REQUIRED_FIELDS, _TOOL_EXPERIENCE_FORBIDDEN_PRIVACY_KEYS, _TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS",
+      "write_learn_feedback (supports relevance_scope='persona_private' + persona_only=True skipping InstitutionalMemoryStore, enforcing exclusive sponsor_persona_id ownership, same-persona/same-tenant supersession isolation, and PersonaMemoryEntry expires_at persistence)",
+      "_normalize_payload, _validate_tool_experience, _scan_tool_experience_keys (strict typed validation, privacy & permission-key fail-closed guards, 8192 B size bound)"
+    ],
+    "services/persona/tool_experience.py": [
+      "tool_experience_projection_enabled (PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED rollback toggle)",
+      "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40, MAX_OBSERVED_TOOL_EXPERIENCES=5, MAX_EXPERIENCE_SUMMARY_CHARS=512, MAX_OBSERVED_TOOL_EXPERIENCES_BYTES=6144, MAX_EXPERIENCE_SOURCE_REFS=16, DEFAULT_EXPERIENCE_TTL_DAYS=90, MIN_REAL_WORKS_FOR_EXPERIENCE=2",
+      "consolidate_tool_measurements_for_experience (pre-consolidation hygiene: privacy/provenance check, simulation exclusion, synonym canonicalization, same-work retry collapsing, shared provider/adverse-market confounder detection, sample sufficiency gate, deterministic idempotent source_event_id)",
+      "PersistentToolExperienceOwner (composes P3-A measurements + PersistentHarnessOwner metadata.persona_harness.outbox with synchronous _prune_tool_experience_outbox cap + HarnessAdoption.deliver; denies consultable personas 403)",
+      "read_canonical_tool_experiences_http, project_relevant_tool_experiences, evaluate_tool_experience_decisions",
+      "run_authorized_tool_canary_comparison",
+      "register_tool_experience_routes (POST /api/personas/{persona_id}/tool-experiences/synthesize, GET /api/personas/{persona_id}/tool-experiences)",
+      "probe_p3b_tool_experience & CLI --probe (strictly read-only acceptance probe)"
+    ],
+    "services/persona/harness.py": [
+      "_HARNESS_PERMISSION_KEYS (+'tool_experiences')",
+      "_reflection_evidence (resolves kind='lesson' refs against verified delivered persona-private tool_usage_experience outbox records for the exact persona+tenant; preserves persona_harness_patch.v1.schema.json unchanged)"
+    ],
+    "services/persona/harness_adoption.py": [
+      "relevant_experiences (includes bounded scope-checked delivered persona-private tool experiences for tool_guidance/identity_inputs/skills patches)",
+      "HarnessAdoption._validate_receipt (verifies persona_private receipts carry non-empty persona_memory_ids and empty institutional_entry_ids==[], failing closed on institutional leakage)"
+    ],
+    "services/persona/harness_shadow_eval.py": [
+      "_extract_bundle_tool_context, _evaluate_tool_selection_arm",
+      "run_shadow_comparison (paired tool-selection criteria with mean_delta, variance, min/max delta, refusal-stop/citation/capability checks, explicit failure_cases and counter_evidence; backward-compatible for pure virtual-book bundles)"
+    ],
+    "services/persona/persona_cycle_controller.py": [
+      "PersonaCycleController._observe_tool_experiences, _write_tool_experiences, consume_run (Day N+1 bounded recall, post-turn tool_experience_decisions audit, Day N writeback hook)",
+      "CycleOwners.__init__ (+tool_experience_reader, +tool_experience_writer), observe_tool_experiences, write_tool_experiences"
+    ],
+    "services/persona/write_owner.py": [
+      "create_app (mounts register_tool_experience_routes via PersistentToolExperienceOwner)"
+    ],
+    "integrations/openclaw/persona_ooda_runtime.py": [
+      "build_brokered_cycle_prompt (conditional compact Tool experience guidance when Observe.tool_experiences is present; zero byte growth on static empty prompt)"
+    ],
+    "services/persona/test_tool_experience.py": [
+      "test_preconsolidation_synonyms_retries_shared_provider_outage_and_sample_sufficiency",
+      "test_memory_writeback_persona_private_isolation_idempotency_and_negative_guards",
+      "test_paired_deny_all_shadow_eval_variance_counter_evidence_canary_and_no_permission_elevation",
+      "test_p3b_real_two_cycle_day_n_writeback_day_n1_independent_readback_drift_isolation_rollback_and_probe",
+      "test_bounds_supersession_isolation_stale_drift_refusal_and_consultable_deny_all"
+    ],
+    "integrations/openclaw/test_persona_ooda_runtime.py": [
+      "test_brokered_prompt_includes_tool_experience_guidance_only_when_present_and_preserves_budget"
+    ]
+  },
+  "existing_implementation_inventory_and_reuse_matrix": {
+    "baseline_sha": "44e2bc59ca16dd5ecab943ad6764e4bd1e9c6786",
+    "reuse_matrix": [
+      {
+        "surface": "services/memory/learn_feedback_writeback.py (write_learn_feedback -> PersonaMemoryStore & InstitutionalMemoryStore)",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "services/memory/main.py (POST /api/memory/writebacks/learn-feedback)",
+        "named_consumers": [
+          "services/memory/main.py",
+          "services/persona/harness_adoption.py",
+          "services/persona/learning_feedback_bridge.py",
+          "services/persona/cognitive_loop_runtime.py",
+          "services/memory/test_research_finding_writeback.py"
+        ],
+        "notes": "Extended backward-compatibly for persona_private single-persona writeback (skipping InstitutionalMemoryStore) and typed tool_experience validation; all existing callers keep exact persona_and_committee + institutional behavior."
+      },
+      {
+        "surface": "services/persona/harness.py & services/persona/harness_adoption.py (PersistentHarnessOwner + metadata.persona_harness.outbox + HarnessAdoption)",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersistentPersonaOwner.try_metadata_cas (metadata.persona_harness)",
+        "named_consumers": [
+          "services/persona/write_owner.py",
+          "services/persona/harness_cycle.py",
+          "services/persona/harness_shadow_eval.py",
+          "services/persona/tool_experience.py"
+        ],
+        "notes": "Reuses existing durable outbox delivery/retry loop and paper+consultation adoption gate; adds synchronous write-time cap (MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40) on delivered tool-experience outbox rows."
+      },
+      {
+        "surface": "services/persona/tool_usage_measurements.py (P3-A PersistentToolMeasurementOwner)",
+        "disposition": "reused_unchanged",
+        "single_writer": "PersistentToolMeasurementOwner",
+        "named_consumers": [
+          "services/persona/write_owner.py",
+          "services/persona/tool_experience.py"
+        ],
+        "notes": "Consumes verified P3-A receipts, work summaries, and replay receipts directly without duplicating receipt persistence."
+      },
+      {
+        "surface": "services/persona/persona_cycle_controller.py & integrations/openclaw/persona_ooda_runtime.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaCycleController.consume_run",
+        "named_consumers": [
+          "services/persona/cron_ooda_closure.py",
+          "services/persona/harness_shadow_eval.py"
+        ],
+        "notes": "Reuses existing daily-cycle Observe, brokered turn, and prompt-budgeting path; zero second scheduler or OODA loop."
+      }
+    ]
+  },
+  "legacy_removal_report": {
+    "deleted_or_replaced_legacy_paths": [
+      "None deleted in this PR: full repository grep audit across services/ and integrations/ confirmed zero prior tool_usage_experience writer, duplicated tool-experience scorer, unscoped tool-experience reader, or text-as-fact tool learning module existed on dev (baseline 44e2bc59c). Existing relevant_experiences, HarnessAdoption, HarnessShadowEval, learn_feedback_writeback, and PersonaCycleController were extended in place without creating parallel paths."
+    ],
+    "retained_consumers_with_retirement_conditions": [
+      {
+        "surface": "HarnessAdoption.observe (paper virtual-book paired observation -> harness_experience)",
+        "named_consumers": [
+          "services/persona/harness_cycle.py",
+          "services/persona/harness.py",
+          "services/persona/test_harness_adoption.py"
+        ],
+        "owner": "Persona owner",
+        "retirement_condition": "Retained by design: paper virtual-book net-of-costs total return remains the authoritative strategy-outcome metric and is never replaced by tool cost/latency."
+      },
+      {
+        "surface": "Default persona_and_committee + institutional writeback path in services/memory/learn_feedback_writeback.py",
+        "named_consumers": [
+          "services/persona/learning_feedback_bridge.py",
+          "services/persona/harness_adoption.py (patch outcomes)",
+          "services/research/memory_writeback_worker.py",
+          "services/memory/test_research_finding_writeback.py"
+        ],
+        "owner": "Memory & Persona owners (MEMORY-WRITEBACK-WIRING-20261112)",
+        "retirement_condition": "Retained for cross-persona/committee-visible events (pool outcomes, consultation outcomes, postmortems, research findings); persona_private tool experiences opt into persona_only=true."
+      }
+    ],
+    "duplicate_service_audit": "Zero new dispatchers, schedulers, catalogs, queues, research engines, storage tables, files, or recurring jobs were created."
+  },
+  "verification": {
+    "unit_and_contract_tests": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py -k 'preconsolidation or memory_writeback_persona_private or paired_deny_all_shadow_eval or bounds_supersession'",
+        "result": "4 passed (part of 5/5 passed in 2.17s, exit 0)",
+        "proves": "Simulation exclusion, sample sufficiency gate, synonym consolidation, same-work retry collapsing, shared data-provider outage & bad-market confounder detection, persona_private Memory isolation (0 institutional writes), supersession isolation, privacy/permission fail-closed guards, paired deny-all shadow evaluation with variance/failure_cases/counter_evidence, authorized real-tool canary separation, zero permission elevation via HarnessPatch, bounded caps, stale-drift guard, and consultable deny-all."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py",
+        "result": "48 passed, 0 failed (included in 209 passed batch, exit 0)",
+        "proves": "Conditional Tool experience prompt guidance, zero static prompt byte regression (<= 6000 B headroom preserved), and TURN_INPUT_BYTES_BUDGET compliance."
+      }
+    ],
+    "service_integration_and_e2e_tests": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py::test_p3b_real_two_cycle_day_n_writeback_day_n1_independent_readback_drift_isolation_rollback_and_probe",
+        "result": "1 passed (part of 5/5 passed in 2.17s, exit 0)",
+        "proves": "Real two-cycle Day N -> Day N+1 live uvicorn Persona + live uvicorn Memory HTTP E2E with strict JWT auth: Day N writes persona-private tool experience + confounded bad-market negative experience and receives real Memory ack (institutional_entry_ids=[]); cross-persona recall denied 403 and committee/institutional return 0 hits; Day N+1 independent reader loads both experiences, Persona cites exact persona_memory:<id> ref to switch to authorized QuantLib tool while deferring confounded experience; Day N+2 detects profile_revision & tool_version drift requiring P0 snapshot re-read; live read-only CLI --probe passes; rollback switch disables new writes/injection while preserving readback and clean OODA completion."
+      }
+    ],
+    "ci_environment_simulation": [
+      {
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, statsmodels, QuantLib>; pytest.main([\"-q\", \"services/persona/test_tool_experience.py\", \"integrations/openclaw/test_persona_ooda_runtime.py\", \"services/memory/test_research_finding_writeback.py\"])'",
+        "result": "59 passed, 0 failed in 9.76s (exit 0)",
+        "proves": "All P3-B, OODA runtime, and learn-feedback writeback suites pass cleanly in pure-Python CI environments without scientific packages installed."
+      }
+    ],
+    "regression_suites": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/memory/test_research_finding_writeback.py services/memory/test_main.py services/persona/test_harness.py services/persona/test_harness_shadow_eval.py services/persona/test_harness_adoption.py services/persona/test_harness_cycle.py",
+        "result": "209 passed, 0 failed in 56.57s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_tool_usage_measurements.py",
+        "result": "143 passed, 0 failed in 126.82s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/memory --ignore=services/memory/test_main.py",
+        "result": "159 passed, 10 skipped, 0 failed in 22.60s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_pool_autonomy_cycle.py services/persona/test_tool_profile_revisions.py services/persona/test_tool_capability_requests.py",
+        "result": "86 passed (65 pool + 21 P1), 0 failed (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m py_compile <all changed files> && git diff --check origin/dev",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; 11 storage manifest unittests OK; ci_stage0 validate passed; py_compile & git diff --check clean)"
+      }
+    ],
+    "executable_readonly_acceptance_probe": {
+      "command": ".venv-pantheon/bin/python3 services/persona/tool_experience.py --probe --persona-url http://127.0.0.1:8105 --memory-url http://127.0.0.1:8086 --persona-id <persona_id> --tenant-id <tenant_id> --persona-auth-token <token> --memory-reader-token <reader_token> --other-persona-id <other_persona_id> --other-persona-token <other_token>",
+      "verified_in": "services/persona/test_tool_experience.py::test_p3b_real_two_cycle_day_n_writeback_day_n1_independent_readback_drift_isolation_rollback_and_probe"
+    }
+  },
+  "negative_samples": [
+    "Simulation-only receipts (is_simulation=true / producer='sim-worker') -> status='observation_held', reason='simulation_only_wait_real_evidence', write_eligible=false (0 canonical writes).",
+    "Single real work with 3 retries -> collapsed to work_count=1 (< MIN_REAL_WORKS_FOR_EXPERIENCE=2) -> status='observation_held', reason='insufficient_real_samples', write_eligible=false.",
+    "Opposite/adverse-market shared data-provider outage causing both OLS and QuantLib to fail -> outcome='confounded', recommendation='hold_confounded_wait_next_cycle', eligible_for_preference_promotion=false, confounders explicitly list same_data_provider_outage and shared_market_or_environment_confounder.",
+    "Receipts containing forbidden raw/secret keys (raw_params, api_key) or source_kind='natural_language' -> 403 privacy_violation_forbidden_field / unverified_receipt_provenance.",
+    "write_learn_feedback with relevance_scope='persona_private' + persona_only=false, cross-persona contributing_persona_ids, wrong write_authority, or permission keys (allowed_tools) -> rejected fail-closed.",
+    "Persona B recalling Persona A's private experience via live HTTP GET /api/memory/retrieve -> 403; Consultation committee session -> 0 hits; institutional scope -> 0 hits.",
+    "PersonaPatch attempting to add ungranted tool 'shell.exec' while citing genuine delivered tool_experience ref -> 422 refused with use_tool_capability_request & tool_guidance_outside_allowed_tools.",
+    "Paired deny-all shadow candidate misquoting an invented ref or ignoring a recorded refusal -> KEEP_BASE fail-closed.",
+    "Adopting a drifted tool experience (profile_revision/tool_version changed) without re-reading persona_capability_snapshot -> flagged disposition='stale_unverified_ignored', snapshot_drift_respected=false.",
+    "Consultable persona calling tool-experience synthesis -> 403 consultable_persona_forbidden; authorized canary in deny_all_mode=True or with ungranted tool -> 403."
+  ],
+  "rollback_and_readback": {
+    "mechanisms": [
+      "Set PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false on Persona owner and daily-cycle controller to immediately stop new tool-experience synthesis/writeback (POST /tool-experiences/synthesize returns 503 tool_experience_projection_disabled) and OODA Observe.tool_experiences injection while preserving all canonical Memory experiences, version/failure history, GET /tool-experiences readback, and normal OODA cycle completion.",
+      "Any adopted HarnessVersion can be rolled back immediately via existing POST /api/personas/{persona_id}/harness/rollback to rollback_target while retaining all recorded experiences and failure history."
+    ],
+    "verified_by": [
+      "services/persona/test_tool_experience.py::test_p3b_real_two_cycle_day_n_writeback_day_n1_independent_readback_drift_isolation_rollback_and_probe"
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "new_recurring_jobs": 0,
+    "new_storage_tables": 0,
+    "new_files_or_queues": 0,
+    "storage_manifest_check_passed": true,
+    "changed_existing_emitters_and_writers": [
+      {
+        "writer": "services/memory/learn_feedback_writeback.py -> existing memory.persona_memory_entries (persona_private, persona_only=true; 0 writes to memory.institutional_memory_entries)",
+        "cadence": "Event-driven on Day N tool-experience synthesis when >= MIN_REAL_WORKS_FOR_EXPERIENCE=2 real works exist; 0 recurring jobs",
+        "hosted_count_and_size": "3 enrolled dev personas x ~1-3 synthesized tool experiences/persona/day x <= ~2.5 KB typical (8192 B hard cap) = <= ~22.5 KB/day (~2 MB max over 90-day TTL across all 3 personas)",
+        "growth_per_day": "<= ~22.5 KB/day gross before 90-day TTL expiry/supersession; 0 B/day net steady-state once 90-day window stabilizes",
+        "cap": "MAX_TOOL_EXPERIENCE_BYTES=8192 per entry, MAX_EXPERIENCE_SUMMARY_CHARS=512, MAX_EXPERIENCE_SOURCE_REFS=16, idempotent deterministic source_event_id deduplication",
+        "cleanup": "Automatic 90-day TTL via PersonaMemoryEntry.expires_at (DEFAULT_EXPERIENCE_TTL_DAYS=90) archived by PersonaMemoryStore.archive_expired() + same-persona supersession via supersedes"
+      },
+      {
+        "writer": "services/persona/tool_experience.py -> existing persona.personas metadata.persona_harness.outbox (via PersistentHarnessOwner._mutate / try_metadata_cas)",
+        "cadence": "Event-driven on tool-experience synthesis; 0 recurring jobs",
+        "hosted_count_and_size": "3 enrolled dev personas x <=40 retained tool-experience outbox rows/persona x <= ~3 KB = <= ~120 KB/persona (<= ~360 KB total)",
+        "growth_per_day": "<= ~27 KB/day before reaching steady-state cap; 0 B/day net once MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 is reached",
+        "cap": "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 per persona",
+        "cleanup": "Synchronous write-time pruning of oldest delivered tool-experience intents in services/persona/tool_experience.py::_prune_tool_experience_outbox"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P3B-001",
+      "category": "hosted_deployment_and_acceptance",
+      "severity": "delivery_state",
+      "status": "open_post_merge",
+      "summary": "This PR delivers source implementation, unit/contract/CI-sim suites, real 2-cycle Day N/Day N+1 live uvicorn HTTP Persona+Memory E2E proof, paired deny-all shadow evaluation, authorized real-tool canary helper, and executable read-only CLI probe (services/persona/tool_experience.py --probe). Hosted dev deployment, live two-cycle hosted proof with release SHA/digest and trace IDs, and accepted status follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages pass.",
+      "recommended_owner": "Deployment coordinator / Persona & Memory owners"
+    },
+    {
+      "id": "RES-P3B-002",
+      "category": "storage_manifest_runtime_budget_registration",
+      "severity": "low",
+      "status": "open_followup_or_contract_amendment",
+      "summary": "Zero new storage tables, files, queues, or recurring jobs were introduced (scripts/check_storage_manifest.py passes with 0 failures), and full runtime budgets for the two changed existing writers (persona_private learn_feedback_writeback and metadata.persona_harness.outbox) are documented in this manifest. docs/operations/storage-manifest.json was outside the declared initial artifact contract for PERSONA-TOOL-P3-B-20261201; if independent review requires adding explicit runtime_budgets rows to docs/operations/storage-manifest.json before merge, Human/Ops can amend the task artifact-contract to include docs/operations/storage-manifest.json or track under RC3.",
+      "recommended_owner": "Human/Ops / Reviewer / RC3 storage owner"
+    },
+    {
+      "id": "RES-P3B-003",
+      "category": "downstream_tool_lifecycle_governance",
+      "severity": "informational",
+      "status": "owned_by_p3c",
+      "summary": "Governance-backed retention, deprioritization, disabling, revocation, and replacement of research tools consuming P3-A measurements and P3-B experiences is scoped to downstream task PERSONA-TOOL-P3-C-20261201.",
+      "recommended_owner": "PERSONA-TOOL-P3-C-20261201"
+    }
+  ]
+}

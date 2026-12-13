@@ -133,8 +133,47 @@ class Store:
             self.save(state)
 
 
+def is_paper_population(row: dict[str, Any]) -> bool:
+    """Paper stage for a ranked row: running, or a paper_owner trading persona whose paper binding is paused.
+
+    The BFF reads ``not_running`` whenever the binding is momentarily paused (the paper fleet reconciler pauses
+    every binding with reason_code ``market_input_*`` outside market data hours and on non-session days), so the
+    momentary binding status alone never decides membership. Retired, probe and non-trading rows stay out.
+    An operator pause (operator_requested_pause) is a policy choice: it still counts as paper, and the basis is
+    recorded per row by ``paper_population_basis`` so the owner states it explicitly.
+    """
+    stage = str(row.get("stage") or "").strip().lower()
+    if stage not in {"paper_running", "not_running"}:
+        return False
+    if stage == "not_running":
+        state = str(row.get("owner_lifecycle_state") or row.get("state") or "").strip().lower()
+        if state != "paper_owner":
+            return False
+    if row.get("trading_scope_admitted") is False or "outside_trading_scope" in (row.get("exclusion_codes") or []):
+        return False
+    if any("retired" in str(row.get(k) or "").lower() for k in ("binding_state", "binding_resolution", "runtime_resolution")):
+        return False
+    if _probe_persona(row):
+        return False
+    return True
+
+
+def paper_population_basis(row: dict[str, Any]) -> str | None:
+    if not is_paper_population(row):
+        return None
+    if str(row.get("stage") or "").strip().lower() == "paper_running":
+        return "binding_running"
+    reason = str(row.get("pause_reason_code") or row.get("binding_pause_reason_code") or "")
+    if reason.startswith("market_input_"):
+        return "market_input_pause"
+    if reason.startswith("operator_"):
+        return "operator_pause"
+    return "paper_owner_binding_not_running"
+
+
 def collect_evidence(
-    bff_url: str, quarter: str, headers: dict[str, str], fetch: Callable[..., Any] = _http
+    bff_url: str, quarter: str, headers: dict[str, str], fetch: Callable[..., Any] = _http,
+    skipped: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
     """Read the deterministic ranking; scores and refs are evidence, never recomputed here."""
     try:
@@ -171,16 +210,30 @@ def collect_evidence(
             break
         refs = [str(r.get("refId") or r.get("ref_id") or r.get("id")) for r in raw.get("evidence_refs") or []
                 if isinstance(r, dict) and (r.get("refId") or r.get("ref_id") or r.get("id"))]
-        if raw.get("source_confidence") == "unavailable" or raw.get("telemetry_resolution") == "missing" or not refs:
-            if raw.get("eligible") is False:  # explicit ineligible + missing evidence: skip only this row
+        if not refs:
+            # No ledger or telemetry evidence ref at all: no recommendation for this row, reason persisted.
+            if skipped is not None:
+                skipped.append({"persona_id": str(raw.get("persona_id")), "reason": "no_evidence_refs"})
+            continue
+        if raw.get("source_confidence") == "unavailable" or raw.get("telemetry_resolution") == "missing":
+            # Runtime monitoring is missing. A ranked, eligible row still rests on the binding-owned ledger
+            # valuation (its refs), so it is admitted; any other row is skipped with its reason.
+            if not (raw.get("eligible") is True and raw.get("rank") is not None
+                    and not isinstance(raw.get("rank"), bool)):
+                if skipped is not None:
+                    skipped.append({"persona_id": str(raw.get("persona_id")), "reason": "evidence_unavailable"})
                 continue
-            raise Degraded(f"evidence unavailable for persona {raw['persona_id']}")
         items.append({
             "persona_id": str(raw["persona_id"]), "name": raw.get("name"), "state": raw.get("owner_lifecycle_state"),
             "stage": raw.get("stage"), "score": raw.get("score"), "tier": raw.get("tier"),
             "session_id": raw.get("session_id"), "formula_version": raw.get("formula_version"),
             "eligible": raw.get("eligible"), "exclusion_codes": raw.get("exclusion_codes"),
             "components": raw.get("components"), "evidence_ref_ids": refs[:10],
+            "rank": raw.get("rank"), "deployment_stage": raw.get("deployment_stage"),
+            "binding_state": raw.get("binding_state"), "binding_resolution": raw.get("binding_resolution"),
+            "runtime_resolution": raw.get("runtime_resolution"),
+            "trading_scope_admitted": raw.get("trading_scope_admitted"),
+            "pause_reason_code": raw.get("pause_reason_code") or raw.get("binding_pause_reason_code"),
         })
     if not items:
         raise Degraded("no persona has admissible evidence")
@@ -222,9 +275,21 @@ def fixed_actions(item: dict[str, Any]) -> list[str]:
 
 
 def ask_agent(
-    items: list[dict[str, Any]], adapter_url: str, token: str, fetch: Callable[..., Any] = _http
+    items: list[dict[str, Any]], adapter_url: str, token: str, fetch: Callable[..., Any] = _http,
+    skipped: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    selected = {i["persona_id"]: fixed_actions(i) for i in items}
+    selected, valid = {}, []
+    for i in items:
+        try:
+            selected[i["persona_id"]] = fixed_actions(i)
+            valid.append(i)
+        except Degraded as exc:  # one row with invalid metrics yields no advice; the other rows still do
+            if skipped is None:
+                raise
+            skipped.append({"persona_id": i["persona_id"], "reason": str(exc)})
+    if not valid and skipped:  # nothing left to evaluate: the run itself is degraded with the first row's reason
+        raise Degraded(skipped[0]["reason"])
+    items = valid
     items = [{**i, "fixed_actions": selected[i["persona_id"]]} for i in items]
     kept = {(i["persona_id"], action): {
         "persona_id": i["persona_id"], "action_id": action,
@@ -428,8 +493,10 @@ def run_once(
     """Admit evidence before evaluation; failed admission creates no recommendation or proposal."""
     moment = datetime.fromtimestamp(now(), timezone.utc)
     quarter = quarter_of(moment)
+    skipped_rows: list[dict[str, Any]] = []
+    snapshot_id = None
     try:
-        items, snapshot = collect_evidence(bff_url, quarter, {**bff_headers, "X-Tenant-Id": tenant}, fetch)
+        items, snapshot = collect_evidence(bff_url, quarter, {**bff_headers, "X-Tenant-Id": tenant}, fetch, skipped_rows)
         try:
             admitted = admit_snapshot(ranking_store if ranking_store is not None else build_rankings_store(), snapshot)
         except Exception as exc:
@@ -444,18 +511,25 @@ def run_once(
                 state["results"][f"{quarter}|{snapshot_id}"] = {
                     "ranking_snapshot_id": snapshot_id, "items": [], "agent_status": "unavailable",
                     "evaluated_at": moment.isoformat(), "run_id": None,
-                    "paper_persona_ids": sorted(i["persona_id"] for i in items if i.get("stage") == "paper_running"),
+                    "paper_persona_ids": sorted(i["persona_id"] for i in items if is_paper_population(i)),
                 }
             store.update(remember_admission)
             recs = [
                 {**r, "recommendation_id": f"pm12-{quarter.lower()}-{r['persona_id']}-{r['action_id']}",
                  "ranking_snapshot_id": snapshot_id, "quarter": quarter, "governance_request": None}
-                for r in ask_agent(items, adapter_url, adapter_token, fetch)
+                for r in ask_agent(items, adapter_url, adapter_token, fetch, skipped_rows)
             ]
             reused = False
     except Degraded as exc:
-        record = {"status": "degraded", "reason": str(exc), "quarter": quarter, "created": 0, "at": moment.isoformat()}
-        store.update(lambda s: s.update(last_run=record))
+        record = {"status": "degraded", "reason": str(exc), "quarter": quarter, "created": 0, "at": moment.isoformat(),
+                  "skipped_rows": list(skipped_rows)}
+
+        def remember_degraded(state):
+            state["last_run"] = record
+            entry = state["results"].get(f"{quarter}|{snapshot_id}") if snapshot_id else None
+            if entry is not None and skipped_rows:  # admitted snapshot whose rows were all skipped keeps every reason
+                entry["skipped_rows"] = list(skipped_rows)
+        store.update(remember_degraded)
         return record
 
     run_id = f"persona-eval-{moment:%Y%m%dT%H%M%SZ}"
@@ -465,10 +539,15 @@ def run_once(
         nonlocal created, deduped, skipped, attempts, conflicts
         entry_result = {"ranking_snapshot_id": snapshot_id, "run_id": run_id, "evaluated_at": moment.isoformat(),
                         "provider": "fixed_rule", "mapping_version": MAPPING_VERSION, "items": recs,
-                        "paper_persona_ids": sorted(i["persona_id"] for i in items if str(i.get("stage") or "").lower() == "paper_running")}
+                        "paper_persona_ids": sorted(i["persona_id"] for i in items if is_paper_population(i)),
+                        "skipped_rows": skipped_rows,
+                        "paper_population_basis": {i["persona_id"]: paper_population_basis(i) for i in items
+                                                   if is_paper_population(i)}}
         if reused:
             entry_result.update({k: saved[k] for k in ("run_id", "evaluated_at")})
             entry_result["paper_persona_ids"] = saved.get("paper_persona_ids", entry_result["paper_persona_ids"])
+            entry_result["skipped_rows"] = saved.get("skipped_rows", entry_result["skipped_rows"])
+            entry_result["paper_population_basis"] = saved.get("paper_population_basis", entry_result["paper_population_basis"])
         state["results"][f"{quarter}|{snapshot_id}"] = entry_result
         state["latest"][quarter] = snapshot_id
         stale = sorted((v["evaluated_at"], k) for k, v in state["results"].items() if k.startswith(f"{quarter}|"))
@@ -599,7 +678,7 @@ def run_once(
     status_label = "degraded" if conflicts > 0 else "ok"
     record = {"status": status_label, "quarter": quarter, "ranking_snapshot_id": snapshot_id, "run_id": run_id,
               "reused": reused, "recommendations": len(recs), "created": created, "deduped": deduped,
-              "skipped": skipped, "at": moment.isoformat()}
+              "skipped": skipped, "at": moment.isoformat(), "skipped_rows": skipped_rows}
     record["routing_failures"] = sum((r.get("routing") or {}).get("status") == "degraded" for r in recs)
     if conflicts > 0:
         record["conflicts"] = conflicts
@@ -859,7 +938,7 @@ def nomination_rule(items: list[dict[str, Any]], quarter: str, *, min_days: int,
         return None, {**summary, "reason": reason}
     if min_days < 1 or min_orders < 1:
         return refuse("invalid_sample_thresholds")
-    paper = [i for i in items if i.get("stage") == "paper_running"]
+    paper = [i for i in items if is_paper_population(i)]
     if not paper:
         return refuse("no_paper_personas")
     if any(_fraction(i.get("score")) is None or i.get("rank") is None for i in paper):

@@ -43,7 +43,7 @@ def test_only_own_pending_decisions_for_confirmed_membership_are_superseded():
     assert len(writes) == 1
 
 
-def test_withdrawal_http_forwards_rotating_publication_credential_only_to_supersede(monkeypatch, tmp_path):
+def test_rotating_publication_credential_only_for_supersede_and_pool_escalations(monkeypatch, tmp_path):
     import io
     import pytest
     from services.persona import pool_autonomy_cycle as cycle
@@ -66,10 +66,13 @@ def test_withdrawal_http_forwards_rotating_publication_credential_only_to_supers
         assert requests[-1].get_header("X-pool-publication-authorization") == "Bearer " + token
     ports._urllib("POST", "evolution", "/api/evolution/proposals", "t1", {})
     assert requests[-1].get_header("X-pool-publication-authorization") is None
+    ports._urllib("POST", "evolution", "/api/evolution/proposals", "t1",
+                  {"metadata": {"operator_required": True, "decision_kind": "trial_admission", "paper_only": True}})
+    assert requests[-1].get_header("X-pool-publication-authorization") == "Bearer rotated-publication-token"
     credential_file.unlink()
     with pytest.raises(RuntimeError, match="Configured service credential unavailable"):
         ports._urllib("POST", "evolution", "/api/evolution/proposals/d/supersede", "t1", {})
-    assert len(requests) == 3
+    assert len(requests) == 4
 
 
 def m(ref, stage="active", weight=.5):
@@ -120,6 +123,8 @@ def test_consultation_opens_once_per_membership_then_verifies_published_memo():
         assert ports.envelope_publication_consultation(PERSONA, pool(m("a"), version=4), "pk-5") == {
             "state": "operator", "reason": "risk_persona_requires_operator", "memo_id": "memo-1", "pool_version": 3,
             "decision_id": opened[0].decision_id, "request_id": requests[0]["request_id"]}
+        ct.verify_published_memo = lambda *a, **k: ct.MemoCheck(False, "request_binding_mismatch")
+        assert ports.envelope_publication_consultation(PERSONA, pool(m("a"), version=4), "pk-5b")["state"] == "failed"
         ct.verify_published_memo = lambda *a, **k: ct.MemoCheck(True)
         ok = ports.envelope_publication_consultation(PERSONA, pool(m("a"), version=4), "pk-6")
     finally:
@@ -197,7 +202,8 @@ def test_operator_decision_id_binds_the_consultation_and_survives_daily_reweight
         calls.append((method, service, path))
         assert service == "evolution"
         if method == "POST":
-            store[body["decision_id"]] = {**body, "decision_state": "proposed", "review_chain": []}
+            store[body["decision_id"]] = {**body, "decision_state": "approved",
+                                          "review_chain": [{"decision_mode": "paper_auto_policy"}]}
             return store[body["decision_id"]]
         decision_id = path.rsplit("/", 1)[1]
         if decision_id not in store:
@@ -212,12 +218,13 @@ def test_operator_decision_id_binds_the_consultation_and_survives_daily_reweight
     decision_id = PoolPublishPort.publication_operator_decision_id(consult)
     assert decision_id.startswith("pool-publication-op-")
     assert ports.publication_operator_decision(PERSONA, consult) is None
-    assert ports.queue_publication_operator_decision(PERSONA, p, consult) == {"decision_id": decision_id, "status": "queued"}
+    decision = ports.queue_publication_operator_decision(PERSONA, p, consult)
+    assert decision["decision_id"] == decision_id and decision["decision_mode"] == "paper_auto_policy"
     body = store[decision_id]
     assert body["target_version"] == "5" and body["metadata"]["membership_digest"] == membership_digest(p)
     assert body["metadata"]["consultation_memo_id"] == "memo-9" and body["metadata"]["paper_only"] is True
     read = ports.publication_operator_decision(PERSONA, consult)
-    assert read["decision_id"] == decision_id and read["decision_state"] == "proposed"
+    assert read["decision_id"] == decision_id and read["decision_state"] == "approved"
     # a different membership (or pool version) is a different consultation, hence a different queue entry
     other = {**consult, "decision_id": envelope_publication_requirement("t1", "p1", pool(m("a")), 5).decision_id}
     assert PoolPublishPort.publication_operator_decision_id(other) != decision_id

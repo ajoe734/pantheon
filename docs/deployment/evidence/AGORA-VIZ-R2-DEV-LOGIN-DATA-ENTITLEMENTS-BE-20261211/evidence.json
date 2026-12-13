@@ -1,0 +1,24 @@
+{
+  "task_id": "AGORA-VIZ-R2-DEV-LOGIN-DATA-ENTITLEMENTS-BE-20261211",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "date": "2026-12-11",
+  "root_cause": "Dev-login JWTs carried no data_sources claims, so make_governed_library_entitlement_provider (claimed ∩ registry) returned an empty set and POST /bff/agora/library/installations/apply failed with 422 library_source_entitlement_missing.",
+  "changes": {
+    "services/control-plane/bff/auth/policy.py": "Finite non-wildcard _DEV_LOGIN_OPERATOR_DEFAULT_DATA_SOURCES (18 ids); bound on operator, operator_a, operator_b, test_admin; () on viewer, approver, risk_owner; PANTHEON_BFF_DEV_LOGIN_<IDENTITY>_DATA_SOURCES override (unset=default, ''=cleared, '*' and blanks stripped, deduplicated, sorted).",
+    "services/control-plane/bff/auth/handlers.py": "_dev_profile rejects requested data_sources/dataSources outside the profile grant (incl. wildcard, non-string, non-list) with 403 FORBIDDEN AUTH_DEV_LOGIN_ESCALATION_DENIED precondition_failed=data_sources; _issue_token adds data_sources claim only when non-empty.",
+    "unchanged_by_design": ["services/control-plane/bff/agora/trading_room/library_entitlement.py", "services/control-plane/bff/core/app_factory.py"]
+  },
+  "tests_added": {
+    "auth/test_policy.py": ["defaults per identity (registry and issued JWT)", "env override incl. wildcard stripping, explicit '' and whitespace", "escalation 403 matrix (8 cases)", "granted-subset accepted (list and csv)"],
+    "agora/trading_room/test_library_entitlement.py": "dev-login JWT -> extract_identity_jwt -> claimed_data_sources -> governed provider over the real registry union: operator_b allowed agora.candidate.members and winner_branch.branch_flow_daily, denied options.greeks; viewer gets set()"
+  },
+  "verification": {
+    "command": "pytest -q services/control-plane/bff/auth/ services/control-plane/bff/agora/trading_room/test_library_entitlement.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py",
+    "result": "108 passed, 0 failed",
+    "wider_dev_login_sweep": "521 passed, 5 skipped, 3 failed; the 3 failures (test_bff_persona_fleet_works_for_same_tenant_viewer_and_view_only_via_real_registry_read_contract, test_lifespan_lifecycle_and_clean_shutdown, test_loop_runs_control_room_and_downstream_replay) fail identically with policy.py/handlers.py reverted to base, so they are pre-existing and unrelated."
+  },
+  "redaction": "No credentials, secrets or tokens recorded; tests use synthetic client ids/secrets.",
+  "independent_review": "pending Antigravity2",
+  "hosted_proof": "pending: Agora Viz v2.3 Hosted Proof rerun after merge/deploy"
+}

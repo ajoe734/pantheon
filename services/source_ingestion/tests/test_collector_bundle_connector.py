@@ -862,9 +862,16 @@ def test_backfilled_market_rows_use_their_own_trade_date_as_event_time(tmp_path,
     adapter = adapter_for(files, [entry], tmp_path, source_id=source_id, source_type="market", platform=None,
                           attribution_required=True, dataset=dataset)
     records = adapter.pull().records
-    # Fetched in 2026, but each row is event-dated by its own trade date, and available when fetched.
+    # Fetched in 2026, but each row is event-dated by its own trade date.
     assert [r.metadata["event_time"] for r in records] == ["2024-11-12" + expected_time, "2025-03-04" + expected_time]
-    assert all(r.metadata["available_time"] == FETCHED and r.metadata["pit"]["validated"] for r in records)
+    assert all(r.metadata["pit"]["validated"] for r in records)
+    if dataset == "tw_price_daily":
+        # An official price is available from its publication; the fetch time is kept under its own name.
+        assert all(r.metadata["available_time"] == r.metadata["event_time"] for r in records)
+        assert all(r.metadata["collector_capture_time"] == FETCHED for r in records)
+    else:
+        assert all(r.metadata["available_time"] == FETCHED for r in records)
+        assert all("collector_capture_time" not in r.metadata for r in records)
     assert [r.metadata["trade_date"] for r in records] == ["2024-11-12", "2025-03-04"]
 
 
@@ -1165,9 +1172,10 @@ def test_rss_rfc2822_replay_is_stable_and_hash_mismatch_still_rejected(tmp_path)
 def test_rss_published_after_fetch_time_keeps_pit_failure(tmp_path):
     # the exact retained literal is later than this bundle's fetched_at: no time substitution
     adapter = _news_with_published(tmp_path, "Wed, 11 Nov 2026 04:37:00 GMT")
-    with pytest.raises(SourceEvidenceError, match="available_time must be >= event_time"):
-        adapter.pull()
-    assert raw_files(tmp_path) == []
+    result = adapter.pull()  # rejected per item, never stored, no time substitution
+    assert all("available_time must be >= event_time" in r["detail"] for r in result.observed["rejected_items"])
+    assert result.observed["rejected_item_count"] >= 1
+    assert not [r for r in result.records if r.metadata["event_time"] > r.metadata["available_time"]]
 
 
 _BAD_RFC2822 = ["Tue, 10 Nov 2026 01:00:00 +080", "Tue, 10 Nov 2026 01:00:00 +1260",
@@ -1225,8 +1233,9 @@ def test_recorded_rss_bundle_exact_literal_and_equivalent_iso_yield_same_instant
 
 
 def test_recorded_rss_bundle_negatives_future_time_order_and_hash(tmp_path):
-    with pytest.raises(SourceEvidenceError, match="available_time must be >= event_time"):
-        _pull_rss(tmp_path / "f", "Wed, 11 Nov 2026 04:37:00 GMT", fetched="2026-11-11T04:00:00Z")
+    future = _pull_rss(tmp_path / "f", "Wed, 11 Nov 2026 04:37:00 GMT", fetched="2026-11-11T04:00:00Z")
+    assert future.observed["rejected_item_count"] >= 1
+    assert all("available_time must be >= event_time" in r["detail"] for r in future.observed["rejected_items"])
     with pytest.raises(SourceEvidenceError, match="ISO-8601"):
         _pull_rss(tmp_path / "n", "Wed, 11 Nov 2026 04:37:00")
     with pytest.raises(SourceEvidenceError):
@@ -1876,7 +1885,10 @@ def _measure_real_size_sweep(tmp_path, monkeypatch, spec):
     # Allow two newest sessions during 48 hours. Scale the measured ordered
     # row rate (including metadata, newest replay and mixed-bundle overhead),
     # rather than multiplying a cold newest-session startup 488 times.
-    extrapolated = 2*(startup_seconds + startup_wall) + (history_seconds + history_wall)*488*count/history_rows
+    # Only the injected model clock (270ms per raw read, one 15s deadline per
+    # pull, the pause between pulls) is asserted; real wall time of the host is
+    # reported below for information and never compared to a bound.
+    extrapolated = 2*startup_seconds + history_seconds*488*count/history_rows
     assert extrapolated < 48 * 3600
     print("INTAKE_RATE " + json.dumps({"source": source, "days": 3, "unique_rows": len(seen),
           "pulls": len(batches), "rows_per_pull": batches, "model_seconds": sum(durations),
@@ -1884,7 +1896,8 @@ def _measure_real_size_sweep(tmp_path, monkeypatch, spec):
           "raw_reads": raw_reads[0], "peak_inflight": peak[0], "startup_model_seconds_with_pauses": startup_seconds,
           "startup_wall_seconds": startup_wall, "history_model_seconds_with_pauses": history_seconds,
           "history_wall_seconds": history_wall, "history_rows": history_rows,
-          "extrapolated_488_days_seconds": extrapolated}))
+          "extrapolated_488_days_seconds": extrapolated,
+          "extrapolated_with_host_wall_seconds": extrapolated + 2*startup_wall + history_wall*488*count/history_rows}))
     return extrapolated
 
 
@@ -2843,9 +2856,146 @@ def test_status_only_bundle_uses_normal_intake_without_price_writes(tmp_path, mo
         connector=a.connector())
     assert manifest.to_dict()['summary']['normalized_row_count'] == 1
     assert not list((store / 'normalized' / 'tw_price_daily').rglob('*'))
+    assert not list((store / 'normalized' / 'tw_market_status_capture').rglob('*'))
     assert not list((store / 'daily_bars' / '_manifest').glob('*.json'))
-    [capture] = list(_status_captures(list((store / 'normalized' / 'tw_market_status_capture').rglob('*.jsonl'))))
+    [capture] = list(_status_captures(list((store / 'keyed' / 'tw_market_status_capture').rglob('part-*.jsonl.gz'))))
     assert capture[0] == ('2026-11-10', 'TWSE') and capture[1]['status_known']
+
+
+def test_identical_suspension_bundle_redelivery_writes_zero_files_and_keeps_healthy_boundary(tmp_path, monkeypatch):
+    """AC1 & AC7: re-delivering an identical suspension collector bundle writes zero new files and
+    zero new bytes across raw/, normalized/, and keyed/, advances cursor cleanly, and stays healthy
+    on subsequent boundary revalidation; a later bundle with a new endDate still records new coverage."""
+    from types import SimpleNamespace
+    from services.source_ingestion.connectors.collector_bundle import _DEFER_ACK
+    from services.source_ingestion.daily_bars_store import KEYED_DATASETS, KeyedDatasetStore, valid_keyed_survivorship_summary
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    ep1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261110&response=json"
+    ep2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261111&response=json"
+
+    def _susp_bundle(run_id: str, finished: str, ep: str):
+        raw_bytes = json.dumps({"title": "TWTAWU", "row": [1, "2314", "台揚", "115/11/10", "8:00", "115/11/11", "8:00"]},
+                               ensure_ascii=False, sort_keys=True).encode("utf-8")
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        item = {
+            "id": "twse-suspension-2314-2026-11-10-2026-11-11-1",
+            "url": ep,
+            "fetched_at": finished,
+            "published_at": "2026-11-10T05:30:00Z",
+            "text": "TWSE TWTAWU 2314",
+            "lang": "zh-TW",
+            "dataset": "tw_trading_suspension",
+            "venue": "TWSE",
+            "exchange": "TWSE",
+            "symbol": "2314",
+            "security_name": "台揚",
+            "trade_date": "2026-11-10",
+            "suspended_date": "2026-11-10",
+            "resumed_date": "2026-11-11",
+            "api_endpoint": ep,
+        }
+        bsha = compute_bundle_sha256([sha])
+        manifest = {
+            "schema_version": "collector_bundle.v1",
+            "source_id": "collector-tw-trading-suspension",
+            "run_id": run_id,
+            "date": "2026-11-10",
+            "started_at": finished,
+            "finished_at": finished,
+            "status": "complete",
+            "terms_ref": "terms://twse",
+            "robots_decision": "allow",
+            "attribution": "TWSE",
+            "collector_version": "1.0.0",
+            "fetch_policy_hash": "f" * 64,
+            "bundle_sha256": bsha,
+            "items": [{
+                "item_id": item["id"], "url": ep, "content_sha256": sha,
+                "http_status": 200, "raw_path": f"raw/{sha}.json", "bytes": len(raw_bytes),
+            }],
+        }
+        prefix = f"bundles/collector-tw-trading-suspension/2026-11-10/{run_id}"
+        bfiles = {
+            f"{prefix}/manifest.json": json.dumps(manifest).encode("utf-8"),
+            f"{prefix}/items.jsonl": (json.dumps(item) + "\n").encode("utf-8"),
+            f"{prefix}/raw/{sha}.json": raw_bytes,
+        }
+        entry = {
+            "source_id": "collector-tw-trading-suspension", "date": "2026-11-10", "run_id": run_id,
+            "status": "complete", "finished_at": finished, "bundle_sha256": bsha,
+            "manifest_path": f"{prefix}/manifest.json", "items_path": f"{prefix}/items.jsonl",
+        }
+        return bfiles, entry
+
+    f1, e1 = _susp_bundle("run-1", "2026-11-10T07:05:00Z", ep1)
+    f2, e2 = _susp_bundle("run-2", "2026-11-10T08:05:00Z", ep1)  # identical bundle!
+    f3, e3 = _susp_bundle("run-3", "2026-11-11T07:05:00Z", ep2)  # new endDate!
+
+    store_root = tmp_path / "transport" / "store"
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(store_root))
+
+    def _run_pull(files, entries, cursor=None):
+        latest_finished = entries[-1]["finished_at"]
+        status_doc = {
+            "schema_version": "collector_status.v1",
+            "collector_version": "1.0.0",
+            "sources": {
+                "collector-tw-trading-suspension": {
+                    "source_id": "collector-tw-trading-suspension",
+                    "status": "ok",
+                    "last_run_at": latest_finished,
+                    "last_status": "complete",
+                    "last_run_id": entries[-1]["run_id"],
+                },
+            },
+        }
+        all_files = {**files, "status.json": json.dumps(status_doc).encode("utf-8")}
+        a = adapter_for(all_files, entries, tmp_path / "transport",
+                        source_id="collector-tw-trading-suspension", source_type="market",
+                        dataset="tw_trading_suspension", cadence_seconds=10**8)
+        token = _DEFER_ACK.set(True)
+        try:
+            res = a.pull(cursor=cursor, max_records=100)
+            if res.records:
+                MarketDataStorageWriter(store_root).write_run(
+                    result=SimpleNamespace(records=list(res.records), run=SimpleNamespace(ingest_run_id=f"ing-{entries[-1]['run_id']}")),
+                    connector=a.connector(),
+                )
+            if res.delivery is not None:
+                res.delivery.acknowledge()
+            return res
+        finally:
+            _DEFER_ACK.reset(token)
+
+    # 1. First bundle ingests into keyed store and writes raw boundary.
+    res1 = _run_pull(f1, [e1])
+    assert len(res1.records) == 1 and res1.complete is True
+    assert not (store_root / "normalized").exists()
+    snap_before = {p: (p.stat().st_size, p.stat().st_mtime_ns)
+                   for p in store_root.rglob("*") if p.is_file() and p.name != ".lock"}
+
+    # 2. Identical re-delivered bundle writes ZERO new files and ZERO new bytes!
+    res2 = _run_pull({**f1, **f2}, [e1, e2], cursor=res1.next_cursor)
+    assert res2.records == () and res2.no_new_data is True and res2.complete is True
+    assert res2.next_cursor != res1.next_cursor
+    snap_after = {p: (p.stat().st_size, p.stat().st_mtime_ns)
+                  for p in store_root.rglob("*") if p.is_file() and p.name != ".lock"}
+    assert snap_after == snap_before
+
+    # 3. Subsequent boundary revalidation at cursor=res2.next_cursor stays healthy with zero writes.
+    res2_check = _run_pull({**f1, **f2}, [e1, e2], cursor=res2.next_cursor)
+    assert res2_check.records == () and res2_check.no_new_data is True
+    assert res2_check.observed["health_state"] == "healthy"
+    assert {p: (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in store_root.rglob("*") if p.is_file() and p.name != ".lock"} == snap_before
+
+    # 4. New bundle with endDate=20261111 is NOT skipped and records 2026-11-11 coverage without rewriting 2026-11-10.
+    res3 = _run_pull({**f1, **f2, **f3}, [e1, e2, e3], cursor=res2.next_cursor)
+    assert len(res3.records) == 1
+    susp_store = KeyedDatasetStore(store_root, KEYED_DATASETS["tw_trading_suspension"])
+    cov_summary = valid_keyed_survivorship_summary(susp_store.read_manifest("2026-11-11"), base_dir=susp_store.base)
+    assert cov_summary is not None and cov_summary["windows"]["TWSE"] == [["2026-01-01", "2026-11-11", ep2]]
 
 
 def test_newest_price_precedes_recollection_even_with_later_fetch_timestamp(tmp_path, monkeypatch):
@@ -2871,3 +3021,1339 @@ def test_configured_provider_entry_accepts_status_bundle(tmp_path, monkeypatch):
     files, _ = _real_status_bundle(tmp_path, monkeypatch)
     _, records = pull_regime_records(files, tmp_path, monkeypatch, 'collector-tw-twse-price-history')
     assert len(records) == 1 and records[0].metadata['dataset'] == 'tw_market_status_capture'
+
+
+def _gdelt_bundle(published_a="2026-11-13T15:15:00Z", fetched="2026-11-13T15:11:21Z"):
+    files, entry, _ = make_bundle(source_id="collector-gdelt", run_id="run-g", date="2026-11-13",
+                                  finished="2026-11-13T15:20:00Z", fetched=fetched)
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+    rows[0]["published_at"] = published_a  # GDELT batch label after fetched_at
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    return files, entry
+
+
+def test_nonmarket_pit_violating_item_is_rejected_alone_and_cursor_advances(tmp_path):
+    files, entry = _gdelt_bundle()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    result = adapter.pull()
+    assert [r.source_id.split(":")[2] for r in result.records] == ["b"]
+    assert result.observed["rejected_item_count"] == 1
+    rej = result.observed["rejected_items"][0]
+    assert rej["item_id"] == "a" and rej["run_id"] == "run-g" and "available_time" in rej["detail"]
+    assert result.next_cursor.endswith("#run-g")
+    # repeated pulls from the advanced cursor neither fail nor redeliver
+    assert len(adapter.pull(cursor=result.next_cursor).records) == 0
+
+
+def test_nonmarket_bundle_with_all_items_rejected_is_acknowledged(tmp_path):
+    files, entry = _gdelt_bundle()
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+    for r in rows:
+        r["published_at"] = "2026-11-13T15:15:00Z"
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    result = adapter.pull()
+    assert result.records == () and result.observed["rejected_item_count"] == 2
+    assert result.next_cursor.endswith("#run-g")
+
+
+def _all_rejected(files):
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].splitlines()]
+    for r in rows:
+        r["published_at"] = "2026-11-13T15:15:00Z"
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    return files
+
+
+def _gdelt_scheduled(tmp_path, monkeypatch, *, all_rejected=False, max_records=100):
+    # Real provider adapter -> ConfiguredConnectorFetcher -> scheduler, as deployed.
+    import services.source_ingestion.connectors.collector_bundle as module
+    from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+    files, entry = _gdelt_bundle()
+    if all_rejected:
+        _all_rejected(files)
+    files["status.json"] = json.dumps({"sources": {"collector-gdelt": {
+        "status": "ok", "last_run_at": entry["finished_at"], "last_run_id": entry["run_id"]}}}).encode()
+    adapter = replace(adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                                  platform=None, publisher="gdelt"), connector_id="conn-truth")
+    real = module.observed_from_collector_status
+    monkeypatch.setattr(module, "observed_from_collector_status", lambda *a, **kw: real(
+        *a, **{**kw, "now": datetime(2026, 11, 13, 15, 21, tzinfo=timezone.utc)}))
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: adapter.transport)
+    store = JsonlConfiguredConnectorStore(tmp_path / "configured.jsonl")
+    store.upsert_config(adapter.connector(), {
+        "mode": "provider_owned_adapter", "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+        "adapter_config": {"source_id": "collector-gdelt", "source_type": "news", "publisher": "gdelt",
+                           "host": adapter.host, "raw_root": adapter.raw_root}, "max_records": max_records})
+    return adapter, store
+
+
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_nonmarket_rejection_scheduler_ticks_never_dead_letter(tmp_path, monkeypatch, all_rejected):
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    _, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=all_rejected)
+    for tick in range(3):
+        result = run_scheduler(tmp_path, store)
+        assert result.run.status.value == "completed" and not result.dlq_entries, tick
+        assert result.watermark.value.endswith("#run-g")
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        if tick == 0:
+            assert [r["item_id"] for r in outcome["observed"]["rejected_items"]] == (
+                ["a", "b"] if all_rejected else ["a"])
+            assert outcome["no_new_data"] is all_rejected
+        else:
+            assert outcome["no_new_data"] is True and outcome["observed"]["health_state"] == "healthy"
+
+
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_nonmarket_rejection_prefix_cut_by_output_cap_progresses_across_ticks(tmp_path, monkeypatch, all_rejected):
+    # Review P1: max_records=1 cuts the complete bundle after rejected "a" (no deadline, no
+    # rejection bound). The rejected prefix is acknowledged; each rejection is recorded once.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    _, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=all_rejected, max_records=1)
+    seen, delivered = [], []
+    for _ in range(3):
+        run = run_scheduler(tmp_path, store)
+        assert run.run.status.value == "completed" and not run.dlq_entries
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        seen.extend(r["item_id"] for r in outcome["observed"].get("rejected_items", ()))
+        delivered.extend(r.source_id.split(":")[2] for r in run.records)
+    assert seen == (["a", "b"] if all_rejected else ["a"])
+    assert delivered == ([] if all_rejected else ["b"])
+    assert run.watermark.value.endswith("#run-g")
+    assert outcome["no_new_data"] is True
+
+
+def test_nonmarket_rejected_item_raw_is_still_hash_verified_and_never_stored(tmp_path):
+    files, entry = _gdelt_bundle()
+    raw_a = next(k for k, v in files.items() if v == b"<html>post a</html>")
+    good = adapter_for(dict(files), [entry], tmp_path / "ok", source_id="collector-gdelt", source_type="news",
+                       platform=None, publisher="gdelt")
+    good.pull()
+    stored = {p.read_bytes() for p in Path(good.raw_root).rglob("*.html")}
+    assert stored == {b"<html>post b</html>"}  # rejected raw is never stored
+    files[raw_a] = b"tampered"
+    bad = adapter_for(files, [entry], tmp_path / "bad", source_id="collector-gdelt", source_type="news",
+                      platform=None, publisher="gdelt")
+    with pytest.raises(SourceEvidenceError, match="hash mismatch"):
+        bad.pull()
+
+
+def test_nonmarket_rejection_overflow_records_every_rejection_across_pulls(tmp_path):
+    files, entries = {}, []
+    for n in range(26):
+        part, entry = _gdelt_bundle()
+        run = f"run-g-{n:02d}"
+        entries.append({**entry, "run_id": run})
+        for name, data in _all_rejected(part).items():
+            if name.endswith("/manifest.json"):
+                data = json.dumps({**json.loads(data), "run_id": run}).encode()
+            files[name.replace("/run-g/", f"/{run}/")] = data
+    adapter = adapter_for(files, entries, tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    first = adapter.pull()
+    assert first.observed["rejected_item_count"] == len(first.observed["rejected_items"]) == 50
+    assert first.next_cursor.endswith("#run-g-24") and first.no_new_data and not first.complete
+    second = adapter.pull(cursor=first.next_cursor)
+    assert [(r["run_id"], r["item_id"]) for r in second.observed["rejected_items"]] == [
+        ("run-g-25", "a"), ("run-g-25", "b")]
+    assert second.next_cursor.endswith("#run-g-25") and second.complete
+
+
+def _read_pressure(monkeypatch, adapter, after):
+    # Advance the monotonic clock past the read budget right after a chosen raw read.
+    import types
+    import time as real_time
+    import services.source_ingestion.connectors.collector_bundle as module
+    clock = [real_time.monotonic()]
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    real_read = adapter.transport.read
+
+    def read(path, **kwargs):
+        data = real_read(path, **kwargs)
+        if "/raw/" in path and after(path):
+            clock[0] += 10_000.0
+        return data
+
+    monkeypatch.setattr(adapter.transport, "read", read)
+
+
+@pytest.mark.parametrize("cut", ["between_bundles", "inside_next_bundle"])
+def test_nonmarket_rejection_only_prefix_survives_deadline_across_scheduler_ticks(tmp_path, monkeypatch, cut):
+    # All-rejected run-g, then a later complete run-g2 (also all rejected when the cut is inside it:
+    # the deadline stops its ordered raw check after the first row).
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=True)
+    files, entry2, _ = make_bundle(source_id="collector-gdelt", run_id="run-g2", date="2026-11-13",
+                                   finished="2026-11-13T15:40:00Z", fetched="2026-11-13T15:35:00Z")
+    base = "bundles/collector-gdelt/2026-11-13/run-g2"
+    if cut == "inside_next_bundle":
+        rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+        for r in rows:
+            r["published_at"] = "2026-11-13T15:45:00Z"
+        files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    index = json.loads(adapter.transport.files["bundles/index.json"])
+    adapter.transport.files.update(files)
+    adapter.transport.files["bundles/index.json"] = json.dumps({"bundles": [*index["bundles"], entry2]}).encode()
+    adapter.transport.files["status.json"] = json.dumps({"sources": {"collector-gdelt": {
+        "status": "ok", "last_run_at": entry2["finished_at"], "last_run_id": entry2["run_id"]}}}).encode()
+    reads: list[str] = []
+
+    def after(path):
+        reads.append(path)
+        if cut == "between_bundles":  # deadline spent right after run-g's last rejected raw verified
+            return "/run-g/" in path and sum("/run-g/" in p for p in reads) == 2
+        return "/run-g2/" in path and sum("/run-g2/" in p for p in reads) == 1
+
+    _read_pressure(monkeypatch, adapter, after)
+    first = run_scheduler(tmp_path, store)
+    assert first.run.status.value == "completed" and not first.dlq_entries and first.records == ()
+    outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+    assert outcome["no_new_data"] is True and outcome["complete"] is False
+    assert outcome["observed"]["continuation_pending"] is True
+    assert "collector_rejection_deadline_continuation" in outcome["observed"]["reasons"]
+    if cut == "between_bundles":
+        assert first.watermark.value.endswith("#run-g")
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [
+            ("run-g", "a"), ("run-g", "b")]
+    else:  # verified per-item progress inside the second bundle is kept
+        assert first.watermark.value.endswith("#run-g2|items=1")
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [
+            ("run-g", "a"), ("run-g", "b"), ("run-g2", "a")]
+    later = run_scheduler(tmp_path, store)  # continues from the acknowledged prefix
+    assert later.run.status.value == "completed" and not later.dlq_entries
+    assert later.watermark.value.endswith("#run-g2")
+    outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+    if cut == "inside_next_bundle":
+        assert later.records == ()
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [("run-g2", "b")]
+    else:
+        assert sorted(r.source_id.split(":")[2] for r in later.records) == ["a", "b"]
+    steady = run_scheduler(tmp_path, store)
+    assert steady.run.status.value == "completed" and not steady.dlq_entries and steady.records == ()
+    assert JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]["no_new_data"]
+
+
+def test_first_rejected_bundle_progresses_per_item_under_read_budget(tmp_path, monkeypatch):
+    # Review P1: the first pending bundle holds two rejected items and every raw read spends
+    # the whole budget. Each scheduler tick keeps its hash-verified rejection progress.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=True)
+    _read_pressure(monkeypatch, adapter, lambda path: True)
+    seen = []
+    for _ in range(3):
+        run = run_scheduler(tmp_path, store)
+        assert run.run.status.value == "completed" and not run.dlq_entries and run.records == ()
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        seen.extend(r["item_id"] for r in outcome["observed"].get("rejected_items", ()))
+        assert outcome["no_new_data"] is True
+    assert seen == ["a", "b"]  # each rejection recorded exactly once
+    assert run.watermark.value.endswith("#run-g")
+
+
+def test_first_bundle_mixed_rows_keep_manifest_order_under_read_budget(tmp_path, monkeypatch):
+    # Rejected "a" before kept "b": the cut after "a" acknowledges only "a"; "b" lands next tick.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch)
+    _read_pressure(monkeypatch, adapter, lambda path: True)
+    first = run_scheduler(tmp_path, store)
+    assert first.run.status.value == "completed" and not first.dlq_entries and first.records == ()
+    assert first.watermark.value.endswith("#run-g|items=1")
+    second = run_scheduler(tmp_path, store)
+    assert not second.dlq_entries and [r.source_id.split(":")[2] for r in second.records] == ["b"]
+    assert second.watermark.value.endswith("#run-g")
+    stored = {p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.read_bytes().startswith(b"<html>")}
+    assert stored == {b"<html>post b</html>"}  # rejected raw is never stored
+
+
+def test_nonmarket_connector_fault_still_fails_the_pull(tmp_path, monkeypatch):
+    # Owner B1: a connector allowed-use fault is not a per-item rejection. It fails the pull
+    # with no cursor advance and nothing acknowledged, even on a bundle with a PIT-late item.
+    from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+    files, entry = _gdelt_bundle()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    real = CollectorBundleAdapter.connector
+
+    def unsafe(self):
+        c = real(self)
+        return replace(c, license_policy=replace(c.license_policy, allowed_use=("research", "broker_execution")))
+
+    monkeypatch.setattr(CollectorBundleAdapter, "connector", unsafe)
+    with pytest.raises(SourceEvidenceError, match="allowed_use"):
+        adapter.pull()
+    assert not list(Path(adapter.raw_root).rglob("*.html"))
+    assert not list(Path(adapter.raw_root).rglob("resume_cursor*"))
+
+
+# ---------------------------------------------------------------------------
+# DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204 (SD §8.2 / §8.5)
+# ---------------------------------------------------------------------------
+
+
+def _make_social_theme_bundle(
+    posts: list[dict],
+    *,
+    source_id: str = "collector-tw-ptt-stock",
+    run_id: str = "run-w47",
+    date: str = "2026-11-18",
+    finished: str = "2026-11-18T09:05:00Z",
+    status: str = "complete",
+    terms_ref: str = "https://www.ptt.cc/robots.txt (read 2026-11-10)",
+    robots_decision: str = "allowed",
+    attribution: str | None = None,
+):
+    manifest_items, rows, files = [], [], {}
+    base = f"bundles/{source_id}/{date}/{run_id}"
+    for p in posts:
+        item_id = p["id"]
+        raw_bytes = json.dumps({"id": item_id, "text": p["text"]}, ensure_ascii=False).encode("utf-8")
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        manifest_items.append({
+            "item_id": item_id,
+            "url": p.get("url") or f"https://www.ptt.cc/bbs/Stock/{item_id}.html",
+            "http_status": 200,
+            "content_sha256": sha,
+            "raw_path": f"raw/{sha}.json",
+            "bytes": len(raw_bytes),
+        })
+        rows.append({
+            "id": item_id,
+            "url": p.get("url") or f"https://www.ptt.cc/bbs/Stock/{item_id}.html",
+            "fetched_at": p.get("fetched_at") or f"{date}T09:00:00Z",
+            "published_at": p.get("published_at") or f"{date}T08:00:00Z",
+            "text": p["text"],
+            "title": p.get("title") or p["text"][:80],
+            "lang": "zh-TW",
+            "hashed_author": p.get("hashed_author") or hashlib.sha256(f"author-{item_id}".encode()).hexdigest(),
+            "metrics": p.get("metrics") or {"push_count": 20, "sentiment": "bullish"},
+            **({"symbols": p["symbols"]} if "symbols" in p else {}),
+        })
+        files[f"{base}/raw/{sha}.json"] = raw_bytes
+    manifest = {
+        "schema_version": "collector_bundle.v1",
+        "source_id": source_id,
+        "run_id": run_id,
+        "collector_version": "1.0.0",
+        "started_at": f"{date}T09:00:00Z",
+        "finished_at": finished,
+        "fetch_policy_hash": "fph-theme",
+        "robots_decision": robots_decision,
+        "terms_ref": terms_ref,
+        "items": manifest_items,
+        "status": status,
+        "bundle_sha256": compute_bundle_sha256([m["content_sha256"] for m in manifest_items]),
+    }
+    if attribution:
+        manifest["attribution"] = attribution
+    files[f"{base}/manifest.json"] = json.dumps(manifest).encode("utf-8")
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows).encode("utf-8")
+    entry = {
+        "source_id": source_id,
+        "date": date,
+        "run_id": run_id,
+        "finished_at": finished,
+        "status": status,
+        "bundle_sha256": manifest["bundle_sha256"],
+    }
+    return files, entry, manifest
+
+
+def test_weekly_community_theme_closed_week_availability_and_daily_features_preserved(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    monkeypatch.setattr(cb, "stored_instrument_authority", lambda *a: pytest.fail("unexpected price scan"))
+    posts = [
+        {
+            "id": "ptt-1",
+            "title": "台積電月營收創高 外資調升目標價",
+            "text": "台積電月營收創高，先進製程產能滿載，外資連續買超帶動半導體族群上攻。",
+            "symbols": ["2330.TW"],
+            "metrics": {"push_count": 85, "sentiment": "bullish"},
+        },
+        {
+            "id": "ptt-2",
+            "title": "AI伺服器供應鏈法說會焦點整理",
+            "text": "鴻海與台積電受惠AI伺服器出貨成長，法人關注毛利率與營收年增率變化。",
+            "symbols": ["2330.TW", "2317.TW"],
+            "metrics": {"push_count": 42, "sentiment": "bullish"},
+        },
+    ]
+    files, entry, _ = _make_social_theme_bundle(posts, date="2026-11-18", finished="2026-11-18T09:05:00Z")
+    files["status.json"] = json.dumps({
+        "sources": {
+            "collector-tw-ptt-stock": {
+                "status": "ok",
+                "last_run_at": "2026-11-18T09:05:00Z",
+                "last_run_id": "run-w47",
+            }
+        }
+    }).encode("utf-8")
+
+    # 2026-11-19T03:00:00Z: day 2026-11-18 closed, but ISO week 2026-W47 does NOT close until 2026-11-22T16:00:00Z.
+    def make_adapter(now_dt: datetime) -> CollectorBundleAdapter:
+        return adapter_for(
+            files,
+            [entry],
+            tmp_path,
+            source_id="collector-tw-ptt-stock",
+            source_type="social",
+            platform="ptt",
+            dataset="collector_social_posts",
+            max_records=50,
+            clock=lambda: now_dt,
+        )
+
+    open_week = make_adapter(datetime(2026, 11, 19, 3, 0, tzinfo=timezone.utc))
+    with cb.deferred_collector_acknowledgement():
+        first = open_week.pull()
+    daily_features = [r for r in first.records if r.metadata.get("dataset") == "tw_community_daily"]
+    themes = [r for r in first.records if r.metadata.get("record_kind") == "community_theme"]
+    raw_posts = [r for r in first.records if r.source_type.value == "social" and not r.metadata.get("record_kind")]
+    assert len(raw_posts) == 2
+    assert {r.metadata["symbol"] for r in daily_features} == {"2330.TWSE", "2317.TWSE"}
+    assert themes == []  # week 2026-W47 is still open: zero lookahead
+    first.delivery.validate(first.records)
+    first.delivery.acknowledge()
+
+    # Still 1 second before week close (2026-11-22T15:59:59Z): must NOT emit yet.
+    pre_close = make_adapter(datetime(2026, 11, 22, 15, 59, 59, tzinfo=timezone.utc))
+    with cb.deferred_collector_acknowledgement():
+        before_close = pre_close.pull(cursor=first.next_cursor)
+    assert before_close.records == ()
+
+    # At exact week close (2026-11-22T16:00:00Z = Monday 00:00 Asia/Taipei): closed-week theme flushes!
+    after_close = make_adapter(datetime(2026, 11, 22, 16, 0, 0, tzinfo=timezone.utc))
+    with cb.deferred_collector_acknowledgement():
+        flushed = after_close.pull(cursor=first.next_cursor)
+    assert len(flushed.records) == 1
+    theme = flushed.records[0]
+    md = theme.metadata
+    assert theme.source_type.value == "social"
+    assert md["record_kind"] == "community_theme"
+    assert md["kind"] == "theme_digest"
+    assert md["origin"] == "community_theme"
+    assert md["dataset"] == "collector_social_posts"
+    assert md["platform"] == "ptt"
+    assert md["available_time"] == "2026-11-22T16:00:00Z"
+    assert md["event_time"] <= md["available_time"]
+    assert md["pit"]["validated"] is True
+    assert md["redistribution_allowed"] is False
+    assert md["direct_execution_allowed"] is False
+    assert md["license_scope"] == "collector_public_web"
+    assert md["platform_policy_ref"] == "https://www.ptt.cc/robots.txt (read 2026-11-10)"
+    assert md["author_id_hash"].startswith("aggregate:")
+    assert md["community_theme"]["iso_week"] == "2026-W47"
+    assert md["community_theme"]["week_close_utc"] == "2026-11-22T16:00:00Z"
+    assert md["community_theme"]["selected_post_count"] == 2
+    assert len(md["source_records"]) == 2
+    assert {sr["post_id"] for sr in md["source_records"]} == {"ptt-1", "ptt-2"}
+    assert all(sr["source_id"].startswith("collector:collector-tw-ptt-stock:") for sr in md["source_records"])
+    assert all(sr["content_hash"].startswith("sha256:") and sr["raw_uri"].startswith("raw/") for sr in md["source_records"])
+    assert "台積電月營收創高，先進製程產能滿載" in md["body"]
+    flushed.delivery.validate(flushed.records)
+    flushed.delivery.acknowledge()
+
+    # Replay & retry after acknowledgement: zero duplicate theme digests.
+    with cb.deferred_collector_acknowledgement():
+        replay_empty = after_close.pull(cursor=first.next_cursor)
+        replay_full = after_close.pull(cursor=None)
+    assert replay_empty.records == ()
+    assert [r for r in replay_full.records if r.metadata.get("record_kind") == "community_theme"] == []
+
+
+def test_weekly_community_theme_unacknowledged_and_partial_source_negative_controls(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    posts = [
+        {
+            "id": "ptt-u1",
+            "title": "台積電法說會外資觀點",
+            "text": "台積電法說會釋出資本支出上修訊號，半導體族群量能放大。",
+            "metrics": {"push_count": 50, "sentiment": "bullish"},
+        }
+    ]
+    files, entry, _ = _make_social_theme_bundle(posts, date="2026-11-18", finished="2026-11-18T09:05:00Z")
+    closed_now = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
+    adapter = adapter_for(
+        files, [entry], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", clock=lambda: closed_now,
+    )
+
+    # 1. Deferred pull WITHOUT acknowledge() writes nothing to community_ledger or community_emitted.
+    with cb.deferred_collector_acknowledgement():
+        unacked = adapter.pull()
+    assert len([r for r in unacked.records if r.metadata.get("record_kind") == "community_theme"]) == 1
+    assert not adapter._community_ledger_path().exists()
+    assert not adapter._community_ledger_path().with_name("community_emitted.jsonl").exists()
+
+    # 2. Unacknowledged (persisted=False) ledger line is ignored by configured ingestion.
+    unacked_entry = cb.community_theme_ledger_entries(
+        [r for r in unacked.records if not r.metadata.get("record_kind")],
+        seen_at="2026-11-24T01:00:00Z", now=closed_now, default_platform="ptt",
+    )[0]
+    ledger_path = adapter._community_ledger_path()
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(json.dumps({**unacked_entry, "persisted": False}) + "\n", encoding="utf-8")
+    with cb.deferred_collector_acknowledgement():
+        empty_from_unacked = adapter.pull(cursor=unacked.next_cursor)
+    assert [r for r in empty_from_unacked.records if r.metadata.get("record_kind") == "community_theme"] == []
+
+    # 3. Retry with proper acknowledge() succeeds once, then next retry emits 0 duplicates.
+    with cb.deferred_collector_acknowledgement():
+        retry_ok = adapter.pull()
+    assert len([r for r in retry_ok.records if r.metadata.get("record_kind") == "community_theme"]) == 1
+    retry_ok.delivery.validate(retry_ok.records)
+    retry_ok.delivery.acknowledge()
+    with cb.deferred_collector_acknowledgement():
+        second_retry = adapter.pull()
+    assert [r for r in second_retry.records if r.metadata.get("record_kind") == "community_theme"] == []
+
+    # 4. Partial and paused bundles never produce weekly community themes.
+    for bad_status in ("partial", "paused"):
+        bad_files, bad_entry, _ = _make_social_theme_bundle(
+            posts, date="2026-11-18", finished="2026-11-18T09:05:00Z", status=bad_status, run_id=f"run-{bad_status}",
+        )
+        bad_adapter = adapter_for(
+            bad_files, [bad_entry], tmp_path / bad_status,
+            source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+            dataset="collector_social_posts", clock=lambda: closed_now,
+        )
+        with cb.deferred_collector_acknowledgement():
+            bad_res = bad_adapter.pull()
+        assert [r for r in bad_res.records if r.metadata.get("record_kind") == "community_theme"] == []
+        bad_res.delivery.validate(bad_res.records)
+        bad_res.delivery.acknowledge()
+        assert not bad_adapter._community_ledger_path().exists()
+
+
+def test_weekly_community_theme_bounded_selection_and_author_dominance_control(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    dominant_author = hashlib.sha256(b"spammer-author").hexdigest()
+    posts = []
+    # 7 posts from one dominant author (> 50% of 12 total posts) with engagement=20
+    for i in range(7):
+        posts.append({
+            "id": f"dom-{i}",
+            "title": f"台股半導體籌碼觀察 #{i}",
+            "text": f"台股半導體族群第{i}篇重複觀察，台積電成交量放大但須留意追高風險。",
+            "hashed_author": dominant_author,
+            "metrics": {"push_count": 20, "sentiment": "bullish"},
+        })
+    # 5 posts from distinct authors with engagement=15..19
+    for i in range(5):
+        posts.append({
+            "id": f"ind-{i}",
+            "title": f"台積電營收與外資動向獨立分析 #{i}",
+            "text": f"獨立作者{i}指出台積電月營收年增率與外資買超呈正向動能，值得驗證。" + (" 補充分析細節" * 40),
+            "hashed_author": hashlib.sha256(f"ind-author-{i}".encode()).hexdigest(),
+            "metrics": {"push_count": 15 + i, "sentiment": "bullish"},
+        })
+    files, entry, _ = _make_social_theme_bundle(posts, date="2026-11-18", finished="2026-11-18T09:05:00Z")
+    adapter = adapter_for(
+        files, [entry], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", clock=lambda: datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc),
+    )
+    res = adapter.pull()
+    themes = [r for r in res.records if r.metadata.get("record_kind") == "community_theme"]
+    assert len(themes) == 1
+    theme = themes[0]
+    ct = theme.metadata["community_theme"]
+    selected_sources = theme.metadata["source_records"]
+    assert ct["author_dominance_downweighted"] is True
+    assert ct["candidate_post_count"] == 12
+    assert ct["selected_post_count"] <= cb.COMMUNITY_THEME_MAX_POSTS
+    assert len(selected_sources) == ct["selected_post_count"]
+    # Non-dominant authors rank ahead of the down-weighted dominant author.
+    assert all(sr["post_id"].startswith("ind-") for sr in selected_sources[:5])
+    # Per-author cap holds strictly (at most 2 posts from dominant author).
+    dominant_selected = [sr for sr in selected_sources if sr["author_id_hash"] == dominant_author]
+    assert len(dominant_selected) <= cb.COMMUNITY_THEME_MAX_POSTS_PER_AUTHOR
+    assert all(sr["weight"] < 1.0 for sr in dominant_selected)
+    # Body stays strictly bounded.
+    assert len(theme.metadata["body"]) <= cb.COMMUNITY_THEME_MAX_BODY_CHARS
+
+
+def test_weekly_community_theme_tenant_and_platform_isolation(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    now = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
+    common_meta = {
+        "license_scope": "collector_public_web",
+        "access_scope": ["research"],
+        "entitlement_tags": ["social-research"],
+        "event_time": "2026-11-18T08:00:00Z",
+        "available_time": "2026-11-18T09:00:00Z",
+        "platform_policy_ref": "https://example.test/terms",
+        "robots_decision": "allowed",
+        "trust_score": 0.3,
+        "content_hash": "sha256:" + "a" * 64,
+        "raw_uri": "raw/sample.json",
+    }
+    records = [
+        SourceRecord(
+            source_id="src-ta-ptt", connector_id="c1", source_type="social",
+            title="台積電營收動能 PTT TenantA", content_ref="https://ptt.cc/ta",
+            metadata={**common_meta, "tenant_id": "tenant-alpha", "platform": "ptt", "post_id": "p1",
+                      "author_id_hash": hashlib.sha256(b"a1").hexdigest(),
+                      "body": "TENANT_ALPHA_PTT_MARKER 台積電月營收成長帶動半導體動能。"},
+        ),
+        SourceRecord(
+            source_id="src-tb-ptt", connector_id="c2", source_type="social",
+            title="聯發科外資買超 PTT TenantB", content_ref="https://ptt.cc/tb",
+            metadata={**common_meta, "tenant_id": "tenant-beta", "platform": "ptt", "post_id": "p2",
+                      "author_id_hash": hashlib.sha256(b"b1").hexdigest(),
+                      "body": "TENANT_BETA_PTT_MARKER 聯發科外資連買與營收年增率同步轉強。"},
+        ),
+        SourceRecord(
+            source_id="src-ta-threads", connector_id="c3", source_type="social",
+            title="鴻海AI伺服器 Threads TenantA", content_ref="https://threads.com/ta",
+            metadata={**common_meta, "tenant_id": "tenant-alpha", "platform": "threads", "post_id": "t1",
+                      "author_id_hash": hashlib.sha256(b"c1").hexdigest(),
+                      "body": "TENANT_ALPHA_THREADS_MARKER 鴻海AI伺服器出貨推升毛利率展望。"},
+        ),
+    ]
+    entries = cb.community_theme_ledger_entries(records, seen_at="2026-11-18T09:05:00Z", now=now)
+    ledger = {e["key"]: e for e in entries}
+    rows = cb.community_theme_rows_from_ledger(ledger, now=now)
+    theme_records = cb.community_theme_rows_to_records(
+        rows, connector_id="conn-iso", collector_source_id="collector-iso",
+    )
+    assert len(theme_records) == 3
+    by_scope = {(r.metadata["tenant_id"], r.metadata["platform"]): r for r in theme_records}
+    assert set(by_scope) == {("tenant-alpha", "ptt"), ("tenant-beta", "ptt"), ("tenant-alpha", "threads")}
+    assert "TENANT_ALPHA_PTT_MARKER" in by_scope[("tenant-alpha", "ptt")].metadata["body"]
+    assert "TENANT_BETA_PTT_MARKER" not in by_scope[("tenant-alpha", "ptt")].metadata["body"]
+    assert "TENANT_ALPHA_THREADS_MARKER" not in by_scope[("tenant-alpha", "ptt")].metadata["body"]
+    assert "TENANT_BETA_PTT_MARKER" in by_scope[("tenant-beta", "ptt")].metadata["body"]
+    assert "TENANT_ALPHA_PTT_MARKER" not in by_scope[("tenant-beta", "ptt")].metadata["body"]
+    assert "TENANT_ALPHA_THREADS_MARKER" in by_scope[("tenant-alpha", "threads")].metadata["body"]
+    assert len({r.source_id for r in theme_records}) == 3
+
+
+def test_weekly_community_theme_masking_90_day_retention_and_license_boundaries(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    raw_handle = "raw_author_handle_secret"
+    posts = [
+        {
+            "id": "pii-email",
+            "title": "台積電研究分享",
+            "text": "台積電營收成長，聯絡我 trader@example.com 領取報告。",
+            "hashed_author": hashlib.sha256(b"u-email").hexdigest(),
+        },
+        {
+            "id": "cred-leak",
+            "title": "外資籌碼分析",
+            "text": "外資買超台股，我的 API key 是 sk-1234567890abcdef1234567890。",
+            "hashed_author": hashlib.sha256(b"u-cred").hexdigest(),
+        },
+        {
+            "id": "clean-post",
+            "title": "台積電先進封裝產能觀察",
+            "text": "台積電先進封裝產能利用率提升，月營收與法人買超趨勢值得持續追蹤。",
+            "hashed_author": raw_handle,
+            "symbols": ["2330.TW"],
+        },
+    ]
+    files, entry, _ = _make_social_theme_bundle(
+        posts, date="2026-11-18", finished="2026-11-18T09:05:00Z", attribution="來源：公開社群研究歸納",
+    )
+    t1 = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
+    adapter_t1 = adapter_for(
+        files, [entry], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", attribution_required=True, clock=lambda: t1,
+    )
+    res1 = adapter_t1.pull()
+    themes = [r for r in res1.records if r.metadata.get("record_kind") == "community_theme"]
+    assert len(themes) == 1
+    body = themes[0].metadata["body"]
+    assert "trader@example.com" not in body
+    assert "sk-1234567890abcdef1234567890" not in body
+    assert raw_handle not in body
+    assert raw_handle not in adapter_t1._community_ledger_path().read_text(encoding="utf-8")
+    assert [sr["post_id"] for sr in themes[0].metadata["source_records"]] == ["clean-post"]
+    assert themes[0].metadata["redistribution_allowed"] is False
+    assert themes[0].metadata["attribution_text"] == "來源：公開社群研究歸納"
+    assert themes[0].metadata["license_policy"]["attribution_required"] is True
+    assert themes[0].metadata["license_policy"]["redistribution_allowed"] is False
+
+    # 91 days later (2027-02-22): §6.4 90-day raw text retention prunes expired theme_post lines
+    # from community_ledger.jsonl while keeping daily feature entries intact.
+    later_posts = [{
+        "id": "fresh-2027",
+        "title": "台股半導體營收更新",
+        "text": "台積電2027年首季營收動能持續領先大盤。",
+        "published_at": "2027-02-11T08:00:00Z",
+        "fetched_at": "2027-02-11T09:00:00Z",
+    }]
+    files2, entry2, _ = _make_social_theme_bundle(
+        later_posts, run_id="run-2027", date="2027-02-11", finished="2027-02-11T09:05:00Z",
+        attribution="來源：公開社群研究歸納",
+    )
+    t2 = datetime(2027, 2, 22, 1, 0, tzinfo=timezone.utc)
+    adapter_t2 = adapter_for(
+        {**files, **files2}, [entry, entry2], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", attribution_required=True, clock=lambda: t2,
+    )
+    res2 = adapter_t2.pull(cursor=res1.next_cursor)
+    assert len([r for r in res2.records if r.metadata.get("record_kind") == "community_theme"]) == 1
+    ledger_lines = [json.loads(line) for line in adapter_t2._community_ledger_path().read_text(encoding="utf-8").splitlines() if line.strip()]
+    theme_lines = [d for d in ledger_lines if d.get("kind") == cb.COMMUNITY_THEME_LEDGER_KIND]
+    daily_lines = [d for d in ledger_lines if d.get("kind") != cb.COMMUNITY_THEME_LEDGER_KIND]
+    assert [d["post_id"] for d in theme_lines] == ["fresh-2027"]  # 2026-11-18 (>90d) pruned
+    assert len(daily_lines) == 1  # daily feature entry preserved
+
+
+def test_weekly_community_theme_real_captured_fixture_and_pipeline_handoff(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import collector_bundle as cb
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.runtime import create_runtime
+
+    capture = Path(__file__).with_name("fixtures") / "collector_intake_20261128.json"
+    doc = json.loads(capture.read_text(encoding="utf-8"))
+    collector_root = tmp_path / "collector"
+    for rel, content in doc["files"].items():
+        target = collector_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content.encode("utf-8"))
+    source = "collector-tw-instagram-popular"
+    entries = [e for e in doc["entries"] if e["source_id"] == source]
+    (collector_root / "bundles/index.json").write_text(json.dumps({"bundles": entries}), encoding="utf-8")
+    (collector_root / "status.json").write_text(json.dumps({
+        "sources": {source: {"status": "ok", "last_run_at": entries[-1]["finished_at"], "last_run_id": entries[-1]["run_id"]}}
+    }), encoding="utf-8")
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: cb.LocalDirectoryBundleTransport(collector_root))
+    monkeypatch.setattr(CollectorBundleAdapter, "_instrument_authority", lambda self: {"0050": ("0050.TWSE",)})
+    real_observed = cb.observed_from_collector_status
+    # 2026-11-29T17:00:00Z is 1h after ISO week 2026-W48 close (16:00Z) and < 48h (2x cadence) from 2026-11-28T00:15:42Z.
+    closed_now = datetime(2026, 11, 29, 17, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(cb, "observed_from_collector_status", lambda *a, **kw: real_observed(*a, **{**kw, "now": closed_now}))
+
+    runtime = create_runtime(data_dir=tmp_path / "data")
+    adapter = CollectorBundleAdapter(
+        connector_id="conn-ig-theme", source_id=source, source_type="social", platform="instagram",
+        dataset="collector_social_posts", raw_root=str(tmp_path / "data" / "market_data_store"),
+        max_records=50, host=HOST,
+    )
+    connector_dict = adapter.connector().to_dict()
+    connector_dict["metadata"]["tenant_id"] = "tenant-dev"
+    connector = SourceConnector.from_dict(connector_dict)
+    runtime.manager.register_connector(connector)
+    runtime.connector_store.upsert_config(connector, {
+        "mode": "provider_owned_adapter",
+        "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+        "adapter_config": {
+            "source_id": source, "source_type": "social", "platform": "instagram",
+            "dataset": "collector_social_posts", "host": HOST,
+            "raw_root": str(tmp_path / "data" / "market_data_store"), "max_records": 50,
+        },
+        "max_records": 50,
+    })
+    result, refs, _ = runtime.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-ig-theme",
+        trigger_type="scheduled",
+        fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-ig-theme"),
+    )
+    assert result.run.status.value == "completed", [e.message for e in result.run.events]
+    themes = [r for r in result.records if r.metadata.get("record_kind") == "community_theme"]
+    daily = [r for r in result.records if r.metadata.get("dataset") == "tw_community_daily"]
+    assert len(themes) == 1
+    assert len(daily) == 1 and daily[0].metadata["symbol"] == "0050.TWSE"
+    theme = themes[0]
+    assert theme.metadata["tenant_id"] == "tenant-dev"
+    assert theme.metadata["platform"] == "instagram"
+    assert theme.metadata["community_theme"]["iso_week"] == "2026-W48"
+    assert theme.metadata["community_theme"]["selected_post_count"] <= cb.COMMUNITY_THEME_MAX_POSTS
+    assert theme.source_id in refs["distillation_admissions"]
+    assert refs["distillation_admissions"][theme.source_id]["status"] == "admitted"
+    stored = runtime.evidence_repository.get_source_record(theme.source_id, tenant_id="tenant-dev")
+    assert stored is not None and stored.metadata["record_kind"] == "community_theme"
+
+    # Second scheduled pull on the consumed boundary emits 0 duplicates.
+    second, _, _ = runtime.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-ig-theme-2",
+        trigger_type="scheduled",
+        fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-ig-theme-2"),
+    )
+    assert second.run.status.value == "completed"
+    assert second.records == ()
+
+
+def test_weekly_community_theme_writer_caps_and_volume_posture_preserved(tmp_path, monkeypatch):
+    from services.source_ingestion.connector_definitions import COLLECTOR_COMMUNITY_TEST_VOLUME
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    # Original O-6 community test volume and social connector definitions stay intact.
+    assert COLLECTOR_COMMUNITY_TEST_VOLUME == 50
+    for did in (
+        "collector-tw-threads",
+        "collector-tw-instagram-popular",
+        "collector-tw-cmoney-forum",
+        "collector-tw-ptt-stock",
+        "collector-youtube-finance",
+    ):
+        defn = get_connector_definition(did)
+        assert defn.default_limits["max_records"] == COLLECTOR_COMMUNITY_TEST_VOLUME
+        assert defn.metadata["collector"]["redistribution_allowed"] is False
+
+    # Bound and cleanup enforcement on both existing writers (community_ledger.jsonl & community_emitted.jsonl).
+    monkeypatch.setattr(cb, "COMMUNITY_THEME_MAX_LEDGER_POSTS", 3)
+    monkeypatch.setattr(cb, "COMMUNITY_THEME_MAX_EMITTED_MARKERS", 2)
+    ledger_path = tmp_path / "community_ledger.jsonl"
+    emitted_path = tmp_path / "community_emitted.jsonl"
+    daily_entry = {"key": "p0|2330.TWSE", "symbol": "2330.TWSE", "day": "2026-11-10", "persisted": True}
+    theme_entries = [
+        {"kind": cb.COMMUNITY_THEME_LEDGER_KIND, "key": f"theme_post||ptt|p{i}", "day": f"2026-11-{15 + i:02d}",
+         "event_time": f"2026-11-{15 + i:02d}T08:00:00Z", "persisted": True}
+        for i in range(5)
+    ]
+    ledger_path.write_text("\n".join(json.dumps(x) for x in [daily_entry, *theme_entries]) + "\n", encoding="utf-8")
+    cb._compact_community_theme_ledger(ledger_path, now=datetime(2026, 11, 25, tzinfo=timezone.utc))
+    kept_ledger = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [d for d in kept_ledger if d.get("kind") != cb.COMMUNITY_THEME_LEDGER_KIND] == [daily_entry]
+    kept_theme_posts = [d for d in kept_ledger if d.get("kind") == cb.COMMUNITY_THEME_LEDGER_KIND]
+    assert len(kept_theme_posts) == 3
+    assert [d["day"] for d in kept_theme_posts] == ["2026-11-17", "2026-11-18", "2026-11-19"]
+
+    daily_marker = {"symbol": "2330.TWSE", "day": "2026-11-10", "step": "2026-11-10T16:00:00Z", "persisted": True}
+    theme_markers = [
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": f"2026-W{44 + i:02d}",
+         "step": f"2026-11-{1 + i:02d}T16:00:00Z", "content_hash": f"sha256:{i}", "persisted": True}
+        for i in range(4)
+    ]
+    emitted_path.write_text("\n".join(json.dumps(x) for x in [daily_marker, *theme_markers]) + "\n", encoding="utf-8")
+    cb._compact_community_theme_emitted(emitted_path)
+    kept_emitted = [json.loads(line) for line in emitted_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [d for d in kept_emitted if d.get("kind") != cb.COMMUNITY_THEME_KIND] == [daily_marker]
+    kept_theme_markers = [d for d in kept_emitted if d.get("kind") == cb.COMMUNITY_THEME_KIND]
+    assert len(kept_theme_markers) == 2
+    assert [d["day"] for d in kept_theme_markers] == ["2026-W46", "2026-W47"]
+
+
+def test_weekly_community_theme_deferred_empty_input_ack_prunes_expired_preserves_daily(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    adapter = adapter_for(
+        {}, [], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: now,
+    )
+    ledger = adapter._community_ledger_path()
+    emitted = ledger.with_name("community_emitted.jsonl")
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    daily = {
+        "key": "daily|2330.TWSE",
+        "symbol": "2330.TWSE",
+        "day": "2026-07-01",
+        "available": "2026-07-01T08:00:00Z",
+        "first_seen": "2026-07-01T08:00:00Z",
+        "stance": "bull",
+        "persisted": True,
+    }
+    expired_theme = {
+        "kind": cb.COMMUNITY_THEME_LEDGER_KIND,
+        "key": "theme_post||ptt|expired-jul01",
+        "day": "2026-07-01",
+        "event_time": "2026-07-01T08:00:00Z",
+        "available_time": "2026-07-01T09:00:00Z",
+        "platform": "ptt",
+        "week": "2026-W27",
+        "title": "synthetic expired finance title",
+        "excerpt": "synthetic expired finance excerpt that must not outlive 90 days",
+        "persisted": True,
+    }
+    in_window_theme = {
+        "kind": cb.COMMUNITY_THEME_LEDGER_KIND,
+        "key": "theme_post||ptt|fresh-sep20",
+        "tenant_id": "",
+        "platform": "ptt",
+        "post_id": "fresh-sep20",
+        "source_id": "collector:collector-tw-ptt-stock:fresh-sep20",
+        "day": "2026-09-20",
+        "week": "2026-W38",
+        "event_time": "2026-09-20T08:00:00Z",
+        "available": "2026-09-20T09:00:00Z",
+        "first_seen": "2026-09-20T09:05:00Z",
+        "author": hashlib.sha256(b"fresh-sep20-author").hexdigest(),
+        "engagement": 12.0,
+        "stance": "bull",
+        "symbols": ["2330.TW"],
+        "matched_terms": ["台積電", "營收"],
+        "title": "台積電法說觀察",
+        "excerpt": "台積電月營收與外資籌碼追蹤",
+        "content_hash": "sha256:" + "b" * 64,
+        "raw_uri": "raw/fresh-sep20.json",
+        "url": "https://www.ptt.cc/bbs/Stock/M.fresh-sep20.html",
+        "terms_ref": "https://www.ptt.cc/robots.txt (read 2026-11-10)",
+        "robots_decision": "allowed",
+        "license_scope": "collector_public_web",
+        "attribution_text": "",
+        "persisted": True,
+    }
+    daily_line = json.dumps(daily, sort_keys=True)
+    initial_text = "\n".join([
+        daily_line,
+        json.dumps(expired_theme, sort_keys=True),
+        json.dumps(in_window_theme, sort_keys=True),
+    ]) + "\n"
+    ledger.write_text(initial_text, encoding="utf-8")
+    emitted_lines = [
+        {"symbol": "2330.TWSE", "day": "2026-07-01", "step": "2026-07-01T16:00:00Z", "persisted": True},
+        {
+            "kind": cb.COMMUNITY_THEME_KIND,
+            "symbol": "__theme__:ptt",
+            "day": "2026-W38",
+            "step": "2026-09-20T16:00:00Z",
+            "content_hash": "sha256:w38-already-emitted",
+            "persisted": True,
+        },
+    ]
+    emitted.write_text("\n".join(json.dumps(x, sort_keys=True) for x in emitted_lines) + "\n", encoding="utf-8")
+
+    # Normal deferred empty-input pull with zero output: must NOT mutate ledger before acknowledge().
+    with cb.deferred_collector_acknowledgement():
+        result = adapter.pull()
+    assert result.records == ()
+    assert result.delivery is not None
+    assert ledger.read_text(encoding="utf-8") == initial_text
+
+    # Delivery validate + acknowledge reuses the single owner ack/cleanup path: prunes >90-day
+    # theme_post physically while preserving the daily row verbatim and keeping in-window posts.
+    result.delivery.validate(result.records)
+    result.delivery.acknowledge()
+    raw_after_ack = ledger.read_text(encoding="utf-8")
+    assert "synthetic expired finance excerpt" not in raw_after_ack
+    after_lines = [line for line in raw_after_ack.splitlines() if line.strip()]
+    assert after_lines[0] == daily_line
+    after_docs = [json.loads(line) for line in after_lines]
+    assert after_docs == [daily, in_window_theme]
+    assert [json.loads(line) for line in emitted.read_text(encoding="utf-8").splitlines() if line.strip()] == emitted_lines
+
+    # Subsequent empty-input ack with nothing expired/duplicated/over-cap is a no-rewrite no-op.
+    stat_before = ledger.stat()
+    with cb.deferred_collector_acknowledgement():
+        noop = adapter.pull()
+    assert noop.records == ()
+    noop.delivery.validate(noop.records)
+    noop.delivery.acknowledge()
+    stat_after = ledger.stat()
+    assert stat_after.st_ino == stat_before.st_ino
+    assert stat_after.st_mtime_ns == stat_before.st_mtime_ns
+
+    # Control: when only the acknowledged daily row and expired theme_post exist, only the daily row survives.
+    adapter_only_expired = adapter_for(
+        {}, [], tmp_path / "only_expired",
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: now,
+    )
+    ledger2 = adapter_only_expired._community_ledger_path()
+    ledger2.parent.mkdir(parents=True, exist_ok=True)
+    ledger2.write_text("\n".join([daily_line, json.dumps(expired_theme, sort_keys=True)]) + "\n", encoding="utf-8")
+    ledger2.with_name("community_emitted.jsonl").write_text(json.dumps(emitted_lines[0]) + "\n", encoding="utf-8")
+    with cb.deferred_collector_acknowledgement():
+        empty2 = adapter_only_expired.pull()
+    assert empty2.records == ()
+    empty2.delivery.validate(empty2.records)
+    empty2.delivery.acknowledge()
+    assert [json.loads(line) for line in ledger2.read_text(encoding="utf-8").splitlines() if line.strip()] == [daily]
+
+
+def test_weekly_community_theme_late_arrival_once_per_week_preserves_daily_pit_and_ack(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    monkeypatch.setattr(cb, "stored_instrument_authority", lambda *a: pytest.fail("unexpected price scan"))
+    w47_post1 = [
+        {
+            "id": "ptt-w47-nov18",
+            "title": "台積電月營收動能觀察",
+            "text": "台積電月營收創高，外資連續買超帶動半導體族群走強。",
+            "published_at": "2026-11-18T08:00:00Z",
+            "fetched_at": "2026-11-18T09:00:00Z",
+            "symbols": ["2330.TW"],
+            "metrics": {"push_count": 60, "sentiment": "bullish"},
+        }
+    ]
+    files1, entry1, _ = _make_social_theme_bundle(
+        w47_post1, run_id="run-w47-1", date="2026-11-18", finished="2026-11-18T09:05:00Z",
+    )
+    t1 = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
+    adapter1 = adapter_for(
+        files1, [entry1], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: t1,
+    )
+    with cb.deferred_collector_acknowledgement():
+        first = adapter1.pull()
+    first_themes = [r for r in first.records if r.metadata.get("record_kind") == "community_theme"]
+    assert len(first_themes) == 1
+    assert first_themes[0].source_id == "collector-theme:collector-tw-ptt-stock:ptt:2026-W47"
+    first.delivery.validate(first.records)
+    first.delivery.acknowledge()
+
+    ledger_path = adapter1._community_ledger_path()
+    emitted_path = ledger_path.with_name("community_emitted.jsonl")
+    markers_after_first = [
+        json.loads(line) for line in emitted_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    theme_markers_1 = [m for m in markers_after_first if m.get("kind") == cb.COMMUNITY_THEME_KIND]
+    assert len(theme_markers_1) == 1
+    assert theme_markers_1[0]["symbol"] == "__theme__:ptt"
+    assert theme_markers_1[0]["day"] == "2026-W47"
+    assert theme_markers_1[0]["persisted"] is True
+    ledger_before_late = ledger_path.read_text(encoding="utf-8")
+    emitted_before_late = emitted_path.read_text(encoding="utf-8")
+
+    # Late arrival fetched on Nov 25 with a post published Nov 19 (still ISO week 2026-W47):
+    # must NOT re-emit 2026-W47 or add a second community_theme marker, while preserving
+    # raw social intake, PIT daily features, and sole deferred acknowledgement authority.
+    late_w47_post = [
+        {
+            "id": "ptt-w47-nov19-late",
+            "title": "鴻海與台積電AI伺服器法說追蹤",
+            "text": "鴻海與台積電受惠AI伺服器出貨，外資回補帶動營收年增率上修。",
+            "published_at": "2026-11-19T08:00:00Z",
+            "fetched_at": "2026-11-25T09:00:00Z",
+            "symbols": ["2330.TW", "2317.TW"],
+            "metrics": {"push_count": 95, "sentiment": "bullish"},
+        }
+    ]
+    files2, entry2, _ = _make_social_theme_bundle(
+        late_w47_post, run_id="run-w47-late", date="2026-11-25", finished="2026-11-25T09:05:00Z",
+    )
+    t2 = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
+    adapter2 = adapter_for(
+        {**files1, **files2}, [entry1, entry2], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: t2,
+    )
+    with cb.deferred_collector_acknowledgement():
+        second = adapter2.pull(cursor=first.next_cursor)
+    # Sole ack authority: nothing written before acknowledge().
+    assert ledger_path.read_text(encoding="utf-8") == ledger_before_late
+    assert emitted_path.read_text(encoding="utf-8") == emitted_before_late
+
+    second_themes = [r for r in second.records if r.metadata.get("record_kind") == "community_theme"]
+    second_daily = [r for r in second.records if r.metadata.get("dataset") == "tw_community_daily"]
+    second_raw = [r for r in second.records if r.source_type.value == "social" and not r.metadata.get("record_kind")]
+    assert second_themes == []
+    assert len(second_raw) == 1
+    assert {r.metadata["symbol"] for r in second_daily} == {"2330.TWSE", "2317.TWSE"}
+    assert all(r.metadata["event_time"] == "2026-11-19" for r in second_daily)
+    assert all(r.metadata["available_time"] == "2026-11-25T10:00:00Z" for r in second_daily)
+
+    second.delivery.validate(second.records)
+    second.delivery.acknowledge()
+
+    markers_after_second = [
+        json.loads(line) for line in emitted_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    theme_markers_2 = [m for m in markers_after_second if m.get("kind") == cb.COMMUNITY_THEME_KIND]
+    daily_markers_2 = [m for m in markers_after_second if m.get("kind") != cb.COMMUNITY_THEME_KIND]
+    assert theme_markers_2 == theme_markers_1  # strictly 1 persisted marker for 2026-W47
+    assert {(m["symbol"], m["day"], m["step"]) for m in daily_markers_2} >= {
+        ("2330.TWSE", "2026-11-18", "2026-11-24T01:00:00Z"),
+        ("2330.TWSE", "2026-11-19", "2026-11-25T10:00:00Z"),
+        ("2317.TWSE", "2026-11-19", "2026-11-25T10:00:00Z"),
+    }
+    ledger_docs_2 = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    theme_posts_2 = [d for d in ledger_docs_2 if d.get("kind") == cb.COMMUNITY_THEME_LEDGER_KIND]
+    assert [d["post_id"] for d in theme_posts_2] == ["ptt-w47-nov18"]  # dead text not retained for already-emitted week
+
+    # Next closed ISO week (2026-W48) still emits normally once after week close.
+    w48_post = [
+        {
+            "id": "ptt-w48-nov26",
+            "title": "半導體設備廠資本支出觀察",
+            "text": "台積電供應鏈營收與毛利率展望正向，法人維持加碼看法。",
+            "published_at": "2026-11-26T08:00:00Z",
+            "fetched_at": "2026-11-26T09:00:00Z",
+            "symbols": ["2330.TW"],
+            "metrics": {"push_count": 40, "sentiment": "bullish"},
+        }
+    ]
+    files3, entry3, _ = _make_social_theme_bundle(
+        w48_post, run_id="run-w48-1", date="2026-11-26", finished="2026-11-26T09:05:00Z",
+    )
+    t3 = datetime(2026, 11, 30, 1, 0, tzinfo=timezone.utc)
+    adapter3 = adapter_for(
+        {**files1, **files2, **files3}, [entry1, entry2, entry3], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: t3,
+    )
+    with cb.deferred_collector_acknowledgement():
+        third = adapter3.pull(cursor=second.next_cursor)
+    third_themes = [r for r in third.records if r.metadata.get("record_kind") == "community_theme"]
+    assert [r.source_id for r in third_themes] == ["collector-theme:collector-tw-ptt-stock:ptt:2026-W48"]
+    third.delivery.validate(third.records)
+    third.delivery.acknowledge()
+    markers_after_third = [
+        json.loads(line) for line in emitted_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    theme_markers_3 = [m for m in markers_after_third if m.get("kind") == cb.COMMUNITY_THEME_KIND]
+    assert [(m["symbol"], m["day"], m["persisted"]) for m in theme_markers_3] == [
+        ("__theme__:ptt", "2026-W47", True),
+        ("__theme__:ptt", "2026-W48", True),
+    ]
+
+    # Compaction also collapses legacy/duplicate (symbol, day) markers (preferring persisted=True)
+    # without touching daily markers.
+    dup_emitted = tmp_path / "dup_emitted.jsonl"
+    daily_m = {"symbol": "2330.TWSE", "day": "2026-11-18", "step": "2026-11-18T16:00:00Z", "persisted": True}
+    dup_rows = [
+        daily_m,
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-22T16:00:00Z", "content_hash": "sha256:a", "persisted": False},
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-22T16:00:00Z", "content_hash": "sha256:a", "persisted": True},
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-25T09:00:00Z", "content_hash": "sha256:b", "persisted": True},
+    ]
+    dup_emitted.write_text("\n".join(json.dumps(x, sort_keys=True) for x in dup_rows) + "\n", encoding="utf-8")
+    cb._compact_community_theme_emitted(dup_emitted)
+    compacted = [json.loads(line) for line in dup_emitted.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert compacted[0] == daily_m
+    assert compacted[1:] == [
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-22T16:00:00Z", "content_hash": "sha256:a", "persisted": True},
+    ]
+
+
+# Nonmarket empty-failure recovery contract (all pollers, independent of source id).
+def _nonmarket_polls(tmp_path, *, source='collector-macro-dbnomics', source_type='macro',
+                     days=10, first_status='partial', reason='parse_failed', first_rows=0):
+    files, entries = {}, []
+    def add(finished, run_id, count, status='complete', failure=None):
+        date = finished[:10]
+        base = f'bundles/{source}/{date}/{run_id}'
+        rows, items = [], []
+        for i in range(count):
+            row = {'id': f'{run_id}-{i}', 'url': f'https://example.test/series/{i}',
+                   'fetched_at': finished, 'published_at': finished,
+                   'text': f'DBnomics observation {i}', 'title': f'Series {i}',
+                   'series_id': f'DBNOMICS:TEST/{i}', 'value': float(i), 'lang': 'en'}
+            raw = json.dumps(row, sort_keys=True).encode()
+            sha = hashlib.sha256(raw).hexdigest()
+            items.append({'item_id': row['id'], 'url': row['url'], 'http_status': 200,
+                          'content_sha256': sha, 'bytes': len(raw), 'raw_path': f'raw/{sha}.json'})
+            files[f'{base}/raw/{sha}.json'] = raw
+            rows.append(row)
+        manifest = {'schema_version': 'collector_bundle.v1', 'source_id': source, 'run_id': run_id,
+                    'collector_version': '1.0', 'started_at': finished, 'finished_at': finished,
+                    'fetch_policy_hash': 'fixture', 'robots_decision': 'allowed',
+                    'terms_ref': 'https://example.test/terms', 'attribution': 'DBnomics',
+                    'status': status, 'items': items,
+                    'bundle_sha256': compute_bundle_sha256([i['content_sha256'] for i in items])}
+        if failure:
+            manifest['reason'] = failure
+        files[f'{base}/manifest.json'] = json.dumps(manifest).encode()
+        files[f'{base}/items.jsonl'] = '\n'.join(json.dumps(r) for r in rows).encode()
+        entries.append({'source_id': source, 'date': date, 'run_id': run_id,
+                        'finished_at': finished, 'status': status})
+    add('2026-11-24T18:20:42Z', 'run-20261124T182042Z', first_rows, first_status, reason)
+    for day in range(days):
+        date = datetime(2026, 11, 25, tzinfo=timezone.utc) + timedelta(days=day)
+        for hour in (0, 6, 12, 18):
+            poll = date.replace(hour=hour, minute=20)
+            if day == 1 and hour == 6:
+                add('2026-11-26T06:19:40Z', 'run-20261126T061940Z', 0, 'partial', 'parse_failed')
+            add(poll.isoformat().replace('+00:00', 'Z'), poll.strftime('run-%Y%m%dT%H%M%SZ'), 60)
+    files['status.json'] = json.dumps({'sources': {source: {
+        'status': 'complete', 'last_run_at': entries[-1]['finished_at'], 'cadence_seconds': 86400}}}).encode()
+    adapter = adapter_for(files, entries, tmp_path, source_id=source, source_type=source_type,
+                          platform=None, publisher='fixture', max_records=500,
+                          cadence_seconds=86400, read_budget_seconds=None,
+                          clock=lambda: datetime(2026, 12, 5, tzinfo=timezone.utc))
+    return adapter, entries
+
+
+def test_dbnomics_ten_day_backlog_crosses_both_empty_failures_in_five_pulls(tmp_path):
+    adapter, entries = _nonmarket_polls(tmp_path)
+    cursor, seen, resolved = None, [], []
+    for n in range(5):
+        result = adapter.pull(cursor=cursor)
+        assert len(result.records) <= 500
+        seen.extend(r.source_id for r in result.records if r.source_type.value == 'macro')
+        resolved.extend(r['run_id'] for r in result.observed.get('resolved_partial_bundles', []))
+        if n < 4:
+            assert result.observed.get('continuation_pending') is True
+        cursor = result.next_cursor
+    assert len(seen) == len(set(seen)) == 2400
+    assert result.complete
+    assert cursor == entries[-1]['finished_at'] + '#' + entries[-1]['run_id']
+    assert resolved == ['run-20261124T182042Z', 'run-20261126T061940Z']
+
+
+@pytest.mark.parametrize('source_type', ['macro', 'paper', 'news', 'filing'])
+def test_nonmarket_recovery_uses_type_and_producer_failure_contract(tmp_path, source_type):
+    adapter, _ = _nonmarket_polls(tmp_path, source='collector-new-poller', source_type=source_type, days=1)
+    result = adapter.pull()
+    assert result.complete and len(result.records) == 240
+    assert result.observed['resolved_partial_bundles']
+
+
+@pytest.mark.parametrize('variant', ['nonempty', 'paused', 'unknown', 'current_boundary', 'empty_successor'])
+def test_nonmarket_barriers_are_never_acknowledged(tmp_path, variant):
+    adapter, entries = _nonmarket_polls(
+        tmp_path, days=0 if variant == 'current_boundary' else 1,
+        first_status='paused' if variant == 'paused' else 'partial',
+        reason=None if variant == 'paused' else 'operator_hold' if variant == 'unknown' else 'parse_failed',
+        first_rows=1 if variant == 'nonempty' else 0)
+    if variant == 'empty_successor':
+        for entry in entries[1:]:
+            base = f"bundles/{adapter.source_id}/{entry['date']}/{entry['run_id']}"
+            m = json.loads(adapter.transport.files[f'{base}/manifest.json'])
+            m['items'] = []
+            m['bundle_sha256'] = compute_bundle_sha256([])
+            adapter.transport.files[f'{base}/manifest.json'] = json.dumps(m).encode()
+            adapter.transport.files[f'{base}/items.jsonl'] = b''
+    result = adapter.pull()
+    assert not result.complete and not result.no_new_data
+    assert 'resolved_partial_bundles' not in result.observed
+    assert result.next_cursor != entries[-1]['finished_at'] + '#' + entries[-1]['run_id']
+    assert not result.observed.get('continuation_pending')
+
+
+def test_nonmarket_capped_prefix_is_selected_by_existing_controller_before_daily_due(tmp_path):
+    from services.source_ingestion.controller_worker import select_collector_pull_connectors, next_tick_sleep_seconds
+    adapter, _ = _nonmarket_polls(tmp_path)
+    result = adapter.pull()
+    definition = get_connector_definition('collector-macro-dbnomics')
+    assert definition.default_limits['max_records'] == 500
+    actual = {'connectors': [{
+        'connector_id': adapter.connector_id, 'configured': True,
+        'connector': {'status': 'enabled', 'metadata': {'definition_id': definition.definition_id}},
+        'schedule': {'enabled': True, 'interval_seconds': 86400},
+        'fetch_binding': {'mode': 'provider_owned_adapter', 'adapter': COLLECTOR_BUNDLE_ADAPTER_TOKEN},
+        'fetch_state': {'collector_outcome': {'observed': result.observed}},
+        'freshness': {'is_due': False, 'status': 'fresh', 'latest_run': {'status': 'completed'}},
+    }]}
+    reconcile = {'results': [{'actions': [{'connector_id': adapter.connector_id, 'status': 'unchanged'}]}]}
+    assert select_collector_pull_connectors(actual, reconcile) == [adapter.connector_id]
+    assert next_tick_sleep_seconds(tick=1, startup_missed_ticks=0, interval_seconds=60, continuation_pending=True) == 1
+
+
+@pytest.mark.parametrize('variant', ['manifest', 'raw'])
+def test_nonmarket_corrupt_successor_never_acknowledges_empty_failure(tmp_path, variant):
+    from services.source_ingestion.connectors.collector_bundle import deferred_collector_acknowledgement
+    adapter, entries = _nonmarket_polls(tmp_path, days=1)
+    successor = entries[1]
+    base = f"bundles/{adapter.source_id}/{successor['date']}/{successor['run_id']}"
+    manifest = json.loads(adapter.transport.files[f'{base}/manifest.json'])
+    if variant == 'manifest':
+        manifest['bundle_sha256'] = '0' * 64
+        adapter.transport.files[f'{base}/manifest.json'] = json.dumps(manifest).encode()
+    else:
+        adapter.transport.files[f"{base}/{manifest['items'][0]['raw_path']}"] = b'corrupt'
+    with deferred_collector_acknowledgement():
+        with pytest.raises(SourceEvidenceError):
+            adapter.pull()
+    assert not list((tmp_path / 'store').rglob('resume_cursor.json'))
+
+
+@pytest.mark.parametrize('status', ['partial', 'paused'])
+def test_nonmarket_complete_prefix_stops_continuation_at_unresolved_bundle(tmp_path, status):
+    adapter, entries = _nonmarket_polls(tmp_path, first_status='complete', first_rows=60, reason=None, days=1)
+    barrier = entries[1]
+    base = f"bundles/{adapter.source_id}/{barrier['date']}/{barrier['run_id']}"
+    manifest = json.loads(adapter.transport.files[f'{base}/manifest.json'])
+    manifest.update(status=status, reason='operator_hold', items=[], bundle_sha256=compute_bundle_sha256([]))
+    adapter.transport.files[f'{base}/manifest.json'] = json.dumps(manifest).encode()
+    adapter.transport.files[f'{base}/items.jsonl'] = b''
+    barrier['status'] = status
+    # adapter_for copies the index; keep that hint consistent with the actual manifest.
+    adapter.transport.files['bundles/index.json'] = json.dumps({'bundles': entries}).encode()
+    result = adapter.pull()
+    assert len(result.records) == 60 and not result.complete
+    assert not result.observed.get('continuation_pending')
+    assert result.next_cursor <= barrier['finished_at'] + '#' + barrier['run_id'] + '|items=0'
+
+
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210: only official daily prices change their availability.
+@pytest.mark.parametrize("source_id", ["collector-tw-twse-price-history", "collector-tw-tpex-price-history"])
+@pytest.mark.parametrize("fetched,published,available", [
+    ("2026-11-11T08:49:58Z", "2025-01-02T06:30:00Z", "2025-01-02T06:30:00Z"),  # backfilled history
+    ("2026-11-11T08:49:58Z", None, "2025-01-02T06:30:00Z"),  # no stated publish time: 14:30 Taipei of its date
+    ("2025-01-02T05:45:00Z", "2025-01-02T06:30:00Z", "2025-01-02T05:45:00Z"),  # fetched before the label: the fetch
+])
+def test_daily_price_is_available_from_publication_never_before_close_or_after_fetch(
+        tmp_path, source_id, fetched, published, available):
+    row = {**_TWSE_ROW, "trade_date": "2025-01-02", "fetched_at": fetched}
+    if published:
+        row["published_at"] = published
+    files, entry = _market_files(source_id, [row, {**row, "symbol": "2317"}])
+    records = adapter_for(files, [entry], tmp_path, source_id=source_id, source_type="market", platform=None,
+                          attribution_required=True, dataset="tw_price_daily").pull().records
+    assert records
+    for record in records:
+        md = record.metadata
+        assert md["available_time"] == md["event_time"] == available
+        assert md["collector_capture_time"] == fetched
+        assert "2025-01-02T05:30:00Z" <= md["available_time"] <= fetched
+
+
+def test_status_capture_keeps_capture_time_as_availability_and_observed_after_day(tmp_path, monkeypatch):
+    from services.source_ingestion.candidate_pool_market_feed import _status_captures
+    from services.source_ingestion.daily_bars_store import KeyedDatasetStore, _status_capture_observation
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from types import SimpleNamespace
+
+    fetched = "2026-11-29T01:00:00Z"
+    files, entry = _real_status_bundle(tmp_path, monkeypatch, fetched=fetched)
+    a = adapter_for(files, [entry], tmp_path, source_id="collector-tw-twse-price-history", source_type="market",
+                    dataset="tw_price_daily")
+    [record] = a.pull(max_records=1).records
+    assert record.metadata["available_time"] == fetched
+    assert "collector_capture_time" not in record.metadata
+    store = tmp_path / "market"
+    MarketDataStorageWriter(store).write_run(
+        result=SimpleNamespace(records=[record], run=SimpleNamespace(ingest_run_id="status")), connector=a.connector())
+    [(_, capture)] = list(_status_captures(list((store / "keyed" / "tw_market_status_capture").rglob("part-*.jsonl.gz"))))
+    assert capture["fetched_at"] == fetched
+    stored = {"metadata": dict(record.metadata)}
+    assert _status_capture_observation(stored)["fetched_at"] == fetched
+    # An empty page counts differently when it was fetched after its day than on the day itself.
+    empty = {**record.metadata, "normalized_row": {**record.metadata["normalized_row"], "no_data": True}}
+    same_day = {**empty, "available_time": "2026-11-10T08:00:00Z"}
+    assert KeyedDatasetStore.content_hash({"metadata": empty}) != KeyedDatasetStore.content_hash({"metadata": same_day})
+
+
+def test_corporate_action_availability_stays_the_capture_time_for_revision_order(tmp_path):
+    from dataclasses import replace
+
+    from services.source_ingestion.corporate_action_reader import read_corporate_actions
+    from services.source_ingestion.tests import test_tw_corporate_action_intake as ca
+
+    fetched = "2026-12-02T12:00:00Z"
+    items = [replace(i, published_at="2026-12-01T12:00:00Z") for i in ca.official_items(fetched)]
+    root, result = ca.write_and_pull(tmp_path, items)
+    assert result.records
+    for record in result.records:
+        assert record.metadata["available_time"] == fetched == record.metadata["normalized_row"]["available_time"]
+        assert "collector_capture_time" not in record.metadata
+    window = (["0050"], "2025-06-11", "2025-06-18")
+    assert read_corporate_actions(root, *window, as_of="2026-12-02T11:00:00Z")["actions"] == []
+    assert read_corporate_actions(root, *window, as_of="2026-12-02T13:00:00Z")["actions"]
+
+
+def test_news_item_availability_stays_the_capture_time(tmp_path):
+    files, entry, _ = make_bundle(source_id="collector-x")
+    records = adapter_for(files, [entry], tmp_path, source_id="collector-x", source_type="news",
+                          platform=None, publisher="cna").pull().records
+    assert records
+    assert all(r.metadata["available_time"] == FETCHED != r.metadata["event_time"] for r in records)
+    assert all("collector_capture_time" not in r.metadata for r in records)

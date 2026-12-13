@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
 LEGACY_W47_MEETING_ID = "mtg-0f7fa4993625ca47"
@@ -165,6 +165,50 @@ def check_ticket(action, t, meeting, scope, fetch, unavailable):
     return summary, fails
 
 
+def _retired_duplicate(ticket, originals, meeting_id):
+    """A frozen historical mistake is resolved only by a bound terminal owner event.
+
+    Never rewrite minutes or infer completion from a chair comment. The real
+    original still has to satisfy the ordinary submission/correction checks.
+    """
+    disposition = ticket.get("duplicate_disposition") or {}
+    if not isinstance(disposition, dict):
+        return False
+    original = next((t for t in originals if t.get("ticket_id") == disposition.get("original_ticket_id")), None)
+    if not original:
+        return False
+    origin, prior = ticket.get("meeting_action") or {}, original.get("meeting_action") or {}
+    history = _rows(ticket.get("lifecycle_history"))
+    event = history[-1] if history else {}
+    revision = disposition.get("original_revision")
+    return (ticket.get("action_state") == "superseded" and ticket.get("status") == "closed"
+            and type(ticket.get("revision")) is int and ticket["revision"] == 1 and len(history) == 2
+            and history[0].get("to_status") == "open" and history[0].get("from_status") is None
+            and not history[0].get("action")
+            and not ticket.get("required_actor") and bool(ticket.get("closed_at"))
+            and not any(ticket.get(k) for k in ("submitted_at", "reviewed_at", "review_decision", "human_input",
+                                                "input_request", "evidence_refs", "linked_artifacts", "linked_experiments"))
+            and ticket.get("tenant_id") == original.get("tenant_id")
+            and ticket.get("owner") == original.get("owner")
+            and origin.get("assignee_kind") == prior.get("assignee_kind") == "persona"
+            and all(origin.get(k) and origin.get(k) == prior.get(k) for k in ("meeting_type", "subject_ref"))
+            and origin.get("source_action_id") == original.get("ticket_id") != ticket.get("ticket_id")
+            and origin.get("meeting_id") == disposition.get("duplicate_meeting_id") == meeting_id
+            and disposition.get("original_meeting_id") == prior.get("meeting_id") != meeting_id
+            and type(revision) is int and revision > 0
+            and bool(disposition.get("reason")) and bool(disposition.get("recorded_by"))
+            and event.get("action") == "retire_duplicate" and event.get("revision") == 1
+            and event.get("from_action_state") == "open" and event.get("to_action_state") == "superseded"
+            and event.get("to_status") == "closed" and event.get("duplicate_disposition") == disposition
+            and event.get("transitioned_by") == disposition.get("recorded_by")
+            and event.get("transitioned_at") == disposition.get("recorded_at") == ticket.get("closed_at")
+            and bool(event.get("idempotency_key")) and bool(event.get("command_digest"))
+            and any(e.get("action") == "return" and e.get("revision") == revision
+                    and (e.get("review_decision") or {}).get("decision") == "return"
+                    and (e.get("review_decision") or {}).get("review_source") == meeting_id
+                    for e in _rows(original.get("lifecycle_history"))))
+
+
 def check_next_meeting(tickets, m1, m2, unavailable, fetch):
     """Use frozen owner snapshots; today's acceptance never excuses an omission."""
     fails = []
@@ -241,7 +285,42 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
                 answered.append(aid)
     if any(p.get("meeting_id") == m2id for p in prior.values()):
         fails.append("prior_actions_include_current_meeting")
-    return {"presented": presented, "decision_answered": answered}, fails
+    # A valid return does not excuse issuing that same owner identity as new
+    # work in the same synthesis. Read every actually issued M2 ticket back
+    # from Research; independent work (even for the same owner) remains valid.
+    identities = set(prior) | {t["ticket_id"] for t in tickets}
+    new_work = []
+    actions = _rows(m2.get("actions"))
+    if len(actions) > MAX_ACTIONS:
+        fails.append("m2_excess_actions")
+        actions = actions[:MAX_ACTIONS]
+    for action in actions:
+        source, aid = action.get("source_action_id"), action.get("action_id")
+        if action.get("state") == "rejected" and not action.get("ticket_id"):
+            new_work.append({"source_action_id": source, "status": "rejected"})
+            continue
+        collision = isinstance(source, str) and source.strip().removeprefix("meeting_action:") in identities
+        new_work.append({"ticket_id": aid, "source_action_id": source,
+                         "status": "original_identity_collision" if collision else "independent"})
+        if not isinstance(aid, str) or not aid:
+            fails.append("m2_new_action_missing_ticket")
+            continue
+        ticket, err = read(fetch, TICKET_PATH.format(quote(aid, safe="")))
+        if err:
+            unavailable.append(f"Research:m2_ticket:{aid}:{err}")
+            continue
+        _, errors = check_ticket(action, ticket, m2,
+                                 (tickets[0].get("tenant_id"), *_series(m2)) if tickets else
+                                 (m2.get("tenant_id"), *_series(m2)), fetch, unavailable)
+        if collision and _retired_duplicate(ticket, tickets, m2id):
+            new_work[-1]["status"] = "retired_duplicate"
+            # All the adoption, tenant, series, owner and citation joins above
+            # still apply; only this strictly verified terminal state is allowed.
+            errors = [e for e in errors if e != f"ticket_state_invalid:{aid}"]
+        elif collision:
+            fails.append(f"m2_new_action_reuses_original_ticket:{aid}:{source}")
+        fails.extend(errors)
+    return {"presented": presented, "decision_answered": answered, "new_work": new_work}, fails
 
 
 def _human_observed(t, fails, unavailable, fetch):
@@ -787,6 +866,71 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
     return outcomes
 
 
+def check_return_sources(packets, tickets, feedback, fails):
+    """Observe availability separately from an owner-verified natural resubmission.
+
+    Historical packets lack reviewer_sources: unknown is neither inaccessible
+    nor proof of a correction. Public meeting projections omit full case
+    digests, so this reports the bound ordinary Observe, not a new owner read.
+    """
+    outcomes = []
+    identity = lambda r: tuple(r.get(k) for k in ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id"))
+    by_ticket = {t["ticket_id"]: t for t in tickets}
+    for correction in feedback:
+        tid = correction["ticket_id"]
+        t = by_ticket[tid]
+        for returned in correction["returns"]:
+            item = {"ticket_id": tid, "returned_revision": returned["returned_revision"],
+                    "status": "legacy_unrecorded", "accessible_packets": [], "resubmitted_packets": []}
+            for pid in returned["seen_packets"]:
+                cycle = packets[pid].get("persona_cycle") or {}
+                row = next((r for r in _rows(((cycle.get("observe_bundle") or {}).get("meeting_actions") or {}).get("runnable"))
+                            if r.get("ticket_id") == tid), {})
+                meta = row.get("reviewer_sources")
+                if not isinstance(meta, dict):
+                    continue
+                review = row.get("review_decision") or {}
+                if (meta.get("meeting_id") != review.get("review_source")
+                        or meta.get("submission_revision") != review.get("submission_revision")):
+                    fails.append(f"return_source_snapshot_unbound:{tid}:{pid}")
+                    continue
+                if meta.get("status") == "unavailable":
+                    item["status"] = "unavailable_in_observe"
+                    continue
+                refs = [r for r in _rows(row.get("evidence_refs")) if r.get("kind") == "meeting_case_item"
+                        and r.get("meeting_id") == meta.get("meeting_id")]
+                if (meta.get("status") not in {"ok", "partial"} or not meta.get("checksum") or not refs
+                        or any(r.get("checksum") != meta["checksum"]
+                               or r.get("case_file_id") != meta.get("case_file_id") for r in refs)):
+                    fails.append(f"return_source_snapshot_unbound:{tid}:{pid}")
+                    continue
+                item["accessible_packets"].append(pid)
+                approved = {identity(r) for r in _rows(row.get("evidence_refs"))}
+                reviewer = {identity(r) for r in refs}
+                if pid not in returned["resubmitted_packets"]:
+                    continue  # Accessible inputs alone never prove a model correction.
+                for plan in _rows(cycle.get("meeting_action_attempts")):
+                    if plan.get("ticket_id") != tid or (plan.get("result") or {}).get("status") != "submitted":
+                        continue
+                    note = plan.get("note") or {}
+                    if not note:
+                        continue  # Historical packets did not expose a note/source selection.
+                    result_refs = _refs((plan.get("result") or {}).get("evidence_refs"))
+                    stored = next((n for n in _rows(t.get("evidence_notes"))
+                                   if ("research_note", n.get("note_id"), n.get("checksum")) in result_refs), {})
+                    selected = [r for r in _rows(note.get("source_refs")) if r.get("kind") == "meeting_case_item"]
+                    if (not stored or any(stored.get(k) != note.get(k) for k in ("title", "body", "source_refs"))
+                            or any(identity(r) not in approved for r in selected)):
+                        fails.append(f"return_source_note_unbound:{tid}:{pid}")
+                        continue
+                    if reviewer & {identity(r) for r in selected}:
+                        item["resubmitted_packets"].append(pid)
+            if item["accessible_packets"]:
+                item["status"] = "resubmitted_with_review_sources" if item["resubmitted_packets"] else "accessible_in_observe"
+            outcomes.append(item)
+    return outcomes
+
+
 def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_scope: tuple | None = None,
                 packet_ids: list[str] | None = None) -> dict:
     report = {"passed": False, "pending": False, "failed": [], "unavailable": [],
@@ -867,6 +1011,7 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
         fetch, packet_ids, tickets, expected_scope, fails, unavailable)
     report["return_feedback"] = check_return_feedback(
         packets, submission_packets, tickets, expected_scope, fails, unavailable)
+    report["return_sources"] = check_return_sources(packets, tickets, report["return_feedback"], fails)
     for outcome in report["return_feedback"]:
         if outcome["status"] in {"pending", "seen"}:
             pending.append(f"persona_return_correction:{outcome['ticket_id']}:{outcome['status']}")
@@ -906,3 +1051,257 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
             pending.append(f"m2_submitted_evidence_and_decision:{t['ticket_id']}")
     results(m2)
     return finish()
+
+
+def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_scope: tuple | None = None,
+                            expected_ticket: Mapping[str, Any] | None = None) -> dict:
+    """GET-only: did a chair return recorded DURING rounds 1-2 reach round 3 of the same meeting?
+
+    Only an item stamped received_after_round in {1, 2}, listed in the owner-frozen
+    evidence_cutoff, with a recorded round 3 and no not_used outcome counts as used.
+    Preloaded (no stamp) items, a missing meeting field or an unreadable owner never pass.
+    Bodies are never output; only item ids and counts.
+
+    expected_ticket ({"ticket_id", optional "revision"/"checksum"}) additionally answers whether
+    THAT Research ticket's return was used: the generic verdict stays independent and a
+    different ticket's return or citation never satisfies it (report["named_ticket"]).
+    """
+    report = {"passed": False, "pending": False, "failed": [], "unavailable": [],
+              "pending_observations": [], "meeting": meeting_id, "in_round_item_ids": [],
+              "preloaded_item_ids": []}
+    fails, unavailable, pending = (report[k] for k in ("failed", "unavailable", "pending_observations"))
+
+    named = None
+    if expected_ticket is not None:
+        named = report["named_ticket"] = {"ticket_id": expected_ticket.get("ticket_id"),
+                                          "status": "pending", "item_ids": [], "cited_item_ids": []}
+
+    def finish():
+        report["generic_verdict"] = ("violation" if fails else "unavailable" if unavailable else
+                                     "pending" if pending else "passed")
+        if named is not None and not named["item_ids"] and not (fails or unavailable or pending):
+            pending.append("named_ticket_return_not_yet_observed")  # only other tickets arrived
+        report["pending"] = bool(pending) and not fails and not unavailable
+        report["passed"] = not (fails or unavailable or pending)
+        report["verdict"] = ("violation" if fails else "unavailable" if unavailable else
+                             "pending" if pending else "passed")
+        if named is not None:
+            if unavailable:
+                named["status"] = "unavailable"
+            elif named["status"] == "pending" and named["item_ids"] and not named["cited_item_ids"] \
+                    and report["verdict"] == "passed":
+                named["status"] = "not_used"  # present in-round, round 3 reviewed something else
+            named["passed"] = named["status"] == "used"
+            if named["status"] == "not_used":
+                fails.append("named_ticket_return_not_used_by_round_three")
+                report["verdict"], report["passed"] = "violation", False
+        return report
+
+    if named is not None and not str(named["ticket_id"] or "").strip():
+        unavailable.append("Operator:expected_ticket_id_required")
+        return finish()
+    if not meeting_id:
+        pending.append("in_round_return_not_yet_observed")
+        return finish()
+    if not expected_scope or len(expected_scope) != 3 or not all(expected_scope):
+        unavailable.append("Operator:expected_tenant_type_series_required")
+        return finish()
+    m, err = read(fetch, MEETING_PATH.format(quote(meeting_id, safe="")))
+    if err:
+        unavailable.append(f"Consultation:meeting:{err}")
+        return finish()
+    if (m.get("meeting_id") != meeting_id or _series(m) != expected_scope[1:]
+            or m.get("tenant_id", expected_scope[0]) != expected_scope[0]):
+        fails.append("meeting_series_or_identity_mismatch")
+        return finish()
+    # The operator BFF projects case_file_items (stamped received_after_round) and rounds,
+    # but not owner-only new_evidence/evidence_cutoff/evidence_outcome; read either shape.
+    owner_items = _rows(m.get("new_evidence"))
+    items = owner_items or [i for i in _rows(m.get("case_file_items")) if "received_after_round" in i]
+    inround = [i for i in items if i.get("received_after_round") in (1, 2)]
+    report["in_round_item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in inround))
+    report["preloaded_item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in items if i not in inround))
+    if named is not None:
+        exp_rev = expected_ticket.get("revision")
+        if exp_rev is not None and (type(exp_rev) is not int or exp_rev < 0):
+            unavailable.append("Operator:invalid_expected_ticket_revision")
+            return finish()
+        exp_chk = expected_ticket.get("checksum")
+        if exp_chk is not None and (not isinstance(exp_chk, str) or not exp_chk.strip()):
+            unavailable.append("Operator:invalid_expected_ticket_checksum")
+            return finish()
+
+        def _same(i):
+            if i.get("ticket_id") != named["ticket_id"]:
+                return False
+            if exp_rev is not None:
+                got_rev = i.get("revision")
+                if type(got_rev) is not int or got_rev != exp_rev:
+                    return False
+            if exp_chk is not None:
+                got_chk = i.get("checksum")
+                if not isinstance(got_chk, str) or got_chk != exp_chk:
+                    return False
+            return True
+
+        mine = [i for i in inround if _same(i)]
+        named["item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in mine))
+        if any(i.get("ticket_id") == named["ticket_id"] for i in inround) and not mine:
+            fails.append("named_ticket_version_or_checksum_mismatch")
+            return finish()
+    if not inround:
+        pending.append("in_round_return_not_yet_observed")  # a preloaded item never attests this
+        return finish()
+    if m.get("status") != "closed":
+        pending.append("meeting_not_closed")
+        return finish()
+    round3 = [r for r in _rows(m.get("rounds")) if r.get("round") == 3]
+    outcome = (m.get("evidence_outcome") or {}).get("status")
+    if outcome == "not_used":
+        fails.append("in_round_item_not_used_by_round_three")
+    elif not any(_rows(r.get("positions")) for r in round3):
+        fails.append("in_round_item_without_round_three")
+    cutoff = m.get("evidence_cutoff")
+    if cutoff is not None:  # owner-only view; absent in the operator projection
+        frozen = set((cutoff or {}).get("item_ids") or [])
+        if any(i not in frozen for i in report["in_round_item_ids"]):
+            fails.append("in_round_item_missing_from_frozen_cutoff")
+    if named is not None and named["item_ids"]:
+        cited = {str(c) for r in round3 for p in _rows(r.get("positions"))
+                 for c in (p.get("citations") or []) if isinstance(c, str)}
+        named["cited_item_ids"] = list(dict.fromkeys(i for i in named["item_ids"] if i in cited))
+        if named["cited_item_ids"] and not fails and outcome != "not_used":
+            named["status"] = "used"
+    return finish()
+
+
+_READBACK_OWNER_UNAVAILABLE_PREFIXES = (
+    "search_source_owner_",
+    "search_source_read_budget_",
+    "search_source_response_budget_",
+)
+
+
+def _safe_readback_reason(value: Any) -> str:
+    raw = str(value or "").strip()
+    if raw in {
+        "test_source_forbidden",
+        "private_source_forbidden",
+        "search_source_bundle_mismatch",
+        "search_source_not_accessible",
+        "search_source_type_ineligible",
+        "search_source_missing_citation",
+        "search_source_identity_unavailable",
+        "search_source_owner_unconfigured",
+        "search_source_owner_unavailable",
+        "search_source_owner_invalid_response",
+        "search_source_read_budget_exceeded",
+        "search_source_response_budget_exceeded",
+    }:
+        return raw
+    if raw.startswith("search_source_owner_http_") and raw.removeprefix("search_source_owner_http_").isdigit():
+        return raw
+    return "search_source_owner_unavailable"
+
+
+def check_archived_search_readback(
+    evaluate: Callable[[str, str, str], dict[str, Any]],
+    archived_cases: list[dict[str, Any]],
+    *,
+    readers: tuple[str, ...] = ("consultation_chair", "persona_ordinary"),
+    ordinary_candidate: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify frozen archived Search citations and optional ordinary source read-only.
+
+    Outputs only fixed status/reason codes, counts and IDs — never raw source
+    text, URLs or exception bodies. Distinguishes owner unavailability, missing
+    ordinary public sources and actual eligibility violations.
+    """
+    report: dict[str, Any] = {
+        "passed": False,
+        "failed": [],
+        "unavailable": [],
+        "archived_negative_count": 0,
+        "archived_cases": [],
+        "ordinary_source": {"status": "none_available", "verified": False, "readers": {}},
+    }
+    fails = report["failed"]
+    unavailable = report["unavailable"]
+
+    def _call(reader: str, source_id: str, bundle_id: str) -> tuple[bool, str | None, str | None]:
+        try:
+            res = evaluate(reader, source_id, bundle_id)
+        except ValueError as exc:
+            return False, _safe_readback_reason(exc), None
+        except Exception:
+            return False, "search_source_owner_unavailable", None
+        if not isinstance(res, dict) or not isinstance(res.get("eligible"), bool):
+            return False, "search_source_owner_invalid_response", None
+        if res["eligible"] is True:
+            if res.get("knowledge_object_id", source_id) != source_id or res.get("evidence_bundle_id", bundle_id) != bundle_id:
+                return False, "search_source_owner_invalid_response", None
+            return True, None, str(res.get("source_type") or "") or None
+        return False, _safe_readback_reason(res.get("reason")), None
+
+    for case in archived_cases:
+        mid = str(case.get("meeting_id") or "")
+        case_out = {"meeting_id": mid, "citations": []}
+        for cite in _rows(case.get("citations")):
+            sid = str(cite.get("source_id") or "")
+            bid = str(cite.get("evidence_bundle_id") or "")
+            row: dict[str, Any] = {"source_id": sid, "evidence_bundle_id": bid, "readers": {}}
+            for reader in readers:
+                eligible, reason, _stype = _call(reader, sid, bid)
+                if eligible:
+                    row["readers"][reader] = {"status": "admitted"}
+                    fails.append(f"archived_test_citation_admitted:{reader}:{mid}:{sid}")
+                elif reason == "test_source_forbidden":
+                    row["readers"][reader] = {"status": "rejected", "reason": reason}
+                elif reason and reason.startswith(_READBACK_OWNER_UNAVAILABLE_PREFIXES):
+                    row["readers"][reader] = {"status": "unavailable", "reason": reason}
+                    unavailable.append(f"{reader}:{mid}:{sid}:{reason}")
+                else:
+                    row["readers"][reader] = {"status": "rejected", "reason": reason}
+                    fails.append(f"archived_test_citation_unexpected_reason:{reader}:{mid}:{sid}:{reason}")
+            case_out["citations"].append(row)
+            report["archived_negative_count"] += 1
+        report["archived_cases"].append(case_out)
+
+    if ordinary_candidate is not None:
+        sid = str(ordinary_candidate.get("source_id") or "")
+        bid = str(ordinary_candidate.get("evidence_bundle_id") or "")
+        ord_out: dict[str, Any] = {
+            "source_id": sid,
+            "evidence_bundle_id": bid,
+            "status": "ineligible",
+            "verified": False,
+            "readers": {},
+        }
+        all_ok = True
+        any_unavail = False
+        for reader in readers:
+            eligible, reason, stype = _call(reader, sid, bid)
+            if eligible:
+                ord_out["readers"][reader] = {"status": "eligible", "source_type": stype}
+            elif reason and reason.startswith(_READBACK_OWNER_UNAVAILABLE_PREFIXES):
+                ord_out["readers"][reader] = {"status": "unavailable", "reason": reason}
+                unavailable.append(f"{reader}:ordinary:{sid}:{reason}")
+                all_ok = False
+                any_unavail = True
+            else:
+                ord_out["readers"][reader] = {"status": "ineligible", "reason": reason}
+                fails.append(f"ordinary_source_rejected:{reader}:{sid}:{reason}")
+                all_ok = False
+        if all_ok and readers:
+            ord_out["status"] = "eligible"
+            ord_out["verified"] = True
+        elif any_unavail:
+            ord_out["status"] = "unavailable"
+        report["ordinary_source"] = ord_out
+
+    report["denied"] = [s for s in unavailable if s.endswith((":search_source_owner_http_401", ":search_source_owner_http_403"))]
+    report["passed"] = not fails and not unavailable
+    report["verdict"] = (
+        "violation" if fails else "denied" if report["denied"] else "unavailable" if unavailable else "passed"
+    )
+    return report

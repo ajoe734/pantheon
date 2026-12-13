@@ -1148,20 +1148,39 @@ def test_tj_e2e_005_list_pagination_handles_many_journeys_within_budget() -> Non
             journey_id = f"tj_{i}"
             events.append(_event(f"e{i}-1", journey_id, "signal_generation", "succeeded", 0))
             events.append(_event(f"e{i}-2", journey_id, "trade_decision", "succeeded", 1))
-        client, _ = _client_with(events)
+        client, reader = _client_with(events)
 
-        started = time.monotonic()
+        page_calls: list[dict] = []
+        get_calls: list[str] = []
+        orig_page = reader.page_journeys
+        orig_get = reader.get_journey
+
+        def spy_page(*args, **kwargs):
+            page_calls.append(dict(kwargs))
+            return orig_page(*args, **kwargs)
+
+        def spy_get(*args, **kwargs):
+            get_calls.append(str(args or kwargs))
+            return orig_get(*args, **kwargs)
+
+        reader.page_journeys = spy_page  # type: ignore[method-assign]
+        reader.get_journey = spy_get  # type: ignore[method-assign]
+
         resp = client.get(
             "/bff/management/trade-journeys?tenant_id=tenant-a&environment=paper&page_size=50&sort=updated_at_desc",
             headers=OPERATOR_HEADERS,
         )
-        elapsed = time.monotonic() - started
 
         assert resp.status_code == 200, resp.text
         payload = resp.json()
         assert payload["page_info"]["total"] == 500
         assert payload["page_info"]["returned"] == 50
-        assert elapsed < 2.0, f"list over 500 journeys took {elapsed:.3f}s, expected < 2.0s"
+        assert payload["page_info"]["next_page_token"] is not None
+        assert len(payload["data"]["items"]) == 50
+        # Bounded single paged store read with zero per-journey N+1 lookups.
+        assert len(page_calls) == 1
+        assert page_calls[0]["page_size"] == 50
+        assert get_calls == []
 
     _run(scenario)
 

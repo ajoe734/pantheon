@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 try:
@@ -263,6 +263,64 @@ def _human_inbox_review_allows_decision(item: Dict[str, Any]) -> bool:
     return bool(actions.get("canApprove") or actions.get("canReject"))
 
 
+def _human_inbox_evidence_count(record: Mapping[str, Any]) -> int:
+    """Count attached evidence refs without copying or retaining the list."""
+    if not isinstance(record, Mapping):
+        return 0
+    if isinstance(record.get("evidence_count"), int) and not isinstance(record.get("evidence_count"), bool):
+        return max(0, int(record["evidence_count"]))
+    for key in ("evidence_refs", "evidenceRefs"):
+        val = record.get(key)
+        if isinstance(val, (list, tuple, set)):
+            return len(val)
+    details = record.get("details")
+    if isinstance(details, Mapping):
+        for key in ("evidence_refs", "evidenceRefs"):
+            val = details.get(key)
+            if isinstance(val, (list, tuple, set)):
+                return len(val)
+    return 0
+
+
+def _human_inbox_cockpit_embed_item(item: Mapping[str, Any]) -> Dict[str, Any]:
+    """Minimal cockpit-embedded inbox row (never carries details/evidence_refs/reconciliation/telemetry lists)."""
+    return {
+        "id": str(item.get("id") or item.get("inbox_id") or item.get("item_id") or ""),
+        "kind": str(item.get("kind") or item.get("source_type") or item.get("inboxType") or "unknown"),
+        "title": item.get("title"),
+        "severity": str(item.get("severity") or item.get("risk_level") or item.get("priority") or "unknown").lower(),
+        "status": str(item.get("status") or "unknown").lower(),
+        "created_at": item.get("created_at"),
+        "href": item.get("href") or item.get("route"),
+        "evidence_count": _human_inbox_evidence_count(item),
+    }
+
+
+def compact_cockpit_human_inbox_embed(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return a cockpit-safe human_inbox embed with summary counts and slim items only."""
+    if not isinstance(payload, Mapping):
+        return {"items": [], "summary": {}, "meta": {}}
+    result = dict(payload)
+    data = payload.get("data")
+    if isinstance(data, Mapping):
+        data_copy = dict(data)
+        raw_items = data.get("items")
+        if isinstance(raw_items, list):
+            data_copy["items"] = [
+                _human_inbox_cockpit_embed_item(item)
+                for item in raw_items
+                if isinstance(item, Mapping)
+            ]
+        result["data"] = data_copy
+    elif isinstance(payload.get("items"), list):
+        result["items"] = [
+            _human_inbox_cockpit_embed_item(item)
+            for item in payload["items"]
+            if isinstance(item, Mapping)
+        ]
+    return result
+
+
 def _human_inbox_record_time(record: Dict[str, Any], *keys: str) -> Optional[str]:
     """First real timestamp of a source record; never the request time."""
     details = record.get("details") if isinstance(record.get("details"), dict) else {}
@@ -274,7 +332,7 @@ def _human_inbox_record_time(record: Dict[str, Any], *keys: str) -> Optional[str
     return None
 
 
-def _human_inbox_governance_review_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _human_inbox_governance_review_item(item: Dict[str, Any], *, compact: bool = False) -> Optional[Dict[str, Any]]:
     item_id = _management_record_id(item, "item_id", "id", "review_id")
     if not item_id:
         return None
@@ -286,11 +344,25 @@ def _human_inbox_governance_review_item(item: Dict[str, Any]) -> Optional[Dict[s
     risk_level = str(item.get("risk_level") or "unknown").strip().lower() or "unknown"
     priority = _human_inbox_priority(item.get("priority") or risk_level, fallback="medium")
     created_at = _human_inbox_record_time(item, "submitted_at", "created_at")
-    updated_at = _human_inbox_record_time(item, "updated_at") or created_at
     route = f"{_GOVERNANCE_REVIEW_QUEUE_ROUTE}?item={item_id}"
     action_state = _human_inbox_action_state(status, _HUMAN_INBOX_OPEN_GOVERNANCE_STATUSES)
     review_summary = item.get("review_summary") if isinstance(item.get("review_summary"), dict) else {}
     review_target_type = str(review_summary.get("target_type") or "").strip()
+    if compact:
+        return {
+            "id": f"governance_review:{item_id}",
+            "inboxType": "governance_review",
+            "source_type": "governance_review",
+            "title": item.get("title") or f"Governance review: {review_target_type or review_type}",
+            "priority": priority,
+            "risk_level": risk_level,
+            "status": status,
+            "action_state": action_state,
+            "created_at": created_at,
+            "href": route,
+            "evidence_count": _human_inbox_evidence_count(item),
+        }
+    updated_at = _human_inbox_record_time(item, "updated_at") or created_at
     review_target_id = review_summary.get("target_id")
     projected = {
         "id": f"governance_review:{item_id}",
@@ -338,22 +410,36 @@ def _human_inbox_governance_review_item(item: Dict[str, Any]) -> Optional[Dict[s
     )
 
 
-def _human_inbox_approval_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _human_inbox_approval_item(item: Dict[str, Any], *, compact: bool = False) -> Optional[Dict[str, Any]]:
     decision_id = _management_record_id(item, "decision_id", "id", "approval_decision_id")
     if not decision_id:
         return None
     decision_type = str(item.get("decision_type") or item.get("target_type") or "ApprovalDecision").strip()
     risk_level = str(item.get("risk_level") or "unknown").strip().lower() or "unknown"
     state = str(item.get("decision_state") or item.get("state") or item.get("status") or "pending").strip().lower() or "pending"
-    context = item.get("decision_context") if isinstance(item.get("decision_context"), dict) else {}
-    governance_chain = context.get("governance_chain") if isinstance(context.get("governance_chain"), dict) else {}
     priority = _human_inbox_priority(item.get("priority") or risk_level, fallback="medium")
-    risk_summary = str(context.get("risk_summary") or "").strip()
-    target_type = str(governance_chain.get("target_type") or decision_type or "ApprovalDecision").strip()
-    target_id = str(governance_chain.get("target_id") or governance_chain.get("linked_review_item_id") or "").strip()
     action_state = "pending" if state in _HUMAN_INBOX_OPEN_APPROVAL_STATES else "resolved"
     route = f"/management/approvals?approval={decision_id}"
     created_at = _human_inbox_record_time(item, "submitted_at", "created_at", "recorded_at")
+    if compact:
+        return {
+            "id": f"approval:{decision_id}",
+            "inboxType": "approval",
+            "source_type": "approval",
+            "title": item.get("title") or f"{decision_type} approval",
+            "priority": priority,
+            "risk_level": risk_level,
+            "status": state,
+            "action_state": action_state,
+            "created_at": created_at,
+            "href": route,
+            "evidence_count": _human_inbox_evidence_count(item),
+        }
+    context = item.get("decision_context") if isinstance(item.get("decision_context"), dict) else {}
+    governance_chain = context.get("governance_chain") if isinstance(context.get("governance_chain"), dict) else {}
+    risk_summary = str(context.get("risk_summary") or "").strip()
+    target_type = str(governance_chain.get("target_type") or decision_type or "ApprovalDecision").strip()
+    target_id = str(governance_chain.get("target_id") or governance_chain.get("linked_review_item_id") or "").strip()
     updated_at = _human_inbox_record_time(item, "updated_at") or created_at
     projected = {
         "id": f"approval:{decision_id}",
@@ -395,25 +481,41 @@ def _human_inbox_approval_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]
     )
 
 
-def _human_inbox_incident_item(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _human_inbox_incident_item(record: Dict[str, Any], *, compact: bool = False) -> Optional[Dict[str, Any]]:
     incident_id = _management_record_id(record, "id", "incident_id")
     if not incident_id:
         return None
     status = str(record.get("status") or "open").strip().lower() or "open"
     if status not in _HUMAN_INBOX_OPEN_INCIDENT_STATUSES:
         return None
-    derived = derive_incident_summary_fields(record, include_timeline=False)
-    incident_kind = str(derived.get("kind") or record.get("kind") or "incident").strip().lower() or "incident"
     risk_level = str(record.get("severity") or record.get("risk_level") or "high").strip().lower() or "high"
     priority = _human_inbox_priority(record.get("priority") or risk_level, fallback="high")
+    route = f"/management/incidents/{incident_id}"
+    action_state = _human_inbox_action_state(status, _HUMAN_INBOX_OPEN_INCIDENT_STATUSES)
+    if compact:
+        incident_kind = str(record.get("kind") or (record.get("details") or {}).get("kind") if isinstance(record.get("details"), dict) else record.get("kind") or "incident").strip().lower() or "incident"
+        created_at = _human_inbox_record_time(record, "triggered_at", "created_at", "opened_at", "first_seen_at")
+        return {
+            "id": f"incident:{incident_id}",
+            "inboxType": "incident",
+            "source_type": "incident",
+            "title": record.get("title") or f"Incident: {incident_kind}",
+            "priority": priority,
+            "risk_level": risk_level,
+            "status": status,
+            "action_state": action_state,
+            "created_at": created_at,
+            "href": route,
+            "evidence_count": _human_inbox_evidence_count(record),
+        }
+    derived = derive_incident_summary_fields(record, include_timeline=False)
+    incident_kind = str(derived.get("kind") or record.get("kind") or "incident").strip().lower() or "incident"
     created_at = _human_inbox_record_time(record, "triggered_at", "created_at", "opened_at") or derived.get("first_seen_at")
     updated_at = record.get("updated_at") or record.get("last_seen_at") or derived.get("last_seen_at") or created_at
     runtime_id = record.get("runtime_id") or record.get("target_id")
     persona_id = record.get("persona_id")
     target_type = "Persona" if persona_id else "Runtime" if runtime_id else record.get("target_type")
     target_id = persona_id or runtime_id or record.get("target_id") or incident_id
-    route = f"/management/incidents/{incident_id}"
-    action_state = _human_inbox_action_state(status, _HUMAN_INBOX_OPEN_INCIDENT_STATUSES)
     details = _management_json_clone(record)
     if isinstance(details, dict):
         details.pop("timeline", None)
@@ -509,19 +611,33 @@ def _human_inbox_persona_blocking_reasons(row: Dict[str, Any]) -> List[str]:
     return reasons
 
 
-def _human_inbox_persona_readiness_item(row: Dict[str, Any], *, snapshot_at: str) -> Optional[Dict[str, Any]]:
+def _human_inbox_persona_readiness_item(row: Dict[str, Any], *, snapshot_at: str, compact: bool = False) -> Optional[Dict[str, Any]]:
     persona_id = _management_record_id(row, "persona_id", "personaId", "id")
     if not persona_id or not bool(row.get("human_needed") or row.get("humanNeeded")):
         return None
     name = str(row.get("persona_name") or row.get("personaName") or row.get("name") or persona_id).strip()
     status = str(row.get("state") or row.get("status") or "needs_human_approval").strip().lower()
-    research_status = row.get("research_status") if isinstance(row.get("research_status"), dict) else {}
-    current_projects = row.get("current_research_projects") if isinstance(row.get("current_research_projects"), list) else []
     blocking_reasons = _human_inbox_persona_blocking_reasons(row)
     risk_level = "high" if status in {"critical", "needs_human_approval", "blocked"} or blocking_reasons else "medium"
     priority = _human_inbox_priority(row.get("priority") or risk_level, fallback=risk_level)
     created_at = row.get("updated_at") or row.get("lastMutation") or row.get("last_mutation") or snapshot_at
     route = f"/management/persona-fleet?persona={persona_id}"
+    if compact:
+        return {
+            "id": f"readiness_blocker:persona:{persona_id}",
+            "inboxType": "readiness_blocker",
+            "source_type": "readiness_blocker",
+            "title": f"Persona needs review: {name}",
+            "priority": priority,
+            "risk_level": risk_level,
+            "status": status,
+            "action_state": "pending",
+            "created_at": created_at,
+            "href": route,
+            "evidence_count": _human_inbox_evidence_count(row),
+        }
+    research_status = row.get("research_status") if isinstance(row.get("research_status"), dict) else {}
+    current_projects = row.get("current_research_projects") if isinstance(row.get("current_research_projects"), list) else []
     summary = (
         str(row.get("current_work") or row.get("currentWork") or "").strip()
         or str(research_status.get("summary") or "").strip()
@@ -988,6 +1104,7 @@ def _human_inbox_project_items(
     approval_records: Sequence[Dict[str, Any]],
     incident_records: Sequence[Dict[str, Any]],
     persona_rows: Sequence[Dict[str, Any]],
+    compact: bool = False,
 ) -> List[Dict[str, Any]]:
     """Project already-loaded contributors into the canonical inbox rows."""
     items: List[Dict[str, Any]] = []
@@ -1007,26 +1124,27 @@ def _human_inbox_project_items(
             if not _human_inbox_review_duplicates_approval(record, approval_ids)
         ]
     projectors: Sequence[tuple[Sequence[Dict[str, Any]], Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]]] = (
-        (review_records, _human_inbox_governance_review_item),
-        (approval_records, _human_inbox_approval_item),
-        (incident_records, _human_inbox_incident_item),
+        (review_records, lambda r: _human_inbox_governance_review_item(r, compact=compact)),
+        (approval_records, lambda r: _human_inbox_approval_item(r, compact=compact)),
+        (incident_records, lambda r: _human_inbox_incident_item(r, compact=compact)),
         (
             persona_rows,
-            lambda row: _human_inbox_persona_readiness_item(row, snapshot_at=snapshot_at),
+            lambda row: _human_inbox_persona_readiness_item(row, snapshot_at=snapshot_at, compact=compact),
         ),
     )
-    names = current_resolver()
+    names = None if compact else current_resolver()
     for records, projector in projectors:
         for record in records:
             projected = projector(record)
             if projected is not None:
-                if projected.get("inboxType") == "incident":
-                    annotate_subject_row(names, projected)
-                    context = projected.get("incident_context")
-                    if isinstance(context, dict):
-                        names.annotate(context, strategy_keys=())
-                else:
-                    names.annotate(projected)
+                if names is not None:
+                    if projected.get("inboxType") == "incident":
+                        annotate_subject_row(names, projected)
+                        context = projected.get("incident_context")
+                        if isinstance(context, dict):
+                            names.annotate(context, strategy_keys=())
+                    else:
+                        names.annotate(projected)
                 items.append(projected)
     items.sort(
         key=lambda item: (
@@ -1190,10 +1308,18 @@ def _human_inbox_incident_contributor(
     return (available, records), surface
 
 
+_HUMAN_INBOX_NON_ACTIONABLE_RECOMMENDATIONS = frozenset({"", "none", "no_change"})
+
+
+def _human_inbox_actionable_recommendation(value: Any) -> bool:
+    return str(value or "").strip().lower() not in _HUMAN_INBOX_NON_ACTIONABLE_RECOMMENDATIONS
+
+
 def _build_persona_readiness_items(
     snapshot_at: str,
     *,
     read_store: Any = None,
+    only_human_needed: bool = True,
 ) -> List[Dict[str, Any]]:
     """Build only the persona fields consumed by Human Inbox readiness rows."""
     if read_store is None:
@@ -1206,19 +1332,21 @@ def _build_persona_readiness_items(
     if not read_store:
         return []
 
-    personas = list(
-        read_store.list_personas(include_market_persona_defaults=True) or []
+    from ..core.owner_reads import (
+        cached_owner_call,
+        selected_tenant,
+        shared_persona_directory_list,
     )
-    league_by_persona = {
-        str(item.get("persona_id") or item.get("id") or "").strip(): item
-        for item in (
-            read_store.list_persona_league(
-                include_market_persona_defaults=True,
-            )
-            or []
+    personas = list(
+        shared_persona_directory_list(
+            read_store,
+            lambda: read_store.list_personas(include_market_persona_defaults=True),
         )
-        if str(item.get("persona_id") or item.get("id") or "").strip()
-    }
+        or []
+    )
+    if not personas:
+        return []
+
     # Imported from their canonical home (personas/service.py), not via a
     # lazy `from ..main import ...`: main.py only re-exports these, and a
     # lazy main-module import here would force a full, first-touch import
@@ -1241,34 +1369,88 @@ def _build_persona_readiness_items(
             _persona_fleet_context_overlay,
             _persona_id,
         )
-    context_defaults = _persona_fleet_context_defaults_by_market(personas)
-    rows: List[Dict[str, Any]] = []
+
+    indexed_personas: List[tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+    persona_ids_present: set[str] = set()
+    meta_actionable_ids: set[str] = set()
     for persona in personas:
+        if not isinstance(persona, dict):
+            continue
         persona_id = _persona_id(persona)
         if not persona_id:
             continue
         metadata = persona.get("metadata") if isinstance(persona.get("metadata"), dict) else {}
+        indexed_personas.append((persona_id, persona, metadata))
+        persona_ids_present.add(persona_id)
+        if _human_inbox_actionable_recommendation(metadata.get("recommended_governance_action")):
+            meta_actionable_ids.add(persona_id)
+
+    if not indexed_personas:
+        return []
+
+    raw_league = cached_owner_call(
+        ("persona_readiness_league_list", id(read_store), selected_tenant.get()),
+        lambda: list(
+            read_store.list_persona_league(include_market_persona_defaults=True) or []
+        ),
+    )
+    league_by_persona: Dict[str, Dict[str, Any]] = {}
+    if only_human_needed:
+        for item in raw_league:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("persona_id") or item.get("id") or "").strip()
+            if not pid or pid not in persona_ids_present:
+                continue
+            if pid in meta_actionable_ids:
+                league_by_persona[pid] = item
+            elif _human_inbox_actionable_recommendation(item.get("recommendation")) and (
+                "governance_required" not in item or bool(item.get("governance_required"))
+            ):
+                league_by_persona[pid] = item
+            elif pid in league_by_persona:
+                league_by_persona.pop(pid, None)
+        candidate_ids: Optional[set[str]] = meta_actionable_ids | set(league_by_persona.keys())
+        if not candidate_ids:
+            return []
+    else:
+        for item in raw_league:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("persona_id") or item.get("id") or "").strip()
+            if pid:
+                league_by_persona[pid] = item
+        candidate_ids = None
+
+    context_defaults: Optional[Dict[str, Dict[str, Any]]] = None
+    rows: List[Dict[str, Any]] = []
+    for persona_id, persona, metadata in indexed_personas:
+        if candidate_ids is not None and persona_id not in candidate_ids:
+            continue
+        league_entry = league_by_persona.get(persona_id, {})
+        # _persona_fleet_context_overlay only fills _PERSONA_FLEET_CONTEXT_METADATA_KEYS
+        # and never touches governance_required or recommended_governance_action, so
+        # human_needed can be decided before computing defaults or overlaying metadata.
+        governance_required = bool(
+            league_entry.get("governance_required")
+            if "governance_required" in league_entry
+            else metadata.get("governance_required", True)
+        )
+        recommendation = (
+            league_entry.get("recommendation")
+            or metadata.get("recommended_governance_action")
+            or ""
+        )
+        human_needed = governance_required and _human_inbox_actionable_recommendation(recommendation)
+        if only_human_needed and not human_needed:
+            continue
+        if context_defaults is None:
+            context_defaults = _persona_fleet_context_defaults_by_market(personas)
         context_metadata, _context_persona = _persona_fleet_context_overlay(
             persona,
             metadata,
             context_defaults,
         )
-        league_entry = league_by_persona.get(persona_id, {})
-        governance_required = bool(
-            league_entry.get("governance_required")
-            if "governance_required" in league_entry
-            else context_metadata.get("governance_required", True)
-        )
-        recommendation = (
-            league_entry.get("recommendation")
-            or context_metadata.get("recommended_governance_action")
-            or ""
-        )
-        human_needed = governance_required and str(recommendation).strip().lower() not in {
-            "",
-            "none",
-            "no_change",
-        }
         research_status = (
             context_metadata.get("research_status")
             if isinstance(context_metadata.get("research_status"), dict)

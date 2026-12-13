@@ -102,6 +102,12 @@ def test_recovery_is_narrow_and_still_fail_closed(tmp_path, variant):
     manifest_path.write_text(json.dumps(manifest))
     (root / "bundles/index.json").write_text(json.dumps({"bundles": entries}))
     result = adapter.pull(cursor=key(first) + "|items=0")
+    if variant == "other_type":
+        # News now follows the nonmarket producer-failure contract regardless
+        # of source id; the adapter's social branch above remains unchanged.
+        assert result.complete and result.records
+        assert result.observed["resolved_partial_bundles"]
+        return
     assert not result.complete and not result.no_new_data
     assert result.next_cursor.startswith(key(first) + "|items=")
     assert "resolved_partial_bundles" not in result.observed

@@ -6,10 +6,6 @@ import json
 import sys
 from pathlib import Path
 
-from models import OpenClawRuntimePin
-from openclaw_client import OpenClawCronClient
-from service import CronOrchestrator
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -19,6 +15,9 @@ from integrations.openclaw.adapter import (
     OpenClawDockerGatewayRuntime,
     OpenClawGatewayConfig,
 )
+from services.control_plane.cron.models import OpenClawRuntimePin
+from services.control_plane.cron.openclaw_client import OpenClawCronClient
+from services.control_plane.cron.service import CronOrchestrator
 
 
 def fake_transport(request: dict) -> dict:

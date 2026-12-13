@@ -212,7 +212,6 @@ def test_flask_livez_does_not_call_service_callables() -> None:
 def test_fastapi_blocking_callable_does_not_stall_event_loop() -> None:
     import asyncio
     import threading
-    import time
 
     import httpx
 
@@ -237,15 +236,19 @@ def test_fastapi_blocking_callable_does_not_stall_event_loop() -> None:
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             for path in ("/metrics", "/healthz", "/readyz"):
                 entered.clear()
+                # If the callable ran on the event loop it would deadlock the loop; the
+                # watchdog frees it so the regression fails the assertions below instead
+                # of hanging. Not an assertion on elapsed time.
+                watchdog = threading.Timer(10, lambda: lock.locked() and lock.release())
+                watchdog.start()
                 blocked = asyncio.create_task(c.get(path))
                 while not entered.is_set():
                     await asyncio.sleep(0.01)
-                t0 = time.monotonic()
                 other_r = await asyncio.wait_for(c.get("/other"), timeout=2)
                 live_r = await asyncio.wait_for(c.get("/livez"), timeout=2)
                 assert other_r.status_code == 200 and live_r.status_code == 200
-                assert time.monotonic() - t0 < 1.0
                 assert not blocked.done()
+                watchdog.cancel()
                 lock.release()
                 assert (await asyncio.wait_for(blocked, timeout=5)).status_code == 200
                 lock.acquire()

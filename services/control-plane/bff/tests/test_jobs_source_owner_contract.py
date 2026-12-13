@@ -983,7 +983,7 @@ def test_jobs_list_surface_metadata_healthy_rows_and_healthy_empty_with_legacy_d
     def fake_get(url: str) -> Tuple[bool, Any]:
         if url.endswith("/api/research-orchestrator/runs"):
             return True, {"items": list(state["orchestrator"])}
-        if url.endswith("/api/training/preview-jobs"):
+        if url.split("?")[0].endswith("/api/training/preview-jobs"):
             return True, {"items": list(state["trainer"])}
         return True, {"items": []}
 
@@ -1073,7 +1073,7 @@ def test_jobs_list_surface_metadata_partial_failure_and_all_unavailable(monkeypa
                     {"run_id": "rrun-20261018-010", "status": "running", "created_at": "2026-10-18T12:00:00Z"}
                 ]
             }
-        if url.endswith("/api/training/preview-jobs"):
+        if url.split("?")[0].endswith("/api/training/preview-jobs"):
             if not mode["trainer_ok"]:
                 return False, None
             return True, {
@@ -1180,7 +1180,7 @@ def test_jobs_list_diagnostics_isolated_across_concurrent_requests(monkeypatch) 
     barrier = threading.Barrier(2, timeout=5.0)
 
     def interleaved_http_get(url: str) -> Tuple[bool, Any]:
-        if url.endswith("/api/training/preview-jobs"):
+        if url.split("?")[0].endswith("/api/training/preview-jobs"):
             barrier.wait()
             return True, {
                 "items": [

@@ -7,6 +7,7 @@ controller readback, and schemas.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -16,16 +17,19 @@ from ..active_universe import (
     DEFAULT_SOURCE_UPDATE_RULES,
     build_active_universe_job_fanout,
     build_active_universe_update_plan,
+    is_intraday_minute_store_job,
 )
 from ..api_models import (
     ActiveUniversePlanRequest,
     ActiveUniverseScheduleRequest,
     PersonaSourceProvisioningRequest,
 )
+from ..configured import FINMIND_KBAR_ADAPTER_TOKEN
 from ..connectors import ConnectorStatus, SourceEvidenceError
 from ..controller_state import ControllerStateError
 from ..financial_source_catalog import financial_data_source_catalog_payload
 from ..requirement_state import RequirementStateError
+from ..scheduler import IngestionScheduler
 
 if TYPE_CHECKING:
     from ..runtime import SourceIngestionRuntime
@@ -44,8 +48,97 @@ def _get_financial_catalog() -> dict[str, Any]:
     return _CACHED_FINANCIAL_CATALOG
 
 
+def _is_intraday_single_attempt_job(
+    runtime: SourceIngestionRuntime,
+    connector_id: str,
+    frontier_id: str | None,
+) -> bool:
+    connector_store = getattr(runtime, "connector_store", None)
+    if connector_store is None:
+        return False
+    config = connector_store.get_config(connector_id)
+    if config is None or config.fetch.get("mode") != "provider_owned_adapter":
+        return False
+    adapter = str(config.fetch.get("adapter") or config.fetch.get("provider_owned_fetcher") or "").strip()
+    if adapter != FINMIND_KBAR_ADAPTER_TOKEN:
+        return False
+    fetch_request = config.fetch.get("request")
+    has_inline_payload = bool(
+        isinstance(fetch_request, Mapping)
+        and fetch_request.get("payload") not in (None, "", [], {})
+    )
+    store = getattr(runtime, "store", None)
+    frontier = store.get_frontier(frontier_id) if (frontier_id and store is not None) else None
+    job_parameters = frontier.job_parameters if frontier is not None else None
+    return is_intraday_minute_store_job(
+        connector_id,
+        job_parameters,
+        has_inline_payload=has_inline_payload,
+    )
+
+
+def _bind_intraday_single_attempt_scheduler(runtime: SourceIngestionRuntime) -> None:
+    """Enforce single-attempt inner execution for intraday minute post-close jobs only."""
+    scheduler = getattr(runtime, "scheduler", None)
+    if scheduler is None or getattr(scheduler, "_intraday_single_attempt_bound", False):
+        return
+    orig_run_once = getattr(scheduler, "run_once", None)
+    if not callable(orig_run_once) or not all(
+        hasattr(scheduler, attr)
+        for attr in ("manager", "store", "dead_letter_queue", "environment", "actor_ref")
+    ):
+        return
+
+    def _run_once_with_intraday_single_attempt(
+        *,
+        connector_id: str,
+        fetch_batch: Any,
+        trace_id: str,
+        trigger_type: str = "scheduled",
+        frontier_id: str | None = None,
+        defer_commit: bool = False,
+    ) -> Any:
+        if _is_intraday_single_attempt_job(runtime, connector_id, frontier_id):
+            single_attempt_scheduler = IngestionScheduler(
+                manager=scheduler.manager,
+                store=scheduler.store,
+                dead_letter_queue=scheduler.dead_letter_queue,
+                environment=scheduler.environment,
+                actor_ref=scheduler.actor_ref,
+                max_attempts=1,
+                failure_policy=scheduler.failure_policy,
+            )
+            return single_attempt_scheduler.run_once(
+                connector_id=connector_id,
+                fetch_batch=fetch_batch,
+                trace_id=trace_id,
+                trigger_type=trigger_type,
+                frontier_id=frontier_id,
+                defer_commit=defer_commit,
+            )
+        return orig_run_once(
+            connector_id=connector_id,
+            fetch_batch=fetch_batch,
+            trace_id=trace_id,
+            trigger_type=trigger_type,
+            frontier_id=frontier_id,
+            defer_commit=defer_commit,
+        )
+
+    scheduler.run_once = _run_once_with_intraday_single_attempt  # type: ignore[method-assign]
+    setattr(scheduler, "_intraday_single_attempt_bound", True)
+
+
 def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRouter:
     router = APIRouter(tags=["catalog-controller"])
+    fetcher = getattr(runtime, "configured_fetcher", None)
+    bind_intraday = getattr(fetcher, "bind_intraday_context", None)
+    if callable(bind_intraday):
+        bind_intraday(
+            official_daily_root=getattr(runtime, "MARKET_DATA_STORAGE_ROOT", None),
+            latest_market_snapshot_store=getattr(runtime, "latest_market_snapshot_store", None),
+        )
+    _bind_intraday_single_attempt_scheduler(runtime)
 
     @router.get("/api/source-ingest/registry")
     def source_connector_registry() -> dict[str, Any]:
@@ -145,11 +238,16 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                     if config.connector.status == ConnectorStatus.DISABLED:
                         skipped.append({**job, "reason": "connector-disabled"})
                         continue
+                    frontier_max_attempts = (
+                        1
+                        if is_intraday_minute_store_job(connector_id, job)
+                        else runtime.FRONTIER_MAX_ATTEMPTS
+                    )
                     frontier = runtime.store.enqueue_frontier(
                         connector_id=connector_id,
                         trace_id=request.trace_id or f"active-universe-{connector_id}-{request.run_date}",
                         trigger_type="active_universe_scheduled",
-                        max_attempts=runtime.FRONTIER_MAX_ATTEMPTS,
+                        max_attempts=frontier_max_attempts,
                         available_at=now_iso,
                         job_parameters=job,
                     )

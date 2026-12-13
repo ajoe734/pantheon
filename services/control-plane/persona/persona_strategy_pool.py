@@ -163,6 +163,8 @@ class PoolDecisionRequest(BaseModel):
     # consultation memo; an operator-initiated one keeps its governed path unchanged.
     initiated_by: Literal["operator", "persona"] = "operator"
     consultation_memo_id: str | None = None
+    # Instead of a memo: the escalated consultation's operator decision. A claim only; the owner reads it.
+    operator_decision_id: str | None = None
     # Pool version the consultation was opened against (<= expected_version). The daily reweight
     # appends versions, so it is valid only while the live membership is unchanged since then.
     consultation_pool_version: int | None = Field(default=None, ge=1)
@@ -190,6 +192,39 @@ def consultation_memo_verifier(tenant_id, persona_id, candidate, pool_version, m
     requirement = trial_admission_requirement(tenant_id, persona_id, candidate.artifact_ref, candidate.checksum, pool_version)
     return verify_published_memo(ConsultationServiceClient(tenant_id=tenant_id), memo_id,
                                  tenant_id=tenant_id, persona_id=persona_id, requirement=requirement)
+
+
+class OperatorDecisionReader(Protocol):
+    """(tenant_id, persona_id, decision_id, consultation_decision_id, candidate) -> decision dict | None."""
+    def __call__(self, tenant_id: str, persona_id: str, decision_id: str, consultation_decision_id: str,
+                 candidate: Mapping[str, Any]) -> Mapping[str, Any] | None: ...
+
+
+def http_operator_decision_reader(tenant_id, persona_id, decision_id, consultation_decision_id, candidate):
+    """Owner-side read of the operator decision from the evolution owner (shared read + binding check).
+
+    ``EVOLUTION_API_URL`` + ``EVOLUTION_AUTH_TOKEN[_FILE]`` of the persona service, the credential the cycle
+    already uses for the same record. Anything but a confirmed record raises (never an approval).
+    """
+    from services.persona.pool_publish_port import operator_decision_from_record
+    from services.service_token_file import configured_service_token
+
+    token = configured_service_token("EVOLUTION_AUTH_TOKEN")
+    if not token:
+        raise RuntimeError("owner_credential_unconfigured:evolution")
+    url = (os.getenv("EVOLUTION_API_URL") or "http://evolution:8093").rstrip("/")
+    request = UrllibRequest(url + "/api/evolution/proposals/" + quote(decision_id, safe=""), method="GET",
+                            headers={"Authorization": f"Bearer {token}", "Accept": "application/json",
+                                     "X-Tenant-Id": tenant_id})
+    try:
+        with urlopen(request, timeout=float(os.getenv("PERSONA_EVOLUTION_TIMEOUT_SECONDS", "5"))) as response:  # noqa: S310
+            record = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    return operator_decision_from_record(record, decision_id=decision_id, tenant_id=tenant_id, persona_id=persona_id,
+                                         consultation_decision_id=consultation_decision_id, candidate=candidate)
 
 
 class RegistryEntryReader(Protocol):
@@ -341,12 +376,14 @@ class PersonaStrategyPoolStore:
         owner_lister: OwnerArtifactLister | None = None,
         now: Callable[[], str] = _utc_now,
         consultation_verifier: ConsultationMemoVerifier | None = None,
+        operator_decision_reader: OperatorDecisionReader | None = None,
         market_boundary_provider: Callable[[], Any] | None = None,
     ) -> None:
         self._records = records
         # () -> object with snapshot_id / symbols / as_of (services.research.governed_market_dataset.MarketBoundary).
         self._market_boundary = market_boundary_provider or governed_market_boundary
         self._verify_memo = consultation_verifier or consultation_memo_verifier
+        self._read_operator_decision = operator_decision_reader or http_operator_decision_reader
         self._reader = registry_reader or http_registry_entry_reader
         self._lister = owner_lister or http_owner_artifact_lister
         self._now = now
@@ -656,25 +693,35 @@ class PersonaStrategyPoolStore:
                 if candidate is None:
                     raise ValueError("no_qualifying_candidate_budget_left_unused")
                 if request.initiated_by == "persona" or actor_id == PERSONA_CYCLE_ACTOR:
-                    # Paper only: the persona may not admit without the consultation owner's published risk memo.
-                    if not request.consultation_memo_id:
+                    # Paper only: the persona may not admit without the consultation owner's published risk memo,
+                    # or, when that panel escalated, the operator's approval the owner reads itself.
+                    if not request.consultation_memo_id and not request.operator_decision_id:
                         raise ValueError("consultation_memo_required")
                     bound = request.consultation_pool_version or current["pool_version"]
                     try:
-                        from services.persona.consult_triggers import pool_membership_signature
+                        from services.persona.consult_triggers import pool_membership_signature, trial_admission_requirement
                         if bound > current["pool_version"] or pool_membership_signature(
                                 self.version(persona_id, tenant_id, bound)["members"]) != pool_membership_signature(members):
                             raise ValueError("consultation_stale_pool_membership_changed")
-                        check = self._verify_memo(tenant_id, persona_id, candidate, bound, request.consultation_memo_id)
+                        if request.consultation_memo_id:
+                            check = self._verify_memo(tenant_id, persona_id, candidate, bound, request.consultation_memo_id)
+                        else:
+                            check = self._check_operator_decision(tenant_id, persona_id, candidate, bound,
+                                                                  request.operator_decision_id)
                     except ValueError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - unverifiable evidence is a refusal, never an admission
                         raise ValueError("consultation_unavailable:" + type(exc).__name__) from exc
                     if not check.ok:
-                        raise ValueError("consultation_memo_not_verified:" + check.reason)
-                    decision["consultation_memo_id"] = request.consultation_memo_id
+                        raise ValueError(("operator_decision_not_approved:" if request.operator_decision_id
+                                          and not request.consultation_memo_id else "consultation_memo_not_verified:") + check.reason)
                     decision["consultation_pool_version"] = bound
-                    decision["evidence_refs"] = [{"ref_type": "consultation_memo", "ref_id": request.consultation_memo_id}]
+                    if request.consultation_memo_id:
+                        decision["consultation_memo_id"] = request.consultation_memo_id
+                        decision["evidence_refs"] = [{"ref_type": "consultation_memo", "ref_id": request.consultation_memo_id}]
+                    else:
+                        decision["operator_decision_id"] = request.operator_decision_id
+                        decision["evidence_refs"] = [{"ref_type": "operator_decision", "ref_id": request.operator_decision_id}]
                 base_members = [dict(m) for m in members]
                 if candidate.artifact_ref in {m["artifact_ref"] for m in members}:
                     raise ValueError("candidate_already_in_pool_history")
@@ -800,7 +847,7 @@ class PersonaStrategyPoolStore:
             raise
         except ValueError as exc:
             decision["reasons"] = [str(exc)]
-            for key in ("consultation_memo_id", "consultation_pool_version", "evidence_refs", "replaced_artifact_ref"):  # memo/replacement evidence only travels with an applied admission
+            for key in ("consultation_memo_id", "operator_decision_id", "consultation_pool_version", "evidence_refs", "replaced_artifact_ref"):  # memo/replacement evidence only travels with an applied admission
                 decision.pop(key, None)
             members = [dict(m) for m in current["members"]]
             decision["health"] = pool_health(members, request.books, request.observations, policy)
@@ -811,6 +858,23 @@ class PersonaStrategyPoolStore:
             expected_version=request.expected_version, members=[PoolMember.model_validate(m) for m in members],
             change_reason=f"paper pool {request.action}: {decision['status']}; " + "; ".join(decision["reasons"])),
             actor_id=actor_id, decision=decision)
+
+    def _check_operator_decision(self, tenant_id, persona_id, candidate, bound, claimed_id):
+        """The owner reads the operator decision itself; the caller's claimed id is only a pointer to it."""
+        from services.persona.consult_triggers import MemoCheck, trial_admission_requirement
+        from services.persona.pool_publish_port import OPERATOR_APPROVED, trial_admission_operator_decision_id
+
+        consultation_id = trial_admission_requirement(
+            tenant_id, persona_id, candidate.artifact_ref, candidate.checksum, bound).decision_id
+        if claimed_id != trial_admission_operator_decision_id(consultation_id):
+            return MemoCheck(False, "operator_decision_not_for_this_candidate")
+        decision = self._read_operator_decision(tenant_id, persona_id, claimed_id, consultation_id,
+                                                {"artifact_ref": candidate.artifact_ref, "checksum": candidate.checksum})
+        if decision is None:
+            return MemoCheck(False, "operator_decision_not_found")
+        if decision["decision_state"] not in OPERATOR_APPROVED:
+            return MemoCheck(False, "operator_decision_" + (decision["decision_state"] or "unknown"))
+        return MemoCheck(True, "operator_approved")
 
     def _read_boundary(self):
         """The governed market boundary, or a refusal. An unreadable or stale one never widens or falls back."""

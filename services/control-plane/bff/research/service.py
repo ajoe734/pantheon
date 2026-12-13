@@ -1192,6 +1192,7 @@ class ResearchRouterService:
     cross_entity_search_fn: Optional[Callable[..., Any]] = None
     persona_reader: Optional[Callable[[Optional[str]], Optional[Dict[str, Any]]]] = None
     persona_directory_snapshot: Optional[Callable[..., Any]] = None
+    failed_chair_review_reader: Optional[Callable[[str, List[Dict[str, Any]]], Dict[str, Any]]] = None
     _experiment_idempotency: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def _port(self) -> ResearchKnowledgeSourcePort:
@@ -3841,6 +3842,230 @@ class ResearchRouterService:
             )
         return {key: ticket.get(key) for key in ("ticket_id", "status", "created_at", "allowedActions")}
 
+    @staticmethod
+    def _resolve_ticket_caller_tenant() -> Optional[str]:
+        try:
+            from services.control_plane.bff.core.owner_reads import (
+                authorization,
+                selected_tenant,
+                verified_caller_tenant,
+            )
+        except (ImportError, ValueError):
+            from ..core.owner_reads import (  # type: ignore[no-redef]
+                authorization,
+                selected_tenant,
+                verified_caller_tenant,
+            )
+        if authorization.get():
+            try:
+                resolved = verified_caller_tenant()
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.strip()
+            except Exception:
+                pass
+        raw_selected = selected_tenant.get()
+        return raw_selected.strip() if isinstance(raw_selected, str) and raw_selected.strip() else None
+
+    @staticmethod
+    def _eligible_submitted_meeting_ticket_key(
+        ticket: Any,
+        *,
+        caller_tenant: Optional[str],
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        if not isinstance(ticket, dict):
+            return None
+        if ticket.get("action_state") != "submitted":
+            return None
+        rev = ticket.get("revision")
+        if type(rev) is not int or rev < 0:
+            return None
+        rd = ticket.get("review_decision")
+        if isinstance(rd, dict) and rd.get("submission_revision") == rev:
+            return None
+        tid = ticket.get("ticket_id")
+        if not isinstance(tid, str) or not tid.strip() or len(tid.strip()) > 256:
+            return None
+        tid = tid.strip()
+        aid = ticket.get("action_id")
+        if aid is not None and (not isinstance(aid, str) or aid.strip() != tid):
+            return None
+        ma = ticket.get("meeting_action")
+        if not isinstance(ma, dict):
+            return None
+        origin_mid = ma.get("meeting_id")
+        m_type = ma.get("meeting_type")
+        s_ref = ma.get("subject_ref")
+        if (
+            not isinstance(origin_mid, str)
+            or not origin_mid.strip()
+            or len(origin_mid.strip()) > 256
+            or not isinstance(m_type, str)
+            or not m_type.strip()
+            or len(m_type.strip()) > 64
+            or not isinstance(s_ref, str)
+            or not s_ref.strip()
+            or len(s_ref.strip()) > 256
+        ):
+            return None
+        raw_row_tenant = ticket.get("tenant_id")
+        row_tenant = raw_row_tenant.strip() if isinstance(raw_row_tenant, str) and raw_row_tenant.strip() else None
+        if caller_tenant and row_tenant and caller_tenant != row_tenant:
+            return None
+        eff_tenant = caller_tenant or row_tenant
+        if not eff_tenant:
+            return None
+        return (
+            eff_tenant,
+            {
+                "action_id": tid,
+                "origin_meeting_id": origin_mid.strip(),
+                "meeting_type": m_type.strip(),
+                "subject_ref": s_ref.strip(),
+                "submitted_revision": rev,
+            },
+        )
+
+    def _enrich_meeting_tickets_with_failed_chair_reviews(
+        self,
+        tickets: List[Dict[str, Any]],
+        *,
+        snapshot_at: str,
+    ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Attach Consultation's read-only failed chair review ref in at most one bounded batch lookup."""
+        if not tickets:
+            return tickets, None
+        caller_tenant = self._resolve_ticket_caller_tenant()
+        eligible_by_index: Dict[int, Tuple[str, Dict[str, Any]]] = {}
+        for idx, row in enumerate(tickets):
+            entry = self._eligible_submitted_meeting_ticket_key(row, caller_tenant=caller_tenant)
+            if entry is not None:
+                eligible_by_index[idx] = entry
+        if not eligible_by_index:
+            cleaned = [
+                {k: v for k, v in row.items() if k != "last_failed_chair_review"}
+                if isinstance(row, dict) and "last_failed_chair_review" in row
+                else row
+                for row in tickets
+            ]
+            return cleaned, None
+
+        try:
+            from services.control_plane.bff.meetings.client import (
+                MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS,
+                MeetingsOwnerClient,
+                MeetingsOwnerNotFoundError,
+                MeetingsOwnerUnavailableError,
+                shape_failed_chair_review_ref,
+            )
+        except (ImportError, ValueError):
+            from ..meetings.client import (  # type: ignore[no-redef]
+                MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS,
+                MeetingsOwnerClient,
+                MeetingsOwnerNotFoundError,
+                MeetingsOwnerUnavailableError,
+                shape_failed_chair_review_ref,
+            )
+
+        lookup_tenant = caller_tenant or next(iter(eligible_by_index.values()))[0]
+        unique_keys: List[Dict[str, Any]] = []
+        requested_tuples: set[Tuple[str, str, int]] = set()
+        for _idx, (row_tenant, key_dict) in eligible_by_index.items():
+            if row_tenant != lookup_tenant:
+                continue
+            dedup = (
+                key_dict["action_id"],
+                key_dict["origin_meeting_id"],
+                key_dict["submitted_revision"],
+            )
+            if dedup in requested_tuples:
+                continue
+            requested_tuples.add(dedup)
+            unique_keys.append(key_dict)
+            if len(unique_keys) >= MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS:
+                break
+
+        cleaned_rows = [
+            {k: v for k, v in row.items() if k != "last_failed_chair_review"}
+            if isinstance(row, dict)
+            else row
+            for row in tickets
+        ]
+        if not unique_keys:
+            return cleaned_rows, None
+
+        try:
+            if self.failed_chair_review_reader is not None:
+                raw_resp = self.failed_chair_review_reader(lookup_tenant, unique_keys)
+            else:
+                raw_resp = MeetingsOwnerClient(
+                    tenant_id=lookup_tenant,
+                    actor_id="research-tickets",
+                ).lookup_failed_chair_reviews(unique_keys)
+        except MeetingsOwnerNotFoundError:
+            return cleaned_rows, {
+                "status": "unavailable",
+                "source": "consultation",
+                "reason": "chair_review_lookup_not_supported",
+                "snapshot_at": snapshot_at,
+            }
+        except MeetingsOwnerUnavailableError as exc:
+            return cleaned_rows, {
+                "status": "unavailable",
+                "source": "consultation",
+                "reason": exc.reason,
+                "snapshot_at": snapshot_at,
+            }
+        except Exception:
+            return cleaned_rows, {
+                "status": "unavailable",
+                "source": "consultation",
+                "reason": "consultation_owner_unavailable",
+                "snapshot_at": snapshot_at,
+            }
+
+        if (
+            not isinstance(raw_resp, dict)
+            or not isinstance(raw_resp.get("items"), list)
+            or len(raw_resp["items"]) > len(unique_keys)
+        ):
+            return cleaned_rows, {
+                "status": "unavailable",
+                "source": "consultation",
+                "reason": "invalid_failed_chair_reviews_response",
+                "snapshot_at": snapshot_at,
+            }
+
+        matched_by_key: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+        for raw_item in raw_resp["items"]:
+            shaped = shape_failed_chair_review_ref(raw_item)
+            if shaped is None:
+                continue
+            tkey = (
+                shaped["action_id"],
+                shaped["origin_meeting_id"],
+                shaped["submitted_revision"],
+            )
+            if tkey in requested_tuples:
+                matched_by_key[tkey] = shaped
+
+        for idx, (row_tenant, key_dict) in eligible_by_index.items():
+            if row_tenant != lookup_tenant:
+                continue
+            tkey = (
+                key_dict["action_id"],
+                key_dict["origin_meeting_id"],
+                key_dict["submitted_revision"],
+            )
+            ref = matched_by_key.get(tkey)
+            if ref is not None and isinstance(cleaned_rows[idx], dict):
+                cleaned_rows[idx]["last_failed_chair_review"] = dict(ref)
+
+        return cleaned_rows, {
+            "status": "ok",
+            "source": "consultation",
+            "snapshot_at": snapshot_at,
+        }
+
     def list_research_tickets(
         self,
         *,
@@ -3870,8 +4095,15 @@ class ResearchRouterService:
                     human_actionable=human_actionable, page_token=page_token,
                     page_size=page_size
                 )
-            return {**page, "meta": {**self.snapshot_meta(snap),
-                    "surfaces": {"ticket_list": {"status": "ok", "source": "research"}}}}
+            rows = list(page.get("data") or [])
+            enriched_rows, readback_surface = self._enrich_meeting_tickets_with_failed_chair_reviews(
+                rows, snapshot_at=snap,
+            )
+            surfaces: Dict[str, Any] = {"ticket_list": {"status": "ok", "source": "research"}}
+            if readback_surface is not None:
+                surfaces["chair_review_readback"] = readback_surface
+            return {**page, "data": enriched_rows, "meta": {**self.snapshot_meta(snap),
+                    "surfaces": surfaces}}
         with self._map_port_errors("list_research_tickets"):
             records = list(port.list_research_tickets(statuses=statuses, owner=owner, include_fixture_pack=False) or [])
         surface_state = self._ticket_surface_state(snapshot_at=snap)
@@ -3896,17 +4128,26 @@ class ResearchRouterService:
         if not ticket:
             self._not_found("Research ticket", ticket_id)
         payload = dict(ticket)
+        readback_surface: Optional[Dict[str, Any]] = None
+        if payload.get("meeting_action"):
+            enriched_rows, readback_surface = self._enrich_meeting_tickets_with_failed_chair_reviews(
+                [payload], snapshot_at=snap,
+            )
+            payload = enriched_rows[0]
         payload["links"] = {
             "self": f"/api/v1/research/tickets/{ticket_id}",
             "workbench_detail": f"/research/tickets/{ticket_id}",
         }
+        surfaces: Dict[str, Any] = {
+            "ticket_detail": self._ticket_surface_state(
+                snapshot_at=snap, has_data=True
+            ),
+        }
+        if readback_surface is not None:
+            surfaces["chair_review_readback"] = readback_surface
         payload["meta"] = {
             **self.snapshot_meta(snap),
-            "surfaces": {
-                "ticket_detail": self._ticket_surface_state(
-                    snapshot_at=snap, has_data=True
-                ),
-            },
+            "surfaces": surfaces,
         }
         return payload
 

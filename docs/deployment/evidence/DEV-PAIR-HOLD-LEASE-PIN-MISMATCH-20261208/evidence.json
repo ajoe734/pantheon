@@ -1,0 +1,107 @@
+{
+  "task_id": "DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "delivery_state": "ready_for_review",
+  "delivery_state_progression": "merged -> deployed -> accepted only after the read-only hosted check on a real pin-bump window; register row stays open until accepted",
+  "register_row": "RC1 WP1.4 'the Root reads the Agora handoffs from the moving dev tips' (docs/operations/problem-register.md line 615 on origin/dev cea401ac1; 2026-12-08 lease controller pin instance recorded by f4c32790 in PR #8628)",
+  "decision": "Option (a) chosen by operator reply '繼續做完' at 2026-12-08T13:18:55Z in 70b5f70f's session, agreed by d10d818c and f4c32790: hold dispatch in the dev pair dispatcher when the candidate backend's lease controller pin differs from the workflow's pin (do not let the payload select its own trust root or mix two lease controller versions in one Root).",
+  "problem": "Root 48039381445 ran .github/workflows/nonprod-deploy.yml from dev tip bcd14adef4c5f5e75ae6ebd8bc66266642af17e8 (which checks out lease controller 09955f592202d0896ccc982fd76862184ee16859 from #8618) while pairing older green backend 468294c346e43efaa19beb8d00b2954da4873487 (cut before #8618, whose scripts/compensate_cross_repo_release.sh still pinned PINNED_LEASE_CONTROLLER_SHA=a4b0cdca261b714c386341534b07fc43badd1a7e). After the frontend switch, both Verify and seal and Compensate exited 75 ('lease controller is not the pinned trust root'), leaving the candidate unsealed, unverified, and uncompensated.",
+  "implementation": {
+    "files_changed": [
+      "scripts/auto_deploy_dev_pair.py",
+      "scripts/test_auto_deploy_dev_pair.py",
+      "docs/deployment/dev-release-trigger.md",
+      "docs/deployment/evidence/DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208/evidence.json"
+    ],
+    "where": "scripts/auto_deploy_dev_pair.py: DEPLOY_WORKFLOW_PATH, COMPENSATE_SCRIPT_PATH, LEASE_CONTROLLER_CHECKOUT_STEP, parse_workflow_lease_controller_pins(), parse_compensate_lease_controller_pin(), _read_repo_file(), lease_controller_pin_hold(), reconcile() (immediately after pre-dispatch re-selection against now_backend and the pre-dispatch busy check, right before backend.dispatch), and _state_lines() next to held_quiet_window.",
+    "stdlib_only": "Parses .github/workflows/nonprod-deploy.yml (ignoring YAML block scalars such as run: |) and scripts/compensate_cross_repo_release.sh using Python standard library only (matching nightly-publish-cut.yml's plain python3 runner environment).",
+    "state": "held_lease_controller_pin_mismatch",
+    "reasons": [
+      "candidate_workflow_pin_mismatch",
+      "dev_tip_compensate_pin_mismatch",
+      "disagreeing_workflow_refs",
+      "unreadable_lease_controller_pin"
+    ],
+    "summary_output": "Prints `- state: held_lease_controller_pin_mismatch` followed by one line in `_state_lines` naming the reason, candidate backend SHA and candidate pin, workflow pin(s) at the pre-dispatch dev tip, and stating that the release is held until a green backend carries the workflow pin and that this is not a broken trigger; main() exits 0."
+  },
+  "acceptance": {
+    "1_reproduce_root_48039381445": "Verified red on origin/dev (b864513c185a599a4561b424e6699aa509060f92): old reconcile() dispatches backend 468294c346e43efaa19beb8d00b2954da4873487 under dev tip bcd14adef4c5f5e75ae6ebd8bc66266642af17e8. Verified green with fix in test_root_48039381445_replay_holds_when_candidate_pin_differs_from_workflow_pin.",
+    "2_reads_workflow_and_compensate_pins_at_pre_dispatch_dev_tip": "lease_controller_pin_hold() reads every Checkout pinned lease controller with.ref in .github/workflows/nonprod-deploy.yml at now_backend and PINNED_LEASE_CONTROLLER_SHA in scripts/compensate_cross_repo_release.sh at both candidate_sha and now_backend via GET /repos/ajoe734/pantheon/contents/<path>?ref=<sha>. Covered by test_root_48039381445_replay_holds_when_candidate_pin_differs_from_workflow_pin, test_pin_check_compares_pre_dispatch_reselection_dev_tip_when_tip_advances_past_candidate, and test_pin_parsers_match_live_workflow_and_compensate_script_and_ignore_block_scalars.",
+    "3_fail_closed_state_and_one_line_summary": "Any differing, disagreeing, or unreadable pin dispatches nothing and returns state held_lease_controller_pin_mismatch with candidate_pin, workflow_pin, workflow_pins, dev_tip_compensate_pin, and dev_tip_sha; _state_lines prints one line stating the release is held until a green backend carries the workflow pin and that this is not a broken trigger; main() exits 0.",
+    "4_self_releasing_hold": "Covered by test_pin_hold_releases_itself_when_green_backend_carries_workflow_pin_while_cancelled_pushes_stay_held: repeated cancelled pushes keep the older candidate held and visible in the summary; once a green backend carries the workflow pin, the next trigger/fallback dispatches it with no operator action.",
+    "5_reproduce_root_48064342422_and_existing_behaviours_unchanged": "Covered by test_root_48064342422_replay_dispatches_when_candidate_and_dev_tip_pins_match (backend cd5e5a44dc97501fe388bbf7eb134012a356a8e4 under dev tip aa9d88d2858fa1d063f2ff24e04d9f0cf9b9bf4a both pinning 09955f592202d0896ccc982fd76862184ee16859), test_pin_hold_preserves_frontend_gate_skips, and all existing dispatcher/trigger tests passing unchanged.",
+    "6_scope": "Only scripts/auto_deploy_dev_pair.py, scripts/test_auto_deploy_dev_pair.py, docs/deployment/dev-release-trigger.md, and this evidence manifest changed. No change to .github/workflows/nonprod-deploy.yml, scripts/compensate_cross_repo_release.sh, or the lease controller; no new gate on the deploy path.",
+    "7_runtime_budget": "No new recurring job, writer, or persistent state. At most 3 extra GitHub Contents API reads per tick (2 when candidate == dev tip, 3 when candidate != dev tip), and 0 reads on any non-pre-dispatch exit (asserted by test_pin_check_runtime_budget_read_counts_and_non_dispatch_ticks).",
+    "8_positive_and_negative_tests": "20 new test cases across 10 test functions cover mismatch, match, self-release, tip-move before dispatch, disagreeing workflow refs, dev tip compensate pin mismatch, 11 unreadable/malformed/API-error modes, runtime budget read counts, live file cross-check against PyYAML, and frontend gate-skip/main() summary integration.",
+    "9_hosted_acceptance": "pending (read-only): the next time a lease controller pin change merges while an older backend is the newest green candidate, verify the dispatcher summary shows held_lease_controller_pin_mismatch and the subsequent Root passes Verify and seal admitted final candidate; until then the task is deployed (after merge/deploy) and the register row stays open."
+  },
+  "tests_added": [
+    "test_root_48039381445_replay_holds_when_candidate_pin_differs_from_workflow_pin",
+    "test_root_48064342422_replay_dispatches_when_candidate_and_dev_tip_pins_match",
+    "test_pin_hold_releases_itself_when_green_backend_carries_workflow_pin_while_cancelled_pushes_stay_held",
+    "test_pin_check_compares_pre_dispatch_reselection_dev_tip_when_tip_advances_past_candidate",
+    "test_pin_hold_on_disagreeing_workflow_refs",
+    "test_pin_hold_on_dev_tip_compensate_pin_mismatch",
+    "test_pin_hold_on_unreadable_pins[11 cases]",
+    "test_pin_check_runtime_budget_read_counts_and_non_dispatch_ticks",
+    "test_pin_parsers_match_live_workflow_and_compensate_script_and_ignore_block_scalars",
+    "test_pin_hold_preserves_frontend_gate_skips"
+  ],
+  "existing_test_changes": [
+    "Client test double in scripts/test_auto_deploy_dev_pair.py: added contents, contents_reads, and default_lease_pin attributes plus /contents/ handling returning base64-encoded GitHub Contents API payloads defaulting to matching pins so existing tests keep their contract.",
+    "test_correlation_refuses_preexisting_or_other_pair_runs: narrowed the mock workflow-runs interceptor from `\"nonprod-deploy\" in path and \"status\" not in path` to `\"/actions/workflows/\" in path and \"nonprod-deploy\" in path and \"status\" not in path` so /contents/.github/workflows/nonprod-deploy.yml reads reach the Client test double's contents handler; assertions unchanged."
+  ],
+  "red_on_old_head": {
+    "base_commit": "b864513c185a599a4561b424e6699aa509060f92",
+    "observation": "Evaluating origin/dev:scripts/auto_deploy_dev_pair.py reconcile() on the exact Root 48039381445 fixture (dev tip bcd14adef4c5f5e75ae6ebd8bc66266642af17e8, candidate 468294c346e43efaa19beb8d00b2954da4873487) returned state='dispatched' with dispatched_ref='468294c346e43efaa19beb8d00b2954da4873487'. With this fix, the exact same fixture returns state='held_lease_controller_pin_mismatch' and dispatches nothing."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "storage_growth_per_day_bytes": 0,
+    "extra_github_api_reads_per_tick": "At most 3 GET /repos/ajoe734/pantheon/contents/<path>?ref=<sha> reads (2 when candidate_sha == dev_tip_sha, 3 when candidate_sha != dev_tip_sha), only on ticks reaching the pre-dispatch step; 0 reads on inspect-only or non-dispatch exits."
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-PIN-CHECK-DISPATCH-RACE",
+      "summary": "A narrow TOCTOU race remains if origin/dev advances to a commit with a different lease controller pin between the pre-dispatch get_ref('dev')/pin check and GitHub resolving ref='dev' during workflow_dispatch.",
+      "register_class": "RC1 WP1.4 (moving dev tip workflow dispatch)"
+    },
+    {
+      "id": "RESIDUAL-MANUAL-DISPATCH-BYPASS",
+      "summary": "Manual workflow_dispatch runs of .github/workflows/nonprod-deploy.yml bypass scripts/auto_deploy_dev_pair.py and are not guarded by held_lease_controller_pin_mismatch.",
+      "register_class": "RC1 WP1.4 (moving dev tip workflow dispatch)"
+    }
+  ],
+  "verification": {
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_dev_green_commit_deploy_trigger.py scripts/test_loop_prod_tel_002_hosted_workflow.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_ci_docs_only_change.py",
+        "result": "591 passed, 2 deselected (matching branch-ci.yml delivery suite deselection of the 2 pre-existing repo-wide advisory reader-inventory guard tests)",
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+        "result": "280 passed, 2 deselected",
+        "exit_code": 0
+      },
+      {
+        "command": "/usr/bin/python3 -c 'import sys; sys.path.insert(0, \"scripts\"); import auto_deploy_dev_pair as m; print(m.DEPLOY_WORKFLOW_PATH, m.COMPENSATE_SCRIPT_PATH)'",
+        "result": "stdlib-only import passed on system Python",
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -c 'from pathlib import Path; from scripts.test_auto_deploy_dev_pair import _reader_sites; sites = list(_reader_sites(\"scripts/auto_deploy_dev_pair.py\", Path(\"scripts/auto_deploy_dev_pair.py\").read_text())); assert not [s for s in sites if s[\"kind\"] != \"path_reference\"]'",
+        "result": "0 non-path-reference reader sites introduced in scripts/auto_deploy_dev_pair.py",
+        "exit_code": 0
+      }
+    ]
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "criterion": "Read-only: on the next real lease controller pin change merged while an older backend is the newest green candidate, confirm the dev-pair dispatcher summary shows held_lease_controller_pin_mismatch and the Root dispatched afterwards passes Verify and seal admitted final candidate.",
+    "dispatcher_hold_run_id": null,
+    "following_root_run_id": null
+  }
+}

@@ -21,6 +21,25 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
+try:
+    from services.control_plane.bff.command_adapters.base import (
+        ActionUnavailableError,
+        bound_tenant,
+    )
+    from services.control_plane.bff.core.owner_reads import (
+        authorization as owner_authorization,
+        selected_tenant as owner_selected_tenant,
+    )
+except (ImportError, ValueError):
+    from ..command_adapters.base import (
+        ActionUnavailableError,
+        bound_tenant,
+    )
+    from ..core.owner_reads import (
+        authorization as owner_authorization,
+        selected_tenant as owner_selected_tenant,
+    )
+
 log = logging.getLogger(__name__)
 
 _BASE_URL_ENVS: Tuple[str, ...] = (
@@ -59,6 +78,13 @@ class ResearchCommandConflictError(ResearchCommandError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, status_code=409)
+
+
+class ResearchCommandAuthError(ResearchCommandError):
+    """Raised when research orchestrator rejects caller authentication or authorization (401/403)."""
+
+    def __init__(self, message: str, *, status_code: int = 401) -> None:
+        super().__init__(message, status_code=status_code)
 
 
 def _resolve_orchestrator_base_url() -> Optional[str]:
@@ -148,7 +174,11 @@ class ResearchCommandsPort:
         self,
         run_id: str,
         *,
+        reason: Optional[str] = None,
         actor_id: Optional[str] = None,
+        on_behalf_of: Optional[str] = None,
+        auth_token: Optional[str] = None,
+        tenant_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         requested_at: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -157,15 +187,58 @@ class ResearchCommandsPort:
         if not clean_run_id:
             raise ValueError("run_id is required for retry_run")
 
+        clean_reason = str(reason or "").strip()
+        if not clean_reason:
+            raise ResearchCommandError(
+                "Retry reason is required and must be a non-empty string.",
+                status_code=422,
+            )
+
+        raw_auth = str(
+            auth_token if auth_token is not None else (owner_authorization.get() or "")
+        ).strip()
+        if not raw_auth:
+            raise ResearchCommandAuthError(
+                "Research run retry requires a verified caller authorization header.",
+                status_code=401,
+            )
+        bearer_header = raw_auth if raw_auth.lower().startswith("bearer ") else f"Bearer {raw_auth}"
+        bearer_token = bearer_header.split(" ", 1)[1].strip()
+        if not bearer_token:
+            raise ResearchCommandAuthError(
+                "Research run retry requires a verified caller authorization header.",
+                status_code=401,
+            )
+
+        resolved_tenant = str(
+            tenant_id if tenant_id is not None else (owner_selected_tenant.get() or "")
+        ).strip() or None
+        try:
+            trusted_tenant = bound_tenant({}, tenant_id=resolved_tenant, auth_token=bearer_token)
+        except ActionUnavailableError as exc:
+            raise ResearchCommandAuthError(exc.message, status_code=exc.downstream_status) from exc
+
         base = self._get_base_url()
         url = f"{base}/api/research-orchestrator/runs/{clean_run_id}/retry"
-        payload = {
-            "actor_id": actor_id or "operator",
+        effective_on_behalf_of = str(
+            on_behalf_of if on_behalf_of is not None else (actor_id or "")
+        ).strip() or None
+        payload: Dict[str, Any] = {
+            "reason": clean_reason,
             "idempotency_key": idempotency_key,
             "requested_at": requested_at,
         }
+        if effective_on_behalf_of:
+            payload["on_behalf_of"] = effective_on_behalf_of
 
-        status_code, body = self.http_post(url, payload, None)
+        headers = {
+            "Authorization": bearer_header,
+            "X-Tenant-Id": trusted_tenant,
+        }
+        status_code, body = self.http_post(url, payload, headers)
+        if status_code in (401, 403):
+            detail = (body or {}).get("detail") or f"Research run retry rejected with HTTP {status_code}."
+            raise ResearchCommandAuthError(detail, status_code=status_code)
         if status_code == 404:
             detail = (body or {}).get("detail") or f"Research run '{clean_run_id}' not found."
             raise ResearchCommandNotFoundError(detail)

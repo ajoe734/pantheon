@@ -32,7 +32,8 @@ def _taipei_dt(year: int, month: int, day: int, hour: int, minute: int, second: 
 
 def test_schedule_covers_all_six_official_and_taifex_chip_profiles_and_probes() -> None:
     expected_ids = {
-        cid for cid, prof in TW_CHIP_REFRESH_PROFILES.items() if prof.get("base") != "tw-finmind-fundamentals"
+        cid for cid, prof in TW_CHIP_REFRESH_PROFILES.items()
+        if prof.get("base") != "tw-finmind-fundamentals" and not prof.get("company_profile")
     } | {"tw-taifex-futures-options-chip"}
     assert len(expected_ids) == 7
     assert set(OFFICIAL_CHIP_REFRESH_PROFILES) == expected_ids
@@ -402,3 +403,145 @@ def test_expected_finmind_fundamental_period_ends_compares_same_kind() -> None:
     assert expected_finmind_fundamental_period_ends("tw_valuation_bwibbu", date(2026, 11, 17)) == (
         date(2026, 11, 17),
     )
+
+
+# --- SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE-BEFORE-SEARCH-20261203: hosted publication-due slot -----
+from types import SimpleNamespace as _NS_due
+
+from services.source_ingestion.chip_publication_schedule import (
+    COLLECTOR_PUBLICATION_DUE_SCHEDULES,
+    collector_publication_due_at,
+)
+from services.source_ingestion.runtime import SourceIngestionRuntime as _Runtime_due
+
+_SUSP = "collector-tw-trading-suspension"
+_UTC = timezone.utc
+
+
+def _z(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def _freshness(connector_id: str, last_success: str, now: str) -> dict:
+    from services.source_ingestion.scheduler import IngestReceipt
+
+    receipt = IngestReceipt(
+        ingest_run_id="r1", connector_id=connector_id, status="completed", trigger_type="scheduled",
+        trace_id="due", started_at=last_success, finished_at=last_success, created_at=last_success,
+        raw_count=1, normalized_count=1, rejected_count=0, watermark=None,
+        source_timestamp=last_success, source_timestamp_status="valid",
+    )
+    runtime = _Runtime_due.__new__(_Runtime_due)
+    runtime.DEFAULT_STALE_THRESHOLD_SECONDS = 86400
+    runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS = 300
+    # the persisted connector_schedule row, unchanged: interval_seconds 86400
+    return runtime._connector_freshness_summary_from_snapshot(
+        connector_id, connector_metadata={}, schedule=_NS_due(enabled=True, interval_seconds=86400),
+        watermark=None, runs=(), receipts=[receipt], now=_z(now),
+    )
+
+
+def test_suspension_publication_slot_is_1530_taipei_on_session_days_only() -> None:
+    schedule = COLLECTOR_PUBLICATION_DUE_SCHEDULES[_SUSP]
+    assert schedule.publication_time_taipei.isoformat() == "15:30:00" and schedule.publication_day_offset == 0
+    assert _SUSP not in CHIP_PUBLICATION_SCHEDULES  # no chip freshness verdict for suspension records
+    # Thursday 2026-12-03 after the 00:16Z pull -> 07:30Z the same day
+    assert collector_publication_due_at(_SUSP, last_success_at=_z("2026-12-03T00:16:23Z"), is_session_day=None) \
+        == _z("2026-12-03T07:30:00Z")
+    # after the 07:30Z pull -> Friday 07:30Z; a Friday pull -> Monday (weekend skipped)
+    assert collector_publication_due_at(_SUSP, last_success_at=_z("2026-12-03T07:30:41Z"), is_session_day=None) \
+        == _z("2026-12-04T07:30:00Z")
+    assert collector_publication_due_at(_SUSP, last_success_at=_z("2026-12-04T07:31:00Z"), is_session_day=None) \
+        == _z("2026-12-07T07:30:00Z")
+    # a governed closure is skipped
+    closed = {date(2026, 12, 7)}
+    assert collector_publication_due_at(
+        _SUSP, last_success_at=_z("2026-12-04T07:31:00Z"), is_session_day=lambda d: d not in closed,
+    ) == _z("2026-12-08T07:30:00Z")
+    # every other connector keeps its interval-only due time
+    for other in ("collector-tw-trading-holidays", "collector-tw-twse-price-history", "tw-official-twse-margin-balances"):
+        assert collector_publication_due_at(other, last_success_at=_z("2026-12-03T00:16:23Z")) is None
+
+
+def test_hosted_suspension_pull_is_due_at_0730z_with_the_unchanged_86400_schedule_row() -> None:
+    # observed today: last success 2026-12-03T00:16:23Z, interval 86400 -> next due 2026-12-04T00:16:23Z
+    before = _freshness(_SUSP, "2026-12-03T00:16:23Z", "2026-12-03T07:29:00Z")
+    assert before["is_due"] is False and before["next_due_at"] == "2026-12-03T07:30:00Z"
+    at_slot = _freshness(_SUSP, "2026-12-03T00:16:23Z", "2026-12-03T07:30:00Z")
+    assert at_slot["is_due"] is True
+    # after the 07:30Z pull the next pull is the next session's slot, earlier than +86400
+    after = _freshness(_SUSP, "2026-12-03T07:30:41Z", "2026-12-03T12:00:00Z")
+    assert after["is_due"] is False and after["next_due_at"] == "2026-12-04T07:30:00Z"
+    # Friday pull: the interval cadence (Saturday 07:31Z) still applies; the slot never suppresses it
+    friday = _freshness(_SUSP, "2026-12-04T07:31:00Z", "2026-12-04T08:00:00Z")
+    assert friday["next_due_at"] == "2026-12-05T07:31:00Z"
+
+
+def test_other_collector_connectors_keep_the_interval_due_rule() -> None:
+    other = _freshness("collector-tw-trading-holidays", "2026-12-03T00:16:23Z", "2026-12-03T07:30:00Z")
+    assert other["is_due"] is False and other["next_due_at"] == "2026-12-04T00:16:23Z"
+
+
+# TW-OFFICIAL-READBACK-PUBLISHED-SESSION-COVER-20261207
+def _utc(y, m, d, h=0, mi=0):
+    from datetime import datetime, timezone
+
+    return datetime(y, m, d, h, mi, tzinfo=timezone.utc)
+
+
+def test_latest_closed_trading_session_monday_morning_is_friday():
+    from datetime import date
+    from services.source_ingestion.chip_publication_schedule import latest_closed_trading_session
+
+    assert latest_closed_trading_session(_utc(2026, 12, 6, 23, 30), is_session_day=lambda d: True) == date(2026, 12, 4)
+
+
+def test_latest_closed_trading_session_after_holiday():
+    from datetime import date
+    from services.source_ingestion.chip_publication_schedule import latest_closed_trading_session
+
+    holiday = date(2026, 12, 8)
+    got = latest_closed_trading_session(_utc(2026, 12, 8, 23, 30), is_session_day=lambda d: d != holiday)
+    assert got == date(2026, 12, 7)
+    got = latest_closed_trading_session(_utc(2026, 12, 9, 1, 0), is_session_day=lambda d: d != holiday)
+    assert got == date(2026, 12, 7)
+
+
+def test_latest_closed_trading_session_tuesday_to_saturday_unchanged():
+    from datetime import date
+    from services.source_ingestion.chip_publication_schedule import latest_closed_trading_session
+
+    # Wed 2026-12-09 morning -> Tue; Wed after close -> Wed; Saturday -> Fri
+    assert latest_closed_trading_session(_utc(2026, 12, 9, 1, 0), is_session_day=lambda d: True) == date(2026, 12, 8)
+    assert latest_closed_trading_session(_utc(2026, 12, 9, 6, 0), is_session_day=lambda d: True) == date(2026, 12, 9)
+    assert latest_closed_trading_session(_utc(2026, 12, 12, 2, 0), is_session_day=lambda d: True) == date(2026, 12, 11)
+
+
+def test_finmind_early_published_period_is_fresh_and_missing_required_fails():
+    from services.source_ingestion.chip_publication_schedule import finmind_fundamental_publication_fresh
+
+    now = _utc(2026, 12, 7, 10, 50)
+    # Nov revenue early-published with statutory timestamp 2026-12-10 (future): newer than required -> fresh
+    assert finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 12, 10), now)
+    # Required Oct period (deadline 2026-11-10) missing: stored timestamp from Sep period -> stale
+    assert not finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 10, 10), now)
+
+
+def test_finmind_non_statutory_future_stamps_are_rejected():
+    from services.source_ingestion.chip_publication_schedule import finmind_fundamental_publication_fresh
+
+    assert not finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 12, 9, 10), _utc(2026, 12, 7, 10, 50))
+    assert not finmind_fundamental_publication_fresh("tw_quarterly_statements", _utc(2027, 2, 15, 10), _utc(2027, 1, 5, 10, 50))
+    # statutory deadline of the newest closed quarter (Q4 -> 2027-03-31) is not yet closed on 2027-01-05
+    assert finmind_fundamental_publication_fresh("tw_quarterly_statements", _utc(2026, 11, 14, 10), _utc(2027, 1, 5, 10, 50))
+
+
+def test_2027_year_boundary_and_lunar_new_year_session_days() -> None:
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day, latest_closed_trading_session
+
+    for closed in [date(2027, 1, 1)] + [date(2027, 2, d) for d in (2, 3, 4, 5, 8, 9, 10)]:
+        assert governed_chip_session_day(closed) is False, closed
+    for session in (date(2026, 12, 31), date(2027, 1, 4), date(2027, 2, 1), date(2027, 2, 11)):
+        assert governed_chip_session_day(session) is True, session
+    assert latest_closed_trading_session(_taipei_dt(2027, 2, 10, 15, 0)) == date(2027, 2, 1)
+    assert latest_closed_trading_session(_taipei_dt(2027, 2, 11, 14, 0)) == date(2027, 2, 11)

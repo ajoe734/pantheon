@@ -12,9 +12,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "dev-finmind-broker-backfill.yml"
-CONTROLLER_SHA = "a4b0cdca261b714c386341534b07fc43badd1a7e"
-CONTROLLER_SCRIPT_SHA256 = "d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac"
-CONTROLLER_WRAPPER_SHA256 = "6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2"
+CONTROLLER_SHA = "40b2926c4ef34a780e0cd4ff761de9966fdc1829"
+CONTROLLER_SCRIPT_SHA256 = "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43"
+CONTROLLER_WRAPPER_SHA256 = "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
 
 
 def _load_workflow() -> dict[str, Any]:

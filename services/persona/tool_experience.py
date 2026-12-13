@@ -1,0 +1,1722 @@
+"""Evidence-backed Persona tool usage experience writeback, readback, and canary helpers (P3-B).
+
+Reuses existing owners without introducing any second dispatcher, scheduler,
+catalog, queue, research engine, storage table, or recurring job:
+* Measurement substrate: ``services/persona/tool_usage_measurements.py`` (P3-A)
+* Persona harness & durable outbox: ``services/persona/harness.py`` & ``harness_adoption.py``
+* Authorized typed Memory writeback: ``services/memory/learn_feedback_writeback.py``
+  (``source_event_type="harness_experience"``, ``write_authority="persona-svc"``,
+   ``relevance_scope="persona_private"``, ``persona_only=True``)
+
+Core invariants:
+* Persona-private scope only: never written to institutional memory, never
+  readable by another persona or committee session.
+* Pre-consolidation hygiene: resolves synonym tools, collapses same-work retries
+  (counting works, not retry attempts), and detects shared data-provider outages
+  and adverse-market confounders before forming recommendations.
+* Sample sufficiency & non-simulation gate: holds observation (no canonical
+  writeback) when samples are insufficient or simulation-only.
+* Snapshot drift enforcement: on Day N+1 readback, compares recorded
+  ``tool_version`` and ``profile_revision`` against the current P0 capability
+  snapshot and flags ``reread_capability_snapshot_required=True`` on drift.
+* Zero permission elevation: experiences are bounded evidence only; preference
+  changes must go through ``PersonaPatch`` + deny-all shadow eval + consultation
+  + ``HarnessAdoption.verify``, and can never expand ``allowed_tools``.
+* Rollback safety: ``PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false`` stops
+  new experience projection writes and OODA injection while preserving existing
+  canonical Memory entries, version/failure history, and readback.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import math
+import os
+import statistics
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from services.persona.tool_usage_measurements import (
+    FAILURE_OUTCOME_CATEGORIES,
+    FORBIDDEN_RECEIPT_SOURCE_KINDS,
+    VERIFIED_RECEIPT_SOURCE_KINDS,
+    PersistentToolMeasurementOwner,
+    _recompute_work_summary,
+    _sanitize_text,
+    _scan_forbidden_privacy_keys,
+)
+
+TOOL_EXPERIENCE_SCHEMA_VERSION = "persona_tool_experience.v1"
+TOOL_EXPERIENCE_KIND = "tool_usage_experience"
+TOOL_EXPERIENCE_CANARY_SCHEMA_VERSION = "persona_tool_canary_comparison.v1"
+TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION = "p3b_tool_experience_probe.v1"
+
+# Strict bounded runtime budget caps (0 new tables, files, or recurring jobs).
+MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40
+MAX_OBSERVED_TOOL_EXPERIENCES = 5
+MAX_EXPERIENCE_SUMMARY_CHARS = 512
+MAX_OBSERVED_TOOL_EXPERIENCES_BYTES = 6144
+MAX_EXPERIENCE_SOURCE_REFS = 16
+DEFAULT_EXPERIENCE_TTL_DAYS = 90
+MIN_REAL_WORKS_FOR_EXPERIENCE = 2
+MAX_CANARY_REPEATS = 10
+
+_SIMULATION_PRODUCER_TOKENS = ("sim", "mock", "fixture", "stub", "synthetic", "fake")
+_EXPERIENCE_PROMPT_TIP = (
+    "Check whether tool_version, profile_revision, applicable_data, and confounders still match "
+    "before relying on this experience; re-read persona_capability_snapshot if version or grant changed."
+)
+
+
+def tool_experience_projection_enabled() -> bool:
+    """Rollback switch: disabling stops new tool-experience writes & OODA injection while keeping readback."""
+    raw = os.getenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+class ToolExperienceError(ValueError):
+    """Fail-closed domain error with explicit HTTP status and machine reason."""
+
+    def __init__(
+        self,
+        reason: str,
+        status_code: int = 422,
+        detail: str = "",
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(detail or reason)
+        self.reason = str(reason or "tool_experience_error").strip()
+        self.status_code = int(status_code)
+        self.detail = str(detail or self.reason)
+        self.extra = dict(extra or {})
+
+
+def _utc_now(now_fn: Callable[[], datetime] | None = None) -> datetime:
+    dt = (now_fn or (lambda: datetime.now(timezone.utc)))()
+    return dt.astimezone(timezone.utc)
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _stable_digest(payload: Any) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _is_simulated_receipt(receipt: Mapping[str, Any]) -> bool:
+    if receipt.get("is_simulation") is True or receipt.get("simulated") is True:
+        return True
+    src_kind = str(receipt.get("source_kind") or "").strip().lower()
+    if src_kind in {"simulation", "mock", "fixture", "stub"}:
+        return True
+    producer = str(receipt.get("producer") or "").strip().lower()
+    if any(tok in producer.split("-") or tok in producer.split("_") or producer.startswith(tok + ":") for tok in _SIMULATION_PRODUCER_TOKENS):
+        return True
+    cost = receipt.get("cost") if isinstance(receipt.get("cost"), Mapping) else {}
+    cost_src = str(cost.get("source") or "").strip().lower()
+    if cost_src in {"simulation", "mock", "fixture", "stub"}:
+        return True
+    return False
+
+
+def _canonical_tool_id(tool_id: str, synonym_map: Mapping[str, str] | None = None) -> str:
+    clean = _sanitize_text(tool_id, max_chars=120)
+    if not clean:
+        return ""
+    if synonym_map:
+        mapped = synonym_map.get(clean) or synonym_map.get(clean.lower())
+        if mapped:
+            return _sanitize_text(mapped, max_chars=120)
+    return clean
+
+
+def _extract_data_provider(receipt: Mapping[str, Any], data_provider_map: Mapping[str, str] | None = None) -> str:
+    explicit = _sanitize_text(receipt.get("data_provider") or "", max_chars=120)
+    if explicit and explicit != "unknown":
+        return explicit
+    tool = _sanitize_text(receipt.get("effective_tool") or receipt.get("tool") or "", max_chars=120)
+    if data_provider_map and tool in data_provider_map:
+        return _sanitize_text(data_provider_map[tool], max_chars=120)
+    server_id = _sanitize_text(receipt.get("server_id") or "", max_chars=120)
+    if server_id and server_id != "unknown":
+        return server_id
+    return "unknown"
+
+
+def _compute_latency_summary(durations_ms: Sequence[int]) -> dict[str, Any]:
+    vals = sorted(int(v) for v in durations_ms if isinstance(v, int) and not isinstance(v, bool) and v >= 0)
+    if not vals:
+        return {
+            "measured_attempts": 0,
+            "min_ms": "unknown",
+            "median_ms": "unknown",
+            "mean_ms": "unknown",
+            "p95_ms": "unknown",
+            "max_ms": "unknown",
+        }
+    p95_idx = min(len(vals) - 1, max(0, math.ceil(0.95 * len(vals)) - 1))
+    return {
+        "measured_attempts": len(vals),
+        "min_ms": vals[0],
+        "median_ms": round(float(statistics.median(vals)), 2),
+        "mean_ms": round(float(sum(vals) / len(vals)), 2),
+        "p95_ms": vals[p95_idx],
+        "max_ms": vals[-1],
+    }
+
+
+def _clean_applicable_data(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return {"scope": "unspecified"}
+    violations = _scan_forbidden_privacy_keys(raw)
+    if violations:
+        raise ToolExperienceError(
+            "privacy_violation_forbidden_field",
+            403,
+            f"applicable_data contains forbidden field(s): {', '.join(violations[:5])}",
+        )
+    out: dict[str, Any] = {}
+    for key in ("market", "universe", "timeframe", "data_provider", "point_in_time", "scope"):
+        val = raw.get(key)
+        if val is not None and str(val).strip():
+            out[key] = _sanitize_text(val, max_chars=120)
+    if isinstance(raw.get("dataset_refs"), list):
+        out["dataset_refs"] = [
+            _sanitize_text(x, max_chars=160)
+            for x in raw["dataset_refs"][:8]
+            if str(x or "").strip()
+        ]
+    if isinstance(raw.get("symbols"), list):
+        out["symbols"] = [
+            _sanitize_text(x, max_chars=32)
+            for x in raw["symbols"][:16]
+            if str(x or "").strip()
+        ]
+    return out or {"scope": "unspecified"}
+
+
+def _clean_source_refs(refs: Sequence[Any]) -> list[str]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for ref in refs:
+        s = _sanitize_text(ref, max_chars=180)
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+            if len(cleaned) >= MAX_EXPERIENCE_SOURCE_REFS:
+                break
+    return cleaned
+
+
+def consolidate_tool_measurements_for_experience(
+    *,
+    persona_id: str,
+    tenant_id: str,
+    hypothesis_class: str,
+    target_tool: str,
+    receipts: Sequence[Mapping[str, Any]],
+    replay_receipts: Sequence[Mapping[str, Any]] = (),
+    applicable_data: Mapping[str, Any] | None = None,
+    synonym_map: Mapping[str, str] | None = None,
+    data_provider_map: Mapping[str, str] | None = None,
+    market_regime_context: Mapping[str, Any] | None = None,
+    cycle_ids: Sequence[str] = (),
+    supersedes: Sequence[str] = (),
+    harness_version: int | None = None,
+    min_real_works: int = MIN_REAL_WORKS_FOR_EXPERIENCE,
+    ttl_days: int = DEFAULT_EXPERIENCE_TTL_DAYS,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """Consolidate P3-A receipts into a persona-private tool experience or hold observation.
+
+    Pre-consolidation hygiene enforced before forming any experience:
+    1. Rejects forbidden privacy keys and unverified natural-language/self-report receipts.
+    2. Separates simulation/fixture receipts from real owner receipts; simulation-only
+       data is held as a non-canonical observation waiting for genuine evidence.
+    3. Canonicalizes synonym tools onto one canonical ``tool_id`` without double-counting.
+    4. Collapses same-work retries (via ``work_ref`` + ``attempt_id``) so work-level
+       success/failure counts are never inflated by retry storms.
+    5. Detects shared data-provider outages and adverse-market confounders across ALL
+       tools observed in the same window so shared failures are never misattributed to
+       one tool.
+    6. Enforces minimum real sample size (``min_real_works``); insufficient samples
+       stay in ``observation_held`` waiting for the next cycle.
+    """
+    clean_persona = _sanitize_text(persona_id, max_chars=120)
+    clean_tenant = _sanitize_text(tenant_id, max_chars=120)
+    clean_hyp = _sanitize_text(hypothesis_class, max_chars=120)
+    canonical_target = _canonical_tool_id(target_tool, synonym_map)
+    if not clean_persona or not clean_tenant or not clean_hyp or not canonical_target:
+        raise ToolExperienceError(
+            "experience_identity_incomplete",
+            422,
+            "persona_id, tenant_id, hypothesis_class, and target_tool are required",
+        )
+    min_works = max(1, int(min_real_works))
+    clean_data = _clean_applicable_data(applicable_data)
+
+    # Validate provenance, privacy, and tenant/persona scoping on all supplied receipts.
+    real_all_receipts: list[dict[str, Any]] = []
+    simulated_count = 0
+    for raw in receipts:
+        if not isinstance(raw, Mapping):
+            raise ToolExperienceError("invalid_receipt", 422, "each receipt must be an object")
+        violations = _scan_forbidden_privacy_keys(raw)
+        if violations:
+            raise ToolExperienceError(
+                "privacy_violation_forbidden_field",
+                403,
+                f"receipt contains forbidden raw/secret field(s): {', '.join(violations[:5])}",
+            )
+        if str(raw.get("tenant_id") or "").strip() != clean_tenant:
+            raise ToolExperienceError("tenant_mismatch", 403, "receipt tenant_id mismatch")
+        if str(raw.get("persona_id") or "").strip() != clean_persona:
+            raise ToolExperienceError("persona_mismatch", 403, "receipt persona_id mismatch")
+        src_kind = str(raw.get("source_kind") or "").strip().lower()
+        if src_kind in FORBIDDEN_RECEIPT_SOURCE_KINDS:
+            raise ToolExperienceError(
+                "unverified_receipt_provenance",
+                403,
+                f"natural-language/self-report receipt source_kind {src_kind!r} is forbidden",
+            )
+        if _is_simulated_receipt(raw):
+            simulated_count += 1
+            continue
+        if src_kind not in VERIFIED_RECEIPT_SOURCE_KINDS:
+            raise ToolExperienceError(
+                "unverified_receipt_provenance",
+                403,
+                f"receipt source_kind must be a verified owner receipt kind, got {src_kind!r}",
+            )
+        real_all_receipts.append(dict(raw))
+
+    # Build cross-tool work map over ALL real receipts in this window to detect shared confounders.
+    all_works_by_tool: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    work_providers: dict[str, set[str]] = {}
+    for rec in real_all_receipts:
+        ctool = _canonical_tool_id(str(rec.get("effective_tool") or rec.get("tool") or ""), synonym_map)
+        wref = _sanitize_text(rec.get("work_ref") or "", max_chars=200)
+        if not ctool or not wref:
+            continue
+        all_works_by_tool.setdefault(ctool, {}).setdefault(wref, []).append(rec)
+        prov = _extract_data_provider(rec, data_provider_map)
+        if prov != "unknown":
+            work_providers.setdefault(wref, set()).add(prov)
+
+    # Filter receipts belonging to canonical_target (including its synonyms!).
+    target_receipts: list[dict[str, Any]] = []
+    synonym_tools_seen: list[str] = []
+    for rec in real_all_receipts:
+        raw_tool = _sanitize_text(rec.get("effective_tool") or rec.get("tool") or "", max_chars=120)
+        ctool = _canonical_tool_id(raw_tool, synonym_map)
+        if ctool != canonical_target:
+            continue
+        if raw_tool != canonical_target and raw_tool not in synonym_tools_seen:
+            synonym_tools_seen.append(raw_tool)
+        target_receipts.append(rec)
+
+    if not target_receipts:
+        reason = "simulation_only_wait_real_evidence" if simulated_count > 0 else "no_verified_real_receipts"
+        return {
+            "status": "observation_held",
+            "reason": reason,
+            "write_eligible": False,
+            "eligible_for_preference_promotion": False,
+            "persona_id": clean_persona,
+            "tenant_id": clean_tenant,
+            "hypothesis_class": clean_hyp,
+            "tool_id": canonical_target,
+            "real_work_count": 0,
+            "simulated_receipt_count": simulated_count,
+            "min_real_works": min_works,
+            "tool_experience": None,
+            "writeback_payload": None,
+        }
+
+    # Collapse same-work retries using P3-A's deterministic work-summary engine.
+    target_by_work: dict[str, list[dict[str, Any]]] = {}
+    for rec in target_receipts:
+        wref = _sanitize_text(rec.get("work_ref") or "", max_chars=200)
+        if wref:
+            target_by_work.setdefault(wref, []).append(rec)
+
+    work_summaries = {
+        wref: _recompute_work_summary(wref, recs, replay_receipts)
+        for wref, recs in sorted(target_by_work.items())
+    }
+    real_work_count = len(work_summaries)
+
+    if real_work_count < min_works:
+        return {
+            "status": "observation_held",
+            "reason": "insufficient_real_samples",
+            "write_eligible": False,
+            "eligible_for_preference_promotion": False,
+            "persona_id": clean_persona,
+            "tenant_id": clean_tenant,
+            "hypothesis_class": clean_hyp,
+            "tool_id": canonical_target,
+            "real_work_count": real_work_count,
+            "simulated_receipt_count": simulated_count,
+            "min_real_works": min_works,
+            "work_refs": sorted(work_summaries),
+            "tool_experience": None,
+            "writeback_payload": None,
+        }
+
+    # Aggregate work-level outcomes, attempts/retries, costs, latencies, replay & quality distributions.
+    success_count = 0
+    failure_count = 0
+    pending_count = 0
+    attempt_count = 0
+    retry_count = 0
+    outcome_breakdown: dict[str, int] = {}
+    strategy_alpha_breakdown: dict[str, int] = {}
+    replay_distribution: dict[str, int] = {"verified": 0, "diverged": 0, "pending": 0, "unavailable": 0}
+    quality_distribution: dict[str, int] = {"pass": 0, "fail": 0, "incomplete": 0}
+    quality_missing_dims: dict[str, int] = {}
+
+    metered_totals: dict[str, float] = {}
+    metered_cost_attempts = 0
+    zero_with_source_attempts = 0
+    unknown_cost_attempts = 0
+    cost_units: list[str] = []
+    cost_sources: list[str] = []
+
+    durations_ms: list[int] = []
+    tool_versions: list[str] = []
+    profile_revisions: list[str] = []
+    timestamps: list[str] = []
+    source_refs_raw: list[str] = []
+    target_providers: set[str] = set()
+
+    for wref, wsum in work_summaries.items():
+        w_out = str(wsum.get("work_outcome") or "pending")
+        outcome_breakdown[w_out] = outcome_breakdown.get(w_out, 0) + 1
+        if w_out == "success":
+            success_count += 1
+        elif w_out in FAILURE_OUTCOME_CATEGORIES:
+            failure_count += 1
+        else:
+            pending_count += 1
+
+        attempt_count += int(wsum.get("attempt_count") or 0)
+        retry_count += int(wsum.get("retry_count") or 0)
+
+        alpha_st = str(wsum.get("strategy_alpha_status") or "not_applicable")
+        strategy_alpha_breakdown[alpha_st] = strategy_alpha_breakdown.get(alpha_st, 0) + 1
+
+        repro = str(wsum.get("reproducibility_status") or "unavailable")
+        if repro not in replay_distribution:
+            repro = "unavailable"
+        replay_distribution[repro] += 1
+
+        q_status = str(wsum.get("evidence_quality_status") or "incomplete")
+        if q_status not in quality_distribution:
+            q_status = "incomplete"
+        quality_distribution[q_status] += 1
+        for dim in wsum.get("evidence_quality_missing_dimensions") or []:
+            quality_missing_dims[str(dim)] = quality_missing_dims.get(str(dim), 0) + 1
+
+        csum = wsum.get("cost_summary") or {}
+        for curr, val in (csum.get("owner_metered_totals_by_currency") or {}).items():
+            metered_totals[str(curr)] = round(metered_totals.get(str(curr), 0.0) + float(val), 8)
+        metered_cost_attempts += int(csum.get("metered_cost_attempts") or 0)
+        zero_with_source_attempts += int(csum.get("zero_with_source_attempts") or 0)
+        unknown_cost_attempts += int(csum.get("unknown_cost_attempts") or 0)
+        for u in csum.get("units") or []:
+            if u != "unknown" and u not in cost_units:
+                cost_units.append(str(u))
+        for s in csum.get("sources") or []:
+            if s != "unknown" and s not in cost_sources:
+                cost_sources.append(str(s))
+
+        for tv in wsum.get("tool_versions") or []:
+            if tv not in tool_versions:
+                tool_versions.append(str(tv))
+        prev = str(wsum.get("profile_revision") or "unknown")
+        if prev not in profile_revisions:
+            profile_revisions.append(prev)
+
+        source_refs_raw.append(f"work:{wref}")
+        if wsum.get("latest_replay_receipt_ref"):
+            source_refs_raw.append(str(wsum["latest_replay_receipt_ref"]))
+        target_providers.update(work_providers.get(wref, set()))
+
+    for rec in target_receipts:
+        timing = rec.get("timing") if isinstance(rec.get("timing"), Mapping) else {}
+        dur = timing.get("monotonic_duration_ms")
+        if isinstance(dur, int) and not isinstance(dur, bool) and dur >= 0:
+            durations_ms.append(dur)
+        for ts_key in ("started_at", "completed_at"):
+            ts = str(timing.get(ts_key) or "").strip()
+            if ts:
+                timestamps.append(ts)
+        rec_at = str(rec.get("recorded_at") or "").strip()
+        if rec_at:
+            timestamps.append(rec_at)
+        for aref in rec.get("artifact_refs") or []:
+            source_refs_raw.append(str(aref))
+        if rec.get("receipt_digest"):
+            source_refs_raw.append(f"receipt:{rec['source_event_id']}")
+
+    # Cross-tool confounder detection in the same observation window.
+    confounders: list[dict[str, Any]] = []
+    other_tools_failed: list[str] = []
+    shared_provider_failed_tools: dict[str, list[str]] = {}
+    for other_tool, other_works in sorted(all_works_by_tool.items()):
+        if other_tool == canonical_target:
+            continue
+        other_failed = False
+        other_failed_providers: set[str] = set()
+        for owref, orecs in other_works.items():
+            osum = _recompute_work_summary(owref, orecs, replay_receipts)
+            if str(osum.get("work_outcome") or "") in FAILURE_OUTCOME_CATEGORIES:
+                other_failed = True
+                other_failed_providers.update(work_providers.get(owref, set()))
+        if other_failed:
+            other_tools_failed.append(other_tool)
+            for prov in sorted(other_failed_providers & target_providers):
+                shared_provider_failed_tools.setdefault(prov, [canonical_target]).append(other_tool)
+
+    has_shared_outage = bool(failure_count > 0 and shared_provider_failed_tools)
+    if has_shared_outage:
+        confounders.append({
+            "kind": "same_data_provider_outage",
+            "detail": (
+                "Multiple tools sharing the same data provider failed in this observation window; "
+                "do not misattribute provider outage to a single tool."
+            ),
+            "providers": sorted(shared_provider_failed_tools),
+            "affected_tools": sorted({t for tools in shared_provider_failed_tools.values() for t in tools}),
+        })
+
+    regime_ctx = dict(market_regime_context or {})
+    adverse_regime = bool(
+        regime_ctx.get("adverse_market")
+        or regime_ctx.get("shared_outage")
+        or str(regime_ctx.get("regime") or "").strip().lower() in {
+            "adverse_market",
+            "bad_market",
+            "volatility_shock",
+            "market_disruption",
+            "provider_outage",
+        }
+    )
+    has_shared_env_confounder = bool(failure_count > 0 and (adverse_regime or (other_tools_failed and success_count == 0)))
+    if has_shared_env_confounder:
+        confounders.append({
+            "kind": "shared_market_or_environment_confounder",
+            "detail": _sanitize_text(
+                regime_ctx.get("reason")
+                or "Both target and peer tools failed under shared adverse market/environment conditions.",
+                max_chars=200,
+            ),
+            "regime": _sanitize_text(regime_ctx.get("regime") or "adverse_shared_window", max_chars=80),
+            "peer_failed_tools": other_tools_failed[:8],
+        })
+
+    if synonym_tools_seen:
+        confounders.append({
+            "kind": "synonym_tools_consolidated",
+            "detail": "Alias/synonym tool identifiers were consolidated onto the canonical tool_id.",
+            "synonym_tools": sorted(synonym_tools_seen),
+        })
+    if retry_count > 0:
+        confounders.append({
+            "kind": "retries_collapsed_to_works",
+            "detail": f"{retry_count} retry attempt(s) collapsed into {real_work_count} distinct work(s).",
+            "retry_count": retry_count,
+            "work_count": real_work_count,
+        })
+    if len(tool_versions) > 1:
+        confounders.append({
+            "kind": "mixed_tool_versions",
+            "detail": "Receipts span multiple tool versions; verify active version before acting.",
+            "tool_versions": tool_versions,
+        })
+    if len(profile_revisions) > 1:
+        confounders.append({
+            "kind": "mixed_profile_revisions",
+            "detail": "Receipts span multiple profile revisions; re-read P0 capability snapshot.",
+            "profile_revisions": profile_revisions,
+        })
+    if unknown_cost_attempts > 0:
+        confounders.append({
+            "kind": "unknown_cost_present",
+            "detail": f"{unknown_cost_attempts} attempt(s) lacked owner-metered cost.",
+        })
+    if replay_distribution["diverged"] > 0:
+        confounders.append({
+            "kind": "reproducibility_diverged",
+            "detail": f"{replay_distribution['diverged']} work(s) diverged under independent replay.",
+        })
+    if quality_distribution["fail"] > 0 or quality_distribution["incomplete"] > 0:
+        confounders.append({
+            "kind": "evidence_quality_incomplete_or_failed",
+            "detail": (
+                f"quality pass={quality_distribution['pass']}, "
+                f"fail={quality_distribution['fail']}, incomplete={quality_distribution['incomplete']}."
+            ),
+        })
+    if simulated_count > 0:
+        confounders.append({
+            "kind": "simulated_receipts_excluded",
+            "detail": f"{simulated_count} simulated/fixture receipt(s) excluded from canonical counts.",
+        })
+
+    # Determine outcome and recommendation conservatively (fail-closed against confounders).
+    blocking_confounder = has_shared_outage or has_shared_env_confounder or len(tool_versions) > 1 or replay_distribution["diverged"] > 0
+    if blocking_confounder:
+        outcome = "confounded"
+        recommendation = "hold_confounded_wait_next_cycle"
+        eligible_for_promotion = False
+    elif failure_count > 0 and success_count == 0:
+        outcome = "hurt"
+        recommendation = "consider_authorized_alternative_after_snapshot_check"
+        eligible_for_promotion = True
+    elif success_count > 0 and failure_count == 0 and pending_count == 0:
+        outcome = "helped"
+        recommendation = "retain_current_tool"
+        eligible_for_promotion = True
+    else:
+        outcome = "no_effect"
+        recommendation = "retest_after_version_or_grant_check"
+        eligible_for_promotion = False
+
+    now_dt = _utc_now(now_fn)
+    sorted_ts = sorted(timestamps)
+    obs_window = {
+        "start_at": sorted_ts[0] if sorted_ts else _iso_utc(now_dt),
+        "end_at": sorted_ts[-1] if sorted_ts else _iso_utc(now_dt),
+        "cycle_ids": [_sanitize_text(c, max_chars=120) for c in cycle_ids if str(c or "").strip()][:16],
+    }
+    primary_version = tool_versions[-1] if tool_versions else "unknown"
+    primary_profile_rev = profile_revisions[-1] if profile_revisions else "unknown"
+    source_refs = _clean_source_refs(source_refs_raw)
+    if not source_refs:
+        source_refs = [f"work:{w}" for w in sorted(work_summaries)[:MAX_EXPERIENCE_SOURCE_REFS]]
+
+    latency_summary = _compute_latency_summary(durations_ms)
+    cost_summary = {
+        "owner_metered_totals_by_currency": metered_totals,
+        "metered_cost_attempts": metered_cost_attempts,
+        "zero_with_source_attempts": zero_with_source_attempts,
+        "unknown_cost_attempts": unknown_cost_attempts,
+        "units": cost_units or ["unknown"],
+        "sources": cost_sources or ["unknown"],
+    }
+
+    tool_experience: dict[str, Any] = {
+        "schema_version": TOOL_EXPERIENCE_SCHEMA_VERSION,
+        "hypothesis_class": clean_hyp,
+        "tool_id": canonical_target,
+        "synonym_tools": sorted(synonym_tools_seen),
+        "tool_version": primary_version,
+        "tool_versions_observed": tool_versions,
+        "profile_revision": primary_profile_rev,
+        "applicable_data": clean_data,
+        "observation_window": obs_window,
+        "work_count": real_work_count,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "pending_count": pending_count,
+        "attempt_count": attempt_count,
+        "retry_count": retry_count,
+        "outcome_breakdown": outcome_breakdown,
+        "strategy_alpha_breakdown": strategy_alpha_breakdown,
+        "cost_summary": cost_summary,
+        "latency_summary": latency_summary,
+        "replay_distribution": replay_distribution,
+        "quality_distribution": {
+            **quality_distribution,
+            "missing_dimensions": quality_missing_dims,
+        },
+        "confounders": confounders,
+        "sample_sufficiency": {
+            "status": "sufficient",
+            "real_work_count": real_work_count,
+            "min_real_works": min_works,
+            "simulated_receipts_excluded": simulated_count,
+        },
+        "outcome": outcome,
+        "recommendation": recommendation,
+        "eligible_for_preference_promotion": eligible_for_promotion,
+        "requires_harness_adoption": True,
+        "source_refs": source_refs,
+    }
+
+    # Deterministic idempotent source_event_id keyed by scope + works + version.
+    event_seed = {
+        "tenant_id": clean_tenant,
+        "persona_id": clean_persona,
+        "hypothesis_class": clean_hyp,
+        "tool_id": canonical_target,
+        "tool_version": primary_version,
+        "applicable_data": clean_data,
+        "work_refs": sorted(work_summaries),
+    }
+    source_event_id = "tool-exp-" + _stable_digest(event_seed)[:32]
+
+    confounder_kinds = [str(c.get("kind") or "") for c in confounders if c.get("kind")]
+    cue = _sanitize_text(
+        f"Tool usage [{clean_hyp}] {canonical_target}@{primary_version} (profile={primary_profile_rev})",
+        max_chars=200,
+    )
+    if outcome == "confounded":
+        lesson = (
+            f"Confounded ({', '.join(confounder_kinds[:3])}): {success_count}/{real_work_count} works succeeded. "
+            f"Hold preference change and verify shared provider/regime and P0 snapshot before switching."
+        )
+    elif outcome == "hurt":
+        lesson = (
+            f"{canonical_target}@{primary_version} failed {failure_count}/{real_work_count} works "
+            f"({outcome_breakdown}). Verify whether data scope and version match; if unchanged, consider "
+            f"another authorized tool after re-checking P0 snapshot."
+        )
+    elif outcome == "helped":
+        lesson = (
+            f"{canonical_target}@{primary_version} succeeded {success_count}/{real_work_count} works "
+            f"(median_ms={latency_summary['median_ms']}, replay_verified={replay_distribution['verified']}). "
+            f"Retain under matching data scope and P0 snapshot."
+        )
+    else:
+        lesson = (
+            f"Mixed/pending results for {canonical_target}@{primary_version}: "
+            f"{success_count} succeeded, {failure_count} failed across {real_work_count} works. "
+            f"Re-test after checking version and P0 snapshot."
+        )
+    lesson = _sanitize_text(lesson, max_chars=360)
+    summary = _sanitize_text(f"{cue}: {outcome} -> {recommendation}. {lesson}", max_chars=MAX_EXPERIENCE_SUMMARY_CHARS)
+
+    confidence = 0.45 if outcome == "confounded" else (0.85 if replay_distribution["verified"] > 0 and quality_distribution["pass"] > 0 else 0.7)
+    expires_at = _iso_utc(now_dt + timedelta(days=max(1, int(ttl_days))))
+
+    writeback_payload: dict[str, Any] = {
+        "source_event_type": "harness_experience",
+        "source_event_id": source_event_id,
+        "tenant_id": clean_tenant,
+        "write_authority": "persona-svc",
+        "sponsor_persona_id": clean_persona,
+        "contributing_persona_ids": [clean_persona],
+        "relevance_scope": "persona_private",
+        "persona_only": True,
+        "experience_kind": TOOL_EXPERIENCE_KIND,
+        "cue": cue,
+        "lesson": lesson,
+        "summary": summary,
+        "outcome": outcome,
+        "confidence": confidence,
+        "evidence_refs": source_refs,
+        "dataset_refs": list(clean_data.get("dataset_refs") or []),
+        "expires_at": expires_at,
+        "supersedes": [_sanitize_text(s, max_chars=160) for s in supersedes if str(s or "").strip()][:8],
+        "trace_id": f"p3b://{clean_persona}/{source_event_id}",
+        "tool_experience": tool_experience,
+        "tags": [
+            "harness_experience",
+            TOOL_EXPERIENCE_KIND,
+            f"tool:{canonical_target}",
+            f"hypothesis:{clean_hyp}",
+            f"outcome:{outcome}",
+        ],
+    }
+    if harness_version is not None:
+        writeback_payload["harness_version"] = int(harness_version)
+
+    return {
+        "status": "ready",
+        "reason": "consolidated_from_verified_owner_measurements",
+        "write_eligible": True,
+        "eligible_for_preference_promotion": eligible_for_promotion,
+        "source_event_id": source_event_id,
+        "persona_id": clean_persona,
+        "tenant_id": clean_tenant,
+        "hypothesis_class": clean_hyp,
+        "tool_id": canonical_target,
+        "real_work_count": real_work_count,
+        "simulated_receipt_count": simulated_count,
+        "outcome": outcome,
+        "recommendation": recommendation,
+        "confounders": confounders,
+        "tool_experience": tool_experience,
+        "writeback_payload": writeback_payload,
+    }
+
+
+def _prune_tool_experience_outbox(outbox: dict[str, Any]) -> dict[str, Any]:
+    """Synchronously bound tool-experience outbox rows inside metadata.persona_harness.outbox."""
+    tool_keys = [
+        k for k, v in outbox.items()
+        if isinstance(v, Mapping)
+        and v.get("kind") == "memory"
+        and isinstance(v.get("payload"), Mapping)
+        and v["payload"].get("experience_kind") == TOOL_EXPERIENCE_KIND
+    ]
+    if len(tool_keys) <= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
+        return outbox
+    delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
+    excess = len(tool_keys) - MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    for key in delivered[:excess]:
+        outbox.pop(key, None)
+    return outbox
+
+
+class PersistentToolExperienceOwner:
+    """Persona-owner façade composing P3-A measurements + Harness outbox + Memory writeback."""
+
+    def __init__(
+        self,
+        persona_owner: Any,
+        harness_owner: Any,
+        measurement_owner: PersistentToolMeasurementOwner,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._personas = persona_owner
+        self._harness = harness_owner
+        self._measurements = measurement_owner
+        self._now_fn = now_fn
+
+    def synthesize_and_deliver(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        hypothesis_class: str,
+        target_tool: str,
+        actor_id: str,
+        applicable_data: Mapping[str, Any] | None = None,
+        synonym_map: Mapping[str, str] | None = None,
+        data_provider_map: Mapping[str, str] | None = None,
+        market_regime_context: Mapping[str, Any] | None = None,
+        cycle_ids: Sequence[str] = (),
+        supersedes: Sequence[str] = (),
+        min_real_works: int = MIN_REAL_WORKS_FOR_EXPERIENCE,
+        extra_receipts: Sequence[Mapping[str, Any]] = (),
+        deliver_now: bool = True,
+    ) -> dict[str, Any]:
+        """Consolidate P3-A receipts, queue durable persona-private outbox intent, and deliver to Memory."""
+        if not tool_experience_projection_enabled():
+            raise ToolExperienceError(
+                "tool_experience_projection_disabled",
+                503,
+                "Tool experience projection is disabled by PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false",
+            )
+        persona = self._personas.get(persona_id)
+        if not persona.tenant_id or persona.tenant_id != tenant_id:
+            raise ToolExperienceError("tenant_mismatch", 403, "persona tenant scope mismatch")
+        if persona.lifecycle_state == "consultable":
+            raise ToolExperienceError("consultable_persona_forbidden", 403, "Consultation personas remain deny-all")
+
+        meas = self._measurements.get_measurements(persona_id=persona_id, tenant_id=tenant_id)
+        all_receipts = [*list(meas.get("receipts") or []), *[dict(r) for r in extra_receipts]]
+        all_replays = list(meas.get("replay_receipts") or [])
+
+        harness_state = self._harness.read(persona_id)
+        active_harness_version = (
+            harness_state.get("active_version")
+            if isinstance(harness_state, Mapping) and isinstance(harness_state.get("active_version"), int)
+            else None
+        )
+
+        consolidated = consolidate_tool_measurements_for_experience(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            hypothesis_class=hypothesis_class,
+            target_tool=target_tool,
+            receipts=all_receipts,
+            replay_receipts=all_replays,
+            applicable_data=applicable_data,
+            synonym_map=synonym_map,
+            data_provider_map=data_provider_map,
+            market_regime_context=market_regime_context,
+            cycle_ids=cycle_ids,
+            supersedes=supersedes,
+            harness_version=active_harness_version,
+            min_real_works=min_real_works,
+            now_fn=self._now_fn,
+        )
+        if not consolidated.get("write_eligible"):
+            return {
+                **consolidated,
+                "queued": False,
+                "delivery_status": "held",
+                "memory_receipt": None,
+            }
+
+        payload = consolidated["writeback_payload"]
+        eid = payload["source_event_id"]
+
+        def _reduce(p: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+            if not state:
+                raise ToolExperienceError("harness_not_initialized", 409, "Persona harness must be initialized first")
+            outbox = state.setdefault("outbox", {})
+            existing = outbox.get(eid)
+            if existing is None:
+                outbox[eid] = {
+                    "kind": "memory",
+                    "payload": copy.deepcopy(payload),
+                    "status": "pending",
+                    "attempts": 0,
+                }
+                _prune_tool_experience_outbox(outbox)
+                self._harness._event(
+                    state,
+                    "tool_experience_queued",
+                    actor_id,
+                    source_event_id=eid,
+                    tool_id=consolidated["tool_id"],
+                    outcome=consolidated["outcome"],
+                )
+                return state, {"queued": True, "already_present": False}
+            return state, {"queued": True, "already_present": True}
+
+        queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
+        delivery_status = "pending"
+        memory_receipt = None
+        delivery_error = None
+        if deliver_now:
+            outbox_after = self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+            row = outbox_after.get(eid) or {}
+            delivery_status = str(row.get("status") or "pending")
+            memory_receipt = row.get("receipt")
+            delivery_error = row.get("error")
+
+        return {
+            **consolidated,
+            "queued": bool(queue_res.get("queued")),
+            "already_present": bool(queue_res.get("already_present")),
+            "delivery_status": delivery_status,
+            "delivery_error": delivery_error,
+            "memory_receipt": memory_receipt,
+        }
+
+    def list_experiences(self, *, persona_id: str, tenant_id: str) -> dict[str, Any]:
+        """Authorized tenant+persona-scoped readback of queued/delivered tool experiences."""
+        persona = self._personas.get(persona_id)
+        if not persona.tenant_id or persona.tenant_id != tenant_id:
+            raise ToolExperienceError("tenant_mismatch", 403, "persona tenant scope mismatch")
+        state = self._harness.read(persona_id)
+        outbox = state.get("outbox") if isinstance(state, Mapping) else {}
+        items: list[dict[str, Any]] = []
+        if isinstance(outbox, Mapping):
+            for eid, row in outbox.items():
+                if not isinstance(row, Mapping) or row.get("kind") != "memory":
+                    continue
+                payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+                if payload.get("experience_kind") != TOOL_EXPERIENCE_KIND:
+                    continue
+                if payload.get("tenant_id") != tenant_id or payload.get("sponsor_persona_id") != persona_id:
+                    continue
+                items.append({
+                    "source_event_id": eid,
+                    "status": row.get("status"),
+                    "attempts": row.get("attempts", 0),
+                    "error": row.get("error"),
+                    "memory_receipt": row.get("receipt"),
+                    "outcome": payload.get("outcome"),
+                    "summary": payload.get("summary"),
+                    "tool_experience": payload.get("tool_experience"),
+                })
+        return {
+            "schema_version": TOOL_EXPERIENCE_SCHEMA_VERSION,
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "projection_enabled": tool_experience_projection_enabled(),
+            "harness_active_version": state.get("active_version") if isinstance(state, Mapping) else None,
+            "count": len(items),
+            "experiences": items,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Day N+1 independent Memory readback, snapshot drift detection & disposition
+# ---------------------------------------------------------------------------
+
+def read_canonical_tool_experiences_http(
+    *,
+    memory_api_url: str,
+    auth_token: str,
+    tenant_id: str,
+    persona_id: str,
+    actor_id: str | None = None,
+    actor_roles: Sequence[str] = ("persona_memory_reader",),
+    session_id: str = "p3b-independent-readback",
+    query: str = "",
+    limit: int = 20,
+    timeout_seconds: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Read canonical persona-private tool experiences via an independent Memory HTTP reader."""
+    base = str(memory_api_url or "").strip().rstrip("/")
+    token = str(auth_token or "").strip()
+    if not base or not token:
+        return []
+    params: list[tuple[str, str]] = [
+        ("scope", "persona"),
+        ("persona_id", persona_id),
+        ("session_persona_id", persona_id),
+        ("actor_id", actor_id or _jwt_sub_hint(token) or f"reader:{persona_id}"),
+        ("session_id", session_id),
+        ("tags", TOOL_EXPERIENCE_KIND),
+        ("limit", str(max(1, min(int(limit), 50)))),
+    ]
+    if query.strip():
+        params.append(("query", query.strip()))
+    for role in actor_roles:
+        if str(role).strip():
+            params.append(("actor_roles", str(role).strip()))
+    url = f"{base}/api/memory/retrieve?{urllib.parse.urlencode(params)}"
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+        "X-Tenant-Id": tenant_id,
+    }
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
+        data = json.loads(resp.read().decode("utf-8") or "{}")
+    hits = data.get("hits") if isinstance(data, Mapping) else []
+    entries: list[dict[str, Any]] = []
+    for hit in hits or []:
+        if not isinstance(hit, Mapping):
+            continue
+        if hit.get("type") != "persona":
+            continue
+        entry = hit.get("entry")
+        if isinstance(entry, Mapping):
+            entries.append(dict(entry))
+    return entries
+
+
+def _snapshot_effective_tool_versions(capability_snapshot: Mapping[str, Any] | None) -> tuple[set[str], dict[str, str], str]:
+    """Extract (effective_tool_ids, tool_versions_by_id, profile_revision) from a P0 snapshot or binding."""
+    if not isinstance(capability_snapshot, Mapping) or not capability_snapshot:
+        return set(), {}, ""
+    meta = capability_snapshot.get("metadata") if isinstance(capability_snapshot.get("metadata"), Mapping) else {}
+    profile_rev = str(
+        capability_snapshot.get("profile_revision")
+        or meta.get("profile_revision")
+        or ""
+    ).strip()
+    effective: set[str] = set()
+    versions: dict[str, str] = {}
+    for item in capability_snapshot.get("effective_tools") or []:
+        if isinstance(item, str) and item.strip():
+            effective.add(item.strip())
+        elif isinstance(item, Mapping):
+            tid = str(item.get("tool_id") or item.get("name") or item.get("capability_id") or "").strip()
+            if tid:
+                effective.add(tid)
+                ver = str(item.get("version") or item.get("tool_version") or "").strip()
+                if ver:
+                    versions[tid] = ver
+    raw_versions = capability_snapshot.get("tool_versions") or meta.get("tool_versions")
+    if isinstance(raw_versions, Mapping):
+        for k, v in raw_versions.items():
+            if str(k).strip() and str(v or "").strip():
+                versions[str(k).strip()] = str(v).strip()
+    return effective, versions, profile_rev
+
+
+def project_relevant_tool_experiences(
+    raw_entries: Sequence[Mapping[str, Any]],
+    *,
+    persona_id: str,
+    tenant_id: str,
+    capability_snapshot: Mapping[str, Any] | None = None,
+    work_hypothesis_classes: Sequence[str] = (),
+    work_markets_or_datasets: Sequence[str] = (),
+    max_items: int = MAX_OBSERVED_TOOL_EXPERIENCES,
+    max_bytes: int = MAX_OBSERVED_TOOL_EXPERIENCES_BYTES,
+    now_fn: Callable[[], datetime] | None = None,
+) -> list[dict[str, Any]]:
+    """Filter, scope-verify, drift-check, and bound canonical tool experiences for Day N+1 OODA."""
+    if not tool_experience_projection_enabled():
+        return []
+    clean_persona = str(persona_id or "").strip()
+    clean_tenant = str(tenant_id or "").strip()
+    if not clean_persona or not clean_tenant:
+        return []
+    now_dt = _utc_now(now_fn)
+    effective_tools, current_versions, current_profile_rev = _snapshot_effective_tool_versions(capability_snapshot)
+    has_snapshot = bool(effective_tools or current_versions or current_profile_rev)
+
+    wanted_hyps = {str(h).strip().lower() for h in work_hypothesis_classes if str(h or "").strip()}
+    wanted_data = {str(d).strip().lower() for d in work_markets_or_datasets if str(d or "").strip()}
+
+    scored: list[tuple[int, str, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    for raw in raw_entries:
+        if not isinstance(raw, Mapping):
+            continue
+        # Defense-in-depth strict private scope, owner, tenant, and active checks.
+        if str(raw.get("persona_id") or "").strip() != clean_persona:
+            continue
+        if str(raw.get("tenant_id") or "").strip() != clean_tenant:
+            continue
+        if str(raw.get("relevance_scope") or "").strip() != "persona_private":
+            continue
+        if str(raw.get("source_event_type") or "").strip() != "harness_experience":
+            continue
+        if str(raw.get("write_authority") or "").strip() != "persona-svc":
+            continue
+        if raw.get("superseded_by") or raw.get("archived_at"):
+            continue
+        exp_at = raw.get("expires_at")
+        if isinstance(exp_at, str) and exp_at.strip():
+            try:
+                parsed_exp = datetime.fromisoformat(exp_at.replace("Z", "+00:00"))
+                if parsed_exp <= now_dt:
+                    continue
+            except ValueError:
+                continue
+
+        memory_id = str(raw.get("memory_id") or "").strip()
+        if not memory_id or memory_id in seen_ids:
+            continue
+        content = raw.get("content") if isinstance(raw.get("content"), Mapping) else {}
+        sp = content.get("structured_payload") if isinstance(content.get("structured_payload"), Mapping) else {}
+        if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
+            continue
+        te = sp.get("tool_experience")
+        if not isinstance(te, Mapping) or te.get("schema_version") != TOOL_EXPERIENCE_SCHEMA_VERSION:
+            continue
+        if _scan_forbidden_privacy_keys(te):
+            continue
+
+        seen_ids.add(memory_id)
+        tool_id = str(te.get("tool_id") or "").strip()
+        exp_tool_version = str(te.get("tool_version") or "unknown").strip()
+        exp_profile_rev = str(te.get("profile_revision") or "unknown").strip()
+        hyp = str(te.get("hypothesis_class") or "").strip()
+        app_data = te.get("applicable_data") if isinstance(te.get("applicable_data"), Mapping) else {}
+
+        # Compute relevance score against current cycle work / data scope.
+        rel_score = 1
+        if wanted_hyps and hyp.lower() in wanted_hyps:
+            rel_score += 10
+        data_tokens = {
+            str(app_data.get("market") or "").strip().lower(),
+            str(app_data.get("universe") or "").strip().lower(),
+            str(app_data.get("timeframe") or "").strip().lower(),
+            *(str(r).strip().lower() for r in (app_data.get("dataset_refs") or [])),
+        } - {""}
+        if wanted_data and data_tokens.intersection(wanted_data):
+            rel_score += 5
+
+        # Version / grant drift detection against current P0 capability snapshot.
+        drift_reasons: list[str] = []
+        if not has_snapshot:
+            drift_reasons.append("capability_snapshot_unavailable")
+        else:
+            if current_profile_rev and exp_profile_rev != "unknown" and current_profile_rev != exp_profile_rev:
+                drift_reasons.append("profile_revision_changed")
+            if effective_tools and tool_id not in effective_tools:
+                drift_reasons.append("tool_grant_changed_or_revoked")
+            cur_ver = current_versions.get(tool_id)
+            if cur_ver and exp_tool_version != "unknown" and cur_ver != exp_tool_version:
+                drift_reasons.append("tool_version_changed")
+
+        reread_required = bool(drift_reasons)
+        projected = {
+            "canonical_ref": f"persona_memory:{memory_id}",
+            "memory_id": memory_id,
+            "source_event_id": str(raw.get("source_event_id") or ""),
+            "written_at": str(raw.get("written_at") or ""),
+            "hypothesis_class": hyp,
+            "tool_id": tool_id,
+            "tool_version": exp_tool_version,
+            "profile_revision": exp_profile_rev,
+            "applicable_data": dict(app_data),
+            "observation_window": dict(te.get("observation_window") or {}),
+            "work_count": te.get("work_count"),
+            "success_count": te.get("success_count"),
+            "failure_count": te.get("failure_count"),
+            "retry_count": te.get("retry_count", 0),
+            "cost_summary": dict(te.get("cost_summary") or {}),
+            "latency_summary": dict(te.get("latency_summary") or {}),
+            "replay_distribution": dict(te.get("replay_distribution") or {}),
+            "quality_distribution": dict(te.get("quality_distribution") or {}),
+            "confounders": list(te.get("confounders") or [])[:6],
+            "outcome": str(te.get("outcome") or sp.get("outcome") or "unknown"),
+            "recommendation": str(te.get("recommendation") or ""),
+            "source_refs": list(te.get("source_refs") or [])[:MAX_EXPERIENCE_SOURCE_REFS],
+            "reread_capability_snapshot_required": reread_required,
+            "drift_reasons": drift_reasons,
+            "summary": _sanitize_text(content.get("summary") or "", max_chars=MAX_EXPERIENCE_SUMMARY_CHARS),
+            "guidance_prompt": _EXPERIENCE_PROMPT_TIP,
+        }
+        scored.append((rel_score, str(raw.get("written_at") or ""), projected))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]["memory_id"]), reverse=True)
+    bounded: list[dict[str, Any]] = []
+    used_bytes = 2  # JSON array brackets
+    cap_items = max(1, min(int(max_items), MAX_OBSERVED_TOOL_EXPERIENCES))
+    cap_bytes = max(512, min(int(max_bytes), MAX_OBSERVED_TOOL_EXPERIENCES_BYTES))
+    for _score, _ts, item in scored:
+        if len(bounded) >= cap_items:
+            break
+        item_bytes = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+        if used_bytes + item_bytes > cap_bytes:
+            # Try trimming summary once if this is the very first item; otherwise stop cleanly.
+            if not bounded:
+                trimmed = {**item, "summary": item["summary"][:160], "confounders": item["confounders"][:2]}
+                t_bytes = len(json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+                if used_bytes + t_bytes <= cap_bytes:
+                    bounded.append(trimmed)
+                    used_bytes += t_bytes
+            break
+        bounded.append(item)
+        used_bytes += item_bytes
+    return bounded
+
+
+def evaluate_tool_experience_decisions(
+    observed_experiences: Sequence[Mapping[str, Any]],
+    output: Any,
+    tool_use: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Record how the Persona adopted, ignored, or retested each loaded tool experience."""
+    if not observed_experiences:
+        return []
+    tu = tool_use if isinstance(tool_use, Mapping) else {}
+    reread_snapshot_performed = bool(tu.get("capability_snapshot_ids"))
+    proposals = getattr(output, "proposals", None) or []
+
+    records: list[dict[str, Any]] = []
+    for exp in observed_experiences:
+        if not isinstance(exp, Mapping):
+            continue
+        mem_id = str(exp.get("memory_id") or "")
+        cref = str(exp.get("canonical_ref") or f"persona_memory:{mem_id}")
+        eid = str(exp.get("source_event_id") or "")
+        tool_id = str(exp.get("tool_id") or "")
+        reread_required = bool(exp.get("reread_capability_snapshot_required"))
+        confounders = list(exp.get("confounders") or [])
+        is_confounded = str(exp.get("outcome") or "") == "confounded"
+
+        matched_proposals: list[Any] = []
+        explicit_disposition = ""
+        explicit_reason = ""
+        for prop in proposals:
+            ev_refs = [str(r) for r in (getattr(prop, "evidence_refs", None) or [])]
+            cf_refs = [str(r) for r in (getattr(prop, "case_file_item_ids", None) or [])]
+            params = getattr(prop, "parameters", None) or {}
+            prop_reason = str(getattr(prop, "reason", None) or "")
+            cited = any(x in {cref, mem_id, eid} for x in [*ev_refs, *cf_refs]) or (
+                cref in prop_reason or eid in prop_reason
+            )
+            if not cited and isinstance(params, Mapping):
+                p_exp = params.get("tool_experience_ref") or params.get("experience_ref")
+                if str(p_exp or "").strip() in {cref, mem_id, eid}:
+                    cited = True
+            if cited:
+                matched_proposals.append(prop)
+                if isinstance(params, Mapping):
+                    disp = str(params.get("tool_experience_disposition") or "").strip().lower()
+                    if disp in {"adopted", "ignored", "retested"}:
+                        explicit_disposition = disp
+                    d_reason = str(params.get("tool_experience_reason") or "").strip()
+                    if d_reason:
+                        explicit_reason = d_reason
+                if not explicit_reason and prop_reason:
+                    explicit_reason = prop_reason[:240]
+
+        cited_in_proposals = bool(matched_proposals)
+        if not cited_in_proposals:
+            disposition = "deferred_confounded" if is_confounded else "not_referenced"
+            reason = (
+                "Experience carried blocking confounders; persona did not adopt."
+                if is_confounded
+                else "Experience was not cited by any proposal in this cycle."
+            )
+        elif reread_required and not reread_snapshot_performed and explicit_disposition == "adopted":
+            disposition = "stale_unverified_ignored"
+            reason = "Drift required P0 capability snapshot re-read before adopting prior experience."
+        else:
+            if explicit_disposition:
+                disposition = explicit_disposition
+            elif is_confounded:
+                disposition = "ignored"
+            else:
+                disposition = "adopted"
+            reason = explicit_reason or f"Persona {disposition} experience {cref}."
+
+        snapshot_drift_respected = (
+            (not reread_required)
+            or reread_snapshot_performed
+            or (disposition not in {"adopted", "stale_unverified_ignored"})
+        )
+        records.append({
+            "memory_id": mem_id,
+            "canonical_ref": cref,
+            "source_event_id": eid,
+            "tool_id": tool_id,
+            "disposition": disposition,
+            "reason": _sanitize_text(reason, max_chars=240),
+            "cited_in_proposals": cited_in_proposals,
+            "reread_snapshot_required": reread_required,
+            "reread_snapshot_performed": reread_snapshot_performed,
+            "snapshot_drift_respected": snapshot_drift_respected,
+            "confounder_count": len(confounders),
+        })
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Authorized Real-Tool Canary Latency/Cost Comparison (distinct from deny-all)
+# ---------------------------------------------------------------------------
+
+def run_authorized_tool_canary_comparison(
+    *,
+    persona_id: str,
+    tenant_id: str,
+    capability_snapshot: Mapping[str, Any] | None,
+    tool_id: str,
+    frozen_input: Mapping[str, Any],
+    invoke_tool: Callable[[str, Mapping[str, Any]], Mapping[str, Any]],
+    repeats: int = 3,
+    deny_all_mode: bool = False,
+) -> dict[str, Any]:
+    """Repeated independent latency/cost canary on one authorized real tool with a fixed input.
+
+    Strictly separate from deny-all shadow replay (which never invokes tools). Fails closed
+    when ``deny_all_mode`` is True or ``tool_id`` is not authorized in ``capability_snapshot``.
+    """
+    if deny_all_mode:
+        raise ToolExperienceError("deny_all_replay_cannot_invoke_tools", 403, "Deny-all replay must never call tools")
+    effective_tools, versions, profile_rev = _snapshot_effective_tool_versions(capability_snapshot)
+    clean_tool = _sanitize_text(tool_id, max_chars=120)
+    if not clean_tool or clean_tool not in effective_tools:
+        raise ToolExperienceError(
+            "canary_tool_not_authorized",
+            403,
+            f"Tool {clean_tool!r} is not in current authorized effective_tools snapshot",
+        )
+    if not isinstance(frozen_input, Mapping) or not frozen_input:
+        raise ToolExperienceError("frozen_input_required", 422, "frozen_input object is required")
+    violations = _scan_forbidden_privacy_keys(frozen_input)
+    if violations:
+        raise ToolExperienceError(
+            "privacy_violation_forbidden_field",
+            403,
+            f"frozen_input contains forbidden secret field(s): {', '.join(violations[:5])}",
+        )
+    n_runs = max(2, min(int(repeats), MAX_CANARY_REPEATS))
+    input_digest = "sha256:" + _stable_digest(dict(frozen_input))
+
+    runs: list[dict[str, Any]] = []
+    durations: list[int] = []
+    metered_totals: dict[str, float] = {}
+    unknown_cost_runs = 0
+    failure_cases: list[dict[str, Any]] = []
+
+    for idx in range(1, n_runs + 1):
+        started = time.monotonic()
+        try:
+            res = invoke_tool(clean_tool, copy.deepcopy(dict(frozen_input)))
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            if not isinstance(res, Mapping):
+                raise RuntimeError("invalid_tool_response")
+            outcome = str(res.get("outcome_category") or res.get("outcome") or "success").strip().lower()
+            if outcome in {"ok", "completed", "recorded"}:
+                outcome = "success"
+            cost = res.get("cost") if isinstance(res.get("cost"), Mapping) else {}
+            amt = cost.get("amount")
+            billing_kind = str(cost.get("billing_kind") or "").strip().lower()
+            cost_src = str(cost.get("source") or "").strip().lower()
+            if (
+                isinstance(amt, (int, float))
+                and not isinstance(amt, bool)
+                and billing_kind == "owner_metered"
+                and cost_src not in {"", "unknown", "none", "inferred"}
+            ):
+                curr = str(cost.get("currency") or "unknown")
+                metered_totals[curr] = round(metered_totals.get(curr, 0.0) + float(amt), 8)
+                cost_known = True
+            else:
+                unknown_cost_runs += 1
+                cost_known = False
+            durations.append(elapsed_ms)
+            row = {
+                "run_index": idx,
+                "outcome_category": outcome,
+                "monotonic_duration_ms": elapsed_ms,
+                "cost_known": cost_known,
+                "receipt_ref": _sanitize_text(res.get("receipt_ref") or res.get("work_ref") or "", max_chars=160) or None,
+            }
+            runs.append(row)
+            if outcome != "success":
+                failure_cases.append(row)
+        except Exception as exc:
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            durations.append(elapsed_ms)
+            unknown_cost_runs += 1
+            row = {
+                "run_index": idx,
+                "outcome_category": "upstream_error",
+                "monotonic_duration_ms": elapsed_ms,
+                "cost_known": False,
+                "error_type": type(exc).__name__,
+            }
+            runs.append(row)
+            failure_cases.append(row)
+
+    lat = _compute_latency_summary(durations)
+    variance_ms2 = round(float(statistics.pvariance(durations)), 2) if len(durations) >= 2 else 0.0
+    return {
+        "schema_version": TOOL_EXPERIENCE_CANARY_SCHEMA_VERSION,
+        "mode": "authorized_live_tool_canary",
+        "persona_id": persona_id,
+        "tenant_id": tenant_id,
+        "tool_id": clean_tool,
+        "tool_version": versions.get(clean_tool, "unknown"),
+        "profile_revision": profile_rev or "unknown",
+        "input_digest": input_digest,
+        "repeats": n_runs,
+        "success_count": sum(1 for r in runs if r["outcome_category"] == "success"),
+        "failure_count": len(failure_cases),
+        "latency_summary": {**lat, "variance_ms2": variance_ms2},
+        "cost_summary": {
+            "owner_metered_totals_by_currency": metered_totals,
+            "unknown_cost_runs": unknown_cost_runs,
+        },
+        "runs": runs,
+        "failure_cases": failure_cases,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTTP Routes & Strictly Read-Only Acceptance Probe
+# ---------------------------------------------------------------------------
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SynthesizeToolExperienceRequest(_StrictModel):
+    hypothesis_class: str = Field(min_length=1, max_length=120)
+    target_tool: str = Field(min_length=1, max_length=120)
+    applicable_data: dict[str, Any] = Field(default_factory=dict)
+    synonym_map: dict[str, str] = Field(default_factory=dict)
+    data_provider_map: dict[str, str] = Field(default_factory=dict)
+    market_regime_context: dict[str, Any] = Field(default_factory=dict)
+    cycle_ids: list[str] = Field(default_factory=list, max_length=16)
+    supersedes: list[str] = Field(default_factory=list, max_length=8)
+    min_real_works: int = Field(default=MIN_REAL_WORKS_FOR_EXPERIENCE, ge=1, le=50)
+    deliver_now: bool = True
+
+
+def register_tool_experience_routes(
+    app: Any,
+    persona_owner: Any,
+    harness_owner: Any,
+    measurement_owner: PersistentToolMeasurementOwner,
+    *,
+    experience_owner: PersistentToolExperienceOwner | None = None,
+) -> PersistentToolExperienceOwner:
+    """Mount tenant-scoped tool experience routes on the existing Persona owner FastAPI app."""
+    from fastapi import Header, HTTPException
+    from fastapi.responses import JSONResponse
+    from services.persona.write_owner import (
+        PersonaAuthorityError,
+        PersonaNotFound,
+        _AUTHENTICATED_MUTATION_ROLES,
+        _AUTHENTICATED_READ_ROLES,
+        _require_persona_plane_owner,
+        resolve_persona_tenant_scope,
+    )
+
+    exp_owner = experience_owner or PersistentToolExperienceOwner(
+        persona_owner, harness_owner, measurement_owner
+    )
+
+    @app.post("/api/personas/{persona_id}/tool-experiences/synthesize", status_code=201)
+    def synthesize_persona_tool_experience(
+        persona_id: str,
+        body: SynthesizeToolExperienceRequest,
+        authorization: str | None = Header(default=None),
+        tenant_id: str = Header(alias="X-Tenant-Id"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        try:
+            authority, admitted_tenant = resolve_persona_tenant_scope(
+                authorization, tenant_id, _AUTHENTICATED_MUTATION_ROLES
+            )
+            _require_persona_plane_owner(authority)
+        except PersonaAuthorityError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.code, "message": exc.message}) from exc
+        if not idempotency_key or not idempotency_key.strip():
+            raise HTTPException(422, detail={"reason": "idempotency_key_required"})
+        try:
+            result = exp_owner.synthesize_and_deliver(
+                persona_id=persona_id,
+                tenant_id=admitted_tenant,
+                hypothesis_class=body.hypothesis_class,
+                target_tool=body.target_tool,
+                actor_id=authority.actor_id,
+                applicable_data=body.applicable_data,
+                synonym_map=body.synonym_map,
+                data_provider_map=body.data_provider_map,
+                market_regime_context=body.market_regime_context,
+                cycle_ids=body.cycle_ids,
+                supersedes=body.supersedes,
+                min_real_works=body.min_real_works,
+                deliver_now=body.deliver_now,
+            )
+        except PersonaNotFound as exc:
+            raise HTTPException(404, detail={"reason": "persona_not_found", "message": str(exc)}) from exc
+        except ToolExperienceError as exc:
+            raise HTTPException(
+                exc.status_code,
+                detail={"reason": exc.reason, "message": exc.detail, **exc.extra},
+            ) from exc
+        status_code = 200 if (not result.get("write_eligible") or result.get("already_present")) else 201
+        return JSONResponse(status_code=status_code, content=result)
+
+    @app.get("/api/personas/{persona_id}/tool-experiences")
+    def get_persona_tool_experiences(
+        persona_id: str,
+        authorization: str | None = Header(default=None),
+        tenant_id: str = Header(alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        try:
+            _, admitted_tenant = resolve_persona_tenant_scope(
+                authorization, tenant_id, _AUTHENTICATED_READ_ROLES
+            )
+        except PersonaAuthorityError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.code, "message": exc.message}) from exc
+        try:
+            return exp_owner.list_experiences(persona_id=persona_id, tenant_id=admitted_tenant)
+        except PersonaNotFound as exc:
+            raise HTTPException(404, detail={"reason": "persona_not_found", "message": str(exc)}) from exc
+        except ToolExperienceError as exc:
+            raise HTTPException(
+                exc.status_code,
+                detail={"reason": exc.reason, "message": exc.detail, **exc.extra},
+            ) from exc
+
+    return exp_owner
+
+
+def _jwt_sub_hint(token: str) -> str:
+    """Best-effort extract JWT 'sub' claim for actor_id query binding (never used for trust)."""
+    import base64
+    parts = str(token or "").strip().split(".")
+    if len(parts) != 3:
+        return ""
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        return str(claims.get("sub") or "").strip() if isinstance(claims, Mapping) else ""
+    except Exception:
+        return ""
+
+
+def probe_p3b_tool_experience(
+    *,
+    persona_url: str,
+    memory_url: str,
+    persona_id: str,
+    tenant_id: str,
+    persona_auth_token: str = "",
+    memory_reader_token: str = "",
+    memory_reader_actor_id: str = "",
+    other_persona_id: str = "",
+    other_persona_token: str = "",
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Executable strictly read-only acceptance probe for P3-B tool experience writeback & isolation."""
+    p_root = str(persona_url or "").rstrip("/")
+    m_root = str(memory_url or "").rstrip("/")
+    if not p_root or not m_root or not persona_id or not tenant_id:
+        raise ValueError("persona_url, memory_url, persona_id, and tenant_id are required")
+
+    def _get_json(url: str, headers: Mapping[str, str]) -> tuple[int, Any]:
+        req = urllib.request.Request(url, headers=dict(headers), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.loads(exc.read().decode("utf-8") or "{}")
+            except Exception:
+                body = {}
+            return exc.code, body
+
+    p_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
+    if persona_auth_token:
+        p_headers["Authorization"] = f"Bearer {persona_auth_token}"
+    enc_pid = urllib.parse.quote(persona_id, safe="")
+    pe_status, pe_body = _get_json(f"{p_root}/api/personas/{enc_pid}/tool-experiences", p_headers)
+
+    m_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
+    if memory_reader_token:
+        m_headers["Authorization"] = f"Bearer {memory_reader_token}"
+    reader_actor = str(memory_reader_actor_id or "").strip() or _jwt_sub_hint(memory_reader_token) or f"probe:{persona_id}"
+    own_query = urllib.parse.urlencode([
+        ("scope", "persona"),
+        ("persona_id", persona_id),
+        ("session_persona_id", persona_id),
+        ("actor_id", reader_actor),
+        ("actor_roles", "persona_memory_reader"),
+        ("session_id", "p3b-readonly-probe"),
+        ("tags", TOOL_EXPERIENCE_KIND),
+        ("limit", "20"),
+    ])
+    own_status, own_body = _get_json(f"{m_root}/api/memory/retrieve?{own_query}", m_headers)
+    own_hits = own_body.get("hits") if isinstance(own_body, Mapping) else []
+    own_entries = [h["entry"] for h in (own_hits or []) if isinstance(h, Mapping) and isinstance(h.get("entry"), Mapping)]
+    own_event_ids = {str(e.get("source_event_id") or "") for e in own_entries if e.get("source_event_id")}
+
+    inst_query = urllib.parse.urlencode([
+        ("scope", "institutional"),
+        ("actor_id", reader_actor),
+        ("actor_roles", "persona_memory_reader"),
+        ("session_id", "p3b-readonly-probe-inst"),
+        ("tags", TOOL_EXPERIENCE_KIND),
+        ("limit", "20"),
+    ])
+    inst_status, inst_body = _get_json(f"{m_root}/api/memory/retrieve?{inst_query}", m_headers)
+    inst_hits = inst_body.get("hits") if isinstance(inst_body, Mapping) else []
+    inst_event_ids = {
+        str((h.get("entry") or {}).get("source_event_id") or "")
+        for h in (inst_hits or [])
+        if isinstance(h, Mapping)
+    }
+
+    all_private = all(
+        str(e.get("relevance_scope") or "") == "persona_private"
+        and str(e.get("persona_id") or "") == persona_id
+        for e in own_entries
+    )
+    privacy_clean = (
+        len(_scan_forbidden_privacy_keys(pe_body)) == 0
+        and len(_scan_forbidden_privacy_keys(own_entries)) == 0
+    )
+
+    checks: dict[str, bool] = {
+        "persona_tool_experiences_readback_ok": (
+            pe_status == 200
+            and isinstance(pe_body, Mapping)
+            and pe_body.get("schema_version") == TOOL_EXPERIENCE_SCHEMA_VERSION
+            and pe_body.get("persona_id") == persona_id
+            and pe_body.get("tenant_id") == tenant_id
+        ),
+        "independent_memory_readback_ok": own_status == 200 and isinstance(own_body, Mapping),
+        "all_entries_persona_private": all_private,
+        "zero_institutional_leakage": inst_status == 200 and len(own_event_ids & inst_event_ids) == 0,
+        "privacy_clean": privacy_clean,
+    }
+
+    if other_persona_id:
+        other_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
+        if other_persona_token:
+            other_headers["Authorization"] = f"Bearer {other_persona_token}"
+        elif memory_reader_token:
+            other_headers["Authorization"] = f"Bearer {memory_reader_token}"
+        cross_q = urllib.parse.urlencode([
+            ("scope", "persona"),
+            ("persona_id", persona_id),
+            ("session_persona_id", other_persona_id),
+            ("actor_id", other_persona_id),
+            ("actor_roles", "persona_session"),
+            ("session_id", f"p3b-probe-cross-{other_persona_id}"),
+            ("tags", TOOL_EXPERIENCE_KIND),
+            ("limit", "20"),
+        ])
+        cross_status, cross_body = _get_json(f"{m_root}/api/memory/retrieve?{cross_q}", other_headers)
+        cross_hits = cross_body.get("hits") if isinstance(cross_body, Mapping) else []
+        checks["cross_persona_recall_denied"] = cross_status in {401, 403} or len(cross_hits or []) == 0
+
+    return {
+        "schema_version": TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION,
+        "ok": all(checks.values()),
+        "read_only": True,
+        "persona_url": p_root,
+        "memory_url": m_root,
+        "persona_id": persona_id,
+        "tenant_id": tenant_id,
+        "owner_experience_count": int(pe_body.get("count") or 0) if isinstance(pe_body, Mapping) else 0,
+        "memory_experience_count": len(own_entries),
+        "memory_source_event_ids": sorted(own_event_ids),
+        "checks": checks,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="P3-B Tool Usage Experience read-only acceptance probe.")
+    parser.add_argument("--probe", action="store_true", help="Run read-only probe against Persona & Memory owners.")
+    parser.add_argument("--persona-url", default="http://127.0.0.1:8105", help="Persona owner base URL.")
+    parser.add_argument("--memory-url", default="http://127.0.0.1:8086", help="Memory owner base URL.")
+    parser.add_argument("--persona-id", default="", help="Target Persona ID.")
+    parser.add_argument("--tenant-id", default="", help="Authenticated tenant ID.")
+    parser.add_argument("--persona-auth-token", default="", help="Optional bearer token for Persona owner.")
+    parser.add_argument("--memory-reader-token", default="", help="Optional bearer token for Memory owner.")
+    parser.add_argument("--memory-reader-actor-id", default="", help="Optional actor_id matching Memory reader token sub.")
+    parser.add_argument("--other-persona-id", default="", help="Optional second Persona ID for isolation check.")
+    parser.add_argument("--other-persona-token", default="", help="Optional bearer token for second Persona.")
+    parser.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout seconds.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if not args.probe:
+        parser.print_help()
+        return 2
+    try:
+        report = probe_p3b_tool_experience(
+            persona_url=args.persona_url,
+            memory_url=args.memory_url,
+            persona_id=args.persona_id,
+            tenant_id=args.tenant_id,
+            persona_auth_token=args.persona_auth_token,
+            memory_reader_token=args.memory_reader_token,
+            memory_reader_actor_id=args.memory_reader_actor_id,
+            other_persona_id=args.other_persona_id,
+            other_persona_token=args.other_persona_token,
+            timeout_seconds=args.timeout,
+        )
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "DEFAULT_EXPERIENCE_TTL_DAYS",
+    "MAX_CANARY_REPEATS",
+    "MAX_EXPERIENCE_SOURCE_REFS",
+    "MAX_EXPERIENCE_SUMMARY_CHARS",
+    "MAX_OBSERVED_TOOL_EXPERIENCES",
+    "MAX_OBSERVED_TOOL_EXPERIENCES_BYTES",
+    "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES",
+    "MIN_REAL_WORKS_FOR_EXPERIENCE",
+    "TOOL_EXPERIENCE_CANARY_SCHEMA_VERSION",
+    "TOOL_EXPERIENCE_KIND",
+    "TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION",
+    "TOOL_EXPERIENCE_SCHEMA_VERSION",
+    "PersistentToolExperienceOwner",
+    "SynthesizeToolExperienceRequest",
+    "ToolExperienceError",
+    "consolidate_tool_measurements_for_experience",
+    "evaluate_tool_experience_decisions",
+    "probe_p3b_tool_experience",
+    "project_relevant_tool_experiences",
+    "read_canonical_tool_experiences_http",
+    "register_tool_experience_routes",
+    "run_authorized_tool_canary_comparison",
+    "tool_experience_projection_enabled",
+]

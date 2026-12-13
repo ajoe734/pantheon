@@ -25,6 +25,7 @@ from .workspaces import build_workspaces_router
 from .decisions import build_decisions_router
 from .intents import build_intents_router
 from .paper_execution import build_paper_execution_router
+from .library import build_library_router
 
 __all__ = [
     "TradingRoomRouteContext",
@@ -32,6 +33,7 @@ __all__ = [
     "build_decisions_router",
     "build_intents_router",
     "build_paper_execution_router",
+    "build_library_router",
     "TradingDecisionEvent",
     "TradingRoomAggregate",
     "QueueSummary",

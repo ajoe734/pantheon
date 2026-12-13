@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 import stat
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -69,6 +71,9 @@ def default_state() -> dict[str, Any]:
             "last_run": None,
             "last_orphan_prune_at": None,
         },
+        # Free-disk record written by ``refresh_host_storage``; the dispatcher
+        # starts no new worker while ``low`` is true, so it must survive reload.
+        "host_storage": {},
         "auto_commit_archive": {
             "pending_token": None,
             "pending_since": None,
@@ -114,6 +119,7 @@ def default_state() -> dict[str, Any]:
             "last_loop_duration_ms": None,
             "last_loop_error": None,
             "command_runtime_health": {},
+            "delivery_health_refresh_authority": {},
             "task_state_projection": {},
             "last_cycle_metrics": {},
             "cycle_elapsed_seconds": None,
@@ -130,6 +136,27 @@ def default_state() -> dict[str, Any]:
             "runtime_phase_reservations": {},
         },
     }
+
+
+def _normalize_refresh_authority(raw: Any) -> dict[str, str | None]:
+    """Keep only the SHA-256 topology and the one-shot utc_now() request."""
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, str | None] = {}
+    fingerprint = raw.get("topology_fingerprint")
+    if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        result["topology_fingerprint"] = fingerprint
+    requested = raw.get("human_ops_refresh_requested_at")
+    if requested is None and "human_ops_refresh_requested_at" in raw:
+        result["human_ops_refresh_requested_at"] = None
+    elif isinstance(requested, str) and len(requested) == 20:
+        try:
+            parsed = datetime.strptime(requested, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return result
+        if parsed.isoformat() + "Z" == requested:
+            result["human_ops_refresh_requested_at"] = requested
+    return result
 
 
 def normalize_v2_runtime_cache(raw: Any) -> dict[str, Any]:
@@ -268,6 +295,9 @@ def normalize_v2_runtime_cache(raw: Any) -> dict[str, Any]:
     state["supervisor"].setdefault("last_loop_finished_at", None)
     state["supervisor"].setdefault("last_loop_duration_ms", None)
     state["supervisor"].setdefault("last_loop_error", None)
+    state["supervisor"]["delivery_health_refresh_authority"] = _normalize_refresh_authority(
+        state["supervisor"].get("delivery_health_refresh_authority")
+    )
     command_runtime_health = state["supervisor"].get("command_runtime_health")
     state["supervisor"]["command_runtime_health"] = (
         command_runtime_health if isinstance(command_runtime_health, dict) else {}

@@ -318,3 +318,22 @@ image): `persona_memory_recall`, `persona_mental_model_read` and
 - **Chain position:** directly after the Anthropic API entry and before the subscription entries (`openai/gpt-5.6-sol`, `openai/gpt-5.5`, order kept).
 - **Credentials:** GitHub dev environment secrets `DEV_OPENCLAW_OPENAI_API_KEY` and `DEV_OPENCLAW_OPENAI_API_KEY_2` reach the gateway container only as `OPENCLAW_API_ROUTE_KEY_1` / `OPENCLAW_API_ROUTE_KEY_2`, referenced from `models.providers.<id>.apiKey` as env SecretRefs. They are never `OPENAI_API_KEY` or `CODEX_API_KEY` (read ambiently by the gateway, its OpenAI plugin and bundled CLIs, which would move the subscription route to per-token billing). No key value is written to the volume, repo, log or artifact; no stored auth profile. A missing or empty secret drops that provider and its default-chain refs; the gateway still starts.
 - **Replaces** the stored `api_key` profiles of the temporary live repair (2026-11-18 14:14Z–14:16Z).
+
+### 2026-12-09: Two Anthropic API routes and Opus 5.5 default chain (OPENCLAW-ANTHROPIC-TWO-KEYS-OPUS55-CHAIN-20261209)
+
+- **Providers:** `anthropic-api` (`OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1`) and `anthropic-api-2` (`OPENCLAW_ANTHROPIC_API_ROUTE_KEY_2`), Gateway-native `anthropic-messages` at `https://api.anthropic.com`; mirrors the OpenAI route design (PR #7594).
+- **Chain:** `anthropic-api/claude-opus-5-5`, `anthropic-api-2/claude-opus-5-5`, `openai-api/gpt-6.2-sol`, `openai-api-2/gpt-6.2-sol`, `openai/gpt-5.6-sol`; `openai/gpt-5.5` dropped.
+- **Secrets:** `DEV_OPENCLAW_ANTHROPIC_API_KEY_2` (secret) and `DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID_2` (var); env SecretRefs only, workspace id as per-route literal header, deploy logs `_configured=true|false` only. No new jobs, daemons, tables or writers; no credential written to disk.
+
+### 2026-12-10: keyRef auth profile per API route (OPENCLAW-API-ROUTE-BILLING-COOLDOWN-PROFILES-20261210)
+
+Gateway 2026.7.1 records billing cooldown per auth profile, and the four API
+routes had none, so exhausted accounts were retried first on every call. The
+configure step now registers one `api_key` profile per present route
+(`<provider>:pantheon-env`) holding only an env `keyRef` (no key value in argv,
+logs, store or repo), via the public plugin SDK `provider-auth`. Billing backoff
+is `auth.cooldowns.billingBackoffHours` (default 5 h, max 24 h). The env keyRef
+profile reads the same deployed secret as the provider `apiKey` SecretRef, so it
+cannot shadow it. Runtime budget: 0 new jobs, daemons, tables or writers beyond
+one profile row per route in the existing agent auth store. See
+`model-pool-and-persona-routing.md`.

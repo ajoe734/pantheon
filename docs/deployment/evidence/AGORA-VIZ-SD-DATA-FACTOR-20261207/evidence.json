@@ -1,0 +1,39 @@
+{
+  "task_id": "AGORA-VIZ-SD-DATA-FACTOR-20261207",
+  "scope": "documentation_only",
+  "base_commit": "d541fac0b7c7268667c5cff8138fa8fa42e3a6f9",
+  "frontend_inspected_commit": "4fd6088d5478d32911029628d5047b5e37c6bbdf",
+  "frontend_note": "07 evidence commit 3a082b20 is not an ancestor of this head; FE rows re-read at this head",
+  "contract_labels": {
+    "widget_data": "SPECIFIED_with_open_decisions_D1-D3_blocking_WP-1",
+    "factor_series": "SPECIFIED_with_open_decisions_D1_D5-D7_blocking_WP-4",
+    "frozen": [
+      "D4"
+    ]
+  },
+  "registry_entries": 42,
+  "mapped_widgets": 4,
+  "explicit_unavailable_widgets": 38,
+  "adapters_not_in_registry": 3,
+  "getWidgetData_branches": 4,
+  "fabricated_defaults": [
+    "85",
+    "0.85",
+    "pos_default",
+    "cand_default",
+    "|| 0 (expected_value)"
+  ],
+  "artifacts_sha256": {
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md": "24a22b3e81d7bc631e5b3308d8579603b229408f91c2efb05c27037a0c4cb61c"
+  },
+  "verification": {
+    "command": "one-off pytest of the embedded guard test against the embedded fixture at base d541fac0b (5 cases) and trading_data suite (6 tests)",
+    "result": "11 passed",
+    "note": "fixture inputs synthetic; not governed-dataset or live evidence; guard test/fixture are embedded in the SD doc, not committed as files; no hosted/runtime acceptance claimed"
+  },
+  "verified_gaps": [
+    "default_adapters_data_provider_none_behavior_differs: 3 non-Registry unavailable; 4 Registry adapters fall back to store, silent except, ok+empty (non-live) / DATA_MISSING (live)",
+    "tenant_isolation: SignalDecisionQueueWidgetAdapter adapters.py:398 list_decision_events without scope"
+  ],
+  "allowed_bar_frequencies_source": "services/registry/strategy_artifact.py:1428 (mirrored factor_rule.py:49-56)"
+}

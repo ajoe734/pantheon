@@ -91,6 +91,8 @@ def test_demand_case_file_search_carries_decision_type_and_owned_demand_id(tmp_p
         if path == "/api/search/v2/query":
             searched.append(body)
             return {"retrieval_mode": "hybrid", "results": []}
+        if path.endswith("/instruments"):
+            return {"persona_id": BODY["persona_id"], "instruments": ["2330.TWSE"]}
         return {"hits": []} if path == "/api/memory/retrieve" else {}
 
     monkeypatch.setattr(cf, "http_json", http_json)

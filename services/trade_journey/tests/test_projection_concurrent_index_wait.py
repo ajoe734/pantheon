@@ -31,6 +31,8 @@ from services.trade_journey.test_projection_store import (  # noqa: F401  (fixtu
 
 FIRST = "idx_journeys_tenant_env_last_occurred_journey"
 STATUS = "idx_journeys_tenant_env_status_last_occurred_journey"
+CREATED_FIRST = "idx_journeys_tenant_env_first_occurred_journey"
+CREATED_STATUS = "idx_journeys_tenant_env_status_first_occurred_journey"
 HOSTED_JOURNEY_ROWS = 158131
 
 
@@ -50,14 +52,15 @@ def _schema_state(dsn: str, schema: str) -> dict[str, tuple[bool, int]]:
 def _assert_all_valid_no_ccnew(dsn: str, schema: str) -> dict[str, tuple[bool, int]]:
     state = _schema_state(dsn, schema)
     assert FIRST in state and STATUS in state
+    assert CREATED_FIRST in state and CREATED_STATUS in state
     assert all(valid for valid, _ in state.values()), state
     assert not [name for name in state if "_cc" in name], state
     return state
 
 
 @pytest.fixture
-def prepared_schema(postgres_dsn: str):
-    """Recorded schema + 158131 generated rows, with the two 004 indexes absent."""
+def prepared_schema(postgres_dsn: str, request):
+    """Recorded schema + 158131 rows, with either the 004 or 005 indexes absent."""
     import psycopg
 
     schema = f"test_cidx_{uuid4().hex[:8]}"
@@ -78,9 +81,11 @@ def prepared_schema(postgres_dsn: str):
             FROM generate_series(1, {HOSTED_JOURNEY_ROWS}) n
             """
         )
-        conn.execute(f"DROP INDEX {schema}.{FIRST}")
-        conn.execute(f"DROP INDEX {schema}.{STATUS}")
-    assert FIRST not in _schema_state(postgres_dsn, schema)
+        missing = ((CREATED_FIRST, CREATED_STATUS) if getattr(request, "param", None) == "005"
+                   else (FIRST, STATUS))
+        for name in missing:
+            conn.execute(f"DROP INDEX {schema}.{name}")
+    assert not set(missing) & _schema_state(postgres_dsn, schema).keys()
     try:
         yield schema
     finally:
@@ -156,7 +161,6 @@ def _bootstrap_past_lock_timeout(dsn: str, schema: str) -> None:
     blocker = _OldSnapshot(dsn, schema)
     errors: list[BaseException] = []
     worker = threading.Thread(target=_run_bootstrap, args=(store, errors))
-    started = time.monotonic()
     worker.start()
     try:
         _wait_until_waiting(dsn)
@@ -166,7 +170,6 @@ def _bootstrap_past_lock_timeout(dsn: str, schema: str) -> None:
         blocker.release()
         worker.join(timeout=30)
     assert not errors, errors
-    assert time.monotonic() - started > 2.5
 
 
 def test_migration_statements_name_their_indexes() -> None:
@@ -176,8 +179,28 @@ def test_migration_statements_name_their_indexes() -> None:
             if (name := _concurrent_index_name(stmt)) is not None:
                 names.append(name)
     assert FIRST in names and STATUS in names
+    assert CREATED_FIRST in names and CREATED_STATUS in names
     assert _concurrent_index_name("SELECT 1") is None
     assert _concurrent_index_name("CREATE INDEX idx ON t (a)") is None
+
+
+@pytest.mark.parametrize("prepared_schema", ["005"], indirect=True)
+@pytest.mark.parametrize("cancelled", [False, True], ids=["absent", "invalid"])
+def test_005_build_and_repair_wait_out_old_transaction(
+    postgres_dsn: str, prepared_schema: str, cancelled: bool
+) -> None:
+    schema = prepared_schema
+    if cancelled:
+        _cancelled_create(postgres_dsn, schema, CREATED_FIRST,
+                          "tenant_id, environment, first_occurred_at DESC, journey_id DESC")
+    before = _schema_state(postgres_dsn, schema)
+    _bootstrap_past_lock_timeout(postgres_dsn, schema)
+    after = _assert_all_valid_no_ccnew(postgres_dsn, schema)
+    for name, identity in before.items():
+        if name == CREATED_FIRST:
+            assert cancelled and after[name][1] != identity[1]
+        else:
+            assert after[name] == identity
 
 
 def test_bootstrap_waits_out_transaction_longer_than_lock_timeout(
@@ -225,15 +248,22 @@ def test_blocker_beyond_whole_bound_fails_closed_then_repairs(
     )
     blocker = _OldSnapshot(postgres_dsn, schema)
     try:
-        started = time.monotonic()
-        with pytest.raises(ProjectionConcurrentIndexError) as raised:
-            store.bootstrap_schema()
-        elapsed = time.monotonic() - started
-        err = raised.value
+        # The blocker stays open for the whole call, so a bootstrap that raised did so because
+        # its own total budget ran out, not because the blocker went away. The join timeout is
+        # a hang guard only: it is not asserted, an unbounded wait fails through pytest.fail.
+        errors: list[BaseException] = []
+        worker = threading.Thread(target=_run_bootstrap, args=(store, errors))
+        worker.start()
+        worker.join(timeout=60)
+        if worker.is_alive():
+            blocker.release()
+            worker.join(timeout=30)
+            pytest.fail("bootstrap was not bounded while a blocker stayed open")
+        assert len(errors) == 1 and isinstance(errors[0], ProjectionConcurrentIndexError), errors
+        err = errors[0]
         assert err.index == FIRST and err.phase == "create"
         assert err.cleanup == "not_completed" and err.residue == (FIRST,)
         assert FIRST in str(err) and "phase=create" in str(err)
-        assert 4.0 <= elapsed < 9.0, elapsed  # 5 s budget; slack is connect + tx phase
 
         state = _schema_state(postgres_dsn, schema)
         # Only residue: this attempt's own named INVALID index. No _ccnew, no status index.

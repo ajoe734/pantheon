@@ -241,8 +241,14 @@ def test_orchestrator_retry_run_creates_linked_attempt_lineage(
     assert run1_resp.status_code == 201
     run1_id = run1_resp.json()["run_id"]
 
+    retry_headers = {"Authorization": "Bearer operator-2:operator", "X-Tenant-Id": "tenant-dev"}
+
     # Active run cannot be retried (409)
-    retry_active = research_client.post(f"/api/research-orchestrator/runs/{run1_id}/retry")
+    retry_active = research_client.post(
+        f"/api/research-orchestrator/runs/{run1_id}/retry",
+        json={"reason": "Check active run retry guard"},
+        headers=retry_headers,
+    )
     assert retry_active.status_code == 409
     assert "eligible terminal states" in retry_active.json()["detail"]
 
@@ -252,7 +258,8 @@ def test_orchestrator_retry_run_creates_linked_attempt_lineage(
     # Retry run1
     retry_resp = research_client.post(
         f"/api/research-orchestrator/runs/{run1_id}/retry",
-        json={"actor_id": "operator-2", "idempotency_key": "retry-key-1"},
+        json={"reason": "Retry canceled run", "on_behalf_of": "operator-2", "idempotency_key": "retry-key-1"},
+        headers=retry_headers,
     )
     assert retry_resp.status_code == 201
     run2_data = retry_resp.json()
@@ -311,8 +318,27 @@ def test_job_command_adapter_orchestrator_cancel_receipt() -> None:
 
 
 def test_job_command_adapter_orchestrator_retry_receipt() -> None:
+    import time
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    now = int(time.time())
+    jwt_token = encode_jwt_hs256(
+        {
+            "sub": "operator-test",
+            "roles": ["operator"],
+            "tenant_id": "tenant-dev",
+            "allowed_tenants": ["tenant-dev"],
+            "iat": now,
+            "exp": now + 3600,
+        },
+        secret="job-adapter-retry-receipt-test-secret-0123",
+    )
+
     def mock_http_post(url: str, payload: Dict[str, Any], headers: Any) -> Any:
         assert "/runs/rrun-test-001/retry" in url
+        assert headers == {"Authorization": f"Bearer {jwt_token}", "X-Tenant-Id": "tenant-dev"}
+        assert payload["reason"] == "Operator retry after fix"
+        assert payload["on_behalf_of"] == "operator-test"
         return 201, {
             "id": "rrun-test-002",
             "run_id": "rrun-test-002",
@@ -332,7 +358,9 @@ def test_job_command_adapter_orchestrator_retry_receipt() -> None:
             "action_id": "retry",
             "job_id": "job-orchestrator-rrun-test-001",
             "actor_id": "operator-test",
+            "reason": "Operator retry after fix",
         },
+        auth_token=jwt_token,
     )
 
     assert receipt["status"] == "queued"

@@ -1,0 +1,38 @@
+{
+  "task_id": "AGORA-VIZ-R2-PROOF-PLUGIN-MANIFEST-IDENTITY-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "date": "2026-12-10",
+  "scope": "Source change to the hosted proof runner and workflow. Hosted acceptance is NOT claimed: the full workflow was not dispatched.",
+  "changes": {
+    "check_identity": "Inline pluginArtifacts/plugin_artifacts still win. When absent or empty, {fe}/plugin-manifest.json (plugin_build_manifest.v2) is read; one {plugin_id, digest_sha256} per artifact from the entry file (files[0] if no path equals entry). Fetch failure, wrong manifest_version or any malformed artifact is an identity problem, so no login happens.",
+    "be_repo": "--be-repo (default: runner checkout) binds ctx.be_repo, the storage manifest path, head_sha and git ancestry.",
+    "workflow": "Runner and fixtures come from github.sha; the deployed backend is checked out at expected_bff_sha into .be-repo, with HEAD parity and ancestor-of-github.sha assertions."
+  },
+  "verification": [
+    {
+      "command": "python3 -m pytest -q -rs scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+      "result": "147 passed, 1 skipped, 0 failed",
+      "skip_reason": "test_committed_fixtures_pass_against_real_checkouts_with_zero_unproven_keys: no execute-plans checkout with node_modules on this worker"
+    },
+    {
+      "command": "check_identity() with read-only GETs against the dev FE/BFF",
+      "backend_sha": "c0c5ccba4a41b2622f8e9be4e61357c78dba28be",
+      "frontend_sha": "271c822311eb5958b531b08f571f3c0fbb01ebe6",
+      "registry_release": "widget_registry.v4",
+      "plugin_artifacts": [
+        {"plugin_id": "candidate-funnel-bars", "digest_sha256": "5421e4504dc61a78b2667d50289f5e6e89d5e55e7e006f6a7fce237136c88324"},
+        {"plugin_id": "candidate-funnel-bars", "digest_sha256": "fb3e18b7c88a7c336de31ef31968f3d276c503598993b46518281b9d4ed33db8"}
+      ],
+      "problems": []
+    },
+    {
+      "command": "run_source_check() for every committed fixtures.json source check with repo=be, be_repo = separate checkout of c0c5ccba4a41b2622f8e9be4e61357c78dba28be, interpreter editable-installed from the task worktree",
+      "result": "24 passed, 0 failed; `import services` from that checkout resolved inside it, not the editable-installed tree"
+    }
+  ],
+  "not_verified": [
+    "agora-viz-v23-hosted-proof.yml was not dispatched (needs the merged runner on dev and environment secrets)",
+    "FE-repo source checks and live library, Postgres and browser probes were not run"
+  ]
+}

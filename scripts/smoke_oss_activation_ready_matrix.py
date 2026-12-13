@@ -46,6 +46,19 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+_SMOKE_GATEWAY_TOKEN = "oss-matrix-smoke-gateway-token"
+
+
+def _smoke_client(module: Any) -> TestClient:
+    # The gateway authenticates internal callers fail-closed; the smoke matrix is an
+    # internal caller with an explicit service token, not an anonymous one.
+    os.environ["RESEARCH_WORKER_GATEWAY_AUTH_TOKEN"] = _SMOKE_GATEWAY_TOKEN
+    return TestClient(
+        module.app,
+        headers={"Authorization": f"Bearer {_SMOKE_GATEWAY_TOKEN}"},
+    )
+
+
 def _load_gateway_module(*, data_dir: str, offline_gate: str):
     with mock.patch.dict(
         "os.environ",
@@ -103,7 +116,7 @@ def _dispatch(client: TestClient, payload: dict[str, Any]) -> dict[str, Any]:
 
 def _default_fail_closed_rows(tmp: Path) -> list[MatrixRow]:
     module = _load_gateway_module(data_dir=str(tmp / "gateway-default"), offline_gate="false")
-    client = TestClient(module.app)
+    client = _smoke_client(module)
     rows: list[MatrixRow] = []
 
     for worker in ("qlib", "trl", "finrl", "rllib", "wandb"):
@@ -160,7 +173,7 @@ def _default_fail_closed_rows(tmp: Path) -> list[MatrixRow]:
 
 def _enabled_gateway_rows(tmp: Path) -> list[MatrixRow]:
     module = _load_gateway_module(data_dir=str(tmp / "gateway-enabled"), offline_gate="true")
-    client = TestClient(module.app)
+    client = _smoke_client(module)
     rows: list[MatrixRow] = []
     jobs = {
         "qlib": {

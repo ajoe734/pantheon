@@ -102,3 +102,76 @@ def test_mounted_readback_survives_postgres_restart(decision) -> None:
     assert _client(store()).post(intent_url + "/withdraw", headers=_write_headers("withdraw")).status_code == 200
     detail = _client(store()).get(intent_url, headers=_write_headers()).json()
     assert detail["status"] == detail["handoffs"][0]["state"] == "withdrawn"
+
+
+# ---------------------------------------------------------------------------
+# request-scoped isolation (AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208)
+# ---------------------------------------------------------------------------
+
+def _pg_store():
+    dsn = os.getenv("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("TEST_DATABASE_URL is not set")
+    return store_module.PostgresTradingRoomStore(dsn=dsn, schema=f"agora_uow_{uuid.uuid4().hex[:12]}")
+
+
+def _event(event_id: str) -> dict:
+    return {
+        "decision_event_id": event_id, "event_kind": "strategy_signal", "state": "pending",
+        "triggered_at": "2026-07-12T00:00:00Z", "no_order_route_proof": "agora_decision_support_only",
+    }
+
+
+def test_same_instance_concurrent_writes_and_reads_lose_nothing() -> None:
+    import threading
+
+    store = _pg_store()
+    ids = [f"evt-{i}" for i in range(24)]
+    errors: list = []
+
+    def worker(chunk):
+        try:
+            for event_id in chunk:
+                store.upsert_decision_event(_event(event_id))
+                assert store.get_decision_event(event_id)["decision_event_id"] == event_id
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(ids[i::6],)) for i in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not errors
+    restarted = store_module.PostgresTradingRoomStore(dsn=store.dsn, schema=store.schema)
+    assert {restarted.get_decision_event(i) is not None for i in ids} == {True}  # no lost POST->GET write
+    assert store._decision_events == {}
+
+
+def test_uncommitted_write_is_invisible_to_other_requests_and_rolls_back_cleanly() -> None:
+    import threading
+
+    store = _pg_store()
+    entered, release = threading.Event(), threading.Event()
+    outcome: dict = {}
+
+    def writer():
+        try:
+            with store.transaction():
+                store.upsert_decision_event(_event("dirty"))
+                assert store.get_decision_event("dirty") is not None  # own writes visible inside the UoW
+                entered.set()
+                release.wait(10)
+                raise RuntimeError("fault before commit")
+        except RuntimeError:
+            outcome["rolled_back"] = True
+
+    t = threading.Thread(target=writer)
+    t.start()
+    assert entered.wait(10)
+    assert store.get_decision_event("dirty") is None  # no dirty uncommitted HTTP read on the SAME instance
+    release.set()
+    t.join()
+    assert outcome == {"rolled_back": True}
+    assert store.get_decision_event("dirty") is None
+    with store.transaction():
+        store.upsert_decision_event(_event("clean"))
+    assert store.get_decision_event("clean") is not None

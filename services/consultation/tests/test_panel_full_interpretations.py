@@ -31,7 +31,7 @@ from services.consultation.tests.test_panel_case_file import _get  # noqa: E402
 from services.consultation.tests.test_persona_own_agent_routing import DENY_ALL  # noqa: E402
 from services.consultation.tests.test_persona_panel_integration import (  # noqa: E402
     INITIATOR, PROVIDER_TOKEN, SERVICE_TOKEN, TENANT, _config, _provider, _serve, stack,  # noqa: F401
-    triggers,
+    trial_admission_panel, triggers,
 )
 from services.consultation.workflow_state import WorkflowStateStore  # noqa: E402
 from services.memory.test_main import _make_jwt, _persona_auth_payload  # noqa: E402
@@ -125,7 +125,7 @@ def _seed(memory_url: str, persona: str) -> None:
 
 
 def _run(stack, monkeypatch, behaviour: str):
-    requirement = triggers.required_consultation("trial_admission", "reg-trial", initiator_persona_id=INITIATOR)
+    requirement, panel_kwargs = trial_admission_panel()
     personas = [p.persona_id for p in requirement.participants]
     for persona in personas:
         _seed(stack["memory"], persona)
@@ -151,7 +151,7 @@ def _run(stack, monkeypatch, behaviour: str):
     with _serve(adapter) as url:
         config = _config(stack, url + cp.CONSULTATION_CONTRIBUTION_PATH)
         created = ConsultationServiceClient(base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT
-                                            ).open_persona_panel(requirement, persona_id=INITIATOR, trace_id="trace-int")
+                                            ).open_persona_panel(requirement, trace_id="trace-int", **panel_kwargs)
         result = wf.run_tick(config=config, state=WorkflowStateStore(config.state_path), provider=_provider(config))
     transcript = _get(stack["api"], f"/api/consult/requests/{created['request_id']}/transcript")
     records = {e["actor"]["actor_id"]: e["content"]["interpretation"]
@@ -203,7 +203,6 @@ def test_fallback_mode_passes_committee_entries_in_full_and_states_mode(stack, m
 
 def test_private_memory_in_case_file_is_still_refused(stack, monkeypatch):
     """The existing refusal stands: no interpretation turn runs for a case file carrying private memory."""
-    requirement = triggers.required_consultation("trial_admission", "reg-trial", initiator_persona_id=INITIATOR)
     real = wf._compose_panel_case_file
 
     def poisoned(config, request, decision):

@@ -576,11 +576,11 @@ def test_stocktwits_and_alpha_db_evidence_and_search_canary_readback(tmp_path, m
     refresh_resp = search_client.post("/api/search/index/refresh", json={"triggered_by": "canary_test"})
     assert refresh_resp.status_code == 200
 
-    # Query Social
-    st_query = search_client.post(
+    # Query Social (denied without entitlement, permitted with Source-defined social-research right)
+    st_denied = search_client.post(
         "/api/search/query",
         json={
-            "request_id": "req-social-canary",
+            "request_id": "req-social-canary-denied",
             "query": "StockTwits outstanding earnings guidance",
             "persona_id": "operator-workbench",
             "workspace_id": "research-workbench",
@@ -595,12 +595,57 @@ def test_stocktwits_and_alpha_db_evidence_and_search_canary_readback(tmp_path, m
             "top_k": 5,
         },
     )
+    assert st_denied.status_code == 200
+    assert st_denied.json()["results"] == []
+    assert st_denied.json()["rejected_by_reason"].get("entitlement") == 1
+
+    st_query = search_client.post(
+        "/api/search/query",
+        json={
+            "request_id": "req-social-canary",
+            "query": "StockTwits outstanding earnings guidance",
+            "persona_id": "operator-workbench",
+            "workspace_id": "research-workbench",
+            "source_types": ["social"],
+            "access_context": {
+                "persona_id": "operator-workbench",
+                "workspace_id": "research-workbench",
+                "environment": "paper",
+                "access_scopes": ["research"],
+                "license_scopes": ["community_admitted"],
+                "entitlements": ["social-research"],
+            },
+            "top_k": 5,
+        },
+    )
     assert st_query.status_code == 200
     st_res = st_query.json()
     assert st_res["index_adapter"]["adapter_state"] == "durable"
     assert len(st_res["results"]) >= 1
 
-    # Query Alpha DB
+    # Query Alpha DB (denied without entitlement, permitted with Source-defined alpha_db-research right)
+    alpha_denied = search_client.post(
+        "/api/search/query",
+        json={
+            "request_id": "req-alpha-canary-denied",
+            "query": "FMP momentum factor signal z-score",
+            "persona_id": "operator-workbench",
+            "workspace_id": "research-workbench",
+            "source_types": ["alpha_db"],
+            "access_context": {
+                "persona_id": "operator-workbench",
+                "workspace_id": "research-workbench",
+                "environment": "paper",
+                "access_scopes": ["research"],
+                "license_scopes": ["vendor"],
+            },
+            "top_k": 5,
+        },
+    )
+    assert alpha_denied.status_code == 200
+    assert alpha_denied.json()["results"] == []
+    assert alpha_denied.json()["rejected_by_reason"].get("entitlement") == 1
+
     alpha_query = search_client.post(
         "/api/search/query",
         json={
@@ -615,6 +660,7 @@ def test_stocktwits_and_alpha_db_evidence_and_search_canary_readback(tmp_path, m
                 "environment": "paper",
                 "access_scopes": ["research"],
                 "license_scopes": ["vendor"],
+                "entitlements": ["alpha_db-research"],
             },
             "top_k": 5,
         },

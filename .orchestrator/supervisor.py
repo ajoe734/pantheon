@@ -24,7 +24,7 @@ from copy import deepcopy
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, NamedTuple
 from zoneinfo import ZoneInfo
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -37,7 +37,9 @@ from review_independence import (
     agent_family,
     attach_review_independence_exception,
     build_review_independence_exception,
+    find_audited_manual_reviewer_recovery_exception,
     review_exception_capacity_evidence,
+    validate_manual_review_independence_exception,
 )
 import model_rotation
 import pi_runtime
@@ -47,7 +49,11 @@ from approval_queue import prune_stale_approvals
 from adapters import ADAPTERS, build_adapter
 from adapters.base import DeliveryRequest
 from common import (
+    ACTIVITY_LOG_ARCHIVE_SUBDIR,
     LockContentionError,
+    _activity_source_payload,
+    _recent_activity_sources_unlocked,
+    activity_audit_lock_file,
     agent_config_for,
     bound_commit_subject,
     canonical_task_state_lock_file,
@@ -149,6 +155,7 @@ from rewrite.worker_workspace import (
     isolated_workspace_commit_sha,
     prepare_worker_workspace,
     prune_orphan_worktrees,
+    refresh_host_storage,
     resolve_worker_base_snapshot,
     validate_worker_repository_source,
     validate_worker_workspace_binding,
@@ -206,6 +213,7 @@ from rewrite import worker_lifecycle as rewrite_worker_lifecycle
 from rewrite.runtime_authority import validate_supervisor_launch_authority
 from rewrite.task_identity import task_generation
 from rewrite.task_contract import (
+    _ai_status_module,
     requires_pr_delivery_binding,
     validate_reassignment_against_acceptance,
 )
@@ -1102,6 +1110,36 @@ def assistant_dev_bridge_allowed_repositories(config: dict[str, Any]) -> list[st
     return allowed
 
 
+def run_persona_tool_gap_pump(repo_root: Path, settings: dict[str, Any], state: dict[str, Any]) -> dict[str, Any] | None:
+    """Submit Governance-bound Persona tool-gap requests (DEV-A) before the inbox drain; never raises."""
+    try:
+        from development_bridge.persona_tool_gap_pump import pump_enabled, pump_persona_tool_gaps
+
+        if settings.get("persona_tool_gap_pump") is False or not pump_enabled():
+            return None
+        summary = pump_persona_tool_gaps(
+            repo_root=repo_root,
+            inbox_dir=settings.get("inbox_path") or settings.get("inbox_dir"),
+        )
+    except Exception as exc:  # noqa: BLE001 - the drain must continue
+        summary = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    state.setdefault("assistant_dev_bridge", {})["last_persona_tool_gap_pump"] = {
+        **summary, "at": utc_now()}
+    return summary
+
+
+def sync_persona_tool_gap_receipts_to_owner(receipts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Write restricted drain receipts back to the Persona owner so personas can read them."""
+    try:
+        from development_bridge.persona_tool_gap_pump import pump_enabled, sync_drained_receipts
+
+        if not pump_enabled():
+            return {"status": "disabled", "synced": 0}
+        return sync_drained_receipts(receipts)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}", "synced": 0}
+
+
 def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, Any]) -> bool:
     settings = config.get("assistant_dev_bridge") if isinstance(config.get("assistant_dev_bridge"), dict) else {}
     if settings.get("enabled") is False:
@@ -1167,6 +1205,7 @@ def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, An
             assistant_dev_bridge_allowed_repositories(config)
         ),
     }
+    persona_gap_pump = run_persona_tool_gap_pump(repo_root, settings, state)
     result = drain_task_packet_inbox(
         repo_root=str(repo_root),
         inbox_dir=settings.get("inbox_path") or settings.get("inbox_dir"),
@@ -1192,32 +1231,63 @@ def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, An
         for readback in [audit_refs.get("materializationReadback")]
         if isinstance(readback, dict) and readback.get("status") == "verified"
     ]
-    write_activity_log(
-        config,
-        {
-            "type": "assistant_dev_packet_inbox_drained",
-            "message": (
-                "Drained assistant dev packet inbox: "
-                f"processed={processed_count} errors={error_count}"
-            ),
-            "processed_count": processed_count,
-            "error_count": error_count,
-            "packet_ids": [
-                item.get("packetId")
-                for item in result.get("packets", [])
-                if isinstance(item, dict) and item.get("packetId")
-            ],
-            "canonical_task_ids": sorted(
-                {
-                    str(task_id)
-                    for readback in canonical_readbacks
-                    for task_id in readback.get("taskIds", [])
-                    if str(task_id or "").strip()
-                }
-            ),
-            "canonical_readbacks": canonical_readbacks,
-        },
-    )
+    tool_gap_receipts = [
+        dict(gap_receipt)
+        for item in [*result.get("packets", []), *result.get("errors", [])]
+        if isinstance(item, dict)
+        for gap_receipt in [item.get("personaToolGapReceipt")]
+        if isinstance(gap_receipt, dict) and str(gap_receipt.get("request_id") or "").strip()
+    ][:16]
+    if tool_gap_receipts:
+        bridge_state["last_tool_gap_receipts"] = tool_gap_receipts
+        bridge_state["last_tool_gap_owner_sync"] = sync_persona_tool_gap_receipts_to_owner(tool_gap_receipts)
+    activity_event: dict[str, Any] = {
+        "type": "assistant_dev_packet_inbox_drained",
+        "message": (
+            "Drained assistant dev packet inbox: "
+            f"processed={processed_count} errors={error_count}"
+        ),
+        "processed_count": processed_count,
+        "error_count": error_count,
+        "packet_ids": [
+            item.get("packetId")
+            for item in result.get("packets", [])
+            if isinstance(item, dict) and item.get("packetId")
+        ],
+        "canonical_task_ids": sorted(
+            {
+                str(task_id)
+                for readback in canonical_readbacks
+                for task_id in readback.get("taskIds", [])
+                if str(task_id or "").strip()
+            }
+        ),
+        "canonical_readbacks": canonical_readbacks,
+    }
+    if tool_gap_receipts:
+        activity_event["tool_capability_request_ids"] = sorted(
+            {
+                str(item.get("request_id"))
+                for item in tool_gap_receipts
+                if str(item.get("request_id") or "").strip()
+            }
+        )
+        activity_event["tool_gap_receipts"] = [
+            {
+                "request_id": item.get("request_id"),
+                "version": item.get("version"),
+                "tenant_id": item.get("tenant_id"),
+                "persona_id": item.get("persona_id"),
+                "capability_gap_type": item.get("capability_gap_type"),
+                "routing_outcome": item.get("routing_outcome"),
+                "target_owner": item.get("target_owner"),
+                "engineering_task_id": item.get("engineering_task_id"),
+                "engineering_task_status": item.get("engineering_task_status"),
+                "profile_changed": False,
+            }
+            for item in tool_gap_receipts
+        ]
+    write_activity_log(config, activity_event)
     return True
 
 
@@ -2483,8 +2553,8 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                     continue
                 timestamp = utc_now()
                 detail = str(valid["detail"])
-                status.setdefault("tasks", []).append(
-                {
+                unblock_next = f"{detail}\n\n{AUTO_INTEGRATOR_UNBLOCK_DELIVERY_RULE}"
+                unblock_task: dict[str, Any] = {
                     "id": task_id,
                     "title": f"Unblock integration for {valid['source_task_id']}: {valid['reason']}",
                     "phase": "Auto-integrator unblock",
@@ -2509,7 +2579,7 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         "scripts/git/auto_integrator.py",
                         f"docs/deployment/evidence/{task_id}/evidence.json",
                     ],
-                    "next": f"{detail}\n\n{AUTO_INTEGRATOR_UNBLOCK_DELIVERY_RULE}",
+                    "next": unblock_next,
                     "last_update": timestamp,
                     "auto_created_by": "supervisor:auto_integrator_unblock_request",
                     "auto_generated": True,
@@ -2523,7 +2593,9 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         "command_runtime_sha": valid["command_runtime_sha"],
                     },
                 }
-                )
+                if len(unblock_next.encode("utf-8")) <= 16 * 1024:
+                    unblock_task["brief"] = unblock_next
+                status.setdefault("tasks", []).append(unblock_task)
                 event = {
                 "event_id": f"auto-integrator-unblock-{path.stem}",
                 "ts": timestamp,
@@ -3025,13 +3097,100 @@ def _replace_request_context_path(
     )
 
 
+def _append_request_context_path(
+    request: DeliveryRequest,
+    after_path: str,
+    extra_path: str,
+) -> None:
+    if not extra_path or f"- {extra_path}" in request.message:
+        return
+    anchor = f"- {after_path}"
+    if anchor in request.message:
+        request.message = request.message.replace(
+            anchor,
+            f"{anchor}\n- {extra_path}",
+            1,
+        )
+    else:
+        request.message = request.message.rstrip() + f"\n- {extra_path}\n"
+
+
+def _canonical_task_for_worker_context(
+    config: dict[str, Any],
+    task_id: str | None,
+    request: DeliveryRequest | None = None,
+) -> Mapping[str, Any] | None:
+    normalized_id = str(task_id or "").strip()
+    if normalized_id:
+        task = task_index_from_status(config, load_status(config)).get(normalized_id)
+        if isinstance(task, Mapping):
+            return task
+    if request is not None:
+        meta_task = request.metadata.get("task")
+        if isinstance(meta_task, Mapping):
+            meta_id = str(meta_task.get("id") or "").strip()
+            if not normalized_id or not meta_id or meta_id == normalized_id:
+                return meta_task
+    return None
+
+
+def _task_canonical_brief_text(task: Mapping[str, Any] | None) -> str:
+    if not isinstance(task, Mapping):
+        return ""
+    raw = task.get("brief")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _render_static_brief_with_canonical_context(
+    source_text: str,
+    task: Mapping[str, Any],
+    *,
+    finalization_context: bool = False,
+) -> str:
+    brief_text = _task_canonical_brief_text(task)
+    if not brief_text:
+        return source_text
+    if finalization_context:
+        status_line = (
+            "- Status: query the governed `ai-status.sh show` command; "
+            "do not transcribe it into this file."
+        )
+        next_line = (
+            "- Next: close out only the already-reviewed delivery; "
+            "do not commit this generated brief as an approval record."
+        )
+    else:
+        status_line = f"- Status: {task.get('status') or '-'}"
+        next_line = f"- Next: {task.get('next') or '-'}"
+    canonical_block = "\n".join(
+        [
+            "## Canonical Task Context",
+            status_line,
+            next_line,
+            "",
+            "## Brief",
+            brief_text,
+            "",
+        ]
+    )
+    prefix = source_text.rstrip()
+    if not prefix:
+        return canonical_block
+    return f"{prefix}\n\n{canonical_block}"
+
+
 def _generated_worker_task_brief(
     config: dict[str, Any],
     task_id: str | None,
     *,
     finalization_context: bool = False,
+    task_override: Mapping[str, Any] | None = None,
 ) -> str:
-    task = task_index_from_status(config, load_status(config)).get(str(task_id or ""))
+    task = (
+        task_override
+        if isinstance(task_override, Mapping)
+        else task_index_from_status(config, load_status(config)).get(str(task_id or ""))
+    )
     if not task:
         return "\n".join(
             [
@@ -3064,6 +3223,7 @@ def _generated_worker_task_brief(
                 f"- Next: {task.get('next') or '-'}",
             ]
         )
+    brief_text = str(task.get("brief") or "").strip()
     acceptance_lines = _generated_task_brief_bullets(task, "acceptance")
     artifact_lines = _generated_task_brief_bullets(task, "artifacts")
     dependency_lines = _generated_task_brief_bullets(task, "depends_on")
@@ -3075,6 +3235,9 @@ def _generated_worker_task_brief(
             "",
             "## Task",
             *task_lines,
+            "",
+            "## Brief",
+            brief_text or "-",
             "",
             "## Summary",
             str(task.get("summary_zh") or "-"),
@@ -3114,6 +3277,19 @@ def materialize_worker_context_files(
     materialized: list[str] = []
     generated: list[str] = []
     effective_context_files: list[str] = []
+    is_finalize = request.reason == "owned_finalize_dispatch"
+    canonical_task: Mapping[str, Any] | None = None
+    canonical_task_loaded = False
+
+    def _load_canonical_task() -> Mapping[str, Any] | None:
+        nonlocal canonical_task, canonical_task_loaded
+        if not canonical_task_loaded:
+            canonical_task = _canonical_task_for_worker_context(
+                config, request.task_id, request
+            )
+            canonical_task_loaded = True
+        return canonical_task
+
     for rel_context_path in request.context_files:
         rel_value = str(rel_context_path or "").strip().replace("\\", "/")
         if not rel_value:
@@ -3131,12 +3307,36 @@ def materialize_worker_context_files(
             effective_context_files.append(tracked_context)
             materialized.append(tracked_context)
             _replace_request_context_path(request, rel_value, tracked_context)
+            task = _load_canonical_task()
+            if _task_canonical_brief_text(task):
+                # Never mutate a git-tracked reviewed brief. Emit an ignored
+                # runtime companion so every owner/reviewer/finalize dispatch
+                # carries the current canonical `brief` next to `next`.
+                generated_context = _generated_worker_task_brief_path(request.task_id)
+                destination = workspace_path / generated_context
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        finalization_context=is_finalize,
+                        task_override=task,
+                    ),
+                    encoding="utf-8",
+                )
+                effective_context_files.append(generated_context)
+                materialized.append(generated_context)
+                generated.append(generated_context)
+                _append_request_context_path(
+                    request, tracked_context, generated_context
+                )
             continue
 
         generated_context = _generated_worker_task_brief_path(request.task_id)
         destination = workspace_path / generated_context
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if request.reason == "owned_finalize_dispatch":
+        task = _load_canonical_task()
+        if is_finalize:
             # A fresh finalize worktree still needs task context, but the
             # ignored fallback must not transcribe the just-recorded approval.
             # Canonical status remains available through governed `show`.
@@ -3145,6 +3345,7 @@ def materialize_worker_context_files(
                     config,
                     request.task_id,
                     finalization_context=True,
+                    task_override=task,
                 ),
                 encoding="utf-8",
             )
@@ -3154,12 +3355,26 @@ def materialize_worker_context_files(
                 source = status_root / candidate
                 if not source.exists() or not source.is_file():
                     continue
-                shutil.copy2(source, destination)
+                if task is not None and _task_canonical_brief_text(task):
+                    destination.write_text(
+                        _render_static_brief_with_canonical_context(
+                            source.read_text(encoding="utf-8"),
+                            task,
+                            finalization_context=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                else:
+                    shutil.copy2(source, destination)
                 copied = True
                 break
             if not copied:
                 destination.write_text(
-                    _generated_worker_task_brief(config, request.task_id),
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        task_override=task,
+                    ),
                     encoding="utf-8",
                 )
         effective_context_files.append(generated_context)
@@ -3191,6 +3406,19 @@ def bind_external_worker_context(
     bound_context: list[str] = []
     missing_context: list[str] = []
     inline_task_briefs: list[tuple[str, str]] = []
+    is_finalize = request.reason == "owned_finalize_dispatch"
+    canonical_task: Mapping[str, Any] | None = None
+    canonical_task_loaded = False
+
+    def _load_canonical_task() -> Mapping[str, Any] | None:
+        nonlocal canonical_task, canonical_task_loaded
+        if not canonical_task_loaded:
+            canonical_task = _canonical_task_for_worker_context(
+                config, request.task_id, request
+            )
+            canonical_task_loaded = True
+        return canonical_task
+
     for raw_path in request.context_files:
         raw_value = str(raw_path or "").strip()
         if not raw_value:
@@ -3221,11 +3449,34 @@ def bind_external_worker_context(
                 found = True
                 break
         if found:
+            if ".orchestrator/task-briefs/" in raw_value and request.task_id:
+                task = _load_canonical_task()
+                if _task_canonical_brief_text(task):
+                    inline_task_briefs.append(
+                        (
+                            f"{raw_value} (canonical task context)",
+                            _generated_worker_task_brief(
+                                config,
+                                request.task_id,
+                                finalization_context=is_finalize,
+                                task_override=task,
+                            ),
+                        )
+                    )
             continue
         missing_context.append(raw_value)
         if ".orchestrator/task-briefs/" in raw_value and request.task_id:
+            task = _load_canonical_task()
             inline_task_briefs.append(
-                (raw_value, _generated_worker_task_brief(config, request.task_id))
+                (
+                    raw_value,
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        finalization_context=is_finalize,
+                        task_override=task,
+                    ),
+                )
             )
 
     # Keep the delivery checkout pristine.  A generated Pantheon task brief in
@@ -4070,6 +4321,18 @@ def process_queue(
             record["error"] = late_skip_message
             changed = True
             continue
+        # An older runtime may have queued the review, or workspace
+        # preparation may have supplied objects missing during planning.
+        if event.get("reason") == REASON_REVIEW_READY:
+            task = latest_task_map[task_id]
+            conflict = _review_author_conflict(config, task)
+            if conflict:
+                persist_reviewer_authored_head_hold(config, task, conflict)
+                record.update(
+                    status="completed", processed_at=utc_now(), skip_reason="reviewer_authored_head",
+                )
+                changed = True
+                continue
         attempt_count = int(record.get("attempt_count", 0)) + 1
         try:
             ok, worker_outcome, delivery = start_worker_for_request(
@@ -4558,15 +4821,18 @@ def worker_process_generation_is_current(worker: Mapping[str, Any]) -> bool:
 
 
 def normalize_pr_url(config: dict[str, Any], url: str | None) -> str | None:
-    if not url:
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned:
         return None
     repo = str(repository_slug(config, "pantheon") or "").strip()
     if not repo:
-        return url
+        return cleaned
     expected = f"github.com/{repo}/"
-    if "github.com/" in url and expected not in url:
+    if "github.com/" in cleaned and expected not in cleaned:
         return None
-    return url
+    return cleaned
 
 
 def canonical_agent_name(config: dict[str, Any], value: str | None) -> str:
@@ -4803,10 +5069,17 @@ def update_from_log(
             if normalized.get("stop_reason") == "tool_deferred":
                 worker["status"] = "waiting_approval"
                 worker["deferred_tool_use"] = normalized.get("deferred_tool_use")
-            if normalized.get("pr_url") and not worker.get("pr_url"):
-                worker["pr_url"] = normalize_pr_url(config, normalized.get("pr_url"))
-                worker["pr_url_source"] = "result_payload"
-                worker["prepared_review_head"] = True
+            raw_pr_url = normalized.get("pr_url")
+            has_structured_pr_url = (
+                bool(normalize_pr_url(config, worker.get("pr_url")))
+                and str(worker.get("pr_url_source") or "") == "result_payload"
+            )
+            if raw_pr_url and not has_structured_pr_url:
+                normalized_pr_url = normalize_pr_url(config, raw_pr_url)
+                if normalized_pr_url:
+                    worker["pr_url"] = normalized_pr_url
+                    worker["pr_url_source"] = "result_payload"
+                    worker["prepared_review_head"] = True
             if normalized.get("session_url") and not worker.get("session_url"):
                 worker["session_url"] = normalized.get("session_url")
             usage = normalized.get("usage")
@@ -4845,10 +5118,16 @@ def update_from_log(
     if not worker.get("pr_url"):
         for url in URL_PATTERN.findall(content):
             if "/pull/" in url:
-                worker["pr_url"] = normalize_pr_url(config, url)
-                worker["pr_url_source"] = "log_scrape"
-                break
-    worker["pr_url"] = normalize_pr_url(config, worker.get("pr_url"))
+                scraped_pr_url = normalize_pr_url(config, url)
+                if scraped_pr_url:
+                    worker["pr_url"] = scraped_pr_url
+                    worker["pr_url_source"] = "log_scrape"
+                    break
+    normalized_worker_pr_url = normalize_pr_url(config, worker.get("pr_url"))
+    worker["pr_url"] = normalized_worker_pr_url
+    if not normalized_worker_pr_url:
+        worker.pop("pr_url_source", None)
+        worker.pop("prepared_review_head", None)
     if not worker.get("session_url"):
         for url in URL_PATTERN.findall(content):
             if "/agent" in url or "/sessions/" in url:
@@ -9466,9 +9745,10 @@ def worker_prepared_review_head(worker: dict[str, Any]) -> bool:
     """
     if not str(worker.get("pr_url") or "").strip():
         return False
-    if worker.get("prepared_review_head") is not True and str(
-        worker.get("pr_url_source") or ""
-    ) != "result_payload":
+    pr_url_source = str(worker.get("pr_url_source") or "").strip()
+    if pr_url_source == "log_scrape":
+        return False
+    if worker.get("prepared_review_head") is not True and pr_url_source != "result_payload":
         return False
     dispatch_reason = str((worker.get("request_snapshot") or {}).get("reason") or "").strip()
     return dispatch_reason in {
@@ -9972,6 +10252,60 @@ def record_failure_loop_blocker(
 
 
 
+def _review_author_conflict(config: dict[str, Any], task: Mapping[str, Any]) -> str:
+    if (
+        task.get("status") != "review"
+        or task.get("waiting_for")
+        or task.get("review_decision_intent")
+    ):
+        return ""
+    return _ai_status_module().reviewer_authored_head_message(
+        task, str(task.get("reviewer") or ""), config=config,
+    )
+
+
+def persist_reviewer_authored_head_hold(
+    config: dict[str, Any], expected: Mapping[str, Any], message: str,
+) -> bool:
+    """CAS the observed review and any active recovery fence together.
+
+    Git runs before taking the task lock. A concurrent decision, reassignment
+    or new handoff invalidates the observation, including same-generation edits.
+    """
+    task_id = str(expected["id"])
+    with canonical_task_state_lock_file(config_path(config, "status_file"), shared=False):
+        status = load_status(config)
+        task = task_index_from_status(config, status).get(task_id)
+        if (
+            task != expected or task.get("status") != "review"
+            or task.get("waiting_for") or task.get("review_decision_intent")
+        ):
+            return False
+        timestamp = utc_now()
+        task.update(waiting_for="Human/Ops", next=message, last_update=timestamp)
+        if task_has_active_worker_recovery(task):
+            receipt = _canonical_worker_recovery_receipt(status, task)
+            if not receipt or receipt.get("recovery_role") != "reviewer":
+                return False
+            receipt.update(status="held", last_attempt_at=timestamp)
+            status[WORKER_RECOVERY_RECEIPTS_KEY][receipt["receipt_id"]] = receipt
+            task[WORKER_RECOVERY_TASK_KEY] = _worker_recovery_pointer(receipt)
+        event = {
+            "event_id": "supervisor-review-author-" + hashlib.sha256(
+                f"{task_id}\0{task_generation(task)}\0{message}".encode()
+            ).hexdigest(),
+            "ts": timestamp, "agent": "Orchestrator", "type": "reviewer_authored_head",
+            "task_id": task_id, "waiting_for": "Human/Ops", "message": message,
+        }
+        outbox = _compose_status_activity_outbox(status.get("status_activity_outbox"), event)
+        if outbox is None:
+            return False
+        status["status_activity_outbox"] = outbox
+        write_status(config, status, source="supervisor-review-author-hold")
+    sync_status_pipeline(config)
+    return True
+
+
 def _persist_worker_recovery_receipt_locked(
     config: dict[str, Any],
     receipt: Mapping[str, Any],
@@ -10031,6 +10365,8 @@ def _persist_worker_recovery_receipt_locked(
     canonical_status = str(canonical.get("status") or "pending")
     if canonical_status not in {"pending", "held", "resolved"}:
         return False
+    if canonical_status == "pending" and _ai_status_module().reviewer_authored_head_hold(task):
+        canonical_status = "held"
     canonical["status"] = canonical_status
     canonical["fence_generation"] = expected_generation + 1
     canonical["last_attempt_at"] = timestamp
@@ -10460,6 +10796,184 @@ def other_review_families_terminal(
     return True
 
 
+_MANUAL_REVIEW_AUDIT_ROTATION_WINDOW_SECONDS = 86400
+
+
+def _extract_task_governance_events(
+    payload: bytes,
+    task_id: str,
+) -> list[dict[str, Any]]:
+    needle = task_id.encode("utf-8")
+    events: list[dict[str, Any]] = []
+    for raw_line in payload.splitlines():
+        if not raw_line.strip() or needle not in raw_line:
+            continue
+        try:
+            event = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if (
+            isinstance(event, dict)
+            and str(event.get("task_id") or "").strip() == task_id
+            and str(event.get("type") or "") in GOVERNANCE_LIFECYCLE_EVENT_TYPES
+        ):
+            events.append(event)
+    return events
+
+
+def _task_governance_activity_events(
+    config: dict[str, Any],
+    task_id: str,
+    *,
+    include_recent_archives: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Read task-scoped governance events from the active log (and recent archives).
+
+    Acquires only the rank-3 shared activity_audit lock, so it is safe both
+    unlocked and under rank-2 task_state. Fails closed (None) on missing or
+    unreadable audit files.
+    """
+
+    normalized_task_id = str(task_id or "").strip()
+    if not normalized_task_id:
+        return None
+    try:
+        log_path = config_path(config, "activity_log")
+    except (KeyError, ValueError):
+        return None
+    if not log_path.exists() or log_path.is_symlink() or not log_path.is_file():
+        return None
+    events: list[dict[str, Any]] = []
+    try:
+        with activity_audit_lock_file(log_path, shared=True, nonblocking=False):
+            if include_recent_archives:
+                archive_dir = log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR
+                if archive_dir.is_dir():
+                    sources = _recent_activity_sources_unlocked(
+                        log_path,
+                        not_before=time.time() - _MANUAL_REVIEW_AUDIT_ROTATION_WINDOW_SECONDS,
+                    )
+                    for _source, payload in sources:
+                        events.extend(
+                            _extract_task_governance_events(payload, normalized_task_id)
+                        )
+                    return events
+            payload = _activity_source_payload(log_path)
+            events.extend(_extract_task_governance_events(payload, normalized_task_id))
+    except Exception:  # noqa: BLE001 - unreadable audit must fail closed
+        return None
+    return events
+
+
+def _has_eligible_cross_family_reviewer_fallback(
+    config: dict[str, Any],
+    state: dict[str, Any] | None,
+    task: dict[str, Any],
+    *,
+    owner: str,
+    reviewer: str,
+    previous_owner: str = "",
+    previous_reviewer: str = "",
+    lost_agent: str = "",
+) -> bool:
+    """Whether any configured cross-family reviewer fallback is currently eligible."""
+
+    owner_family = agent_family(owner)
+    if owner_family is None:
+        return False
+    settings = worker_reassignment_settings(config)
+    candidates = reassignment_candidate_order(
+        config,
+        settings.get("reviewer_fallbacks", {}) or {},
+        roots=[reviewer, owner, previous_reviewer, previous_owner],
+        exclude={reviewer, owner, lost_agent},
+    )
+    for candidate in candidates:
+        if agent_family(candidate) == owner_family:
+            continue
+        if agent_can_take_task(config, candidate, task, state=state):
+            return True
+    return False
+
+
+def _audited_manual_reviewer_recovery_exception(
+    config: dict[str, Any],
+    status: Mapping[str, Any],
+    task: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    owner: str,
+    reviewer: str,
+) -> dict[str, Any] | None:
+    """Return the validated audited manual exception for unchanged review recovery."""
+
+    if (
+        not isinstance(receipt, Mapping)
+        or str(task.get("status") or "").strip().lower() != "review"
+        or str(receipt.get("recovery_role") or "").strip().lower() != "reviewer"
+        or str(receipt.get("reason_kind") or "").strip().lower() != "worker_process_missing"
+        or str(receipt.get("status") or "").strip().lower() != "pending"
+    ):
+        return None
+    canonical_owner = canonical_agent_name(config, owner)
+    canonical_reviewer = canonical_agent_name(config, reviewer)
+    owner_family = agent_family(canonical_owner)
+    if (
+        owner_family is None
+        or owner_family != agent_family(canonical_reviewer)
+        or reviewer_is_explicit_human_gate(canonical_reviewer)
+    ):
+        return None
+    task_id = str(task.get("id") or "").strip()
+    active_events = _task_governance_activity_events(
+        config, task_id, include_recent_archives=False
+    )
+    if active_events is None:
+        return None
+    canonicalize = lambda name: canonical_agent_name(config, name)
+    result = find_audited_manual_reviewer_recovery_exception(
+        task=task,
+        status=status,
+        receipt=receipt,
+        activity_events=active_events,
+        owner=canonical_owner,
+        reviewer=canonical_reviewer,
+        canonicalize=canonicalize,
+        validate_reassignment_event=rewrite_task_machine.validate_assignment_activity_event,
+        validate_assign_event=_ai_status_activity_event_id_matches,
+    )
+    has_prior_handoff = any(
+        str(event.get("type") or "").strip() == "handoff" for event in active_events
+    )
+    if result is not None and has_prior_handoff:
+        return result
+    # Active log either rotated after the appointment/prior handoff or held only
+    # a chained recovery hop: check recent rotated archives if present.
+    try:
+        log_path = config_path(config, "activity_log")
+        has_archives = (log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR).is_dir()
+    except (KeyError, ValueError, OSError):
+        has_archives = False
+    if not has_archives:
+        return result
+    recent_events = _task_governance_activity_events(
+        config, task_id, include_recent_archives=True
+    )
+    if not recent_events:
+        return None
+    return find_audited_manual_reviewer_recovery_exception(
+        task=task,
+        status=status,
+        receipt=receipt,
+        activity_events=recent_events,
+        owner=canonical_owner,
+        reviewer=canonical_reviewer,
+        canonicalize=canonicalize,
+        validate_reassignment_event=rewrite_task_machine.validate_assignment_activity_event,
+        validate_assign_event=_ai_status_activity_event_id_matches,
+    )
+
+
 def _persist_task_reassignment_locked(
     config: dict[str, Any],
     *,
@@ -10477,6 +10991,7 @@ def _persist_task_reassignment_locked(
     expected_status: str | None = None,
     expected_generation: int | None = None,
     worker_recovery_receipt: Mapping[str, Any] | None = None,
+    expected_rejection: Mapping[str, Any] | None = None,
 ) -> bool:
     status = load_status(config)
     if status.get("status_activity_outbox") not in (None, {}, []):
@@ -10485,6 +11000,15 @@ def _persist_task_reassignment_locked(
     timestamp = utc_now()
     task = next((item for item in tasks if item.get("id") == task_id), None)
     if task is None or task.get("review_decision_intent") not in (None, {}, []):
+        return False
+
+    if _ai_status_module().reviewer_authored_head_hold(task):
+        # Only an explicit local operator assignment releases this review.
+        return False
+
+    if expected_rejection is not None and (
+        task != expected_rejection or not _pending_source_rejection(status, task)
+    ):
         return False
 
     old_owner = str(task.get("owner") or "")
@@ -10545,15 +11069,64 @@ def _persist_task_reassignment_locked(
             review_state = load_runtime_state_snapshot(config)
         except Exception:  # noqa: BLE001
             return False
-        if not other_review_families_terminal(config, review_state, new_owner):
-            return False
-        exception = build_review_independence_exception(
-            owner=new_owner,
-            reviewer=new_reviewer,
-            capacity_evidence=_review_exception_capacity_evidence(
-                config, new_owner, new_reviewer, task, state=review_state
-            ),
-        )
+        if other_review_families_terminal(config, review_state, new_owner):
+            exception = build_review_independence_exception(
+                owner=new_owner,
+                reviewer=new_reviewer,
+                capacity_evidence=_review_exception_capacity_evidence(
+                    config, new_owner, new_reviewer, task, state=review_state
+                ),
+            )
+        else:
+            same_pair = (
+                canonical_agent_name(config, old_owner).casefold()
+                == canonical_agent_name(config, new_owner).casefold()
+                and canonical_agent_name(config, old_reviewer).casefold()
+                == canonical_agent_name(config, new_reviewer).casefold()
+            )
+            previous = (
+                recovery_receipt.get("previous")
+                if isinstance(recovery_receipt, Mapping)
+                and isinstance(recovery_receipt.get("previous"), Mapping)
+                else {}
+            )
+            lost_agent = (
+                str((recovery_receipt.get("worker") or {}).get("agent") or "")
+                if isinstance(recovery_receipt, Mapping)
+                and isinstance(recovery_receipt.get("worker"), Mapping)
+                else ""
+            )
+            if (
+                recovery_receipt is None
+                or lifecycle_action is not None
+                or not same_pair
+                or _has_eligible_cross_family_reviewer_fallback(
+                    config,
+                    review_state,
+                    task,
+                    owner=new_owner,
+                    reviewer=new_reviewer,
+                    previous_owner=canonical_agent_name(
+                        config, str(previous.get("owner") or "")
+                    ),
+                    previous_reviewer=canonical_agent_name(
+                        config, str(previous.get("reviewer") or "")
+                    ),
+                    lost_agent=lost_agent,
+                )
+                or not agent_can_take_task(config, new_reviewer, task, state=review_state)
+            ):
+                return False
+            exception = _audited_manual_reviewer_recovery_exception(
+                config,
+                status,
+                task,
+                recovery_receipt,
+                owner=new_owner,
+                reviewer=new_reviewer,
+            )
+            if exception is None:
+                return False
         reasons = "; ".join(
             f"{entry['family']}={entry['reason']}" for entry in exception["considered"]
         )
@@ -10683,6 +11256,7 @@ def persist_task_reassignment(
     expected_status: str | None = None,
     expected_generation: int | None = None,
     worker_recovery_receipt: Mapping[str, Any] | None = None,
+    expected_rejection: Mapping[str, Any] | None = None,
 ) -> bool:
     status_path = config_path(config, "status_file")
     with canonical_task_state_lock_file(
@@ -10706,6 +11280,7 @@ def persist_task_reassignment(
             expected_status=expected_status,
             expected_generation=expected_generation,
             worker_recovery_receipt=worker_recovery_receipt,
+            expected_rejection=expected_rejection,
         )
     if not applied:
         return False
@@ -11447,6 +12022,147 @@ def task_has_explicit_recovery_hold(
     return False
 
 
+def _source_owner_pair(
+    config: dict[str, Any], state: dict[str, Any], task: dict[str, Any],
+    candidate_owner: str, *, excluded_reviewers: set[str], ready_pairs_tried: bool = False,
+) -> tuple[str, str] | None:
+    """Defer reviewer health only, never configured capacity or independence."""
+    family = agent_family(candidate_owner)
+    if not family:
+        return None
+    configured = {
+        display_name_for(config, endpoint.endpoint_id)
+        for endpoint in _configured_delivery_endpoints(config)
+        if account_concurrency_limit(config, endpoint.endpoint_id)
+    }
+    allowed = [name for name in configured if agent_family(name) not in (None, family)]
+    # Lost-lease recovery already tried ready pairs for every owner. The
+    # rejecting reviewer is a new owner candidate here, so try ready first.
+    for require_ready in ((False,) if ready_pairs_tried else (True, False)):
+        pair = plan_task_assignment_pair(
+            config, task, state=state, owner_candidates=[candidate_owner],
+            allowed_reviewers=allowed, excluded_reviewers=excluded_reviewers,
+            require_reviewer_ready=require_ready,
+        )
+        if pair:
+            return pair
+    return None
+
+
+def _task_source_authors(
+    config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any] | None,
+) -> set[str] | None:
+    """Identify task authors at a bound head or on an unfinished owner branch."""
+    task_id = task["id"]
+    branch = worker_task_branch(config, task_id)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "--no-replace-objects", *args], cwd=source,
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+
+    try:
+        repository = validate_task_repository_scope(config, task)
+        source = worker_worktree_source_root(config, repository_id=repository)
+        base_ref = worker_repository_base_ref(config, repository)
+        if git("rev-parse", "--is-shallow-repository").strip() != "false":
+            return None
+        if binding is None:
+            # A lost lease can precede the first commit. Check both refs so
+            # neither an unpushed anchor nor a pushed partial head is missed.
+            heads = git("for-each-ref", "--format=%(objectname)",
+                        f"refs/heads/{branch}", f"refs/remotes/origin/{branch}").splitlines()
+            if not heads:
+                return set()
+        else:
+            head = str(binding.get("head_sha") or "")
+            if (binding.get("head_branch") != branch or not re.fullmatch(r"[0-9a-f]{40}", head)
+                    or base_ref != f"origin/{binding.get('base')}"):
+                return None
+            heads = [head]
+            if binding.get("kind") == "pull_request":
+                base_ref = str(binding.get("base_sha") or "")
+                if not re.fullmatch(r"[0-9a-f]{40}", base_ref):
+                    return None
+            elif (binding.get("repository") != repository_slug(config, repository)
+                  or git("rev-parse", "--verify", f"refs/heads/{branch}").strip() != head):
+                # Never infer authors from a newer branch after a rejection.
+                return None
+        base = git("rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
+        history = git("log", "-z", "--format=%H %P%n%B", *heads, f"^{base}", "--")
+        authors = set()
+        for record in history.split("\x00"):
+            if not record:
+                continue
+            header, _, body = record.partition("\n")
+            commit, *parents = header.split()
+            trailers = _BRANCH_TRAILER_RE.findall(body)
+            if len(parents) > 1 and not trailers:
+                # Attributed resolutions count as source below. Only an
+                # automatic two-parent base refresh can omit trailers. Compare
+                # against Git's automatic merge, not a combined diff (which
+                # hides resolutions matching either parent's version).
+                if len(parents) != 2:
+                    return None
+                git("merge-base", "--is-ancestor", parents[1], base)
+                if git("show", "--remerge-diff", "--format=", "--no-ext-diff",
+                       "--no-textconv", "--ignore-submodules=none", commit, "--"):
+                    return None
+                continue
+            agents = [value for key, value in trailers if key == "LLM-Agent"]
+            if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
+                return None
+            author = canonical_agent_name(config, agents[0])
+            if not agent_is_known(config, author):
+                return None
+            authors.add(author)
+        return authors if binding is None or task["owner"] in authors else None
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
+def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    intent = task_review_requeue_intent(task)
+    recovery = task.get(WORKER_RECOVERY_TASK_KEY)
+    bridge = task.get("github_review_bridge")
+    if (
+        not intent
+        or not isinstance(bridge, Mapping)
+        or bridge.get("decision") != "reopen"
+        or bridge.get("actor") != task["reviewer"]
+        or bridge.get("mode") != "pull_request_review"
+        or not bridge.get("pr")
+        or not bridge.get("github_review_id")
+        or intent["task_generation"] != task_generation(task)
+        or not task_generation(task)
+        or task.get("status") != "in_progress"
+        or intent["reopened_by"] != task["reviewer"]
+        or not re.fullmatch(r"review-requeue-[0-9a-f]{64}", str(intent["intent_id"]))
+        or not isinstance(intent["reason"], str)
+        or not intent["reason"].strip()
+        or not _parse_iso_utc(str(intent["reopened_at"]))
+        or task.get("execution_resources", []) != []
+        or "hosted" in (task.get("completion_tracks") or {})
+        or (recovery is not None and (
+            not isinstance(recovery, Mapping) or recovery.get("status") != "materialized"
+        ))
+        or any(task.get(key) is not None for key in (
+            "delivery_binding", "review_binding", "review_decision_intent",
+            "operator_acceptance", "integration_receipt", "finalize_intent",
+        ))
+    ):
+        return False
+    # command_reopen writes a pending handoff back to the unavailable owner.
+    # Only that exact transfer is part of the rejection, never another hold.
+    transfer = {
+        "task_id": task["id"], "from": task["reviewer"], "to": task["owner"],
+        "message": intent["reason"], "created_at": intent["reopened_at"], "status": "pending",
+    }
+    others = [h for h in status.get("handoffs", []) or [] if h != transfer]
+    return not task_has_explicit_recovery_hold({**status, "handoffs": others}, task)
+
+
 def reconcile_unavailable_assignments(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -11510,6 +12226,7 @@ def reconcile_unavailable_assignments(
         load_balance_watch.pop(stale_task_id, None)
         changed = True
     actions: list[dict[str, Any]] = []
+    reserved_endpoints: set[str] = set()
 
     for task in tasks:
         if len(actions) >= limit:
@@ -11633,6 +12350,21 @@ def reconcile_unavailable_assignments(
                 roots=[reviewer],
                 exclude={owner, reviewer},
             )
+            # After a change of owner, a recovered quota must not make a
+            # previous author the reviewer of their own commits.
+            binding = task.get("delivery_binding")
+            if (
+                task_generation(task) > 1 and isinstance(binding, Mapping)
+                and binding.get("kind") == "pull_request"
+                and any(agent_can_take_task(config, name, task, state=state) for name in candidates)
+            ):
+                authors = _task_source_authors(config, task, binding)
+                if not authors:
+                    continue
+                candidates = [
+                    name for name in candidates if name not in authors
+                    and (len(authors) == 1 or agent_family(name) not in (None, agent_family(owner)))
+                ]
             pair = plan_task_assignment_pair(
                 config,
                 task,
@@ -11644,6 +12376,9 @@ def reconcile_unavailable_assignments(
                 require_owner_ready=False,
             )
         else:
+            if task.get(REVIEW_REQUEUE_INTENT_KEY) is not None and not task_review_requeue_record(task):
+                # Never erase a stale reopen by treating it as ordinary work.
+                continue
             candidates = (
                 load_balance_owner_candidates
                 if is_load_balance
@@ -11661,6 +12396,46 @@ def reconcile_unavailable_assignments(
                 owner_candidates=candidates,
                 preferred_reviewers=[reviewer],
             )
+        # A rejected PR has no review authority left. Only after ordinary
+        # pairs fail may its rejecting reviewer take the implementation.
+        replacement = None
+        if (
+            pair is None and role == "owner"
+            and unavailable_reason.startswith(("terminal_quota:", "terminal_auth:"))
+            and task_id not in pending_agents_by_task
+            and not reviewer_is_explicit_human_gate(reviewer)
+            and _pending_source_rejection(status, task)
+            and reviewer in reassignment_candidate_order(
+                config, settings.get("owner_fallbacks", {}) or {}, roots=[owner], exclude={owner},
+            )
+            and agent_can_take_task(config, reviewer, task, state=state)
+        ):
+            authors = _task_source_authors(config, task, task["github_review_bridge"])
+            if not authors:
+                continue
+            pair = _source_owner_pair(config, state, task, reviewer, excluded_reviewers=authors)
+            if not pair:
+                continue
+            # Model the same generation change as the reassignment CAS. Count
+            # earlier moves before the next dispatch pass reserves real slots.
+            candidate = dict(task, owner=pair[0], reviewer=pair[1], generation=task_generation(task) + 1)
+            candidate.pop(REVIEW_REQUEUE_INTENT_KEY)
+            accounts = queued_account_counts(config, state, queue_events(state), task_map)
+            for action in actions:
+                target = action[action["role"]]
+                account = action["account"] or agent_account_id(config, normalize_agent_id(target))
+                accounts[account] = accounts.get(account, 0) + 1
+            replacement = evaluate_task_delivery_admission(
+                config, state, candidate, reviewer, task_resolver_for_config(config, task_map),
+                active_task_ids=active_task_ids,
+                pending_task_ids=set(pending_agents_by_task) | {a["task_id"] for a in actions},
+                agent_loads=agent_loads,
+                active_account_loads=active_account_counts(config, state, active_statuses),
+                pending_account_loads=accounts,
+                provisional_reserved_endpoint_ids=reserved_endpoints,
+            )
+            if not replacement.eligible:
+                continue
         if pair is None:
             continue
         new_owner, new_reviewer = pair
@@ -11721,9 +12496,12 @@ def reconcile_unavailable_assignments(
             expected_reviewer=reviewer,
             expected_status=str(task.get("status") or ""),
             expected_generation=task_generation(task),
+            expected_rejection=task if replacement else None,
         ):
             continue
         load_balance_watch.pop(task_id, None)
+        if replacement and replacement.endpoint_id:
+            reserved_endpoints.add(replacement.endpoint_id)
         task["owner"] = new_owner
         task["reviewer"] = new_reviewer
         agent_loads.setdefault(new_owner, []).append(1)
@@ -11735,6 +12513,7 @@ def reconcile_unavailable_assignments(
                 "owner": new_owner,
                 "reviewer": new_reviewer,
                 "reason": unavailable_reason,
+                "account": replacement.account_id if replacement else None,
                 "trigger": "load_balance" if is_load_balance else "durable_unavailable",
             }
         )
@@ -13715,6 +14494,30 @@ def worker_recovery_assignment_pair(
                 allowed_reviewers=[reviewer],
                 require_owner_ready=False,
             )
+            if (
+                pair is None
+                and not _has_eligible_cross_family_reviewer_fallback(
+                    config,
+                    state,
+                    task,
+                    owner=owner,
+                    reviewer=reviewer,
+                    previous_owner=previous_owner,
+                    previous_reviewer=previous_reviewer,
+                    lost_agent=lost_agent,
+                )
+                and _audited_manual_reviewer_recovery_exception(
+                    config,
+                    status,
+                    task,
+                    receipt,
+                    owner=owner,
+                    reviewer=reviewer,
+                )
+                is not None
+                and agent_can_take_task(config, reviewer, task, state=state)
+            ):
+                pair = (owner, reviewer)
             if pair and _worker_recovery_candidate_has_capacity(
                 config, state, status, task,
                 owner=pair[0], reviewer=pair[1], target_agent=pair[1],
@@ -13762,6 +14565,30 @@ def worker_recovery_assignment_pair(
             owner=pair[0], reviewer=pair[1], target_agent=pair[0],
         ):
             return pair
+    # Exhaust ready pairs and incumbent retries first. A terminal owner
+    # should not strand source work until an independent reviewer can run.
+    if (
+        role == "owner"
+        and task.get("status") == "in_progress"
+        and owner
+        and reviewer
+        and not task.get("execution_resources")
+        and "hosted" not in (task.get("completion_tracks") or {})
+        and not task_has_explicit_recovery_hold(status, task)
+        and assignment_terminal_unavailability(config, state, owner)
+    ):
+        authors = _task_source_authors(config, task, None)
+        if authors is None:
+            return None
+        for candidate_owner in owner_candidates:
+            pair = _source_owner_pair(
+                config, state, task, candidate_owner, excluded_reviewers=authors, ready_pairs_tried=True,
+            )
+            if pair and _worker_recovery_candidate_has_capacity(
+                config, state, status, task,
+                owner=pair[0], reviewer=pair[1], target_agent=pair[0],
+            ):
+                return pair
     return None
 
 
@@ -14141,11 +14968,16 @@ def recover_lost_worker_lease(
         worker["lease_fenced_at"] = worker.get("lease_fenced_at") or utc_now()
         finalize_queue_event_record(config, state, worker, "completed")
         return True
-    # A blocked lifecycle is already a durable no-dispatch decision regardless
-    # of whether legacy rows carry waiting_for/blocker/handoff detail. Record
-    # the lost lease as held and release the active recovery fence; after the
-    # block is resolved the normal planner/availability lane owns continuation.
-    held = str(task.get("status") or "").strip().lower() == "blocked"
+    # A reviewer already running at promotion can lose its lease before
+    # the planner has observed this head. Hold it before choosing a fallback.
+    held = (
+        str(task.get("status") or "").strip().lower() == "blocked"
+        or _ai_status_module().reviewer_authored_head_hold(task)
+    )
+    if not held and role == "reviewer":
+        conflict = _review_author_conflict(config, task)
+        if conflict:
+            held = persist_reviewer_authored_head_hold(config, task, conflict)
     receipt = build_lost_lease_receipt(
         config,
         worker,
@@ -14483,6 +15315,28 @@ def reconcile_pending_worker_recoveries(
                     runtime_receipts.pop(str(receipt.get("receipt_id") or ""), None)
                 changed = True
                 status = load_status(config)
+            continue
+        if task_has_active_worker_recovery(task) and receipt.get("recovery_role") == "reviewer":
+            conflict = _review_author_conflict(config, task)
+            if conflict:
+                if not persist_reviewer_authored_head_hold(config, task, conflict):
+                    continue
+                status = load_status(config)
+                task = task_index_from_status(config, status).get(task["id"])
+                receipt = _canonical_worker_recovery_receipt(status, task) if task else None
+                changed = True
+                if not receipt:
+                    continue
+                _adopt_worker_recovery_receipt(state, receipt)
+        if receipt.get("status") == "held":
+            # Also settle a pre-promotion pending lease after a restart.
+            worker = (state.get("workers") or {}).get(receipt.get("worker_run_id"))
+            if (
+                isinstance(worker, dict) and worker.get("status") == "recovery_pending"
+                and worker.get("lost_lease_receipt_id") == receipt["receipt_id"]
+            ):
+                _fence_lost_worker_runtime(config, state, worker, receipt)
+                changed = True
             continue
         if str(receipt.get("status") or "") == "reassigned":
             receipt_id = str(receipt.get("receipt_id") or "")
@@ -15412,6 +16266,8 @@ def task_execution_dispatch_candidate(
     could actually be queued.
     """
 
+    if _ai_status_module().reviewer_authored_head_hold(task):
+        return None
     if task_has_pending_worker_recovery(task):
         # The receipt transaction already fenced the lost generation.  Do not
         # let the ordinary planner redispatch the incumbent while fallback
@@ -15798,36 +16654,20 @@ def task_review_requeue_intent(
     return record
 
 
+class _ReviewRequeueReceipt(NamedTuple):
+    task_id: str
+    intent_id: str
+    generation: int
+    queue_event_id: str
+    event_key: str
+    materialized_at: str
+    expected_intent: dict[str, Any] | None = None
 
 
-def _mark_review_requeue_materialized_locked(
-    config: dict[str, Any],
-    *,
-    task_id: str,
-    intent_id: str,
-    expected_generation: int,
-    queue_event_id: str,
-    event_key: str,
-    materialized_at: str,
-) -> bool:
-    """Acknowledge one runtime queue append in canonical TaskStore truth."""
-
-    status = load_status(config)
-    task = task_index_from_status(config, status).get(task_id)
-    if task is None or task_generation(task) != expected_generation:
-        return False
-    record = task_review_requeue_record(task)
-    if record is None or str(record.get("intent_id") or "") != intent_id:
-        return False
-    if record.get("status") == "materialized":
-        return bool(
-            str(record.get("queue_event_id") or "") == queue_event_id
-            and str(record.get("event_key") or "") == event_key
-            and str(record.get("materialized_at") or "") == materialized_at
-        )
-    if record.get("status") != "pending":
-        return False
-
+def _review_requeue_activity(
+    record: dict[str, Any], receipt: _ReviewRequeueReceipt
+) -> dict[str, Any]:
+    task_id, intent_id, _, queue_event_id, event_key, materialized_at, _ = receipt
     materialized = {
         **record,
         "status": "materialized",
@@ -15835,8 +16675,7 @@ def _mark_review_requeue_materialized_locked(
         "event_key": event_key,
         "materialized_at": materialized_at,
     }
-    task[REVIEW_REQUEUE_INTENT_KEY] = materialized
-    event = {
+    return {
         "event_id": f"supervisor-review-requeue-materialized-{intent_id}",
         "ts": materialized_at,
         "agent": "Orchestrator",
@@ -15846,19 +16685,63 @@ def _mark_review_requeue_materialized_locked(
         "queue_event_id": queue_event_id,
         "event_key": event_key,
         "review_requeue_intent_id": intent_id,
-        REVIEW_REQUEUE_INTENT_KEY: deepcopy(materialized),
+        REVIEW_REQUEUE_INTENT_KEY: materialized,
         "message": (
             f"Canonical review-requeue intent {intent_id} materialized as "
             f"runtime queue event {queue_event_id}."
         ),
     }
-    composed = _compose_status_activity_outbox(
-        status.get("status_activity_outbox"), event
-    )
-    if composed is None:
+
+
+def _commit_review_requeue_receipts(
+    config: dict[str, Any], receipts: list[_ReviewRequeueReceipt]
+) -> bool:
+    """Commit matching acknowledgements and their audit events together."""
+    if not receipts:
         return False
-    status["status_activity_outbox"] = composed
-    write_status(config, status, source="supervisor-review-requeue-materialized")
+    with canonical_task_state_lock_file(
+        config_path(config, "status_file"), shared=False, nonblocking=False
+    ):
+        status = load_status(config)
+        tasks = task_index_from_status(config, status)
+        events = _validated_status_activity_outbox_events(
+            status.get("status_activity_outbox")
+        )
+        if events is None:
+            return False
+        by_id = {event["event_id"]: event for event in events}
+        applied = replay = False
+        for receipt in receipts:
+            task = tasks.get(receipt.task_id)
+            if task is None or task_generation(task) != receipt.generation:
+                continue
+            record = task_review_requeue_record(task)
+            if record is None or record["intent_id"] != receipt.intent_id:
+                continue
+            # The scanner saw a pending row before acquiring the lock. Even a
+            # same-generation edit must invalidate that receipt.
+            if receipt.expected_intent is not None and record != receipt.expected_intent:
+                continue
+            if record["status"] == "materialized":
+                replay = replay or (
+                    record["queue_event_id"] == receipt.queue_event_id
+                    and record["event_key"] == receipt.event_key
+                    and record["materialized_at"] == receipt.materialized_at
+                )
+                continue
+            event = _review_requeue_activity(record, receipt)
+            existing = by_id.setdefault(event["event_id"], event)
+            if existing != event:
+                return False
+            task[REVIEW_REQUEUE_INTENT_KEY] = event[REVIEW_REQUEUE_INTENT_KEY]
+            applied = True
+        if applied:
+            status["status_activity_outbox"] = _status_activity_outbox(list(by_id.values()))
+            write_status(config, status, source="supervisor-review-requeue-materialized")
+    if not (applied or replay):
+        return False
+    # The durable outbox remains retryable if recovery loses the lock or fails.
+    sync_status_pipeline(config)
     return True
 
 
@@ -15876,25 +16759,10 @@ def mark_review_requeue_materialized(
         (task_id, intent_id, queue_event_id, event_key, materialized_at)
     ):
         return False
-    status_path = config_path(config, "status_file")
-    with canonical_task_state_lock_file(
-        status_path,
-        shared=False,
-        nonblocking=False,
-    ):
-        applied = _mark_review_requeue_materialized_locked(
-            config,
-            task_id=task_id,
-            intent_id=intent_id,
-            expected_generation=task_generation,
-            queue_event_id=queue_event_id,
-            event_key=event_key,
-            materialized_at=materialized_at,
-        )
-    if not applied:
-        return False
-    sync_status_pipeline(config)
-    return True
+    receipt = _ReviewRequeueReceipt(
+        task_id, intent_id, task_generation, queue_event_id, event_key, materialized_at
+    )
+    return _commit_review_requeue_receipts(config, [receipt])
 
 
 def reconcile_review_requeue_materializations(
@@ -15928,64 +16796,55 @@ def reconcile_review_requeue_materializations(
         if status.get("status_activity_outbox") not in (None, {}, []):
             return False
         changed = True
-    for task in status.get("tasks", []) or []:
-        if not isinstance(task, Mapping):
+    pending = {
+        str(task["id"]): intent
+        for task in status.get("tasks", []) or []
+        if isinstance(task, Mapping)
+        and task.get("id")
+        and (intent := task_review_requeue_intent(task)) is not None
+    }
+    if not pending:
+        return changed
+    matches: dict[str, _ReviewRequeueReceipt | None] = {}
+    for event_id, row in queue_records.items():
+        queued = row.get("intent") if isinstance(row, Mapping) else None
+        if not isinstance(queued, Mapping):
             continue
-        intent = task_review_requeue_intent(task)
-        if intent is None:
+        task_id = str(queued.get("task_id") or "")
+        intent = pending.get(task_id)
+        if intent is None or queued.get("review_requeue_intent_id") != intent["intent_id"]:
             continue
-        intent_id = str(intent.get("intent_id") or "")
-        matches: list[tuple[str, str, str]] = []
-        for raw_event_id, raw_record in queue_records.items():
-            if not isinstance(raw_record, Mapping):
-                continue
-            queued = raw_record.get("intent")
-            if not isinstance(queued, Mapping):
-                continue
-            event_key = str(queued.get("event_key") or "")
-            embedded_task = (
-                ((queued.get("metadata") or {}).get("task") or {})
-                if isinstance(queued.get("metadata"), Mapping)
-                else {}
+        # Two queue records claiming this intent make the receipt ambiguous.
+        if task_id in matches:
+            matches[task_id] = None
+            continue
+        matches[task_id] = None
+        metadata = queued.get("metadata")
+        embedded = metadata.get("task") if isinstance(metadata, Mapping) else None
+        event_key = queued.get("event_key")
+        created_at = queued.get("created_at")
+        if (
+            not all(
+                isinstance(v, str) and v and v == v.strip()
+                for v in (event_id, event_key, created_at)
             )
-            embedded_intent = (
-                embedded_task.get(REVIEW_REQUEUE_INTENT_KEY)
-                if isinstance(embedded_task, Mapping)
-                else None
-            )
-            try:
-                queued_generation = int(queued.get("task_generation") or 0)
-                intent_generation = int(intent.get("task_generation") or 0)
-            except (TypeError, ValueError):
-                continue
-            if (
-                str(queued.get("review_requeue_intent_id") or "") != intent_id
-                or str(queued.get("task_id") or "") != str(task.get("id") or "")
-                or queued_generation != intent_generation
-                or raw_record.get("event_key") != event_key
-                or event_key not in seen
-                or embedded_intent != intent
-            ):
-                continue
-            event_id = str(raw_event_id or "").strip()
-            created_at = str(queued.get("created_at") or "").strip()
-            if event_id and event_key and created_at:
-                matches.append((event_id, event_key, created_at))
-        if len(matches) != 1:
-            continue
-        queue_event_id, event_key, materialized_at = matches[0]
-        if mark_review_requeue_materialized(
-            config,
-            task_id=str(task.get("id") or ""),
-            intent_id=intent_id,
-            task_generation=task_generation(task),
-            queue_event_id=queue_event_id,
-            event_key=event_key,
-            materialized_at=materialized_at,
+            or queued.get("event_id") != event_id
+            or row.get("event_key") != event_key
+            or event_key not in seen
+            or not isinstance(embedded, Mapping)
+            or embedded.get("id") != task_id
+            or embedded.get("generation") != queued.get("task_generation")
+            or metadata.get("review_requeue_intent_id") != intent["intent_id"]
+            or embedded.get(REVIEW_REQUEUE_INTENT_KEY) != intent
         ):
-            changed = True
-            status = load_status(config)
-    return changed
+            continue
+        generation = queued.get("task_generation")
+        if type(generation) is int and generation == int(intent["task_generation"]):
+            matches[task_id] = _ReviewRequeueReceipt(
+                task_id, intent["intent_id"], generation, event_id, event_key, created_at, intent
+            )
+    receipts = [receipt for key in pending if (receipt := matches.get(key)) is not None]
+    return _commit_review_requeue_receipts(config, receipts) or changed
 
 
 def task_integration_resume_revision(
@@ -16115,6 +16974,7 @@ def build_dispatch_event(
         "owner": task.get("owner"),
         "reviewer": task.get("reviewer"),
         "artifacts": list(task.get("artifacts", []) or []),
+        "brief": task.get("brief"),
         "next": (
             replay_next_override
             if replay_next_override is not None
@@ -16310,6 +17170,7 @@ def dispatch_ready_tasks(
     queue_events_snapshot: list[dict[str, Any]] | None = None,
     live_total_snapshot: int | None = None,
     event_sink: Any | None = None,
+    review_holds: list[tuple[dict[str, Any], str]] | None = None,
 ) -> bool:
     """Plan all currently executable canonical work up to hard capacities.
 
@@ -16571,6 +17432,12 @@ def dispatch_ready_tasks(
                 continue
             task_id = str(task.get(task_id_field) or "")
             reason = str(decision["reason"])
+            if reason == REASON_REVIEW_READY:
+                conflict = _review_author_conflict(config, task)
+                if conflict:
+                    if review_holds is not None:
+                        review_holds.append((task, conflict))
+                    continue
             event = dict(decision["event"])
             queued = event_sink(config, event)
             if not queued:
@@ -16618,6 +17485,7 @@ def build_dispatch_plan(
         events.append(deepcopy(event))
         return True
 
+    review_holds: list[tuple[dict[str, Any], str]] = []
     dispatch_ready_tasks(
         config,
         scratch,
@@ -16625,6 +17493,7 @@ def build_dispatch_plan(
         queue_events_snapshot=queue_snapshot,
         live_total_snapshot=live_total,
         event_sink=capture,
+        review_holds=review_holds,
         activity_events=activity_events,
     )
     refresh_targets = list(scratch.get("delivery_health_refresh_demands") or [])
@@ -16662,6 +17531,7 @@ def build_dispatch_plan(
     )
     return {
         "planned_at": utc_now(),
+        "review_holds": review_holds,
         "events": events,
         "dispatch_cursor": cursor,
         "live_total": max(0, int(live_total)),
@@ -17292,6 +18162,11 @@ def run_once(
         )
         if not isinstance(dispatch_plan, dict):
             dispatch_plan = {"events": []}
+        for task, message in dispatch_plan.get("review_holds", []):
+            changed = bool(_safe_phase(
+                "reviewer_authored_head", persist_reviewer_authored_head_hold,
+                config, task, message, quiet=quiet, critical=True,
+            )) or changed
         dispatch_changed = bool(
             _safe_phase(
                 "dispatch_plan_transaction",
@@ -17756,10 +18631,30 @@ def _run_reserved_worktree_prunes(
     config: dict[str, Any],
     state: dict[str, Any],
 ) -> bool:
-    """Prune ordinary orphaned and inactive worker worktrees."""
+    """Prune ordinary orphaned and inactive worker worktrees.
 
-    changed = prune_orphan_worktrees(config, state, sweep_worker_temp=True)
-    return cleanup_inactive_worker_worktrees(config, state) or changed
+    Also refreshes the host free-space reading that gates new dispatch, so
+    the gate follows the cleanup that runs in the same phase.
+    """
+
+    changed = prune_orphan_worktrees(
+        config,
+        state,
+        sweep_worker_temp=True,
+        reclaim_codex_catalog=True,
+    )
+    changed = (
+        cleanup_inactive_worker_worktrees(
+            config,
+            state,
+            reclaim_codex_catalog=True,
+        )
+        or changed
+    )
+    try:
+        return refresh_host_storage(config, state) or changed
+    except Exception:  # a failed free-space reading keeps the previous gate
+        return changed
 
 
 def _finalize_runtime_cycle_locked(

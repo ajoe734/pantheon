@@ -1,0 +1,36 @@
+{
+  "task_id": "CI-DEV-PR-SAME-JOB-SET-20261212",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "base_sha": "3fae8db75",
+  "change": {
+    "workflow": "packaging and research-suite dropped the pull_request-to-dev exclusion and nothing else in their if expressions; Service suites lists both in needs and LEG_RESULTS. Concurrency, job names, required check names, branch protection and rulesets are unchanged.",
+    "tests": "The two test files assert the new rule. The moved-job mutation now mutates docs-only because research-suite is a required leg, whose own mutations are added.",
+    "docs": "GIT_WORKFLOW.md sections 7.1, 7.3 and 8; branch-ci.yml header and job comments.",
+    "ci_test_inventory_json": "not changed; no test file was added or removed"
+  },
+  "runtime_budget": {
+    "added_per_non_docs_only_dev_pull_request": "two GitHub-hosted jobs, about 10 runner minutes in total",
+    "research_suite_median_minutes": 9.7,
+    "packaging_median_minutes": 0.7,
+    "smoke_acceptance_median_minutes": 29.1,
+    "source": "task acceptance criteria, measured on dev pushes 2026-12-09 to 2026-12-12; not re-measured here",
+    "wall_time": "both jobs run in parallel with Smoke acceptance, so pull request wall time is not expected to grow",
+    "new_persistent_writers": "none (no file, table, cache or artifact writer)"
+  },
+  "local_verification": [
+    {
+      "command": "pytest -q -p no:cacheprovider scripts/test_ci_docs_only_change.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_runtime_suite_bounds.py scripts/test_dev_green_commit_deploy_trigger.py scripts/test_ci_stage0.py scripts/test_ci_test_inventory.py scripts/git/test_auto_integrator.py scripts/test_auto_deploy_dev_pair.py scripts/test_component_boundary.py scripts/git/test_git_workflow_helpers.py",
+      "result": "691 passed, 801 subtests passed"
+    },
+    {"command": "python3 scripts/ci_test_inventory.py check", "result": "ok"},
+    {"command": "python3 scripts/check_test_wall_clock.py check", "result": "ok"},
+    {"command": "python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision", "result": "41 tests OK"}
+  ],
+  "pull_request_ci": "Read the Branch CI run of the frozen PR head; the owner's handoff message cites its run id and the Research suite and Python packaging provision results. A manifest cannot cite the run of the commit that contains it.",
+  "delivery": {
+    "merged": "pending",
+    "accepted": "pending: the first non-docs-only dev pull request opened or updated after the merge must show Research suite and Python packaging provision run and Service suites waiting on them; record that PR and run id",
+    "hosted_deploy": "none; CI only"
+  }
+}

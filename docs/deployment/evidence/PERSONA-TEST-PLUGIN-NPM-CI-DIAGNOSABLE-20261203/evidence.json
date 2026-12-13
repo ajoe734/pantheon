@@ -1,0 +1,9 @@
+{
+  "task_id": "PERSONA-TEST-PLUGIN-NPM-CI-DIAGNOSABLE-20261203",
+  "instance": {"workflow": "dev gate", "run_id": "47078385117", "attempt": 1, "commit": "37fbc57b1"},
+  "register_row": "RC1 required-check fails under CI load (owner f4c32790; persona-loop domain 77b586b6)",
+  "change": "test-only: _prepare_plugin_build helper in services/persona/test_persona_cycle_controller.py; failure message carries command, exit code, last 4000 chars of stdout/stderr; npm ci retried once after removing partial node_modules; npm run build not retried",
+  "unchanged": ["node/npm requirement (pytest.fail)", "plugin leg", "no skip/xfail/wall-clock threshold", "production code"],
+  "tests": {"command": ".venv-pantheon/bin/python -m pytest services/persona/test_persona_cycle_controller.py -k prepare_plugin_build -q", "result": "3 passed"},
+  "runtime_budget": "test-only change; no job, emitter or writer"
+}

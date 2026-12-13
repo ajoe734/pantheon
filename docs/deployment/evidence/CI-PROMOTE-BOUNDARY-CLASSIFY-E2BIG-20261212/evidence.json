@@ -1,0 +1,63 @@
+{
+  "task_id": "CI-PROMOTE-BOUNDARY-CLASSIFY-E2BIG-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": "RC1 cumulative promotion diff, functional evidence only. No hosted access or changes to promote PRs.",
+  "change": "Smoke acceptance pipes component_boundary.py JSON to one Python reader with pipefail enabled. It logs the original JSON and appends the same four lowercase values to GITHUB_OUTPUT. Only the boundary step run script changed.",
+  "pr_8865": {
+    "run": 49017191475,
+    "job": 150772411648,
+    "base": "2beea4eb39f3f828e597c58b70e77aba2460fb62",
+    "head": "b3bda94dc9347a835674d509de36603ddd1bc1f5",
+    "classification_command": "python3 scripts/component_boundary.py --base 2beea4eb3 --head b3bda94dc --json",
+    "replay": "Extract jobs.smoke.steps[id=boundary].run with yaml.safe_load from 0c92c0ae9 and the patched workflow. Run each with bash -e -c, BASE_SHA and HEAD_SHA set to the full commits above and GITHUB_OUTPUT pointing to a fresh temporary path. Compare stdout byte for byte to the classification command and output lines to the four JSON booleans. The original workflow, classifier and manifest match the promote head.",
+    "paths": 1390,
+    "unknown_paths": 852,
+    "classification_bytes_without_final_lf": 228405,
+    "stdout_bytes": 228406,
+    "before": "Exit 126 at line 9, python3: Argument list too long",
+    "after_exit": 0,
+    "outputs": {
+      "tooling_only": "false",
+      "development_tooling_touched": "true",
+      "product_touched": "true",
+      "delivery_touched": "true"
+    },
+    "fallback": "Empty, 40 zeroes and a missing commit (40 f characters) each used HEAD_SHA~1 and returned the same four values with exit 0."
+  },
+  "dev_parity": {
+    "workflow": "All 13 job definitions and event triggers compare equal after excluding boundary.run, including every needs, if and check name. No promotion exception added.",
+    "replay": "Both step versions exited 0 with identical JSON logs and four output lines for each range. Values below follow the order in pr_8865.outputs.",
+    "dev_pr_8844_parent_to_pr_head_ca51e6482_9b9627155": [false, true, true, false],
+    "dev_push_8844_ca51e6482_9ee6005b3": [false, true, false, false],
+    "dev_push_8866_6486c82a1_0c92c0ae9": [true, true, false, false]
+  },
+  "validation": {
+    "interpreter": ".venv-pantheon/bin/python3",
+    "workflow_command": "python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision",
+    "workflow_result": "42 tests passed",
+    "regression": "test_boundary_step_reads_large_classifications_without_exec_limits runs the YAML shell step with JSON produced by classify_paths and the repository manifest. A temporary stand-in replays the JSON over stdout. Each case asserts size above 128 KiB and the exact four output lines.",
+    "regression_json_bytes": {
+      "tooling": 159870,
+      "product": 169467,
+      "mixed": 329310
+    },
+    "related_command": "python3 -m pytest -q scripts/test_component_boundary.py scripts/test_ci_docs_only_change.py services/consultation/tests/test_panel_lease_renewal.py scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+    "related_result": "74 passed, 12 subtests passed",
+    "existing_assertions_changed": []
+  },
+  "residual_findings": [
+    {
+      "step": "Runtime mirror guard / Diff against base",
+      "observation": "CHANGED holds the entire git diff --name-status output (92873 bytes including final LF for the specified range before shell trimming). The shell passes it as one argument to Bash builtin printf. Python receives stdin. No external exec carries this string today. Exporting it or switching to external printf would expose the same limit. Unchanged."
+    },
+    {
+      "step": "Service suites (postgres)",
+      "command": "python3 -m pytest -q services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing",
+      "observation": "Run 49017191475 failed with 'refreshing stopped after the budget'. Did not reproduce locally in one isolated run or in the full lease test file above. No consultation edits."
+    }
+  ],
+  "remaining_workflow_audit": "No other step sends a diff-sized value through an external argv or environment. Determine commit range and Check commit trailers exchange a revision expression. Diff budget and both docs-only classifiers take revisions. Reject embedded frontend mirror tests git ls-files inside Bash. The service aggregate passes a fixed set of job results.",
+  "runtime_budget": "One pipe per existing boundary step. No classification file, new job, emitter or persistent writer. The single reader retains one payload during execution. Pipe and process memory are released at exit. Additional persistent count and cap are zero, growth 0 bytes/day. Test fixtures use TemporaryDirectory.",
+  "acceptance_pending": "Operator verification when the first promote PR containing this change passes Smoke acceptance. No promote PR was closed, updated or rerun."
+}

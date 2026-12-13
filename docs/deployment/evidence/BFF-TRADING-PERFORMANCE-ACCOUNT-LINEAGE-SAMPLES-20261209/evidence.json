@@ -1,0 +1,26 @@
+{
+  "task_id": "BFF-TRADING-PERFORMANCE-ACCOUNT-LINEAGE-SAMPLES-20261209",
+  "status": "merged_pending",
+  "change": "trading_performance.py: new record_lineage_binding_ids helper (same rule as the quarterly ranking's _pm12_record_lineage_binding_ids, but a separate copy; personas/service.py is outside this task's artifacts and unchanged). _extract_known_ledger_observations and resolve_ledger_pnl_currency now accept observations whose binding_id is in the summary's verified paper_account_lineage_binding_ids.",
+  "tests": {
+    "new": "services/control-plane/bff/tests/test_trading_performance_account_lineage.py (7 passed; hosted-shape fixture with period_start_at/currency; asserts ranking_eligible via _pulse_performance + _trading_pulse_ranked_items, portfolio totalNav via compute_trading_portfolio_totals, and lineage-aware currency resolution)",
+    "green": [
+      "test_bff_b3_trading_pulse.py",
+      "test_portfolio_book_flat_exposure.py",
+      "test_bff_management_cockpit.py except 8 failures identical on baseline"
+    ],
+    "preexisting_failures_identical_on_dev": "8 failures in test_bff_management_cockpit.py (owner-unavailability/provenance tests) identical with the production change reverted"
+  },
+  "hosted_check": {
+    "status": "pending",
+    "note": "Requires a Root to serve this change; then read GET /bff/management/trading-pulse and cockpit ranking for 衡岳 (rt-3b65a843) read-only and record here."
+  },
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "residual_findings": [
+    "Two copies of the lineage rule now exist (personas/service.py _pm12_record_lineage_binding_ids and trading_performance.record_lineage_binding_ids). Deduplicating requires editing personas/service.py, outside this task's scoped artifacts; needs a follow-up task or artifact-contract update from Human/Ops."
+  ]
+}

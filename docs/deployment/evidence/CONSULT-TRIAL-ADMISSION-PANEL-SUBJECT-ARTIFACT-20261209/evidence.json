@@ -1,0 +1,24 @@
+{
+  "task": "CONSULT-TRIAL-ADMISSION-PANEL-SUBJECT-ARTIFACT-20261209",
+  "delivery_state": "not merged; not deployed; not accepted",
+  "change": {
+    "file": "services/consultation/workflow_executor.py",
+    "summary": "A trial_admission panel (not canary) now takes its subject from the one candidate artifact_ref in request.evidence_refs (URI refs such as ooda:// are skipped), reads that registry entry once, and requires sha256(artifact_ref|checksum) == gated_decision.candidate_digest. Zero or more than one candidate ref, or a digest mismatch, raises a named WorkflowBlocked. Canary and envelope_publication subjects are unchanged. No new caller fields."
+  },
+  "tests": {
+    "command": "pytest services/consultation --ignore=services/consultation/tests/test_meeting_outputs.py; pytest services/persona/test_pool_autonomy_cycle.py",
+    "result": "services/consultation (incl. top-level test_*.py): 598 passed, 18 skipped; services/persona/test_pool_autonomy_cycle.py: 70 passed",
+    "not_run": "services/consultation/tests/test_meeting_outputs.py: collection fails in this venv (No module named flask); unrelated to this change",
+    "new_cases": [
+      "test_trial_admission_composes_on_the_candidate_not_the_decision_id",
+      "test_trial_admission_candidate_digest_mismatch_blocks",
+      "test_trial_admission_without_exactly_one_candidate_ref_blocks[no-candidate|empty|two-candidates]"
+    ],
+    "fixtures": "ids come from trial_admission_requirement (trial-admission-<32hex>), evidence_refs [ooda://..., candidate ref] as trial_admission_consultation builds them, registry id shape reg-cand-momentum-v3; older tests that opened trial-admission panels with bare ids were moved to the real shape; services/consultation/test_workflow_executor.py::test_panel_records_rejection_detail_on_memo_sends_contract_and_issued_research_reader moved from bare id 'reg-trial' to trial_admission_panel() (real evidence_refs + candidate_digest)"
+  },
+  "residual_check": {
+    "admission_path": "PoolAutonomyCycle._act kind=admit_trial -> _consult_gate returns memo_id only when trial_admission_consultation state is 'verified' (services/persona/pool_autonomy_cycle.py:416-417) -> ports.decide_pool(action=admit, consultation_memo_id=...) (services/persona/pool_autonomy_cycle.py:~455). Nothing else admits a candidate.",
+    "operator_decision_read_back": false,
+    "finding": "queue_operator_decision (services/persona/pool_autonomy_cycle.py:1020-1041) POSTs trial-admission-op-* to /api/evolution/proposals, but nothing reads the decision back. The state=='operator' branch (services/persona/pool_autonomy_cycle.py:407-415) only queues and records a receipt; an operator approval never produces memo_id, so the candidate is never admitted through the operator path. The envelope-publication gate does read it back (_publication_operator_gate, services/persona/pool_autonomy_cycle.py:340-365, via ports.publication_operator_decision in services/persona/pool_publish_port.py:126-132). Not fixed in this task."
+  }
+}

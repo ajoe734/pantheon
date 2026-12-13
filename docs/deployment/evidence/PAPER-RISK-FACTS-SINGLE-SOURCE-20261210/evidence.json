@@ -1,0 +1,74 @@
+{
+  "task_id": "PAPER-RISK-FACTS-SINGLE-SOURCE-20261210",
+  "status": "merged_pending_hosted_acceptance",
+  "functional_evidence": {
+    "tests": "services/execution + acceptance: 2215 passed, 1 skipped (python 3.12, pytest)",
+    "new_tests": [
+      "test_expression_inputs.UsedTurnoverTests",
+      "test_expression_inputs.SingleSourceDecisionTests",
+      "test_paper_runtime.TestRiskFactsSingleSourceGate",
+      "acceptance/test_paper_risk_facts_available.py"
+    ],
+    "criteria_covered": {
+      "2": "window of trading sessions; Friday, holiday (2027-01-01), one session after a fill; fill written 2026-11-30T23:38Z belongs to 2026-11-30",
+      "3": "empty window -> zero; null/missing ledger_book -> turnover_unavailable blocks increase, close_leg and gate sell stay allowed",
+      "5": "2000 classified symbols -> recorded sector/adv maps hold only the decided symbol",
+      "6": "parity of turnover, sector, adv between decision and gate incl. restart from ledger file",
+      "7": "hosted 3.0 limit sets 2330/0050/2317: LONG gives an entry, SHORT is not stopped by turnover_unavailable or sector_exposures_unavailable"
+    }
+  },
+  "net_production_lines": {
+    "expression_inputs.py": "+69/-110",
+    "paper_runtime.py": "+10/-251",
+    "paper_signal_producer.py": "+3/-2",
+    "total": -281
+  },
+  "runtime_budget": {
+    "new_writer": false,
+    "new_job": false,
+    "new_table": false,
+    "recorded_decision_sector_map_bytes": {
+      "before_with_2001_classified": 28026,
+      "after": 40
+    }
+  },
+  "changed_assertions": [
+    {
+      "test": "test_expression_inputs.test_blueprint_limits_sector_turnover_and_liquidity_facts_surface_in_risk_budget",
+      "justification": "the guessed summary key `fills` is deleted; the same 20,000 traded notional now arrives as ledger_book.account_facts.turnover_by_session for the fill session. Expected values unchanged."
+    },
+    {
+      "test": "scripts/test_dev_acceptance_stage.py (probe id list, container services seen, expected_container, container_probes 12->13)",
+      "justification": "inventory expectations extended for the new probe acceptance/probes/paper-risk-facts-available (paper-signal-producer); no existing expectation relaxed"
+    },
+    {
+      "test": "test_paper_runtime.TestRiskFactsSingleSourceGate.test_a_fill_written_after_taiwan_midnight...",
+      "justification": "both runtimes are now bound with BindPerformanceBinding as production ledgers are; an unbound reloaded ledger is a binding error and the gate treats it as turnover_unavailable"
+    }
+  ],
+  "removed_without_replacement": [
+    "summary keys turnover, turnover_ratio, turnover_notional, traded_notional, rolling_turnover_notional, window_turnover_notional, fills, virtual_book_fills, recent_fills",
+    "signal metadata keys turnover_*, fills, liquidity, avg_daily_volume*, sector*, expression_replay_input budget fallbacks",
+    "PaperExecutionAlgorithm._ledger_fill_history, member virtual book turnover fallback, _resolve_pool_record_for_facts"
+  ],
+  "notes": [
+    "decision fill session is taken from the provider clock (next trading session whose open follows now); producer passes decision_symbols so sector/adv are recorded only for held and decided symbols; screened portfolios pass None and keep the full map",
+    "hosted acceptance (criterion 11) is done by the operator acceptance task after release"
+  ],
+  "rework": {
+    "reopened": "PR #8792",
+    "fixed": [
+      "acceptance/state_probes.json and scripts/test_dev_acceptance_stage.py list the new probe (paper-signal-producer, state probe)",
+      "expression_inputs: a ledger_book with a refusal is unavailable even when stale account_facts remain",
+      "paper_runtime._resolve_prior_turnover_notional: returns unavailable when _state_load_error, _state_binding_error or _state_error is set",
+      "probe: persona from metadata.persona_id; trader servant paper books filtered out"
+    ],
+    "new_tests": [
+      "test_a_refused_ledger_book_is_unavailable_even_when_stale_account_facts_remain",
+      "test_zero_in_window_plus_open_reservations_is_used_and_allowed_up_to_the_limit",
+      "test_a_refused_runtime_ledger_load_is_turnover_unavailable_for_the_gate",
+      "test_a_hydrated_binding_names_its_persona_from_metadata",
+      "test_main_skips_trader_servant_paper_books"
+    ]
+  }
+}

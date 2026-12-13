@@ -1,0 +1,129 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "BFF-COCKPIT-TODAY-HOLD-DECISION-20261207",
+  "title": "Cockpit today card reports a hold decision as hold",
+  "register_class": "RC6",
+  "work_package": "WP6.1 to WP6.5 Management cockpit",
+  "register_instance_pr": "#8570 (recorded by register owner session f4c32790; cockpit chain coordinator session fce0cde2)",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "delivery_state": "source_ready_for_independent_review",
+  "generated_at": "2026-12-08T00:00:00Z",
+  "vm_or_ssh_accessed": false,
+  "secrets_read": false,
+  "owned_layer": "BFF _pulse_latest_outcome action extraction in services/control-plane/bff/management_read_models/service.py",
+  "unchanged_layers": [
+    "services/control-plane/bff/trade_journeys.py (_list_row intentionally keeps side=None for hold)",
+    "cockpit today composition and snapshot caching in management_read_models/service.py (leaves round-8 cockpit budget chain surface untouched)",
+    "ajoe734/execute-plans frontend",
+    "docs/operations/problem-register.md"
+  ],
+  "runtime_budget": {
+    "new_routes": 0,
+    "new_fields": 0,
+    "new_readers": 0,
+    "added_reads_per_request": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "storage_manifest_change_required": false,
+    "summary": "Reads existing outcome.reason_detail.decision_action already present on the single latest journey projection row in _pulse_latest_outcome; zero new routes, fields, readers, reads, writers, caches, or recurring jobs."
+  },
+  "acceptance_coverage": {
+    "ac1_before_change_reproduction": {
+      "base_commit_tested": "794ae82fae6193c3d91bea133e4478ad7be88eff",
+      "journey_shape": "tj_fd6cc9ff-63e1-5da7-bacd-735ee50764dd (trade_decision timeline event with side=hold and quantity=1; trade_journeys._list_row sets side=None; outcome kind=open, reason_code=pending_settlement, reason_detail={decision_day: 2026-12-07, target_day: 2026-12-08, expires_at: 2026-12-09T08:55:00+08:00, decision_action: hold}; no outcome.source_event_id)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -vv --tb=short services/control-plane/bff/tests/test_cockpit_trading_overview.py -k hold",
+      "exit_code": 1,
+      "observed_failure": "2 failed, 7 deselected in 1.11s; both _pulse_latest_outcome and cockpit today.items[].latest_decision differed solely on {'action': None} != {'action': 'hold'}"
+    },
+    "ac2_pulse_latest_outcome_action_fallback": {
+      "file": "services/control-plane/bff/management_read_models/service.py",
+      "symbol": "_pulse_latest_outcome",
+      "line": 2320,
+      "change": "Appends `or detail.get(\"decision_action\") or None` after existing `item.get(\"side\") or item.get(\"action\") or event.get(\"side\") or event.get(\"action\") or detail.get(\"side\") or detail.get(\"action\")`.",
+      "guarantees": [
+        "Hold pending_settlement and hold expired journeys return action='hold'",
+        "Buy and sell journeys keep exact existing action; existing side/action fields take precedence over decision_action",
+        "Journeys with neither side, action, nor decision_action return action=None (JSON null)"
+      ]
+    },
+    "ac3_cockpit_today_and_trading_pulse_propagation": {
+      "cockpit_today": "GET /bff/management/cockpit data.today.items[].latest_decision carries action='hold' through existing raw_outcome mapping; all 7 other keys and values unchanged.",
+      "trading_pulse": "Both cockpit data.trading_pulse.runtime_rows[].latest_outcome and GET /bff/management/trading-pulse data.runtime_rows[].latest_outcome report action='hold' with identical 16-key schema and values."
+    },
+    "ac4_no_frontend_change_verified": {
+      "repository": "ajoe734/execute-plans",
+      "ref": "dev",
+      "commit_sha": "783ecffa3e5cee18020e37d0aa1c819d989f7dd6",
+      "file": "src/management/components/cockpit/CockpitToday.tsx",
+      "function": "decisionText (lines 88-107)",
+      "exact_hold_line_94": "if (action === \"hold\" || action === \"no_action\" || action === \"none\") return t(\"mgmt.cockpit.today.hold\");",
+      "verified_behavior": "Short-circuits before formatting qty (line 96) or lifecycle text (lines 100-101), rendering only the hold label with no share quantity or next-open lifecycle text.",
+      "i18n_labels": {
+        "zh_TW": "src/i18n/locales/zh-TW.ts:6580 -> hold: \"持有，不動作\"",
+        "en_US": "src/i18n/locales/en-US.ts:6603 -> hold: \"Hold, no action\""
+      }
+    },
+    "ac5_focused_tests": {
+      "test_file": "services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+      "added_tests": [
+        "test_pulse_latest_outcome_reports_hold_from_decision_action_and_preserves_other_actions",
+        "test_cockpit_today_and_trading_pulse_propagate_hold_action_unchanged_schema"
+      ],
+      "covered_cases": [
+        "hold pending_settlement (tj_fd6cc9ff-63e1-5da7-bacd-735ee50764dd shape)",
+        "hold expired with reason target_session_not_reconciled_by_expiry (tj_ca533f3f-b2a8-57e9-bd4f-f2c4b0aa732f shape)",
+        "buy (pending_settlement and filled)",
+        "sell (pending_settlement and filled)",
+        "existing side precedence over reason_detail.decision_action",
+        "journey without side, action, or decision_action (action=None)"
+      ],
+      "existing_assertions_weakened": 0
+    },
+    "ac6_zero_added_budget": "Verified in route test: exactly 3 page_journeys calls (1 per trading persona) on /bff/management/cockpit and on fresh /bff/management/trading-pulse; zero new routes, fields, readers, writers, or jobs.",
+    "ac7_hosted_acceptance": {
+      "status": "pending_deploy_and_coordinator_browser_check",
+      "owner": "cockpit chain coordinator (session fce0cde2)",
+      "note": "Read-only browser check on /management/cockpit after release deployment will verify every persona whose latest journey has decision_action=hold shows the hold label with no action-missing line, and record journey ids."
+    }
+  },
+  "validation": [
+    {
+      "command": "timeout 60s .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+      "exit_code": 0,
+      "summary": "9 passed, 3 warnings in 4.15s"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_trade_journey_list_event_order.py",
+      "exit_code": 0,
+      "summary": "20 passed, 3 warnings in 35.26s"
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
+      "exit_code": 0,
+      "summary": "85 passed, 3 warnings in 7.36s"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py",
+      "exit_code": 0,
+      "summary": "34 passed, 11 warnings in 16.38s"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+      "exit_code": 0,
+      "summary": "10 passed, 3 warnings in 57.05s"
+    },
+    {
+      "command": "timeout 60s .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
+      "exit_code": 0,
+      "summary": "25 passed, 3 warnings in 12.95s"
+    },
+    {
+      "command": "python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "summary": "test inventory ok"
+    }
+  ],
+  "residual_findings": []
+}
