@@ -5766,6 +5766,90 @@ def validated_worker_nested_bindings(
     return True, nested_receipt
 
 
+def _worker_parent_chain_reaches_replacement(
+    workers: Mapping[str, Any],
+    *,
+    receipt_id: str,
+    task_id: str,
+    task_generation: int,
+    queue_event_id: str,
+    replacement_run_id: str,
+    start_parent_run_id: str,
+    initial_visited: set[str] | None = None,
+) -> bool:
+    """Walk retry_queued ancestor workers from start_parent_run_id to replacement_run_id."""
+    visited = set(initial_visited or ())
+    parent_id = str(start_parent_run_id or "").strip()
+    while parent_id:
+        if parent_id in visited:
+            return False
+        visited.add(parent_id)
+        parent_worker = workers.get(parent_id)
+        if not isinstance(parent_worker, Mapping):
+            return False
+        if (
+            str(parent_worker.get("run_id") or "").strip() != parent_id
+            or str(parent_worker.get("task_id") or "").strip() != task_id
+            or _exact_positive_int(parent_worker.get("task_generation")) != task_generation
+            or str(parent_worker.get("queue_event_id") or "").strip() != queue_event_id
+            or str(parent_worker.get("recovery_receipt_id") or "").strip() != receipt_id
+            or str(parent_worker.get("status") or "").strip() != "retry_queued"
+        ):
+            return False
+        parent_nested_ok, _ = validated_worker_nested_bindings(
+            parent_worker,
+            event_id=queue_event_id,
+            task_id=task_id,
+            task_generation=task_generation,
+        )
+        if not parent_nested_ok:
+            return False
+        if parent_id == replacement_run_id:
+            return True
+        parent_id = str(parent_worker.get("parent_run_id") or "").strip()
+    return False
+
+
+def worker_retry_parent_matches_recovery_replacement(
+    runtime_state: Mapping[str, Any] | None,
+    *,
+    receipt_id: str,
+    task_id: str,
+    task_generation: int,
+    queue_event_id: str,
+    replacement_run_id: str,
+    parent_run_id: str,
+) -> bool:
+    """Verify pre-spawn retry_parent_run_id traces via retry_queued ancestors to replacement_run_id."""
+    norm_receipt = str(receipt_id or "").strip()
+    norm_task = str(task_id or "").strip()
+    norm_queue = str(queue_event_id or "").strip()
+    norm_replacement = str(replacement_run_id or "").strip()
+    norm_parent = str(parent_run_id or "").strip()
+    if (
+        not norm_receipt
+        or not norm_task
+        or not norm_queue
+        or not norm_replacement
+        or not norm_parent
+        or _exact_positive_int(task_generation) is None
+        or not isinstance(runtime_state, Mapping)
+    ):
+        return False
+    workers = runtime_state.get("workers")
+    if not isinstance(workers, Mapping):
+        return False
+    return _worker_parent_chain_reaches_replacement(
+        workers,
+        receipt_id=norm_receipt,
+        task_id=norm_task,
+        task_generation=task_generation,
+        queue_event_id=norm_queue,
+        replacement_run_id=norm_replacement,
+        start_parent_run_id=norm_parent,
+    )
+
+
 def worker_run_matches_recovery_replacement(
     runtime_state: Mapping[str, Any] | None,
     *,
@@ -5855,36 +5939,16 @@ def worker_run_matches_recovery_replacement(
     if worker_parent and worker_parent != queue_parent:
         return False
 
-    visited = {norm_candidate}
-    parent_id = queue_parent
-    while parent_id:
-        if parent_id in visited:
-            return False
-        visited.add(parent_id)
-        parent_worker = workers.get(parent_id)
-        if not isinstance(parent_worker, Mapping):
-            return False
-        if (
-            str(parent_worker.get("run_id") or "").strip() != parent_id
-            or str(parent_worker.get("task_id") or "").strip() != norm_task
-            or _exact_positive_int(parent_worker.get("task_generation")) != task_generation
-            or str(parent_worker.get("queue_event_id") or "").strip() != norm_queue
-            or str(parent_worker.get("recovery_receipt_id") or "").strip() != norm_receipt
-            or str(parent_worker.get("status") or "").strip() != "retry_queued"
-        ):
-            return False
-        parent_nested_ok, _ = validated_worker_nested_bindings(
-            parent_worker,
-            event_id=norm_queue,
-            task_id=norm_task,
-            task_generation=task_generation,
-        )
-        if not parent_nested_ok:
-            return False
-        if parent_id == norm_replacement:
-            return True
-        parent_id = str(parent_worker.get("parent_run_id") or "").strip()
-    return False
+    return _worker_parent_chain_reaches_replacement(
+        workers,
+        receipt_id=norm_receipt,
+        task_id=norm_task,
+        task_generation=task_generation,
+        queue_event_id=norm_queue,
+        replacement_run_id=norm_replacement,
+        start_parent_run_id=queue_parent,
+        initial_visited={norm_candidate},
+    )
 
 
 if __name__ == "__main__":

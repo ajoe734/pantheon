@@ -5423,3 +5423,78 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
             ),
             (False, ""),
         )
+
+    def test_worker_retry_parent_matches_recovery_replacement(self) -> None:
+        rt = self._base_runtime()
+        self.assertTrue(
+            common.worker_retry_parent_matches_recovery_replacement(
+                rt,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                parent_run_id="run-old",
+            )
+        )
+        self.assertTrue(
+            common.worker_retry_parent_matches_recovery_replacement(
+                rt,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                parent_run_id="run-retry-1",
+            )
+        )
+        negative_cases = []
+        negative_cases.append(("unknown_parent", copy.deepcopy(rt), "run-unknown"))
+        negative_cases.append(("empty_parent", copy.deepcopy(rt), ""))
+
+        rt_not_retry_queued = copy.deepcopy(rt)
+        rt_not_retry_queued["workers"]["run-retry-1"]["status"] = "failed"
+        negative_cases.append(("parent_not_retry_queued", rt_not_retry_queued, "run-retry-1"))
+
+        rt_wrong_task = copy.deepcopy(rt)
+        rt_wrong_task["workers"]["run-old"]["task_id"] = "TASK-OTHER"
+        negative_cases.append(("parent_wrong_task", rt_wrong_task, "run-retry-1"))
+
+        rt_wrong_gen = copy.deepcopy(rt)
+        rt_wrong_gen["workers"]["run-old"]["task_generation"] = 2
+        negative_cases.append(("parent_wrong_gen", rt_wrong_gen, "run-retry-1"))
+
+        rt_wrong_queue = copy.deepcopy(rt)
+        rt_wrong_queue["workers"]["run-old"]["queue_event_id"] = "evt-other"
+        negative_cases.append(("parent_wrong_queue", rt_wrong_queue, "run-retry-1"))
+
+        rt_wrong_receipt = copy.deepcopy(rt)
+        rt_wrong_receipt["workers"]["run-old"]["recovery_receipt_id"] = "rcpt-other"
+        negative_cases.append(("parent_wrong_receipt", rt_wrong_receipt, "run-retry-1"))
+
+        rt_cycle = copy.deepcopy(rt)
+        rt_cycle["workers"]["run-old"]["parent_run_id"] = "run-retry-1"
+        rt_cycle["workers"]["run-old"]["run_id"] = "run-old"
+        negative_cases.append(("cycle_to_unrelated_target", rt_cycle, "run-retry-1"))
+
+        rt_bad_nested = copy.deepcopy(rt)
+        rt_bad_nested["workers"]["run-retry-1"]["request_snapshot"] = {
+            "task_generation": 2,
+            "metadata": {"queue_event_id": "evt-1"},
+        }
+        negative_cases.append(("bad_nested_binding", rt_bad_nested, "run-retry-1"))
+
+        for label, case_rt, parent_id in negative_cases:
+            with self.subTest(case=label):
+                target = "run-missing" if label == "cycle_to_unrelated_target" else "run-old"
+                self.assertFalse(
+                    common.worker_retry_parent_matches_recovery_replacement(
+                        case_rt,
+                        receipt_id="rcpt-1",
+                        task_id="TASK-1",
+                        task_generation=1,
+                        queue_event_id="evt-1",
+                        replacement_run_id=target,
+                        parent_run_id=parent_id,
+                    )
+                )
