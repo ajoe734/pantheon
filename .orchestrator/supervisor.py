@@ -60,6 +60,8 @@ from common import (
     _validated_recovery_worker_reason,
     _worker_matches_non_recovery_retry_ancestor,
     _worker_matches_retry_ancestor,
+    _worker_parent_chain_reaches_replacement,
+    _worker_parent_chain_reaches_replacement_with_lineage,
     activity_audit_lock_file,
     agent_config_for,
     bound_commit_subject,
@@ -1745,17 +1747,45 @@ def queued_account_counts(
         counts[group_id] = counts.get(group_id, 0) + 1
     return counts
 
-def queue_event_sort_key(event: Mapping[str, Any]) -> tuple[str, int, str]:
+def queue_event_sort_key(event: Mapping[str, Any]) -> tuple[str, str]:
     if not isinstance(event, Mapping):
-        return ("", 1, "")
+        return ("", "")
     created_at = str(event.get("created_at") or event.get("queued_at") or "").strip()
+    event_id = str(event.get("event_id") or "").strip()
+    return (created_at, event_id)
+
+
+def _event_has_recovery_receipt(event: Mapping[str, Any]) -> bool:
+    if not isinstance(event, Mapping):
+        return False
     meta = event.get("metadata")
-    has_receipt = bool(
+    return bool(
         str(event.get("recovery_receipt_id") or "").strip()
         or (isinstance(meta, Mapping) and str(meta.get("recovery_receipt_id") or "").strip())
     )
-    event_id = str(event.get("event_id") or "").strip()
-    return (created_at, 0 if has_receipt else 1, event_id)
+
+
+def _queue_event_precedes(
+    candidate: Mapping[str, Any],
+    current: Mapping[str, Any],
+) -> bool:
+    """Keep inter-task queue order strictly on (created_at, event_id); narrow
+    receipt preference exclusively to competing same-second duplicate intents
+    for the same task_id."""
+    cand_key = queue_event_sort_key(candidate)
+    curr_key = queue_event_sort_key(current)
+    cand_task_id = str(candidate.get("task_id") or "").strip()
+    curr_task_id = str(current.get("task_id") or "").strip()
+    if (
+        cand_task_id
+        and cand_task_id == curr_task_id
+        and cand_key[0] == curr_key[0]
+    ):
+        cand_rank = 0 if _event_has_recovery_receipt(candidate) else 1
+        curr_rank = 0 if _event_has_recovery_receipt(current) else 1
+        if cand_rank != curr_rank:
+            return cand_rank < curr_rank
+    return cand_key < curr_key
 
 
 def active_execution_resource_counts(
@@ -3044,9 +3074,388 @@ def _materialized_todo_retry_allows_in_progress_continuation(
     return False
 
 
+def _event_matches_review_requeue_record(
+    *,
+    record: Mapping[str, Any],
+    event: Mapping[str, Any],
+    event_id: str,
+    rep_queue_id: str,
+    requeue_record: Mapping[str, Any],
+    queue_events_map: Mapping[str, Any] | None,
+) -> bool:
+    """Verify the queue intent/event binds the exact current canonical review_requeue_intent."""
+
+    requeue_intent_id = str(requeue_record.get("intent_id") or "").strip()
+    requeue_status = str(requeue_record.get("status") or "").strip()
+    if not requeue_intent_id or requeue_status not in {"pending", "materialized"}:
+        return False
+
+    if str(event.get("review_requeue_intent_id") or "").strip() != requeue_intent_id:
+        return False
+    event_meta = event.get("metadata")
+    if event_meta is not None:
+        if (
+            not isinstance(event_meta, Mapping)
+            or str(event_meta.get("review_requeue_intent_id") or "").strip()
+            != requeue_intent_id
+        ):
+            return False
+
+    record_intent = record.get("intent")
+    if isinstance(record_intent, Mapping):
+        if (
+            str(record_intent.get("review_requeue_intent_id") or "").strip()
+            != requeue_intent_id
+        ):
+            return False
+        rec_meta = record_intent.get("metadata")
+        if rec_meta is not None:
+            if (
+                not isinstance(rec_meta, Mapping)
+                or str(rec_meta.get("review_requeue_intent_id") or "").strip()
+                != requeue_intent_id
+            ):
+                return False
+
+    event_key = str(event.get("event_key") or event.get("key") or "").strip()
+    if not event_key:
+        return False
+    rec_event_key = str(record.get("event_key") or "").strip()
+    if rec_event_key and rec_event_key != event_key:
+        return False
+    if isinstance(record_intent, Mapping):
+        rec_intent_key = str(
+            record_intent.get("event_key") or record_intent.get("key") or ""
+        ).strip()
+        if rec_intent_key and rec_intent_key != event_key:
+            return False
+
+    if requeue_status == "materialized":
+        mat_qid = str(requeue_record.get("queue_event_id") or "").strip()
+        mat_key = str(requeue_record.get("event_key") or "").strip()
+        if (
+            not mat_qid
+            or mat_qid == rep_queue_id
+            or mat_qid != event_id
+            or not mat_key
+            or mat_key != event_key
+        ):
+            return False
+        return True
+
+    if f'"review_requeue_intent_id": "{requeue_intent_id}"' not in event_key:
+        return False
+    if isinstance(event_meta, Mapping):
+        embedded_task = event_meta.get("task")
+        if (
+            isinstance(embedded_task, Mapping)
+            and REVIEW_REQUEUE_INTENT_KEY in embedded_task
+            and embedded_task.get(REVIEW_REQUEUE_INTENT_KEY) != requeue_record
+        ):
+            return False
+    if isinstance(queue_events_map, Mapping):
+        for other_qid, other_row in queue_events_map.items():
+            if str(other_qid or "").strip() == event_id:
+                continue
+            if not isinstance(other_row, Mapping):
+                continue
+            other_intent = other_row.get("intent")
+            if (
+                isinstance(other_intent, Mapping)
+                and str(other_intent.get("review_requeue_intent_id") or "").strip()
+                == requeue_intent_id
+            ):
+                return False
+    return True
+
+
+def _released_recovery_run_matches_replacement(
+    *,
+    runtime_state: Mapping[str, Any] | None,
+    rep_record: Mapping[str, Any],
+    receipt_id: str,
+    task_id: str,
+    rep_gen: int,
+    rep_queue_id: str,
+    rep_run_id: str,
+    released_run: str,
+) -> bool:
+    """Verify a released recovery run is the replacement or its proven retry descendant."""
+
+    if not released_run:
+        return False
+    if released_run == rep_run_id:
+        return True
+
+    rep_retry_parent = str(rep_record.get("retry_parent_run_id") or "").strip()
+    rep_approval_parent = str(rep_record.get("approval_parent_run_id") or "").strip()
+    if rep_retry_parent and rep_approval_parent and rep_retry_parent != rep_approval_parent:
+        return False
+    rep_parent = rep_retry_parent or rep_approval_parent
+    if not rep_parent:
+        return False
+
+    lineage_ok, lineage = validated_recovery_retry_lineage(
+        rep_record,
+        receipt_id=receipt_id,
+        task_id=task_id,
+        task_generation=rep_gen,
+        queue_event_id=rep_queue_id,
+        replacement_run_id=rep_run_id,
+    )
+    if not lineage_ok:
+        return False
+
+    workers_map = (
+        runtime_state.get("workers")
+        if isinstance(runtime_state, Mapping)
+        else None
+    )
+    released_worker = (
+        workers_map.get(released_run)
+        if isinstance(workers_map, Mapping)
+        else None
+    )
+    if released_worker is None:
+        if lineage is None:
+            return False
+    else:
+        if not isinstance(released_worker, Mapping):
+            return False
+        if (
+            str(released_worker.get("status") or "").strip().lower()
+            not in {"completed", "done", "failed", "retry_queued"}
+            or str(released_worker.get("run_id") or "").strip() != released_run
+            or str(released_worker.get("task_id") or "").strip() != task_id
+            or _strict_positive_int(released_worker.get("task_generation")) != rep_gen
+            or str(released_worker.get("queue_event_id") or "").strip() != rep_queue_id
+            or str(released_worker.get("recovery_receipt_id") or "").strip()
+            != receipt_id
+            or str(released_worker.get("parent_run_id") or "").strip() != rep_parent
+        ):
+            return False
+
+    if lineage is None:
+        if not isinstance(workers_map, Mapping):
+            return False
+        return _worker_parent_chain_reaches_replacement(
+            workers_map,
+            receipt_id=receipt_id,
+            task_id=task_id,
+            task_generation=rep_gen,
+            queue_event_id=rep_queue_id,
+            replacement_run_id=rep_run_id,
+            start_parent_run_id=rep_parent,
+            initial_visited={released_run},
+        )
+
+    if (
+        lineage.get("latest_run_id") != released_run
+        or lineage.get("latest_status") != "started"
+        or lineage.get("latest_parent_run_id") != rep_parent
+        or int(lineage.get("retry_hop_count") or 0) < 1
+    ):
+        return False
+    return _worker_parent_chain_reaches_replacement_with_lineage(
+        workers_map if isinstance(workers_map, Mapping) else {},
+        receipt_id=receipt_id,
+        task_id=task_id,
+        task_generation=rep_gen,
+        queue_event_id=rep_queue_id,
+        replacement_run_id=rep_run_id,
+        start_parent_run_id=rep_parent,
+        lineage=lineage,
+        start_step=1,
+        initial_visited={released_run},
+    )
+
+
+def _materialized_recovery_allows_review_requeue_dispatch(
+    *,
+    config: Mapping[str, Any] | None,
+    canonical_status: Mapping[str, Any] | None,
+    record: Mapping[str, Any],
+    event: Mapping[str, Any],
+    event_id: str,
+    task: Mapping[str, Any],
+    canonical_receipt: Mapping[str, Any],
+    replacement: Mapping[str, Any],
+    rep_record: Mapping[str, Any] | None,
+    rep_queue_id: str,
+    rep_run_id: str,
+    runtime_state: Mapping[str, Any] | None,
+) -> bool:
+    """Admit exact current review_requeue_intent after materialized recovery release."""
+
+    if str(task.get("waiting_for") or "").strip():
+        return False
+    if task.get("review_decision_intent") not in (None, {}, []):
+        return False
+    if isinstance(canonical_status, Mapping):
+        wait = inspect_dispatch_wait(
+            dict(config) if isinstance(config, Mapping) else {},
+            canonical_status,
+            task,
+        )
+        if (
+            wait.get("human_ops_hold")
+            or wait.get("open_blockers")
+            or wait.get("waiting_for")
+        ):
+            return False
+
+    requeue_record = task_review_requeue_record(task)
+    if requeue_record is None:
+        return False
+
+    queue_obj = (
+        runtime_state.get("queue")
+        if isinstance(runtime_state, Mapping)
+        else None
+    )
+    queue_events_map = (
+        queue_obj.get("events") if isinstance(queue_obj, Mapping) else None
+    )
+    if not _event_matches_review_requeue_record(
+        record=record,
+        event=event,
+        event_id=event_id,
+        rep_queue_id=rep_queue_id,
+        requeue_record=requeue_record,
+        queue_events_map=queue_events_map,
+    ):
+        return False
+
+    norm_task_id = str(task.get("id") or "").strip()
+    rep_gen = _strict_positive_int(replacement.get("task_generation"))
+    receipt_id = str(canonical_receipt.get("receipt_id") or "").strip()
+    if not norm_task_id or rep_gen is None or not receipt_id:
+        return False
+
+    workers_map = (
+        runtime_state.get("workers")
+        if isinstance(runtime_state, Mapping)
+        else None
+    )
+    if isinstance(workers_map, Mapping):
+        for raw_wid, worker in workers_map.items():
+            if not isinstance(worker, Mapping):
+                continue
+            w_run_id = str(worker.get("run_id") or "").strip()
+            w_queue_id = str(worker.get("queue_event_id") or "").strip()
+            w_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
+            is_rep_worker = w_run_id == rep_run_id or str(raw_wid or "").strip() == rep_run_id
+            matches_rep = (
+                is_rep_worker
+                or w_queue_id == rep_queue_id
+                or bool(receipt_id and w_receipt_id == receipt_id)
+            )
+            if not matches_rep:
+                continue
+            if (
+                str(worker.get("status") or "").strip().lower()
+                not in {"completed", "done", "failed", "retry_queued"}
+            ):
+                return False
+            if is_rep_worker and (
+                w_run_id != rep_run_id
+                or str(worker.get("task_id") or "").strip() != norm_task_id
+                or _strict_positive_int(worker.get("task_generation")) != rep_gen
+                or w_queue_id != rep_queue_id
+                or w_receipt_id != receipt_id
+            ):
+                return False
+
+    if rep_record is None:
+        return True
+    if not isinstance(rep_record, Mapping):
+        return False
+    if str(rep_record.get("lost_lease_receipt_id") or "").strip():
+        return False
+    rep_record_status = str(rep_record.get("status") or "").strip().lower()
+    if rep_record_status not in {"completed", "done", "failed"}:
+        return False
+    rep_intent_ok, rep_validated_receipt = validated_queue_intent_binding(
+        rep_record,
+        event_id=rep_queue_id,
+        task_id=norm_task_id,
+        task_generation=rep_gen,
+    )
+    if not rep_intent_ok or rep_validated_receipt != receipt_id:
+        return False
+
+    rep_skip_reason = str(rep_record.get("skip_reason") or "").strip()
+    rep_run_field = str(rep_record.get("run_id") or "").strip()
+    rep_lease_owner = str(rep_record.get("lease_owner") or "").strip()
+    if rep_run_field and rep_lease_owner and rep_run_field != rep_lease_owner:
+        return False
+    released_run = rep_run_field or rep_lease_owner
+
+    if rep_record_status in {"completed", "done"} and not rep_skip_reason:
+        if released_run and not _released_recovery_run_matches_replacement(
+            runtime_state=runtime_state,
+            rep_record=rep_record,
+            receipt_id=receipt_id,
+            task_id=norm_task_id,
+            rep_gen=rep_gen,
+            rep_queue_id=rep_queue_id,
+            rep_run_id=rep_run_id,
+            released_run=released_run,
+        ):
+            return False
+        return True
+
+    if (rep_record_status == "failed" and not rep_skip_reason) or (
+        rep_record_status in {"completed", "done"}
+        and rep_skip_reason
+        in {"stale_dispatch_event", "task_generation_changed_before_launch"}
+    ):
+        if (
+            bool(str(rep_record.get("lease_released_at") or "").strip())
+            and bool(released_run)
+            and _released_recovery_run_matches_replacement(
+                runtime_state=runtime_state,
+                rep_record=rep_record,
+                receipt_id=receipt_id,
+                task_id=norm_task_id,
+                rep_gen=rep_gen,
+                rep_queue_id=rep_queue_id,
+                rep_run_id=rep_run_id,
+                released_run=released_run,
+            )
+        ):
+            return True
+        if not released_run:
+            rep_retry_parent = str(rep_record.get("retry_parent_run_id") or "").strip()
+            rep_approval_parent = str(
+                rep_record.get("approval_parent_run_id") or ""
+            ).strip()
+            if (
+                rep_retry_parent
+                and rep_approval_parent
+                and rep_retry_parent != rep_approval_parent
+            ):
+                return False
+            rep_parent = rep_retry_parent or rep_approval_parent
+            if rep_parent and worker_retry_parent_matches_recovery_replacement(
+                runtime_state,
+                receipt_id=receipt_id,
+                task_id=norm_task_id,
+                task_generation=rep_gen,
+                queue_event_id=rep_queue_id,
+                replacement_run_id=rep_run_id,
+                parent_run_id=rep_parent,
+            ):
+                return True
+        return False
+
+    return False
+
+
 def _materialized_recovery_allows_successor_dispatch(
     *,
     config: Mapping[str, Any] | None,
+    canonical_status: Mapping[str, Any] | None = None,
     record: Mapping[str, Any],
     event: Mapping[str, Any],
     event_id: str,
@@ -3099,6 +3508,8 @@ def _materialized_recovery_allows_successor_dispatch(
         return False
 
     if str(task.get("status") or "").strip().lower() not in expected_statuses:
+        return False
+    if task.get(REVIEW_REQUEUE_INTENT_KEY) is not None and task_review_requeue_record(task) is None:
         return False
 
     record_intent = record.get("intent")
@@ -3212,17 +3623,72 @@ def _materialized_recovery_allows_successor_dispatch(
         else None
     )
     role_changed = event_role != receipt_role
+    if role_changed:
+        if (
+            event_reason == REASON_OWNED_IN_PROGRESS
+            and task_review_requeue_record(task) is not None
+        ):
+            requeue_record = task_review_requeue_record(task)
+            if (
+                requeue_record is None
+                or str(task.get("waiting_for") or "").strip()
+                or task.get("review_decision_intent") not in (None, {}, [])
+                or (
+                    isinstance(canonical_status, Mapping)
+                    and (
+                        (wait := inspect_dispatch_wait(
+                            dict(config) if isinstance(config, Mapping) else {},
+                            canonical_status,
+                            task,
+                        )).get("human_ops_hold")
+                        or wait.get("open_blockers")
+                        or wait.get("waiting_for")
+                    )
+                )
+                or not _event_matches_review_requeue_record(
+                    record=record,
+                    event=event,
+                    event_id=norm_event_id,
+                    rep_queue_id=rep_queue_id,
+                    requeue_record=requeue_record,
+                    queue_events_map=queue_events_map,
+                )
+            ):
+                return False
+        if isinstance(rep_record, Mapping):
+            rep_record_status = str(rep_record.get("status") or "").strip().lower()
+            return rep_record_status in {"completed", "done", "failed"}
+        return True
+
+    if (
+        event_reason == REASON_OWNED_IN_PROGRESS
+        and task_review_requeue_record(task) is not None
+    ):
+        return _materialized_recovery_allows_review_requeue_dispatch(
+            config=config,
+            canonical_status=canonical_status,
+            record=record,
+            event=event,
+            event_id=norm_event_id,
+            task=task,
+            canonical_receipt=canonical_receipt,
+            replacement=replacement,
+            rep_record=rep_record,
+            rep_queue_id=rep_queue_id,
+            rep_run_id=rep_run_id,
+            runtime_state=runtime_state,
+        )
+
     if isinstance(rep_record, Mapping):
         rep_record_status = str(rep_record.get("status") or "").strip().lower()
-        if rep_record_status in {"completed", "done"} and (
-            role_changed or not str(rep_record.get("skip_reason") or "").strip()
+        if (
+            rep_record_status in {"completed", "done"}
+            and event_reason != REASON_OWNED_IN_PROGRESS
+            and not str(rep_record.get("skip_reason") or "").strip()
         ):
             return True
-        if role_changed and rep_record_status == "failed":
-            return True
         if (
-            not role_changed
-            and rep_record_status in {"completed", "done"}
+            rep_record_status in {"completed", "done"}
             and event_reason in {REASON_OWNED_IN_PROGRESS, REASON_OWNED_FINALIZE}
             and _materialized_todo_retry_allows_in_progress_continuation(
                 config=config,
@@ -3240,11 +3706,6 @@ def _materialized_recovery_allows_successor_dispatch(
         ):
             return True
         return False
-
-    if role_changed:
-        return True
-    if event_reason == REASON_OWNED_IN_PROGRESS and task_review_requeue_record(task) is not None:
-        return True
     previous = canonical_receipt.get("previous")
     prev_status = (
         str(previous.get("status") or "").strip().lower()
@@ -3431,6 +3892,7 @@ def _validate_queue_launch_binding(
                                 return False, ""
                         elif not _materialized_recovery_allows_successor_dispatch(
                             config=config,
+                            canonical_status=canonical_status,
                             record=record_map,
                             event=event,
                             event_id=norm_event_id,
@@ -20110,12 +20572,11 @@ def evaluate_queued_delivery_admission(
     event_id = str(event.get("event_id") or "")
     if task is None or not endpoint_id or not target_agent:
         return None
-    current_key = queue_event_sort_key(event)
     other_events = [
         candidate
         for candidate in queue_events
         if str(candidate.get("event_id") or "") != event_id
-        and queue_event_sort_key(candidate) < current_key
+        and _queue_event_precedes(candidate, event)
     ]
     queue = state.get("queue", {})
     queue_events_dict = dict(queue.get("events", {})) if isinstance(queue, dict) else {}
