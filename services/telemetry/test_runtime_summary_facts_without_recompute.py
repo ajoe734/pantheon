@@ -7,6 +7,9 @@ and asserts no value that only the recovery could supply. Event shapes follow th
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -826,6 +829,15 @@ class FillSequenceCoverage(unittest.TestCase):
         self.assertEqual((out["executed_trade_count"], out["_counted_fill_through"]), (5, 3))
 
 
+def _probe_compare_account():
+    path = Path(__file__).resolve().parents[2] / "acceptance" / "probes" / "paper-ledger-published-positions"
+    loader = importlib.machinery.SourceFileLoader("paper_ledger_published_positions_probe_r2", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.compare_account
+
+
 class OpenRowLabelsSurviveEviction(unittest.TestCase):
     def test_a_still_open_row_keeps_its_labels_through_a_proven_replacement_and_a_new_symbol(self):
         feed = Feed()
@@ -1097,6 +1109,122 @@ class OpenRowLabelsSurviveEviction(unittest.TestCase):
                     binding, lineage = "rb4", (*lineage, "rb4")
                 out = feed.snapshot(facts(8, fill_count=202, lineage=lineage, rows=after), binding=binding)
                 self.assert_first_row_keeps_its_labels(out)
+
+    @staticmethod
+    def _saved_and_published(revision, fill_count, lineage, rows):
+        total_costs = round(sum(float(r.get("costs") or 0.0) for r in rows), 6) if rows else 0.0
+        saved = {
+            "initial_cash": 1_000_000.0, "cash": 978_000.0, "fill_count": fill_count,
+            "ledger_revision": revision, "realized_pnl": 0.0, "total_costs": total_costs,
+            "instrument_positions": rows, "binding_lineage": list(lineage),
+            "turnover_by_session": {"2026-12-03": 21400.0},
+        }
+        book = ledger_book_from_state(saved)
+        return saved, {**book, "ledger_revision": revision}
+
+    @staticmethod
+    def _binding_for(binding_id):
+        return {"binding_id": binding_id, "runtime_id": "rt", "capital_pool_id": "pool",
+                "deployment_mode": "paper", "status": "active"}
+
+    def test_legacy_no_book_rows_and_first_book_keep_labels_after_201_buys_and_sale(self):
+        compare_account = _probe_compare_account()
+        def row(sym):
+            return {**ROW_2330, "instrument_id": f"eq:{sym[:4]}", "normalised_underlying": sym[:4],
+                    "symbol": sym, "quantity": 10.0}
+        syms = [f"{2000 + i}.TW" for i in range(201)]
+        first_200 = [row(s) for s in syms[:200]]
+
+        for recompute in (True, False):
+            with self.subTest(recompute=recompute):
+                feed = Feed()
+                no_op = lambda *a, **k: None  # noqa: E731
+                patch_ctx = patch.object(rs, "_fold_symbol_cost", no_op) if not recompute else patch.object(
+                    rs, "_fold_symbol_cost", rs._fold_symbol_cost)
+                with patch_ctx:
+                    for i, sym in enumerate(syms):
+                        out = feed.fill(i + 1, 10.0, 100.0, symbol=sym)
+                        if not recompute:
+                            for key in RECOMPUTE_MAP_KEYS:
+                                feed.summary.pop(key, None)
+                    for key in rs._LABEL_MAP_KEYS:
+                        self.assertLessEqual(len(feed.summary.get(key) or {}), 200)
+                        self.assertLessEqual(len((feed.summary.get(rs._LABEL_SPILL_KEY) or {}).get(key) or {}), 200)
+                    self.assertLessEqual(len(feed.summary.get("_pre_book_open_qty") or {}), 400)
+                    if recompute:
+                        r2000 = next(r for r in out["positions"] if r["symbol"] == "2000.TW")
+                        self.assertEqual((r2000["currency"], r2000["broker_id"], r2000["decision_id"],
+                                          r2000["reason_code"]), ("TWD", "paper-broker", "dec-1", "alpha_entry"))
+                    out = feed.fill(202, -10.0, 100.0, symbol="2200.TW")
+                    if not recompute:
+                        for key in RECOMPUTE_MAP_KEYS:
+                            feed.summary.pop(key, None)
+                    if recompute:
+                        r2000 = next(r for r in out["positions"] if r["symbol"] == "2000.TW")
+                        self.assertEqual((r2000["currency"], r2000["broker_id"], r2000["decision_id"],
+                                          r2000["reason_code"]), ("TWD", "paper-broker", "dec-1", "alpha_entry"))
+                        for key in ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key"):
+                            self.assertIn("2000.TW", out[key])
+
+                saved_rb, book_rb = self._saved_and_published(5, 202, ["rb"], first_200)
+                out = feed.snapshot(book_rb, binding="rb")
+                self.assert_first_row_keeps_its_labels(out)
+                self.assertNotIn("2200.TW", out["_currency_by_symbol"])
+                self.assertNotIn(rs._LABEL_SPILL_KEY, out)
+                self.assertNotIn("_pre_book_open_qty", out)
+                self.assertEqual(compare_account(saved_rb, out, self._binding_for("rb")), [])
+
+                feed.heartbeat("rb2", parent="rb")
+                saved_rb2, book_rb2 = self._saved_and_published(6, 202, ["rb", "rb2"], first_200)
+                out = feed.snapshot(book_rb2, binding="rb2")
+                self.assert_first_row_keeps_its_labels(out)
+                self.assertEqual(compare_account(saved_rb2, out, self._binding_for("rb2")), [])
+
+    def test_round_trips_before_first_book_keep_held_row_labels_without_recompute_maps(self):
+        compare_account = _probe_compare_account()
+        for recompute in (True, False):
+            for pairs in (200, 450):
+                with self.subTest(recompute=recompute, pairs=pairs):
+                    feed = Feed()
+                    no_op = lambda *a, **k: None  # noqa: E731
+                    patch_ctx = patch.object(rs, "_fold_symbol_cost", no_op) if not recompute else patch.object(
+                        rs, "_fold_symbol_cost", rs._fold_symbol_cost)
+                    with patch_ctx:
+                        def step_fill(lfc, qty, sym):
+                            feed.fill(lfc, qty, 100.0, symbol=sym)
+                            if not recompute:
+                                for key in RECOMPUTE_MAP_KEYS:
+                                    feed.summary.pop(key, None)
+
+                        step_fill(1, 10.0, "2330.TW")
+                        n = 1
+                        for i in range(pairs):
+                            sym = f"{3000 + i}.TW"
+                            step_fill(n + 1, 1.0, sym)
+                            step_fill(n + 2, -1.0, sym)
+                            n += 2
+
+                    for key in rs._LABEL_MAP_KEYS:
+                        self.assertLessEqual(len(feed.summary.get(key) or {}), 200)
+                        self.assertLessEqual(len((feed.summary.get(rs._LABEL_SPILL_KEY) or {}).get(key) or {}), 200)
+                    self.assertLessEqual(len(feed.summary.get("_pre_book_open_qty") or {}), 2)
+
+                    saved_rb, book_rb = self._saved_and_published(5, n, ["rb"], [ROW_2330])
+                    out = feed.snapshot(book_rb, binding="rb")
+                    row = out["positions"][0]
+                    self.assertEqual((row["currency"], row["broker_id"], row["decision_id"], row["reason_code"]),
+                                     ("TWD", "paper-broker", "dec-1", "alpha_entry"))
+                    self.assertNotIn(rs._LABEL_SPILL_KEY, out)
+                    self.assertNotIn("_pre_book_open_qty", out)
+                    self.assertEqual(compare_account(saved_rb, out, self._binding_for("rb")), [])
+
+                    feed.heartbeat("rb2", parent="rb")
+                    saved_rb2, book_rb2 = self._saved_and_published(6, n, ["rb", "rb2"], [ROW_2330])
+                    out = feed.snapshot(book_rb2, binding="rb2")
+                    row = out["positions"][0]
+                    self.assertEqual((row["currency"], row["broker_id"], row["decision_id"], row["reason_code"]),
+                                     ("TWD", "paper-broker", "dec-1", "alpha_entry"))
+                    self.assertEqual(compare_account(saved_rb2, out, self._binding_for("rb2")), [])
 
 
 class RecoveredLabels(unittest.TestCase):

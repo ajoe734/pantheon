@@ -104,11 +104,13 @@ _SWITCH_AWAITING_REASON = "ledger_book_awaiting_after_binding_switch"
 _SWITCH_BOUND_REASON = "ledger_book_pending_after_binding_switch"
 _LABEL_MAP_KEYS = ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key", "_instrument_by_key")
 _LABEL_SPILL_KEY = "_label_spill"  # labels over the bound while open rows are not certain
+_PRE_BOOK_OPEN_QTY_KEY = "_pre_book_open_qty"  # net open qty from counted fills before the first usable book
 # What a proven same-account replacement keeps without the history recovery.
 _ACCOUNT_CARRY_KEYS = (
     *_PAPER_ACCOUNT_SERIES_KEYS, "ledger_book", *_LABEL_MAP_KEYS,
     "executed_trade_count", "total_trades", "ledger_fill_count", "last_fill", "initial_cash",
-    "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead", "_fills_since_book", _LABEL_SPILL_KEY,
+    "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead", "_fills_since_book",
+    _LABEL_SPILL_KEY, _PRE_BOOK_OPEN_QTY_KEY,
 )
 
 
@@ -125,21 +127,57 @@ def _facts_kind(facts: Any) -> str:
     return "unsaved" if code == _BOOK_UNSAVED_CODE else "refusal"
 
 
+def _book_lists_positions(state: dict[str, Any]) -> bool:
+    stored = state.get("ledger_book")
+    return isinstance(stored, dict) and isinstance(
+        (stored.get("account_facts") or {}).get("positions"), list
+    )
+
+
+def _label_map_with_spill(current: dict[str, Any], name: str) -> dict[str, Any]:
+    live = current.get(name)
+    live = live if isinstance(live, dict) else {}
+    spill = current.get(_LABEL_SPILL_KEY)
+    staged = spill.get(name) if isinstance(spill, dict) else None
+    if isinstance(staged, dict) and staged:
+        return {**staged, **live}
+    return live
+
+
+def _update_pre_book_open_qty(current: dict[str, Any], key: str, quantity: float) -> None:
+    open_qty = dict(current.get(_PRE_BOOK_OPEN_QTY_KEY) or {})
+    updated = float(open_qty.pop(key, 0.0)) + quantity
+    if abs(updated) > 1e-9:
+        open_qty[key] = updated
+        if len(open_qty) > _LABEL_MAP_LIMIT * 2:
+            open_qty = dict(list(open_qty.items())[-(_LABEL_MAP_LIMIT * 2):])
+    if open_qty:
+        current[_PRE_BOOK_OPEN_QTY_KEY] = open_qty
+    else:
+        current.pop(_PRE_BOOK_OPEN_QTY_KEY, None)
+
+
 def _bound_label_maps(state: dict[str, Any], keep: dict[str, int]) -> None:
     """At most _LABEL_MAP_LIMIT rows per label map: the oldest rows that are not open leave first.
 
     ``keep`` ranks the open rows: the published book's outrank a key only the recompute still shows open,
-    which can be a stale phantom after a rollover. The knowledge is not final while a ledger fill is
-    missing (a buy can arrive before the sell it followed), while the stored book lists no rows (over its
-    row limit), or when a row the book still shows open has to leave: the book holds at most as many rows
-    as a map, so it predates a close (an expiry settlement closes a future without a fill). The rows that
-    leave are then staged, at most _LABEL_MAP_LIMIT per map, and ranked again on every event until none
-    of these holds.
+    which can be a stale phantom after a rollover. The knowledge is not final before a usable book lists
+    positions (no book or over its row limit), while the stored book lags counted fills, while a ledger fill
+    is missing (a buy can arrive before the sell it followed), or when a row the book still shows open has
+    to leave: the book holds at most as many rows as a map, so it predates a close (an expiry settlement
+    closes a future without a fill). The rows that leave are then staged, at most _LABEL_MAP_LIMIT per
+    map, and ranked again on every event until none of these holds.
     """
     spill = state.pop(_LABEL_SPILL_KEY, None) or {}
-    stored = state.get("ledger_book")
-    rows_unlisted = isinstance(stored, dict) and not isinstance(
-        (stored.get("account_facts") or {}).get("positions"), list)
+    lists_positions = _book_lists_positions(state)
+    if lists_positions:
+        state.pop(_PRE_BOOK_OPEN_QTY_KEY, None)
+    rows_unlisted = not lists_positions
+    facts = ((state.get("ledger_book") or {}).get("account_facts") or {}) if lists_positions else {}
+    book_behind = (
+        lists_positions
+        and int(state.get("_counted_fill_through") or 0) > int(facts.get("fill_count") or 0)
+    )
     staged: dict[str, Any] = {}
     for name in _LABEL_MAP_KEYS:
         live = state.get(name)
@@ -149,7 +187,7 @@ def _bound_label_maps(state: dict[str, Any], keep: dict[str, int]) -> None:
         victims = sorted(rows, key=lambda k: keep.get(k, 0))  # stable: oldest first per rank
         out = {k: rows.pop(k) for k in victims[: max(len(rows) - _LABEL_MAP_LIMIT, 0)]}
         state[name] = rows
-        if out and (rows_unlisted or _fill_bits(state) or any(keep.get(k) == 2 for k in out)):
+        if out and (rows_unlisted or book_behind or _fill_bits(state) or any(keep.get(k) == 2 for k in out)):
             staged[name] = dict(list(out.items())[-_LABEL_MAP_LIMIT:])
     if staged:
         state[_LABEL_SPILL_KEY] = staged
@@ -159,13 +197,19 @@ def _open_label_keys(current: dict[str, Any]) -> dict[str, int]:
     """Keys of the rows that are open now, ranked: 2 open on the published book, 1 only on the recompute.
 
     A snapshot can coalesce several fills, so the book's quantities are first moved by the fills newer
-    than it (``_fills_since_book``): a row sold since is closed, a row bought since is open.
+    than it (``_fills_since_book``): a row sold since is closed, a row bought since is open. Before a
+    book lists open rows, counted pre-book open quantities (``_pre_book_open_qty``) also rank 2.
     """
     keys = {k: 1 for k, qty in (current.get("_positions_by_symbol") or {}).items() if qty}
     stored = current.get("ledger_book")
     facts = (stored or {}).get("account_facts") or {} if isinstance(stored, dict) else {}
     rows = facts.get("positions")
     if not isinstance(rows, list):
+        pre = current.get(_PRE_BOOK_OPEN_QTY_KEY)
+        if isinstance(pre, dict):
+            for key, quantity in pre.items():
+                if abs(float(quantity)) > 1e-9:
+                    keys[key] = 2
         return keys
     open_qty = _book_row_quantities(rows)
     for count, key, quantity in current.get("_fills_since_book") or []:
@@ -212,6 +256,19 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any]) -> dict[s
     spills = [side.get(_LABEL_SPILL_KEY) or {} for side in (older, newer)]
     if any(spills):
         merged[_LABEL_SPILL_KEY] = {k: {**spills[0].get(k, {}), **spills[1].get(k, {})} for k in _LABEL_MAP_KEYS}
+    if isinstance(older.get(_PRE_BOOK_OPEN_QTY_KEY), dict) or isinstance(newer.get(_PRE_BOOK_OPEN_QTY_KEY), dict):
+        pre: dict[str, float] = {}
+        for side in (older, newer):
+            for key, qty in (side.get(_PRE_BOOK_OPEN_QTY_KEY) or {}).items():
+                updated = float(pre.pop(key, 0.0)) + float(qty)
+                if abs(updated) > 1e-9:
+                    pre[key] = updated
+        if pre:
+            if len(pre) > _LABEL_MAP_LIMIT * 2:
+                pre = dict(list(pre.items())[-(_LABEL_MAP_LIMIT * 2):])
+            merged[_PRE_BOOK_OPEN_QTY_KEY] = pre
+        else:
+            merged.pop(_PRE_BOOK_OPEN_QTY_KEY, None)
     since = [*(older.get("_fills_since_book") or [])]
     since.extend(row for row in (newer.get("_fills_since_book") or []) if row not in since)
     if since:
@@ -1221,8 +1278,7 @@ def _book_view(current: dict[str, Any]) -> Optional[dict[str, Any]]:
     if not isinstance(rows, list):
         return {"unavailable": str(facts.get("unavailable_reason") or "paper_ledger_positions_unavailable"),
                 "lineage": facts.get("binding_lineage")}
-    instrument_by_key = current.get("_instrument_by_key")
-    instrument_by_key = instrument_by_key if isinstance(instrument_by_key, dict) else {}
+    instrument_by_key = _label_map_with_spill(current, "_instrument_by_key")
     positions: dict[str, Any] = {}
     cost_by_key: dict[str, Any] = {}
     descriptors: dict[str, Any] = {}
@@ -1368,26 +1424,10 @@ def _rebuild_positions(
         if cost_available and isinstance(current.get("_cost_by_symbol"), dict)
         else {}
     )
-    currency_by_symbol = (
-        current.get("_currency_by_symbol")
-        if isinstance(current.get("_currency_by_symbol"), dict)
-        else {}
-    )
-    broker_by_symbol = (
-        current.get("_broker_by_symbol")
-        if isinstance(current.get("_broker_by_symbol"), dict)
-        else {}
-    )
-    instrument_by_key = (
-        current.get("_instrument_by_key")
-        if isinstance(current.get("_instrument_by_key"), dict)
-        else {}
-    )
-    decision_by_key = (
-        current.get("_decision_by_key")
-        if isinstance(current.get("_decision_by_key"), dict)
-        else {}
-    )
+    currency_by_symbol = _label_map_with_spill(current, "_currency_by_symbol")
+    broker_by_symbol = _label_map_with_spill(current, "_broker_by_symbol")
+    instrument_by_key = _label_map_with_spill(current, "_instrument_by_key")
+    decision_by_key = _label_map_with_spill(current, "_decision_by_key")
     if book is not None:
         positions, cost_by_symbol, instrument_by_key = book["positions"], book["costs"], book["descriptors"]
     binding_id = str(current.get("binding_id") or "")
@@ -2919,15 +2959,20 @@ class RuntimeSummaryProjectionStore:
                             }
                         if usable_symbol:
                             book = current.get("ledger_book")
-                            if usable_lfc and usable_qty and (
-                                isinstance(book, dict) or isinstance(current.get(_BINDING_SWITCH_KEY), dict)
-                            ):
-                                # Which rows are open now, for the label bound.
-                                seen = int(((book or {}).get("account_facts") or {}).get("fill_count") or 0)
-                                since = [f for f in current.get("_fills_since_book") or [] if f[0] > seen]
-                                if raw_lfc > seen:
-                                    since.append([raw_lfc, pos_key, float(fill_qty)])
-                                current["_fills_since_book"] = since[-_COUNTED_FILL_IDS_LIMIT:]
+                            if usable_lfc and usable_qty:
+                                if (
+                                    not _book_lists_positions(current)
+                                    and not isinstance(current.get(_BINDING_SWITCH_KEY), dict)
+                                    and (not isinstance(book, dict) or _PRE_BOOK_OPEN_QTY_KEY in current)
+                                ):
+                                    _update_pre_book_open_qty(current, pos_key, float(fill_qty))
+                                if isinstance(book, dict) or isinstance(current.get(_BINDING_SWITCH_KEY), dict):
+                                    # Which rows are open now, for the label bound.
+                                    seen = int(((book or {}).get("account_facts") or {}).get("fill_count") or 0)
+                                    since = [f for f in current.get("_fills_since_book") or [] if f[0] > seen]
+                                    if raw_lfc > seen:
+                                        since.append([raw_lfc, pos_key, float(fill_qty)])
+                                    current["_fills_since_book"] = since[-_COUNTED_FILL_IDS_LIMIT:]
                             raw_currency = metadata.get("currency")
                             if isinstance(raw_currency, str) and raw_currency.strip():
                                 current["_currency_by_symbol"] = _newest_put(
