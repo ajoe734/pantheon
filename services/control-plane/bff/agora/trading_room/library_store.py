@@ -39,6 +39,108 @@ _PREVIEW_STATUS = {"preview": "preview", "applied": "accepted", "consumed": "acc
 _PROPOSAL_STATUS_VALUES = frozenset({"generating", "preview", "accepted", "cancelled", "superseded"})
 _AVAILABILITY_STATUS_VALUES = frozenset({"full", "partial", "missing"})
 _PERSONALIZATION_STATUS_VALUES = frozenset({"applied", "not_applied"})
+_SHARED_VIEWS_KEY = "_viewsRef"
+
+
+def json_exact_equal(a: Any, b: Any) -> bool:
+    """Strict-type recursive JSON equality (never conflates 1/True, 0/False, or 1/1.0)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(json_exact_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        return all(json_exact_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return a == b and str(a) == str(b)
+    return a == b
+
+
+def json_obj_diff(target: Dict[str, Any], base: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute a lossless dict diff such that ``json_obj_patch(base, diff) == target``."""
+    removed = sorted(k for k in base if k not in target)
+    set_map: Dict[str, Any] = {}
+    sub: Dict[str, Any] = {}
+    for k, v in target.items():
+        if k in base:
+            if json_exact_equal(v, base[k]):
+                continue
+            if isinstance(v, dict) and isinstance(base[k], dict):
+                sub[k] = json_obj_diff(v, base[k])
+            else:
+                set_map[k] = copy.deepcopy(v)
+        else:
+            set_map[k] = copy.deepcopy(v)
+    diff: Dict[str, Any] = {}
+    if set_map:
+        diff["set"] = set_map
+    if sub:
+        diff["sub"] = sub
+    if removed:
+        diff["removed"] = removed
+    return diff
+
+
+def json_obj_patch(base: Dict[str, Any], diff: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Apply a diff produced by :func:`json_obj_diff`; return ``None`` if malformed."""
+    if not isinstance(base, dict) or not isinstance(diff, dict):
+        return None
+    if not set(diff.keys()).issubset({"set", "sub", "removed"}):
+        return None
+    out = copy.deepcopy(base)
+    if "removed" in diff:
+        removed = diff["removed"]
+        if not isinstance(removed, list) or any(not isinstance(k, str) for k in removed):
+            return None
+        for k in removed:
+            out.pop(k, None)
+    if "sub" in diff:
+        sub = diff["sub"]
+        if not isinstance(sub, dict):
+            return None
+        for k, child_diff in sub.items():
+            if not isinstance(k, str) or not isinstance(out.get(k), dict):
+                return None
+            patched = json_obj_patch(out[k], child_diff)
+            if patched is None:
+                return None
+            out[k] = patched
+    if "set" in diff:
+        set_map = diff["set"]
+        if not isinstance(set_map, dict):
+            return None
+        for k, v in set_map.items():
+            if not isinstance(k, str):
+                return None
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def compact_version_snapshot(version: Dict[str, Any], workspace: Dict[str, Any]) -> Dict[str, Any]:
+    """Deduplicate identical ``views`` against ``workspaceSnapshot`` while freezing all other fields."""
+    snap = copy.deepcopy(version)
+    ws_views = workspace.get("views")
+    if isinstance(ws_views, list) and json_exact_equal(snap.get("views"), ws_views):
+        snap.pop("views", None)
+        snap[_SHARED_VIEWS_KEY] = "workspace"
+    return snap
+
+
+def hydrate_version_snapshot(raw: Dict[str, Any], workspace: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Reconstruct an exact version snapshot from a compacted snapshot and ``workspaceSnapshot``."""
+    if not isinstance(raw, dict):
+        return None
+    snap = copy.deepcopy(raw)
+    ref = snap.pop(_SHARED_VIEWS_KEY, None)
+    if ref is not None:
+        ws_views = workspace.get("views")
+        if ref != "workspace" or not isinstance(ws_views, list):
+            return None
+        snap["views"] = copy.deepcopy(ws_views)
+    return snap
 
 
 def _parse(ts: str) -> datetime:
@@ -1020,7 +1122,7 @@ class LibraryStoreMixin:
                 "dashboardVersion": workspace.get("dashboardVersion"),
                 "etag": etag,
                 "workspaceSnapshot": copy.deepcopy(workspace),
-                "versionSnapshot": copy.deepcopy(version),
+                "versionSnapshot": compact_version_snapshot(version, workspace),
                 **(receipt_extra or {}),
             }
             if idempotency is not None:

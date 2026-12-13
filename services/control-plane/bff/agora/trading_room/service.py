@@ -28,9 +28,17 @@ from .library_models import (
     IdempotencyPayloadMismatchError,
     LibraryError,
     WorkspaceCasConflictError,
+    json_bytes,
     request_sha256,
 )
-from .library_store import _norm
+from .library_store import (
+    _norm,
+    compact_version_snapshot,
+    hydrate_version_snapshot,
+    json_exact_equal,
+    json_obj_diff,
+    json_obj_patch,
+)
 
 from .routes.common import (
     EvidenceRef,
@@ -467,6 +475,144 @@ def _assert_immutable_replay_body(self: Any, body: Dict[str, Any]) -> None:
         )
 
 
+_PROPOSED_SPEC_REF_KEY = "_proposedSpecRef"
+_BEFORE_SPEC_REF_KEY = "_beforeSpecRef"
+_BEFORE_SPEC_DIFF_KEY = "_beforeSpecDiffFromProposed"
+
+
+def _compact_widget_proposal_snapshot(
+    proposal: Dict[str, Any],
+    workspace: Dict[str, Any],
+    *,
+    applied_action: str,
+    copied_widget_id: Optional[str],
+) -> Dict[str, Any]:
+    """Deduplicate widget proposal snapshots against ``workspaceSnapshot`` and ``proposedSpec``."""
+    snap = copy.deepcopy(proposal)
+    widget_id = str(snap.get("widgetId") or "")
+    proposed_spec = snap.get("proposedSpec")
+    before_spec = snap.get("beforeSpec")
+
+    target_wid = copied_widget_id if applied_action == "keep_original_add_modified_copy" else widget_id
+    if isinstance(proposed_spec, dict) and widget_id and target_wid:
+        _v, ws_widget = _find_widget(workspace, target_wid)
+        if isinstance(ws_widget, dict):
+            candidate = copy.deepcopy(ws_widget)
+            if target_wid != widget_id:
+                candidate["id"] = widget_id
+            if json_exact_equal(candidate, proposed_spec):
+                snap.pop("proposedSpec", None)
+                ref: Dict[str, Any] = {"widgetId": target_wid}
+                if target_wid != widget_id:
+                    ref["restoreId"] = widget_id
+                snap[_PROPOSED_SPEC_REF_KEY] = ref
+
+    if isinstance(before_spec, dict):
+        deduped = False
+        if applied_action == "keep_original_add_modified_copy" and widget_id:
+            _v, orig_widget = _find_widget(workspace, widget_id)
+            if isinstance(orig_widget, dict) and json_exact_equal(orig_widget, before_spec):
+                snap.pop("beforeSpec", None)
+                snap[_BEFORE_SPEC_REF_KEY] = {"widgetId": widget_id}
+                deduped = True
+        if not deduped and isinstance(proposed_spec, dict):
+            diff = json_obj_diff(before_spec, proposed_spec)
+            if json_bytes(diff) < json_bytes(before_spec):
+                snap.pop("beforeSpec", None)
+                snap[_BEFORE_SPEC_DIFF_KEY] = diff
+    return snap
+
+
+def _resolve_widget_ref(ref: Any, workspace: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not isinstance(ref, dict):
+        return None
+    wid = ref.get("widgetId")
+    if not isinstance(wid, str) or not wid:
+        return None
+    if "restoreId" in ref and (not isinstance(ref["restoreId"], str) or not ref["restoreId"]):
+        return None
+    _v, widget = _find_widget(workspace, wid)
+    if not isinstance(widget, dict):
+        return None
+    rec = copy.deepcopy(widget)
+    if "restoreId" in ref:
+        rec["id"] = ref["restoreId"]
+    return rec
+
+
+def _hydrate_widget_proposal_snapshot(
+    raw: Dict[str, Any], workspace: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Reconstruct exact widget proposal snapshot from compacted references/diffs."""
+    if not isinstance(raw, dict):
+        return None
+    snap = copy.deepcopy(raw)
+    if _PROPOSED_SPEC_REF_KEY in snap:
+        resolved = _resolve_widget_ref(snap.pop(_PROPOSED_SPEC_REF_KEY), workspace)
+        if resolved is None:
+            return None
+        snap["proposedSpec"] = resolved
+
+    has_before_ref = _BEFORE_SPEC_REF_KEY in snap
+    has_before_diff = _BEFORE_SPEC_DIFF_KEY in snap
+    if has_before_ref and has_before_diff:
+        return None
+    if has_before_ref:
+        resolved_before = _resolve_widget_ref(snap.pop(_BEFORE_SPEC_REF_KEY), workspace)
+        if resolved_before is None:
+            return None
+        snap["beforeSpec"] = resolved_before
+    elif has_before_diff:
+        diff = snap.pop(_BEFORE_SPEC_DIFF_KEY)
+        if not isinstance(snap.get("proposedSpec"), dict):
+            return None
+        patched = json_obj_patch(snap["proposedSpec"], diff)
+        if patched is None:
+            return None
+        snap["beforeSpec"] = patched
+    return snap
+
+
+def _recover_legacy_rollback_target(
+    target: Optional[Dict[str, Any]],
+    *,
+    target_id: str,
+    version: Dict[str, Any],
+    workspace: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Recover provably original rollbackOfVersion fields for legacy receipts or fail closed."""
+    if not isinstance(target, dict):
+        return None
+    if target.get("status") != "superseded":
+        return None
+    clog = target.get("changeLog")
+    if not isinstance(clog, dict) or clog.get("rollbackAvailable") is not True:
+        return None
+    ver_num = version.get("dashboardVersion")
+    tgt_num = target.get("dashboardVersion")
+    if type(ver_num) is not int or type(tgt_num) is not int or tgt_num >= ver_num:
+        return None
+    prev_id = str(version.get("previousVersionId") or "").strip()
+    if not prev_id:
+        return None
+    ver_rb_id = (version.get("changeLog") or {}).get("rollbackOfVersionId")
+    if ver_rb_id is not None and str(ver_rb_id) != target_id:
+        return None
+    norm_target_views = _normalize_views_legacy_data_availability(
+        copy.deepcopy(target.get("views") or [])
+    )
+    if not json_exact_equal(norm_target_views, workspace.get("views") or []):
+        return None
+    recovered = copy.deepcopy(target)
+    if target_id == prev_id and tgt_num == ver_num - 1:
+        recovered["status"] = "active"
+        return recovered
+    if target_id != prev_id and tgt_num < ver_num - 1:
+        recovered["status"] = "superseded"
+        return recovered
+    return None
+
+
 def _enc_plain(_self: Any, result: Dict[str, Any], _args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return copy.deepcopy(result), {}
 
@@ -894,38 +1040,49 @@ class TradingRoomService:
         if not isinstance(body.get("workspaceSnapshot"), dict):
             self._raise_replay_snapshot_missing()
         workspace = copy.deepcopy(body["workspaceSnapshot"])
-        version = copy.deepcopy(body.get("versionSnapshot")) if isinstance(body.get("versionSnapshot"), dict) else None
-        if version is None:
-            # Retained legacy reader for pre-snapshot receipts only when the immutable version record is present.
+        if isinstance(body.get("versionSnapshot"), dict):
+            version = hydrate_version_snapshot(body["versionSnapshot"], workspace)
+        else:
+            version = None
+            # Retained legacy reader for pre-snapshot receipts only when the immutable version record is provable.
             version_id = str(body.get("versionId") or "").strip()
             if version_id:
-                version = self.store.get_workspace_version_record(
+                cand_ver = self.store.get_workspace_version_record(
                     workspace_id, version_id,
                     tenant_id=scope["tenant_id"], user_id=scope["user_id"],
                 )
+                if (
+                    isinstance(cand_ver, dict)
+                    and cand_ver.get("status") in {"active", "superseded"}
+                    and cand_ver.get("dashboardVersion") == workspace.get("dashboardVersion")
+                    and json_exact_equal(cand_ver.get("views") or [], workspace.get("views") or [])
+                ):
+                    cand_ver["status"] = "active"
+                    version = cand_ver
         if not isinstance(version, dict):
             self._raise_replay_snapshot_missing()
         if shape == "pair":
             out: Any = (workspace, version)
         elif shape == "rollback":
-            target = (
-                copy.deepcopy(body["rollbackOfVersionSnapshot"])
-                if isinstance(body.get("rollbackOfVersionSnapshot"), dict)
-                else None
-            )
-            if target is None:
+            if isinstance(body.get("rollbackOfVersionSnapshot"), dict):
+                target = hydrate_version_snapshot(body["rollbackOfVersionSnapshot"], workspace)
+            else:
+                target = None
                 target_id = str(body.get("rollbackOfVersionId") or "").strip()
                 if target_id:
-                    target = self.store.get_workspace_version_record(
+                    cand_target = self.store.get_workspace_version_record(
                         workspace_id, target_id,
                         tenant_id=scope["tenant_id"], user_id=scope["user_id"],
+                    )
+                    target = _recover_legacy_rollback_target(
+                        cand_target, target_id=target_id, version=version, workspace=workspace
                     )
             if not isinstance(target, dict):
                 self._raise_replay_snapshot_missing()
             out = (workspace, version, target)
         elif shape == "widget_revision":
             if isinstance(body.get("proposalSnapshot"), dict):
-                proposal = copy.deepcopy(body["proposalSnapshot"])
+                proposal = _hydrate_widget_proposal_snapshot(body["proposalSnapshot"], workspace)
             else:
                 proposal = None
                 pid = str(body.get("proposalId") or "").strip()
@@ -934,7 +1091,13 @@ class TradingRoomService:
                     if record is not None:
                         if not _record_visible_to_scope(record, scope):
                             self.raise_workspace_forbidden("widget_revision_proposal", pid)
-                        proposal = copy.deepcopy(record.get("proposal"))
+                        cand_prop = copy.deepcopy(record.get("proposal"))
+                        if (
+                            isinstance(cand_prop, dict)
+                            and cand_prop.get("status") == "accepted"
+                            and str(cand_prop.get("workspaceId") or "") == workspace_id
+                        ):
+                            proposal = cand_prop
             if not isinstance(proposal, dict):
                 self._raise_replay_snapshot_missing()
             out = (
@@ -3498,7 +3661,12 @@ class TradingRoomService:
             },
             receipt_extra={
                 "proposalId": proposal_id,
-                "proposalSnapshot": copy.deepcopy(accepted_proposal),
+                "proposalSnapshot": _compact_widget_proposal_snapshot(
+                    accepted_proposal,
+                    updated,
+                    applied_action=applied_action,
+                    copied_widget_id=copied_widget_id,
+                ),
                 "appliedAction": applied_action,
                 "copiedWidgetId": copied_widget_id,
             },
@@ -4343,7 +4511,7 @@ class TradingRoomService:
             rollback_of_version_id=version_id,
             receipt_extra={
                 "rollbackOfVersionId": version_id,
-                "rollbackOfVersionSnapshot": copy.deepcopy(target),
+                "rollbackOfVersionSnapshot": compact_version_snapshot(target, updated),
             },
         )
         return updated, version, target

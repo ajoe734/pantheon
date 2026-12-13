@@ -1924,3 +1924,407 @@ def test_pg16_sse_revision_proposed_deferred_until_commit(monkeypatch):
     assert r_rep.json() == r_ok.json()
     assert _new_events(seen_rep) == []
 
+
+def test_pg16_large_widget_rollback_and_widget_revision_accept_dedup_replay_and_genuine_oversize():
+    """Real PG16: 60 KiB widget rollback & widget revision accept stay <= 256 KiB via dedup; genuine oversize -> 413."""
+    from .library_models import json_bytes
+    from .library_test_support import sample_widget
+
+    assert B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES == 262_144
+    schema = _schema()
+    clock = Clock("2026-06-22T10:00:00Z")
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    client = make_app(store, clock)
+
+    def _quota():
+        s = store.library_quota_snapshot("t1", "u1", clock.iso)
+        return {k: s[k] for k in ("dailyMutations", "dailyPayloadWrites", "retainedPayloadBytes")}
+
+    # 1) Large (~61 KiB) widget installed into ws1 -> PATCH layout v3 -> rollback to v2 with Idempotency-Key
+    ws1 = make_workspace(client, strategy="strat-big-rb")
+    wid1 = ws1["workspace"]["id"]
+    big_widget = sample_widget(ws1["workspace"])
+    big_widget["purpose"] = "q" * 60_000
+    assert json_bytes(big_widget) > 60_000
+    asset1, e_asset1 = create_widget(client, ws1, title="big-60k-widget", payload=big_widget)
+    r_rel1 = publish(client, asset1, e_asset1, "tenant_published", releaseVersion="1.0.0")
+    assert r_rel1.status_code == 201, r_rel1.text
+    rel1 = r_rel1.json()["data"]["release"]
+
+    pv1 = install(client, rel1["releaseId"], ws1).json()["data"]
+    ins1 = apply(client, pv1["previewId"], ws1["etag"], key=idem())
+    assert ins1.status_code == 200, ins1.text
+    v2_ws = ins1.json()["data"]["workspace"]
+    v2_etag = ins1.headers["etag"]
+
+    v3 = client.patch(f"{WS_URL}/{wid1}/layout",
+                      headers=h(**{"Idempotency-Key": idem(), "If-Match": v2_etag}),
+                      json=_layout_body(v2_ws, x=1))
+    assert v3.status_code == 200 and v3.json()["data"]["dashboardVersion"] == 3
+    v3_etag = v3.headers["etag"]
+
+    q_pre_rb = _quota()
+    k_rb = idem()
+    rb_url = f"{WS_URL}/{wid1}/versions/trdv_{wid1}_v2/rollback"
+    rb1 = client.post(rb_url, headers=h(**{"Idempotency-Key": k_rb, "If-Match": v3_etag}), json={"reason": "undo"})
+    assert rb1.status_code == 200, rb1.text
+    assert "Idempotency-Replayed" not in rb1.headers
+    rb1_data = rb1.json()["data"]
+    assert rb1_data["rollbackOfVersion"]["id"] == f"trdv_{wid1}_v2"
+    assert rb1_data["workspace"]["views"] == rb1_data["version"]["views"] == rb1_data["rollbackOfVersion"]["views"]
+    rb_row = _q(
+        schema,
+        "SELECT r.response_mode, p.payload_bytes FROM {s}.trading_room_idempotency r "
+        "JOIN {s}.trading_room_idempotency_payloads p ON p.payload_sha256=r.replay_payload_sha256 "
+        "WHERE r.idempotency_key=%s",
+        (k_rb,),
+    )[0]
+    assert rb_row[0] == "immutable_refs" and rb_row[1] < 150_000 <= B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES
+    q_post_rb = _quota()
+    assert q_post_rb["dailyMutations"] == q_pre_rb["dailyMutations"] + 1
+    assert q_post_rb["dailyPayloadWrites"] == q_pre_rb["dailyPayloadWrites"] + 1
+
+    # Advance clock +5h, restart store on same PG schema, replay rollback -> exact match & 0 extra quota charge
+    clock.iso = "2026-06-22T15:00:00Z"
+    restarted_rb = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock)
+    rb_rep = restarted_rb.post(rb_url, headers=h(**{"Idempotency-Key": k_rb, "If-Match": v3_etag}), json={"reason": "undo"})
+    assert rb_rep.status_code == 200 and rb_rep.headers.get("Idempotency-Replayed") == "true"
+    assert rb_rep.headers["etag"] == rb1.headers["etag"]
+    assert rb_rep.json()["data"] == rb1_data
+    assert rb_rep.json()["meta"]["snapshot_at"] == rb1.json()["meta"]["snapshot_at"]
+    assert rb_rep.json()["meta"]["rollback_of_version_etag"] == rb1.json()["meta"]["rollback_of_version_etag"]
+    assert _quota() == q_post_rb
+
+    # 2) Separate workspace with same 61 KiB widget: title-only widget revision accept (apply & keep-copy)
+    ws2 = make_workspace(client, strategy="strat-big-wrp")
+    wid2 = ws2["workspace"]["id"]
+    pv2 = install(client, rel1["releaseId"], ws2).json()["data"]
+    ins2 = apply(client, pv2["previewId"], ws2["etag"], key=idem())
+    assert ins2.status_code == 200, ins2.text
+    ws2_v2 = ins2.json()["data"]["workspace"]
+    ws2_v2_etag = ins2.headers["etag"]
+    installed_wid_id = ins2.json()["data"]["installation"]["installedWidgetIds"][0]
+    installed_widget = next(w for v in ws2_v2["views"] for w in v["widgets"] if w["id"] == installed_wid_id)
+
+    wrp1 = client.post(
+        f"{WS_URL}/{wid2}/widgets/{installed_wid_id}/revision-proposals",
+        headers=h(**K()),
+        json={
+            "instruction": "rename big widget",
+            "proposedSpec": {**installed_widget, "title": "big-60k-title-v2"},
+            "rationale": "title clarity",
+            "warnings": [],
+            "dataAvailability": "full",
+        },
+    )
+    assert wrp1.status_code == 201, wrp1.text
+    wrp1_id = wrp1.json()["data"]["id"]
+
+    q_pre_acc = _quota()
+    k_acc1 = idem()
+    acc1_url = f"/bff/agora/trading-room/widget-revision-proposals/{wrp1_id}/accept"
+    acc1 = client.post(
+        acc1_url,
+        headers=h(**{"Idempotency-Key": k_acc1, "If-Match": ws2_v2_etag}),
+        json={"acceptanceAction": "apply"},
+    )
+    assert acc1.status_code == 200, acc1.text
+    assert "Idempotency-Replayed" not in acc1.headers
+    acc1_data = acc1.json()["data"]
+    assert acc1_data["proposal"]["status"] == "accepted"
+    assert acc1_data["proposal"]["beforeSpec"]["title"] == installed_widget["title"]
+    assert acc1_data["proposal"]["proposedSpec"]["title"] == "big-60k-title-v2"
+    assert acc1_data["proposal"]["beforeSpec"]["purpose"] == "q" * 60_000
+    assert acc1_data["proposal"]["proposedSpec"]["purpose"] == "q" * 60_000
+    acc1_row = _q(
+        schema,
+        "SELECT r.response_mode, p.payload_bytes FROM {s}.trading_room_idempotency r "
+        "JOIN {s}.trading_room_idempotency_payloads p ON p.payload_sha256=r.replay_payload_sha256 "
+        "WHERE r.idempotency_key=%s",
+        (k_acc1,),
+    )[0]
+    assert acc1_row[0] == "immutable_refs" and acc1_row[1] < 150_000 <= B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES
+    q_post_acc = _quota()
+    assert q_post_acc["dailyMutations"] == q_pre_acc["dailyMutations"] + 1
+    assert q_post_acc["dailyPayloadWrites"] == q_pre_acc["dailyPayloadWrites"] + 1
+
+    # Advance clock +5h, restart store on same PG schema, replay apply -> exact reconstruction & 0 extra quota
+    clock.iso = "2026-06-22T20:00:00Z"
+    restarted_acc = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock)
+    acc1_rep = restarted_acc.post(
+        acc1_url,
+        headers=h(**{"Idempotency-Key": k_acc1, "If-Match": ws2_v2_etag}),
+        json={"acceptanceAction": "apply"},
+    )
+    assert acc1_rep.status_code == 200 and acc1_rep.headers.get("Idempotency-Replayed") == "true"
+    assert acc1_rep.headers["etag"] == acc1.headers["etag"]
+    assert acc1_rep.json()["data"] == acc1_data
+    assert acc1_rep.json()["meta"]["snapshot_at"] == acc1.json()["meta"]["snapshot_at"]
+    assert acc1_rep.json()["meta"]["revision_proposal_etag"] == acc1.json()["meta"]["revision_proposal_etag"]
+    assert _quota() == q_post_acc
+
+    # Also verify keep_original_add_modified_copy dedup & replay on the same 61 KiB widget
+    ws2_v3_etag = acc1.headers["etag"]
+    cur_widget = next(w for v in acc1_data["workspace"]["views"] for w in v["widgets"] if w["id"] == installed_wid_id)
+    wrp2 = client.post(
+        f"{WS_URL}/{wid2}/widgets/{installed_wid_id}/revision-proposals",
+        headers=h(**K()),
+        json={
+            "instruction": "copy with new title",
+            "proposedSpec": {**cur_widget, "title": "big-60k-copy-v3"},
+            "rationale": "keep original",
+            "warnings": [],
+            "dataAvailability": "full",
+        },
+    )
+    assert wrp2.status_code == 201, wrp2.text
+    wrp2_id = wrp2.json()["data"]["id"]
+    k_acc2 = idem()
+    acc2_url = f"/bff/agora/trading-room/widget-revision-proposals/{wrp2_id}/accept"
+    acc2_body = {"acceptanceAction": "keep_original_add_modified_copy", "copyWidgetId": "big_copy_w"}
+    acc2 = client.post(acc2_url, headers=h(**{"Idempotency-Key": k_acc2, "If-Match": ws2_v3_etag}), json=acc2_body)
+    assert acc2.status_code == 200, acc2.text
+    acc2_rep = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock).post(
+        acc2_url, headers=h(**{"Idempotency-Key": k_acc2, "If-Match": ws2_v3_etag}), json=acc2_body,
+    )
+    assert acc2_rep.status_code == 200 and acc2_rep.headers.get("Idempotency-Replayed") == "true"
+    assert acc2_rep.json()["data"] == acc2.json()["data"]
+
+    # 3) Genuine oversize rollback (> 262,144 B even for a single workspaceSnapshot) -> 413 & unchanged PG DB
+    ws3 = make_workspace(client, strategy="strat-genuine-413")
+    wid3 = ws3["workspace"]["id"]
+    cur_ws3 = ws3["workspace"]
+    cur_etag3 = ws3["etag"]
+    view3_id = cur_ws3["views"][0]["id"]
+    tmpl = sample_widget(cur_ws3)
+    for idx in range(5):
+        w_spec = {**copy.deepcopy(tmpl), "id": f"oversize_w_{idx}", "purpose": "x" * 55_000}
+        add_r = client.post(
+            f"{WS_URL}/{wid3}/widgets",
+            headers=h(**{"If-Match": cur_etag3}),
+            json={"viewId": view3_id, "widgetSpec": w_spec},
+        )
+        assert add_r.status_code == 201, add_r.text
+        cur_ws3 = add_r.json()["data"]
+        cur_etag3 = add_r.headers["etag"]
+    assert json_bytes(cur_ws3) > B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES
+    prev_ver_id = f"trdv_{wid3}_v{cur_ws3['dashboardVersion']}"
+    bump = client.patch(
+        f"{WS_URL}/{wid3}/layout",
+        headers=h(**{"If-Match": cur_etag3}),
+        json=_layout_body(cur_ws3, x=2),
+    )
+    assert bump.status_code == 200
+    bump_etag = bump.headers["etag"]
+    snap_before_413 = _pg_state_snapshot(schema)
+    over_rb = client.post(
+        f"{WS_URL}/{wid3}/versions/{prev_ver_id}/rollback",
+        headers=h(**{"Idempotency-Key": idem(), "If-Match": bump_etag}),
+        json={"reason": "genuine oversize"},
+    )
+    assert over_rb.status_code == 413
+    assert over_rb.json()["detail"]["reason"] == "idempotency_response_too_large"
+    assert _pg_state_snapshot(schema) == snap_before_413
+
+
+def test_pg16_legacy_rollback_recovers_provable_status_or_fails_closed():
+    """Real PG16: legacy rollbackOfVersion recovers active/superseded provably or fails closed 409."""
+    import psycopg
+    from psycopg.types.json import Jsonb
+    from .library_models import request_sha256
+
+    schema = _schema()
+    clock = Clock("2026-06-22T10:00:00Z")
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    client = make_app(store, clock)
+
+    # 1) Exact Codex probe: create v1 -> rollback to current v1 -> first rollbackOfVersion.status == "active"
+    ws1 = make_workspace(client, strategy="strat-leg-rb1")
+    wid1 = ws1["workspace"]["id"]
+    k_rb1 = idem()
+    rb1_url = f"{WS_URL}/{wid1}/versions/trdv_{wid1}_v1/rollback"
+    rb1_body = {"reason": "undo v1"}
+    rb1 = client.post(rb1_url, headers=h(**{"Idempotency-Key": k_rb1, "If-Match": ws1["etag"]}), json=rb1_body)
+    assert rb1.status_code == 200, rb1.text
+    rb1_data = rb1.json()["data"]
+    assert rb1_data["rollbackOfVersion"]["status"] == "active"
+    assert rb1_data["version"]["dashboardVersion"] == 2
+
+    # Rewrite stored receipt to base-format legacy receipt (lacking rollbackOfVersionSnapshot)
+    rsha_rb1 = request_sha256(method="POST", path=rb1_url, if_match=ws1["etag"], body=rb1_body)
+    with psycopg.connect(_dsn()) as conn:
+        library_pg.save_receipt(
+            conn, schema, "t1", "u1",
+            library_pg.IdempotencyContext("rollback_workspace_version", wid1, k_rb1, rsha_rb1),
+            status=200, etag=rb1.headers["etag"],
+            body={
+                "workspaceId": wid1,
+                "versionId": rb1_data["version"]["id"],
+                "dashboardVersion": 2,
+                "etag": rb1.headers["etag"],
+                "workspaceSnapshot": rb1_data["workspace"],
+                "versionSnapshot": rb1_data["version"],
+                "rollbackOfVersionId": f"trdv_{wid1}_v1",
+            },
+            now=clock.iso,
+        )
+
+    # Restart store 5h later on same PG schema and retry -> recovers status == "active", DB unchanged
+    clock.iso = "2026-06-22T15:00:00Z"
+    restarted = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock)
+    snap1 = _pg_state_snapshot(schema)
+    rep1 = restarted.post(rb1_url, headers=h(**{"Idempotency-Key": k_rb1, "If-Match": ws1["etag"]}), json=rb1_body)
+    assert rep1.status_code == 200 and rep1.headers.get("Idempotency-Replayed") == "true"
+    assert rep1.headers["etag"] == rb1.headers["etag"]
+    assert rep1.json()["data"]["rollbackOfVersion"]["status"] == "active"
+    assert rep1.json()["data"] == rb1_data
+    assert rep1.json()["meta"]["rollback_of_version_etag"] == rb1.json()["meta"]["rollback_of_version_etag"]
+    assert rep1.json()["meta"]["snapshot_at"] == rb1.json()["meta"]["snapshot_at"]
+    assert _pg_state_snapshot(schema) == snap1
+
+    # 2) Legacy rollback to already-superseded v1 (v1 -> PATCH v2 -> rollback to v1) -> recovers "superseded"
+    ws2 = make_workspace(client, strategy="strat-leg-rb2")
+    wid2 = ws2["workspace"]["id"]
+    v2 = client.patch(f"{WS_URL}/{wid2}/layout",
+                      headers=h(**{"Idempotency-Key": idem(), "If-Match": ws2["etag"]}),
+                      json=_layout_body(ws2["workspace"], x=1))
+    assert v2.status_code == 200
+    k_rb2 = idem()
+    rb2_url = f"{WS_URL}/{wid2}/versions/trdv_{wid2}_v1/rollback"
+    rb2_body = {"reason": "undo to v1"}
+    rb2 = client.post(rb2_url, headers=h(**{"Idempotency-Key": k_rb2, "If-Match": v2.headers["etag"]}), json=rb2_body)
+    assert rb2.status_code == 200 and rb2.json()["data"]["rollbackOfVersion"]["status"] == "superseded"
+    rb2_data = rb2.json()["data"]
+    rsha_rb2 = request_sha256(method="POST", path=rb2_url, if_match=v2.headers["etag"], body=rb2_body)
+    with psycopg.connect(_dsn()) as conn:
+        library_pg.save_receipt(
+            conn, schema, "t1", "u1",
+            library_pg.IdempotencyContext("rollback_workspace_version", wid2, k_rb2, rsha_rb2),
+            status=200, etag=rb2.headers["etag"],
+            body={
+                "workspaceId": wid2,
+                "versionId": rb2_data["version"]["id"],
+                "dashboardVersion": 3,
+                "etag": rb2.headers["etag"],
+                "workspaceSnapshot": rb2_data["workspace"],
+                "versionSnapshot": rb2_data["version"],
+                "rollbackOfVersionId": f"trdv_{wid2}_v1",
+            },
+            now=clock.iso,
+        )
+    clock.iso = "2026-06-22T20:00:00Z"
+    snap2 = _pg_state_snapshot(schema)
+    rep2 = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock).post(
+        rb2_url, headers=h(**{"Idempotency-Key": k_rb2, "If-Match": v2.headers["etag"]}), json=rb2_body,
+    )
+    assert rep2.status_code == 200 and rep2.headers.get("Idempotency-Replayed") == "true"
+    assert rep2.json()["data"]["rollbackOfVersion"]["status"] == "superseded"
+    assert rep2.json()["data"] == rb2_data
+    assert _pg_state_snapshot(schema) == snap2
+
+    # 3) Unrecoverable legacy receipts fail closed 409 library_replay_snapshot_missing
+    # (a) versionSnapshot lacks previousVersionId
+    k_no_prev = idem()
+    ver_no_prev = {**copy.deepcopy(rb1_data["version"]), "previousVersionId": None}
+    with psycopg.connect(_dsn()) as conn:
+        library_pg.save_receipt(
+            conn, schema, "t1", "u1",
+            library_pg.IdempotencyContext("rollback_workspace_version", wid1, k_no_prev, rsha_rb1),
+            status=200, etag=rb1.headers["etag"],
+            body={
+                "workspaceId": wid1,
+                "versionId": rb1_data["version"]["id"],
+                "dashboardVersion": 2,
+                "etag": rb1.headers["etag"],
+                "workspaceSnapshot": rb1_data["workspace"],
+                "versionSnapshot": ver_no_prev,
+                "rollbackOfVersionId": f"trdv_{wid1}_v1",
+            },
+            now=clock.iso,
+        )
+    snap_a = _pg_state_snapshot(schema)
+    r_no_prev = client.post(rb1_url, headers=h(**{"Idempotency-Key": k_no_prev, "If-Match": ws1["etag"]}), json=rb1_body)
+    assert r_no_prev.status_code == 409
+    assert r_no_prev.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+    assert "Idempotency-Replayed" not in r_no_prev.headers
+    assert _pg_state_snapshot(schema) == snap_a
+
+    # (b) Stored target version status in trading-room-v1 tampered to non-superseded -> 409 fail closed
+    with psycopg.connect(_dsn()) as conn:
+        row = conn.execute(
+            f'SELECT payload FROM "{schema}".trading_room_store_state WHERE state_id=%s', ("trading-room-v1",)
+        ).fetchone()
+        payload = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+        payload["_workspace_versions"][wid1][0]["status"] = "corrupted"
+        conn.execute(
+            f'UPDATE "{schema}".trading_room_store_state SET payload=%s WHERE state_id=%s',
+            (Jsonb(payload), "trading-room-v1"),
+        )
+    snap_b = _pg_state_snapshot(schema)
+    r_tampered = client.post(rb1_url, headers=h(**{"Idempotency-Key": k_rb1, "If-Match": ws1["etag"]}), json=rb1_body)
+    assert r_tampered.status_code == 409
+    assert r_tampered.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+    assert _pg_state_snapshot(schema) == snap_b
+
+    # (c) Legacy widget_revision receipt without proposalSnapshot where stored proposal status != accepted -> 409
+    w0 = ws2["workspace"]["views"][0]["widgets"][0]
+    wrp = client.post(
+        f"{WS_URL}/{wid2}/widgets/{w0['id']}/revision-proposals",
+        headers=h(**K()),
+        json={
+            "instruction": "rename",
+            "proposedSpec": {**w0, "title": "legacy-check"},
+            "rationale": "clarity",
+            "warnings": [],
+            "dataAvailability": "full",
+        },
+    )
+    assert wrp.status_code == 201
+    wrp_id = wrp.json()["data"]["id"]
+    wrp_url = f"/bff/agora/trading-room/widget-revision-proposals/{wrp_id}/accept"
+    k_wrp = idem()
+    acc_wrp = client.post(
+        wrp_url,
+        headers=h(**{"Idempotency-Key": k_wrp, "If-Match": rb2.headers["etag"]}),
+        json={"acceptanceAction": "apply"},
+    )
+    assert acc_wrp.status_code == 200
+    acc_wrp_data = acc_wrp.json()["data"]
+    rsha_wrp = request_sha256(method="POST", path=wrp_url, if_match=rb2.headers["etag"], body={"acceptanceAction": "apply"})
+    with psycopg.connect(_dsn()) as conn:
+        library_pg.save_receipt(
+            conn, schema, "t1", "u1",
+            library_pg.IdempotencyContext("accept_widget_revision_proposal", wrp_id, k_wrp, rsha_wrp),
+            status=200, etag=acc_wrp.headers["etag"],
+            body={
+                "workspaceId": wid2,
+                "versionId": acc_wrp_data["version"]["id"],
+                "dashboardVersion": acc_wrp_data["workspace"]["dashboardVersion"],
+                "etag": acc_wrp.headers["etag"],
+                "workspaceSnapshot": acc_wrp_data["workspace"],
+                "versionSnapshot": acc_wrp_data["version"],
+                "proposalId": wrp_id,
+                "appliedAction": "apply",
+                "copiedWidgetId": None,
+            },
+            now=clock.iso,
+        )
+        row = conn.execute(
+            f'SELECT payload FROM "{schema}".trading_room_store_state WHERE state_id=%s', ("trading-room-v1",)
+        ).fetchone()
+        payload = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+        payload["_widget_revision_proposals"][wrp_id]["proposal"]["status"] = "superseded"
+        conn.execute(
+            f'UPDATE "{schema}".trading_room_store_state SET payload=%s WHERE state_id=%s',
+            (Jsonb(payload), "trading-room-v1"),
+        )
+    snap_c = _pg_state_snapshot(schema)
+    r_wrp_fail = client.post(
+        wrp_url,
+        headers=h(**{"Idempotency-Key": k_wrp, "If-Match": rb2.headers["etag"]}),
+        json={"acceptanceAction": "apply"},
+    )
+    assert r_wrp_fail.status_code == 409
+    assert r_wrp_fail.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+    assert _pg_state_snapshot(schema) == snap_c
+
