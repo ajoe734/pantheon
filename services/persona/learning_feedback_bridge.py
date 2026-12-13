@@ -310,7 +310,7 @@ def run_learning_feedback_bridge(
         "errors": [],
     }
 
-    sources_complete = True
+    listed_sources = set()
 
     # 2. Fetch/Load Executed Decisions
     decisions: List[Dict[str, Any]] = []
@@ -328,8 +328,8 @@ def run_learning_feedback_bridge(
             data = json.loads(resp.read().decode("utf-8"))
             decisions = data.get("proposals") if isinstance(data, dict) else data
         log.info("Fetched %d decisions from evolution API %s", len(decisions), evo_url)
+        listed_sources.add("evolution_decision_approved")
     except Exception as exc:
-        sources_complete = False
         report["errors"].append(f"Evolution source unavailable: {exc}")
         log.warning("Could not fetch decisions from evolution API: %s. Falling back to local file %s", exc, dec_path)
         decisions = load_local_decisions(dec_path) if decisions_store_path is not None else []
@@ -366,8 +366,8 @@ def run_learning_feedback_bridge(
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             postmortems = json.loads(resp.read().decode("utf-8"))
         log.info("Fetched %d published postmortems from postmortem API %s", len(postmortems), pm_url)
+        listed_sources.add("postmortem_published")
     except Exception as exc:
-        sources_complete = False
         report["errors"].append(f"Postmortem source unavailable: {exc}")
         log.warning("Could not fetch postmortems from postmortem API: %s. Falling back to local file %s", exc, inc_path)
         pm_all = load_local_postmortems(inc_path) if incidents_store_path is not None else []
@@ -528,11 +528,21 @@ def run_learning_feedback_bridge(
             log.error(msg)
             report["errors"].append(msg)
 
-    # Forget conflicts whose source record is gone; keeps the map within source size.
-    if sources_complete:
-        listed = {("evolution_decision_approved", d.get("decision_id")) for d in executed_decisions}
-        listed |= {("postmortem_published", p.get("postmortem_id")) for p in postmortems}
-        for key in [k for k in held_conflicts if k[1:] not in listed]:
+    # Forget a hold once its own source stops listing that tenant's record. An
+    # expired hold suppresses nothing, so it is dropped even while a source is down.
+    default_tenant = os.getenv("EVOLUTION_DEFAULT_TENANT_ID")
+    listed = {
+        (str(row.get("tenant_id") or default_tenant or "").strip(), event_type, row.get(id_field))
+        for event_type, id_field, rows in (
+            ("evolution_decision_approved", "decision_id", executed_decisions),
+            ("postmortem_published", "postmortem_id", postmortems if "postmortem_published" in listed_sources else []),
+        )
+        for row in rows
+    }
+    for key, (_, held_at) in list(held_conflicts.items()):
+        # A record without a tenant gets it from Capital, so it matches any tenant.
+        dropped = key[1] in listed_sources and key not in listed and ("", *key[1:]) not in listed
+        if dropped or time.monotonic() - held_at >= CONFLICT_RECHECK_SECONDS:
             del held_conflicts[key]
 
     # 6. Trigger OpenClaw Sync (reconcile) if configured and any new entries written

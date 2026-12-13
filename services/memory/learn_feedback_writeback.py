@@ -164,15 +164,14 @@ def write_learn_feedback(
             raise LearnFeedbackWritebackError(
                 "Persona-private source event conflicts with an existing institutional entry"
             )
-    else:
-        # Either half of the pair pins attribution, including a lone persona entry.
-        attributed = set(normalized["institutional_persona_ids"])
-        if any(
-            set(entry.contributing_persona_ids) != attributed for entry in existing_institutional_entries
-        ) or any(entry.persona_id not in attributed for entry in existing_persona_entries):
-            raise LearnFeedbackAttributionConflictError(
-                "Source event persona attribution cannot change on replay"
-            )
+    # Either half of the pair pins attribution, including a lone persona entry.
+    if any(
+        _attribution_differs(entry, normalized)
+        for entry in [*existing_persona_entries, *existing_institutional_entries]
+    ):
+        raise LearnFeedbackAttributionConflictError(
+            "Source event persona attribution cannot change on replay"
+        )
 
     persona_entries = _build_persona_entries(normalized)
     existing_persona = {entry.memory_id: entry for entry in existing_persona_entries}
@@ -254,6 +253,20 @@ def write_learn_feedback(
     )
 
 
+def _attribution_differs(entry: Any, normalized: Mapping[str, Any]) -> bool:
+    """Compare a stored receipt's owner, sponsor and contributors with a replay."""
+    stored = entry.content.get("structured_payload") or {}
+    sponsor = stored.get("sponsor_persona_id")
+    contributors = stored.get("contributing_persona_ids")
+    if sponsor and sponsor != normalized["sponsor_persona_id"]:
+        return True
+    if contributors and set(contributors) != set(normalized["contributing_persona_ids"]):
+        return True
+    if isinstance(entry, PersonaMemoryEntry):
+        return entry.persona_id not in normalized["contributing_persona_ids"]
+    return set(entry.contributing_persona_ids) != set(normalized["institutional_persona_ids"])
+
+
 def plan_attribution_reconciliation(
     payload: Mapping[str, Any],
     *,
@@ -262,14 +275,21 @@ def plan_attribution_reconciliation(
 ) -> Dict[str, Any]:
     """Dry run only: describe how stored receipts differ from ``payload``.
 
-    Calls no store mutator. Any repair needs its own authorization.
+    Calls no store mutator. Any repair needs its own authorization. Refuses,
+    without receipt details, unless every receipt is in the explicit tenant.
+    Only single-owner conflicts are repair candidates.
     """
     normalized = _normalize_payload(payload)
+    if not normalized["tenant_id"]:
+        raise LearnFeedbackUnauthorizedError("Reconciliation requires an explicit tenant_id")
     query = {
         key: normalized[key] for key in ("source_event_type", "source_event_id", "write_authority")
     }
     persona_entries = persona_store.find_by_source_event(**query, active_only=False)
     institutional_entries = institutional_store.find_by_source_event(**query, active_only=False)
+    entries = [*persona_entries, *institutional_entries]
+    if any(entry.tenant_id != normalized["tenant_id"] for entry in entries):
+        raise LearnFeedbackUnauthorizedError("Source event receipts are not all in the requested tenant")
     intended = sorted(set(normalized["institutional_persona_ids"]))
     receipts = [
         {
@@ -288,11 +308,11 @@ def plan_attribution_reconciliation(
         for entry, owners in rows
     ]
     blockers = []
-    if any(row["tenant_id"] != normalized["tenant_id"] for row in receipts):
-        blockers.append("receipt tenant differs from the source tenant")
+    if len(intended) != 1 or any(len(row["persona_ids"]) != 1 for row in receipts):
+        blockers.append("only a single-owner conflict can be repaired")
     if len(persona_entries) != 1 or len(institutional_entries) != 1:
         blockers.append("expected exactly one persona and one institutional receipt")
-    conflict = any(row["persona_ids"] != intended for row in receipts)
+    conflict = any(_attribution_differs(entry, normalized) for entry in entries)
     return {
         "dry_run": True,
         **query,

@@ -168,28 +168,32 @@ tracked under RC3 (`docs/operations/storage-manifest.json`,
 **Historical attribution conflicts.** Receipts written before the Capital owner
 resolution can name a different persona than the current authoritative owner.
 Memory refuses to replay such a source event with `409
-learn_feedback_attribution_conflict` (either half of the pair pins attribution)
-and writes nothing. Other failures keep their existing codes and retry on every
+learn_feedback_attribution_conflict` and writes nothing. Either half of the pair
+pins the stored sponsor and contributor identities. Other failures keep their existing codes and retry on every
 tick. The bridge daemon holds a conflicted record in process memory, keyed by
 `(tenant_id, source_event_type, source_event_id)`, with its payload digest. It
 re-sends only when the payload changes (source evidence or Capital owner), after
 3,600 s, or after a restart. A held record is never counted as processed or
 written; it is listed in `pending_conflicts` and `errors`, and logged as pending
-on each real attempt. The hold is dropped when a successful source listing no
-longer contains the record. The map is not persisted.
+on each real attempt. The hold is dropped when a successful listing from its own
+source no longer contains that tenant's record (the other source may be down),
+or once it is 3,600 s old, when it no longer suppresses anything. The map is not
+persisted.
 
 Runtime budget for the hold: no new job, writer or persisted byte. For `K`
 conflicted records, Memory POSTs fall from `K * 2,880` to `K * 24` per day (plus
 one per payload change or restart), as do the bridge `WARNING` lines (~200 B)
 and Memory access-log lines. The map holds one entry (~0.5 KiB) per conflicted
-record still listed by its source; it has no separate numeric cap. Capital GETs
+record refused within the last hour; it has no separate numeric cap. Capital GETs
 are unchanged.
 
 **Reconciliation is dry run only.** No API or worker repairs a conflict. To
 describe one, run `plan_attribution_reconciliation` in the Memory container with
 the JSON store backend (the constructors and the function only read). Take the
 tenant and owner from the source record and `GET /api/bindings/{binding_id}`;
-`summary` and `evidence_refs` are required by validation but not compared.
+`summary` and `evidence_refs` are required by validation but not compared. The
+call raises, returning no receipt details, without an explicit `tenant_id` or if
+any receipt belongs to another tenant.
 
 ```python
 from pathlib import Path
@@ -209,7 +213,8 @@ print(plan_attribution_reconciliation(
 ```
 
 A repair is a separate task with its own write authorization. Preconditions:
-`repair_candidate` is true (same tenant, exactly one receipt per store, persona
+`repair_candidate` is true (same tenant, exactly one receipt per store, one
+intended owner who is also the sponsor, one stored owner per receipt, persona
 mismatch); the Capital owner is re-read and equals `intended_persona_ids`; the
 receipt ids and `sha256` values still match the reviewed dry run; and both
 stores are backed up with recorded hashes while Memory writes are stopped. Such

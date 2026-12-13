@@ -787,8 +787,104 @@ def test_attribution_reconciliation_plan_is_read_only(runtime):
     assert result["dry_run"] and result["repair_candidate"] and result["blockers"] == []
     assert {r["store"] for r in result["receipts"]} == {"persona", "institutional"}
     assert all(r["persona_ids"] == ["persona-paper-legacy"] and len(r["sha256"]) == 64 for r in result["receipts"])
-    assert not plan(tenant_id="tenant-beta")["repair_candidate"]
+    for tenant in ("tenant-beta", None):
+        with pytest.raises(PermissionError) as refused:
+            plan(tenant_id=tenant)
+        assert "persona-paper-legacy" not in str(refused.value)
     assert not plan(source_event_id="pm-absent")["repair_candidate"]
     matching = plan(sponsor_persona_id="persona-paper-legacy", contributing_persona_ids=["persona-paper-legacy"])
     assert not matching["attribution_conflict"] and not matching["repair_candidate"]
+    shared = plan(contributing_persona_ids=["persona-owner", "persona-second"])
+    assert shared["attribution_conflict"] and not shared["repair_candidate"]
     assert _store_bytes() == before
+
+
+def _writeback(mc, event_id, authority, event, sponsor, contributors, tenant="tenant-alpha"):
+    claims = {"roles": ["memory-writer"]} if tenant else {"roles": ["memory-writer"], "tenant_id": None}
+    return mc.post("/api/memory/writebacks/learn-feedback", headers={
+        "Authorization": f"Bearer {_make_jwt(**claims)}",
+    }, json={
+        "source_event_type": event, "source_event_id": event_id, "write_authority": authority,
+        "sponsor_persona_id": sponsor, "contributing_persona_ids": contributors,
+        "tenant_id": tenant, "summary": "Observed", "evidence_refs": ["event:attribution"],
+    })
+
+
+_ORIGINAL_WRITERS = [
+    ("postmortem_published", "incident-svc"),
+    ("evolution_decision_approved", "evolution-svc"),
+]
+
+
+@pytest.mark.parametrize("event,authority", _ORIGINAL_WRITERS)
+@pytest.mark.parametrize("surviving_half", ["persona", "institutional"])
+def test_surviving_half_pins_sponsor_and_contributors(runtime, event, authority, surviving_half):
+    mc = runtime[0]
+    assert _writeback(mc, "src-pin", authority, event, "persona-a", ["persona-a"]).status_code == 201
+    (memory._store_path() if surviving_half == "persona" else memory._persona_store_path()).unlink()
+    survivor = memory._persona_store_path() if surviving_half == "persona" else memory._store_path()
+    before = survivor.read_bytes()
+
+    for sponsor, contributors in (
+        ("persona-b", ["persona-b", "persona-a"]),
+        ("persona-a", ["persona-a", "persona-b"]),
+    ):
+        refused = _writeback(mc, "src-pin", authority, event, sponsor, contributors)
+        assert refused.status_code == 409, refused.text
+        assert survivor.read_bytes() == before
+    assert len(memory._persona_store().list()) + len(memory._store().list()) == 1
+
+    recovered = _writeback(mc, "src-pin", authority, event, "persona-a", ["persona-a"])
+    assert recovered.status_code == 201 and recovered.json()["created"]
+    assert len(memory._persona_store().list()) == len(memory._store().list()) == 1
+
+
+def test_reconciliation_plan_compares_sponsor_and_contributor_roles(runtime):
+    mc = runtime[0]
+    event, authority = _ORIGINAL_WRITERS[0]
+    assert _writeback(mc, "pm-roles", authority, event, "persona-s", ["persona-a"]).status_code == 201
+    replay = _writeback(mc, "pm-roles", authority, event, "persona-s", ["persona-a"])
+    assert replay.status_code == 200 and not replay.json()["created"]
+    plan = plan_attribution_reconciliation(
+        {
+            "source_event_type": event, "source_event_id": "pm-roles", "write_authority": authority,
+            "sponsor_persona_id": "persona-s", "contributing_persona_ids": ["persona-a"],
+            "tenant_id": "tenant-alpha", "summary": "Observed", "evidence_refs": ["event:attribution"],
+        },
+        persona_store=memory._persona_store(), institutional_store=memory._store(),
+    )
+    assert not plan["attribution_conflict"] and not plan["repair_candidate"]
+
+
+def test_one_source_outage_does_not_retain_the_other_sources_dropped_holds(runtime, monkeypatch):
+    mc, _, _, source = runtime
+    clock = [1000.0]
+    monkeypatch.setattr(bridge_mod.time, "monotonic", lambda: clock[0])
+    held = {}
+    source["decisions"] = None  # Evolution listing is unreadable for the whole run
+
+    for index in range(10):
+        pm_id = f"pm-rotating-{index}"
+        assert _writeback(mc, pm_id, "incident-svc", "postmortem_published", "persona-old", ["persona-old"]).status_code == 201
+        source["postmortems"] = [{
+            "postmortem_id": pm_id, "status": "published", "tenant_id": "tenant-alpha",
+            "persona_id": "persona-owner", "root_cause": "Observed drift",
+        }]
+        report = _tick(held)
+        assert any("Evolution source unavailable" in e for e in report["errors"])
+        assert [p["source_event_id"] for p in report["pending_conflicts"]] == [pm_id]
+        assert [key[2] for key in held] == [pm_id]
+
+    # The same source id listed by another tenant does not keep this tenant's hold.
+    source["postmortems"][0]["tenant_id"] = "tenant-beta"
+    _tick(held)
+    assert ("tenant-alpha", "postmortem_published", "pm-rotating-9") not in held
+
+    # A hold whose own source stays down is dropped once it can no longer suppress.
+    held[("tenant-alpha", "evolution_decision_approved", "evo-stale")] = ("digest", clock[0])
+    _tick(held)
+    assert ("tenant-alpha", "evolution_decision_approved", "evo-stale") in held
+    clock[0] += bridge_mod.CONFLICT_RECHECK_SECONDS
+    source["postmortems"] = []
+    _tick(held)
+    assert held == {}
