@@ -41,6 +41,7 @@ from .library_pg import (
     receipt_storage_plan,
     row_from_record,
     save_receipt,
+    search_query_tsquery,
     tenant_receipt_bytes,
     upsert_row,
     user_receipt_bytes,
@@ -782,23 +783,33 @@ class PostgresLibraryRepository:
             "tenant": scope.tenant_id, "user": scope.user_id,
             "roles": list(scope.roles), "groups": list(scope.groups),
         }
-        acl = (
-            "((s.owner_scope_user_id IS NOT NULL AND s.owner_scope_user_id = %(user)s AND "
-            f"(s.entry_kind <> 'collection_entry' OR {self._asset_readable('s.asset_id')})) OR "
-            "(s.owner_scope_user_id IS NULL AND (s.visibility = 'tenant_published' OR "
-            f"s.publisher_user_id = %(user)s OR {self._grant_exists('s.asset_id')})))"
-        )
-        clauses = ["s.tenant_id = %(tenant)s", acl]
         if q.scope == "mine":
-            clauses.append("(s.entry_kind = 'private_asset' OR s.publisher_user_id = %(user)s)")
+            acl = (
+                "((s.owner_scope_user_id IS NOT NULL AND s.owner_scope_user_id = %(user)s AND "
+                f"(s.entry_kind <> 'collection_entry' OR {self._asset_readable('s.asset_id')})) OR "
+                "(s.owner_scope_user_id IS NULL AND s.publisher_user_id = %(user)s))"
+            )
+            scope_clause = "(s.entry_kind = 'private_asset' OR s.publisher_user_id = %(user)s)"
         elif q.scope == "collection":
-            clauses.append("s.entry_kind = 'collection_entry'")
+            acl = f"(s.owner_scope_user_id = %(user)s AND {self._asset_readable('s.asset_id')})"
+            scope_clause = "s.entry_kind = 'collection_entry'"
         elif q.scope == "shared":
-            clauses.append("(s.entry_kind = 'shared_release' AND s.visibility = 'shared')")
+            acl = (
+                "(s.owner_scope_user_id IS NULL AND "
+                f"(s.publisher_user_id = %(user)s OR {self._grant_exists('s.asset_id')}))"
+            )
+            scope_clause = "(s.entry_kind = 'shared_release' AND s.visibility = 'shared')"
         elif q.scope == "tenant":
-            clauses.append("(s.entry_kind = 'shared_release' AND s.visibility = 'tenant_published')")
+            acl = "s.owner_scope_user_id IS NULL"
+            scope_clause = "(s.entry_kind = 'shared_release' AND s.visibility = 'tenant_published')"
         else:
-            clauses.append("s.entry_kind <> 'collection_entry'")
+            acl = (
+                "((s.owner_scope_user_id IS NOT NULL AND s.owner_scope_user_id = %(user)s) OR "
+                "(s.owner_scope_user_id IS NULL AND (s.visibility = 'tenant_published' OR "
+                f"s.publisher_user_id = %(user)s OR {self._grant_exists('s.asset_id')})))"
+            )
+            scope_clause = "s.entry_kind <> 'collection_entry'"
+        clauses = ["s.tenant_id = %(tenant)s", scope_clause, acl]
         for col, val, key in (("asset_kind", q.kind, "kind"), ("compatibility_status", q.compatibility, "compat"),
                               ("publisher_user_id", q.publisher, "publisher")):
             if val:
@@ -810,9 +821,15 @@ class PostgresLibraryRepository:
             if val:
                 clauses.append(f"%({key})s = ANY(s.{col})")
                 params[key] = val
-        for i, tok in enumerate(_tokens(q.q)):
-            clauses.append(f"strpos(coalesce(s.extra->>'search_text', ''), %(tok{i})s) > 0")
-            params[f"tok{i}"] = tok
+        toks = _tokens(q.q)
+        if toks:
+            tsq = search_query_tsquery(toks)
+            if tsq:
+                clauses.append("s.search_vector @@ (%(tsq)s)::tsquery")
+                params["tsq"] = tsq
+            for i, tok in enumerate(toks):
+                clauses.append(f"strpos(coalesce(s.extra->>'search_text', ''), %(tok{i})s) > 0")
+                params[f"tok{i}"] = tok
         return " AND ".join(clauses), params
 
     def search(self, scope: AuthenticatedScope, query: LibrarySearchQuery) -> LibrarySearchPage:
