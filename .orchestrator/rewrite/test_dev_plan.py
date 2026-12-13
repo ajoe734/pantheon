@@ -475,28 +475,50 @@ def test_no_control_plane_expansion(sandbox, path):
     refused(sandbox(row("a")), {"artifacts": [path]})
 
 
-def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path):
+@pytest.mark.parametrize("resume", [False, True])
+def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path, resume):
     directory = os.getenv("DEV_PLAN_BOARD_DIR")
     if not directory:
         pytest.skip("set DEV_PLAN_BOARD_DIR to exercise the installed plan adapter")
     monkeypatch.syspath_prepend(directory)
     import board
-    from plan import revision
+    from plan import digest, revision
 
     source = admitted_task(monkeypatch)
-    journal = sandbox(source, row("parent", artifacts=[]))
+    blockers = []
+    if resume:
+        source.update(status="blocked", waiting_for="Human/Ops", next="missing test scope")
+        blockers.append(dict(task_id=source["id"], owner=source["owner"], status="open",
+                             waiting_for=source["waiting_for"], created_at=source["last_update"],
+                             message=source["next"]))
+    journal = sandbox(source, row("parent", artifacts=[], status="done" if resume else "todo"),
+                      blockers=blockers)
     cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
                live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
                scope="artifacts", work=str(api.STATUS_ROOT))
     base = revision(api.load_state(), "source")
-    result = board.commit(cfg, {"source": base}, [
-        dict(id="source", next="verify", reason="add coverage", brief="test the filter",
-             include=["tests/test_filter.py"], depends_on=["parent"])
-    ])
-    saved = store.load_snapshot(journal)["state"]["tasks"][0]
+    plan = dict(id="source", next="verify", reason="add coverage", brief="test the filter",
+                include=["tests/test_filter.py"], depends_on=["parent"], resume=resume)
+    if resume:
+        before = store.load_snapshot(journal)
+        with pytest.raises(ValueError):
+            board.commit(cfg, {"source": base}, [plan])
+        assert store.load_snapshot(journal) == before and not api.LOG_FILE.exists()
+        proof = "added tests/test_filter.py to the engineering scope"
+        plan["cleared"] = {"1-" + digest(blockers[0])[:12]: proof}
+    result = board.commit(cfg, {"source": base}, [plan])
+    state = store.load_snapshot(journal)["state"]
+    saved = state["tasks"][0]
     assert result["source"] == saved and saved["dev_bridge"] == source["dev_bridge"]
     assert saved["generation"] == 2 and saved["artifacts"][-1] == "tests/test_filter.py"
     assert saved["brief"].endswith("test the filter") and saved["depends_on"] == ["parent"]
+    if resume:
+        assert saved["status"] == "in_progress" and "waiting_for" not in saved
+        blocker, = state["blockers"]
+        assert blocker["status"] == "resolved" and blocker["resolution"] == proof
+        native, shared = api.load_logs()
+        assert native["type"] == "dev_plan_revised" and "status" not in native["changes"]
+        assert shared["type"] == "supervisor_plan_revised" and shared["applied_generation"] == 2
 
 
 def test_signed_tool_scope_cannot_be_widened(sandbox, monkeypatch):
