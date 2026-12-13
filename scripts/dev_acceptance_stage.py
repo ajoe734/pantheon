@@ -964,8 +964,11 @@ def materialize_probe_source(sha: str, *, repo: Path, dest: Path, runner=_run) -
                 "state_probes": repo / STATE_PROBES_PATH, "source": "checkout"}
     code, _ = _git(repo, ["cat-file", "-e", f"{sha}^{{commit}}"], runner=runner)
     base = f"refs/remotes/origin/{PROBE_SOURCE_BASE_REF}"
+    # Only the dev line is fetched. Adding the served SHA as a second want to a --depth fetch leaves a depth-one
+    # checkout's tip as the shallow boundary (exit 0, history not deepened), so a genuine dev ancestor reads as
+    # off-line. The served commit must be reachable from origin/dev within the bound anyway (checked below).
     fetch = ["fetch", "--no-tags", f"--depth={PROBE_SOURCE_FETCH_DEPTH}", "origin",
-             f"+refs/heads/{PROBE_SOURCE_BASE_REF}:{base}", sha]
+             f"+refs/heads/{PROBE_SOURCE_BASE_REF}:{base}"]
     fcode, fout = _git(repo, fetch, runner=runner)
     if fcode != 0:
         raise ProbeSourceUnavailable(f"could not fetch served revision {sha[:12]}: {fout.strip()[-300:]}")
