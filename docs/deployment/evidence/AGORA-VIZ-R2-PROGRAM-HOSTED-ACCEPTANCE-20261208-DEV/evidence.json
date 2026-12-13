@@ -1,0 +1,132 @@
+{
+  "task_id": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV",
+  "parent": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "Offline release identity for the existing proof workflow. No hosted access, acceptance verdict, activation or change to the runner or verifier.",
+  "baseline": {
+    "dev": "3770d3b0917ebac9f2040e68e233d7286231496e",
+    "workflow": ".github/workflows/agora-viz-v23-hosted-proof.yml",
+    "static_evidence": "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/static-evidence.json",
+    "previous_sha256": "dc29497204e6ba36078ec9fd5b3190542aff63b813f90a9211dcd6f7e028c7ce",
+    "finding": "The workflow passes this file via --static-evidence. It lacked expected_identity, so check_identity rejected even a matching observation before login. The existing tests supplied an override."
+  },
+  "backend_sha": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
+  "frontend_sha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+  "reviews": [
+    "Pantheon #8849 (Antigravity) 7f13713f406d9b4f41c4fceb70a93c489733bd15 merged as 67ea5410e5e05688aced59c2046f65dbbbe1a1aa. Use the canonical whole-graph digest and keep the Registry checksum outside exact_pair.",
+    "Pantheon #8884 (Codex) 278f553d8458730dda07ed3fa3eb9102e94d8a33 is the second parent of backend_sha.",
+    "execute-plans #1237 (Claude2) 3a902512898cb71fade78503808c41202c1a36a3 is the second parent of frontend_sha.",
+    "execute-plans #1202 (Antigravity) ab38c675e422a9f2f695695a45510a21e3252895. Both reviewed modules and the D1 catalog are byte-identical at frontend_sha.",
+    "execute-plans #1233 (Claude2) 456942531b97d33cbe51c2343d62ac31182c7d9c. AGORA-VIZ-R2-PLUGIN-ARTIFACT-FE-20261212/evidence.json records the same production manifest SHA-256. Its isolated 1.2.0 candidate is absent from the released inventory."
+  ],
+  "registry": {
+    "authority": "WP2 #8642 and #1211, immutable v4 from Pantheon #8715 mirrored by execute-plans #1222. Use the highest active version as in core/app_factory.py::_active_registry_release.",
+    "backend_manifest": "services/control-plane/specs/agora/widget_registry.release.json",
+    "frontend_manifest": "src/agora/widgets/registry.release.json",
+    "manifest_sha256": "623f8d519efd4e83bb0f65ce1f2397e7889703d730d2bd84633e079ba49d8a2b",
+    "release": {
+      "registry_version": "widget_registry.v4",
+      "file": "widget_registry.v4.json",
+      "sha256": "sha256:6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc",
+      "state": "active",
+      "created_at": "2026-12-09T00:00:00Z"
+    }
+  },
+  "build": {
+    "repo": "ajoe734/execute-plans",
+    "workflow": ".github/workflows/pantheon-integration-gate.yml",
+    "event": "push",
+    "branch": "dev",
+    "conclusion": "success",
+    "run_id": 49071965500,
+    "attempt": 1,
+    "artifact_id": 16659400131,
+    "name": "pantheon-fe-frontend-candidate-ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b-attempt-1",
+    "zip_sha256": "3b01add014a4a66b09fc52af14357339e36923c78835067d1357bc412506db34",
+    "expires_at": "2026-12-27T05:44:02Z",
+    "profiles": {
+      "read-only": {
+        "artifactDigestSha256": "22d3605205dbb2315f1f7f1f0656fa41466142f6572573969c205076f84c6bac"
+      },
+      "operator-live": {
+        "artifactDigestSha256": "5d9d357ffe24db6876fd6070dab460fb46aa0b870fc4655aa8565432ffb1181a"
+      },
+      "write-proof": {
+        "artifactDigestSha256": "f77e1894488834ef6ed13938177e36fabc79da660659d861c2b9ce4343b76a66"
+      }
+    },
+    "verification": "digestReleaseDist checked 500 files per profile. All three plugin-manifest.json files are byte-identical. WP7 #1213 generate-plugin-manifest.mjs --check passed on each profile, including source allowlist, literal loaders, emitted lengths, SHA-256, SRI and closure.",
+    "manifest_sha256": "db2e1019c7f49fcfeb5799b825bee6c94d1f25c832cbbb72a57837cd11b2913e",
+    "plugin_manifest": {
+      "manifest_version": "plugin_build_manifest.v2",
+      "catalog_version": "widget_plugin_catalog.v1",
+      "host_api_version": "1.0.0",
+      "artifacts": [
+        {
+          "manifest_version": "1.0",
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.0.0",
+          "host_api_version": "1.0.0",
+          "source_digest": "sha256:ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d",
+          "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+          "entry": "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js",
+          "files": [
+            {
+              "path": "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js",
+              "kind": "js",
+              "bytes": 1365,
+              "sha256": "5421e4504dc61a78b2667d50289f5e6e89d5e55e7e006f6a7fce237136c88324"
+            }
+          ]
+        },
+        {
+          "manifest_version": "1.0",
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.1.0",
+          "host_api_version": "1.0.0",
+          "source_digest": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f",
+          "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+          "entry": "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js",
+          "files": [
+            {
+              "path": "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js",
+              "kind": "js",
+              "bytes": 1414,
+              "sha256": "fb3e18b7c88a7c336de31ef31968f3d276c503598993b46518281b9d4ed33db8"
+            }
+          ]
+        }
+      ],
+      "integrity": {
+        "candidate-funnel-bars@1.0.0": {
+          "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js": "sha384-FFWMIEmSsISoM4A0JjJZj4/8QCiOksO8rKFZ5hEoe8WaTmykD88LGnscsHuyeJ2b"
+        },
+        "candidate-funnel-bars@1.1.0": {
+          "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js": "sha384-mOD9uVV4sJjNyO4+d5L53FzPIwQuMLxehpCisn83P4t4aVDs1jLpQwEMuFMzgDMq"
+        }
+      }
+    }
+  },
+  "d1": {
+    "source_catalog": "docs/contracts/agora/widget-plugin-catalog.v1.json",
+    "catalog_sha256": "f3a9ec35def04dd73e144f384e9649b89c8ef5b9acb4093bb8fe0f189096c1af",
+    "source_review": "AGORA-VIZ-WP7-PLUGIN-RUNTIME-20261207 (Antigravity). Both historical versions are active in the reviewed source catalog at ABI 1.0.0. Only the emitted graphs from the push build supply the proof pins.",
+    "runtime_release_proven": false,
+    "residual": "Registry v4 approved_versions and the production loader still pin module sources. Neither proves D1 admission of the emitted graphs. The historical modules also use the retired event shape. Keep these identities separate from authorization."
+  },
+  "parent_handoff": "Claude retains the 13 journeys and service health checks. WP7 release owner must supply independent D1 review binding the intended graph, ABI and loader to the immutable WP2 Registry successor and release-state evidence before claiming activation, reopen or revoke. Re-derive this inventory from the reviewed build if that changes the release. The runner takes exact FE/BFF SHAs from CLI. No ancestry substitution.",
+  "reproduce": [
+    "From Pantheon with the pinned execute-plans checkout in $front, use a fresh $tmpdir and the provisioned Python interpreter.",
+    "gh api repos/ajoe734/execute-plans/actions/runs/49071965500/artifacts --jq ' .artifacts[] | select(.id==16659400131) | [.workflow_run.head_sha,.digest] '",
+    "gh api repos/ajoe734/execute-plans/actions/artifacts/16659400131/zip > \"$tmpdir/candidate.zip\"",
+    "echo \"3b01add014a4a66b09fc52af14357339e36923c78835067d1357bc412506db34  $tmpdir/candidate.zip\" | sha256sum -c - && python3 -m zipfile -e \"$tmpdir/candidate.zip\" \"$tmpdir/dist\"",
+    "for p in read-only operator-live write-proof; do sha256sum \"$tmpdir/dist/$p/plugin-manifest.json\"; node \"$front/scripts/generate-plugin-manifest.mjs\" --check \"$tmpdir/dist/$p\" || exit 1; done",
+    "git show f6182f5932bda6f02bed26ae637ac71e591fef1e:services/control-plane/specs/agora/widget_registry.release.json | sha256sum",
+    "git -C \"$front\" show ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b:src/agora/widgets/registry.release.json | sha256sum",
+    "git -C \"$front\" diff --exit-code ab38c675e422a9f2f695695a45510a21e3252895 ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b -- docs/contracts/agora/widget-plugin-catalog.v1.json src/agora/plugins/reviewed",
+    ".venv-pantheon/bin/python -c \"import json,sys; from scripts.verify_agora_viz_v22_hosted_acceptance import parse_plugin_manifest; print(parse_plugin_manifest(json.load(open(sys.argv[1]))))\" \"$tmpdir/dist/read-only/plugin-manifest.json\""
+  ],
+  "baseline_tests": "After #8884, 391 passed, 1 skipped (no frontend node_modules).",
+  "runtime_budget": "No new job, runtime writer or hosted storage growth."
+}
