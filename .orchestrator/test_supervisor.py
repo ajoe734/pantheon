@@ -34185,6 +34185,527 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         self.assertEqual(rt_3_end["queue"]["events"]["evt-mmmm"]["status"], "started")
         self.assertEqual(rt_3_end["queue"]["events"]["evt-zzzz"]["status"], "queued")
 
+    def test_p1_inconsistent_recovery_rows_excluded_from_duplicate_and_capacity_accounting(self) -> None:
+        def _seed_recovery_board(
+            *,
+            task_b_owner: str = "Codex2",
+            max_concurrent: int = 1,
+            max_per_tick: int = 1,
+        ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+            self.setUp()
+            self.config["ready_dispatcher"]["max_concurrent_workers"] = max_concurrent
+            self.config["ready_dispatcher"]["max_dispatches_per_tick"] = max_per_tick
+            task_a = task_fixture("TASK-A", status="in_progress", owner="Codex", reviewer="Codex2")
+            task_b = task_fixture(
+                "TASK-B",
+                status="todo",
+                owner=task_b_owner,
+                reviewer="Codex" if task_b_owner != "Codex" else "Codex2",
+            )
+            g1_a = task_fixture("TASK-A", status="in_progress", owner="Codex", reviewer="Codex2")
+            lost_worker = {
+                "run_id": "run-lost-TASK-A",
+                "queue_event_id": "evt-lost-TASK-A",
+                "agent_id": "codex",
+                "logical_agent_id": "codex",
+                "provider": "codex",
+                "lease_acquired_at": "2026-12-13T00:00:00Z",
+                "lease_expires_at": "2026-12-13T00:05:00Z",
+                "process_generation": "pg-lost-TASK-A",
+                "request_snapshot": {"reason": supervisor.REASON_OWNED_IN_PROGRESS},
+            }
+            rcpt = worker_recovery.build_lost_lease_receipt(
+                self.config,
+                lost_worker,
+                g1_a,
+                reason_kind="worker_process_missing",
+                reason="simulated lost worker lease",
+                detected_at="2026-12-13T00:06:00Z",
+                status="pending",
+            )
+            rcpt["status"] = "reassigned"
+            rcpt["fence_generation"] = 2
+            rcpt["replacement"] = {
+                "role": "owner",
+                "agent": "Codex",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "task_generation": 3,
+                "queue_event_id": None,
+                "worker_run_id": None,
+            }
+            self.assertTrue(worker_recovery.validate_lost_lease_receipt(rcpt))
+            rcpt_id = str(rcpt["receipt_id"])
+            task_a["generation"] = 3
+            task_a[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": rcpt_id,
+                "status": "reassigned",
+                "task_generation": 1,
+                "fence_generation": 2,
+                "replacement_generation": 3,
+            }
+            self._seed_canonical(
+                {
+                    "tasks": [task_a, task_b],
+                    "blockers": [],
+                    "handoffs": [],
+                    supervisor.WORKER_RECOVERY_RECEIPTS_KEY: {rcpt_id: rcpt},
+                }
+            )
+            return rcpt_id, task_a, task_b
+
+        def _store_a_and_b_events(
+            rt: dict[str, Any],
+            *,
+            rcpt_id: str,
+            task_a: dict[str, Any],
+            task_b: dict[str, Any],
+            invalid_a_event_id: str | None = "evt-aaaa",
+            invalid_a_mode: str = "missing_receipt",
+            valid_a_event_id: str | None = "evt-zzzz",
+            valid_a_created_at: str = "2026-12-13T00:10:00Z",
+            queue_b: bool = True,
+            b_created_at: str = "2026-12-13T00:10:00Z",
+        ) -> None:
+            task_map = {"TASK-A": task_a, "TASK-B": task_b}
+            ev_a = supervisor.build_dispatch_event(
+                task_a, "Codex", supervisor.REASON_OWNED_IN_PROGRESS, task_map, config=self.config
+            )
+            if invalid_a_event_id is not None:
+                if invalid_a_mode == "missing_receipt":
+                    runtime_state.store_queue_event(
+                        rt,
+                        {
+                            "event_id": invalid_a_event_id,
+                            "event_key": ev_a["key"],
+                            "created_at": "2026-12-13T00:09:59Z",
+                            "task_id": "TASK-A",
+                            "task_generation": 3,
+                            "target_agent": "Codex",
+                            "delivery_endpoint_id": "codex",
+                            "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                            "message": ev_a.get("message") or "invalid A missing receipt",
+                            "metadata": {"task_generation": 3, "task": dict(task_a)},
+                        },
+                    )
+                elif invalid_a_mode == "meta_queue_event_id":
+                    runtime_state.store_queue_event(
+                        rt,
+                        {
+                            "event_id": invalid_a_event_id,
+                            "event_key": ev_a["key"],
+                            "created_at": "2026-12-13T00:09:59Z",
+                            "task_id": "TASK-A",
+                            "task_generation": 3,
+                            "target_agent": "Codex",
+                            "delivery_endpoint_id": "codex",
+                            "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                            "recovery_receipt_id": rcpt_id,
+                            "message": ev_a.get("message") or "invalid A meta qid",
+                            "metadata": {
+                                "task_generation": 3,
+                                "recovery_receipt_id": rcpt_id,
+                                "queue_event_id": "evt-other",
+                                "task": dict(task_a),
+                            },
+                        },
+                    )
+                else:
+                    raise ValueError(f"unsupported invalid_a_mode={invalid_a_mode}")
+            if queue_b:
+                ev_b = supervisor.build_dispatch_event(
+                    task_b, str(task_b["owner"]), supervisor.REASON_OWNED_READY, task_map, config=self.config
+                )
+                runtime_state.store_queue_event(
+                    rt,
+                    {
+                        "event_id": "evt-mmmm",
+                        "event_key": ev_b["key"],
+                        "created_at": b_created_at,
+                        "task_id": "TASK-B",
+                        "task_generation": 1,
+                        "target_agent": str(task_b["owner"]),
+                        "delivery_endpoint_id": str(task_b["owner"]).lower(),
+                        "reason": supervisor.REASON_OWNED_READY,
+                        "message": ev_b.get("message") or "wake TASK-B",
+                        "metadata": {"task_generation": 1, "task": dict(task_b)},
+                    },
+                )
+            if valid_a_event_id is not None:
+                runtime_state.store_queue_event(
+                    rt,
+                    {
+                        "event_id": valid_a_event_id,
+                        "event_key": ev_a["key"],
+                        "created_at": valid_a_created_at,
+                        "task_id": "TASK-A",
+                        "task_generation": 3,
+                        "target_agent": "Codex",
+                        "delivery_endpoint_id": "codex",
+                        "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                        "recovery_receipt_id": rcpt_id,
+                        "message": ev_a.get("message") or "valid A receipt",
+                        "metadata": {
+                            "task_generation": 3,
+                            "recovery_receipt_id": rcpt_id,
+                            "task": dict(task_a),
+                        },
+                    },
+                )
+
+        def _run_cycles_spy(cycles: int, *, run_id_prefix: str = "run") -> list[tuple[str, str, str]]:
+            delivered: list[tuple[str, str, str]] = []
+            seq = 0
+            for _ in range(cycles):
+                step_delivered: list[tuple[str, str]] = []
+
+                def _run_id_factory(req) -> str:
+                    nonlocal seq
+                    seq += 1
+                    return f"{run_id_prefix}-{req.task_id}-{seq}"
+
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=_run_id_factory)
+                with stack, self._real_ai_status_bridge() as real_drain:
+                    fake_adapter = supervisor.build_adapter("codex", config=self.config)
+                    orig_deliver = fake_adapter.deliver
+
+                    def _spy_deliver(req, _orig=orig_deliver):
+                        res = _orig(req)
+                        step_delivered.append((str(req.task_id), str(res.run_id)))
+                        return res
+
+                    with (
+                        mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                    ):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+                if step_delivered:
+                    rt_step = runtime_state.load_runtime_state(self.config)
+                    workers_step = rt_step.get("workers") or {}
+                    for tid, rid in step_delivered:
+                        qid = str((workers_step.get(rid) or {}).get("queue_event_id") or "")
+                        delivered.append((tid, qid, rid))
+            return delivered
+
+        def _complete_task_b(run_id: str) -> None:
+            rt = runtime_state.load_runtime_state(self.config)
+            worker = rt["workers"][run_id]
+            worker["status"] = "completed"
+            self._mark_worker_exited(worker)
+            supervisor.finalize_queue_event_record(self.config, rt, worker, "completed")
+            runtime_state.save_runtime_state(self.config, rt)
+            st = supervisor.load_status(self.config)
+            for item in st["tasks"]:
+                if item["id"] == "TASK-B":
+                    item["status"] = "done"
+                    item["generation"] = int(item.get("generation") or 1) + 1
+            self._seed_canonical(st)
+
+        # Case 1a: Earlier invalid evt-aaaa (00:09:59Z) + evt-mmmm (00:10:00Z, B) + evt-zzzz (00:10:00Z, valid A)
+        # on 1 slot (tested with max_dispatches_per_tick=1 and 4):
+        # 5 cycles launch B without starvation, keep evt-aaaa pending/inconsistent, keep evt-zzzz alive;
+        # after B completes, 3 cycles launch evt-zzzz ONCE and materialize rcpt ONCE.
+        for tick_limit in (1, 4):
+            with self.subTest(case="case1a_one_slot", max_dispatches_per_tick=tick_limit):
+                rcpt_1a, task_a_1a, task_b_1a = _seed_recovery_board(
+                    max_concurrent=1, max_per_tick=tick_limit
+                )
+                rt_1a = runtime_state.load_runtime_state(self.config)
+                _store_a_and_b_events(
+                    rt_1a,
+                    rcpt_id=rcpt_1a,
+                    task_a=task_a_1a,
+                    task_b=task_b_1a,
+                    invalid_a_event_id="evt-aaaa",
+                    invalid_a_mode="missing_receipt",
+                    valid_a_event_id="evt-zzzz",
+                )
+                runtime_state.save_runtime_state(self.config, rt_1a)
+
+                # Direct launch check still rejects invalid evt-aaaa.
+                st_1a_init = supervisor.load_status(self.config)
+                bad_ok, _ = supervisor._validate_queue_launch_binding(
+                    record=rt_1a["queue"]["events"]["evt-aaaa"],
+                    event=rt_1a["queue"]["events"]["evt-aaaa"]["intent"],
+                    event_id="evt-aaaa",
+                    task_id="TASK-A",
+                    expected_task_generation=3,
+                    canonical_status=st_1a_init,
+                    task=task_a_1a,
+                    runtime_state=rt_1a,
+                    config=self.config,
+                )
+                self.assertFalse(bad_ok)
+
+                delivered_1a = _run_cycles_spy(5, run_id_prefix="run-1a")
+                self.assertEqual(delivered_1a, [("TASK-B", "evt-mmmm", "run-1a-TASK-B-1")])
+                rt_1a_mid = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_1a_mid)
+                self.assertEqual(rt_1a_mid["queue"]["events"]["evt-aaaa"]["status"], "pending")
+                self.assertIn(
+                    rt_1a_mid["queue"]["events"]["evt-aaaa"].get("last_wait_reason"),
+                    {"inconsistent_queue_intent_binding", "global_capacity_reached"},
+                )
+                self.assertEqual(rt_1a_mid["queue"]["events"]["evt-mmmm"]["status"], "started")
+                self.assertNotEqual(rt_1a_mid["queue"]["events"]["evt-zzzz"]["status"], "completed")
+                self.assertNotEqual(
+                    rt_1a_mid["queue"]["events"]["evt-zzzz"].get("skip_reason"),
+                    "task_pending",
+                )
+                st_1a_mid = supervisor.load_status(self.config)
+                self.assertEqual(
+                    st_1a_mid[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_1a]["status"],
+                    "reassigned",
+                )
+
+                _complete_task_b("run-1a-TASK-B-1")
+                delivered_1a_after = _run_cycles_spy(3, run_id_prefix="run-1a-after")
+                self.assertEqual(
+                    delivered_1a_after,
+                    [("TASK-A", "evt-zzzz", "run-1a-after-TASK-A-1")],
+                )
+                rt_1a_end = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_1a_end)
+                self.assertEqual(rt_1a_end["queue"]["events"]["evt-zzzz"]["status"], "started")
+                self.assertEqual(
+                    rt_1a_end["workers"]["run-1a-after-TASK-A-1"]["queue_event_id"],
+                    "evt-zzzz",
+                )
+                st_1a_end = supervisor.load_status(self.config)
+                self.assertEqual(
+                    st_1a_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_1a]["status"],
+                    "materialized",
+                )
+                self.assertEqual(
+                    st_1a_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_1a]["replacement"]["queue_event_id"],
+                    "evt-zzzz",
+                )
+                mat_events_1a = [
+                    json.loads(line)
+                    for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and json.loads(line).get("type") == "worker_lost_lease_recovery_materialized"
+                ]
+                self.assertEqual([e.get("task_id") for e in mat_events_1a], ["TASK-A"])
+
+                # Repair evt-aaaa post-materialization; confirm no duplicate launch/materialization.
+                rt_1a_fix = runtime_state.load_runtime_state(self.config)
+                q_bad = rt_1a_fix["queue"]["events"]["evt-aaaa"]
+                q_bad["recovery_receipt_id"] = rcpt_1a
+                q_bad["intent"]["recovery_receipt_id"] = rcpt_1a
+                q_bad["intent"]["metadata"]["recovery_receipt_id"] = rcpt_1a
+                runtime_state.save_runtime_state(self.config, rt_1a_fix)
+                self.assertEqual(_run_cycles_spy(2, run_id_prefix="run-1a-post"), [])
+                mat_events_1a_post = [
+                    json.loads(line)
+                    for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and json.loads(line).get("type") == "worker_lost_lease_recovery_materialized"
+                ]
+                self.assertEqual(len(mat_events_1a_post), 1)
+
+        # Case 1b: 4 slots with same 3 events (evt-aaaa at 00:09:59Z, evt-mmmm, evt-zzzz at 00:10:00Z):
+        # 3 cycles deliver B (evt-mmmm) and A (evt-zzzz) ONCE each, materializing rcpt ONCE on evt-zzzz.
+        rcpt_1b, task_a_1b, task_b_1b = _seed_recovery_board(max_concurrent=4, max_per_tick=4)
+        rt_1b = runtime_state.load_runtime_state(self.config)
+        _store_a_and_b_events(
+            rt_1b,
+            rcpt_id=rcpt_1b,
+            task_a=task_a_1b,
+            task_b=task_b_1b,
+            invalid_a_event_id="evt-aaaa",
+            invalid_a_mode="missing_receipt",
+            valid_a_event_id="evt-zzzz",
+        )
+        runtime_state.save_runtime_state(self.config, rt_1b)
+        delivered_1b = _run_cycles_spy(3, run_id_prefix="run-1b")
+        self.assertEqual(
+            delivered_1b,
+            [
+                ("TASK-B", "evt-mmmm", "run-1b-TASK-B-1"),
+                ("TASK-A", "evt-zzzz", "run-1b-TASK-A-2"),
+            ],
+        )
+        rt_1b_end = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_1b_end)
+        self.assertEqual(rt_1b_end["queue"]["events"]["evt-aaaa"]["status"], "completed")
+        self.assertEqual(rt_1b_end["queue"]["events"]["evt-aaaa"].get("skip_reason"), "task_already_active")
+        st_1b_end = supervisor.load_status(self.config)
+        self.assertEqual(
+            st_1b_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_1b]["status"],
+            "materialized",
+        )
+        self.assertEqual(
+            st_1b_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_1b]["replacement"]["queue_event_id"],
+            "evt-zzzz",
+        )
+
+        # Case 2a: No duplicate, A first with intent.metadata.queue_event_id="evt-other", 1 slot, pre-queued B:
+        # 3 cycles run B without starvation; repair evt-aaaa -> 3 cycles launch A ONCE and materialize ONCE.
+        rcpt_2a, task_a_2a, task_b_2a = _seed_recovery_board(max_concurrent=1, max_per_tick=1)
+        rt_2a = runtime_state.load_runtime_state(self.config)
+        _store_a_and_b_events(
+            rt_2a,
+            rcpt_id=rcpt_2a,
+            task_a=task_a_2a,
+            task_b=task_b_2a,
+            invalid_a_event_id="evt-aaaa",
+            invalid_a_mode="meta_queue_event_id",
+            valid_a_event_id=None,
+        )
+        runtime_state.save_runtime_state(self.config, rt_2a)
+        delivered_2a = _run_cycles_spy(3, run_id_prefix="run-2a")
+        self.assertEqual(delivered_2a, [("TASK-B", "evt-mmmm", "run-2a-TASK-B-1")])
+        rt_2a_mid = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_2a_mid)
+        self.assertEqual(rt_2a_mid["queue"]["events"]["evt-aaaa"]["status"], "pending")
+        self.assertEqual(
+            rt_2a_mid["queue"]["events"]["evt-aaaa"].get("last_wait_reason"),
+            "global_capacity_reached",
+        )
+        self.assertEqual(
+            [
+                qid
+                for qid, rec in rt_2a_mid["queue"]["events"].items()
+                if (rec.get("intent") or {}).get("task_id") == "TASK-A"
+            ],
+            ["evt-aaaa"],
+        )
+        _complete_task_b("run-2a-TASK-B-1")
+        # Once the single slot is free again, un-repaired evt-aaaa still fails closed as inconsistent_queue_intent_binding.
+        self.assertEqual(_run_cycles_spy(1, run_id_prefix="run-2a-pre-repair"), [])
+        rt_2a_pre = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(rt_2a_pre["queue"]["events"]["evt-aaaa"]["status"], "pending")
+        self.assertEqual(
+            rt_2a_pre["queue"]["events"]["evt-aaaa"].get("last_wait_reason"),
+            "inconsistent_queue_intent_binding",
+        )
+        rt_2a_fix = runtime_state.load_runtime_state(self.config)
+        rt_2a_fix["queue"]["events"]["evt-aaaa"]["intent"]["metadata"]["queue_event_id"] = "evt-aaaa"
+        runtime_state.save_runtime_state(self.config, rt_2a_fix)
+        delivered_2a_after = _run_cycles_spy(3, run_id_prefix="run-2a-after")
+        self.assertEqual(
+            delivered_2a_after,
+            [("TASK-A", "evt-aaaa", "run-2a-after-TASK-A-1")],
+        )
+        st_2a_end = supervisor.load_status(self.config)
+        self.assertEqual(
+            st_2a_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_2a]["status"],
+            "materialized",
+        )
+        self.assertEqual(
+            st_2a_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_2a]["replacement"]["queue_event_id"],
+            "evt-aaaa",
+        )
+
+        # Case 2b: No duplicate, A first with intent.metadata.queue_event_id="evt-other", 1 slot, UNQUEUED B on SAME agent Codex:
+        # 3 cycles plan & launch B on codex; removing invalid evt-aaaa allows recovery to reserve & materialize A ONCE.
+        rcpt_2b, task_a_2b, task_b_2b = _seed_recovery_board(
+            task_b_owner="Codex", max_concurrent=1, max_per_tick=1
+        )
+        rt_2b = runtime_state.load_runtime_state(self.config)
+        _store_a_and_b_events(
+            rt_2b,
+            rcpt_id=rcpt_2b,
+            task_a=task_a_2b,
+            task_b=task_b_2b,
+            invalid_a_event_id="evt-aaaa",
+            invalid_a_mode="meta_queue_event_id",
+            valid_a_event_id=None,
+            queue_b=False,
+        )
+        runtime_state.save_runtime_state(self.config, rt_2b)
+        delivered_2b = _run_cycles_spy(3, run_id_prefix="run-2b")
+        self.assertEqual(len(delivered_2b), 1)
+        self.assertEqual(delivered_2b[0][0], "TASK-B")
+        self.assertEqual(delivered_2b[0][2], "run-2b-TASK-B-1")
+        rt_2b_mid = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_2b_mid)
+        self.assertEqual(rt_2b_mid["queue"]["events"]["evt-aaaa"]["status"], "pending")
+        self.assertEqual(
+            rt_2b_mid["queue"]["events"]["evt-aaaa"].get("last_wait_reason"),
+            "global_capacity_reached",
+        )
+        _complete_task_b("run-2b-TASK-B-1")
+        rt_2b_fix = runtime_state.load_runtime_state(self.config)
+        rt_2b_fix["queue"]["events"].pop("evt-aaaa", None)
+        runtime_state.save_runtime_state(self.config, rt_2b_fix)
+        delivered_2b_after = _run_cycles_spy(3, run_id_prefix="run-2b-after")
+        self.assertEqual(len(delivered_2b_after), 1)
+        self.assertEqual(delivered_2b_after[0][0], "TASK-A")
+        st_2b_end = supervisor.load_status(self.config)
+        self.assertEqual(
+            st_2b_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_2b]["status"],
+            "materialized",
+        )
+        self.assertEqual(
+            st_2b_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_2b]["replacement"]["queue_event_id"],
+            delivered_2b_after[0][1],
+        )
+
+        # Control 1: FIFO between valid tasks is unchanged (valid evt-bbbb for A beats evt-mmmm for B on 1 slot).
+        rcpt_fifo, task_a_fifo, task_b_fifo = _seed_recovery_board(max_concurrent=1, max_per_tick=1)
+        rt_fifo = runtime_state.load_runtime_state(self.config)
+        _store_a_and_b_events(
+            rt_fifo,
+            rcpt_id=rcpt_fifo,
+            task_a=task_a_fifo,
+            task_b=task_b_fifo,
+            invalid_a_event_id="evt-aaaa",
+            invalid_a_mode="missing_receipt",
+            valid_a_event_id="evt-bbbb",
+            valid_a_created_at="2026-12-13T00:10:00Z",
+            b_created_at="2026-12-13T00:10:00Z",
+        )
+        runtime_state.save_runtime_state(self.config, rt_fifo)
+        delivered_fifo = _run_cycles_spy(1, run_id_prefix="run-fifo")
+        self.assertEqual(delivered_fifo, [("TASK-A", "evt-bbbb", "run-fifo-TASK-A-1")])
+
+        # Control 2: Direct accounting exclusion checks keep valid pending & already-started rows while excluding invalid rows.
+        rcpt_acct, task_a_acct, task_b_acct = _seed_recovery_board(max_concurrent=1, max_per_tick=1)
+        task_a_acct["execution_resources"] = ["pantheon-dev"]
+        st_acct = supervisor.load_status(self.config)
+        st_acct["tasks"] = [task_a_acct, task_b_acct]
+        self._seed_canonical(st_acct)
+        rt_acct = runtime_state.load_runtime_state(self.config)
+        _store_a_and_b_events(
+            rt_acct,
+            rcpt_id=rcpt_acct,
+            task_a=task_a_acct,
+            task_b=task_b_acct,
+            invalid_a_event_id="evt-aaaa",
+            invalid_a_mode="meta_queue_event_id",
+            valid_a_event_id=None,
+        )
+        task_map_acct = {"TASK-A": task_a_acct, "TASK-B": task_b_acct}
+        evs_acct = supervisor.queue_events(rt_acct)
+        self.assertEqual(
+            supervisor.outstanding_delivery_indexes(self.config, rt_acct, evs_acct, task_map_acct, status=st_acct)[1],
+            {("TASK-B", "Codex2")},
+        )
+        self.assertEqual(
+            supervisor.agent_dispatch_loads(self.config, rt_acct, {"running"}, evs_acct, task_map_acct, status=st_acct),
+            {"Codex2": [3]},
+        )
+        self.assertEqual(
+            supervisor.queued_account_counts(self.config, rt_acct, evs_acct, task_map_acct, status=st_acct),
+            {"codex2_account": 1},
+        )
+        self.assertEqual(
+            supervisor.queued_execution_resource_counts(self.config, rt_acct, evs_acct, task_map_acct, status=st_acct),
+            {},
+        )
+        # Already-started row with lease_owner/run_id is NOT excluded even if receipt were later modified.
+        rt_acct["queue"]["events"]["evt-aaaa"]["status"] = "started"
+        rt_acct["queue"]["events"]["evt-aaaa"]["lease_owner"] = "run-live-a"
+        rt_acct["queue"]["events"]["evt-aaaa"]["run_id"] = "run-live-a"
+        self.assertEqual(
+            supervisor.outstanding_delivery_indexes(self.config, rt_acct, evs_acct, task_map_acct, status=st_acct)[1],
+            {("TASK-A", "Codex"), ("TASK-B", "Codex2")},
+        )
+        self.assertEqual(
+            supervisor.queued_execution_resource_counts(self.config, rt_acct, evs_acct, task_map_acct, status=st_acct),
+            {"pantheon-dev": 1},
+        )
+
     def test_p1_same_role_review_handoff_after_evicted_reviewer_recovery_and_stale_negatives(self) -> None:
         def _pr_binding(*, head_sha: str, blob_sha: str, pr: int = 100) -> dict[str, Any]:
             return {

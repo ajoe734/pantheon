@@ -1718,6 +1718,9 @@ def queued_account_counts(
     state: dict[str, Any],
     events: list[dict[str, Any]] | None = None,
     task_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    status: Mapping[str, Any] | None = None,
+    exclude_event_ids: set[str] | None = None,
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
     queue_records = state.get("queue", {}).get("events", {})
@@ -1730,9 +1733,22 @@ def queued_account_counts(
     if events is None:
         events = queue_events(state)
     queued_events = events
+    inconsistent_event_ids = (
+        exclude_event_ids
+        if exclude_event_ids is not None
+        else _proven_inconsistent_recovery_queue_rows(
+            config,
+            state,
+            queued_events,
+            task_map=task_map,
+            status=status,
+        )[0]
+    )
     for event in queued_events:
         event_id = str(event.get("event_id") or "")
         if not event_id:
+            continue
+        if event_id in inconsistent_event_ids:
             continue
         if event_id in active_queue_event_ids:
             continue
@@ -1813,6 +1829,9 @@ def queued_execution_resource_counts(
     state: dict[str, Any],
     events: list[dict[str, Any]] | None = None,
     task_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    status: Mapping[str, Any] | None = None,
+    exclude_event_ids: set[str] | None = None,
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
     if task_map is None:
@@ -1830,11 +1849,22 @@ def queued_execution_resource_counts(
         and worker.get("queue_event_id")
     }
     queued_events = queue_events(state) if events is None else events
+    inconsistent_event_ids = (
+        exclude_event_ids
+        if exclude_event_ids is not None
+        else _proven_inconsistent_recovery_queue_rows(
+            config,
+            state,
+            queued_events,
+            task_map=task_map,
+            status=status,
+        )[0]
+    )
     for event in queued_events:
         if not isinstance(event, Mapping):
             continue
         event_id = str(event.get("event_id") or "")
-        if not event_id or event_id in active_queue_event_ids:
+        if not event_id or event_id in inconsistent_event_ids or event_id in active_queue_event_ids:
             continue
         record = queue_records.get(event_id, {})
         if not isinstance(record, Mapping):
@@ -5094,6 +5124,209 @@ def _validate_queue_launch_binding(
             else:
                 return False, ""
     return True, validated_receipt
+
+
+def _queue_event_is_recovery_related(
+    record: Mapping[str, Any] | None,
+    event: Mapping[str, Any],
+    *,
+    canonical_status: Mapping[str, Any] | None = None,
+    task: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when a queue row or its task carries worker-recovery state."""
+
+    if isinstance(record, Mapping):
+        if str(record.get("recovery_receipt_id") or "").strip():
+            return True
+        intent = record.get("intent")
+        if isinstance(intent, Mapping) and _event_has_recovery_receipt(intent):
+            return True
+    if _event_has_recovery_receipt(event):
+        return True
+    if isinstance(task, Mapping):
+        pointer = task.get(WORKER_RECOVERY_TASK_KEY)
+        if isinstance(pointer, Mapping):
+            if str(pointer.get("status") or "").strip() in {"pending", "held", "reassigned"}:
+                return True
+            if (
+                isinstance(record, Mapping)
+                and str(record.get("last_wait_reason") or "").strip()
+                == "inconsistent_queue_intent_binding"
+            ):
+                return True
+        elif pointer not in (None, {}, []):
+            return True
+        if (
+            isinstance(canonical_status, Mapping)
+            and _canonical_worker_recovery_receipt(dict(canonical_status), dict(task))
+            is not None
+        ):
+            return True
+    return False
+
+
+def _is_proven_inconsistent_recovery_queue_event(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    event: Mapping[str, Any],
+    record: Mapping[str, Any] | None,
+    *,
+    task_map: Mapping[str, Any] | None = None,
+    status: Mapping[str, Any] | None = None,
+    active_queue_event_ids: set[str] | None = None,
+) -> bool:
+    """Return True only when an unlaunched recovery queue row fails launch binding."""
+
+    if not isinstance(event, Mapping):
+        return False
+    event_id = str(event.get("event_id") or "").strip()
+    task_id = str(event.get("task_id") or "").strip()
+    if not event_id or not task_id:
+        return False
+
+    record_map = record if isinstance(record, Mapping) else {}
+    record_status = str(record_map.get("status") or "")
+    if record_status in {"completed", "failed"}:
+        return False
+    if (
+        record_status in {"started", "waiting_approval"}
+        and record_map.get("lease_owner")
+        and record_map.get("run_id")
+    ):
+        return False
+    if active_queue_event_ids is None:
+        active_statuses = normalized_status_set(
+            ready_dispatch_settings(config).get("active_worker_statuses"), []
+        )
+        active_queue_event_ids = {
+            str(worker.get("queue_event_id") or "").strip()
+            for worker in ((state.get("workers") or {}) if isinstance(state, Mapping) else {}).values()
+            if isinstance(worker, Mapping)
+            and str(worker.get("status") or "") in active_statuses
+            and str(worker.get("queue_event_id") or "").strip()
+        }
+    if event_id in active_queue_event_ids:
+        return False
+
+    raw_task = task_map.get(task_id) if isinstance(task_map, Mapping) else None
+    task = raw_task if isinstance(raw_task, Mapping) else None
+    if not _queue_event_is_recovery_related(
+        record_map,
+        event,
+        canonical_status=status,
+        task=task,
+    ):
+        return False
+
+    parent_run_id = (
+        str(
+            record_map.get("retry_parent_run_id")
+            or record_map.get("approval_parent_run_id")
+            or ""
+        ).strip()
+        or None
+    )
+    binding_ok, _ = _validate_queue_launch_binding(
+        record=record_map,
+        event=event,
+        event_id=event_id,
+        task_id=task_id,
+        expected_task_generation=event.get("task_generation"),
+        canonical_status=status,
+        task=task,
+        runtime_state=state,
+        parent_run_id=parent_run_id,
+        config=config,
+    )
+    return not binding_ok
+
+
+def _proven_inconsistent_recovery_queue_rows(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    events: list[dict[str, Any]] | None = None,
+    *,
+    task_map: Mapping[str, Any] | None = None,
+    status: Mapping[str, Any] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Collect (event_ids, task_ids) for unlaunched recovery rows failing launch binding."""
+
+    if not isinstance(state, Mapping):
+        return set(), set()
+    queued_events = queue_events(dict(state)) if events is None else events
+    if not queued_events:
+        return set(), set()
+
+    active_statuses = normalized_status_set(
+        ready_dispatch_settings(config).get("active_worker_statuses"), []
+    )
+    active_queue_event_ids = {
+        str(worker.get("queue_event_id") or "").strip()
+        for worker in (state.get("workers") or {}).values()
+        if isinstance(worker, Mapping)
+        and str(worker.get("status") or "") in active_statuses
+        and str(worker.get("queue_event_id") or "").strip()
+    }
+    queue_records = (state.get("queue") or {}).get("events") or {}
+    if not isinstance(queue_records, Mapping):
+        queue_records = {}
+    lookup_task_map = (
+        task_index_from_status(config, dict(status))
+        if isinstance(status, Mapping)
+        else task_map
+    )
+
+    bad_event_ids: set[str] = set()
+    bad_task_ids: set[str] = set()
+    for event in queued_events:
+        if not isinstance(event, Mapping):
+            continue
+        event_id = str(event.get("event_id") or "").strip()
+        if not event_id:
+            continue
+        record = queue_records.get(event_id, {})
+        if _is_proven_inconsistent_recovery_queue_event(
+            config,
+            state,
+            event,
+            record if isinstance(record, Mapping) else {},
+            task_map=lookup_task_map,
+            status=status,
+            active_queue_event_ids=active_queue_event_ids,
+        ):
+            bad_event_ids.add(event_id)
+            task_id = str(event.get("task_id") or "").strip()
+            if task_id:
+                bad_task_ids.add(task_id)
+    return bad_event_ids, bad_task_ids
+
+
+def _runtime_state_without_queue_event_ids(
+    state: dict[str, Any],
+    excluded_event_ids: set[str],
+) -> dict[str, Any]:
+    """Return a shallow state view excluding specific queue row ids from endpoint/slot accounting."""
+
+    if not excluded_event_ids or not isinstance(state, Mapping):
+        return state
+    queue = state.get("queue")
+    if not isinstance(queue, Mapping):
+        return state
+    events = queue.get("events")
+    if not isinstance(events, Mapping):
+        return state
+    filtered_events = {
+        qid: rec
+        for qid, rec in events.items()
+        if str(qid or "").strip() not in excluded_event_ids
+    }
+    return {
+        **state,
+        "queue": {
+            **queue,
+            "events": filtered_events,
+        },
+    }
 
 
 def build_request(
@@ -15782,8 +16015,21 @@ def reconcile_unavailable_assignments(
     )
     _active_agents, active_pairs = active_worker_indexes(state, active_statuses)
     task_map = {str(task.get("id") or ""): task for task in tasks}
+    inconsistent_event_ids, _ = _proven_inconsistent_recovery_queue_rows(
+        config,
+        state,
+        task_map=task_map,
+        status=status,
+    )
+    accounting_state = _runtime_state_without_queue_event_ids(
+        state, inconsistent_event_ids
+    )
     _pending_agents, pending_pairs, _pending_keys = outstanding_delivery_indexes(
-        config, state, task_map=task_map
+        config,
+        accounting_state,
+        task_map=task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     active_task_ids = {task_id for task_id, _agent in active_pairs if task_id}
     pending_agents_by_task: dict[str, set[str]] = {}
@@ -15802,7 +16048,14 @@ def reconcile_unavailable_assignments(
     review_statuses = normalized_status_set(
         ready_dispatch_settings(config).get("review_statuses"), ["review"]
     )
-    agent_loads = agent_dispatch_loads(config, state, active_statuses, task_map=task_map)
+    agent_loads = agent_dispatch_loads(
+        config,
+        accounting_state,
+        active_statuses,
+        task_map=task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
+    )
     load_balance_watch = state.setdefault("load_balance_watch", {})
     changed = False
     for stale_task_id in [tid for tid in load_balance_watch if tid not in task_map]:
@@ -16003,17 +16256,24 @@ def reconcile_unavailable_assignments(
             # earlier moves before the next dispatch pass reserves real slots.
             candidate = dict(task, owner=pair[0], reviewer=pair[1], generation=task_generation(task) + 1)
             candidate.pop(REVIEW_REQUEUE_INTENT_KEY)
-            accounts = queued_account_counts(config, state, queue_events(state), task_map)
+            accounts = queued_account_counts(
+                config,
+                accounting_state,
+                queue_events(accounting_state),
+                task_map,
+                status=status,
+                exclude_event_ids=inconsistent_event_ids,
+            )
             for action in actions:
                 target = action[action["role"]]
                 account = action["account"] or agent_account_id(config, normalize_agent_id(target))
                 accounts[account] = accounts.get(account, 0) + 1
             replacement = evaluate_task_delivery_admission(
-                config, state, candidate, reviewer, task_resolver_for_config(config, task_map),
+                config, accounting_state, candidate, reviewer, task_resolver_for_config(config, task_map),
                 active_task_ids=active_task_ids,
                 pending_task_ids=set(pending_agents_by_task) | {a["task_id"] for a in actions},
                 agent_loads=agent_loads,
-                active_account_loads=active_account_counts(config, state, active_statuses),
+                active_account_loads=active_account_counts(config, accounting_state, active_statuses),
                 pending_account_loads=accounts,
                 provisional_reserved_endpoint_ids=reserved_endpoints,
             )
@@ -16023,7 +16283,14 @@ def reconcile_unavailable_assignments(
             continue
         new_owner, new_reviewer = pair
         if is_load_balance:
-            current_loads = agent_dispatch_loads(config, state, active_statuses, task_map=task_map)
+            current_loads = agent_dispatch_loads(
+                config,
+                accounting_state,
+                active_statuses,
+                task_map=task_map,
+                status=status,
+                exclude_event_ids=inconsistent_event_ids,
+            )
             owner_capacity = agent_dispatch_capacity(config, normalize_agent_id(new_owner))
             assigned_in_cycle = sum(1 for a in actions if a.get("owner") == new_owner)
             candidate_key = canonical_agent_name(config, new_owner) or new_owner
@@ -17876,15 +18143,36 @@ def _worker_recovery_candidate_has_capacity(
     settings = ready_dispatch_settings(config)
     active_statuses = normalized_status_set(settings.get("active_worker_statuses"), [])
     queued = queue_events(state)
-    _active_agents, active_pairs = active_worker_indexes(state, active_statuses)
+    inconsistent_event_ids, _ = _proven_inconsistent_recovery_queue_rows(
+        config,
+        state,
+        queued,
+        status=status,
+    )
+    accounting_state = _runtime_state_without_queue_event_ids(
+        state, inconsistent_event_ids
+    )
+    _active_agents, active_pairs = active_worker_indexes(accounting_state, active_statuses)
     _pending_agents, pending_pairs, _pending_keys = outstanding_delivery_indexes(
-        config, state, queued, task_map
+        config,
+        accounting_state,
+        queued,
+        task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     active_task_ids = {task_id for task_id, _agent in active_pairs if task_id}
     pending_task_ids = {task_id for task_id, _agent in pending_pairs if task_id}
-    active_resources = active_execution_resource_counts(state, task_map, active_statuses)
+    active_resources = active_execution_resource_counts(
+        accounting_state, task_map, active_statuses
+    )
     pending_resources = queued_execution_resource_counts(
-        config, state, queued, task_map
+        config,
+        accounting_state,
+        queued,
+        task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     configured_limits = settings.get("execution_resource_limits")
     resource_limits = (
@@ -17894,7 +18182,7 @@ def _worker_recovery_candidate_has_capacity(
     )
     decision = evaluate_task_delivery_admission(
         config,
-        state,
+        accounting_state,
         candidate,
         target_agent,
         task_resolver_for_config(config, task_map),
@@ -17902,11 +18190,24 @@ def _worker_recovery_candidate_has_capacity(
         active_task_ids=active_task_ids,
         pending_task_ids=pending_task_ids,
         agent_loads=agent_dispatch_loads(
-            config, state, active_statuses, queued, task_map
+            config,
+            accounting_state,
+            active_statuses,
+            queued,
+            task_map,
+            status=status,
+            exclude_event_ids=inconsistent_event_ids,
         ),
-        active_account_loads=active_account_counts(config, state, active_statuses),
+        active_account_loads=active_account_counts(
+            config, accounting_state, active_statuses
+        ),
         pending_account_loads=queued_account_counts(
-            config, state, queued, task_map
+            config,
+            accounting_state,
+            queued,
+            task_map,
+            status=status,
+            exclude_event_ids=inconsistent_event_ids,
         ),
         active_resource_loads=active_resources,
         pending_resource_loads=pending_resources,
@@ -19992,15 +20293,31 @@ def outstanding_delivery_indexes(
     state: dict[str, Any],
     events: list[dict[str, Any]] | None = None,
     task_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    status: Mapping[str, Any] | None = None,
+    exclude_event_ids: set[str] | None = None,
 ) -> tuple[set[str], set[tuple[str, str]], set[str]]:
     agents: set[str] = set()
     task_agents: set[tuple[str, str]] = set()
     event_keys: set[str] = set()
     queue_records = state.get("queue", {}).get("events", {})
     queued_events = queue_events(state) if events is None else events
+    inconsistent_event_ids = (
+        exclude_event_ids
+        if exclude_event_ids is not None
+        else _proven_inconsistent_recovery_queue_rows(
+            config,
+            state,
+            queued_events,
+            task_map=task_map,
+            status=status,
+        )[0]
+    )
     for event in queued_events:
         event_id = event.get("event_id")
         if not event_id:
+            continue
+        if str(event_id).strip() in inconsistent_event_ids:
             continue
         record = queue_records.get(event_id, {})
         if str(record.get("status") or "") in {"completed", "failed"}:
@@ -21144,6 +21461,9 @@ def agent_dispatch_loads(
     active_statuses: set[str],
     events: list[dict[str, Any]] | None = None,
     task_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    status: Mapping[str, Any] | None = None,
+    exclude_event_ids: set[str] | None = None,
 ) -> dict[str, list[int]]:
     loads: dict[str, list[int]] = {}
     represented_queue_event_ids: set[str] = set()
@@ -21165,9 +21485,22 @@ def agent_dispatch_loads(
 
     queue_records = state.get("queue", {}).get("events", {})
     queued_events = queue_events(state) if events is None else events
+    inconsistent_event_ids = (
+        exclude_event_ids
+        if exclude_event_ids is not None
+        else _proven_inconsistent_recovery_queue_rows(
+            config,
+            state,
+            queued_events,
+            task_map=task_map,
+            status=status,
+        )[0]
+    )
     for event in queued_events:
         event_id = str(event.get("event_id") or "")
         if not event_id:
+            continue
+        if event_id in inconsistent_event_ids:
             continue
         if event_id in represented_queue_event_ids:
             continue
@@ -21779,22 +22112,21 @@ def evaluate_queued_delivery_admission(
     event_id = str(event.get("event_id") or "")
     if task is None or not endpoint_id or not target_agent:
         return None
+    bad_event_ids, _ = _proven_inconsistent_recovery_queue_rows(
+        config,
+        state,
+        queue_events,
+        task_map=task_map,
+        status=status,
+    )
+    excluded_ids = bad_event_ids | {event_id}
     other_events = [
         candidate
         for candidate in queue_events
-        if str(candidate.get("event_id") or "") != event_id
+        if str(candidate.get("event_id") or "").strip() not in excluded_ids
         and _queue_event_precedes(candidate, event)
     ]
-    queue = state.get("queue", {})
-    queue_events_dict = dict(queue.get("events", {})) if isinstance(queue, dict) else {}
-    queue_events_dict.pop(event_id, None)
-    delivery_state = {
-        **state,
-        "queue": {
-            **queue,
-            "events": queue_events_dict,
-        },
-    }
+    delivery_state = _runtime_state_without_queue_event_ids(state, excluded_ids)
     settings = ready_dispatch_settings(config)
     active_statuses = normalized_status_set(settings.get("active_worker_statuses"), [])
     _active_agents, active_pairs = active_worker_indexes(delivery_state, active_statuses)
@@ -21803,21 +22135,39 @@ def evaluate_queued_delivery_admission(
         delivery_state,
         other_events,
         task_map,
+        status=status,
+        exclude_event_ids=excluded_ids,
     )
     active_task_ids = {item for item, _agent in active_pairs if item}
     pending_task_ids = {item for item, _agent in pending_pairs if item}
     agent_loads = agent_dispatch_loads(
-        config, delivery_state, active_statuses, other_events, task_map
+        config,
+        delivery_state,
+        active_statuses,
+        other_events,
+        task_map,
+        status=status,
+        exclude_event_ids=excluded_ids,
     )
     active_accounts = active_account_counts(config, delivery_state, active_statuses)
     pending_accounts = queued_account_counts(
-        config, delivery_state, other_events, task_map
+        config,
+        delivery_state,
+        other_events,
+        task_map,
+        status=status,
+        exclude_event_ids=excluded_ids,
     )
     active_resources = active_execution_resource_counts(
         delivery_state, task_map, active_statuses
     )
     pending_resources = queued_execution_resource_counts(
-        config, delivery_state, other_events, task_map
+        config,
+        delivery_state,
+        other_events,
+        task_map,
+        status=status,
+        exclude_event_ids=excluded_ids,
     )
     resolver = task_resolver_for_config(config, task_map)
     return evaluate_task_delivery_admission(
@@ -21910,27 +22260,60 @@ def dispatch_ready_tasks(
     task_map = task_index_from_status(config, status)
     task_resolver = task_resolver_for_config(config, task_map)
     active_statuses = normalized_status_set(settings.get("active_worker_statuses"), [])
-    _active_agents, active_task_agents = active_worker_indexes(state, active_statuses)
-    _pending_agents, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(
+    queued_snapshot = (
+        queue_events(state) if queue_events_snapshot is None else queue_events_snapshot
+    )
+    inconsistent_event_ids, inconsistent_task_ids = _proven_inconsistent_recovery_queue_rows(
         config,
         state,
-        queue_events_snapshot,
+        queued_snapshot,
+        task_map=task_map,
+        status=status,
+    )
+    accounting_state = _runtime_state_without_queue_event_ids(
+        state, inconsistent_event_ids
+    )
+    _active_agents, active_task_agents = active_worker_indexes(
+        accounting_state, active_statuses
+    )
+    _pending_agents, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(
+        config,
+        accounting_state,
+        queued_snapshot,
         task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     active_task_ids = {task_id for task_id, _agent_id in active_task_agents if task_id}
     pending_task_ids = {task_id for task_id, _agent_id in pending_task_agents if task_id}
     agent_loads = agent_dispatch_loads(
-        config, state, active_statuses, queue_events_snapshot, task_map
+        config,
+        accounting_state,
+        active_statuses,
+        queued_snapshot,
+        task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
-    active_quota_counts = active_account_counts(config, state, active_statuses)
+    active_quota_counts = active_account_counts(config, accounting_state, active_statuses)
     pending_quota_counts = queued_account_counts(
-        config, state, queue_events_snapshot, task_map
+        config,
+        accounting_state,
+        queued_snapshot,
+        task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     active_resource_counts = active_execution_resource_counts(
-        state, task_map, active_statuses
+        accounting_state, task_map, active_statuses
     )
     pending_resource_counts = queued_execution_resource_counts(
-        config, state, queue_events_snapshot, task_map
+        config,
+        accounting_state,
+        queued_snapshot,
+        task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     configured_resource_limits = settings.get("execution_resource_limits")
     resource_limits = (
@@ -22038,11 +22421,11 @@ def dispatch_ready_tasks(
         candidates: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
         for index, task in enumerate(tasks):
             task_id = str(task.get(task_id_field) or "")
-            if not task_id:
+            if not task_id or task_id in inconsistent_task_ids:
                 continue
             decision = review_only_owner_block(config, task, target_agent) or evaluate_dispatch_candidate(
                 config,
-                state,
+                accounting_state,
                 status,
                 task,
                 target_agent,
@@ -22095,7 +22478,7 @@ def dispatch_ready_tasks(
             # remainder of this plan.
             decision = review_only_owner_block(config, task, target_agent) or evaluate_dispatch_candidate(
                 config,
-                state,
+                accounting_state,
                 status,
                 task,
                 target_agent,
@@ -22267,25 +22650,55 @@ def reserve_dispatch_plan(
     queued_events = queue_events(state)
     dispatch_status = load_status(config)
     task_map = task_index_from_status(config, dispatch_status)
-    _active_agents, active_pairs = active_worker_indexes(state, active_statuses)
-    _pending_agents, pending_pairs, pending_keys = outstanding_delivery_indexes(
+    inconsistent_event_ids, inconsistent_task_ids = _proven_inconsistent_recovery_queue_rows(
         config,
         state,
         queued_events,
+        task_map=task_map,
+        status=dispatch_status,
+    )
+    accounting_state = _runtime_state_without_queue_event_ids(
+        state, inconsistent_event_ids
+    )
+    _active_agents, active_pairs = active_worker_indexes(accounting_state, active_statuses)
+    _pending_agents, pending_pairs, pending_keys = outstanding_delivery_indexes(
+        config,
+        accounting_state,
+        queued_events,
         task_map,
+        status=dispatch_status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     active_task_ids = {task_id for task_id, _agent in active_pairs if task_id}
     pending_task_ids = {task_id for task_id, _agent in pending_pairs if task_id}
     agent_loads = agent_dispatch_loads(
-        config, state, active_statuses, queued_events, task_map
+        config,
+        accounting_state,
+        active_statuses,
+        queued_events,
+        task_map,
+        status=dispatch_status,
+        exclude_event_ids=inconsistent_event_ids,
     )
-    active_accounts = active_account_counts(config, state, active_statuses)
-    pending_accounts = queued_account_counts(config, state, queued_events, task_map)
+    active_accounts = active_account_counts(config, accounting_state, active_statuses)
+    pending_accounts = queued_account_counts(
+        config,
+        accounting_state,
+        queued_events,
+        task_map,
+        status=dispatch_status,
+        exclude_event_ids=inconsistent_event_ids,
+    )
     active_resources = active_execution_resource_counts(
-        state, task_map, active_statuses
+        accounting_state, task_map, active_statuses
     )
     pending_resources = queued_execution_resource_counts(
-        config, state, queued_events, task_map
+        config,
+        accounting_state,
+        queued_events,
+        task_map,
+        status=dispatch_status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     configured_resource_limits = settings.get("execution_resource_limits")
     resource_limits = (
@@ -22324,6 +22737,7 @@ def reserve_dispatch_plan(
             or not is_execution_dispatch_reason(str(event.get("reason") or ""))
             or task_id in active_task_ids
             or task_id in pending_task_ids
+            or task_id in inconsistent_task_ids
             or event_key in pending_keys
         ):
             continue
@@ -22331,9 +22745,12 @@ def reserve_dispatch_plan(
         if not task_obj:
             continue
         endpoint_id = str(event.get("delivery_endpoint_id") or "").strip() or None
+        current_accounting_state = _runtime_state_without_queue_event_ids(
+            state, inconsistent_event_ids
+        )
         admission = evaluate_task_delivery_admission(
             config,
-            state,
+            current_accounting_state,
             task_obj,
             target_agent,
             resolver,
@@ -22357,6 +22774,9 @@ def reserve_dispatch_plan(
         event["provider"] = admission.provider_id
         if not event.get("context_files"):
             event["context_files"] = worker_execution_context_files(task_id)
+        before_queue_ids = set(
+            ((state.get("queue") or {}).get("events") or {}).keys()
+        )
         if not _queue_delivery_event_locked(config, state, event):
             continue
         recovery_receipt_id = str(event.get("recovery_receipt_id") or "")
@@ -22364,6 +22784,8 @@ def reserve_dispatch_plan(
             for queued_event_id, queued_record in (
                 state.get("queue", {}).get("events", {}) or {}
             ).items():
+                if queued_event_id in before_queue_ids:
+                    continue
                 intent = (
                     queued_record.get("intent")
                     if isinstance(queued_record, Mapping)
@@ -22438,22 +22860,52 @@ def explain_dispatch_for_task(
         return {"task_id": task_id, "error": f"Task {task_id} not found", "agents": {}}
     task_resolver = task_resolver_for_config(config, task_map)
     active_statuses = normalized_status_set(settings.get("active_worker_statuses"), [])
-    _active_agents, active_pairs = active_worker_indexes(state, active_statuses)
+    inconsistent_event_ids, _ = _proven_inconsistent_recovery_queue_rows(
+        config,
+        state,
+        task_map=task_map,
+        status=status,
+    )
+    accounting_state = _runtime_state_without_queue_event_ids(
+        state, inconsistent_event_ids
+    )
+    _active_agents, active_pairs = active_worker_indexes(
+        accounting_state, active_statuses
+    )
     _pending_agents, pending_pairs, pending_keys = outstanding_delivery_indexes(
-        config, state, task_map=task_map
+        config,
+        accounting_state,
+        task_map=task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     active_task_ids = {item for item, _agent in active_pairs if item}
     pending_task_ids = {item for item, _agent in pending_pairs if item}
     agent_loads = agent_dispatch_loads(
-        config, state, active_statuses, task_map=task_map
+        config,
+        accounting_state,
+        active_statuses,
+        task_map=task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
-    active_accounts = active_account_counts(config, state, active_statuses)
-    pending_accounts = queued_account_counts(config, state, task_map=task_map)
+    active_accounts = active_account_counts(config, accounting_state, active_statuses)
+    pending_accounts = queued_account_counts(
+        config,
+        accounting_state,
+        task_map=task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
+    )
     active_resources = active_execution_resource_counts(
-        state, task_map, active_statuses
+        accounting_state, task_map, active_statuses
     )
     pending_resources = queued_execution_resource_counts(
-        config, state, task_map=task_map
+        config,
+        accounting_state,
+        task_map=task_map,
+        status=status,
+        exclude_event_ids=inconsistent_event_ids,
     )
     configured_resource_limits = settings.get("execution_resource_limits")
     resource_limits = (
@@ -22508,7 +22960,7 @@ def explain_dispatch_for_task(
             continue
         decision = review_only_owner_block(config, task, target_agent) or evaluate_dispatch_candidate(
             config,
-            state,
+            accounting_state,
             status,
             task,
             target_agent,
