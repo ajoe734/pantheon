@@ -763,3 +763,69 @@ def test_without_a_replacement_the_second_card_stays_deferred_on_the_unchanged_g
     from services.research.alpha_replication.revalidation_worker import memory_refusal
 
     assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) and memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+
+
+class ReceiptsDown(FakeAuthority):
+    """The research authority fails ``ensure_run`` (after the gate has run) for the first ``failures`` calls."""
+
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+
+    def ensure_run(self, *args: Any, **kwargs: Any) -> Any:
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("research authority unavailable")
+        return super().ensure_run(*args, **kwargs)
+
+
+def _two_cards(tmp_path, authority, probe):
+    queue, worker = _worker(tmp_path, authority, probe=probe)
+    large, large_entry = _card(tmp_path, "large")
+    small, small_entry = _card(tmp_path, "small")
+    for payload in (large, small):
+        queue.enqueue(payload)
+    pr = Probe(tmp_path, {large["strategy_spec_id"]: large_entry, small["strategy_spec_id"]: small_entry})
+    return queue, worker, pr, large, small
+
+
+def test_a_gate_whose_receipt_fails_still_counts_against_the_one_card_per_tick_bound(tmp_path):
+    queue, worker, pr, _large, small = _two_cards(tmp_path, ReceiptsDown(99), lambda: (100 * MIB, 768 * MIB))
+    for tick in (1, 2):
+        result = pr.run(worker)
+        assert len(pr.gate_requests) == tick and result["card_evaluations"] == 1 and len(result["errors"]) == 1
+    assert queue.get_entry("tenant-a", small["strategy_spec_id"])["attempt_count"] == 0
+
+
+def test_memory_retained_by_a_gate_whose_receipt_failed_still_replaces_the_image(tmp_path):
+    """The load and gate ran and left their heap; only the receipt failed. The small card must still get a new image,
+    and the failed card keeps its ordinary bounded retry."""
+    from services.research.alpha_replication.replication_controller import (
+        MARKET_WORK_DONE,
+        replace_process_image_for_card,
+    )
+
+    image = {"rss": 100 * MIB, "replaced": 0}
+    queue, worker, pr, large, small = _two_cards(tmp_path, ReceiptsDown(1), lambda: (image["rss"], 768 * MIB))
+
+    def exec_again(*_args: Any) -> None:
+        image.update(rss=100 * MIB, replaced=image["replaced"] + 1)
+        MARKET_WORK_DONE.clear()
+
+    MARKET_WORK_DONE.clear()
+    try:
+        with mock.patch.object(replication_controller.os, "execv", exec_again):
+            for _ in range(5):
+                gates = len(pr.gate_requests)
+                result = pr.run(worker)
+                if len(pr.gate_requests) > gates:
+                    image["rss"] = 700 * MIB
+                replace_process_image_for_card(
+                    {"reconcile": {"deferred": result["deferred"], "card_evaluations": result["card_evaluations"]}})
+    finally:
+        MARKET_WORK_DONE.clear()
+    # tick 1 large (receipt fails, counted), 2 large retry deferred -> new image, 3 large, 4 small deferred -> new image, 5 small
+    assert image["replaced"] == 2 and len(pr.gate_requests) == 3
+    for payload, attempts in ((large, 2), (small, 1)):
+        stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+        assert stored["status"] == "rejected" and stored["attempt_count"] == attempts  # one retry, no DLQ

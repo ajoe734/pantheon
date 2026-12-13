@@ -279,6 +279,7 @@ class AlphaRevalidationWorker:
             or os.getenv("ALPHA_REPLICATION_CARD_EVALUATION_LEASE_SECONDS", str(CARD_EVALUATION_LEASE_SECONDS))
         )
         self._max_card_evaluations_per_tick = int(max_card_evaluations_per_tick)
+        self._card_evaluations = 0  # of the current run_once: cards whose market work happened, succeeded or not
         self._queue = queue
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
@@ -366,13 +367,13 @@ class AlphaRevalidationWorker:
         rejected_strategy_spec_ids: list[str] = []
         deferred: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
-        card_evaluations = 0
         card_deferred = False
         processed_count = 0
         attempted: set[tuple[str, str]] = set()
         tick_at = _utc_now()
 
         with self._lock:
+            self._card_evaluations = 0
             for tenant in tenants:
                 while True:
                     entry = self._queue.claim_next_pending(
@@ -383,7 +384,7 @@ class AlphaRevalidationWorker:
                         # at most max_card_evaluations_per_tick card evaluations a tick: later cards wait pending,
                         # and after one card is deferred no other card is tried this tick
                         exclude_source_kinds=(
-                            {"card"} if card_deferred or card_evaluations >= self._max_card_evaluations_per_tick
+                            {"card"} if card_deferred or self._card_evaluations >= self._max_card_evaluations_per_tick
                             else None
                         ),
                     )
@@ -406,8 +407,6 @@ class AlphaRevalidationWorker:
                         run_id = run_receipt.run.run_id
                         authority_task_id = task_receipt.authority_task_id
                         authority_run_id = run_receipt.authority_run_id
-                        if is_card_entry:
-                            card_evaluations += 1
                         if (
                             run_receipt.run.metadata.get("candidate_status")
                             == "insufficient_history"
@@ -652,7 +651,7 @@ class AlphaRevalidationWorker:
             "insufficient_history_strategy_spec_ids": insufficient_history_strategy_spec_ids,
             "rejected_strategy_spec_ids": rejected_strategy_spec_ids,
             "deferred": deferred,
-            "card_evaluations": card_evaluations,
+            "card_evaluations": self._card_evaluations,
             "errors": errors,
             "dispatch_mode": self._dispatch_mode,
             "configured_mode": self._configured_mode,
@@ -726,6 +725,7 @@ class AlphaRevalidationWorker:
         spec = self._validate_registry_binding(entry, registry_entry)
         is_card = _is_card_spec(spec)
         holds_market_lock = False
+        deferred = False
         try:
             if is_card:
                 from services.research.alpha_replication.admission import card_unserved_datasets
@@ -792,8 +792,14 @@ class AlphaRevalidationWorker:
                     task_id=task.task_id,
                     authority_task_id=task_receipt.authority_task_id,
                 ) from exc
+        except EvaluationDeferred:
+            deferred = True
+            raise
         finally:
             if holds_market_lock:
+                # Counted here, not on success: a failed receipt, lease or gate has loaded the market all the same.
+                if not deferred:
+                    self._card_evaluations += 1
                 MARKET_EVALUATION_LOCK.release()
         lineage_errors = validate_experiment_run_against_task(
             run_receipt.run,

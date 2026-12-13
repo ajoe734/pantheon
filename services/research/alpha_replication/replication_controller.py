@@ -620,6 +620,8 @@ def run_controller_tick(
             memory_probe=config.memory_probe,
         )
         tick_result = worker.run_once(tenant_id=state.tenant_id)
+        if tick_result.get("card_evaluations"):
+            MARKET_WORK_DONE.set()  # kept even if a later step of this tick fails
         card_registrations: list[dict[str, Any]] = []
         if card_enabled:
             try:
