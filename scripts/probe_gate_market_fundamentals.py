@@ -176,6 +176,9 @@ def run_probe(
     })
     if not attested:
         errors.append("survivorship_unattested")
+    for ds_name, ds_meta in sorted((market.get("fundamentals") or {}).items()):
+        if isinstance(ds_meta, Mapping) and ds_meta.get("read_error"):
+            errors.append(f"fundamentals_read_error:{ds_name}:{ds_meta['read_error']}")
 
     try:
         if cards_file is not None:
@@ -220,10 +223,21 @@ def run_probe(
             verdict = "served"
             reason = None
 
-        if verdict == "served" and not gaps and len(symbols) > 0:
+        has_genuine_coverage_gap = bool(gaps) and all(
+            isinstance(g, Mapping)
+            and int(g.get("boundary") or 0) > 0
+            and int(g.get("covered") or 0) < int(g.get("boundary") or 0)
+            for g in gaps
+        )
+        if verdict == "served" and not gaps and not other_unserved and len(symbols) > 0:
             served_cards += 1
-        elif verdict == "held" and isinstance(reason, str) and reason.startswith("needs_data:") and (
-            ":coverage=" in reason or bool(other_unserved)
+        elif (
+            verdict == "held"
+            and has_genuine_coverage_gap
+            and isinstance(cov_reason, str)
+            and isinstance(reason, str)
+            and reason.startswith("needs_data:")
+            and ":coverage=" in reason
         ):
             held_cards += 1
         else:

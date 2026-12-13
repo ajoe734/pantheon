@@ -19,6 +19,7 @@ from datetime import date, datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -60,6 +61,7 @@ CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
 MAX_EVALUATION_SYMBOL_DAYS = 31200
 _UNSET = object()
+_LOGGER = logging.getLogger(__name__)
 # Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
 # hosted combined cold read took 64.399 s; allow 25.601 s margin (39.8%). No
 # deployed p95 is available. Timeouts fail closed; never extend per template.
@@ -350,11 +352,11 @@ def _attach_market_fundamentals(
     from services.registry.candidate_pool import _cutoff
     from services.source_ingestion.candidate_pool_market_feed import (
         _canonical,
+        _parse_stored_available_time,
         _partitions,
         _read_observations,
         _storage_dataset,
     )
-    from services.source_ingestion.feature_catalogue import parse_time
 
     first_session = date.fromisoformat(ordered_sessions[0])
     in_sample_cutoff = _cutoff(first_session)
@@ -365,9 +367,24 @@ def _attach_market_fundamentals(
 
     for dataset, allowed_fields in GATE_MARKET_FUNDAMENTAL_FIELDS.items():
         storage_dataset = _storage_dataset(dataset)
-        paths = _partitions(store_path, dataset)
-        observed = _read_observations(paths, dataset) if paths else {}
-        ds_source_refs = [f"normalized/{storage_dataset}"] if paths else []
+        read_error: str | None = None
+        paths: list[Path] = []
+        observed: dict[str, list[dict[str, Any]]] = {}
+        try:
+            paths = _partitions(store_path, dataset)
+            if paths:
+                observed = _read_observations(paths, dataset)
+        except Exception as exc:  # noqa: BLE001 - isolate corrupt/unreadable fundamental dataset
+            read_error = f"fundamentals_read_error:{type(exc).__name__}:{exc}"[:512]
+            _LOGGER.warning(
+                "Withholding fundamental dataset %s (%s) after read error: %s",
+                dataset,
+                storage_dataset,
+                read_error,
+            )
+            paths = []
+            observed = {}
+        ds_source_refs = [f"normalized/{storage_dataset}"] if paths and read_error is None else []
         for ref in ds_source_refs:
             if ref not in extra_source_refs:
                 extra_source_refs.append(ref)
@@ -399,9 +416,8 @@ def _attach_market_fundamentals(
                 event_raw = obs.get("event_time")
                 if not isinstance(avail_raw, str) or not isinstance(event_raw, str):
                     continue
-                try:
-                    avail_dt = parse_time(avail_raw)
-                except Exception:  # noqa: BLE001 - malformed timestamp stays excluded, never invented
+                avail_dt = _parse_stored_available_time(avail_raw)
+                if avail_dt is None:
                     continue
                 if isinstance(rev, str) and rev.strip():
                     revisions.add(rev.strip())
@@ -457,6 +473,8 @@ def _attach_market_fundamentals(
         fundamentals_meta[dataset] = {
             "dataset": dataset,
             "storage_dataset": storage_dataset,
+            "status": "read_error" if read_error else "ok",
+            "read_error": read_error,
             "covered_symbols": len(ds_stored_covered),
             "in_sample_covered_symbols": len(ds_in_sample_covered),
             "boundary_symbols": boundary_count,
@@ -478,7 +496,7 @@ def gate_market_fundamental_coverage_gaps(
 ) -> list[dict[str, Any]]:
     """Return coverage gaps for fundamental inputs where any boundary symbol lacks a pre-IS observation."""
     from services.registry.candidate_pool import _cutoff
-    from services.source_ingestion.feature_catalogue import parse_time
+    from services.source_ingestion.candidate_pool_market_feed import _parse_stored_available_time
 
     requested = sorted({
         (str(item.get("dataset") or "").strip(), str(item.get("field") or "").strip())
@@ -507,6 +525,7 @@ def gate_market_fundamental_coverage_gaps(
     in_sample_cutoff = _cutoff(first_session)
     boundary = sorted(symbols)
     boundary_count = len(boundary)
+    fund_meta = market.get("fundamentals") if isinstance(market, Mapping) else None
     gaps: list[dict[str, Any]] = []
     for ds, fld in requested:
         feature_key = f"{ds}.{fld}"
@@ -525,27 +544,27 @@ def gate_market_fundamental_coverage_gaps(
                     if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                         continue
                     avail_raw = obs.get("available_time")
-                    if not isinstance(avail_raw, str):
-                        continue
-                    try:
-                        if parse_time(avail_raw) <= in_sample_cutoff:
-                            ok = True
-                            break
-                    except Exception:  # noqa: BLE001
-                        continue
+                    avail_dt = _parse_stored_available_time(avail_raw)
+                    if avail_dt is not None and avail_dt <= in_sample_cutoff:
+                        ok = True
+                        break
             if ok:
                 covered += 1
             else:
                 uncovered.append(sym)
         if covered < boundary_count:
-            gaps.append({
+            gap_entry: dict[str, Any] = {
                 "dataset": ds,
                 "field": fld,
                 "covered": covered,
                 "boundary": boundary_count,
                 "uncovered_symbols": uncovered,
                 "reason": f"needs_data:{ds}.{fld}:coverage={covered}/{boundary_count}",
-            })
+            }
+            ds_meta = fund_meta.get(ds) if isinstance(fund_meta, Mapping) else None
+            if isinstance(ds_meta, Mapping) and ds_meta.get("read_error"):
+                gap_entry["read_error"] = ds_meta["read_error"]
+            gaps.append(gap_entry)
     return gaps
 
 

@@ -949,3 +949,371 @@ def test_probe_gate_market_fundamentals_read_only_verdicts_and_exit_codes(
     with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
         rc_bad, report_bad = probe.run_probe(store_root=store_dir, cards_file=cards_file)
     assert rc_bad == 1 and "survivorship_unattested" in report_bad["errors"]
+
+
+@pytest.mark.parametrize("bad_kind", ["absent", "none", "date_only", "naive"])
+def test_missing_or_unusable_stored_available_time_rejected_and_card_held_without_proposal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_kind: str
+) -> None:
+    days = _trading_days(10, "2026-06-12")
+    assert days[0] == "2026-06-01"
+    symbols = ["2317.TW", "2330.TW"]
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    rows: list[dict[str, Any]] = []
+    for sym in ("2330.TWSE", "2317.TWSE"):
+        row = _filing(MONTHLY, symbol=sym, event="2026-04-30", revenue=100, mom=1.0, yoy=15.0)
+        nrow = row["metadata"]["normalized_row"]
+        if bad_kind == "absent":
+            del nrow["available_time"]
+        elif bad_kind == "none":
+            nrow["available_time"] = None
+        elif bad_kind == "date_only":
+            nrow["available_time"] = "2026-06-15"
+        elif bad_kind == "naive":
+            nrow["available_time"] = "2026-05-10T10:00:00"
+        rows.append(row)
+    paths = [_write(tmp_path, MONTHLY, "2026-06-01", *rows)]
+
+    assert feed._read_observations(paths, MONTHLY) == {}
+    market = tds.market_from_dataset(dataset, root=tmp_path)
+    for sym in symbols:
+        assert "features" not in market["symbols"][sym]
+    assert market["fundamentals"][MONTHLY]["covered_symbols"] == 0
+    assert market["fundamentals"][MONTHLY]["in_sample_covered_symbols"] == 0
+    assert market["fundamentals"][MONTHLY]["first_available_time"] is None
+
+    store = ReplicationAdmissionStore(tmp_path / "adm")
+    registrar, reg_calls = _recording_registrar()
+    state = ControllerState(
+        controller_id="c", controller_name="alpha-replication-controller",
+        environment="test", tenant_id="tenant-a", deployment={"git_sha": "sha"},
+    )
+    state_store = ControllerStateStore(tmp_path / "state.json")
+    state_store.save(state)
+    resolved_payload = {
+        **dataset,
+        "snapshot_id": dataset["dataset_id"],
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": market,
+    }
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=tmp_path / "state.json", data_dir=tmp_path / "adm",
+        seed_store_path=tmp_path / "none.jsonl", authority=FakeAuthority(),
+        admission_store=store,
+        card_registrar=registrar,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: resolved_payload,
+    )
+    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    rev_draft = _draft_card_entry("reg-rev-bad-avail", _revenue_card_artifact("strat-rev-bad-avail", symbols=symbols))
+
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[rev_draft]), \
+         mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
+        result = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+
+    assert result["reconcile"]["card_admissions"] == []
+    assert store.get_admission("tenant-a", "reg-rev-bad-avail") is None
+    assert reg_calls == []
+    assert result["reconcile"]["card_path"]["held_drafts"] == 1
+    assert card_fundamental_coverage_reason(rev_draft, market) == (
+        f"needs_data:{MONTHLY}.yoy:coverage=0/2:uncovered=2317.TW,2330.TW"
+    )
+
+
+def test_late_stored_available_time_held_and_subsecond_precision_with_catalogue_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = _trading_days(10, "2026-06-12")
+    assert days[0] == "2026-06-01"
+    symbols = ["2317.TW", "2330.TW"]
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    # Case 1: 2026-04-30 yoy with stored available_time after June 1 IS start -> stored time preserved, card held.
+    late_root = tmp_path / "late"
+    _write(
+        late_root, MONTHLY, "2026-06-16",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-06-15T10:00:00Z",
+                    ingest_time="2026-06-16T01:00:00Z", revenue=100, mom=1.0, yoy=12.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    late_market = tds.market_from_dataset(dataset, root=late_root)
+    assert late_market["symbols"]["2330.TW"]["features"]["tw_monthly_revenue.yoy"] == [
+        {"event_time": "2026-04-30", "available_time": "2026-06-15T10:00:00Z", "value": 12.0}
+    ]
+    assert late_market["fundamentals"][MONTHLY]["in_sample_covered_symbols"] == 0
+
+    store = ReplicationAdmissionStore(tmp_path / "adm")
+    registrar, reg_calls = _recording_registrar()
+    state = ControllerState(
+        controller_id="c", controller_name="alpha-replication-controller",
+        environment="test", tenant_id="tenant-a", deployment={"git_sha": "sha"},
+    )
+    state_store = ControllerStateStore(tmp_path / "state.json")
+    state_store.save(state)
+    resolved_payload = {
+        **dataset,
+        "snapshot_id": dataset["dataset_id"],
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": late_market,
+    }
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=tmp_path / "state.json", data_dir=tmp_path / "adm",
+        seed_store_path=tmp_path / "none.jsonl", authority=FakeAuthority(),
+        admission_store=store,
+        card_registrar=registrar,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: resolved_payload,
+    )
+    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    late_draft = _draft_card_entry("reg-rev-late", _revenue_card_artifact("strat-rev-late", symbols=symbols))
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[late_draft]), \
+         mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
+        result = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+    assert result["reconcile"]["card_admissions"] == []
+    assert store.get_admission("tenant-a", "reg-rev-late") is None
+    assert reg_calls == []
+    assert card_fundamental_coverage_reason(late_draft, late_market) == (
+        f"needs_data:{MONTHLY}.yoy:coverage=0/2:uncovered=2317.TW,2330.TW"
+    )
+
+    # Case 2: Sub-second stored timestamp (2026-05-17T10:00:00.900Z) preserves precision & is invisible at .100Z;
+    # early stored timestamp (2026-05-01T10:00:00Z) retains stricter statutory floor (2026-05-10T10:00:00Z).
+    prec_days = _trading_days(12, "2026-05-25")
+    prec_dataset = _daily_dataset(symbols, prec_days)
+    prec_root = tmp_path / "prec"
+    _write(
+        prec_root, MONTHLY, "2026-05-18",
+        _filing(MONTHLY, symbol="2330.TWSE", event="2026-04-30", available_time="2026-05-17T10:00:00.900Z",
+                ingest_time="2026-05-18T01:00:00Z", revenue=100, mom=1.0, yoy=18.0),
+        _filing(MONTHLY, symbol="2317.TWSE", event="2026-04-30", available_time="2026-05-01T10:00:00Z",
+                ingest_time="2026-05-18T01:00:00Z", revenue=90, mom=0.5, yoy=9.0),
+    )
+    prec_market = tds.market_from_dataset(prec_dataset, root=prec_root)
+    assert prec_market["symbols"]["2330.TW"]["features"]["tw_monthly_revenue.yoy"] == [
+        {"event_time": "2026-04-30", "available_time": "2026-05-17T10:00:00.900000Z", "value": 18.0}
+    ]
+    assert prec_market["symbols"]["2317.TW"]["features"]["tw_monthly_revenue.yoy"] == [
+        {"event_time": "2026-04-30", "available_time": "2026-05-10T10:00:00Z", "value": 9.0}
+    ]
+
+    daily_rev_art = _screened_card_artifact(
+        "strat-pit-rev-prec",
+        symbols=symbols,
+        inputs=[
+            {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+            {"name": "volume", "dataset": "tw_price_daily", "field": "volume", "availability_lag_days": 0},
+            {"name": "rev_yoy", "dataset": MONTHLY, "field": "yoy", "availability_lag_days": 10},
+        ],
+        screen_steps=[
+            {"kind": "rank", "side": "top", "count": {"const_param": "pool_count"},
+             "refresh": "daily", "expression": {"ref": "volume"}},
+        ],
+        signal={"ref": "rev_yoy"},
+    )
+    f2330 = {**prec_market["symbols"]["2330.TW"]["features"], "volume": [1000.0]}
+    for early_dt in ("2026-05-17T10:00:00.100Z", "2026-05-17T10:00:00.899999Z"):
+        with pytest.raises(fr.FactorRuleValidationError, match="has no visible observations at decision_time="):
+            fr.resolve_point_in_time_inputs(
+                daily_rev_art["strategy_logic"], [100.0], features=f2330, decision_time=early_dt
+            )
+        views_early = cp.evaluate_screened_views(daily_rev_art, prec_market, early_dt)
+        assert views_early["2330.TW"]["hold_reason"].startswith("missing_entry_input:")
+
+    member_art, _ = cp._member_artifact(daily_rev_art, "tw_price_daily", None)
+    for visible_dt in ("2026-05-17T10:00:00.900Z", "2026-05-17T10:00:00.901Z"):
+        resolved = fr.resolve_point_in_time_inputs(
+            member_art["strategy_logic"], [100.0], features=f2330, decision_time=visible_dt
+        )
+        assert resolved["rev_yoy"] == (18.0,)
+        views_at = cp.evaluate_screened_views(daily_rev_art, prec_market, visible_dt)
+        assert views_at["2330.TW"]["signal"] == pytest.approx(18.0) and views_at["2330.TW"]["action"] == "BUY"
+
+    # 2317 stays invisible before statutory floor 2026-05-10T10:00:00Z despite stored 2026-05-01T10:00:00Z.
+    f2317 = {**prec_market["symbols"]["2317.TW"]["features"], "volume": [1000.0]}
+    with pytest.raises(fr.FactorRuleValidationError, match="has no visible observations at decision_time="):
+        fr.resolve_point_in_time_inputs(
+            daily_rev_art["strategy_logic"], [100.0], features=f2317, decision_time="2026-05-09T23:59:59Z"
+        )
+    resolved_floor = fr.resolve_point_in_time_inputs(
+        member_art["strategy_logic"], [100.0], features=f2317, decision_time="2026-05-10T10:00:00Z"
+    )
+    assert resolved_floor["rev_yoy"] == (9.0,)
+
+
+def test_corrupt_fundamental_partition_isolated_from_price_only_and_sibling_datasets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import probe_gate_market_fundamentals as probe
+    from services.research import governed_market_dataset as gmd
+
+    days = _trading_days(10, "2026-06-12")
+    symbols = ["2317.TW", "2330.TW"]
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    clean_root = tmp_path / "clean"
+    corrupt_root = tmp_path / "corrupt"
+    for root_dir in (clean_root, corrupt_root):
+        _write(
+            root_dir, STATEMENTS, "2026-06-01",
+            *[
+                _filing(STATEMENTS, symbol=sym, event="2026-03-31", available_time="2026-05-15T10:00:00Z",
+                        eps=4.0, gross_margin=0.5, operating_margin=0.4, roe=0.2)
+                for sym in ("2330.TWSE", "2317.TWSE")
+            ],
+        )
+
+    bad_rev = corrupt_root / "normalized" / MONTHLY / "date=2026-06-01" / "run.jsonl.gz"
+    bad_rev.parent.mkdir(parents=True, exist_ok=True)
+    bad_rev.write_bytes(b"not-a-valid-gzip-stream")
+
+    market_clean = tds.market_from_dataset(dataset, root=clean_root)
+    market_corrupt = tds.market_from_dataset(dataset, root=corrupt_root)
+
+    rev_meta = market_corrupt["fundamentals"][MONTHLY]
+    assert rev_meta["status"] == "read_error"
+    assert isinstance(rev_meta["read_error"], str) and "BadGzipFile" in rev_meta["read_error"]
+    assert rev_meta["coverage"] == "0/2"
+    assert f"normalized/{MONTHLY}" not in market_corrupt["source_refs"]
+    assert not any(
+        k.startswith(f"{MONTHLY}.") for sym in symbols for k in (market_corrupt["symbols"][sym].get("features") or {})
+    )
+
+    # Sibling fundamental dataset and daily-price-only evaluation remain completely intact.
+    stmt_meta = market_corrupt["fundamentals"][QUARTERLY]
+    assert stmt_meta["status"] == "ok" and stmt_meta["read_error"] is None and stmt_meta["coverage"] == "2/2"
+    assert f"normalized/{STATEMENTS}" in market_corrupt["source_refs"]
+    px_art = _price_card_artifact("strat-px-corrupt", symbols=symbols)
+    views_clean = cp.evaluate_screened_views(px_art, market_clean, days[-1])
+    views_corrupt = cp.evaluate_screened_views(px_art, market_corrupt, days[-1])
+    for sym in symbols:
+        assert views_clean[sym]["action"] == views_corrupt[sym]["action"]
+        assert views_clean[sym]["signal"] == views_corrupt[sym]["signal"]
+
+    # Controller holds the revenue card (with read_error diagnostic on gap) and admits price-only card.
+    rev_draft = _draft_card_entry("reg-rev-corrupt", _revenue_card_artifact("strat-rev-corrupt", symbols=symbols))
+    px_draft = _draft_card_entry("reg-px-corrupt", px_art)
+    gaps = tds.gate_market_fundamental_coverage_gaps(rev_draft["metadata"]["strategy_spec"]["metadata"]["strategy_artifact"]["strategy_logic"]["inputs"], market_corrupt)
+    assert len(gaps) == 1 and "BadGzipFile" in gaps[0]["read_error"]
+
+    store = ReplicationAdmissionStore(tmp_path / "adm")
+    registrar, reg_calls = _recording_registrar()
+    state = ControllerState(
+        controller_id="c", controller_name="alpha-replication-controller",
+        environment="test", tenant_id="tenant-a", deployment={"git_sha": "sha"},
+    )
+    state_store = ControllerStateStore(tmp_path / "state.json")
+    state_store.save(state)
+    resolved_payload = {
+        **dataset,
+        "snapshot_id": dataset["dataset_id"],
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": market_corrupt,
+    }
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=tmp_path / "state.json", data_dir=tmp_path / "adm",
+        seed_store_path=tmp_path / "none.jsonl", authority=FakeAuthority(),
+        admission_store=store,
+        card_registrar=registrar,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: resolved_payload,
+    )
+    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[rev_draft, px_draft]), \
+         mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
+        result = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+    assert [a["registry_id"] for a in result["reconcile"]["card_admissions"]] == ["reg-px-corrupt"]
+    assert store.get_admission("tenant-a", "reg-rev-corrupt") is None
+    assert {c["body"]["target_id"] for c in reg_calls if isinstance(c.get("body"), dict) and "target_id" in c["body"]} == {"reg-px-corrupt"}
+
+    cards_file = tmp_path / "cards.json"
+    cards_file.write_text(json.dumps({"items": [{"entry": rev_draft}]}), encoding="utf-8")
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        rc_probe, report_probe = probe.run_probe(store_root=corrupt_root, cards_file=cards_file)
+    assert rc_probe == 1
+    assert any(err.startswith(f"fundamentals_read_error:{MONTHLY}:") and "BadGzipFile" in err for err in report_probe["errors"])
+
+
+def test_probe_rejects_held_fundamental_card_without_genuine_coverage_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import probe_gate_market_fundamentals as probe
+    from services.research import governed_market_dataset as gmd
+
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    mixed_art = _screened_card_artifact(
+        "strat-rev-plus-inst",
+        symbols=symbols,
+        inputs=[
+            {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+            {"name": "feat_a", "dataset": MONTHLY, "field": "yoy", "availability_lag_days": 10},
+            {"name": "feat_b", "dataset": "tw_institutional_flows", "field": "foreign_net_shares", "availability_lag_days": 0},
+        ],
+        screen_steps=[
+            {"kind": "filter", "refresh": "monthly",
+             "expression": {"op": "gt", "args": [{"ref": "feat_a"}, {"const_param": "a_min"}]}},
+            {"kind": "rank", "side": "top", "count": {"const_param": "pool_count"},
+             "refresh": "daily", "expression": {"ref": "feat_b"}},
+        ],
+        signal={"op": "ts_zscore", "args": [{"ref": "close"}, {"const_param": "w"}]},
+        extra_params={"a_min": 0.0},
+        extra_controls=[_ctl("a_min", 0.0, -10.0, 10.0, 0.5)],
+    )
+    cards_file = tmp_path / "cards.json"
+    cards_file.write_text(
+        json.dumps({"items": [{"entry": _draft_card_entry("reg-rev-plus-inst", mixed_art)}]}),
+        encoding="utf-8",
+    )
+
+    # Full 60/60 coverage on tw_monthly_revenue.yoy + unsupported tw_institutional_flows -> must exit non-zero!
+    full_store = tmp_path / "full"
+    _write(
+        full_store, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in symbols
+        ],
+    )
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        rc_full, report_full = probe.run_probe(store_root=full_store, cards_file=cards_file)
+    assert rc_full == 1
+    assert report_full["summary"]["invalid_verdicts"] == 1
+    assert report_full["summary"]["held_cards"] == 0
+    assert report_full["cards"][0]["verdict"] == "held"
+    assert report_full["cards"][0]["reason"] == "needs_data:tw_institutional_flows"
+    assert report_full["cards"][0]["other_unserved_datasets"] == ["tw_institutional_flows"]
+
+    # Partial 2/60 coverage on tw_monthly_revenue.yoy -> genuine coverage gap present, held is valid (exit 0).
+    partial_store = tmp_path / "partial"
+    _write(
+        partial_store, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        rc_partial, report_partial = probe.run_probe(store_root=partial_store, cards_file=cards_file)
+    assert rc_partial == 0
+    assert report_partial["summary"]["invalid_verdicts"] == 0
+    assert report_partial["summary"]["held_cards"] == 1
+    assert report_partial["cards"][0]["verdict"] == "held"
+    assert ":coverage=2/60" in report_partial["cards"][0]["reason"]
