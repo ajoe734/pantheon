@@ -3,8 +3,8 @@
  "owner": "Antigravity",
  "reviewer": "Codex",
  "stage_status": {
-  "source": "done: template/card market lock, card non-traded projection, card deferral no longer blocks plain specs while protecting non-card market-dataset resolution and inline protocol-capable specs, per-tick read bound on refused reads plus fair entry-specific deferral ordering, retained-heap release, replace_process_image_for_card, template reads refuse on card memory, card first unless template turn owed, and tracked_step/heartbeat wait (round 11-13)",
-  "tested": "Round 13 source 6461df80e: pytest controller+gate 102 passed (338.38s), worker+wiring+dataset 127 passed (239.37s), integration+loop 10 passed (127.59s), unserved+admission+evolution 37 passed (11.20s), preflight 27 passed (30.79s, fake docker). Round 12 schedule 12 passed (301.92s) and card_admission_production_integration 6 passed (359.43s) on unchanged replication_controller.py. NOT run on Dev.",
+  "source": "done: template/card market lock, card non-traded projection, card deferral skips plain/protects non-card+inline specs, per-tick read bound + fair deferral order, retained-heap release, replace_process_image_for_card, worker MARKET_WORK_DONE accounting before post-loop I/O, template boundary-read tracking (weekly_limit no-read), card-first/template-turn, tracked_step/heartbeat (round 11-14)",
+  "tested": "Round 14 source 10b769ccb: pytest controller+gate 108 (389.96s), worker+wiring+dataset 127 (256.36s), schedule 12 (294.45s), admission_integration 6 (362.51s), unserved+admission+evolution 37 (27.73s), loop 2 (2.89s), queue+entries 12 (4.25s), card_gate_candidate 7 (142.48s), preflight 27 (31.67s). Merged origin/dev f6182f593 at 31905e7d7: controller 57 (44.93s), focused gate 7 (52.23s), preflight 27 (31.87s). NOT run on Dev.",
   "merged": "no (PR #8824 open)",
   "deployed": "no",
   "accepted": "no: AC1 actual-store attribution, AC3 card liveness, AC6 hosted sampling and AC7 review are open"
@@ -73,7 +73,7 @@
   "expected_listing_sha256": {
    "store_synthetic_dryrun_only": "1e5eb2b79f3463e7a0243fe71fb4ad7b20972f19b1d3de8dd157be13178b88d1",
    "base-tree": "48489998edac56c9719cf03e8e5ecb4abe079967a0687a96f56d7f67786964b4",
-   "fixed-tree": "95500eb76aec5e9f89953e9aa2a918f5512770757448751d6e6c1bd83c5b344b (source at 6461df80ee4a768dc915aea7004c0510f542743b incl. merged origin/dev 0f2519258, docs skipped; commits after it change only docs/. Recompute with git archive <PR head>)",
+   "fixed-tree": "fdb9a88141e48e3745df97e841cf6cf7e08c5b2badb4ab4be73b9eeb39a76e5d (source at 31905e7d70ce22609398067fb3f5091ee245ed06 incl. merged origin/dev f6182f593, docs skipped; commits after it change only docs/. Recompute with git archive <PR head>)",
    "harness": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34 (the 8 files of this document at round 11; per-file sha256 under harness.<name>.sha256)"
   },
   "enumerated_inputs": "daily_bars/ (all day manifests and parts; every manifest-named part must exist at the declared size), lineage/, for each of tw_trading_suspension, tw_trading_holidays, tw_market_status_capture: keyed/<ds>/ if it has a day manifest else normalized/<ds>/ if present, and normalized/tw_corporate_action/actions.sqlite3 (price adjustment and halts; non-empty -wal/-journal refused). Nothing else is listed, hashed or mounted. No symbol, date or row is dropped.",
@@ -348,6 +348,21 @@
   "verification": "Source 6461df80e: pytest controller+gate 102 passed (338.38s), worker+wiring+dataset 127 passed (239.37s), integration+loop 10 passed (127.59s), unserved+admission+evolution 37 passed (11.20s), preflight 27 passed (30.79s, fake docker). SeedLineageCounter unchanged vs origin/dev. NOT run on Dev.",
   "reseal": {
    "fixed_tree_listing_sha256": "95500eb76aec5e9f89953e9aa2a918f5512770757448751d6e6c1bd83c5b344b",
+   "harness_listing_sha256": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34",
+   "seed_lineage_counter": "identical to origin/dev",
+   "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator AC1/AC3 real-store rerun, AC6 exact hosted >=600 1s samples; no hosted actions taken"
+  }
+ },
+ "round14_review_8824_5e87a5b13": {
+  "P1_failed_tick_market_work_done": "revalidation_worker.py defines MARKET_WORK_DONE and sets it in _process_entry's finally when holds_market_lock and not deferred (alongside _market_evaluations), shared with replication_controller.py, so a post-evaluation failure (e.g. os.replace on alpha_revalidation_metrics.json) keeps MARKET_WORK_DONE while preserving 900s refusal throttling.",
+  "P2_weekly_limit_no_read": "replication_controller.py start_template_evaluation tracks boundary_read inside exclusive(_due|_run_batch) via guarded_boundary, so no-read weekly_limit never calls note_refused_market_read on high/unreadable RSS while keeping no_new_trading_day retention recovery.",
+  "regressions_added": [
+   "test_card_gate_evaluation_ready: test_failed_tick_after_terminal_card_keeps_market_work_done_and_recovers_small_card; test_failed_tick_after_late_refusal_preserves_refusal_throttling",
+   "test_replication_controller: test_weekly_limit_no_read_on_high_or_unreadable_rss_never_marks_refused_or_replaces + strengthened due_check/weekly_limit; test_revalidation_worker clears MARKET_WORK_DONE"
+  ],
+  "verification": "Source 10b769ccb: 108+127+12+6+37+2+12+7 passed, preflight 27 OK. Merged origin/dev f6182f593 (disjoint agora/trading_room) at 31905e7d7: controller 57 (44.93s), focused gate 7 (52.23s), preflight 27 (31.87s). Guard 768 MiB/90%/448 MiB and lock unchanged. NOT run on Dev.",
+  "reseal": {
+   "fixed_tree_listing_sha256": "fdb9a88141e48e3745df97e841cf6cf7e08c5b2badb4ab4be73b9eeb39a76e5d",
    "harness_listing_sha256": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34",
    "seed_lineage_counter": "identical to origin/dev",
    "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator AC1/AC3 real-store rerun, AC6 exact hosted >=600 1s samples; no hosted actions taken"
