@@ -1588,3 +1588,339 @@ def test_pg16_workspace_receipt_quota_inline_asset_thresholds_and_concurrent_loc
     assert out[1].status_code == 201, out[1].text
     assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyPayloadWrites"] == pw_before_conc + 2
 
+
+def test_pg16_reject_replay_reauthorizes_workspace_and_scope():
+    """Real PG16: widget revision reject replay enforces 403/404 on workspace scope/removal with zero writes."""
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    schema = _schema()
+    clock = Clock("2026-06-22T10:00:00Z")
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-wrp-rej")
+    wid = ws["workspace"]["id"]
+    w0 = ws["workspace"]["views"][0]["widgets"][0]
+
+    wrp = client.post(
+        f"{WS_URL}/{wid}/widgets/{w0['id']}/revision-proposals",
+        headers=h(**K()),
+        json={
+            "instruction": "update heading",
+            "proposedSpec": {**w0, "title": "updated-heading"},
+            "rationale": "clearer heading",
+            "warnings": [],
+            "dataAvailability": "full",
+        },
+    )
+    assert wrp.status_code == 201, wrp.text
+    wrp_id = wrp.json()["data"]["id"]
+
+    k_rej = idem()
+    rej_body = {"reason": "no longer needed"}
+    rej_url = f"/bff/agora/trading-room/widget-revision-proposals/{wrp_id}/reject"
+    rej = client.post(rej_url, headers=h(**{"Idempotency-Key": k_rej}), json=rej_body)
+    assert rej.status_code == 200 and "Idempotency-Replayed" not in rej.headers, rej.text
+
+    # Normal replay succeeds before workspace scope change/removal.
+    rep = client.post(rej_url, headers=h(**{"Idempotency-Key": k_rej}), json=rej_body)
+    assert rep.status_code == 200 and rep.headers["Idempotency-Replayed"] == "true"
+    assert rep.json() == rej.json()
+
+    # Reassign workspace to another user -> 403 cross_user_workspace_access_forbidden, zero writes.
+    with psycopg.connect(_dsn()) as conn:
+        row = conn.execute(
+            f'SELECT payload FROM "{schema}".trading_room_store_state WHERE state_id=%s',
+            ("trading-room-v1",),
+        ).fetchone()
+        payload = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+        payload["_workspaces"][wid]["user_id"] = "u2"
+        conn.execute(
+            f'UPDATE "{schema}".trading_room_store_state SET payload=%s WHERE state_id=%s',
+            (Jsonb(payload), "trading-room-v1"),
+        )
+    snap_403 = _pg_state_snapshot(schema)
+    denied_403 = client.post(rej_url, headers=h(**{"Idempotency-Key": k_rej}), json=rej_body)
+    assert denied_403.status_code == 403
+    assert denied_403.json()["detail"]["reason"] == "cross_user_workspace_access_forbidden"
+    assert "Idempotency-Replayed" not in denied_403.headers
+    assert _pg_state_snapshot(schema) == snap_403
+
+    # Remove workspace -> GET returns 404 and reject replay returns 404 with zero writes.
+    with psycopg.connect(_dsn()) as conn:
+        row = conn.execute(
+            f'SELECT payload FROM "{schema}".trading_room_store_state WHERE state_id=%s',
+            ("trading-room-v1",),
+        ).fetchone()
+        payload = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+        payload["_workspaces"].pop(wid, None)
+        conn.execute(
+            f'UPDATE "{schema}".trading_room_store_state SET payload=%s WHERE state_id=%s',
+            (Jsonb(payload), "trading-room-v1"),
+        )
+    assert client.get(f"{WS_URL}/{wid}", headers=h()).status_code == 404
+    snap_404 = _pg_state_snapshot(schema)
+    denied_404 = client.post(rej_url, headers=h(**{"Idempotency-Key": k_rej}), json=rej_body)
+    assert denied_404.status_code == 404
+    assert denied_404.json()["detail"]["reason"] == "workspace_not_found"
+    assert "Idempotency-Replayed" not in denied_404.headers
+    assert _pg_state_snapshot(schema) == snap_404
+
+
+def test_pg16_daily_mutations_cap_enforced_on_inline_and_dedup_receipts(monkeypatch):
+    """Real PG16: inline & deduplicated receipts admit dailyMutations once; replay=0; Library no double charge."""
+    from .library_test_support import sample_widget
+
+    schema = _schema()
+    clock = Clock("2026-06-22T10:00:00Z")
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-mut-cap")
+    wid = ws["workspace"]["id"]
+    trig_url = f"{WS_URL}/{wid}/revision-proposals/triggers"
+    inline_body = {"trigger": "repeated_trader_edits"}
+
+    # make_workspace used 2 mutations (proposal create + accept).
+    q0 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert q0["dailyMutations"] == 2
+    snap0 = _pg_state_snapshot(schema)
+
+    # At dailyMutations == 2/2, inline trigger receipt is refused with 429 and zero PG writes.
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 2)
+    k_in1 = idem()
+    refused_at_2 = client.post(trig_url, headers=h(**{"Idempotency-Key": k_in1}), json=inline_body)
+    assert refused_at_2.status_code == 429
+    assert refused_at_2.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert _pg_state_snapshot(schema) == snap0
+
+    # At cap=3, first fresh inline receipt succeeds (dailyMutations 2->3, dailyPayloadWrites unchanged).
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 3)
+    ok_in1 = client.post(trig_url, headers=h(**{"Idempotency-Key": k_in1}), json=inline_body)
+    assert ok_in1.status_code == 200 and "Idempotency-Replayed" not in ok_in1.headers
+    row_in1 = _q(schema, "SELECT response_mode, receipt_bytes FROM {s}.trading_room_idempotency WHERE idempotency_key=%s", (k_in1,))[0]
+    assert row_in1[0] == "inline" and row_in1[1] <= 4096
+    q1 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert q1["dailyMutations"] == 3 and q1["dailyPayloadWrites"] == q0["dailyPayloadWrites"]
+
+    # Distinct key at cap=3/3 is refused 429 with full rollback; replay of k_in1 at 3/3 succeeds with 0 charge.
+    snap1 = _pg_state_snapshot(schema)
+    refused_at_3 = client.post(trig_url, headers=h(**K()), json=inline_body)
+    assert refused_at_3.status_code == 429
+    assert refused_at_3.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert _pg_state_snapshot(schema) == snap1
+
+    rep_in1 = client.post(trig_url, headers=h(**{"Idempotency-Key": k_in1}), json=inline_body)
+    assert rep_in1.status_code == 200 and rep_in1.headers["Idempotency-Replayed"] == "true"
+    assert rep_in1.json() == ok_in1.json()
+    assert store.library_quota_snapshot("t1", "u1", clock.iso) == q1
+
+    # Create a pending proposal (>3500 B), then test deduplicated >3500 B receipts on triggers.
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 200)
+    seed_p = client.post(
+        trig_url, headers=h(**K()), json={"trigger": "strategy_version_selected", "strategyVersion": "V5"},
+    )
+    assert seed_p.status_code == 200
+
+    q_pre_dedup = store.library_quota_snapshot("t1", "u1", clock.iso)
+    k_d1 = idem()
+    d1 = client.post(trig_url, headers=h(**{"Idempotency-Key": k_d1}), json=inline_body)
+    assert d1.status_code == 200
+    q_d1 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert q_d1["dailyMutations"] == q_pre_dedup["dailyMutations"] + 1
+    assert q_d1["dailyPayloadWrites"] == q_pre_dedup["dailyPayloadWrites"] + 1
+
+    # Second distinct key produces identical >3500 B payload (deduplicated: writes_new_payload=False) -> +1 dailyMutations, +0 dailyPayloadWrites.
+    k_d2 = idem()
+    d2 = client.post(trig_url, headers=h(**{"Idempotency-Key": k_d2}), json=inline_body)
+    assert d2.status_code == 200 and "Idempotency-Replayed" not in d2.headers
+    q_d2 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert q_d2["dailyMutations"] == q_d1["dailyMutations"] + 1
+    assert q_d2["dailyPayloadWrites"] == q_d1["dailyPayloadWrites"]
+
+    def _usage(s):
+        return {k: s[k] for k in ("dailyMutations", "dailyPayloadWrites", "retainedPayloadBytes", "tenantRetainedBytes")}
+
+    # At exact cap == q_d2["dailyMutations"], another deduplicated receipt is refused 429 & rolled back.
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", q_d2["dailyMutations"])
+    snap_d2 = _pg_state_snapshot(schema)
+    d3_refused = client.post(trig_url, headers=h(**K()), json=inline_body)
+    assert d3_refused.status_code == 429 and d3_refused.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert _pg_state_snapshot(schema) == snap_d2
+
+    d2_rep = client.post(trig_url, headers=h(**{"Idempotency-Key": k_d2}), json=inline_body)
+    assert d2_rep.status_code == 200 and d2_rep.headers["Idempotency-Replayed"] == "true"
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(q_d2)
+
+    # Library POST /assets (inline) and POST /installations/apply do not double-charge dailyMutations.
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 200)
+    q_lib0 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    a_r = client.post(f"{A}/assets", headers=h(**K()),
+                      json={"assetKind": "widget", "title": "no-dbl", "payload": sample_widget(ws["workspace"])})
+    assert a_r.status_code == 201
+    q_lib1 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert q_lib1["dailyMutations"] == q_lib0["dailyMutations"] + 1
+
+    rel = publish(client, a_r.json()["data"]["asset"], a_r.headers["etag"], "tenant_published").json()["data"]["release"]
+    pv = install(client, rel["releaseId"], ws).json()["data"]
+    q_lib2 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    ins = apply(client, pv["previewId"], ws["etag"], key=idem())
+    assert ins.status_code == 200
+    assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyMutations"] == q_lib2["dailyMutations"] + 1
+
+
+def test_pg16_legacy_cas_without_snapshot_and_missing_refs_fail_closed():
+    """Real PG16: legacy CAS receipt without workspaceSnapshot and missing snapshot refs return 409 fail-closed."""
+    import psycopg
+    from .library_models import request_sha256
+
+    schema = _schema()
+    clock = Clock("2026-06-22T10:00:00Z")
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-leg-cas")
+    wid = ws["workspace"]["id"]
+
+    # Advance v1 -> v2 -> v3
+    k_v2 = idem()
+    lay_v2_body = _layout_body(ws["workspace"], x=1)
+    r_v2 = client.patch(f"{WS_URL}/{wid}/layout",
+                        headers=h(**{"Idempotency-Key": k_v2, "If-Match": ws["etag"]}), json=lay_v2_body)
+    assert r_v2.status_code == 200 and r_v2.json()["data"]["dashboardVersion"] == 2
+    v2_etag = r_v2.headers["etag"]
+    v2_ws = r_v2.json()["data"]
+
+    r_v3 = client.patch(f"{WS_URL}/{wid}/layout",
+                        headers=h(**{"Idempotency-Key": idem(), "If-Match": v2_etag}),
+                        json=_layout_body(v2_ws, x=2))
+    assert r_v3.status_code == 200 and r_v3.json()["data"]["dashboardVersion"] == 3
+
+    # Seed pre-da74b4ad1 layout v2 receipt with workspaceId/versionId/dashboardVersion/etag ONLY (no workspaceSnapshot).
+    rsha_v2 = request_sha256(
+        method="PATCH", path=f"{WS_URL}/{wid}/layout", if_match=ws["etag"], body=lay_v2_body,
+    )
+    with psycopg.connect(_dsn()) as conn:
+        library_pg.save_receipt(
+            conn, schema, "t1", "u1",
+            library_pg.IdempotencyContext("update_workspace_layout", wid, k_v2, rsha_v2),
+            status=200, etag=v2_etag,
+            body={"workspaceId": wid, "versionId": f"trdv_{wid}_v2", "dashboardVersion": 2, "etag": v2_etag},
+            now=clock.iso,
+        )
+    snap_before = _pg_state_snapshot(schema)
+    retry_v2 = client.patch(f"{WS_URL}/{wid}/layout",
+                            headers=h(**{"Idempotency-Key": k_v2, "If-Match": ws["etag"]}), json=lay_v2_body)
+    assert retry_v2.status_code == 409
+    assert retry_v2.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+    assert "Idempotency-Replayed" not in retry_v2.headers
+    assert _pg_state_snapshot(schema) == snap_before
+
+    # Missing version ref (workspaceSnapshot present, versionSnapshot absent, versionId missing) -> 409
+    k_miss_ver = idem()
+    with psycopg.connect(_dsn()) as conn:
+        library_pg.save_receipt(
+            conn, schema, "t1", "u1",
+            library_pg.IdempotencyContext("update_workspace_layout", wid, k_miss_ver, rsha_v2),
+            status=200, etag=v2_etag,
+            body={"workspaceId": wid, "versionId": f"trdv_{wid}_missing", "dashboardVersion": 2,
+                  "etag": v2_etag, "workspaceSnapshot": v2_ws},
+            now=clock.iso,
+        )
+    miss_ver = client.patch(f"{WS_URL}/{wid}/layout",
+                            headers=h(**{"Idempotency-Key": k_miss_ver, "If-Match": ws["etag"]}), json=lay_v2_body)
+    assert miss_ver.status_code == 409 and miss_ver.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+
+    # Missing rollback target ref -> 409
+    k_miss_rb = idem()
+    rb_url = f"{WS_URL}/{wid}/versions/trdv_{wid}_v1/rollback"
+    rsha_rb = request_sha256(method="POST", path=rb_url, if_match=v2_etag, body={"reason": "undo"})
+    v2_ver = store.get_workspace_version_record(wid, f"trdv_{wid}_v2", tenant_id="t1", user_id="u1")
+    with psycopg.connect(_dsn()) as conn:
+        library_pg.save_receipt(
+            conn, schema, "t1", "u1",
+            library_pg.IdempotencyContext("rollback_workspace_version", wid, k_miss_rb, rsha_rb),
+            status=200, etag=v2_etag,
+            body={"workspaceId": wid, "versionId": f"trdv_{wid}_v2", "dashboardVersion": 2, "etag": v2_etag,
+                  "workspaceSnapshot": v2_ws, "versionSnapshot": v2_ver, "rollbackOfVersionId": f"trdv_{wid}_missing"},
+            now=clock.iso,
+        )
+    miss_rb = client.post(rb_url, headers=h(**{"Idempotency-Key": k_miss_rb, "If-Match": v2_etag}),
+                          json={"reason": "undo"})
+    assert miss_rb.status_code == 409 and miss_rb.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+
+    # Missing widget revision proposal ref -> 409
+    k_miss_wrp = idem()
+    wrp_url = "/bff/agora/trading-room/widget-revision-proposals/wrp_missing/accept"
+    rsha_wrp = request_sha256(method="POST", path=wrp_url, if_match=v2_etag, body={"acceptanceAction": "apply"})
+    with psycopg.connect(_dsn()) as conn:
+        library_pg.save_receipt(
+            conn, schema, "t1", "u1",
+            library_pg.IdempotencyContext("accept_widget_revision_proposal", "wrp_missing", k_miss_wrp, rsha_wrp),
+            status=200, etag=v2_etag,
+            body={"workspaceId": wid, "versionId": f"trdv_{wid}_v2", "dashboardVersion": 2, "etag": v2_etag,
+                  "workspaceSnapshot": v2_ws, "versionSnapshot": v2_ver, "proposalId": "wrp_missing"},
+            now=clock.iso,
+        )
+    miss_wrp = client.post(wrp_url, headers=h(**{"Idempotency-Key": k_miss_wrp, "If-Match": v2_etag}),
+                           json={"acceptanceAction": "apply"})
+    assert miss_wrp.status_code == 409 and miss_wrp.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+
+
+def test_pg16_sse_revision_proposed_deferred_until_commit(monkeypatch):
+    """Real PG16: trading_room.workspace.revision_proposed is not emitted on 429 refusal, fault, or replay; 1 on commit."""
+    from .service import _tr_buffer, _tr_scope_key
+
+    schema = _schema()
+    clock = Clock("2026-06-22T10:00:00Z")
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-sse-defer")
+    wid = ws["workspace"]["id"]
+    scope_key = _tr_scope_key({"tenant_id": "t1", "user_id": "u1"})
+    trig_url = f"{WS_URL}/{wid}/revision-proposals/triggers"
+    trig_body = {"trigger": "strategy_version_selected", "strategyVersion": "V6"}
+    k_trig = idem()
+
+    def _new_events(seen_ids):
+        return [ev for eid, ev in _tr_buffer(scope_key) if eid not in seen_ids]
+
+    # 1) Quota refusal (429) -> unchanged PG state and 0 SSE events
+    quota_now = store.library_quota_snapshot("t1", "u1", clock.iso)
+    snap_before = _pg_state_snapshot(schema)
+    seen_refusal = {eid for eid, _ in _tr_buffer(scope_key)}
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", quota_now["dailyPayloadWrites"])
+    r_429 = client.post(trig_url, headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert r_429.status_code == 429 and r_429.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert _pg_state_snapshot(schema) == snap_before
+    assert _new_events(seen_refusal) == []
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+
+    # 2) Injected TX fault before commit -> unchanged PG state and 0 SSE events
+    seen_fault = {eid for eid, _ in _tr_buffer(scope_key)}
+    real_rec = store.record_idempotency_receipt
+
+    def boom(*_a, **_k):
+        raise RuntimeError("injected_sse_fault")
+
+    monkeypatch.setattr(store, "record_idempotency_receipt", boom)
+    with pytest.raises(RuntimeError, match="injected_sse_fault"):
+        client.post(trig_url, headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    monkeypatch.setattr(store, "record_idempotency_receipt", real_rec)
+    assert _pg_state_snapshot(schema) == snap_before
+    assert _new_events(seen_fault) == []
+
+    # 3) Successful commit with same key -> 200 and exactly 1 SSE event
+    seen_ok = {eid for eid, _ in _tr_buffer(scope_key)}
+    r_ok = client.post(trig_url, headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert r_ok.status_code == 200 and "Idempotency-Replayed" not in r_ok.headers
+    ev_ok = _new_events(seen_ok)
+    assert len(ev_ok) == 1
+    assert ev_ok[0]["type"] == "trading_room.workspace.revision_proposed"
+    assert ev_ok[0]["data"]["proposal_id"] == r_ok.json()["data"]["proposal"]["proposalId"]
+
+    # 4) Replay -> 200 Idempotency-Replayed and 0 extra SSE events
+    seen_rep = {eid for eid, _ in _tr_buffer(scope_key)}
+    r_rep = client.post(trig_url, headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert r_rep.status_code == 200 and r_rep.headers["Idempotency-Replayed"] == "true"
+    assert r_rep.json() == r_ok.json()
+    assert _new_events(seen_rep) == []
+

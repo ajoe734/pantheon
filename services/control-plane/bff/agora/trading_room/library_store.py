@@ -714,11 +714,10 @@ class LibraryStoreMixin:
     def admit_receipt_quota(
         self, tenant_id: str, user_id: str, body: Dict[str, Any], *, now: str
     ) -> None:
-        """Apply shared SD §1.6 receipt byte & daily payload-write budgets before persisting a receipt."""
+        """Apply shared SD §1.6 receipt mutation, payload-write, and byte budgets before persisting a receipt."""
         now_iso = _norm(now)
         add_bytes, writes_new_payload = self.receipt_storage_plan(tenant_id, user_id, body, now=now_iso)
-        if writes_new_payload:
-            self._admit_mutation(tenant_id, user_id, now=now_iso, payload_write=True, metadata_bytes=0)
+        self._admit_mutation(tenant_id, user_id, now=now_iso, payload_write=writes_new_payload, metadata_bytes=0)
         self.admit_payload_bytes(tenant_id, user_id, add_bytes, now=now_iso)
 
     def _admit_payload_write(self, tenant_id: str, user_id: str, *, now: str) -> None:

@@ -251,6 +251,22 @@ _MUTATION_ACTIVE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
 )
 
 
+_DEFERRED_EVENTS: "contextvars.ContextVar[Optional[List[Tuple[Dict[str, str], str, Dict[str, Any], str]]]]" = (
+    contextvars.ContextVar("agora_trading_room_deferred_events", default=None)
+)
+
+
+def _publish_or_defer(
+    scope: Dict[str, str], event_type: str, data: Dict[str, Any], timestamp: str
+) -> Optional[str]:
+    """Queue SSE publication when inside an active idempotent TX; publish immediately otherwise."""
+    queue = _DEFERRED_EVENTS.get()
+    if queue is not None:
+        queue.append((dict(scope), event_type, copy.deepcopy(data), timestamp))
+        return None
+    return _tr_publish(scope, event_type, data, timestamp)
+
+
 @contextmanager
 def _mutation_scope(state: _MutationState) -> Iterator[_MutationState]:
     """Install ``state`` for the active mutation while preserving any enclosing outer state."""
@@ -386,40 +402,53 @@ def idempotent_receipt_call(
                 )
                 # ONE transaction: advisory key lock -> replay lookup -> quota row lock -> mutation -> quota admit -> receipt.
                 # Any failure before the receipt insert rolls the mutation back, so a retry never duplicates it.
-                with self.store.transaction():
-                    self.store.lock_idempotency(
-                        scope["tenant_id"], scope["user_id"], ctx.operation_id, ctx.resource_scope_id,
-                        ctx.idempotency_key,
-                    )
-                    now_check = self.utc_now()
-                    try:
-                        replay = self.store.idempotency_replay(
-                            scope["tenant_id"], scope["user_id"], ctx, now_check)
-                    except IdempotencyPayloadMismatchError as exc:
-                        raise self._idempotency_mismatch_error(exc)
-                    if replay is not None:
-                        self._recheck_receipt_replay_access(arguments, identity, scope, replay_body=replay.response_body)
-                        state.replayed = True
-                        state.replay_etag = replay.etag
-                        state.committed_at = replay.created_at
-                        state.response_status = replay.status_code
-                        return decode(self, replay.response_body, arguments, identity)
-                    self.store.lock_receipt_quota(scope["tenant_id"], scope["user_id"], now=now_check)
-                    result = func(self, *args, **kwargs)
-                    body, ref = encode(self, result, arguments)
-                    now = _norm(self.utc_now())
-                    etag = etag_fn(result) if etag_fn is not None else None
-                    try:
-                        self.store.admit_receipt_quota(scope["tenant_id"], scope["user_id"], body, now=now)
-                        self.store.record_idempotency_receipt(
-                            scope["tenant_id"], scope["user_id"], ctx, status=status_code, etag=etag,
-                            body=body, ref=ref, now=now,
+                deferred: Optional[List[Tuple[Dict[str, str], str, Dict[str, Any], str]]] = None
+                deferred_token: Optional[contextvars.Token[Any]] = None
+                if _DEFERRED_EVENTS.get() is None:
+                    deferred = []
+                    deferred_token = _DEFERRED_EVENTS.set(deferred)
+                try:
+                    with self.store.transaction():
+                        self.store.lock_idempotency(
+                            scope["tenant_id"], scope["user_id"], ctx.operation_id, ctx.resource_scope_id,
+                            ctx.idempotency_key,
                         )
-                    except LibraryError as exc:
-                        raise self._library_receipt_error(exc)
-                    state.committed_at = now
-                    state.committed_etag = etag
-                    return result
+                        now_check = self.utc_now()
+                        try:
+                            replay = self.store.idempotency_replay(
+                                scope["tenant_id"], scope["user_id"], ctx, now_check)
+                        except IdempotencyPayloadMismatchError as exc:
+                            raise self._idempotency_mismatch_error(exc)
+                        if replay is not None:
+                            self._recheck_receipt_replay_access(arguments, identity, scope, replay_body=replay.response_body)
+                            decoded = decode(self, replay.response_body, arguments, identity)
+                            state.replayed = True
+                            state.replay_etag = replay.etag
+                            state.committed_at = replay.created_at
+                            state.response_status = replay.status_code
+                            return decoded
+                        self.store.lock_receipt_quota(scope["tenant_id"], scope["user_id"], now=now_check)
+                        result = func(self, *args, **kwargs)
+                        body, ref = encode(self, result, arguments)
+                        now = _norm(self.utc_now())
+                        etag = etag_fn(result) if etag_fn is not None else None
+                        try:
+                            self.store.admit_receipt_quota(scope["tenant_id"], scope["user_id"], body, now=now)
+                            self.store.record_idempotency_receipt(
+                                scope["tenant_id"], scope["user_id"], ctx, status=status_code, etag=etag,
+                                body=body, ref=ref, now=now,
+                            )
+                        except LibraryError as exc:
+                            raise self._library_receipt_error(exc)
+                        state.committed_at = now
+                        state.committed_etag = etag
+                finally:
+                    if deferred_token is not None:
+                        _DEFERRED_EVENTS.reset(deferred_token)
+                if deferred:
+                    for ev_scope, ev_type, ev_data, ev_ts in deferred:
+                        _tr_publish(ev_scope, ev_type, ev_data, ev_ts)
+                return result
 
         return wrapper
 
@@ -454,6 +483,8 @@ def _enc_workspace_proposal(_self: Any, result: Any, args: Dict[str, Any]) -> Tu
 
 def _dec_workspace_proposal(self: Any, body: Dict[str, Any], args: Dict[str, Any], identity: Any) -> Any:
     _assert_immutable_replay_body(self, body)
+    if not isinstance(body.get("proposal"), dict) or not isinstance(body.get("meta"), dict):
+        self._raise_replay_snapshot_missing()
     return copy.deepcopy(body["proposal"]), copy.deepcopy(body["meta"])
 
 
@@ -838,53 +869,89 @@ class TradingRoomService:
             412, ErrorCode.PRECONDITION_FAILED, message, exc.reason, details_extra=extra
         )
 
+    def _raise_replay_snapshot_missing(self) -> None:
+        ErrorCode = self._error_code_enum()
+        raise self.bff_error(
+            409,
+            ErrorCode.RESOURCE_CONFLICT,
+            "Idempotent receipt has no immutable response snapshot",
+            "library_replay_snapshot_missing",
+        )
+
     def _shape_replay(
         self, result: AtomicCommitResult, identity: Any, shape: str, state: _MutationState
     ) -> Any:
-        state.replayed = True
-        state.replay_etag = result.etag
-        state.committed_at = result.created_at
-        state.response_status = result.status_code
-        _MUTATION.set(state)
         body = result.response_body
-        workspace_id = str(body.get("workspaceId") or "")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
-        # Exact immutable replay (SD §1.6): the committed snapshot, never today's (possibly newer) workspace.
-        if isinstance(body.get("workspaceSnapshot"), dict):
-            workspace = copy.deepcopy(body["workspaceSnapshot"])
+        if not isinstance(body, dict):
+            self._raise_replay_snapshot_missing()
+        workspace_id = str(body.get("workspaceId") or "").strip()
+        if not workspace_id:
+            self._raise_replay_snapshot_missing()
+        # Reauthorize caller against the target workspace before inspecting or returning any snapshot.
+        _live_workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        _assert_immutable_replay_body(self, body)
+        # Exact immutable replay (SD §1.6): require committed snapshot, never fall back to live mutable workspace.
+        if not isinstance(body.get("workspaceSnapshot"), dict):
+            self._raise_replay_snapshot_missing()
+        workspace = copy.deepcopy(body["workspaceSnapshot"])
         version = copy.deepcopy(body.get("versionSnapshot")) if isinstance(body.get("versionSnapshot"), dict) else None
         if version is None:
-            # Retained legacy reader for pre-snapshot receipts already persisted before versionSnapshot was added.
-            version = self.store.get_workspace_version_record(
-                workspace_id, str(body.get("versionId") or ""),
-                tenant_id=scope["tenant_id"], user_id=scope["user_id"],
-            )
+            # Retained legacy reader for pre-snapshot receipts only when the immutable version record is present.
+            version_id = str(body.get("versionId") or "").strip()
+            if version_id:
+                version = self.store.get_workspace_version_record(
+                    workspace_id, version_id,
+                    tenant_id=scope["tenant_id"], user_id=scope["user_id"],
+                )
+        if not isinstance(version, dict):
+            self._raise_replay_snapshot_missing()
         if shape == "pair":
-            return workspace, version
-        if shape == "rollback":
+            out: Any = (workspace, version)
+        elif shape == "rollback":
             target = (
                 copy.deepcopy(body["rollbackOfVersionSnapshot"])
                 if isinstance(body.get("rollbackOfVersionSnapshot"), dict)
-                else self.store.get_workspace_version_record(
-                    workspace_id, str(body.get("rollbackOfVersionId") or ""),
-                    tenant_id=scope["tenant_id"], user_id=scope["user_id"],
-                )
+                else None
             )
-            return workspace, version, target
-        if shape == "widget_revision":
+            if target is None:
+                target_id = str(body.get("rollbackOfVersionId") or "").strip()
+                if target_id:
+                    target = self.store.get_workspace_version_record(
+                        workspace_id, target_id,
+                        tenant_id=scope["tenant_id"], user_id=scope["user_id"],
+                    )
+            if not isinstance(target, dict):
+                self._raise_replay_snapshot_missing()
+            out = (workspace, version, target)
+        elif shape == "widget_revision":
             if isinstance(body.get("proposalSnapshot"), dict):
                 proposal = copy.deepcopy(body["proposalSnapshot"])
             else:
-                record = self.store.get_widget_revision_proposal_record(str(body.get("proposalId") or "")) or {}
-                proposal = record.get("proposal")
-            return (
+                proposal = None
+                pid = str(body.get("proposalId") or "").strip()
+                if pid:
+                    record = self.store.get_widget_revision_proposal_record(pid)
+                    if record is not None:
+                        if not _record_visible_to_scope(record, scope):
+                            self.raise_workspace_forbidden("widget_revision_proposal", pid)
+                        proposal = copy.deepcopy(record.get("proposal"))
+            if not isinstance(proposal, dict):
+                self._raise_replay_snapshot_missing()
+            out = (
                 proposal,
                 workspace,
                 version,
                 body.get("appliedAction"),
                 body.get("copiedWidgetId"),
             )
-        raise ValueError(f"unknown replay shape {shape!r}")
+        else:
+            raise ValueError(f"unknown replay shape {shape!r}")
+        state.replayed = True
+        state.replay_etag = result.etag
+        state.committed_at = result.created_at
+        state.response_status = result.status_code
+        _MUTATION.set(state)
+        return out
 
     def _recheck_receipt_replay_access(
         self,
@@ -904,7 +971,27 @@ class TradingRoomService:
                 identity=identity,
             )
         elif arguments.get("proposal_id"):
-            self.load_revision_proposal_for_identity(proposal_id=str(arguments["proposal_id"]), identity=identity)
+            proposal_id = str(arguments["proposal_id"])
+            proposal, prop_scope = self.load_revision_proposal_for_identity(
+                proposal_id=proposal_id, identity=identity
+            )
+            workspace_id = str(proposal.get("workspaceId") or "").strip()
+            if not workspace_id and isinstance(replay_body, dict):
+                if isinstance(replay_body.get("workspace"), dict):
+                    workspace_id = str(replay_body["workspace"].get("id") or "").strip()
+                elif isinstance(replay_body.get("proposal"), dict):
+                    workspace_id = str(replay_body["proposal"].get("workspaceId") or "").strip()
+            _ws, ws_scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+            if ws_scope != prop_scope or ws_scope != scope:
+                self.raise_workspace_forbidden("widget_revision_proposal", proposal_id)
+            if isinstance(replay_body, dict) and isinstance(replay_body.get("workspace"), dict):
+                replay_ws_id = str(replay_body["workspace"].get("id") or "").strip()
+                if replay_ws_id and replay_ws_id != workspace_id:
+                    _rws, rws_scope = self.load_workspace_for_identity(
+                        workspace_id=replay_ws_id, identity=identity
+                    )
+                    if rws_scope != prop_scope or rws_scope != scope:
+                        self.raise_workspace_forbidden("widget_revision_proposal", proposal_id)
         elif arguments.get("strategy_id") and isinstance(replay_body, dict) and isinstance(replay_body.get("proposal"), dict):
             pid = str(replay_body["proposal"].get("proposalId") or "")
             if pid:
@@ -1203,7 +1290,7 @@ class TradingRoomService:
         if intent_ref:
             data["no_order_route_proof"] = "agora_intent_record_only"
 
-        _tr_publish(
+        _publish_or_defer(
             scope,
             "trading_room.decision.recorded",
             data,
@@ -2092,7 +2179,7 @@ class TradingRoomService:
             )
         if changed:
             owner = (handoff.get("paper_execution") or {}).get("owner") or {}
-            _tr_publish(
+            _publish_or_defer(
                 {"tenant_id": str(owner.get("tenant_id") or ""), "user_id": str(owner.get("user_id") or "")},
                 "trading_room.intent.paper_execution",
                 {
@@ -3564,7 +3651,7 @@ class TradingRoomService:
             },
             identity=identity,
         )
-        _tr_publish(
+        _publish_or_defer(
             {"tenant_id": tenant_id, "user_id": user_id},
             "trading_room.workspace.revision_proposed",
             {
@@ -3701,7 +3788,7 @@ class TradingRoomService:
                 user_id=scope["user_id"],
                 trigger_meta=trigger_meta,
             )
-            _tr_publish(
+            _publish_or_defer(
                 scope,
                 "trading_room.workspace.revision_proposed",
                 {
@@ -3991,7 +4078,7 @@ class TradingRoomService:
                 user_id=scope["user_id"],
                 trigger_meta=tmeta,
             )
-            _tr_publish(
+            _publish_or_defer(
                 scope,
                 "trading_room.workspace.revision_proposed",
                 {
@@ -4143,7 +4230,7 @@ class TradingRoomService:
             user_id=scope["user_id"],
             trigger_meta=tmeta,
         )
-        _tr_publish(
+        _publish_or_defer(
             scope,
             "trading_room.workspace.revision_proposed",
             {

@@ -1063,8 +1063,7 @@ class PostgresTradingRoomStore(TradingRoomStore):
     ) -> None:
         repo = self._library_repo()
         add_bytes, writes_new_payload = repo.receipt_storage_plan(tenant_id, user_id, body, now=now)
-        if writes_new_payload:
-            repo.admit_mutation(tenant_id, user_id, now=now, payload_write=True, metadata_bytes=0)
+        repo.admit_mutation(tenant_id, user_id, now=now, payload_write=writes_new_payload, metadata_bytes=0)
         repo.admit_payload_bytes(tenant_id, user_id, add_bytes, now=now)
 
     def idempotency_receipt_count(self, tenant_id: str, user_id: str) -> int:

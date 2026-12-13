@@ -588,3 +588,207 @@ def test_memory_workspace_receipt_quota_admission_cas_and_zero_replay_charge(mon
     assert lay_rep.status_code == 200 and lay_rep.headers["Idempotency-Replayed"] == "true"
     assert lay_rep.json() == lay_ok.json()
     assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_after_lay)
+
+
+def test_memory_reject_replay_reauthorizes_workspace_and_scope():
+    """Memory parity: widget revision reject replay enforces 403/404 when workspace scope changes or disappears."""
+    store = TradingRoomStore()
+    clock = Clock("2026-06-22T10:00:00Z")
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-mem-wrej")
+    wid = ws["workspace"]["id"]
+    w0 = ws["workspace"]["views"][0]["widgets"][0]
+
+    wrp = client.post(
+        f"{WS}/{wid}/widgets/{w0['id']}/revision-proposals",
+        headers=h(**{"Idempotency-Key": idem()}),
+        json={
+            "instruction": "update title",
+            "proposedSpec": {**w0, "title": "mem-revised"},
+            "rationale": "clearer",
+            "warnings": [],
+            "dataAvailability": "full",
+        },
+    )
+    assert wrp.status_code == 201, wrp.text
+    wrp_id = wrp.json()["data"]["id"]
+
+    k_rej = idem()
+    rej_body = {"reason": "skip"}
+    rej_url = f"/bff/agora/trading-room/widget-revision-proposals/{wrp_id}/reject"
+    rej = client.post(rej_url, headers=h(**{"Idempotency-Key": k_rej}), json=rej_body)
+    assert rej.status_code == 200 and "Idempotency-Replayed" not in rej.headers
+
+    receipts_before = store.idempotency_receipt_count("t1", "u1")
+    decisions_before = len(store.list_workspace_revision_decisions(wid, tenant_id="t1", user_id="u1"))
+
+    store._workspaces[wid]["user_id"] = "u2"
+    r_403 = client.post(rej_url, headers=h(**{"Idempotency-Key": k_rej}), json=rej_body)
+    assert r_403.status_code == 403 and r_403.json()["detail"]["reason"] == "cross_user_workspace_access_forbidden"
+    assert "Idempotency-Replayed" not in r_403.headers
+    assert store.idempotency_receipt_count("t1", "u1") == receipts_before
+    assert len(store.list_workspace_revision_decisions(wid, tenant_id="t1", user_id="u1")) == decisions_before
+
+    store._workspaces.pop(wid, None)
+    assert client.get(f"{WS}/{wid}", headers=h()).status_code == 404
+    r_404 = client.post(rej_url, headers=h(**{"Idempotency-Key": k_rej}), json=rej_body)
+    assert r_404.status_code == 404 and r_404.json()["detail"]["reason"] == "workspace_not_found"
+    assert "Idempotency-Replayed" not in r_404.headers
+    assert store.idempotency_receipt_count("t1", "u1") == receipts_before
+
+
+def test_memory_daily_mutations_cap_inline_and_dedup_receipts(monkeypatch):
+    """Memory parity: dailyMutations caps inline and deduplicated receipts with rollback and 0 replay charge."""
+    from . import library_budgets as B
+
+    store = TradingRoomStore()
+    clock = Clock("2026-06-22T10:00:00Z")
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-mem-mut")
+    wid = ws["workspace"]["id"]
+    trig_url = f"{WS}/{wid}/revision-proposals/triggers"
+    inline_body = {"trigger": "repeated_trader_edits"}
+
+    q0 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert q0["dailyMutations"] == 2
+    rc0 = store.idempotency_receipt_count("t1", "u1")
+
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 2)
+    k1 = idem()
+    refused = client.post(trig_url, headers=h(**{"Idempotency-Key": k1}), json=inline_body)
+    assert refused.status_code == 429 and refused.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert store.idempotency_receipt_count("t1", "u1") == rc0
+
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 3)
+    ok1 = client.post(trig_url, headers=h(**{"Idempotency-Key": k1}), json=inline_body)
+    assert ok1.status_code == 200
+    assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyMutations"] == 3
+    assert store.idempotency_receipt_count("t1", "u1") == rc0 + 1
+
+    refused2 = client.post(trig_url, headers=h(**{"Idempotency-Key": idem()}), json=inline_body)
+    assert refused2.status_code == 429 and refused2.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert store.idempotency_receipt_count("t1", "u1") == rc0 + 1
+
+    rep1 = client.post(trig_url, headers=h(**{"Idempotency-Key": k1}), json=inline_body)
+    assert rep1.status_code == 200 and rep1.headers["Idempotency-Replayed"] == "true"
+    assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyMutations"] == 3
+
+    # Deduplicated >3500 B trigger response also charges dailyMutations once
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 200)
+    assert client.post(trig_url, headers=h(**{"Idempotency-Key": idem()}),
+                       json={"trigger": "strategy_version_selected", "strategyVersion": "V5"}).status_code == 200
+    q_pre = store.library_quota_snapshot("t1", "u1", clock.iso)
+    d1 = client.post(trig_url, headers=h(**{"Idempotency-Key": idem()}), json=inline_body)
+    assert d1.status_code == 200
+    q_d1 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert q_d1["dailyMutations"] == q_pre["dailyMutations"] + 1
+    assert q_d1["dailyPayloadWrites"] == q_pre["dailyPayloadWrites"] + 1
+
+    k_d2 = idem()
+    d2 = client.post(trig_url, headers=h(**{"Idempotency-Key": k_d2}), json=inline_body)
+    assert d2.status_code == 200
+    q_d2 = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert q_d2["dailyMutations"] == q_d1["dailyMutations"] + 1
+    assert q_d2["dailyPayloadWrites"] == q_d1["dailyPayloadWrites"]
+
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", q_d2["dailyMutations"])
+    rc_d2 = store.idempotency_receipt_count("t1", "u1")
+    d3 = client.post(trig_url, headers=h(**{"Idempotency-Key": idem()}), json=inline_body)
+    assert d3.status_code == 429 and d3.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert store.idempotency_receipt_count("t1", "u1") == rc_d2
+
+
+def test_memory_legacy_cas_without_snapshot_and_missing_refs_fail_closed():
+    """Memory parity: legacy CAS receipt without workspaceSnapshot and missing refs fail closed with 409."""
+    from .library_models import IdempotencyContext, request_sha256
+
+    store = TradingRoomStore()
+    clock = Clock("2026-06-22T10:00:00Z")
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-mem-leg")
+    wid = ws["workspace"]["id"]
+
+    k_v2 = idem()
+    lay_v2_body = layout_op(ws["workspace"], x=1)
+    r_v2 = patch_layout(client, ws["workspace"], ws["etag"], key=k_v2, body=lay_v2_body)
+    assert r_v2.status_code == 200
+    v2_ws = r_v2.json()["data"]
+    v2_etag = r_v2.headers["etag"]
+
+    r_v3 = patch_layout(client, v2_ws, v2_etag, body=layout_op(v2_ws, x=2))
+    assert r_v3.status_code == 200 and r_v3.json()["data"]["dashboardVersion"] == 3
+
+    rsha_v2 = request_sha256(method="PATCH", path=f"{WS}/{wid}/layout", if_match=ws["etag"], body=lay_v2_body)
+    store.record_idempotency_receipt(
+        "t1", "u1", IdempotencyContext("update_workspace_layout", wid, k_v2, rsha_v2),
+        status=200, etag=v2_etag,
+        body={"workspaceId": wid, "versionId": f"trdv_{wid}_v2", "dashboardVersion": 2, "etag": v2_etag},
+        ref={"workspaceId": wid}, now=clock.iso,
+    )
+    retry_v2 = patch_layout(client, ws["workspace"], ws["etag"], key=k_v2, body=lay_v2_body)
+    assert retry_v2.status_code == 409
+    assert retry_v2.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+    assert "Idempotency-Replayed" not in retry_v2.headers
+    assert store.get_workspace_record(wid)["workspace"]["dashboardVersion"] == 3
+
+    # Missing version ref
+    k_miss_ver = idem()
+    store.record_idempotency_receipt(
+        "t1", "u1", IdempotencyContext("update_workspace_layout", wid, k_miss_ver, rsha_v2),
+        status=200, etag=v2_etag,
+        body={"workspaceId": wid, "versionId": f"trdv_{wid}_missing", "dashboardVersion": 2,
+              "etag": v2_etag, "workspaceSnapshot": v2_ws},
+        ref={"workspaceId": wid}, now=clock.iso,
+    )
+    miss_ver = patch_layout(client, ws["workspace"], ws["etag"], key=k_miss_ver, body=lay_v2_body)
+    assert miss_ver.status_code == 409 and miss_ver.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+
+
+def test_memory_sse_revision_proposed_deferred_until_commit(monkeypatch):
+    """Memory parity: trading_room.workspace.revision_proposed deferred until TX commit; 0 on 429/fault/replay."""
+    from . import library_budgets as B
+    from .service import _tr_buffer, _tr_scope_key
+
+    store = TradingRoomStore()
+    clock = Clock("2026-06-22T10:00:00Z")
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-mem-sse")
+    wid = ws["workspace"]["id"]
+    scope_key = _tr_scope_key({"tenant_id": "t1", "user_id": "u1"})
+    trig_url = f"{WS}/{wid}/revision-proposals/triggers"
+    trig_body = {"trigger": "strategy_version_selected", "strategyVersion": "V6"}
+    k_trig = idem()
+
+    def _new_events(seen_ids):
+        return [ev for eid, ev in _tr_buffer(scope_key) if eid not in seen_ids]
+
+    q_now = store.library_quota_snapshot("t1", "u1", clock.iso)
+    seen_ref = {eid for eid, _ in _tr_buffer(scope_key)}
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", q_now["dailyPayloadWrites"])
+    r_429 = client.post(trig_url, headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert r_429.status_code == 429
+    assert _new_events(seen_ref) == []
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+
+    seen_fault = {eid for eid, _ in _tr_buffer(scope_key)}
+    real_rec = store.record_idempotency_receipt
+
+    def boom(*_a, **_k):
+        raise RuntimeError("injected_mem_sse_fault")
+
+    monkeypatch.setattr(store, "record_idempotency_receipt", boom)
+    with pytest.raises(RuntimeError, match="injected_mem_sse_fault"):
+        client.post(trig_url, headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    monkeypatch.setattr(store, "record_idempotency_receipt", real_rec)
+    assert _new_events(seen_fault) == []
+
+    seen_ok = {eid for eid, _ in _tr_buffer(scope_key)}
+    r_ok = client.post(trig_url, headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert r_ok.status_code == 200
+    ev_ok = _new_events(seen_ok)
+    assert len(ev_ok) == 1 and ev_ok[0]["type"] == "trading_room.workspace.revision_proposed"
+
+    seen_rep = {eid for eid, _ in _tr_buffer(scope_key)}
+    r_rep = client.post(trig_url, headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert r_rep.status_code == 200 and r_rep.headers["Idempotency-Replayed"] == "true"
+    assert _new_events(seen_rep) == []
