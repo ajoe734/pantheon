@@ -3,6 +3,8 @@
 
 Supply TELEMETRY_VERIFY_PG_DSN in the environment and run with --batch-size N.
 Exit 0 for equality, 1 for a difference, 2 for incomplete evidence or failure.
+--prove-excluded-tail additionally permits proof across at most 5000 dedicated
+events after a retained checkpoint. Strict coverage and exit remain visible.
 This point check does not establish backlog clearance or 24h timeout history.
 """
 
@@ -72,23 +74,43 @@ SELECT ingested_seq, event_id, event_type, created_at,
 FROM page ORDER BY ingested_seq
 """
 
+MAX_TAIL_ROWS = 5000
+EXCLUDED_TYPES = frozenset({"heartbeat", "infrastructure_health", "runtime_state_snapshot"})
+TAIL_PAGE = """
+SELECT ingested_seq, event_type FROM public.telemetry_events
+WHERE ingested_seq > $1 AND ingested_seq <= $2
+ORDER BY ingested_seq LIMIT $3
+"""
+
 Order = tuple[datetime, int, str]
 Group = tuple[str, ...]
 
 
-async def legacy_ids(conn: Any, checkpoint: int, batch_size: int) -> tuple[set[str], int]:
+async def legacy_ids(
+    conn: Any, checkpoint: int, batch_size: int, *, tail: list[int] | None = None,
+) -> tuple[set[str], int]:
     """Reduce each legacy group over all pages, then union the winning IDs."""
     winners: dict[Group, Order] = {}
     as_of: dict[Group, tuple[str, Order]] = {}
-    cursor = scanned = 0
+    cursor = scanned = matched = 0
     while cursor < checkpoint:
         page = await conn.fetch(SOURCE_PAGE, cursor, checkpoint, batch_size, list(SNAPSHOTS))
         if not page:
             raise ValueError("source ended before checkpoint")
-        cursor = page[-1]["ingested_seq"]
         scanned += len(page)
         snapshots = []
         for row in page:
+            if not cursor < row["ingested_seq"] <= checkpoint:
+                raise ValueError("invalid source page")
+            cursor = row["ingested_seq"]
+            # The first entry is the checkpoint itself. Check the independent
+            # page walk before discarding even a single excluded source row.
+            if tail and cursor >= tail[0]:
+                if matched >= len(tail) or tail[matched] != cursor:
+                    raise ValueError("tail sequence mismatch")
+                if matched and row["event_type"] not in EXCLUDED_TYPES:
+                    raise ValueError("unexpected tail event")
+                matched += 1
             if row["tenant"] in (None, "tenant-capacity"):
                 continue
             binding = (row["tenant"], row["runtime"], row["binding"])
@@ -128,6 +150,8 @@ async def legacy_ids(conn: Any, checkpoint: int, batch_size: int) -> tuple[set[s
                 if old is None or (rank[metric], order) > (rank[old[0]], old[1]):
                     as_of[key] = (metric, order)
 
+    if tail and matched != len(tail):
+        raise ValueError("incomplete tail comparison")
     ids = {event_id for _, _, event_id in winners.values() if event_id}
     ids.update(order[2] for _, order in as_of.values() if order[2])
     return ids, scanned
@@ -147,7 +171,35 @@ FIRST_ANCHORS = ANCHOR_SELECT + ANCHOR_ORDER
 NEXT_ANCHORS = ANCHOR_SELECT + " WHERE (rule_name, group_key) > ($2, $3)" + ANCHOR_ORDER
 
 
-async def verify(conn: Any, batch_size: int) -> dict[str, int]:
+async def excluded_tail(
+    conn: Any, checkpoint: int, last: int, batch_size: int,
+) -> list[int]:
+    """Return the checkpoint and every retained sequence after it, or fail closed."""
+    if not await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM public.telemetry_events WHERE ingested_seq = $1)",
+        checkpoint,
+    ):
+        return []
+    sequences = [checkpoint]
+    while sequences[-1] < last:
+        remaining = MAX_TAIL_ROWS - (len(sequences) - 1)
+        if not remaining:
+            return []
+        limit = min(batch_size, remaining)
+        page = await conn.fetch(TAIL_PAGE, sequences[-1], last, limit)
+        if not page or len(page) > limit:
+            return []
+        for row in page:
+            seq = row["ingested_seq"]
+            if not sequences[-1] < seq <= last or row["event_type"] not in EXCLUDED_TYPES:
+                return []
+            sequences.append(seq)
+    return sequences
+
+
+async def verify(
+    conn: Any, batch_size: int, *, prove_excluded_tail: bool = False,
+) -> dict[str, int]:
     if not 1 <= batch_size <= 5000:
         raise ValueError("batch size must be 1..5000")
     if conn.is_in_transaction():
@@ -165,12 +217,22 @@ async def verify(conn: Any, batch_size: int) -> dict[str, int]:
         checkpoint = state["anchor_checkpoint_seq"]
         first = state["first_seq"]
         lower = state["anchor_min_source_seq"]
-        if (checkpoint != (state["last_seq"] or 0)
-                or (first is None and lower != 0)
-                or (first is not None and not 0 < lower <= first)):
-            return {"coverage_errors": 1}
+        last = state["last_seq"] or 0
+        lagging = checkpoint != last
+        bounds = {}
+        if prove_excluded_tail:
+            bounds = {
+                "checkpoint_seq": checkpoint, "anchor_min_source_seq": lower,
+                "snapshot_min_seq": first or 0,
+                "snapshot_max_seq": last, "tail_limit": MAX_TAIL_ROWS,
+            }
+        if ((first is None and (lower != 0 or checkpoint != 0))
+                or (first is not None and not 0 < lower <= first <= checkpoint <= last)
+                or (lagging and not prove_excluded_tail)):
+            return {**bounds, "coverage_errors": 1}
 
-        expected, scanned = await legacy_ids(conn, checkpoint, batch_size)
+        # A tail proof can only explain a strict high-water mismatch. Anchors
+        # must still be within the original synchronized range, never the tail.
         stored = set()
         count = lo = hi = outside = 0
         page = await conn.fetch(FIRST_ANCHORS, batch_size)
@@ -187,15 +249,32 @@ async def verify(conn: Any, batch_size: int) -> dict[str, int]:
                 NEXT_ANCHORS, batch_size, page[-1]["rule_name"], page[-1]["group_key"]
             )
         recorded = (state["anchor_row_count"], state["anchor_digest_lo"], state["anchor_digest_hi"])
-        return {
-            "source_rows": scanned, "anchor_rows": count,
-            "legacy_ids": len(expected), "stored_ids": len(stored),
-            "missing": len(expected - stored), "extra": len(stored - expected),
-            "sync_errors": int(recorded != (count, lo, hi)), "coverage_errors": outside,
+        counts = {
+            **bounds, "anchor_rows": count, "stored_ids": len(stored),
+            "sync_errors": int(recorded != (count, lo, hi)),
+            "coverage_errors": 1 if lagging else outside,
         }
+        tail = None
+        if lagging:
+            counts["anchor_range_errors"] = outside
+            if counts["sync_errors"] or outside:
+                return counts
+            tail = await excluded_tail(conn, checkpoint, last, batch_size)
+            if not tail:
+                return {**counts, "tail_errors": 1}
+            counts["tail_rows"] = len(tail) - 1
+
+        expected, scanned = await legacy_ids(conn, last, batch_size, tail=tail)
+        counts.update(
+            source_rows=scanned, legacy_ids=len(expected),
+            missing=len(expected - stored), extra=len(stored - expected),
+        )
+        if lagging:
+            counts["tail_exit_code"] = int(bool(counts["missing"] or counts["extra"]))
+        return counts
 
 
-async def _run(batch_size: int) -> dict[str, int]:
+async def _run(batch_size: int, prove_excluded_tail: bool) -> dict[str, int]:
     import asyncpg
 
     dsn = os.environ.get("TELEMETRY_VERIFY_PG_DSN")
@@ -203,7 +282,7 @@ async def _run(batch_size: int) -> dict[str, int]:
         raise ValueError("missing DSN")
     conn = await asyncpg.connect(dsn, timeout=10, command_timeout=15)
     try:
-        return await verify(conn, batch_size)
+        return await verify(conn, batch_size, prove_excluded_tail=prove_excluded_tail)
     finally:
         await conn.close()
 
@@ -211,16 +290,22 @@ async def _run(batch_size: int) -> dict[str, int]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch-size", type=int, default=5000)
+    parser.add_argument("--prove-excluded-tail", action="store_true")
     args = parser.parse_args()
     try:
-        counts = asyncio.run(_run(args.batch_size))
+        counts = asyncio.run(_run(args.batch_size, args.prove_excluded_tail))
     except Exception:
         # Driver errors can contain connection details, event IDs or payloads.
         counts = {"verification_errors": 1}
-    print(json.dumps(counts, sort_keys=True))
     if any(counts.get(k) for k in ("verification_errors", "sync_errors", "coverage_errors")):
-        return 2
-    return int(bool(counts["missing"] or counts["extra"]))
+        strict_exit = 2
+    else:
+        strict_exit = int(bool(counts["missing"] or counts["extra"]))
+    if args.prove_excluded_tail:
+        counts["strict_exit_code"] = strict_exit
+        counts["exit_code"] = counts.get("tail_exit_code", strict_exit)
+    print(json.dumps(counts, sort_keys=True))
+    return counts.get("exit_code", strict_exit)
 
 
 if __name__ == "__main__":

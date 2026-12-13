@@ -113,6 +113,55 @@ def test_every_axis_reports_filtered_state_and_no_smoothed_value():
     assert "smoothed" not in json.dumps(ms)
 
 
+@pytest.mark.parametrize("rows,elapsed,expected_class", [
+    (1, 5, "regime_transition"),
+    (2, 10, "high_volatility"),
+])
+def test_medium_volatility_transition_counts_market_sessions(rows, elapsed, expected_class):
+    obs, days, models = _built()
+    inputs = BUILDERS["volatility"](obs, decision_time=days[-1], horizon="medium", config=CONFIG)
+    assert inputs.cadence_sessions == 5
+    inferred = models["volatility", "medium"].infer(inputs.frame)
+    # Find two consecutive rows after a switch without pinning the fit to a particular date.
+    second = next(s for s in reversed(inferred) if s.state == "high" and s.sessions_in_state == 2
+                  and s.last_switch_session is not None)
+    session = second.last_switch_session if rows == 1 else second.session
+    store = RegimeStore()
+    entries = model_entries(axes=("volatility",))
+    strategies = [strategy(regime={"primary_axis": "volatility", "horizon": "medium"})]
+    _run(store, session, models=entries, strategies=strategies)
+    market = store.list_market_states("TW", session)[0]
+    detail = market["axes"]["volatility"]["medium"]
+    record = store.list_regimes()[0]["record"]
+    assert record["regime_class"] == expected_class
+    assert f"{elapsed} sessions in state" in record["decision_reasoning"]
+    for axis in (detail, record["feature_snapshot"]["axes"]["volatility"]):
+        assert axis["last_switch_session"] == second.last_switch_session
+        assert type(axis["sessions_in_state"]) is int
+        assert axis["sessions_in_state"] == elapsed
+        assert axis["expected_durations"] == pytest.approx(
+            {state: duration * 5 for state, duration in second.expected_durations.items()})
+
+    again = _run(store, session, models=entries, strategies=strategies)["sets"][0]
+    assert not again["computed"] and not again["new_regime_ids"]
+    assert store.list_market_states("TW", session) == [market]
+    assert store.get_regime(record["regime_id"])["record"] == record
+
+
+@pytest.mark.parametrize("axis,horizon", [
+    ("volatility", "short"), ("trend", "medium"), ("risk_appetite", "medium"),
+])
+def test_daily_axes_keep_model_durations(axis, horizon):
+    obs, days, models = _built()
+    inputs = BUILDERS[axis](obs, decision_time=days[-1], horizon=horizon, config=CONFIG)
+    assert inputs.cadence_sessions == 1
+    last = models[axis, horizon].infer(inputs.frame)[-1]
+    entry = E.select_model_sets(model_entries())["approved"][axis, horizon]
+    detail = E._axis_detail(axis, horizon, entry, obs, days[-1], CONFIG)
+    assert detail["sessions_in_state"] == last.sessions_in_state
+    assert detail["expected_durations"] == last.expected_durations
+
+
 def test_strategy_record_is_schema_valid_and_derived_from_profile():
     store = RegimeStore()
     session = sessions()[-1]
