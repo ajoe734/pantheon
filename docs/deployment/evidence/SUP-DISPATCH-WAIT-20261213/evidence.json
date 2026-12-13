@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-DISPATCH-WAIT-20261213",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "independent_decision": "pending canonical handoff and independent exact-head review",
+  "scope": "Native dispatch policy, late admission checks, recovery and dependency blocker provenance.",
+  "source_base": "82c035e38171602021251bd99c7b452cda9b28b4",
+  "tested_source_blobs": {
+    ".orchestrator/dispatch_policy.py": "c95f7d2336b8fb42df6e604f82909daff76cb889",
+    ".orchestrator/rewrite/dispatch_admission.py": "88d9cab851475b56b06f9357ef710b114e000c28",
+    ".orchestrator/supervisor.py": "87d7deeaa385a7df28b00c0ace9496ee1cadc2bd",
+    ".orchestrator/test_dispatch_wait.py": "2d6d6ab01e56165c71fd428dfe398c14a38ce627",
+    "scripts/ai_status.py": "936a79e7bac101bb6261baf89ba2c117ec93c9d3"
+  },
+  "authority": [
+    "Only the assigned reviewer on a current, matching canonical handoff can receive a targeted agent wait. Native delivery and binding checks still apply.",
+    "The Orchestrator mutation requires an authoritative transaction, runtime admission and a single current dependency blocker recorded by the owner. All declared dependencies must be satisfied on their named tracks.",
+    "Hosted acceptance stays separate. Legacy or untyped blockers, live workers, open handoffs and competing blockers cannot be cleared by this helper."
+  ],
+  "tests": [
+    {
+      "command": "python3 -B -m pytest -q -p no:cacheprovider --tb=short --maxfail=4 .orchestrator/test_dispatch_wait.py .orchestrator/test_dispatch_policy.py .orchestrator/test_explain_dispatch.py .orchestrator/rewrite/test_dispatch_admission.py .orchestrator/test_supervisor_import_boundary.py .orchestrator/test_supervisor.py scripts/test_ai_status.py -k 'blocker or handoff or reassignment or unavailable_assignment or queued_delivery or reserve_dispatch_plan or worker_recovery or process_queue or test_dispatch_policy or test_explain_dispatch or test_dispatch_wait or test_dispatch_admission or test_supervisor_import_boundary'",
+      "environment": "Isolated development worktree using the project worker test Python environment",
+      "source_commit": "e4d96a66ba524d34e054fb96f40e5367bccc2bc3",
+      "exit": 0,
+      "passed": 343,
+      "deselected": 836,
+      "subtests_passed": 85
+    },
+    {
+      "command": "Same selection, same tested source blobs on task branch",
+      "base": "82c035e38171602021251bd99c7b452cda9b28b4",
+      "exit": 1,
+      "passed": 341,
+      "failed": 2,
+      "deselected": 836,
+      "subtests_passed": 85,
+      "failures": [
+        "RealProcessReviewHandoffRecoveryFlowTests.test_crash_retry_window_outbox_committed_runner_terminated_receipt_retry",
+        "RealProcessReviewHandoffRecoveryFlowTests.test_real_isolated_runner_stop_and_dispatch_flow"
+      ],
+      "observed": "ready dispatch skipped: live worker count 4 >= max_concurrent_workers 4",
+      "limit": "The two real-process fixtures scanned shared host workers. Recheck on an idle CI worker. No production workers were stopped or changed."
+    }
+  ],
+  "compatibility": {
+    "heads": {
+      "dev": "82c035e38171602021251bd99c7b452cda9b28b4",
+      "PR_8886": "0b7ebecfdf2e642bf539ce7de0b9fce7c8cdae52",
+      "PR_8895": "cfd3d75421319d24fc6ead9f8c05447f3d90ea49"
+    },
+    "source": "e4d96a66ba524d34e054fb96f40e5367bccc2bc3",
+    "result": "Temporary Git merge trees for these source blobs were clean individually and together. The combined supervisor compiled. This is a textual compatibility check, not a merged runtime test."
+  },
+  "limits": [
+    "The source change adds no new store or recurring job. It adds dependency identity to existing canonical blocker records and uses the existing task activity log on release.",
+    "No deployment, live worker launch, independent approval, release of existing blockers or external acceptance is claimed."
+  ]
+}

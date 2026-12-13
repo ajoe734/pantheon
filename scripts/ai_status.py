@@ -74,6 +74,7 @@ from review_independence import (
 )
 from dispatch_policy import (
     ALLOWLISTED_EXECUTION_RESOURCES,
+    inspect_dispatch_wait,
     normalize_execution_resources,
     task_execution_resources,
     task_review_requeue_record,
@@ -6905,7 +6906,7 @@ def validate_blocker_reason(
     admission.  A task that declares dependencies must therefore classify a
     blocker as either ``external`` or ``task_dependency <task-id>``.  The latter
     is checked against current canonical truth before any lifecycle mutation.
-    Nothing here is persisted for a future reconciler.
+    The owner command records this checked dependency for later revalidation.
     """
 
     dependencies = [
@@ -6942,7 +6943,7 @@ def validate_blocker_reason(
         )
     resolver = task_resolver(state)
     dependency_status = resolver.dependency_status(dependency_task_id)
-    if resolver.dependency_satisfied(dependency_task_id):
+    if dependency_satisfied_for(task, dependency_task_id, resolver):
         raise SystemExit(
             f"{dependency_task_id} is already canonically satisfied "
             f"({dependency_status}); refusing to block {task.get('id') or '?'}"
@@ -6979,8 +6980,52 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
         "status": "open",
         "created_at": timestamp,
     }
+    if len(args) == 5 and args[3].strip().lower() == "task_dependency":
+        blocker.update(
+            blocker_kind="task_dependency", dependency_id=args[4].strip(),
+            task_generation=task_assignment_generation(task),
+        )
     state.setdefault("blockers", []).append(blocker)
     append_log({"ts": timestamp, "agent": actor, "type": "blocker", "task_id": task_id, "message": f"Blocked on {waiting_for}: {message}"})
+
+
+def resume_dispatch_dependency(state: dict[str, Any], task_id: str) -> str:
+    """Reopen one proved source dependency in Orchestrator's governed board transaction.
+
+    No CLI alias or user-supplied verdict. The caller holds runtime(shared)
+    then task(exclusive) through sync_all, just as for native assignment.
+    """
+    if current_actor() != "Orchestrator" or getattr(
+        _TASK_STATE_TRANSACTION_LOCAL, "transaction", None
+    ) is None:
+        raise SystemExit("Dependency recovery requires an authoritative Orchestrator transaction")
+    task = get_task(state, task_id)
+    if (
+        not task or has_terminal_fact(state, task_id) or pending_review_decision_intent(task)
+        or reviewer_authored_head_hold(task) or task_has_active_worker_recovery(task)
+    ):
+        raise SystemExit("Cannot resume a terminal, recovering or review-bound task")
+    for role in ("owner", "reviewer"):
+        ensure_agent(task[role])
+    config = load_config()
+    wait = inspect_dispatch_wait(config, state, task)
+    dep = wait["dependency_resume"]
+    if not dep:
+        raise SystemExit("No current, satisfied and exclusive dependency wait")
+    validate_reassignment_runtime_admission(task_id)
+    timestamp = iso_now()
+    previous = task_assignment_generation(task)
+    apply_task_lifecycle_transition(task, "reopen")
+    task.pop("waiting_for")
+    message = f"Canonical dependency {dep} satisfied. Resume the original development contract."
+    task.update(generation=previous + 1, last_update=timestamp, next=message)
+    mark_blockers_resolved(state, task_id)
+    append_log({
+        "ts": timestamp, "type": "dispatch_dependency_resumed", "task_id": task_id,
+        "agent": current_actor(), "dependency_id": dep, "message": message,
+        "old_generation": previous, "new_generation": previous + 1,
+    })
+    return dep
 
 
 def _required_reconcile_env(name: str) -> str:
