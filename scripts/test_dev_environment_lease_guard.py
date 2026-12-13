@@ -1006,7 +1006,8 @@ def test_root_47959867093_guard_ends_deploy_when_unextended_heartbeat_hits_12min
 def test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_at_without_starving_command() -> None:
     now = datetime.now(timezone.utc)
     initial = _initial_lease_state(now, expires=now + timedelta(seconds=30))
-    mock_gh = _MockGitHubLeaseServer(initial, "1" * 40)
+    initial_sha = "1" * 40
+    mock_gh = _MockGitHubLeaseServer(initial, initial_sha)
     # First renewal observes remaining < 1500 and extends expiresAt to reset + 120s.
     reset_target = now + timedelta(seconds=6)
     mock_gh.remaining = 1200
@@ -1017,19 +1018,23 @@ def test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_a
             root = Path(tmp)
             paths = _make_real_cli_proxy_fixture(root, mock_gh.url)
             paths["state"].write_text(
-                json.dumps({**initial, "contentSha": "1" * 40}) + "\n", encoding="utf-8"
+                json.dumps({**initial, "contentSha": initial_sha}) + "\n", encoding="utf-8"
             )
             heartbeat = _start_real_heartbeat(paths, interval_seconds=1.0, ttl_seconds=30)
             tick_log = root / "command-ticks.txt"
             try:
-                # Wait for the first low-quota renewal to extend expiresAt in state.json.
+                # The server counts a PUT before sending its response. Wait for the
+                # CLI to publish that response's SHA, then check the same snapshot.
                 deadline = time.monotonic() + 6.0
                 while time.monotonic() < deadline:
-                    if mock_gh.put_count >= 1:
-                        break
+                    extended_state = json.loads(paths["state"].read_text(encoding="utf-8"))
+                    with mock_gh.lock:
+                        if initial_sha != extended_state["contentSha"] == mock_gh.content_sha:
+                            break
                     time.sleep(0.05)
+                else:
+                    raise AssertionError("heartbeat did not persist the renewed lease SHA")
                 assert mock_gh.put_count >= 1
-                extended_state = json.loads(paths["state"].read_text(encoding="utf-8"))
                 extended_exp = datetime.fromisoformat(
                     extended_state["expiresAt"].replace("Z", "+00:00")
                 )
