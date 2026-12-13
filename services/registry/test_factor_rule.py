@@ -14,8 +14,11 @@ from services.registry.factor_rule import (
     DESIGN_9_2_OPERATORS,
     FactorRuleValidationError,
     FeatureDefinition,
+    INTRADAY_PRICE_VOLUME_DATASETS,
     PLAN_3_4_TIME_SERIES_OPERATORS,
+    PRICE_VOLUME_DATASETS,
     TIME_SERIES_OPERATORS,
+    _lookup_raw_feature,
     evaluate_factor_expression,
     evaluate_factor_rule_action,
     evaluate_factor_rule_view,
@@ -628,6 +631,132 @@ def test_vwap_derivation_and_feature_catalogue() -> None:
     )
     assert env["vwap"] == (100.0, 100.0)
     assert required_history_bars(logic, {"th": 1.0}) == 1
+
+
+@pytest.mark.parametrize("dataset,field,name,key", [
+    ("tw_index_daily", "close", "index_px", "close"),
+    ("tw_index_daily", "close", "close", "close"),
+    ("tw_monthly_revenue", "yoy", "rev_yoy", "yoy"),
+    ("tw_monthly_revenue", "yoy", "volume", "volume"),
+    ("tw_monthly_revenue", "yoy", "TradeValue", "TradeValue"),
+    ("tw_quarterly_statements", "eps", "revenue", "revenue"),
+    ("tw_institutional_flows", "foreign_net_shares", "foreign_net_shares", "foreign_net_shares"),
+    ("tw_price_1m", "close", "close", "close"),
+    ("TWSE_Normalized", "eps", "eps", "eps"),
+    ("TWSE_Normalized", "close", "volume", "volume"),
+])
+def test_non_daily_input_cannot_borrow_a_bare_field(dataset, field, name, key):
+    rows = [{"event_time": "2026-03-31T08:00:00Z", "available_time": "2026-04-01T08:00:00Z", "value": 99}]
+    spec = {"name": name, "dataset": dataset, "field": field}
+    assert _lookup_raw_feature({key: rows}, **spec) is None
+    with pytest.raises(FactorRuleValidationError, match=rf"needs_data:{dataset}\.{field}"):
+        resolve_point_in_time_inputs(
+            {"inputs": [spec]}, [101], features={key: rows}, decision_time="2026-06-01T10:00:00Z"
+        )
+
+
+def test_registering_a_conflicting_field_disables_an_existing_alias(monkeypatch):
+    from services.registry import factor_rule as fr
+
+    monkeypatch.setattr(fr, "_FEATURE_CATALOGUE", fr._FEATURE_CATALOGUE.copy())
+    monkeypatch.setattr(fr, "_FIELD_OWNER", fr._FIELD_OWNER.copy())
+    spec = {"name": "custom_score", "dataset": "tw_monthly_revenue", "field": "yoy"}
+    features = {"custom_score": [99]}
+    assert _lookup_raw_feature(features, **spec) == [99]
+
+    register_feature_definition(FeatureDefinition(dataset="other_feed", field="custom_score"))
+    assert _lookup_raw_feature(features, **spec) is None
+    register_feature_definition(FeatureDefinition(dataset="tw_monthly_revenue", field="custom_score"))
+    assert _lookup_raw_feature(features, **spec) is None
+    features["tw_monthly_revenue.yoy"] = [2]
+    assert _lookup_raw_feature(features, **spec) == [2]
+
+
+@pytest.mark.parametrize("field", ["close", "vwap"])
+def test_non_daily_input_cannot_borrow_closes_or_derived_vwap(field):
+    spec = {"name": "index_px", "dataset": "tw_index_daily", "field": field}
+    with pytest.raises(FactorRuleValidationError, match=rf"needs_data:tw_index_daily\.{field}"):
+        resolve_point_in_time_inputs(
+            {"inputs": [spec]}, [101], features={"TradeValue": [500], "TradeVolume": [10]}
+        )
+
+
+def test_shared_evaluator_reports_missing_fundamental_despite_matching_daily_name():
+    artifact = _sample_factor_rule_artifact()
+    logic = artifact["strategy_logic"]
+    logic["inputs"][0]["name"] = "close"
+    logic["signal"] = {"ref": "close"}
+    daily = [{"event_time": "2026-04-01", "available_time": "2026-04-01", "value": 99}]
+    with pytest.raises(FactorRuleValidationError, match=r"needs_data:tw_monthly_revenue\.yoy"):
+        evaluate_factor_rule_view(artifact, [101], features={"close": daily}, decision_time="2026-05-16")
+
+
+@pytest.mark.parametrize("layout", ["dot", "colon", "nested"])
+@pytest.mark.parametrize("name", ["close", "rev_yoy"])
+def test_qualified_fundamental_wins_and_respects_available_time(layout, name):
+    artifact = _sample_factor_rule_artifact()
+    logic = artifact["strategy_logic"]
+    logic["inputs"][0]["name"] = name
+    logic["signal"] = {"ref": name}
+    daily = [{"event_time": "2026-04-01", "available_time": "2026-04-01", "value": 99}]
+    filing = [{"event_time": "2026-03-31", "available_time": "2026-05-16T10:00:00Z", "value": 2}]
+    features = {name: daily}
+    if layout == "nested":
+        features["tw_monthly_revenue"] = {"yoy": filing}
+    else:
+        features["tw_monthly_revenue.yoy" if layout == "dot" else "tw_monthly_revenue:yoy"] = filing
+    with pytest.raises(FactorRuleValidationError, match="no visible observations"):
+        evaluate_factor_rule_view(artifact, [101], features=features, decision_time="2026-05-16T09:59:59Z")
+    for decision in ("2026-05-16T10:00:00Z", "2026-05-16T10:00:01Z"):
+        view = evaluate_factor_rule_view(artifact, [101], features=features, decision_time=decision)
+        assert view["signal"] == 2
+
+
+@pytest.mark.parametrize("dataset", sorted(PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS))
+def test_daily_price_aliases_keep_field_close_and_vwap_fallbacks(dataset):
+    inputs = [{"name": f"stock_{field}", "dataset": dataset, "field": field}
+              for field in ("open", "close", "vwap")]
+    env = resolve_point_in_time_inputs(
+        {"inputs": inputs}, [101], features={"open": [98], "TradeValue": [500], "TradeVolume": [10]}
+    )
+    assert (env["stock_open"], env["stock_close"], env["stock_vwap"]) == ((98,), (101,), (50,))
+
+
+def test_normalized_daily_panel_resolves_aligned_price_columns_together():
+    fields = ("open", "high", "low", "close", "volume", "vwap")
+    inputs = [{"name": field, "dataset": "TWSE_Normalized", "field": field} for field in fields]
+    features = {
+        field: [{"event_time": day, "available_time": day, "value": i + offset}
+                for day, offset in (("2026-05-18", 0), ("2026-05-19", 10))]
+        for i, field in enumerate(fields, 1)
+    }
+    env = resolve_point_in_time_inputs(
+        {"inputs": inputs}, None, features=features, decision_time="2026-05-18"
+    )
+    assert env == {field: (float(i),) for i, field in enumerate(fields, 1)}
+
+
+def test_daily_vwap_cannot_come_from_a_preceding_fundamental_alias():
+    inputs = [
+        {"name": "vwap", "dataset": "tw_quarterly_statements", "field": "eps"},
+        {"name": "stock_vwap", "dataset": "tw_price_daily", "field": "vwap"},
+    ]
+    filing = [{"event_time": "2026-03-31", "available_time": "2026-05-16", "value": 2}]
+    env = resolve_point_in_time_inputs(
+        {"inputs": inputs}, [101], features={"tw_quarterly_statements.eps": filing}, decision_time="2026-06-01"
+    )
+    assert env["vwap"] == (2,)
+    assert env["stock_vwap"] == (101,)
+
+
+def test_dated_minute_alias_keeps_priority_over_generated_column():
+    spec = {"name": "px", "dataset": "tw_price_5m", "field": "close"}
+    row = {"event_time": "2026-05-18T01:05:00Z", "available_time": "2026-05-18T01:05:00Z", "value": 1}
+    features = {"px": [dict(row, value=2)], "tw_price_5m": {"close": [row]}}
+    env = resolve_point_in_time_inputs(
+        {"inputs": [spec]}, None, features=features, decision_time="2026-05-18T01:10:00Z"
+    )
+    assert env["px"] == (2,)
 
 
 def test_shared_evaluator_rejects_timestamp_free_catalogued_feature() -> None:
