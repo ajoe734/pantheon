@@ -40,6 +40,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "nonprod-deploy.yml"
@@ -899,7 +900,7 @@ def setup_compensation_fixture(
     # umask before the fixture writes its private evidence outputs.
     tmp.mkdir(parents=True, mode=0o700, exist_ok=True)
     tmp.chmod(0o700)
-    lease_ctrl = tmp / "lease-controller"
+    lease_ctrl = tmp / ".lease-controller"
     # Command-scoped settings protect clone/init before local config exists.
     subprocess.run([*FIXTURE_GIT, "clone", "--shared", "--no-checkout", str(REPO_ROOT), str(lease_ctrl)], check=True, stdout=subprocess.DEVNULL)
     configure_fixture_git(lease_ctrl)
@@ -918,8 +919,17 @@ def setup_compensation_fixture(
     # durably acknowledged candidate receipt; model both sides so the
     # fresh-lease tests continue to exercise a successful *admitted* restore
     # rather than reviving the former source-SHA-only fallback.
-    release_root = tmp / "release-root"
+    release_root = tmp / ".target"
     (release_root / "scripts").mkdir(parents=True, exist_ok=True)
+    # Reconstruct c4a92200e even in the shallow persona-owner checkout. The
+    # digest must match the exact older payload, including all whitespace.
+    legacy = COMPENSATION_SCRIPT.read_bytes().replace(
+        b'  GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" ' + bytes([92, 10]), b""
+    )
+    assert hashlib.sha256(legacy).hexdigest() == (
+        "8d622bca9463ba5d36b7321bd9dd0190c6d3ba1f98e72541e11085d1fc91d1d6"
+    )
+    (release_root / "scripts" / COMPENSATION_SCRIPT.name).write_bytes(legacy)
     for name in (
         "capture_dev_artifact_baseline.py",
         "dev_candidate_receipt.py",
@@ -1032,6 +1042,9 @@ if is_lease:
         log_audit(lid, "acquire", "active", {{"owner": "pantheon:ajoe734/pantheon:999:1:rollback"}})
         sys.exit(0)
     elif cmd == "heartbeat-loop":
+        assert os.environ.get("GITHUB_ACTIONS") == "true"
+        assert "PANTHEON_ENVIRONMENT_LEASE_TOKEN" not in os.environ
+        assert "--token-stdin" in sys.argv and "--owner-pid" not in sys.argv
         id_idx = sys.argv.index("--identity-json-out")
         id_file = pathlib.Path(sys.argv[id_idx + 1])
         state_idx = sys.argv.index("--state-file")
@@ -1285,6 +1298,51 @@ def install_compensation_artifact_fixture(
     }
 
 
+def compensation_workflow_commands():
+    workflow = yaml.safe_load(_WORKFLOW_TEXT)
+    jobs = workflow["jobs"]
+    steps = jobs["deploy-dev"]["steps"]
+    target = next(step for step in steps if step.get("id") == "target")
+    assert target["working-directory"] == ".target"
+    body = target["run"]
+    preflight = body[body.index('python3 - "${sha}" "${DEV_LEASE_CONTROLLER_SHA}"'):body.index('case "${TARGET_COMPONENT}"')]
+    coordinate = jobs["coordinate-dev-release"]["steps"]
+    rollback = next(step["run"] for step in coordinate if step.get("id") == "compensation")
+    verify = next(step["run"] for step in coordinate if step.get("id") == "final_artifact_verify")
+    assert verify.endswith(rollback)
+    return workflow["env"], preflight, rollback
+
+
+def test_mixed_payload_compatibility_before_acquisition(tmp_path):
+    controller, target, _ = setup_compensation_fixture(
+        tmp_path, rollback_bff=TEST_BFF_SHA, rollback_fe=TEST_FE_SHA
+    )
+    workflow_env, preflight, rollback = compensation_workflow_commands()
+    env = {**os.environ, **workflow_env, "GITHUB_ACTIONS": "true", "sha": TEST_BFF_SHA}
+
+    def check(**override):
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", preflight], cwd=target,
+            env={**env, **override}, capture_output=True, text=True, timeout=10,
+        )
+
+    assert check().returncode == 0
+    assert check(GITHUB_ACTIONS="").returncode != 0
+    assert check(DEV_LEASE_COMPENSATOR_SHA256="0" * 64).returncode != 0
+    assert check(DEV_LEASE_CONTROLLER_SHA="0" * 40).returncode != 0
+    payload = target / "scripts" / COMPENSATION_SCRIPT.name
+    payload.write_bytes(COMPENSATION_SCRIPT.read_bytes())
+    assert check().returncode == 0
+    payload.write_bytes(payload.read_bytes() + b"# incompatible launcher\n")
+    assert "Incompatible lease compensation launcher" in check().stderr
+    (controller / "scripts" / COMPENSATION_SCRIPT.name).write_text("exit 0\n")
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", rollback], cwd=tmp_path,
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0 and "FAILED" in result.stdout
+
+
 def execute_fresh_lease_compensation(
     tmp: Path,
     *,
@@ -1371,8 +1429,15 @@ def execute_fresh_lease_compensation(
         env["FAKE_LEASE_AUDIT_FILE"] = str(audit_file)
 
     try:
+        workflow_env, preflight, rollback = compensation_workflow_commands()
+        env.update(workflow_env, GITHUB_ACTIONS="true", sha=artifact["controller_sha"])
+        subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", preflight], cwd=release_root,
+            env=env, check=True, timeout=10,
+        )
         res = subprocess.run(
-            ["bash", str(COMPENSATION_SCRIPT)],
+            ["bash", "-euo", "pipefail", "-c", rollback],
+            cwd=tmp,
             env=env,
             capture_output=True,
             text=True,
