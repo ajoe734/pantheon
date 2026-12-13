@@ -135,20 +135,23 @@ async def legacy_ids(conn: Any, checkpoint: int, batch_size: int) -> tuple[set[s
 
 # Match the deployed state's two signed XOR halves, including duplicate IDs
 # that win more than one rule. Compare the distinct event IDs separately.
-ANCHOR_PAGE = r"""
+ANCHOR_SELECT = r"""
 SELECT rule_name, group_key, event_id, ingested_seq,
        decode(md5(rule_name || E'\x1f' || group_key || E'\x1f' || event_id || E'\x1f' ||
                   to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') ||
                   E'\x1f' || ingested_seq::text || E'\x1f' || metric_as_of_key), 'hex') AS digest
 FROM public.telemetry_retention_14d_anchors
-WHERE (rule_name, group_key) > ($1, $2)
-ORDER BY rule_name, group_key LIMIT $3
 """
+ANCHOR_ORDER = " ORDER BY rule_name, group_key LIMIT $1"
+FIRST_ANCHORS = ANCHOR_SELECT + ANCHOR_ORDER
+NEXT_ANCHORS = ANCHOR_SELECT + " WHERE (rule_name, group_key) > ($2, $3)" + ANCHOR_ORDER
 
 
 async def verify(conn: Any, batch_size: int) -> dict[str, int]:
     if not 1 <= batch_size <= 5000:
         raise ValueError("batch size must be 1..5000")
+    if conn.is_in_transaction():
+        raise ValueError("verification requires its own read-only snapshot")
     async with conn.transaction(isolation="repeatable_read", readonly=True):
         state = await conn.fetchrow("""
             SELECT anchor_ready, anchor_checkpoint_seq, anchor_min_source_seq,
@@ -170,11 +173,9 @@ async def verify(conn: Any, batch_size: int) -> dict[str, int]:
         expected, scanned = await legacy_ids(conn, checkpoint, batch_size)
         stored = set()
         count = lo = hi = outside = 0
-        rule = group = ""
-        while True:
-            page = await conn.fetch(ANCHOR_PAGE, rule, group, batch_size)
+        page = await conn.fetch(FIRST_ANCHORS, batch_size)
+        while page:
             for row in page:
-                rule, group = row["rule_name"], row["group_key"]
                 stored.add(row["event_id"])
                 count += 1
                 outside += int(first is None or not first <= row["ingested_seq"] <= checkpoint)
@@ -182,6 +183,9 @@ async def verify(conn: Any, batch_size: int) -> dict[str, int]:
                 hi ^= int.from_bytes(row["digest"][8:], "big", signed=True)
             if len(page) < batch_size:
                 break
+            page = await conn.fetch(
+                NEXT_ANCHORS, batch_size, page[-1]["rule_name"], page[-1]["group_key"]
+            )
         recorded = (state["anchor_row_count"], state["anchor_digest_lo"], state["anchor_digest_hi"])
         return {
             "source_rows": scanned, "anchor_rows": count,

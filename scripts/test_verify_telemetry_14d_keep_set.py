@@ -51,6 +51,13 @@ async def _seed(dsn):
         ("a-first-tie", "deploy_completed", 0, {}),
         ("old-recon", "reconciliation_completed", 4, {}),
         ("pnl-middle", "pnl_snapshot", 2, pnl),
+        ("pnl-value", "pnl_snapshot", 2, {
+            "metadata": {"valuation_as_of": "2026-11-15"},
+            "metrics": {"pnl": 13, "portfolio_value": 99},
+        }),
+        ("portfolio-value", "pnl_snapshot", 2, {
+            "pnl_as_of": " 2026-11-15 ", "metrics": {"pnl": 12, "portfolio_value": 100},
+        }),
         ("pnl-asof", "pnl_snapshot", 2, pnl),
         ("pnl-created", "pnl_snapshot", 6, {"pnl_as_of": "2026-10-01"}),
         ("draw-created", "drawdown_snapshot", 6, {"drawdown_as_of": "2026-10"}),
@@ -86,7 +93,8 @@ def test_all_legacy_winners_across_pages(database):
             assert expected == {
                 "z-first", "a-last", "trace", "recon", "books", "z-pnl-first",
                 "pnl-asof", "pnl-created", "draw-asof", "draw-created",
-                "other", "other-last", "different-runtime", "different-tenant",
+                "pnl-value", "portfolio-value", "other", "other-last",
+                "different-runtime", "different-tenant",
             }
             for size in (1, 2, 3, 7, total, 5000):
                 assert await probe.legacy_ids(conn, checkpoint, size) == (expected, total)
@@ -132,6 +140,14 @@ def test_cli_counts_both_directions_and_rejects_corruption(database):
             """)
             counts = _cli(database, 2)
             assert (counts["missing"], counts["extra"], counts["sync_errors"]) == (2, 1, 1)
+            # The schema permits empty text keys. Never hide a corrupt row
+            # behind an initial ('', '') pagination boundary.
+            await conn.execute("""
+                INSERT INTO public.telemetry_retention_14d_anchors
+                    (rule_name, group_key, event_id, created_at, ingested_seq)
+                VALUES ('', '', 'unrecognized', now(), 3)
+            """)
+            assert (await probe.verify(conn, 1))["extra"] == 2
         finally:
             await conn.close()
 
@@ -175,6 +191,7 @@ def test_read_only_snapshot_spans_state_events_and_anchors(database):
         try:
             class ConcurrentWrite:
                 transaction = reader.transaction
+                is_in_transaction = reader.is_in_transaction
                 fetch = reader.fetch
 
                 async def fetchrow(self, sql):
@@ -191,6 +208,9 @@ def test_read_only_snapshot_spans_state_events_and_anchors(database):
             assert await probe.verify(ConcurrentWrite(), 2) == before
             after = await probe.verify(reader, 2)
             assert (after["missing"], after["extra"]) == (2, 1)
+            async with reader.transaction():
+                with pytest.raises(ValueError):
+                    await probe.verify(reader, 2)
         finally:
             await reader.close()
             await writer.close()
