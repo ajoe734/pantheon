@@ -500,12 +500,14 @@
       },
       "antigravity": {
         "cli": ".orchestrator/bin/agy",
+        "model": "gemini-pro-orchestrator",
         "include_directories": true,
         "output_format": "stream-json",
         "print_timeout": "2h"
       },
       "model_rotation": {
         "enabled": true,
+        "primary": "gemini-pro-orchestrator",
         "fallback": "claude-sonnet-5-5-medium",
         "cooldown_seconds": 900
       },
@@ -530,6 +532,7 @@
       },
       "antigravity": {
         "cli": ".orchestrator/bin/agy",
+        "model": "gemini-pro-orchestrator",
         "config_home": "~/.gemini-agy2",
         "home": "~/.gemini-agy2",
         "env": {
@@ -541,6 +544,7 @@
       },
       "model_rotation": {
         "enabled": true,
+        "primary": "gemini-pro-orchestrator",
         "fallback": "claude-sonnet-5-5-medium",
         "cooldown_seconds": 900
       },

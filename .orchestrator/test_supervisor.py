@@ -27,8 +27,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -4846,6 +4848,235 @@ class SharedPlannerContractTests(unittest.TestCase):
             explanation_after["agents"]["Codex"]["candidate_reason"],
             supervisor.REASON_OWNED_IN_PROGRESS,
         )
+
+
+class ReviewRequeueBatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name) / "status"
+        (root / ".orchestrator").mkdir(parents=True)
+        self.config = config_fixture(root)
+        self.journal = root.parent / "tasks.jsonl"
+        self.config["task_state_store"] = {
+            "mode": "authoritative", "event_log": str(self.journal)
+        }
+        self.status_file = root / "ai-status.json"
+        self.log = root / "ai-activity-log.jsonl"
+        self.enterContext(mock.patch.dict(os.environ, common.task_state_store_runtime_env(self.config)))
+        self.enterContext(mock.patch.multiple(
+            ai_status, STATUS_ROOT=root, STATUS_FILE=self.status_file, LOG_FILE=self.log,
+        ))
+
+    def _reserve(self, count: int) -> None:
+        tasks = []
+        for i in range(count):
+            owner, reviewer = ("Codex2", "Codex") if i == 2 else ("Codex", "Codex2")
+            task = task_fixture(
+                f"TASK-{i}", owner=owner, reviewer=reviewer, status="in_progress"
+            )
+            task[supervisor.REVIEW_REQUEUE_INTENT_KEY] = {
+                "schema_version": supervisor.REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+                "intent_id": "review-requeue-" + str(i) * 64,
+                "status": "pending", "task_id": task["id"], "task_generation": 1,
+                "owner": owner, "reviewer": reviewer,
+                "reopened_at": "2026-12-12T12:00:00Z", "reopened_by": reviewer,
+                "reason": "changes requested",
+            }
+            tasks.append(task)
+        ordinary = task_fixture("ORDINARY", status="review")
+        ordinary["delivery_binding"] = review_admission_binding()
+        tasks.append(ordinary)
+        status = {"tasks": tasks}
+        rewrite_task_state_store.append_state_commit(self.journal, status, source="seed")
+        common.write_json(self.status_file, status)
+        state = with_healthy_delivery_health(self.config, {
+            "version": 2, "workers": {}, "queue": {"version": 2, "events": {}},
+            "seen_event_keys": {},
+        })
+        self.assertFalse(supervisor.reconcile_review_requeue_materializations(self.config, state))
+        plan = supervisor.build_dispatch_plan(self.config, state, status, [], live_total=0)
+        self.assertEqual(len(plan["events"]), count + 1)
+        with mock.patch.object(supervisor, "write_activity_log"), mock.patch("watch_events.write_activity_log"):
+            self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, plan))
+        supervisor.save_runtime_state(self.config, state)
+
+    def _recover(self, config):
+        # Recovery needs the lower-ranked runtime lock. The supervisor must
+        # release its exclusive task lock before crossing this boundary.
+        self.assertFalse(common._stable_lock_state()[0])
+        with (
+            ai_status.runtime_state_lock(config, shared=True),
+            ai_status.canonical_task_state_lock(shared=False, nonblocking=True),
+            ai_status.authoritative_task_state_transaction(),
+        ):
+            return ai_status.recover_status_activity_outbox(ai_status.load_state())
+
+    def test_ordinary_review_needs_no_write_or_audit_lookup(self) -> None:
+        self._check_work(0)
+
+    def test_one_intent_needs_one_write_and_lookup(self) -> None:
+        self._check_work(1)
+
+    def test_three_intents_need_one_write_and_lookup(self) -> None:
+        self._check_work(3)
+
+    def _check_work(self, count: int) -> None:
+        self._reserve(count)
+        with (
+            mock.patch.object(supervisor, "load_status", wraps=supervisor.load_status) as read,
+            mock.patch.object(supervisor, "write_status", wraps=supervisor.write_status) as write,
+            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._recover) as sync,
+            mock.patch.object(ai_status, "_outbox_event_index_unlocked",
+                              wraps=ai_status._outbox_event_index_unlocked) as lookup,
+        ):
+            self.assertEqual(
+                supervisor.reconcile_review_requeue_materializations(self.config), bool(count)
+            )
+            self.assertEqual(read.call_count, 2 if count else 1)
+            self.assertEqual((write.call_count, sync.call_count, lookup.call_count),
+                             (int(bool(count)),) * 3)
+            if count:
+                self.assertEqual(len(lookup.call_args.args[0]), count)
+            self.assertFalse(supervisor.reconcile_review_requeue_materializations(self.config))
+            self.assertEqual(sync.call_count, int(bool(count)))
+        latest = supervisor.load_status(self.config)
+        self.assertFalse(latest.get("status_activity_outbox"))
+        self.assertNotIn(supervisor.REVIEW_REQUEUE_INTENT_KEY, latest["tasks"][-1])
+        self.assertEqual(len(ai_status.load_logs()), count)
+
+    def test_partial_publication_and_lost_clear_replay_only_missing_events(self) -> None:
+        self._reserve(3)
+        append = ai_status._append_logs_unlocked
+
+        def crash(events):
+            append(events[:1])
+            raise OSError("partial append")
+
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._recover):
+            with mock.patch.object(ai_status, "_append_logs_unlocked", side_effect=crash):
+                with self.assertRaisesRegex(OSError, "partial append"):
+                    supervisor.reconcile_review_requeue_materializations(self.config)
+            pending = supervisor.load_status(self.config)["status_activity_outbox"]["events"]
+            self.assertEqual(len(pending), 3)
+            self.assertEqual(ai_status.load_logs(), pending[:1])
+            with mock.patch.object(ai_status, "save_state", side_effect=OSError("lost clear")):
+                with self.assertRaisesRegex(OSError, "lost clear"):
+                    supervisor.reconcile_review_requeue_materializations(self.config)
+            self.assertEqual(ai_status.load_logs(), pending)
+            self.assertTrue(supervisor.reconcile_review_requeue_materializations(self.config))
+            self.assertFalse(supervisor.reconcile_review_requeue_materializations(self.config))
+        self.assertEqual(ai_status.load_logs(), pending)
+        self.assertFalse(supervisor.load_status(self.config).get("status_activity_outbox"))
+        self.assertEqual(len(supervisor.queue_events(supervisor.load_runtime_state_snapshot(self.config))), 4)
+
+    def test_payload_conflict_keeps_whole_batch_recoverable(self) -> None:
+        self._reserve(3)
+        with mock.patch.object(supervisor, "sync_status_pipeline", return_value=False):
+            self.assertTrue(supervisor.reconcile_review_requeue_materializations(self.config))
+        pending = supervisor.load_status(self.config)["status_activity_outbox"]
+        conflict = {**pending["events"][-1], "message": "different payload"}
+        with common.activity_audit_lock_file(self.log, shared=False):
+            ai_status._append_logs_unlocked([conflict])
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._recover):
+            with self.assertRaisesRegex(RuntimeError, "payload conflict"):
+                supervisor.reconcile_review_requeue_materializations(self.config)
+        self.assertEqual(supervisor.load_status(self.config)["status_activity_outbox"], pending)
+        self.assertEqual(ai_status.load_logs(), [conflict])
+
+    def test_ambiguous_or_mismatched_receipts_do_not_ack(self) -> None:
+        self._reserve(1)
+        for field in ("duplicate", "seen", "event_key", "event_id", "task_id",
+                      "task_generation", "review_requeue_intent_id", "embedded",
+                      "embedded_generation", "metadata_intent", "created_at"):
+            with self.subTest(field=field):
+                state = supervisor.load_runtime_state_snapshot(self.config)
+                rows = state["queue"]["events"]
+                row = next(r for r in rows.values() if r["intent"]["task_id"] == "TASK-0")
+                queued = row["intent"]
+                if field == "duplicate":
+                    rows["another"] = copy.deepcopy(row)
+                    rows["another"]["intent"]["event_id"] = "another"
+                elif field == "seen":
+                    del state["seen_event_keys"][queued["event_key"]]
+                elif field == "embedded":
+                    queued["metadata"]["task"][supervisor.REVIEW_REQUEUE_INTENT_KEY]["reason"] = "other"
+                elif field == "embedded_generation":
+                    queued["metadata"]["task"]["generation"] += 1
+                elif field == "metadata_intent":
+                    queued["metadata"]["review_requeue_intent_id"] = "other"
+                elif field == "task_generation":
+                    queued[field] += 1
+                else:
+                    queued[field] = "" if field == "created_at" else "other"
+                with mock.patch.object(supervisor, "sync_status_pipeline") as sync:
+                    self.assertFalse(supervisor.reconcile_review_requeue_materializations(self.config, state))
+                    sync.assert_not_called()
+        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["review_requeue_intent"]["status"], "pending")
+
+    def test_racing_scanners_publish_once_from_the_same_pending_snapshot(self) -> None:
+        self._reserve(3)
+        barrier = threading.Barrier(2, timeout=10)
+        load = supervisor.load_status
+
+        def scan(config):
+            snapshot = load(config)
+            if not common._stable_lock_state()[0]:
+                barrier.wait()
+            return snapshot
+
+        with (
+            mock.patch.object(supervisor, "load_status", side_effect=scan),
+            mock.patch.object(supervisor, "sync_status_pipeline", return_value=False) as sync,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = [
+                pool.submit(supervisor.reconcile_review_requeue_materializations, self.config)
+                for _ in range(2)
+            ]
+            self.assertCountEqual([result.result(timeout=10) for result in results], [True, False])
+            sync.assert_called_once_with(self.config)
+        self.assertTrue(self._recover(self.config))
+        self.assertEqual(len({row["event_id"] for row in ai_status.load_logs()}), 3)
+
+    def test_concurrent_writer_fences_stale_receipts_and_preserves_outbox(self) -> None:
+        self._reserve(3)
+        barrier = threading.Barrier(2, timeout=10)
+        load = supervisor.load_status
+        other = {"event_id": "other", "ts": common.utc_now(), "type": "note"}
+
+        def scan(config):
+            snapshot = load(config)
+            if not snapshot.get("status_activity_outbox"):
+                barrier.wait()
+                barrier.wait()
+            return snapshot
+
+        with (
+            mock.patch.object(supervisor, "load_status", side_effect=scan),
+            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._recover),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            result = pool.submit(supervisor.reconcile_review_requeue_materializations, self.config)
+            barrier.wait()
+            with common.canonical_task_state_lock_file(self.status_file, shared=False):
+                latest = load(self.config)
+                first, second, *_ = latest["tasks"]
+                first["generation"] += 1
+                first["review_requeue_intent"]["task_generation"] += 1
+                second["review_requeue_intent"]["reason"] = "changed"
+                latest["status_activity_outbox"] = supervisor._status_activity_outbox([other])
+                supervisor.write_status(self.config, latest, source="concurrent")
+                barrier.wait()
+            self.assertTrue(result.result(timeout=10))
+        tasks = load(self.config)["tasks"]
+        self.assertEqual([t["review_requeue_intent"]["status"] for t in tasks[:3]],
+                         ["pending", "pending", "materialized"])
+        self.assertEqual(tasks[0]["generation"], 2)
+        self.assertEqual(tasks[1]["review_requeue_intent"]["reason"], "changed")
+        prior, acknowledged = ai_status.load_logs()
+        self.assertEqual(prior, other)
+        self.assertEqual(acknowledged["task_id"], "TASK-2")
 
 
 class DurableQueueContractTests(unittest.TestCase):
@@ -19040,6 +19271,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
 
             env.update({
                 "PANTHEON_STATUS_ROOT": str(central),
+                "PANTHEON_WORKER_TEMP_ROOT": str(temp_path / "runner-tmp"),
                 "PANTHEON_COMMAND_ROOT": str(cmd_root),
                 "PANTHEON_COMMAND_RUNTIME_SHA": cmd_sha,
                 "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
@@ -19425,6 +19657,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
 
             env.update({
                 "PANTHEON_STATUS_ROOT": str(central),
+                "PANTHEON_WORKER_TEMP_ROOT": str(temp_path / "runner-tmp"),
                 "PANTHEON_COMMAND_ROOT": str(cmd_root),
                 "PANTHEON_COMMAND_RUNTIME_SHA": cmd_sha,
                 "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
@@ -19860,6 +20093,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
 
             env.update({
                 "PANTHEON_STATUS_ROOT": str(central),
+                "PANTHEON_WORKER_TEMP_ROOT": str(temp_path / "runner-tmp"),
                 "PANTHEON_COMMAND_ROOT": str(cmd_root),
                 "PANTHEON_COMMAND_RUNTIME_SHA": cmd_sha,
                 "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
@@ -20049,6 +20283,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
                     return fetched.returncode == 0, fetched.stderr.strip() or None
 
                 with (
+                    mock.patch.dict(os.environ, PANTHEON_WORKER_TEMP_ROOT=str(temp_path / "runner-tmp")),
                     mock.patch.object(supervisor, "status_command_runtime_env", return_value=issued_env),
                     mock.patch.object(worker_workspace, "_fetch_worker_base_ref", side_effect=fetch_fixture_base),
                 ):
@@ -20147,6 +20382,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
                 # Exactly-one owner launch check: second call to process_queue must NOT launch another process
                 delivery_outcome2 = {}
                 with (
+                    mock.patch.dict(os.environ, PANTHEON_WORKER_TEMP_ROOT=str(temp_path / "runner-tmp")),
                     mock.patch.object(supervisor, "status_command_runtime_env", return_value=issued_env),
                     mock.patch.object(worker_workspace, "_fetch_worker_base_ref", side_effect=fetch_fixture_base),
                 ):
@@ -21591,6 +21827,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
 
             env.update({
                 "PANTHEON_STATUS_ROOT": str(central),
+                "PANTHEON_WORKER_TEMP_ROOT": str(temp_path / "runner-tmp"),
                 "PANTHEON_COMMAND_ROOT": str(cmd_root),
                 "PANTHEON_COMMAND_RUNTIME_SHA": cmd_sha,
                 "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
