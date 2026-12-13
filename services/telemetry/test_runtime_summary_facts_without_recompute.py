@@ -970,6 +970,54 @@ class OpenRowLabelsSurviveEviction(unittest.TestCase):
         feed.snapshot(facts(6, fill_count=2))
         self.assertEqual(feed.fill(3, 1.0, 2140.0)["_fills_since_book"], [[3, "2330.TW", 1.0]])
 
+    def test_a_buy_delivered_before_the_sale_it_followed_keeps_every_open_rows_labels(self):
+        for effective_at in (False, True):
+            for buy_first in (False, True):
+                for snapshot_in_gap in (False, True):
+                    with self.subTest(effective_at=effective_at, buy_first=buy_first, snapshot_in_gap=snapshot_in_gap):
+                        feed, _, after = self.full_book_after_replacement(effective_at)
+                        fills = [(201, -10.0, "2199.TW", "2026-12-04T02:00:01Z"),
+                                 (202, 10.0, "2200.TW", "2026-12-04T02:00:02Z")]
+                        late = fills[::-1] if buy_first else fills
+                        final = facts(8, fill_count=202, lineage=("rb", "rb2"), rows=after)
+                        for i, (lfc, qty, symbol, at) in enumerate(late):
+                            feed.fill(lfc, qty, 100.0, binding="rb2", symbol=symbol, at=at)
+                            if i == 0 and snapshot_in_gap:  # the book can resolve the rows before the late fill
+                                self.assert_first_row_keeps_its_labels(feed.snapshot(
+                                    final, binding="rb2", at="2026-12-04T02:00:03Z"))
+                            for key in rs._LABEL_MAP_KEYS:
+                                self.assertLessEqual(len(feed.summary.get(key) or {}), 200)
+                        out = feed.snapshot(final, binding="rb2", at="2026-12-04T02:00:04Z")
+                        self.assert_first_row_keeps_its_labels(out)
+                        for row in out["positions"][:-1]:
+                            self.assertEqual((row["currency"], row["broker_id"], row["reason_code"]),
+                                             ("TWD", "paper-broker", "alpha_entry"), row["symbol"])
+                            self.assertTrue(row["decision_id"])
+                        self.assertEqual(out["positions"][-1]["currency"], "TWD")
+                        self.assertNotIn("2199.TW", out["_currency_by_symbol"])
+                        self.assertNotIn(rs._LABEL_SPILL_KEY, out)  # nothing is staged once the gap closed
+
+    def test_the_staged_labels_are_bounded_while_a_fill_never_arrives(self):
+        feed = Feed()
+        for i in range(460):  # fill 1 is lost, so the gap never closes
+            feed.fill(i + 2, 1.0, 10.0, symbol=f"{1000 + i}.TW")
+        out = feed.summary
+        for key in rs._LABEL_MAP_KEYS[:3]:
+            self.assertEqual((len(out[key]), len(out[rs._LABEL_SPILL_KEY][key])), (200, 200), key)
+
+    def test_labels_staged_before_a_replacement_wait_survive_it(self):
+        for chained in (False, True):
+            with self.subTest(chained=chained):
+                feed, _, after = self.full_book_after_replacement()
+                feed.fill(202, 10.0, 100.0, binding="rb2", symbol="2200.TW")  # 201 is still on its way
+                feed.heartbeat("rb3", parent="rb2")
+                binding, lineage = "rb3", ("rb", "rb2", "rb3")
+                if chained:
+                    feed.heartbeat("rb4", parent="rb3")
+                    binding, lineage = "rb4", (*lineage, "rb4")
+                out = feed.snapshot(facts(8, fill_count=202, lineage=lineage, rows=after), binding=binding)
+                self.assert_first_row_keeps_its_labels(out)
+
 
 class RecoveredLabels(unittest.TestCase):
     def test_only_the_same_decision_keeps_the_reason_code(self):

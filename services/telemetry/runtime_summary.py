@@ -103,11 +103,12 @@ _BOOK_UNSAVED_CODE = "paper_ledger_book_unsaved"
 _SWITCH_AWAITING_REASON = "ledger_book_awaiting_after_binding_switch"
 _SWITCH_BOUND_REASON = "ledger_book_pending_after_binding_switch"
 _LABEL_MAP_KEYS = ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key", "_instrument_by_key")
+_LABEL_SPILL_KEY = "_label_spill"  # labels over the bound while a ledger fill is still missing
 # What a proven same-account replacement keeps without the history recovery.
 _ACCOUNT_CARRY_KEYS = (
     *_PAPER_ACCOUNT_SERIES_KEYS, "ledger_book", *_LABEL_MAP_KEYS,
     "executed_trade_count", "total_trades", "ledger_fill_count", "last_fill", "initial_cash",
-    "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead", "_fills_since_book",
+    "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead", "_fills_since_book", _LABEL_SPILL_KEY,
 )
 
 
@@ -124,16 +125,28 @@ def _facts_kind(facts: Any) -> str:
     return "unsaved" if code == _BOOK_UNSAVED_CODE else "refusal"
 
 
-def _trim_label_map(mapping: dict[str, Any], keep: Any, newest: Any = None) -> dict[str, Any]:
-    """At most _LABEL_MAP_LIMIT rows: the oldest rows that are not open go first, open rows last."""
-    if len(mapping) > _LABEL_MAP_LIMIT:
-        # ``keep`` may rank its keys (a dict): the published book's open rows outrank a key only the
-        # recompute still shows open, which can be a stale phantom after a rollover.
-        rank = (lambda k: keep.get(k, 0)) if isinstance(keep, dict) else (lambda k: 1 if k in keep else 0)
-        victims = sorted((k for k in mapping if k != newest), key=rank)  # stable: oldest first per rank
-        for victim in victims[: len(mapping) - _LABEL_MAP_LIMIT]:
-            mapping.pop(victim)
-    return mapping
+def _bound_label_maps(state: dict[str, Any], keep: dict[str, int]) -> None:
+    """At most _LABEL_MAP_LIMIT rows per label map: the oldest rows that are not open leave first.
+
+    ``keep`` ranks the open rows: the published book's outrank a key only the recompute still shows open,
+    which can be a stale phantom after a rollover. While a ledger fill is missing, which rows are open
+    is not known (a buy can arrive before the sell it followed), so the rows that leave are staged, at
+    most _LABEL_MAP_LIMIT per map, and ranked again on every event until the sequence is complete.
+    """
+    spill = state.pop(_LABEL_SPILL_KEY, None) or {}
+    staged: dict[str, Any] = {}
+    for name in _LABEL_MAP_KEYS:
+        live = state.get(name)
+        if not isinstance(live, dict) or (name not in spill and len(live) <= _LABEL_MAP_LIMIT):
+            continue
+        rows = {**{k: v for k, v in (spill.get(name) or {}).items() if k not in live}, **live}
+        victims = sorted(rows, key=lambda k: keep.get(k, 0))  # stable: oldest first per rank
+        out = {k: rows.pop(k) for k in victims[: max(len(rows) - _LABEL_MAP_LIMIT, 0)]}
+        state[name] = rows
+        if out and _fill_bits(state):
+            staged[name] = dict(list(out.items())[-_LABEL_MAP_LIMIT:])
+    if staged:
+        state[_LABEL_SPILL_KEY] = staged
 
 
 def _open_label_keys(current: dict[str, Any]) -> dict[str, int]:
@@ -160,14 +173,6 @@ def _open_label_keys(current: dict[str, Any]) -> dict[str, int]:
     return keys
 
 
-def _union_label_keys(*sets: dict[str, int]) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for one in sets:
-        for key, rank in one.items():
-            out[key] = max(out.get(key, 0), rank)
-    return out
-
-
 def _book_row_quantities(rows: Any) -> dict[str, float]:
     out: dict[str, float] = {}
     for row in rows if isinstance(rows, list) else ():
@@ -179,15 +184,15 @@ def _book_row_quantities(rows: Any) -> dict[str, float]:
     return out
 
 
-def _bounded_put(mapping: Any, key: Any, value: Any, keep: Any = ()) -> dict[str, Any]:
-    """Copy of a label map with ``key`` newest and at most _LABEL_MAP_LIMIT rows (open rows are dropped last)."""
+def _newest_put(mapping: Any, key: Any, value: Any) -> dict[str, Any]:
+    """Copy of a label map with ``key`` newest; _bound_label_maps applies the bound after the event."""
     out = dict(mapping) if isinstance(mapping, dict) else {}
     out.pop(key, None)
     out[key] = value
-    return _trim_label_map(out, keep, key)
+    return out
 
 
-def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any], keep: Any = ()) -> dict[str, Any]:
+def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any]) -> dict[str, Any]:
     """``older`` (held across a pending switch) plus ``newer`` (the new binding's own): never double counted."""
     merged = dict(older)
     for key in _PAPER_ACCOUNT_SERIES_KEYS:
@@ -197,7 +202,10 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any], keep: Any
             merged[key] = rows
     for key in _LABEL_MAP_KEYS:
         if isinstance(older.get(key), dict) or isinstance(newer.get(key), dict):
-            merged[key] = _trim_label_map({**(older.get(key) or {}), **(newer.get(key) or {})}, keep)
+            merged[key] = {**(older.get(key) or {}), **(newer.get(key) or {})}
+    spills = [side.get(_LABEL_SPILL_KEY) or {} for side in (older, newer)]
+    if any(spills):
+        merged[_LABEL_SPILL_KEY] = {k: {**spills[0].get(k, {}), **spills[1].get(k, {})} for k in _LABEL_MAP_KEYS}
     since = [*(older.get("_fills_since_book") or [])]
     since.extend(row for row in (newer.get("_fills_since_book") or []) if row not in since)
     if since:
@@ -241,7 +249,6 @@ def _advance_fill_sequence(through: int, bits: int) -> tuple[int, int]:
 def _keep_proven_labels(current: dict[str, Any], kept: dict[str, Any]) -> None:
     """The history recovery rebuilds the label maps from fill events alone. A label it cannot supply
     (a reason_code that only the trade_decision carried, a row it has no fill for) is not dropped."""
-    open_keys = _open_label_keys(current)
     for key, before in kept.items():
         if not isinstance(before, dict):
             continue
@@ -252,7 +259,7 @@ def _keep_proven_labels(current: dict[str, Any], kept: dict[str, Any]) -> None:
                     and old.get("decision_id") == value.get("decision_id")):
                 value = {**old, **value}
             merged[row] = value
-        current[key] = _trim_label_map(merged, open_keys)
+        current[key] = merged
 
 
 def _sync_ledger_cash_from_book(current: dict[str, Any]) -> None:
@@ -2305,7 +2312,10 @@ class RuntimeSummaryProjectionStore:
                     prior_held = prior_switch.get("held") or {}
                     since = [*(prior_held.get("_fills_since_book") or []), *(held.get("_fills_since_book") or [])]
                     open_held = _open_label_keys({**prior_held, "_fills_since_book": since})
-                    held = _merge_account_facts(prior_held, held, _union_label_keys(open_now, open_held))
+                    held = _merge_account_facts(prior_held, held)
+                    for key, rank in open_held.items():  # open on either side of the chain
+                        open_now[key] = max(open_now.get(key, 0), rank)
+                    _bound_label_maps(held, open_now)
                 chain = list(prior_switch.get("chain") or []) if prior_switch else []
                 chain.append(existing_binding)
                 current.pop(_BINDING_SWITCH_KEY, None)
@@ -2906,7 +2916,7 @@ class RuntimeSummaryProjectionStore:
                             if usable_lfc and usable_qty and (
                                 isinstance(book, dict) or isinstance(current.get(_BINDING_SWITCH_KEY), dict)
                             ):
-                                # Recorded before the label puts below, so eviction sees this fill.
+                                # Which rows are open now, for the label bound.
                                 seen = int(((book or {}).get("account_facts") or {}).get("fill_count") or 0)
                                 since = [f for f in current.get("_fills_since_book") or [] if f[0] > seen]
                                 if raw_lfc > seen:
@@ -2914,25 +2924,21 @@ class RuntimeSummaryProjectionStore:
                                 current["_fills_since_book"] = since[-_COUNTED_FILL_IDS_LIMIT:]
                             raw_currency = metadata.get("currency")
                             if isinstance(raw_currency, str) and raw_currency.strip():
-                                current["_currency_by_symbol"] = _bounded_put(
-                                    current.get("_currency_by_symbol"), pos_key, raw_currency.strip(),
-                                    keep=_open_label_keys(current))
+                                current["_currency_by_symbol"] = _newest_put(
+                                    current.get("_currency_by_symbol"), pos_key, raw_currency.strip())
                             raw_broker = metadata.get("broker")
                             if isinstance(raw_broker, str) and raw_broker.strip():
-                                current["_broker_by_symbol"] = _bounded_put(
-                                    current.get("_broker_by_symbol"), pos_key, raw_broker.strip(),
-                                    keep=_open_label_keys(current))
+                                current["_broker_by_symbol"] = _newest_put(
+                                    current.get("_broker_by_symbol"), pos_key, raw_broker.strip())
                             fill_identity = self._fill_decision_identity(
                                 current, metadata, fill_descriptor, symbol
                             )
                             if fill_identity:
-                                current["_decision_by_key"] = _bounded_put(
-                                    current.get("_decision_by_key"), pos_key, fill_identity,
-                                    keep=_open_label_keys(current))
+                                current["_decision_by_key"] = _newest_put(
+                                    current.get("_decision_by_key"), pos_key, fill_identity)
                             if fill_descriptor.get("instrument_id"):
-                                current["_instrument_by_key"] = _bounded_put(
-                                    current.get("_instrument_by_key"), pos_key, dict(fill_descriptor),
-                                    keep=_open_label_keys(current))
+                                current["_instrument_by_key"] = _newest_put(
+                                    current.get("_instrument_by_key"), pos_key, dict(fill_descriptor))
                         positions = current.get("_positions_by_symbol")
                         positions = (
                             dict(positions)
@@ -3205,10 +3211,7 @@ class RuntimeSummaryProjectionStore:
                     if proven:
                         own = {key: current.pop(key) for key in _ACCOUNT_CARRY_KEYS if key in current}
                         held_facts = switch.get("held") or {}
-                        since = [*(held_facts.get("_fills_since_book") or []), *(own.get("_fills_since_book") or [])]
-                        open_rows = _open_label_keys(
-                            {"ledger_book": {"account_facts": carried}, "_fills_since_book": since})
-                        current.update(_merge_account_facts(held_facts, own, open_rows))
+                        current.update(_merge_account_facts(held_facts, own))
                     else:
                         current["_series_floor_binding"] = binding_id
                 else:
@@ -3501,6 +3504,8 @@ class RuntimeSummaryProjectionStore:
                             current["_valuation_attempt_at"] = event_boundary_at.isoformat().replace("+00:00", "Z")
                     rebuild_positions_needed = True
 
+            # After the event's book and fills are applied, before rows are rebuilt from the labels.
+            _bound_label_maps(current, _open_label_keys(current))
             book_changed = (
                 _book_signature(current) != _book_signature(prior_summary)
                 or (isinstance(current.get("ledger_book"), dict)
