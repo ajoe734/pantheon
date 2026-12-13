@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -871,6 +872,45 @@ def check_proposal_citations(proposal: Any, case_file: Mapping[str, Any], return
         raise CaseFileCitationError("proposal cites an id that is neither in its case file nor returned by a memory tool")
 
 
+def _record_tool_use(use: dict, record: Mapping[str, Any], calls: list[Mapping[str, Any]],
+                     sources: dict[tuple[str, bool], set[str]]) -> None:
+    """Accumulate the initial and revision runs. Keep returned ids in memory only."""
+    allowed = set(record.get("allowed_tools") or [])
+    grants = allowed.intersection(record.get("granted_tools") or [])
+    if "allowed_tools" in record:
+        use["allowed_tools"] = sorted(allowed.union(use.get("allowed_tools", [])))
+        use["granted_tools"] = sorted(grants.union(use.get("granted_tools", [])))
+    ok = [c for c in calls if c.get("outcome") == "ok"]
+    overflow = record.get("native_overflow") or {}
+    for name in ("tool_search", "tool_describe"):
+        use[name] = use.get(name, 0) + sum(c.get("tool") == name for c in ok) + overflow.get(name, 0)
+    targets = Counter(c["native_target_id"] for c in ok
+                      if c.get("tool") == "tool_call" and c.get("native_target_id"))
+    targets.update({k.split(":", 1)[1]: n for k, n in overflow.items() if k.startswith("tool_call:")})
+    granted = Counter(c["tool"] for c in ok if c.get("tool") in grants)
+    for key, counts in (("tool_call_by_target", targets), ("granted_tool_calls_ok", granted)):
+        use[key] = dict(Counter(use.get(key, {})) + counts)
+    segment = "read_action_evidence_segment"
+    use["read_action_evidence_segment_ok"] = use.get("read_action_evidence_segment_ok", 0) + sum(
+        c.get("tool") == segment for c in ok)
+    for name in ("child_spawn", "child_announce", "child_completion", "child_artifact_readback_ok"):
+        use[name] = use.get(name, 0) + record.get(name, 0)
+    # A native authorization has no output of its own. Only the corresponding
+    # successful target in this run can supply a citable result.
+    for call in ok:
+        tool = call.get("tool")
+        if tool and (tool == segment or tool in grants or tool in targets):
+            sources.setdefault((tool, tool in targets), set()).update(call.get("canonical_ids") or [])
+
+
+def _record_tool_citations(use: dict, output: CaseFileTurnOutput,
+                           sources: dict[tuple[str, bool], set[str]]) -> None:
+    cited = {ref for p in output.proposals for ref in (*p.case_file_item_ids, *p.evidence_refs) if ref}
+    matched = {key for key, refs in sources.items() if cited.intersection(refs)}
+    use["cited_tools"] = sorted({tool for tool, _ in matched})
+    use["cited_native_targets"] = sorted(tool for tool, native in matched if native)
+
+
 def output_from_tool_record(record: Any, persona_id: str, run_ref: str) -> tuple[CaseFileTurnOutput, list[str]]:
     """Proposals and returned canonical ids from the run's own broker record; fail closed on any doubt."""
     if not isinstance(record, Mapping):
@@ -1405,7 +1445,9 @@ class PersonaCycleController:
                         ({"key": key, "bytes": len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))}
                          for key, value in bound_observe(observe).items()),
                         key=lambda item: (-item["bytes"], item["key"]))[:5]
-                    turn, output, returned = self._brokered_turn(persona, turn_prompt, tool_use, cycle)
+                    sources: dict[tuple[str, bool], set[str]] = {}
+                    turn, output, returned = self._brokered_turn(
+                        persona, turn_prompt, tool_use, cycle, sources=sources)
                     cycle["turn"] = turn.to_dict()
                     cycle["output"] = output.model_dump(mode="json")
                     check_case_file_citations(output, cycle_case, returned)
@@ -1427,7 +1469,7 @@ class PersonaCycleController:
                         cycle["revision_turn_input_chars"] = len(revision_prompt)
                         cycle["revision_turn_input_bytes"] = len(revision_prompt.encode("utf-8"))
                         revised_turn, revised, revised_returned = self._brokered_turn(
-                            persona, revision_prompt, tool_use, cycle, revision=True)
+                            persona, revision_prompt, tool_use, cycle, revision=True, sources=sources)
                         cycle["revision_turn"] = revised_turn.to_dict()
                         returned = sorted(set(returned) | set(revised_returned))
                         if not _same_proposals(output, revised, live_refs):
@@ -1576,7 +1618,9 @@ class PersonaCycleController:
 
     def _brokered_turn(self, persona: Mapping[str, Any], prompt: str,
                        tool_use: dict | None = None, cycle: dict | None = None,
-                       *, revision: bool = False) -> tuple[Any, CaseFileTurnOutput, list[str]]:
+                       *, revision: bool = False,
+                       sources: dict[tuple[str, bool], set[str]] | None = None,
+                       ) -> tuple[Any, CaseFileTurnOutput, list[str]]:
         """Register the run with the broker as a daily cycle run, dispatch one turn, read that run's record.
 
         Proposals come only from the broker's per-run tool record; the turn's text is never parsed and an
@@ -1651,13 +1695,18 @@ class PersonaCycleController:
                 getattr(turn, "response_id", "") and record.get("run_id")
                 and record.get("run_id") != turn.response_id):
             raise ToolRecordError("tool_record_ambiguous")
-        if tool_use is not None and isinstance(record, Mapping):
+        if sources is None:
+            sources = {}
+        if tool_use is not None and isinstance(record, Mapping) and (
+                record.get("run_ref") == run["run_ref"] and record.get("persona_id") == persona_id
+                and record.get("purpose") == "daily_cycle"):
             tool_use.update(run_ref=run["run_ref"], run_id=record.get("run_id"))
             for key in ("tenant_id", "snapshot_id", "profile_revision"):
                 val = str(record.get(key) or reg_kwargs.get(key) or "").strip()
                 if val:
                     tool_use[key] = val
             calls = [c for c in (record.get("calls") or []) if isinstance(c, Mapping)]
+            _record_tool_use(tool_use, record, calls, sources)
             tool_use["memory_recall_ok"] = tool_use.get("memory_recall_ok", 0) + sum(
                 1 for c in calls if c.get("tool") == "persona_memory_recall" and c.get("outcome") == "ok")
             tool_use["proposals_recorded"] = tool_use.get("proposals_recorded", 0) + sum(
@@ -1715,6 +1764,8 @@ class PersonaCycleController:
                 raise ToolRecordError(
                     f"{blocked}:model={used}:provider={getattr(turn, 'provider', '') or 'unknown'}"[:200]) from exc
             raise
+        if tool_use is not None:
+            _record_tool_citations(tool_use, output, sources)
         return turn, output, returned
 
     def _execute_meeting_action(self, persona, observe, packet, proposal):

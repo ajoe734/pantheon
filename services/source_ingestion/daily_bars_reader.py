@@ -8,14 +8,17 @@ row groups. Limits are enforced before any file is opened.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+from bisect import bisect_left
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 
 from .daily_bars_store import (
-    NEW_COLUMNS, STATUS_ONLY_KIND, DailyBarsCorrupt, DailyBarsError, _require_pyarrow, validate_trade_date)
+    NEW_COLUMNS, SESSION_CLOSE_TAIPEI, STATUS_ONLY_KIND, DailyBarsCorrupt, DailyBarsError, _require_pyarrow, validate_trade_date)
 
 MAX_WINDOW_CLOSES = 504  # design 5.4 E1
 MAX_RANGE_DAYS = 800  # about 3 years of trading days
@@ -261,6 +264,74 @@ class DailyBarsReader:
         if unknown or "symbol" not in picked or "trade_date" not in picked:
             raise DailyBarsReadLimit(f"columns must be stored columns and include symbol and trade_date, got {list(columns)!r}")
         return picked
+
+    def read_daily_window(
+        self, symbol: str, start: datetime, end: datetime, cutoff: datetime, warmup_bars: int, limit: int,
+    ) -> dict[str, Any]:
+        """One bounded [start, end) window on the stored Taipei session calendar.
+
+        Select the partitions before opening any parquet file. A missing session
+        must never shift a rolling calculation onto a different trading day.
+        """
+        if (any(t.tzinfo is None for t in (start, end, cutoff)) or not start < end <= cutoff
+                or not 0 <= warmup_bars < limit <= MAX_WINDOW_CLOSES):
+            raise DailyBarsReadLimit("invalid daily window")
+        dates = self.trade_dates()
+        if not dates:
+            raise DailyBarsError("daily calendar unavailable")
+        taipei = timezone(timedelta(hours=8))
+
+        def close_at(day: str) -> datetime:
+            hour, minute = SESSION_CLOSE_TAIPEI
+            return datetime.fromisoformat(day).replace(hour=hour, minute=minute, tzinfo=taipei)
+
+        first = bisect_left(dates, start, key=close_at)
+        stop = bisect_left(dates, end, key=close_at)
+        begin = max(0, first - warmup_bars)
+        if stop - begin > limit:
+            raise DailyBarsReadLimit("window exceeds daily bar limit")
+        if first == stop:
+            return {"bars": []}
+        selected = dates[begin:stop]
+        # Keep the selected sessions pinned. read_close_window would resolve
+        # the calendar again, allowing a concurrent manifest change to shift it.
+        rows = self._read_shaped(
+            selected, self._symbols(symbol), single=True, any_form=True,
+            columns=[*PRICE_COLUMNS, "available_time", "adjusted", "source_id", "content_hash"],
+        )
+        if not rows or not any(r["trade_date"] >= dates[first] for r in rows):
+            return {"bars": []}
+        if [r["trade_date"] for r in rows] != selected:
+            return {"reason": "history_insufficient"}
+        adjustments = {r["adjusted"] for r in rows}
+        if len(adjustments) != 1 or None in adjustments:
+            raise DailyBarsError("inconsistent adjustment")
+        bars = []
+        for row in rows:
+            event = close_at(row["trade_date"])
+            available = row["available_time"]
+            if available is None or available.tzinfo is None or available < event:
+                return {"reason": "pit_metadata_required"}
+            bars.append({
+                "event_time": event.astimezone(timezone.utc).isoformat(),
+                "available_time": available.isoformat(),
+                **{field: row[field] if available <= cutoff else None for field in PRICE_COLUMNS[2:]},
+            })
+
+        def digest(value: Any) -> str:
+            raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            return "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
+
+        lineage = [(r["symbol"], r["source_id"], r["content_hash"]) for r in rows]
+        return {
+            "calendar_id": "daily_bars.Asia/Taipei",
+            "calendar_version": digest([b["event_time"] for b in bars]),
+            "pit_policy_version": "daily_bars.session_close.available_time.v1",
+            "dataset_version": digest([lineage, bars, rows[0]["adjusted"]]),
+            "adjustment": "adjusted" if rows[0]["adjusted"] else "raw",
+            "unit": "price",
+            "bars": bars,
+        }
 
     def read_close_window(
         self, symbol: str | Sequence[str], end_date: str, n: int, *,

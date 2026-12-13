@@ -1160,6 +1160,7 @@ class MeetingTriggers:
                                   subject_ref=subject_ref,
                                   participants=params.get("participants"),
                                   **({"evidence_refs": refs} if refs else {}),
+                                  **_evidence_question_body(params),
                                   **_named_continuation_body(detail))
             if entry:
                 seen_in_cycle.add(dedupe_sig)
@@ -1201,6 +1202,13 @@ class MeetingTriggers:
 MAX_REQUEST_EVIDENCE_REFS = 8
 _ISO_WEEK_RE = re.compile(r"\d{4}-W\d{2}")
 _ConsultRequestDedupeSig = tuple[str, str | None, str, tuple[str, ...], tuple[str, ...]]
+
+
+def _evidence_question_body(params: Mapping[str, Any]) -> dict[str, Any]:
+    """The explicit shared question (never a generated title) as owner metadata; absent when none was asked."""
+    q = params.get("question")
+    q = " ".join(q.split())[:500] if isinstance(q, str) else ""
+    return {"metadata": {"evidence_question": q}} if q else {}
 
 
 def _named_continuation_body(detail: Any) -> dict[str, Any]:

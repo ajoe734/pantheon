@@ -1,0 +1,53 @@
+{
+  "task_id": "OPENCLAW-POOL-DEFAULT-MODEL-FOLLOW-20261210",
+  "kind": "functional; hosted proof is the next real daily cycle after deploy (persona tool autonomy chain)",
+  "operator_decision": "2026-12-10T16:41:26Z: the coordinator writes this PR directly; a different model family reviews; it deploys normally; if not live by 2026-12-11T08:00Z the Gateway config is repaired live and this PR takes it over",
+  "problem": {
+    "pool_default_drift": "12/10 cycle: pool-default persona agents still on the previous Gateway primary failed every ensure with model_drift_update_unavailable after the Gateway default moved",
+    "tool_search_exposure": "tools.toolSearch is Gateway-wide (top level only in OpenClaw 2026.7.1); when enabled the runner adds tool_search_code/tool_search/tool_describe/tool_call to every agent's allow policy via mergeAlsoAllowPolicy; only deny removes them, so 13 agents outside the v3 cohort (main, servants, ordinary personas, risk officer, pilot) were offered the controls"
+  },
+  "design": {
+    "model_follow": "model_drift_refusal(): a pool_default agent follows the served Gateway chain in place and the move is logged; a route-policy (pinned) primary is still refused; when the chain is unreadable the agent keeps its primary and ensure fails closed",
+    "adapter_paths": "_apply_persona_opinion_runtime_policy() takes routing_mode; ensure and replay use the model the runtime policy returns",
+    "tool_search_confinement": "deny_tool_search_controls() adds the four controls to deny for every agent whose allow does not name tool_search/tool_describe/tool_call and whose deny is not '*'; _confine_tool_search() sweeps agents.list in the same write as the target entry; sidecar digests are computed on the governed view (controls stripped) so v3 records stay valid",
+    "rollback": "the v3 rollback switch also turns Tool Search off for that agent (deny added)"
+  },
+  "runtime_budget": {
+    "new_job_queue_table_file": "none",
+    "changed_writer": "existing agents.list write in the persona sync; it writes only when an agent lacks the deny or its entry differs; idempotent afterwards",
+    "size": "about 130 bytes per agent that gains the deny; hosted 13 agents added 1713 bytes to openclaw.json (49131 -> 50844) in the 2026-12-11 live repair",
+    "logs": "one warning line per pool-default primary move per agent"
+  },
+  "tests": {
+    "integrations/openclaw (excluding test_dev_gates.py, needs Postgres)": "224 passed",
+    "services/openclaw-gateway-adapter (full)": "871 passed, 12 skipped (includes the real OpenClaw test)",
+    "services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py": "passes against ghcr.io/openclaw/openclaw:2026.7.1 (pinned digest), network none; checks visible tools with OpenClaw's createOpenClawCodingTools; runs in CI default sweep",
+    "base": "rebased on origin/dev 9d5a15f95 (2026-12-12); auto-merged with PERSONA-TOOL-R1-ENSURE-FASTPATH-20261210 (a858d387ec) and PERSONA-TOOL-R1-NATIVE-CALL-AND-CHILD-RETURN-20261212 (#8820, child announce and broker; persona_agent_sync.py untouched by it); no conflict"
+  },
+  "changed_assertions": [
+    {
+      "test": "test_persona_agent_sync.py refusal test",
+      "why": "renamed to test_sync_refuses_pinned_primary_model_drift_...; uses a hard_pin resolver because pool-default drift is now followed, not refused"
+    },
+    {
+      "test": "test_persona_agent_sync.py runtime-policy test",
+      "why": "expected tools now pass through deny_tool_search_controls"
+    }
+  ],
+  "hosted_temporary_repair": {
+    "at": "2026-12-11T08:00:39Z",
+    "what": "13 non-v3 agents deny the four controls in the live Gateway config; model unchanged",
+    "backups": [
+      "openclaw.json.pre-toolsearch-deny-20261211T08",
+      "pantheon-agent-governance-metadata.json.pre-toolsearch-deny-20261211T08"
+    ],
+    "result": "OpenClaw tool builder: agents seeing the controls 19/43 -> 6/43 (three trading personas and their research children)",
+    "gap_this_pr_closes": "the deployed sync rewrites an ordinary persona's tools to its profile on that persona's own sync and drops the deny"
+  },
+  "not_changed": [
+    "tools.toolSearch stays Gateway-wide",
+    "broker flags and tokens",
+    "model pool and default chain",
+    "grants"
+  ]
+}

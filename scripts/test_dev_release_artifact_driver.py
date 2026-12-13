@@ -13,6 +13,7 @@ import subprocess
 import re
 import shutil
 import ssl
+import stat
 import sys
 from types import SimpleNamespace
 import uuid
@@ -20,7 +21,7 @@ import uuid
 import pytest
 
 from scripts import dev_release_artifact_driver as d
-from scripts.test_dev_release_artifacts import FakeDocker, IDS, run_local_source_probe
+from scripts.test_dev_release_artifacts import FakeDocker, IDS, STEADY_BFF, run_local_source_probe
 from scripts import dev_release_artifacts as primitive
 
 
@@ -75,12 +76,10 @@ class Docker(FakeDocker):
                                    "status": "running", "exit_code": 0, "health_test": ["CMD", "true"], "health": "healthy"})
             if args[2] == d.a.SOURCE_PATH_FORMAT:
                 return json.dumps("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH=" + str(self.source_journal)) + "\n"
-            if args[2] == d.a.API_ENV_FORMAT:
-                return ""
             if args[2] == d.a.RESTART_FORMAT:
                 return json.dumps("unless-stopped")
-            if args[2] == d.a.STACK_ENV_FORMAT:
-                return ""
+            if args[2] == d.a.ENV_FORMAT:
+                return "[]"
         if args[0] == "ps" and len(args) == 5:
             self.calls.append(args)
             cids = [f"{index + 1:064x}" for index in range(len(d.a.SERVICES))]
@@ -1696,6 +1695,108 @@ def test_baseline_restore_defaults_to_whole_stack_and_images_scope_keeps_three(c
     assert "stack" not in execute(case, "restore")
 
 
+def test_capture_writes_the_whole_env_to_one_private_file_and_uploads_only_hashes(case):
+    secret = "j" * 40
+    case.docker.issuer_env = {"PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": "tenant-dev",
+                              "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true", "PANTHEON_DEV_BFF_JWT_SECRET": secret}
+    result = execute(case)
+    stack = result["manifest"]["stack_baseline"]
+    path = d.ROOT / d.a.RESTORE_ENV_NAME
+    assert [entry.name for entry in d.ROOT.glob(d.a.RESTORE_ENV_NAME)] == [d.a.RESTORE_ENV_NAME]   # a cap of one file
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    document = json.loads(path.read_text())
+    assert document["identity"] == {"run_id": case.args.run_id, "attempt": case.args.attempt,
+                                    "candidate_id": case.args.candidate_id}
+    # The file holds the whole env of every captured service; the manifest only its hash.
+    assert set(document["services"]) == set(stack["services"])
+    assert document["services"][d.OWNERS[-1]]["PANTHEON_DEV_BFF_JWT_SECRET"] == secret
+    for service, row in stack["services"].items():
+        assert row["env_sha256"] == d.a.env_digest(document["services"][service])
+    # Nothing of it reaches the sealed/uploaded manifest or the result document.
+    assert secret not in json.dumps(result) and "PANTHEON_DEV_BFF_JWT_SECRET" not in json.dumps(result)
+    assert secret not in (Path(result["manifest_path"]).read_text())
+
+
+def test_restore_without_the_env_file_stops_before_any_mutation(case, monkeypatch):
+    monkeypatch.setattr(d, "_roundtrip_leg_readback", lambda *a, **k: None)
+    seal(case)
+    _drifted_candidate(case)
+    (d.ROOT / d.a.RESTORE_ENV_NAME).unlink()
+    with pytest.raises(d.a.ArtifactError, match="restore environment file is unavailable"):
+        execute(case, "restore")
+    assert not [call for call in case.docker.calls if call[0] == "compose" and "up" in call]
+
+
+def test_restore_refuses_another_runs_env_file_by_hash_before_any_mutation(case, monkeypatch):
+    """Isolation: a file left by a different capture cannot be applied to this baseline."""
+    monkeypatch.setattr(d, "_roundtrip_leg_readback", lambda *a, **k: None)
+    seal(case)
+    _drifted_candidate(case)
+    other = {"run_id": "999", "attempt": "1", "candidate_id": "e" * 64}
+    foreign = json.loads((d.ROOT / d.a.RESTORE_ENV_NAME).read_text())["services"]
+    foreign["operator-bff"]["GIT_SHA"] = "0" * 40
+    d.a.write_restore_env(d.ROOT, foreign, identity=other)
+    with pytest.raises(d.a.StackError) as caught:
+        execute(case, "restore")
+    assert caught.value.services == ("operator-bff",)
+    assert not [call for call in case.docker.calls if call[0] == "compose" and "up" in call]
+
+
+def test_next_capture_overwrites_a_dead_runners_file_and_sweeps_its_stages(case):
+    stale = {"run_id": "1", "attempt": "1", "candidate_id": "9" * 64}
+    d.a.write_restore_env(d.ROOT, {"old-service": {"OLD_SECRET": "stale"}}, identity=stale)
+    _, images, _ = d._layout(case.args)
+    stage = images / ".restore-dead"
+    images.mkdir(mode=0o700)
+    stage.mkdir(mode=0o700)
+    d.a.write_override(stage / "images.json", {"operator-bff": {"environment": STEADY_BFF}})
+    (d.ROOT / ".restoreenv-tmp-dead").write_text("partial capture")
+    execute(case)
+    document = json.loads((d.ROOT / d.a.RESTORE_ENV_NAME).read_text())
+    assert document["identity"]["run_id"] == case.args.run_id and "old-service" not in document["services"]
+    assert "OLD_SECRET" not in (d.ROOT / d.a.RESTORE_ENV_NAME).read_text()
+    assert not list(images.glob(".restore-*"))
+    assert not list(d.ROOT.glob(".restore-*")) and not list(d.ROOT.glob(".restoreenv-tmp-*"))
+
+
+def test_env_file_survives_a_successful_restore_for_a_later_compensation_in_the_same_job(case, monkeypatch):
+    """AC5: only the workflow's end-of-switch step removes it; the driver keeps it for compensation."""
+    monkeypatch.setattr(d, "_roundtrip_leg_readback", lambda *a, **k: None)
+    seal(case)
+    before = (d.ROOT / d.a.RESTORE_ENV_NAME).read_bytes()
+    _drifted_candidate(case)
+    execute(case, "restore")
+    assert (d.ROOT / d.a.RESTORE_ENV_NAME).read_bytes() == before
+    assert not list(d.ROOT.glob(".restore-*"))
+    assert not list(d._layout(case.args)[1].glob(".restore-*"))
+
+
+def test_switch_cleanup_removes_interrupted_driver_override(case, monkeypatch):
+    captured = seal(case)["manifest"]
+    _drifted_candidate(case)
+    _, images, _ = d._layout(case.args)
+    orphan = images / ".restore-interrupted"
+    write = d.a.write_override
+
+    def interrupt(path, services):
+        write(path, services)
+        assert path.parent.parent == images and path.name == "images.json"
+        assert "operator-bff" in services and services["operator-bff"]["environment"]
+        # Preserve the real private stage outside TemporaryDirectory's normal unwinding.
+        path.parent.rename(orphan)
+        raise InterruptedError("interrupted during restore")
+
+    monkeypatch.setattr(d.a, "write_override", interrupt)
+    with pytest.raises(InterruptedError, match="interrupted during restore"):
+        execute(case, "restore")
+    identity = captured["identity"]
+    assert d.a.remove_restore_env(d.ROOT, dict(identity, attempt="99")) == "foreign"
+    assert (orphan / "images.json").is_file()
+    assert d.a.remove_restore_env(d.ROOT, identity) == "removed"
+    assert not orphan.exists() and not (d.ROOT / d.a.RESTORE_ENV_NAME).exists()
+    assert d.a.sweep_restore_stage(d.ROOT) == 0
+
+
 def test_reproduction_run_42397678868_whole_stack_restore_validates_intended_owner_transitions(case):
     # Distinct per-owner baseline images held on host before capture.
     baseline_owner_images = {}
@@ -2249,9 +2350,9 @@ def _attach_steady_memory(case):
                     "health_test": ["CMD", "true"],
                     "health": docker.memory["health"],
                 })
-            if args[2] == d.a.STACK_ENV_FORMAT:
+            if args[2] == d.a.ENV_FORMAT:
                 rev = docker.images.get(docker.memory["image_id"], {}).get("revision", case.args.previous_backend_sha)
-                return json.dumps("GIT_SHA=" + rev) + "\n"
+                return json.dumps(["GIT_SHA=" + rev])
         if args[0] == "inspect" and args[-1] == STRAY_CID:
             docker.calls.append(args)
             if args[2] == d.a.STACK_FORMAT:
@@ -2264,8 +2365,8 @@ def _attach_steady_memory(case):
                     "health_test": ["CMD", "true"],
                     "health": "healthy",
                 })
-            if args[2] == d.a.STACK_ENV_FORMAT:
-                return ""
+            if args[2] == d.a.ENV_FORMAT:
+                return "[]"
         res = original_call(*args, **kwargs)
         if args[0] == "compose" and "up" in args and docker.memory["on_compose_up"] is not None:
             hook = docker.memory["on_compose_up"]
@@ -2690,8 +2791,8 @@ def _attach_retired(case):
             if args[2] == d.a.STACK_FORMAT:
                 return json.dumps({"service": "minio", "oneoff": "False", "image_id": MINIO_IMG, "status": "running",
                                    "exit_code": 0, "health_test": ["NONE"], "health": ""})
-            if args[2] == d.a.STACK_ENV_FORMAT:
-                return ""
+            if args[2] == d.a.ENV_FORMAT:
+                return "[]"
         return original_call(*args, **kwargs)
 
     docker.call = wrapped

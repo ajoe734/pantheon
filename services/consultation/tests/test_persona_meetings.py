@@ -5337,6 +5337,37 @@ def test_trigger_generated_topic_is_not_part_of_the_search_sentence(monkeypatch)
     assert "鴻海 (2317)" in sent[0]["query"]
 
 
+def test_persona_explicit_question_reaches_search_distinctly_and_title_stays_out(monkeypatch) -> None:
+    from services.knowledge import case_file as cf
+
+    sent: list[dict] = []
+
+    def _read(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        if path == "/api/search/v2/query":
+            sent.append(kwargs["body"])
+            return {"retrieval_mode": "hybrid", "results": []}
+        if path.endswith("/instruments"):
+            return {"persona_id": "persona-q", "instruments": ["2317.TWSE"]}
+        return {"pool_version": 4, "members": []} if path.endswith("/strategy-pool") else {}
+
+    monkeypatch.setattr(cf, "http_json", _read)
+    title = "Pool evolution review for persona-q (2026-W50)"
+    questions = ["Is post-earnings momentum persisting?", "Which baseline windows should the backtest use?"]
+    for n, q in enumerate(questions):
+        meta = {"evidence_question": q}
+        meetings_mod.compose_meeting_case_file(
+            meeting_id=f"mtg-eq-{n}", meeting_code="MT-1", topic=title, subject_ref="persona:persona-q",
+            convened_by={"kind": "persona", "id": "persona-q"}, evidence_refs=[], attribution_record_id=None,
+            attribution_record=None, supplied_case_file=None, tenant_id=TENANT,
+            evidence_question=meetings_mod._explicit_evidence_question(meta),
+            owners=cf.Owners(search=cf.OwnerEndpoint("http://search")))
+    assert len(sent) == 2 and sent[0]["query"] != sent[1]["query"]
+    for body, q in zip(sent, questions):
+        assert q in body["query"] and "Pool evolution" not in body["query"] and "2026-W50" not in body["query"]
+    assert meetings_mod._explicit_evidence_question({}) == ""
+    assert meetings_mod._explicit_evidence_question(None) == ""
+
+
 def test_meeting_case_file_keeps_no_question_reason_on_empty_evidence(monkeypatch) -> None:
     from services.knowledge import case_file as cf
 

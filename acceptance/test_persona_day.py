@@ -809,3 +809,118 @@ def test_meeting_initiative_missing_or_malformed_governance_and_waiting_return_u
     for bad_payload in ({}, {"items": "not-a-list"}, "bad"):
         rows = pd.meeting_initiative(lambda _path: bad_payload, [PID])
         assert rows[0]["state"] == "unavailable_data" and rows[0]["reason"] == "read_failed:ValueError"
+
+
+def test_capabilities_use_broker_citations_owner_decisions_and_child_checksum():
+    tools = ["market_data_get_snapshot", "quant_research_run_diagnostics",
+             "research_run_backtest", "pricing_run_analytics"]
+    use = {"memory_recall_ok": 1, "proposals_recorded": 1, "profile_revision": "ptp-custom-r4:123",
+           "allowed_tools": [*tools, "tool_search", "tool_call", "tool_describe", "sessions_spawn",
+                             "read_action_evidence_segment", "persona_proposal_submit"],
+           "granted_tools": tools, "tool_search": 1, "tool_call_by_target": {tools[0]: 1},
+           "child_spawn": 1, "child_announce": 1, "child_completion": 1, "child_artifact_readback_ok": 1,
+           "read_action_evidence_segment_ok": 1, "granted_tool_calls_ok": dict.fromkeys(tools, 1),
+           "cited_tools": [*tools, "read_action_evidence_segment"], "cited_native_targets": [tools[0]]}
+    proposal = {"kind": "tool_capability_request", "case_file_item_ids": ["facts:gap", "market_snapshot:s1"]}
+    decision = {"kind": proposal["kind"], "status": "capability_request_recorded", "engineering_eligible": True,
+                "request_id": "req", "governance_decision_id": "gov",
+                "cited_case_file_item_ids": proposal["case_file_item_ids"]}
+    pkt = packet(tool_use=use, output={"proposals": [proposal]}, decisions=[decision])
+    result = day(packets=[pkt])
+    assert result["capability_status"] == "evaluated"
+    assert result["capabilities_passed"] and pd.aggregate([result])["capabilities_passed"]
+    assert set(result["capabilities"]) == {
+        "v3_tool_search", "research_child", "read_action_evidence_segment", "p1_b_granted_tools",
+        "dev_a_gap_intake", "dev_b_mcp", "p2_tools"}
+    for capability in result["capabilities"].values():
+        assert capability["offered"] and capability["used"] and capability["effective"]
+        assert capability["verdict"] == "passed"
+
+    del use["granted_tool_calls_ok"][tools[-1]]
+    partial = day(packets=[pkt])
+    assert partial["capabilities"]["p2_tools"]["by_tool"][tools[-1]]["verdict"] == "not_exercised"
+    assert not partial["capabilities_passed"]
+    use.update(child_artifact_readback_ok=0, cited_tools=[], cited_native_targets=[])
+    decision["cited_case_file_item_ids"] = ["different"]
+    failed = day(packets=[pkt])
+    assert not failed["capabilities_passed"]
+    assert all(c["verdict"] == "failed" and c["used"] and not c["effective"]
+               for c in failed["capabilities"].values())
+    assert not pd.aggregate([result, failed])["capabilities_passed"]
+
+
+def test_unused_capabilities_and_text_claims_never_pass_or_change_cycle_health():
+    use = {"memory_recall_ok": 1, "proposals_recorded": 1, "profile_revision": "persona-tool-profile-v3:abc"}
+    pkt = packet(tool_use=use, turn={"text": "used tool_search and cited every result", "child_completion": 1},
+                 output={"proposals": [{"kind": "tool_capability_request", "case_file_item_ids": ["i1"],
+                                        "parameters": {"tool_search": 3, "child_artifact_readback_ok": 1}}]})
+    result = day(packets=[pkt])
+    assert result["passed"] and not result["capabilities_passed"]
+    caps = result["capabilities"]
+    assert caps["v3_tool_search"]["offered"] and caps["research_child"]["offered"]
+    assert not caps["p1_b_granted_tools"]["offered"]
+    assert all(c["verdict"] == "not_exercised" and not c["used"] for c in caps.values())
+    use.update(allowed_tools=[], tool_search=1, child_spawn=1, child_artifact_readback_ok=1)
+    caps = day(packets=[pkt])["capabilities"]
+    assert caps["v3_tool_search"] == {"offered": False, "used": True, "effective": False, "verdict": "failed"}
+    assert caps["research_child"]["verdict"] == "not_exercised"
+    pkt["producer"]["fabricated"] = True
+    controlled = day(packets=[pkt])
+    assert controlled["capability_status"] == "controlled" and not controlled["capabilities"]
+
+
+def test_grant_and_search_citations_are_specific_to_the_executed_tool():
+    market, backtest = "market_data_get_snapshot", "research_run_backtest"
+    use = {"allowed_tools": ["tool_search", "tool_call", "tool_describe", market, backtest],
+           "granted_tools": [market, backtest], "tool_call_by_target": {market: 1},
+           "granted_tool_calls_ok": {market: 1}, "proposals_recorded": 1,
+           "cited_tools": [backtest], "cited_native_targets": [backtest]}
+    caps = day(packets=[packet(tool_use=use)])["capabilities"]
+    assert caps["v3_tool_search"]["verdict"] == "failed"
+    assert caps["p1_b_granted_tools"]["verdict"] == "failed"
+    assert caps["p2_tools"]["by_tool"][market]["verdict"] == "failed"
+    assert caps["dev_b_mcp"]["verdict"] == "not_exercised"
+
+
+def test_hosted_20261211_replay_no_capability_verdict_and_probe_matches_day_status():
+    # Reduced cycle-packets-20261211.json and broker rows 172..177, read by 89ea7b2e.
+    now = datetime(2026, 12, 11, 11, 5, tzinfo=timezone.utc)
+    refused = [{"id": i, "tool": "tool_call", "outcome": "refused", "reason": "tool_call_target_required"}
+               for i in range(172, 178)]
+    packets = []
+    for pid, created, packet_id, failure in (
+        (TRADING[0], "10:02:05", "2012502a78eb92347655f1958ba017c8be020f7140cd380cefdc57b44b0a1d3b",
+         "turn_input_budget_exceeded"),
+        (TRADING[1], "10:04:35", "aecc1217a225b80228ecf4186bc4a7a8eccc41f8eecbb8a87bfeac6e6a747e5c",
+         "tool_record_unavailable:no_proposal_submitted"),
+        (TRADING[2], "10:03:39", "67d172f3a5916cebd5151016843e36f2416b4b6aff3881ddc729b884b4a3634a",
+         "turn_input_budget_exceeded"),
+    ):
+        ms = int(datetime.fromisoformat("2026-12-11T" + created + "+00:00").timestamp() * 1000)
+        use = {}
+        if pid == TRADING[1]:
+            use = {"profile_revision": "persona-tool-profile-v3:ae7b25e09afd", "memory_recall_ok": 0,
+                   "proposals_recorded": 0, "tool_measurements_summary": {
+                       "receipt_count": len(refused), "outcome_counts": {
+                           "refused": sum(c["tool"] == "tool_call" and c["outcome"] == "refused" for c in refused)}}}
+        packets.append({"packet_id": "ooda-persona-" + packet_id, "persona_ids": [pid],
+                        "producer": {"cron_run_at_ms": ms},
+                        "persona_cycle": {"phase": "terminal", "failure_reason": failure, "tool_use": use}})
+
+    statuses = {pid: pd.evaluate_persona_day(pid, lifecycle_state="paper_owner", cron_jobs=None,
+                                              packets=packets, now=now) for pid in TRADING}
+    paths = []
+
+    def fetch(path):
+        paths.append(path)
+        if path == "/bff/personas?page_size=200":
+            return {"items": [row(pid, "paper_owner") for pid in TRADING]}
+        return {"data": {"personaCycle": {"dayStatus": statuses[path.rsplit("/", 1)[1]]}}}
+
+    report = pd.run(fetch, now)
+    assert report["personas"] == list(statuses.values())
+    assert len(paths) == 4 and not report["capabilities_passed"]
+    for result in report["personas"]:
+        assert result["first_failed_precondition"] == "terminal_packet_today"
+        assert result["capability_status"] == "cycle_not_run"
+        assert result["capabilities"] == {} and not result["capabilities_passed"]

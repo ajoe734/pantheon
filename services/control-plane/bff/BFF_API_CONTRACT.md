@@ -1540,7 +1540,8 @@ remembered.
   `portfolio_book_summary`, `system_health`, `runtime_health`) and
   `meta.read_model`: `built_at`, `age_seconds`, `status` (`current`,
   `refreshing` or `building`), `refresh_after_seconds`, `key` and, after a
-  failed refresh, `section_errors`. `meta.snapshot_at` and `data.snapshot_at`
+  failed refresh, `section_errors`; `waited_seconds` and
+  `rebuild_wait_exhausted` are described under *Max serve age*. `meta.snapshot_at` and `data.snapshot_at`
   equal `meta.read_model.built_at`. Each section surface in `meta.surfaces`
   carries `built_at`, the time that section's value was computed.
 - *Refresh.* A read that finds the copy older than
@@ -1550,6 +1551,19 @@ remembered.
   context. At most one rebuild runs per key and at most **2** process-wide; a
   rebuild runs on the existing cockpit section executor. Nobody reading means
   no rebuild.
+- *Max serve age.* A copy whose later of last build and last rebuild attempt is
+  at least `PANTHEON_BFF_COCKPIT_READ_MODEL_MAX_SERVE_AGE_SECONDS` old (default
+  **300**, bounded from the refresh interval to **3600**) is not returned at
+  once. The read starts or joins the one rebuild for its key (or waits for a
+  rebuild slot) for up to
+  `PANTHEON_BFF_COCKPIT_READ_MODEL_STALE_WAIT_SECONDS` (default **8**, bounded
+  **0** to the cold wait) and returns the new copy. When that wait runs out it
+  returns the stored copy with every stored section value, `status: refreshing`
+  and `meta.read_model.rebuild_wait_exhausted: true`; it never answers
+  `building`. A failed rebuild records its attempt time, so later reads within
+  the max serve age return at once with `section_errors`. A read that waited
+  for a build (cold or over age) carries `meta.read_model.waited_seconds`, the
+  measured wait; other reads omit it.
 - *Cold start.* With no stored copy the read waits for the first build up to
   `PANTHEON_BFF_COCKPIT_READ_MODEL_COLD_WAIT_SECONDS` (default **20**, at most
   **60**). If it has not finished the answer is HTTP 200 with

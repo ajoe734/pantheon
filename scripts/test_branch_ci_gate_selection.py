@@ -8,7 +8,9 @@ tooling gates *and* product smoke instead of skipping one.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -296,6 +298,40 @@ class BranchCiGateSelectionTests(unittest.TestCase):
     def test_all_three_named_steps_present(self) -> None:
         self.assertEqual(set(self.conditions), set(STEP_NAMES))
 
+    def test_boundary_step_reads_large_classifications_without_exec_limits(self) -> None:
+        step = next(s for s in self.smoke_steps if s.get("id") == "boundary")
+        tooling = [f"scripts/git/test_promotion_{i}.py" for i in range(1200)]
+        product = [f"services/consultation/tests/test_panel_{i}.py" for i in range(1200)]
+        mixed = tooling + product + [".github/workflows/branch-ci.yml"]
+        fields = ("tooling_only", "development_tooling_touched", "product_touched", "delivery_touched")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Replay real classifier output without depending on the checkout's Git history.
+            classifier = Path(tmp, "scripts", "component_boundary.py")
+            classifier.parent.mkdir()
+            classifier.write_text("import sys\nsys.stdout.write(sys.stdin.read())\n", encoding="utf-8")
+            output = Path(tmp, "outputs")
+            for paths in (tooling, product, mixed):
+                with self.subTest(first_path=paths[0], path_count=len(paths)):
+                    classification = component_boundary.classify_paths(self.manifest, paths)
+                    payload = json.dumps(classification, sort_keys=True)
+                    self.assertGreater(len(payload.encode()), 128 * 1024)
+                    output.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", step["run"]],
+                        cwd=tmp,
+                        env=dict(os.environ, BASE_SHA="", HEAD_SHA="HEAD",
+                                 RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output)),
+                        input=payload + "\n",
+                        text=True,
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        output.read_text(encoding="utf-8").splitlines(),
+                        [f"{field}={str(classification[field]).lower()}" for field in fields],
+                    )
+
     def test_mixed_tooling_and_product_diff_selects_both_tooling_gates_and_product_smoke(
         self,
     ) -> None:
@@ -339,6 +375,8 @@ REQUIRED_SERVICE_SUITE_LEGS = (
     "service-suites-misc",
     "test-inventory-guard",
     "test-sweep",
+    "packaging",
+    "research-suite",
 )
 
 
@@ -450,16 +488,29 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
     def test_real_workflows_satisfy_required_checks_and_moved_job_coverage_contract(self) -> None:
         _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci)
 
-    def test_non_required_branch_ci_jobs_skip_dev_pr_but_run_on_dev_push_and_non_dev_pr(self) -> None:
+    def test_packaging_and_research_run_on_dev_pr_like_on_dev_push(self) -> None:
         for job_id in ("packaging", "research-suite"):
             job = self.branch_ci["jobs"][job_id]
             cond = job.get("if")
             with self.subTest(job_id=job_id):
-                self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="dev"))
-                self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master", docs_only="true"))
+                for base_ref in ("dev", "master"):
+                    self.assertTrue(_evaluate_job_event_if(cond, event_name="pull_request", base_ref=base_ref, docs_only="false"))
+                    self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref=base_ref, docs_only="true"))
                 self.assertTrue(_evaluate_job_event_if(cond, event_name="push", base_ref="", docs_only=""))
-                self.assertTrue(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master", docs_only="false"))
                 self.assertTrue(_evaluate_job_event_if(cond, event_name="workflow_dispatch", base_ref="", docs_only=""))
+
+    def test_contract_fails_when_packaging_or_research_leaves_service_suites(self) -> None:
+        for job_id in ("packaging", "research-suite"):
+            with self.subTest(job_id=job_id):
+                mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+                mutated["jobs"]["service-suites"]["needs"].remove(job_id)
+                with self.assertRaisesRegex(AssertionError, f"missing required leg: {job_id}"):
+                    _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
+
+                mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+                mutated["jobs"][job_id]["if"] = "${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}"
+                with self.assertRaisesRegex(AssertionError, f"{job_id}.*stopped running on dev pull requests"):
+                    _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
 
     def test_dev_push_trigger_and_cancel_policy_remain_unchanged(self) -> None:
         triggers = _workflow_on(self.branch_ci)
@@ -486,7 +537,7 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
 
     def test_contract_fails_when_moved_job_has_no_dev_push_or_schedule(self) -> None:
         mutated_branch = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-        mutated_branch["jobs"]["research-suite"]["if"] = "${{ github.event_name == 'workflow_dispatch' }}"
+        mutated_branch["jobs"]["docs-only"]["if"] = "${{ github.event_name == 'workflow_dispatch' }}"
         with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
             _assert_dev_pr_and_moved_job_contract(mutated_branch, self.stage0_ci)
 

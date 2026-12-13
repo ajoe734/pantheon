@@ -131,6 +131,18 @@ class DispatchAdmissionTests(unittest.TestCase):
         self.assertTrue(decision.eligible)
         self.assertEqual(decision.task_reason, DispatchReason.REVIEW_READY)
 
+    def test_low_host_storage_blocks_new_dispatch_without_health_probe(self) -> None:
+        decision = evaluate_dispatch_intent(
+            intent(),
+            lane(endpoint()),
+            healthy_snapshot(host_storage_low=True, endpoint_health={}),
+        )
+
+        self.assertFalse(decision.eligible)
+        self.assertEqual(decision.reason, DispatchBlockReason.HOST_STORAGE_LOW)
+        self.assertEqual(decision.task_reason, DispatchReason.OWNED_READY)
+        self.assertFalse(decision.needs_health_refresh)
+
     def test_task_lifecycle_mismatch_is_closed_before_health_or_capacity(self) -> None:
         decision = evaluate_dispatch_intent(
             intent(owner="Claude"),

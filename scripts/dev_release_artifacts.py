@@ -3,23 +3,28 @@
 The controller must authenticate the outer admission, validate the environment
 and Compose configuration, and keep these calls inside the pinned lease guard.
 ``check_lease`` is required at mutation boundaries; it is not a substitute for
-that guard. No CLI, lease acquisition, FE switch, principal handling or DB code
-is provided here. Docker diagnostics are not copied into public evidence.
+that guard. No lease acquisition, FE switch, principal handling or DB code is
+provided here; the only command line is ``remove-restore-env`` (host file cleanup,
+no Docker, no secrets read out). Docker diagnostics are not copied into public evidence.
 """
 from __future__ import annotations
 
-import hashlib
 import base64
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, Mapping
 
 
 SERVICES = ("operator-bff", "agora-interaction-worker", "loop-run-projector-scheduler")
@@ -47,8 +52,8 @@ BASELINE_CONFIG_KEYS = (*BASELINE_PRINCIPAL_CONFIG, *BASELINE_AUTH_FLAGS)
 # Whole-stack compensation. The sealed three-image bundle above is unchanged;
 # every other service is restored from the image the host already holds (its
 # pantheon-protect/<service>:<id12> tag), so no archive is ever written for it.
-STACK_SCHEMA = "pantheon.dev-stack-image-baseline.v1"
-STACK_ENV_KEYS = ("PANTHEON_TENANT_ID", "GIT_SHA")
+# v2: every service row keeps one env hash (env_sha256), never a value or a name list.
+STACK_SCHEMA = "pantheon.dev-stack-image-baseline.v2"
 SERVICE_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}")
 STACK_MAX_SERVICES = 128
 # Whole-stack rollback retains these images and the Compose named volume.
@@ -77,41 +82,18 @@ def _env_format(keys) -> str:
     ) + '}}{{json .}}{{"\\n"}}{{end}}{{end}}')
 
 
-STACK_ENV_FORMAT = _env_format(STACK_ENV_KEYS)
-# Source controller posture. The scheduler's steady posture (reconcile-only, unbounded,
-# no forced pull, restart unless-stopped) is otherwise re-derived from the restoring
-# caller's variables; a bounded refresh would then pull externally and exit after one
-# tick. Only these nonsecret names and the restart policy are recorded; no tokens.
+# The whole Config.Env of a container, read only into memory. It is hashed into the
+# uploaded baseline (one env_sha256 per service) and written to ONE private host file
+# (restore-env.json, mode 0600) that is never uploaded, printed or put into evidence.
+ENV_FORMAT = "{{json .Config.Env}}"
 CONTROL_SERVICE = "source-ingest-scheduler"
 API_SERVICE = "source-ingest"
-CONTROL_ENV_KEYS = (
-    "SOURCE_INGEST_CONTROLLER_MODE", "SOURCE_INGEST_CONTROLLER_MAX_TICKS",
-    "SOURCE_INGEST_CONTROLLER_FORCE_CONNECTOR_IDS", "SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS",
-    "SOURCE_INGEST_CONTROLLER_TRUTH_LEVEL",
-)
-CONTROL_ENV_FORMAT = _env_format(CONTROL_ENV_KEYS)
-# The restored source-ingest API likewise inherits the caller's external egress posture
-# (allowed hosts); record only those two nonsecret names.
-API_ENV_KEYS = ("PANTHEON_EXTERNAL_EGRESS", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS")
-API_ENV_FORMAT = _env_format(API_ENV_KEYS)
-# The paper signal producer's capital reader needs the capital URL, the expression
-# layer switch and the path of the already mounted reader credential file. Only those
-# nonsecret references are recorded; the credential value (and its env twin) never is.
 PAPER_SERVICE = "paper-signal-producer"
-PAPER_ENV_KEYS = ("PANTHEON_PAPER_EXPRESSION_LAYER", "PANTHEON_CAPITAL_API_URL",
-                  "DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE")
-PAPER_ENV_FORMAT = _env_format(PAPER_ENV_KEYS)
-# The existing dev paper principal issuer fails closed when its authorization flag is
-# not the exact string "true"; Compose defaults it to false for a restoring caller. Record
-# only these three nonsecret names (never the JWT secret/issuer/audience) and restore them
-# verbatim: true stays true, false stays false, absent stays absent. Nothing is inferred.
 ISSUER_SERVICE = "dev-paper-principal-issuer"
-ISSUER_ENV_KEYS = ("PANTHEON_ENV", "PANTHEON_DEV_BFF_TENANT_ID", "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED")
-ISSUER_ENV_FORMAT = _env_format(ISSUER_ENV_KEYS)
-CONTROL_POSTURE = {CONTROL_SERVICE: (CONTROL_ENV_KEYS, CONTROL_ENV_FORMAT),
-                   ISSUER_SERVICE: (ISSUER_ENV_KEYS, ISSUER_ENV_FORMAT),
-                   API_SERVICE: (API_ENV_KEYS, API_ENV_FORMAT),
-                   PAPER_SERVICE: (PAPER_ENV_KEYS, PAPER_ENV_FORMAT)}
+# Compose derives the restart policy of these services from the restoring caller's
+# variables (a bounded refresh would otherwise leave the scheduler exiting after one
+# tick). It is not part of Config.Env, so it is recorded beside the env hash.
+RESTART_SERVICES = (CONTROL_SERVICE, ISSUER_SERVICE, API_SERVICE, PAPER_SERVICE)
 RESTART_FORMAT = "{{json .HostConfig.RestartPolicy.Name}}"
 RESTART_POLICIES = ("no", "always", "unless-stopped", "on-failure")
 
@@ -144,7 +126,12 @@ class StackImageMissing(StackError):
 
 
 class StackMixedError(StackError):
-    pass
+    """A stack that is not the baseline. ``env_keys`` names (never values) the environment
+    keys that differ, per service, when the baseline values are at hand."""
+
+    def __init__(self, message: str, services=(), env_keys: Mapping[str, list] | None = None):
+        super().__init__(message, services)
+        self.env_keys = {service: sorted(names) for service, names in (env_keys or {}).items() if names}
 
 
 SOURCE_FAILURE_REASONS = frozenset({"point_schema", "checksum", "lineage", "snapshot_identity",
@@ -223,6 +210,11 @@ def failure_record(error: Exception, stage: str) -> dict:
         record["source_compatibility"] = {"reason": error.reason, "line": error.line}
     if isinstance(error, StackError) and error.services:
         record["services"] = [name for name in error.services if SERVICE_NAME.fullmatch(name)]
+    env_keys = getattr(error, "env_keys", None)
+    if isinstance(error, StackMixedError) and env_keys:
+        record["env_keys"] = {service: [n for n in names if ENV_NAME.fullmatch(n)][:ENV_KEYS_PER_SERVICE]
+                              for service, names in sorted(env_keys.items())
+                              if SERVICE_NAME.fullmatch(service)}
     return record
 
 
@@ -235,7 +227,7 @@ def remote_failure_record(raw: bytes) -> dict | None:
             value = _json(line)
         except (ArtifactError, ValueError, TypeError, RecursionError):
             continue
-        if not isinstance(value, dict) or set(value) - {"source_compatibility", "services", "docker", "docker_call", "restore_compose_failures"} != {
+        if not isinstance(value, dict) or set(value) - {"source_compatibility", "services", "docker", "docker_call", "restore_compose_failures", "env_keys"} != {
             "status", "error_code", "failure_stage", "failure_kind", "failure_location", "exit_code"
         }:
             continue
@@ -259,6 +251,14 @@ def remote_failure_record(raw: bytes) -> dict | None:
                     not isinstance(detail["operation"], str) or len(detail["operation"]) > 64 or \
                     not (detail["image"] is None or (isinstance(detail["image"], str) and len(detail["image"]) <= 160)) or \
                     not isinstance(detail["stderr"], str) or len(detail["stderr"]) > DOCKER_STDERR_LIMIT:
+                continue
+        if "env_keys" in value:
+            detail = value["env_keys"]
+            if (not isinstance(detail, dict) or len(detail) > 64 or
+                    any(not isinstance(service, str) or not SERVICE_NAME.fullmatch(service) or
+                        not isinstance(names, list) or len(names) > ENV_KEYS_PER_SERVICE or
+                        any(not isinstance(n, str) or len(n) > 128 or not ENV_NAME.fullmatch(n) for n in names)
+                        for service, names in detail.items())):
                 continue
         if "services" in value and (not isinstance(value["services"], list) or len(value["services"]) > 64 or
                                     not all(isinstance(n, str) and SERVICE_NAME.fullmatch(n) for n in value["services"])):
@@ -739,7 +739,47 @@ def _has_healthcheck(row: dict) -> bool:
     return isinstance(test, list) and bool(test) and test[0] != "NONE"
 
 
-def _stack_env(docker: Docker, container_id: str, keys=STACK_ENV_KEYS, fmt=STACK_ENV_FORMAT) -> dict:
+ENV_NAME = re.compile(r"[^\s=\x00]+")
+RESTORE_ENV_SCHEMA = "pantheon.dev-restore-env.v1"
+RESTORE_ENV_NAME = "restore-env.json"
+# The one fixed host path of the whole-env file. One file, overwritten by the next capture.
+RELEASE_ARTIFACT_ROOT = Path("/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/release-artifacts")
+# Hosted measurement 2026-12-10: 58 containers, 103626 bytes of raw Config.Env (~104 KB;
+# about 125 KB as the JSON file). The cap leaves room for growth and stays bounded.
+RESTORE_ENV_MAX_BYTES = 512 * 1024
+# Limit the age of the capture. A credential may already have expired at capture
+# time. Its consumer remains responsible for file refresh and authentication.
+RESTORE_ENV_MAX_AGE_SECONDS = 20 * 3600
+RESTORE_IDENTITY_KEYS = ("run_id", "attempt", "candidate_id")
+ENV_KEYS_PER_SERVICE = 64
+
+
+def _container_env(docker: Docker, service: str, container_id: str) -> dict[str, str]:
+    """Whole Config.Env of one container, in memory only. Errors name the service/key, never a value."""
+    entries = _json(docker.call("inspect", "--format", ENV_FORMAT, container_id).encode())
+    if entries is None:
+        entries = []
+    if not isinstance(entries, list):
+        raise StackError(f"{service}: unexpected container environment", [service])
+    env: dict[str, str] = {}
+    for entry in entries:
+        name, separator, value = entry.partition("=") if isinstance(entry, str) else ("", "", "")
+        if not separator or not ENV_NAME.fullmatch(name):
+            raise StackError(f"{service}: unexpected container environment entry", [service])
+        if name in env:
+            raise StackError(f"{service}: duplicate environment key {name}", [service])
+        env[name] = value
+    return env
+
+
+def env_digest(env: Mapping[str, str]) -> str:
+    """Order-independent hash of a whole environment (names and values), exact bytes."""
+    rows = sorted(env.items())
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _stack_env(docker: Docker, container_id: str, keys, fmt) -> dict:
+    """Only the named nonsecret keys (Source journal path); filtered inside Docker's formatter."""
     found = dict.fromkeys(keys)
     for line in docker.call("inspect", "--format", fmt, container_id).splitlines():
         if not line.strip():
@@ -752,11 +792,8 @@ def _stack_env(docker: Docker, container_id: str, keys=STACK_ENV_KEYS, fmt=STACK
     return found
 
 
-def _stack_control(docker: Docker, service: str, container_id: str) -> dict:
-    """Source posture: nonsecret env (absent stays None, empty stays "") + restart policy."""
-    keys, fmt = CONTROL_POSTURE[service]
-    policy = _json(docker.call("inspect", "--format", RESTART_FORMAT, container_id)) or "no"
-    return {"env": _stack_env(docker, container_id, keys, fmt), "restart": policy}
+def _stack_restart(docker: Docker, container_id: str) -> str:
+    return _json(docker.call("inspect", "--format", RESTART_FORMAT, container_id).encode()) or "no"
 
 
 def _protect_tag(service: str, image_id: str) -> str:
@@ -952,7 +989,8 @@ def qualify_source_writer(*, docker, retained_image, writer_image, check_lease):
             "retained": retained, "writer": writer}
 
 
-def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], None]) -> dict:
+def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], None],
+                  env_out: dict | None = None) -> dict:
     """Record the image of every running (or completed one-shot) Compose service.
 
     Nothing is archived: the host already holds each running image, and the
@@ -960,6 +998,10 @@ def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], 
     pantheon-protect/<service>:<id12> before it removes anything. The same tag
     is applied here (idempotent) so the image of every recorded service is held
     from capture time, and a missing image is reported by service name.
+
+    Each service keeps one ``env_sha256`` of its whole Config.Env. The values themselves
+    go only into ``env_out`` (service -> {name: value}) when the caller passes one, so the
+    driver can write the private host file; they are never part of the returned baseline.
     """
     _match(source_sha, SHA, "source SHA")
     check_lease()
@@ -970,7 +1012,7 @@ def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], 
     removed = _drop_never_started(docker, first, check_lease)
     for entry in removed:
         print(f"removed never-started container {entry['container_id'][:12]} of service {entry['service']}", flush=True)
-    services, missing = {}, []
+    services, missing, captured_env, captured_ids = {}, [], {}, {}
     for service, containers in sorted(first.items()):
         if len(containers) != 1:
             raise StackError(f"{service}: expected exactly one Compose container", [service])
@@ -983,12 +1025,15 @@ def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], 
         except ArtifactError:
             missing.append(service)
             continue
+        captured_ids[service] = row["container_id"]
         services[service] = {"image_id": row["image_id"], "state": "running" if row["status"] == "running" else "completed",
                              "has_healthcheck": _has_healthcheck(row),
-                             "healthy_at_capture": row["health"] == "healthy",
-                             "env": _stack_env(docker, row["container_id"])}
-        if service in CONTROL_POSTURE and row["status"] == "running":
-            services[service]["control"] = _stack_control(docker, service, row["container_id"])
+                             "healthy_at_capture": row["health"] == "healthy"}
+        env = _container_env(docker, service, row["container_id"])
+        services[service]["env_sha256"] = env_digest(env)
+        captured_env[service] = env
+        if service in RESTART_SERVICES and row["status"] == "running":
+            services[service]["restart"] = _stack_restart(docker, row["container_id"])
     if missing:
         raise StackImageMissing("recorded stack image is missing", missing)
     if API_SERVICE in first:
@@ -998,6 +1043,9 @@ def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], 
             docker=docker, image_id=services[API_SERVICE]["image_id"], check_lease=check_lease)
     if not services or len(services) > STACK_MAX_SERVICES:
         raise ArtifactError("stack baseline service count is out of bounds")
+    if env_out is not None:
+        env_out.clear()
+        env_out.update({service: captured_env[service] for service in services})
     for service, row in services.items():
         check_lease()
         try:
@@ -1009,6 +1057,7 @@ def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], 
     for service, row in services.items():
         again = second.get(service)
         if not again or len(again) != 1 or again[0]["image_id"] != row["image_id"] or \
+                again[0]["container_id"] != captured_ids[service] or \
                 (again[0]["status"] == "running") != (row["state"] == "running"):
             raise StackError(f"{service}: container changed during stack capture", [service])
     if {s for s, c in second.items() if c[0]["status"] == "running"} != {s for s, r in services.items() if r["state"] == "running"}:
@@ -1017,7 +1066,10 @@ def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], 
     return validate_stack({"schema_version": STACK_SCHEMA, "source_sha": source_sha, "services": services})
 
 
-def validate_stack(value, *, bundle: dict | None = None, source_sha: str | None = None) -> dict:
+def validate_stack(value, *, bundle: dict | None = None, source_sha: str | None = None,
+                   env_required: bool = True) -> dict:
+    """``env_required=False`` admits rows without a recorded env hash (None): only the
+    roundtrip candidate expectation, whose env is never captured, may use it."""
     _keys(value, ("schema_version", "source_sha", "services"), "stack baseline")
     if value["schema_version"] != STACK_SCHEMA:
         raise ArtifactError("stack baseline schema mismatch")
@@ -1031,11 +1083,11 @@ def validate_stack(value, *, bundle: dict | None = None, source_sha: str | None 
         raise ArtifactError("memory index baseline requires both hindsight and memory-index-postgres")
     for service, row in services.items():
         _match(service, SERVICE_NAME, "stack service name")
-        # A running source controller/API must carry its recorded posture; nothing else may.
-        controlled = service in CONTROL_POSTURE and row.get("state") == "running"
+        # A running source controller/API must carry its recorded restart policy; nothing else may.
+        controlled = service in RESTART_SERVICES and row.get("state") == "running"
         source_snapshot = service == API_SERVICE and "source_snapshot" in row
         # healthy_at_capture is additive: baselines captured before it existed omit it.
-        _keys(row, ("image_id", "state", "has_healthcheck", "env") + (("control",) if controlled else ())
+        _keys(row, ("image_id", "state", "has_healthcheck", "env_sha256") + (("restart",) if controlled else ())
               + (("source_snapshot",) if source_snapshot else ())
               + (("healthy_at_capture",) if "healthy_at_capture" in row else ()),
               "stack service")
@@ -1046,14 +1098,8 @@ def validate_stack(value, *, bundle: dict | None = None, source_sha: str | None 
                 _match(proof[key], DIGEST, "Source snapshot digest")
             if type(proof["journal_size"]) is not int or not 0 <= proof["journal_size"] <= SOURCE_JOURNAL_MAX_BYTES:
                 raise ArtifactError("invalid Source snapshot proof size")
-        if controlled:
-            control = row["control"]
-            _keys(control, ("env", "restart"), "stack control posture")
-            _keys(control["env"], CONTROL_POSTURE[service][0], "stack control environment")
-            if control["restart"] not in RESTART_POLICIES or any(
-                    item is not None and (not isinstance(item, str) or len(item) > 512 or "\0" in item)
-                    for item in control["env"].values()):
-                raise ArtifactError("invalid stack control posture")
+        if controlled and row["restart"] not in RESTART_POLICIES:
+            raise ArtifactError("invalid stack restart policy")
         _match(row["image_id"], IMAGE, "stack image ID")
         if row["state"] not in ("running", "completed") or type(row["has_healthcheck"]) is not bool:
             raise ArtifactError("invalid stack service state")
@@ -1062,10 +1108,11 @@ def validate_stack(value, *, bundle: dict | None = None, source_sha: str | None 
             raise ArtifactError("invalid stack service capture health")
         if row["state"] == "completed" and row["has_healthcheck"]:
             raise ArtifactError("a completed one-shot service cannot have a healthcheck")
-        _keys(row["env"], STACK_ENV_KEYS, "stack service environment")
-        if any(item is not None and (not isinstance(item, str) or len(item) > 512 or "\0" in item)
-               for item in row["env"].values()):
-            raise ArtifactError("invalid stack service environment")
+        if row["env_sha256"] is None:
+            if env_required:
+                raise ArtifactError("stack service lacks its environment hash")
+        else:
+            _match(row["env_sha256"], DIGEST, "stack service environment hash")
     if bundle is not None:
         for service in SERVICES:
             if service not in services or services[service]["image_id"] != bundle["services"][service]["image_id"] \
@@ -1148,16 +1195,19 @@ def _residual_reason(docker: Docker, row: dict, reason: str) -> str:
     return reason.replace("-", "_")
 
 
-def _mixed(problems: dict[str, str]) -> StackMixedError:
-    return StackMixedError("stack is mixed: " + ", ".join(sorted(problems)), problems)
+def _mixed(problems: dict[str, str], env_keys: Mapping[str, list] | None = None) -> StackMixedError:
+    detail = "".join(f"; {service} environment keys: {', '.join(sorted(names))}"
+                     for service, names in sorted((env_keys or {}).items()) if names)
+    return StackMixedError("stack is mixed: " + ", ".join(sorted(problems)) + detail, problems, env_keys)
 
 
 def readback_stack(stack: dict, *, docker: Docker, check_lease: Callable[[], None],
-                   recreated=(), sleep: Callable[[float], None] = time.sleep,
+                   sleep: Callable[[float], None] = time.sleep,
                    monotonic: Callable[[], float] = time.monotonic,
                    budget_seconds: int = STACK_READBACK_SECONDS,
                    compose_refs: dict[str, str] | None = None,
-                   tolerate_residual: bool = False) -> dict:
+                   tolerate_residual: bool = False,
+                   restore_env: Mapping[str, Mapping[str, str]] | None = None) -> dict:
     """Prove each recorded service runs its recorded image, healthy within budget.
 
     A wrong image, missing container or surviving candidate-only service fails at
@@ -1165,6 +1215,10 @@ def readback_stack(stack: dict, *, docker: Docker, check_lease: Callable[[], Non
     With ``tolerate_residual`` a service that is on its recorded image but still not
     running/healthy at the deadline is reported by name (``residual_unhealthy``)
     instead of failing: the restore cannot change why it is unhealthy.
+
+    Every service with a recorded env hash must show a whole Config.Env with exactly that
+    hash. A mismatch names the service and, when ``restore_env`` (the baseline values) is
+    given, only the differing key names; never a value.
     """
     deadline = monotonic() + budget_seconds
     residual: dict[str, str] = {}
@@ -1193,18 +1247,24 @@ def readback_stack(stack: dict, *, docker: Docker, check_lease: Callable[[], Non
                 stale[service] = "compose-image-mismatch"
         if stale:
             raise _mixed(stale)
-    drift = {}
-    for service in sorted(set(recreated) & set(stack["services"])):
-        check_lease()
-        if _stack_env(docker, current[service][0]["container_id"]) != stack["services"][service]["env"]:
-            drift[service] = "environment-mismatch"
+    drift, env_keys = {}, {}
     for service, expected in sorted(stack["services"].items()):
-        if "control" in expected:
+        container_id = current[service][0]["container_id"]
+        if expected["env_sha256"] is not None:
             check_lease()
-            if _stack_control(docker, service, current[service][0]["container_id"]) != expected["control"]:
-                drift[service] = "source-control-posture-mismatch"
+            observed = _container_env(docker, service, container_id)
+            if env_digest(observed) != expected["env_sha256"]:
+                drift[service] = "environment-mismatch"
+                recorded = (restore_env or {}).get(service)
+                if recorded is not None:
+                    env_keys[service] = [name for name in {*observed, *recorded}
+                                         if observed.get(name) != recorded.get(name)]
+        if "restart" in expected:
+            check_lease()
+            if _stack_restart(docker, container_id) != expected["restart"]:
+                drift.setdefault(service, "source-control-posture-mismatch")
     if drift:
-        raise _mixed(drift)
+        raise _mixed(drift, env_keys)
     check_lease()
     # Health is reported, not required, for services that were not healthy at capture.
     unhealthy = {service: current[service][0]["health"] or "none"
@@ -1220,12 +1280,235 @@ def readback_stack(stack: dict, *, docker: Docker, check_lease: Callable[[], Non
             **({"residual_unhealthy": residual} if residual else {})}
 
 
+def check_restore_env(stack: dict, restore_env) -> None:
+    """The captured whole env must be exactly the one the baseline hashed, for every service.
+
+    Runs before the first mutation. Names services only; no value is ever compared aloud.
+    """
+    if not isinstance(restore_env, Mapping):
+        raise ArtifactError("whole-stack restore requires the captured environment file")
+    bad = []
+    for service, row in sorted(stack["services"].items()):
+        env = restore_env.get(service)
+        if (not isinstance(env, Mapping) or row["env_sha256"] is None or
+                any(not isinstance(k, str) or not ENV_NAME.fullmatch(k) or not isinstance(v, str) or "\0" in v
+                    for k, v in env.items()) or env_digest(env) != row["env_sha256"]):
+            bad.append(service)
+    if bad:
+        raise StackError("captured environment does not match the baseline hash: " + ", ".join(bad), bad)
+
+
+def write_override(path: Path, services: dict) -> None:
+    """Private (0600) Compose override. JSON is valid YAML; the sentinel becomes "!reset null"."""
+    try:
+        text = json.dumps({"services": services}, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":"), allow_nan=False)
+        data = text.encode("utf-8")
+    except (ValueError, UnicodeError) as exc:
+        raise ArtifactError("restore override is not representable") from exc
+    sentinel = json.dumps(RESET).encode()
+    expected = sum(1 for row in services.values() for value in row.get("environment", {}).values() if value == RESET)
+    if data.count(sentinel) != expected:
+        raise ArtifactError("restore override reset markers are ambiguous")
+    data = data.replace(sentinel, b"!reset null") + b"\n"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(data)
+
+
+def _env_extras(model: dict, services: dict, names) -> dict[str, list[str]]:
+    """Keys Compose still renders for a service although the baseline container lacked them."""
+    declared = model.get("services", {}) if isinstance(model, dict) else {}
+    extra = {}
+    for service in names:
+        environment = services.get(service, {}).get("environment")
+        if environment is None:
+            continue
+        rendered = declared.get(service, {}).get("environment", {}) if isinstance(declared, dict) else {}
+        if isinstance(rendered, list):
+            rendered = {item.partition("=")[0]: None for item in rendered if isinstance(item, str)}
+        if not isinstance(rendered, dict):
+            raise ArtifactError("Compose rendered an invalid service environment")
+        keep = {name for name, value in environment.items() if value != RESET}
+        keys = sorted(name for name in rendered if name not in keep)
+        if keys:
+            extra[service] = keys
+    return extra
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _restore_lock(root: Path):
+    """Serialize publication and cleanup on the stable parent, never the replaced inode."""
+    fd = os.open(_directory(root, private=True), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_restore_env(root: Path, env: Mapping[str, Mapping[str, str]], *, identity: Mapping[str, str],
+                      now: float | None = None) -> int:
+    """The ONE host file with every captured container's whole env: fixed path, mode 0600.
+
+    Never uploaded, printed or logged. Written to a private temporary file and renamed over
+    the fixed path, so a previous run's file (dead runner) is replaced whole, never merged.
+    Returns the byte size only.
+    """
+    for key in RESTORE_IDENTITY_KEYS:
+        if not isinstance(identity.get(key), str) or not identity[key] or len(identity[key]) > 80:
+            raise ArtifactError("invalid restore environment identity")
+    document = {"schema_version": RESTORE_ENV_SCHEMA,
+                "identity": {key: identity[key] for key in RESTORE_IDENTITY_KEYS},
+                "captured_at_epoch": int(time.time() if now is None else now),
+                "services": {service: dict(sorted(values.items())) for service, values in sorted(env.items())}}
+    try:
+        raw = (json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                          allow_nan=False) + "\n").encode("utf-8")
+    except (ValueError, UnicodeError) as exc:
+        raise ArtifactError("restore environment is not representable") from exc
+    if len(raw) > RESTORE_ENV_MAX_BYTES:
+        raise ArtifactError("restore environment file exceeds its size cap")
+    with _restore_lock(root):
+        descriptor, temporary = tempfile.mkstemp(prefix=".restoreenv-tmp-", dir=root)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, root / RESTORE_ENV_NAME)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+        _fsync_directory(root)
+    return len(raw)
+
+
+def _read_restore_env(path: Path, *, private: bool) -> dict:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ArtifactError("restore environment file is unavailable") from exc
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                (private and info.st_mode & 0o077) or info.st_size > RESTORE_ENV_MAX_BYTES):
+            raise ArtifactError("restore environment file is not a private regular file")
+        raw = stream.read(RESTORE_ENV_MAX_BYTES + 1)
+    if len(raw) > RESTORE_ENV_MAX_BYTES:
+        raise ArtifactError("restore environment file exceeds its size cap")
+    document = _json(raw)
+    _keys(document, ("schema_version", "identity", "captured_at_epoch", "services"), "restore environment file")
+    if document["schema_version"] != RESTORE_ENV_SCHEMA:
+        raise ArtifactError("restore environment file schema mismatch")
+    _keys(document["identity"], RESTORE_IDENTITY_KEYS, "restore environment identity")
+    if any(not isinstance(value, str) for value in document["identity"].values()):
+        raise ArtifactError("invalid restore environment identity")
+    if type(document["captured_at_epoch"]) is not int or not isinstance(document["services"], dict):
+        raise ArtifactError("invalid restore environment file")
+    return document
+
+
+def load_restore_env(root: Path, *, now: float | None = None) -> dict[str, dict[str, str]]:
+    """Check file safety, schema and capture age. Preserve even stale values for hash readback."""
+    root = _directory(root, private=True)
+    document = _read_restore_env(root / RESTORE_ENV_NAME, private=True)
+    age = (time.time() if now is None else now) - document["captured_at_epoch"]
+    if not -300 <= age <= RESTORE_ENV_MAX_AGE_SECONDS:
+        raise ArtifactError("restore environment file is outside its allowed age")
+    services = document["services"]
+    if not 0 < len(services) <= STACK_MAX_SERVICES:
+        raise ArtifactError("invalid restore environment services")
+    for service, values in services.items():
+        _match(service, SERVICE_NAME, "restore environment service")
+        if not isinstance(values, dict) or any(
+                not ENV_NAME.fullmatch(name) or not isinstance(value, str) or "\0" in value
+                for name, value in values.items()):
+            raise ArtifactError(f"{service}: invalid restore environment entries")
+    return services
+
+
+def sweep_restore_stage(root: Path) -> int:
+    """Remove override stages and temporary env files a dead runner left (never the env file)."""
+    with _restore_lock(root):
+        return _sweep_restore_stage_locked(root)
+
+
+def _sweep_restore_stage_locked(root: Path) -> int:
+    removed = 0
+    # The driver passes ROOT/images to restore_images. Partial capture files
+    # live beside restore-env.json in ROOT. Also cover direct archive callers.
+    for directory in (root, root / "images"):
+        if not directory.exists():
+            continue
+        for entry in _directory(directory, private=True).iterdir():
+            if entry.name.startswith(".restore-"):
+                info = entry.lstat()
+                if info.st_uid == os.geteuid() and stat.S_ISDIR(info.st_mode):
+                    shutil.rmtree(entry)
+                    removed += 1
+            elif directory == root and entry.name.startswith(".restoreenv-tmp-"):
+                info = entry.lstat()
+                if info.st_uid == os.geteuid() and stat.S_ISREG(info.st_mode):
+                    entry.unlink()
+                    removed += 1
+    return removed
+
+
+def remove_restore_env(root: Path, identity: Mapping[str, str]) -> str:
+    """Delete the env file only if it belongs to this run: "removed", "absent" or "foreign".
+
+    A file captured by another run (identity differs, or unreadable) is never touched, so
+    one run's cleanup cannot take away another run's compensation access.
+    """
+    root = Path(root)
+    path = root / RESTORE_ENV_NAME
+    if not root.exists():
+        return "absent"
+    with _restore_lock(root):
+        if not path.is_symlink() and not path.exists():
+            return "absent"
+        try:
+            document = _read_restore_env(path, private=False)
+        except ArtifactError:
+            return "foreign"
+        if document["identity"] != {key: identity.get(key) for key in RESTORE_IDENTITY_KEYS}:
+            return "foreign"
+        _sweep_restore_stage_locked(root)
+        path.unlink(missing_ok=True)
+        _fsync_directory(root)
+        return "removed"
+
+
+def main(argv=None) -> int:
+    """``remove-restore-env RUN_ID ATTEMPT CANDIDATE_ID``: end-of-switch host cleanup (no Docker)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    patterns = (re.compile(r"[0-9]{1,20}"), re.compile(r"[0-9]{1,10}"), DIGEST)
+    if (len(args) != 4 or args[0] != "remove-restore-env" or
+            any(not pattern.fullmatch(value) for pattern, value in zip(patterns, args[1:]))):
+        print("usage: remove-restore-env RUN_ID ATTEMPT CANDIDATE_ID", file=sys.stderr)
+        return 2
+    print(remove_restore_env(RELEASE_ARTIFACT_ROOT, dict(zip(RESTORE_IDENTITY_KEYS, args[1:]))))
+    return 0
+
+
 def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str,
                    archive_root: Path, compose_files: tuple[tuple[Path, str], ...],
                    docker: Docker, check_lease: Callable[[], None], environment: str,
                    stack: dict | None = None, sleep: Callable[[float], None] = time.sleep,
                    monotonic: Callable[[], float] = time.monotonic,
-                   readback_seconds: int = STACK_READBACK_SECONDS) -> dict:
+                   readback_seconds: int = STACK_READBACK_SECONDS,
+                   restore_env: Mapping[str, Mapping[str, str]] | None = None) -> dict:
     """Restore the sealed three images; with ``stack`` also every other service.
 
     Caller owns authenticated admission/config/guard. No FE switch, issuer
@@ -1234,7 +1517,11 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
     compensation success. With ``stack`` it returns a whole-stack proof or raises.
     The three sealed services are always recreated (their configuration is
     restored from the seal); any other recorded service already on its recorded
-    image is left alone.
+    image AND its recorded whole-env hash is left alone.
+
+    With ``stack`` the caller must pass ``restore_env`` (the captured whole Config.Env per
+    service, loaded from the private host file); every recreated service gets it as an
+    exact Compose environment override and every key Compose would add beyond it is reset.
     """
     if environment != "dev" or not compose_files:
         raise ArtifactError("artifact restore requires dev and trusted Compose files")
@@ -1248,6 +1535,7 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
     rest, held_ids = [], set(bundle["archives"])
     if stack is not None:
         validate_stack(stack, bundle=bundle, source_sha=expected_source_sha)
+        check_restore_env(stack, restore_env)
         rest = sorted(service for service in stack["services"] if service not in SERVICES)
         # Prove every held image BEFORE the first mutation, naming each gap.
         missing = []
@@ -1283,16 +1571,13 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
                               writer_image=writers[0]["image_id"], check_lease=check_lease)
 
     def pinned(service: str) -> dict:
-        # A recreated container must keep the tenant and GIT_SHA it ran with at
-        # baseline; Compose defaults reset PANTHEON_TENANT_ID (source-ingest).
-        env = {key: value for key, value in stack["services"][service]["env"].items() if value is not None}
+        # A recreated container must keep every value it ran with at baseline (tenant,
+        # GIT_SHA, principal ids, switches, tokens): Compose defaults reset them otherwise.
+        # The values are carried exactly; "$" is doubled because Compose interpolates the file.
         row = stack["services"][service]
-        out = {"environment": env} if env else {}
-        if "control" in row:
-            # Absent -> "!reset" removes the key from the merged service (a plain null would
-            # let Compose resolve it from the caller's environment); empty stays empty.
-            out["environment"] = {**env, **{k: (RESET if v is None else v) for k, v in row["control"]["env"].items()}}
-            out["restart"] = row["control"]["restart"]
+        out = {"environment": {name: value.replace("$", "$$") for name, value in restore_env[service].items()}}
+        if "restart" in row:
+            out["restart"] = row["restart"]
         return out
 
     wait_failed: list[str] = []
@@ -1301,42 +1586,53 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
 
     def compose_up(stage: str, services: dict[str, dict], tail: tuple[str, ...], names: list[str]) -> None:
         override = Path(stage) / "images.json"
-        # JSON is valid YAML; the sentinel becomes Compose's "!reset null" tag.
-        text = manifest_bytes({"services": services}).decode().replace(json.dumps(RESET), "!reset null")
-        override.write_bytes(text.encode())
         command = ["compose", "-p", "pantheon"]
         for path, digest in compose_files:
             if _file_digest(path)[0] != digest:
                 raise ArtifactError("Compose configuration changed before restore")
             command.extend(("-f", str(path)))
         command.extend(("-f", str(override)))
-        check_lease()
-        # Every service is profiled and the driver empties COMPOSE_PROFILES, so
-        # a render without --profile has no services and hides every health budget.
-        model = _json(docker.call(*command[:3], "--profile", "*", *command[3:],
-                                  "config", "--format", "json").encode())
-        seconds = restore_up_deadline(model, names)
-        command.extend(("up", "-d", "--no-build", "--pull", "never", *tail, *names))
-        check_lease()
+
         try:
-            docker.call(*command, timeout_seconds=seconds)
-        except ArtifactError as error:
-            # "--wait" exits 1 when a recreated container is not healthy inside
-            # its budget (OOM/restart churn). That does not undo the recreate:
-            # keep restoring the rest. Identity and container presence are
-            # proven by the readback below, which still fails hard on a wrong
-            # image or missing container; health is polled and, if it stays
-            # bad, reported as a named residual.
-            if not isinstance(error, DockerOperationError) and not isinstance(
-                    error.__cause__, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
-                # Guard cancellation, admission, and other non-CLI errors are hard.
-                raise
-            compose_failures.append(error)
-            if "--wait" in tail and isinstance(error.__cause__, subprocess.CalledProcessError):
-                wait_failed.extend(names)
-            else:
-                fatal_compose_failures.append(error)
-        override.unlink()
+            write_override(override, services)
+            check_lease()
+            # Every service is profiled and the driver empties COMPOSE_PROFILES, so
+            # a render without --profile has no services and hides every health budget.
+            model = _json(docker.call(*command[:3], "--profile", "*", *command[3:],
+                                      "config", "--format", "json").encode())
+            if stack is not None:
+                # Keys Compose sets that the baseline container did not have are reset
+                # ("!reset null" removes the key; a plain null would be refilled from the caller).
+                # The readback below still proves it: any key left over names itself and fails.
+                extra = _env_extras(model, services, names)
+                for service, keys in extra.items():
+                    services[service]["environment"].update(dict.fromkeys(keys, RESET))
+                if extra:
+                    write_override(override, services)
+            seconds = restore_up_deadline(model, names)
+            command.extend(("up", "-d", "--no-build", "--pull", "never", *tail, *names))
+            check_lease()
+            try:
+                docker.call(*command, timeout_seconds=seconds)
+            except ArtifactError as error:
+                # "--wait" exits 1 when a recreated container is not healthy inside
+                # its budget (OOM/restart churn). That does not undo the recreate:
+                # keep restoring the rest. Identity and container presence are
+                # proven by the readback below, which still fails hard on a wrong
+                # image or missing container; health is polled and, if it stays
+                # bad, reported as a named residual.
+                if not isinstance(error, DockerOperationError) and not isinstance(
+                        error.__cause__, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                    # Guard cancellation, admission, and other non-CLI errors are hard.
+                    raise
+                compose_failures.append(error)
+                if "--wait" in tail and isinstance(error.__cause__, subprocess.CalledProcessError):
+                    wait_failed.extend(names)
+                else:
+                    fatal_compose_failures.append(error)
+        finally:
+            # The override carries every environment value: never left behind, on any path.
+            override.unlink(missing_ok=True)
 
     recreated, started = [], []
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=archive_root) as stage:
@@ -1367,8 +1663,9 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
                 expected = stack["services"][service]
                 containers = current.get(service, [])
                 if len(containers) == 1 and containers[0]["image_id"] == expected["image_id"] and \
-                        ("control" not in expected or
-                         _stack_control(docker, service, containers[0]["container_id"]) == expected["control"]):
+                        env_digest(_container_env(docker, service, containers[0]["container_id"])) == expected["env_sha256"] and \
+                        ("restart" not in expected or
+                         _stack_restart(docker, containers[0]["container_id"]) == expected["restart"]):
                     if expected["state"] == "running" and containers[0]["status"] != "running":
                         check_lease()
                         docker.call("start", containers[0]["container_id"])
@@ -1405,9 +1702,9 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
     if stack is not None:
         try:
             proof = readback_stack(stack, docker=docker, check_lease=check_lease,
-                                         recreated=recreated, sleep=sleep, monotonic=monotonic,
-                                         budget_seconds=readback_seconds, compose_refs=refs,
-                                         tolerate_residual=True)
+                                   sleep=sleep, monotonic=monotonic,
+                                   budget_seconds=readback_seconds, compose_refs=refs,
+                                   tolerate_residual=True, restore_env=restore_env)
         except ArtifactError as error:
             if compose_failures:
                 error.compose_failures = compose_failures
@@ -1527,3 +1824,7 @@ def verify_frontend(expected: dict, *, release_store: Path, live_link: Path) -> 
                                frontend_sha=expected["frontend_sha"], backend_sha=expected["backend_sha"])
     if current != expected:
         raise ArtifactError("FE exact artifact/target mismatch")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

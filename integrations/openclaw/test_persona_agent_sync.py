@@ -221,29 +221,81 @@ def test_sync_materializes_memory_after_agent_create():
     assert materialized == [(sync.PERSONA_WORKSPACE_ROOT + "/persona-crypto", "persona-crypto", "persona-crypto")]
 
 
-def test_sync_blocks_existing_agent_model_drift_without_set_model_support():
-    calls: List[List[str]] = []
-    souls: Dict[str, str] = {}
+def _gateway(agents: List[Dict[str, Any]], default: Any):
+    """Fake Gateway holding agents.list and the default chain; counts agents.list writes."""
+    state: Dict[str, Any] = {"agents": agents, "writes": 0}
 
     def runner(args: List[str]):
-        calls.append(args)
-        if args[:3] == ["openclaw", "agents", "list"]:
-            return _cp(json.dumps({"agents": [{"id": "persona-crypto", "model": "fx-b/model-3"}]}))
-        return _cp("{}")
+        if args[:3] == ["openclaw", "agents", "list"] or args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return _cp(json.dumps(default))
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            state["agents"], state["writes"] = json.loads(args[4]), state["writes"] + 1
+        return _cp("null")
 
-    report = sync.sync_persona_agents([PERSONA_CRYPTO], runner=runner, soul_writer=lambda ws, s: souls.setdefault(ws, s))
+    return state, runner
 
-    assert report.failed and report.failed[0]["persona_id"] == "persona-crypto"
-    assert report.failed[0]["error"] == "model_drift_update_unavailable"
-    assert report.failed[0]["desired_model"] == "fx-a/model-1"
-    # Only read-only calls: the agents list plus the gateway chain/registry reads.
-    assert calls == [
-        ["openclaw", "agents", "list", "--json"],
-        ["openclaw", "config", "get", "agents.defaults.model", "--json"],
-        ["openclaw", "config", "get", "agents.defaults.models", "--json"],
-    ]
-    assert not any(c[:3] == ["openclaw", "agents", "set-identity"] for c in calls)
-    assert souls == {}
+
+def test_pool_default_agent_follows_a_changed_gateway_primary_once():
+    default = {"primary": "fx-a/model-1", "fallbacks": ["fx-b/model-2"]}
+    state, runner = _gateway([{"id": "persona-crypto", "model": {"primary": "fx-b/model-3", "fallbacks": []}}], default)
+    for _ in range(2):
+        report = sync.sync_persona_agents([PERSONA_CRYPTO], runner=runner, soul_writer=lambda ws, s: None)
+        assert report.failed == [] and report.updated == ["persona-crypto"]
+    assert state["agents"][0]["model"] == default
+    assert state["writes"] == 1
+
+
+def test_pool_default_agent_keeps_its_primary_when_the_gateway_chain_is_unreadable():
+    state, runner = _gateway([{"id": "persona-crypto", "model": "fx-b/model-3"}], None)
+    report = sync.sync_persona_agents([PERSONA_CRYPTO], runner=runner, soul_writer=lambda ws, s: None)
+    assert [row["error"] for row in report.failed] == ["model_drift_update_unavailable"]
+    assert state["writes"] == 0
+
+
+def test_sync_confines_tool_search_to_agents_that_allow_it_and_keeps_sidecar_digests(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    v2 = sync.persona_agent_runtime_policy()["tools"]
+    v3 = {k: v for k, v in sync.PERSONA_NATIVE_AGENT_TOOL_PROFILE.items() if k != "toolSearch"}
+    deny_all = {"allow": [], "deny": ["*"]}
+    digest = sync.openclaw_tools_digest(v2)
+    sync._write_governance_metadata({"version": 1, "agents": {
+        "persona-bound": {"profile_revision": "r1", "openclaw_tools_digest": digest, "tool_search": None},
+        "persona-drifted": {"profile_revision": "r1", "openclaw_tools_digest": "0" * 64, "tool_search": None},
+    }})
+    state, runner = _gateway([
+        {"id": "main"}, {"id": "consult-x", "tools": deny_all}, {"id": "persona-v3", "tools": v3},
+        {"id": "persona-bound", "tools": v2}, {"id": "persona-drifted", "tools": v2},
+        {"id": "persona-crypto", "model": "fx-a/model-1"},
+    ], {"primary": "fx-a/model-1", "fallbacks": []})
+    for _ in range(2):  # a servant-style sync without a runtime policy confines its own agent too
+        assert sync.sync_persona_agents([PERSONA_CRYPTO], runner=runner, soul_writer=lambda ws, s: None).failed == []
+    assert state["writes"] == 1
+    agents = {row["id"]: row for row in state["agents"]}
+    controls = list(sync.TOOL_SEARCH_CONTROL_TOOLS)
+    assert agents["main"]["tools"] == agents["persona-crypto"]["tools"] == {"deny": controls}
+    assert agents["consult-x"]["tools"] == deny_all and agents["persona-v3"]["tools"] == v3
+    assert agents["persona-bound"]["tools"] == {**v2, "deny": [*v2["deny"], *controls]}
+    # Readers still see the governed profile, so its revision is unchanged; drift is not papered over.
+    readback = sync.readback_agent_tool_profile(runner, "persona-bound")
+    assert readback["tools"] == v2 and readback["computed_revision"] == sync.persona_tool_profile_revision(v2)
+    with _pytest_chain.raises(RuntimeError, match="governance_metadata_digest_mismatch"):
+        sync.readback_agent_tool_profile(runner, "persona-drifted")
+
+
+def test_v3_rollback_switch_also_turns_tool_search_off_for_the_agent(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    pid = sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS[0]
+    state, runner = _gateway([{"id": pid, "model": "fx-a/model-1"}], {"primary": "fx-a/model-1", "fallbacks": []})
+    for flag, denied in (("true", False), ("false", True)):
+        monkeypatch.setenv(sync.ENV_PERSONA_NATIVE_V3_ENABLED, flag)
+        report = sync.sync_persona_agents(
+            [{**PERSONA_CRYPTO, "id": pid}], runner=runner, soul_writer=lambda ws, s: None,
+            runtime_policy=sync.persona_agent_runtime_policy(),
+        )
+        assert report.failed == []
+        assert ("tool_search" in state["agents"][0]["tools"]["deny"]) is denied
 
 
 def test_sync_records_existing_agent_set_identity_failure():
@@ -517,11 +569,10 @@ def test_sync_fails_closed_when_config_get_or_set_fails_on_existing_or_new_agent
     assert not any(c[:4] == ["openclaw", "config", "set", "agents.list"] for c in calls)
 
 
-def test_sync_refuses_primary_model_drift_without_config_rewrite_or_set_identity():
-    """Negative counterexample regression: when an existing agent's primary model
-    differs from desired `spec.model` (e.g. `fx-b/model-3` vs `fx-a/model-1`),
-    `sync_persona_agents` must preserve the accepted `model_drift_update_unavailable`
-    refusal without rewriting `agents.list`, calling `set-identity`, or writing SOUL.md.
+def test_sync_refuses_pinned_primary_model_drift_without_config_rewrite_or_set_identity():
+    """A primary that comes from a persona route policy is not rewritten on an existing
+    agent: `model_drift_update_unavailable`, with no `agents.list` write, `set-identity`
+    call or SOUL.md write. Only pool-default personas follow the Gateway default.
     """
     persona = {
         "id": "isolated-source-invariant",
@@ -555,6 +606,7 @@ def test_sync_refuses_primary_model_drift_without_config_rewrite_or_set_identity
         [persona],
         runner=runner,
         soul_writer=lambda ws, s: souls_written.__setitem__(ws, s),
+        route_policy_resolver=lambda _persona: {"mode": "hard_pin", "model": "fx-a/model-1"},
     )
     assert report.to_dict() == {
         "created": [],
@@ -697,7 +749,7 @@ def test_runtime_policy_is_written_to_agents_list_on_create_and_update():
             [PERSONA_CRYPTO], runner=runner, soul_writer=lambda ws, s: None, runtime_policy=policy,
         )
         assert getattr(report, expected) == ["persona-crypto"]
-        assert state["agents"][0]["tools"] == policy["tools"]
+        assert state["agents"][0]["tools"] == sync.deny_tool_search_controls(policy["tools"])
 
 
 def test_deploy_script_delegates_to_library_and_backfills_selected_personas(monkeypatch, capsys, tmp_path):

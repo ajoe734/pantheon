@@ -13,6 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from acceptance.trading_pulse_facts import ledger_pnl_facts, capital_return, pnl_groups, pnl_scope
+
 PATH = Path(__file__).parent / "probes/trading-pulse-operator"
 SPEC = importlib.util.spec_from_loader("trading_pulse_probe", SourceFileLoader("trading_pulse_probe", str(PATH)))
 probe = importlib.util.module_from_spec(SPEC)
@@ -20,6 +22,172 @@ SPEC.loader.exec_module(probe)
 
 AT = "2026-11-22T12:00:00Z"
 START = "2026-11-01T00:00:00Z"
+
+
+def lineage_ledger_fixture():
+    """Narrow raw-owner shape from 07:36 amounts + 08:02 v2 identity receipt.
+
+    The field-selected receipts omit raw currency maps. Supply an explicit
+    synthetic ledger currency fact here; independent triad currency was TWD.
+    Unknown/mixed currency is tested separately, never inferred from Pulse.
+    """
+    predecessor = "id_87c85ad9b5ea0920"
+    lineage = ["id_a3df8cf03609e037", "id_364087cabf6712c2", predecessor, "binding_3"]
+    times = ["00:00:00", "00:00:00", "01:39:41", "03:44:31", "03:48:22", "06:58:11",
+             "08:16:40", "08:19:54", "12:29:30", "13:45:13", "14:24:36", "15:02:38",
+             "15:02:53", "17:22:56", "19:56:56", "23:31:53", "23:35:28", "23:36:20"]
+    observations = []
+    for i, time in enumerate(times):
+        obs = {"runtime_id": "runtime_3", "binding_id": predecessor, "as_of": f"2026-12-03T{time}Z",
+               "status": "unknown", "reason": "invalid_ledger" if i < 9 else "marks_unavailable"}
+        if i in (0, 1, 17):
+            pnl = 16455.28419624998 if i == 17 else 16957.409708749983
+            obs.update(status="known", reason=None, initial_cash=100000.0, equity=100000.0 + pnl,
+                       pnl=pnl, currency=None, fill_count=8 if i == 17 else 7,
+                       period_start_at="2026-11-10T07:01:46Z", valuation_method="fill_cash_ledger_mark_to_market")
+        observations.append(obs)
+    return {"runtime_id": "runtime_3", "binding_id": "binding_3", "tenant_id": "tenant_1",
+            "paper_account_lineage_binding_ids": lineage, "initial_cash": 100000.0,
+            "collected_at": "2026-12-12T08:02:31Z", "window": "latest", "ledger_fill_count": 8,
+            "_currency_by_symbol": {"0050.TWSE": "TWD"}, "quarter_equity_observations": observations,
+            "ledger_book": {"binding_id": "binding_3", "account_facts": {
+                "binding_lineage": lineage, "cash": 116455.28419624998, "positions": [],
+                "realized_pnl": 16614.850000000002, "total_costs": 159.56580375}}}
+
+
+def test_missing_scalar_is_recovered_from_authorized_latest_raw_valuation():
+    raw = lineage_ledger_fixture()
+    original = copy.deepcopy(raw)
+    facts = ledger_pnl_facts(raw, "binding_3")
+    account = raw["ledger_book"]["account_facts"]
+    expected = account["realized_pnl"] - account["total_costs"]
+    assert facts["pnl"] == round(expected, 6)  # existing recovered-cash wire precision
+    assert facts["pnl"] == pytest.approx(expected, abs=1e-6)
+    assert facts["pnl"] == pytest.approx(account["cash"] - raw["initial_cash"], abs=1e-6)
+    assert capital_return(facts, "paper", "binding_3") == pytest.approx(expected / 100000.0)
+    assert pnl_scope(facts, "paper", "binding_3") == (
+        "paper", "TWD", "2026-11-10T07:01:46Z", "2026-12-03T23:36:20Z", "fill_cash_ledger_mark_to_market")
+    assert raw == original and "pnl" not in raw
+    # Observation order and the fresh December 12 heartbeat do not change the
+    # December 3 economic end. An explicit fresh heartbeat is also legitimate.
+    raw["quarter_equity_observations"].reverse()
+    raw["staleness"] = {"is_stale": False, "age_seconds": 4, "threshold_seconds": 300}
+    assert ledger_pnl_facts(raw, "binding_3")["pnl_at"] == facts["pnl_at"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "no_lineage", "book_lineage_only", "foreign_binding", "wrong_runtime", "missing_runtime", "wrong_binding",
+    "unknown_latest", "invalid_latest", "later_invalid", "later_marks", "undated", "bad_start", "future_sample",
+    "no_currency", "mixed_currency", "wrong_currency", "bad_capital", "conflicting_capital", "bad_equity",
+    "bad_pnl", "bad_method", "conflicting_start", "conflicting_end", "conflicting_method", "newer_fills",
+    "simultaneous_conflict", "stale", "age_stale", "failure", "book_binding", "book_tenant",
+    "book_runtime", "book_cash", "book_costs", "book_unavailable", "foreign_tenant",
+])
+def test_unverified_observation_fallback_never_manufactures_pnl_or_scope(mutation):
+    raw = lineage_ledger_fixture()
+    obs = raw["quarter_equity_observations"][-1]
+    if mutation in {"no_lineage", "book_lineage_only"}:
+        raw.pop("paper_account_lineage_binding_ids")
+        if mutation == "no_lineage":
+            raw.pop("ledger_book")
+    elif mutation == "foreign_binding":
+        obs["binding_id"] = "foreign"
+    elif mutation == "wrong_runtime":
+        obs["runtime_id"] = "foreign"
+    elif mutation == "foreign_tenant":
+        obs["tenant_id"] = "foreign"
+    elif mutation == "missing_runtime":
+        raw.pop("runtime_id")
+    elif mutation == "wrong_binding":
+        raw["binding_id"] = "foreign"
+    elif mutation == "unknown_latest":
+        obs.update(status="unknown", reason="marks_unavailable")
+    elif mutation == "invalid_latest":
+        obs.update(reason="invalid_ledger")
+    elif mutation in {"later_invalid", "later_marks"}:
+        raw["quarter_equity_observations"].append({**obs, "as_of": "2026-12-04T00:00:00Z",
+            "status": "unknown", "reason": "invalid_ledger" if mutation == "later_invalid" else "marks_unavailable"})
+    elif mutation == "undated":
+        obs["as_of"] = "unknown"
+    elif mutation == "bad_start":
+        obs["period_start_at"] = "2026-12-04T00:00:00Z"
+    elif mutation == "future_sample":
+        obs["as_of"] = "2026-12-13T00:00:00Z"
+    elif mutation == "no_currency":
+        raw.pop("_currency_by_symbol")
+    elif mutation == "mixed_currency":
+        raw["_currency_by_symbol"]["AAPL"] = "USD"
+    elif mutation == "wrong_currency":
+        obs["currency"] = "USD"
+    elif mutation == "bad_capital":
+        obs["initial_cash"] = 0
+    elif mutation == "conflicting_capital":
+        raw["initial_cash"] = 200000
+    elif mutation == "bad_equity":
+        obs["equity"] = 1
+    elif mutation == "bad_pnl":
+        obs["pnl"] = float("nan")
+    elif mutation == "bad_method":
+        obs["valuation_method"] = "net_ledger_pnl"
+    elif mutation == "conflicting_start":
+        raw["pnl_period_start_at"] = "2026-11-11T00:00:00Z"
+    elif mutation == "conflicting_end":
+        raw["pnl_at"] = "2026-12-01T00:00:00Z"
+    elif mutation == "conflicting_method":
+        raw["pnl_definition"] = "net_ledger_pnl"
+    elif mutation == "newer_fills":
+        raw["ledger_fill_count"] = 9
+    elif mutation == "simultaneous_conflict":
+        raw["quarter_equity_observations"].append({**obs, "pnl": 0, "equity": 100000})
+    elif mutation == "stale":
+        raw["staleness"] = {"is_stale": True}
+    elif mutation == "age_stale":
+        raw["staleness"] = {"age_seconds": 301, "threshold_seconds": 300}
+    elif mutation == "failure":
+        raw["_valuation_failure"] = {"code": "invalid_ledger", "at": "2026-12-04T00:00:00Z"}
+    elif mutation == "book_binding":
+        raw["ledger_book"]["binding_id"] = "foreign"
+    elif mutation in {"book_tenant", "book_runtime"}:
+        raw["ledger_book"]["paper_account"] = {
+            "tenant_id" if mutation == "book_tenant" else "runtime_id": "foreign"}
+    elif mutation == "book_cash":
+        raw["ledger_book"]["account_facts"]["cash"] = 1
+    elif mutation == "book_costs":
+        raw["ledger_book"]["account_facts"]["total_costs"] = 0
+    elif mutation == "book_unavailable":
+        raw["ledger_book"]["account_facts"]["unavailable_reason"] = "invalid_ledger"
+    facts = ledger_pnl_facts(raw, "binding_3")
+    assert facts.get("pnl") is None
+    assert capital_return(facts, "paper", "binding_3") is None
+    assert pnl_groups([{"raw": facts, "stage": "paper", "binding_id": "binding_3", "persona_id": "p3"}]) == []
+
+
+def test_current_binding_observation_needs_no_predecessor_lineage_and_equal_duplicates_are_unambiguous():
+    raw = lineage_ledger_fixture()
+    raw.pop("paper_account_lineage_binding_ids")
+    for obs in raw["quarter_equity_observations"]:
+        obs["binding_id"] = "binding_3"
+    raw["quarter_equity_observations"].append(copy.deepcopy(raw["quarter_equity_observations"][-1]))
+    assert ledger_pnl_facts(raw, "binding_3")["pnl"] == round(
+        raw["ledger_book"]["account_facts"]["cash"] - raw["initial_cash"], 6)
+
+
+def test_recovered_economic_starts_remain_separate_groups_and_zero_is_not_missing():
+    raw = lineage_ledger_fixture()
+    one = ledger_pnl_facts(raw, "binding_3")
+    raw["quarter_equity_observations"][-1]["period_start_at"] = "2026-11-11T00:00:00Z"
+    two = ledger_pnl_facts(raw, "binding_3")
+    groups = pnl_groups([{"raw": r, "stage": "paper", "binding_id": "binding_3", "persona_id": p}
+                         for p, r in (("p1", one), ("p2", two))])
+    assert len(groups) == 2
+    assert all(g["covered_persona_count"] == 1 and g["eligible_persona_count"] == 2 for g in groups)
+    raw["pnl"] = 0
+    assert ledger_pnl_facts(raw, "binding_3") is raw
+    raw.pop("pnl")
+    raw["quarter_equity_observations"][-1].update(pnl=0.0, equity=100000.0)
+    raw["ledger_book"]["account_facts"].update(cash=100000.0, realized_pnl=0.0, total_costs=0.0)
+    zero = ledger_pnl_facts(raw, "binding_3")
+    assert zero["pnl"] == 0.0 and capital_return(zero, "paper", "binding_3") == 0.0
 
 
 def fixture():
@@ -95,6 +263,122 @@ def fetcher(world):
 
 def test_probe_passes_independent_sources_with_zero_and_unknown():
     assert probe.check(fetcher(fixture()), "tenant-a")["passed"]
+
+
+def retained_valuation_probe_fixture():
+    """Independent raw receipt shape plus explicit, separately asserted DTOs.
+
+    No product selector builds expectations. Keep the unknown second row and
+    rejection roundtrip from the existing fixture; replace only the valued row.
+    """
+    world = fixture()
+    raw = lineage_ledger_fixture()
+    raw.update(runtime_id="r-p1", binding_id="b-p1", tenant_id="tenant-a")
+    raw["paper_account_lineage_binding_ids"][-1] = "b-p1"
+    raw["ledger_book"]["binding_id"] = "b-p1"
+    for obs in raw["quarter_equity_observations"]:
+        obs["runtime_id"] = "r-p1"
+    world["raw"]["r-p1"] = raw
+    row = world["pulse"]["runtime_rows"][0]
+    # Explicit expected cash/time from the retained known observation receipt;
+    # never call ledger_pnl_facts to construct the aggregate under test.
+    row["telemetry_summary"]["metrics"].update(pnl=16455.284196, drawdown=None,
+                                                avg_slippage_bps=None, total_trades=8)
+    row["performance_context"].update(latest_report_at="2026-12-12T08:02:31Z",
+        pnl_at="2026-12-03T23:36:20Z", pnl_period_start_at="2026-11-10T07:01:46Z")
+    summary = world["pulse"]["summary"]
+    summary["pnl_groups"] = [{"stage": "paper", "currency": "TWD",
+        "pnl_definition": "fill_cash_ledger_mark_to_market", "period_start_at": "2026-11-10T07:01:46Z",
+        "period_end_at": "2026-12-03T23:36:20Z", "as_of": "2026-12-03T23:36:20Z",
+        "value": 16455.284196, "covered_persona_count": 1, "eligible_persona_count": 2}]
+    summary["metric_coverage"] = {"pnl": {
+        "available_count": 1, "missing_count": 1, "missing_runtime_ids": ["r-p2"]}}
+    world["rankings"]["items"] = ranking_blocks(world["pulse"]["runtime_rows"])
+    item = world["rankings"]["items"][0]["items"][0]
+    item.update(ranking_metric_value=0.16455284, ranking_unit="fraction", comparison_scope={
+        "stage": "paper", "unit": "fraction", "currency": "TWD",
+        "definition": "fill_cash_ledger_mark_to_market", "period": {"basis": "return_on_capital"},
+        "basis": "return_on_capital"})
+    return world
+
+
+def test_probe_retained_valuation_passes_consistency_metrics_groups_coverage_and_rankings():
+    world = retained_valuation_probe_fixture()
+    original = copy.deepcopy(world)
+    assert probe.check(fetcher(world), "tenant-a") == {
+        "passed": True, "failed": [], "runtime_count": 2, "persona_count": 2}
+    assert world == original  # projection must not overwrite owner provenance
+
+
+@pytest.mark.parametrize("mutation", [
+    "lineage", "runtime", "tenant", "binding", "currency", "unknown", "later_invalid",
+    "ambiguous", "stale", "failure", "period", "time", "equity",
+])
+def test_probe_retained_valuation_invalid_evidence_cannot_validate_aggregate(mutation):
+    world = retained_valuation_probe_fixture()
+    raw = world["raw"]["r-p1"]
+    obs = raw["quarter_equity_observations"][-1]
+    if mutation == "lineage":
+        raw.pop("paper_account_lineage_binding_ids")
+    elif mutation in {"runtime", "tenant", "binding"}:
+        raw[{"runtime": "runtime_id", "tenant": "tenant_id", "binding": "binding_id"}[mutation]] = "foreign"
+    elif mutation == "currency":
+        obs["currency"] = "USD"
+    elif mutation == "unknown":
+        obs.update(status="unknown", reason="marks_unavailable")
+    elif mutation == "later_invalid":
+        raw["quarter_equity_observations"].append({**obs, "as_of": "2026-12-04T00:00:00Z",
+                                                  "status": "unknown", "reason": "invalid_ledger"})
+    elif mutation == "ambiguous":
+        raw["quarter_equity_observations"].append({**obs, "pnl": 0, "equity": 100000})
+    elif mutation == "stale":
+        raw["staleness"] = {"is_stale": True}
+    elif mutation == "failure":
+        raw["_valuation_failure"] = {"code": "invalid_ledger", "at": "2026-12-04T00:00:00Z"}
+    elif mutation == "period":
+        obs["period_start_at"] = "2026-11-11T00:00:00Z"
+    elif mutation == "time":
+        obs["as_of"] = "2026-12-04T00:00:00Z"
+    elif mutation == "equity":
+        obs["equity"] = 1
+    try:
+        result = probe.check(fetcher(world), "tenant-a")
+    except probe.Unverifiable:
+        return
+    assert not result["passed"]
+
+
+def test_probe_retained_valuation_changed_ranking_sample_is_unverifiable():
+    world = retained_valuation_probe_fixture()
+    world["rankings"]["items"][0]["items"][0]["performance_context"]["pnl_at"] = AT
+    with pytest.raises(probe.Unverifiable, match="ranking_sample_changed_during_read"):
+        probe.check(fetcher(world), "tenant-a")
+
+
+def test_probe_retained_valuation_moving_source_exhausts_bounded_reads():
+    world = retained_valuation_probe_fixture()
+    base = fetcher(world)
+    calls = []
+
+    def fetch(path):
+        calls.append(path)
+        if path == "/api/v1/telemetry/r-p1/summary":
+            raw = copy.deepcopy(world["raw"]["r-p1"])
+            # Every independently read sample moves after the pulse snapshot.
+            raw["quarter_equity_observations"][-1]["as_of"] = (
+                f"2026-12-04T00:00:{calls.count(path):02d}Z")
+            return {"data": raw}
+        return copy.deepcopy(base(path))
+
+    with pytest.raises(probe.Unverifiable, match="source_changed_during_read:attempts=3"):
+        probe.check(fetch, "tenant-a", attempts=3)
+    assert calls.count("/bff/management/trading-pulse") == 3
+
+
+def test_probe_retained_valuation_unchanged_source_still_detects_stale_pulse():
+    world = retained_valuation_probe_fixture()
+    world["pulse"]["runtime_rows"][0]["performance_context"]["pnl_at"] = AT
+    assert "pulse_stale_against_unchanged_source" in probe.check(fetcher(world), "tenant-a")["failed"]
 
 
 @pytest.mark.parametrize("wrong_excluded_count", [False, True])

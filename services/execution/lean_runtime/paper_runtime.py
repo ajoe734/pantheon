@@ -799,6 +799,8 @@ def position_facts_from(positions: Sequence[Mapping[str, Any]], marks: Mapping[s
         price = _finite_number(marks.get(symbol))
         rows.append({"symbol": symbol, "quantity": quantity, "multiplier": multiplier,
                      "mark_price": price,
+                     "initial_margin_reserved": pos.get("initial_margin_reserved"),
+                     "maintenance_margin_required": pos.get("maintenance_margin_required"),
                      "notional": None if price is None else round(quantity * multiplier * price, 6)})
     return rows
 
@@ -7197,8 +7199,37 @@ class PaperExecutionAlgorithm:
             }
         return [records[key] for key in sorted(records)]
 
-    def apply_market_marks(self, marks: Mapping[str, MarketMark]) -> None:
-        for symbol, mark in marks.items():
+    def _mark_in_current_units(self, symbol: str, mark: MarketMark) -> tuple[MarketMark, list[str]]:
+        if not self._applied_corporate_action_units or symbol.startswith("ssf:"):
+            return mark, []
+        session = self._taiwan_session_date(mark.as_of)
+        if not session:
+            return mark, []
+        units = [
+            unit for unit in self._applied_corporate_action_units
+            if session < unit["effective_date"] and symbol_matches_corporate_action(symbol, unit)
+        ]
+        if not units:
+            return mark, []
+        # Capital returns were credited when the shares changed. Only the
+        # price factor applies to a quote in the old units.
+        units.sort(key=lambda unit: (unit["effective_date"], unit["action_id"]))
+        price = mark.price
+        for unit in units:
+            price *= unit["price_factor"]
+        return _dc_replace(mark, price=price), [unit["action_id"] for unit in units]
+
+    def apply_market_marks(
+        self, marks: Mapping[str, MarketMark]
+    ) -> tuple[dict[str, MarketMark], dict[str, list[str]]]:
+        """Apply raw quotes and return this tick's valuation marks and adjustment ids."""
+        applied_marks: dict[str, MarketMark] = {}
+        adjusted_ids: dict[str, list[str]] = {}
+        for symbol, raw_mark in marks.items():
+            mark, action_ids = self._mark_in_current_units(symbol, raw_mark)
+            applied_marks[symbol] = mark
+            if action_ids:
+                adjusted_ids[symbol] = action_ids
             self.SetSecurityMark(
                 symbol,
                 mark.price,
@@ -7213,6 +7244,7 @@ class PaperExecutionAlgorithm:
                         as_of=mark.as_of,
                         source=mark.source_ref,
                     )
+        return applied_marks, adjusted_ids
 
     def authoritative_marks(self) -> dict[str, MarketMark]:
         marks: dict[str, MarketMark] = {}
@@ -11877,8 +11909,7 @@ class PaperRuntimeService:
                 **provider_diagnostic,
                 "futures_settlement": futures_diagnostic,
             }
-        if provider_marks:
-            self._algo.apply_market_marks(provider_marks)
+        valuation_marks, adjusted_ids = self._algo.apply_market_marks(provider_marks)
 
         ledger = self._algo.performance_ledger()
         if (
@@ -11913,7 +11944,7 @@ class PaperRuntimeService:
             positions=ledger["positions"],
             # Use only this resolve cycle.  A prior algorithm/security mark
             # must not survive a source timeout or a newly missing symbol.
-            marks=provider_marks,
+            marks=valuation_marks,
             fill_count=ledger["fill_count"],
             last_fill_at=ledger["last_fill_at"],
             mark_diagnostic=provider_diagnostic,
@@ -11970,7 +12001,12 @@ class PaperRuntimeService:
             )
             return
 
-        mark_refs = [mark.to_dict() for mark in sample.marks]
+        mark_refs = []
+        for mark in sample.marks:
+            ref = mark.to_dict()
+            if mark.symbol in adjusted_ids:
+                ref["adjusted_action_ids"] = adjusted_ids[mark.symbol]
+            mark_refs.append(ref)
         metadata = {
             "runtime_package": "paper_execution_runtime",
             "runtime_binding_id": ledger.get("binding_id"),
@@ -11983,7 +12019,7 @@ class PaperRuntimeService:
             "mark_refs": mark_refs,
             "risk_policy_facts": self._performance_risk_policy_facts(),
             "position_facts": position_facts_from(
-                ledger["positions"], {symbol: mark.price for symbol, mark in provider_marks.items()}
+                ledger["positions"], {symbol: mark.price for symbol, mark in valuation_marks.items()}
             ),
         }
         if ledger.get("paper_account") is not None:

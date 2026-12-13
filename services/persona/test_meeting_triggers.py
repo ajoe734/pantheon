@@ -2514,3 +2514,13 @@ def test_named_continuation_wire_carries_ticket_and_submission_revision():
     sig = mt._consult_request_dedupe_sig
     assert sig("MT-2", "s", "q", detail, []) != sig("MT-2", "s", "q", {**detail, "submission_revision": 3}, [])
     assert mt._positive_int(0, True, "2", 3) == 3 and mt._positive_int(None) is None
+
+
+def test_evidence_question_body_carries_only_explicit_question():
+    from services.persona.meeting_triggers import _evidence_question_body
+
+    assert _evidence_question_body({"question": "  Why   now? ", "topic": "Weekly title"}) == {
+        "metadata": {"evidence_question": "Why now?"}}
+    assert _evidence_question_body({"topic": "Weekly title"}) == {}
+    assert _evidence_question_body({"question": 5}) == {}
+    assert len(_evidence_question_body({"question": "x" * 900})["metadata"]["evidence_question"]) == 500

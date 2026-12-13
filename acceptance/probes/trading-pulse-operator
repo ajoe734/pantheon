@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from runpy import run_path
 from acceptance.trading_pulse_facts import (
-    number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return,
+    number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return, ledger_pnl_facts,
 )
 
 # The same stdlib-only owner rule used by persona_day under isolated Python.
@@ -99,7 +99,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         raise Unverifiable("runtime_count_cap_exceeded")
     # Consistent read: the pulse, then every raw telemetry summary, back to back.
     # Heartbeats move the timestamps every ~15 s, so retry the pair (bounded)
-    # until latest_report_at and pnl_at agree. No tolerance is added.
+    # until latest_report_at and the independently established economic pnl_at
+    # agree. Missing scalars may come from authorized raw ledger observations;
+    # collection time never replaces economic time. No tolerance is added.
     started = clock()
     previous = None
     stale_unchanged = False
@@ -117,6 +119,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         for key, raw in raws.items():
             if not isinstance(raw, dict):
                 raise Unverifiable("independent_telemetry_unavailable")
+            # Preserve all raw evidence while projecting the same independent
+            # facts used by browser QA, before consistency and ranking checks.
+            raw = raws[key] = ledger_pnl_facts(raw, key[1])
             ctx = by_key[key].get("performance_context") or {}
             if ctx.get("latest_report_at") != (raw.get("last_event_at") or raw.get("collected_at")) or ctx.get("pnl_at") != raw.get("pnl_at"):
                 agree = False

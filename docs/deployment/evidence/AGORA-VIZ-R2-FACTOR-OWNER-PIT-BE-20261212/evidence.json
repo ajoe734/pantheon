@@ -1,0 +1,100 @@
+{
+  "task_id": "AGORA-VIZ-R2-FACTOR-OWNER-PIT-BE-20261212",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "base": "1350b447321e2ddecdcce0a3fd796b11ea04a970",
+  "test_commit": "dfe6c2e189af8557e671dc7fc560d033ef1e4f44",
+  "references": [
+    "#8681 (3abac86db)",
+    "#8783 (1520b2bdc)",
+    "#8848 (577e522d3)",
+    "#8847 §4.3 and §§6–8 at 063c145171c329092aadc686bb846bede2f561cd"
+  ],
+  "scope": "Local source and tests. The PR, independent review and merge record are bound separately by the supervisor. No hosted evidence.",
+  "reproduction": {
+    "commit": "ec0e831e4242b9eb2a21eafd2cdd0f1ac2d7f236",
+    "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_data/test_p0_wiring.py -k factory_factor_dated --tb=short --disable-warnings",
+    "passed": 0,
+    "failed": 1,
+    "errors": 0,
+    "skipped": 0,
+    "deselected": 26,
+    "exit": 1,
+    "result": "Expected failure on unmodified dev code. The real snapshots/latest returned a public snapshot with snapshot_id, no dated provider object. Factor returned unavailable. The old entitlement check accepted any nonempty principal for a catalogued dataset."
+  },
+  "ci_return": {
+    "pr": 8861,
+    "previous_head": "b1d948eb59df908bb67327f2c1584d241b19c618",
+    "previous_base": "577e522d3c28f55b2ab4881905ac3d3b0c65c619",
+    "run": 49006886150,
+    "smoke": "Job 150742272513 timed out in Source after 25 minutes. 4284 tests collected across 167 files. No final per-shard results. Not counted as passed.",
+    "research": "Job 150742890366 had 6 failures, 1571 passed, 117 skipped. One template search reported market_evaluation_over_memory. The other failures concerned template registration and missing attempts. Service suites aggregated the failure.",
+    "comparison": "On refreshed dev, run 49010264952 passed both jobs. Source job 150758818086 ran 4283 tests including 11 skips in 4 shards. The shard containing test_daily_bars_reader.py took 508s, longest shard 951s. This does not establish the cause of the PR timeout.",
+    "research_recheck": {
+      "commit": "3d4f844095a91d335fe4339379665ecca487657d",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short -rs services/research/tests/test_template_pass_governance_wiring.py services/research/tests/test_candidate_registration.py",
+      "passed": 10, "failed": 0, "skipped": 0, "errors": 0, "warnings": 173, "seconds": 35.49, "exit": 0
+    },
+    "window_and_grant_regressions": {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q --tb=short -rs services/source_ingestion/tests/test_daily_bars_reader.py::test_dated_window_selects_before_read_and_masks_late_publications services/control-plane/bff/agora/trading_data/test_p0_wiring.py::test_factory_factor_dated_source_and_live_grant",
+      "before": {"commit": "0fc9a507480fa9d343ee7349f7c088b0652c0f5e", "passed": 0, "failed": 2, "skipped": 0, "errors": 0, "exit": 1},
+      "after": {"commit": "dfe6c2e189af8557e671dc7fc560d033ef1e4f44", "passed": 2, "failed": 0, "skipped": 0, "errors": 0, "exit": 0},
+      "result": "The old read reselected a different set of sessions when the manifest calendar changed. The new read uses the exact bounded selection once. A grant revision during Registry lookup previously returned ok on a warm key. Governed metadata and input reads now require the initial grant hash. A mismatch denies the request and purges cached results. Both cases are included in verification."
+    }
+  },
+  "verification": {
+    "environment": "Python 3.12.3, pytest 9.2.0, FastAPI 0.142.2, pyarrow 26.0.1. Local test JWTs only.",
+    "provision": "python3 scripts/dev/provision_python_distribution.py",
+    "command": "TMPDIR=/dev/shm timeout 420 .venv-pantheon/bin/python3 -m pytest -q --tb=short -rs --durations=10 services/control-plane/bff/agora/trading_data services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/auth/test_policy.py services/control-plane/bff/agora/trading_room/test_library_entitlement.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_snapshot_min_closes_window.py",
+    "unique_cases": 201,
+    "passed": 201,
+    "failed": 0,
+    "skipped": 0,
+    "errors": 0,
+    "warnings": 5,
+    "seconds": 139.33,
+    "exit": 0,
+    "earlier_regression": {
+      "commit": "f0ba3699e854848050c02039c9b8352b71586888",
+      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q --tb=short -rs services/control-plane/bff/agora/trading_data services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/auth/test_policy.py services/control-plane/bff/agora/trading_room/test_library_entitlement.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_snapshot_min_closes_window.py",
+      "passed": 201,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "exit": 0,
+      "note": "Same cases before adding saved lag and in-flight grant controls. Not counted twice."
+    }
+  },
+  "exercise": {
+    "entry": "test_factory_factor_dated_source_and_live_grant in trading_data/test_p0_wiring.py. Real dev-login issuer and JWT verification, mount_bff_routers defaults, Agora router, OwnerReadContextMiddleware, POST /bff/agora/trading-data/query v2, registry pin and bounded subprocess evaluator. The test routes HTTP in process. Registry returns a locally validated AlphaTemplate fixture. Actual Source GET /api/source-ingest/history/daily-bars reads DailyBarsStore parquet through DailyBarsReader. No prebuilt Factor dataset.",
+    "query": {
+      "dataset_ref": "tw_price_volume",
+      "symbol": "1000.TWSE",
+      "frequency": "1d",
+      "start": "2026-11-04T05:30:00Z",
+      "end": "2026-11-06T00:00:00Z",
+      "cutoff": "2026-11-06T01:00:00Z",
+      "warmup_bars": 2,
+      "limit": 504
+    },
+    "pit": "Stored Nov 2–6. Only Nov 2–5 selected from the manifest calendar at SESSION_CLOSE_TAIPEI. The Nov 6 observation is after cutoff. Nov 4 first published Nov 5, so the Nov 4 mean is null/not_yet_available and Nov 5 is 12.5. Changing the saved lag from 0 to 1 day under the same AST digest produces two not_yet_available points. Calendar, PIT policy and content-derived dataset versions flow through to the result. The Source test also proves late values are masked beyond cutoff and visible under a later version.",
+    "grants": "Require the existing agora.factor.series and market.ohlcv grants both in verified identity and current dev_login_identity_registry profile, with matching tenant, subject and client. The entitlement hash binds principal, dataset, verified issuance, issued and live grant contents and catalogue lag definition. No profile secrets in scope. One warm hit, then the same JWT under changed grant contents misses and changes lineage. Removing a required source purges both entries. Reauthorization after I/O rejects revocation during the read.",
+    "negatives": [
+      "Viewer and other tenant denied before Source. JWT issued without Factor remains denied after profile restoration. Source rejects an ungranted viewer, unsupported frequency and limit 505.",
+      "Absent symbol returns DATA_MISSING. Source outage on a warm key returns DATASET_UNAVAILABLE. No public snapshot fallback. Missing publication time fails closed. Mismatched rule dataset cannot read the daily projection.",
+      "G4 HTTP cancellation tests cover held provider, active child reap, admission race, request context, and cancellation during cache publication. The existing executor, cancellation callbacks and queue limits are unchanged."
+    ]
+  },
+  "runtime_budget": {
+    "cadence": "On demand only. No new job, writer, persistent copy, service or dependency. Persistent growth 0 B/day.",
+    "source": "One instrument and at most 504 existing daily partitions including warmup per admitted read. Four existing reader threads. Existing manifest and parquet metadata reuse only. Read-only, no disk cleanup. Overflow rejected before partition I/O.",
+    "bff": "30 fetches per tenant/user per minute, 4096 rate keys with 60s window. In-memory results per process capped at 256 entries and 16 MiB total, 2 MiB each, TTL 15s, LRU eviction, expiry pruning and principal purge on denial. Provider deadline 2s, total 8s, 2 workers, 16 queued jobs or 8 MiB, 2 MiB inputs, cost cap 3000000. Request context reset on exit."
+  },
+  "cleanup": "Removed the Factor snapshots/latest min_closes call, factor_dataset wrapper expectation and catalogue-only grant. Public snapshots, min_closes joins and availability remain for existing consumers. Unversioned widget reads retain the same authenticated scope and cancellation token. Explicit injected providers and the Registry evaluator remain the existing extension points.",
+  "residual_findings": [
+    "Run 49006886150 needs fresh PR checks. The Source timeout and Research failures remain CI findings for their owners. No workflow, Research or budget changes in this task.",
+    "No live non-dev issuer grant revision or revocation reader was found. Default Factor denies those identities. Dev-login uses a content revision of the current profile and signed issuance, not a monotonic issuer counter. Hosted profile changes must reach the running BFF.",
+    "Only daily tw_price_daily and tw_price_volume OHLCV have this dated path. Intraday, VWAP and other datasets need their own governed event, publication and feature evidence. Missing publication times, discontinuities and mixed adjustments do not fall back to bare closes. The store has no superseded values for backdated corrections."
+  ],
+  "hosted": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208 retains same-pair verification of actual BFF and Source JWT acceptance, grants, revocation, dated coverage, cutoff, cancellation, release, FE/BFF identities, artifact digests, profile and before/after verdicts. No deploy or hosted calls in this task."
+}

@@ -1038,6 +1038,12 @@ def _attach_cited_ref(item: Dict[str, Any], cited_ref: str) -> None:
     item["citations"] = citations
 
 
+def _explicit_evidence_question(meta: Any) -> str:
+    """The persona's explicit shared question carried in meeting metadata; legacy meetings have none."""
+    value = meta.get("evidence_question") if isinstance(meta, Mapping) else None
+    return " ".join(value.split())[:500] if isinstance(value, str) else ""
+
+
 def compose_meeting_case_file(
     *,
     meeting_id: str,
@@ -1055,6 +1061,7 @@ def compose_meeting_case_file(
     budgets: Optional[Any] = None,
     prior_actions: Sequence[Mapping[str, Any]] = (),
     refuse_unresolved_refs: bool = False,
+    evidence_question: str = "",
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Compose and validate the shared case file for a deliberative meeting."""
     from dataclasses import replace
@@ -1260,9 +1267,14 @@ def compose_meeting_case_file(
             tenant_id=tenant_id or "default",
             strategy_family=meeting_code or "consult",
             member_artifact_refs=tuple(bounded_registry_refs),
-            # Only a question typed by a person joins the Search evidence sentence. A topic written by the meeting
-            # triggers (convened by a persona) is a title, not a question, and is never sent.
-            question="" if str((convened_by or {}).get("kind") or "").strip() == "persona" else str(topic or ""),
+            # A question typed by a person joins the Search evidence sentence. A topic written by the meeting
+            # triggers (convened by a persona) is a title, not a question; only the persona's explicit shared
+            # question (metadata.evidence_question, from consult_request.parameters.question) is sent.
+            question=(
+                str(evidence_question or "")
+                if str((convened_by or {}).get("kind") or "").strip() == "persona"
+                else str(topic or "")
+            ),
         ),
         caller,
         eff_owners,
@@ -3046,6 +3058,7 @@ def convene_persona_meeting(
             chair_persona_id=chair_persona_id,
             convened_by=convened_by,
             refuse_unresolved_refs=True,
+            evidence_question=_explicit_evidence_question(meta),
         )
     except MeetingRefusedError as exc:
         if exc.reason == "unresolved_evidence_refs" or exc.reason.startswith("unresolved_evidence_refs:"):
@@ -5071,6 +5084,7 @@ def execute_persona_meeting(
             tenant_id=tenant_id,
             chair_persona_id=chair_persona_id,
             convened_by=meeting.get("convened_by"),
+            evidence_question=_explicit_evidence_question(meeting.get("metadata")),
         )
         meeting["case_file"] = case_file
         meeting["case_file_items"] = case_file_items

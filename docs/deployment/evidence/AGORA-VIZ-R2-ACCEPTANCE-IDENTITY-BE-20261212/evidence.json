@@ -1,0 +1,63 @@
+{
+  "task": "AGORA-VIZ-R2-ACCEPTANCE-IDENTITY-BE-20261212",
+  "base": "577e522d3c28f55b2ab4881905ac3d3b0c65c619",
+  "scope": "Local proof code and recorded CLI inputs. No hosted access, deployment, new writer, job or storage.",
+  "change": {
+    "verifier": "Acceptance requires the exact tested FE and BFF commits, agreement with /bff/version, the expected Registry release and matching plugin_id, plugin_version and whole-graph artifact_digest multisets. Ancestry is diagnostic only. Observations come from served documents.",
+    "runner": "evidence.exact_pair is the EXPECTATION (CLI SHAs + static-evidence expected_identity{registry_release,plugin_artifacts}), no longer copied from served facts; undeclared expectation or mismatch stops before login. Repeat deployment/version reads (check_edge and final live_checks) are held to the same expected identities and to the first read's pair_id/profile; drift fails the run and is kept in observed_identity.identity_conflicts/drift.",
+    "legacy_removed": "ancestry-grants-deployed/accepted behaviour and registry check gated on exact-anchor; test_evidence_survives_unrelated_deploy_via_ancestry replaced by negative tests; hand-authored evidence without observed_identity is no longer accepted (the runner is the only producer; no legacy reader retained)",
+    "round2": "Reopen AC1-3: area exact_pair.plugin_artifacts must equal top-level; journeys/flows with skipped/blocked/pending/non-passed status fail even with passed:true; parse_plugin_manifest + /plugin-manifest.json read moved into verifier.observe_deployment (shared by verifier CLI and runner; rejection recorded in identity_conflicts); observed pair_id/profile preserved and emitted as evidence.observed_identity (never copied into exact_pair); skipped FE-checkout test now supplies independent expected_identity.",
+    "round3": "Reopen of head 6109e731 AC1-2: live_checks takes `expected` and returns identity_parity.observed; final live read moved before evidence assembly; verifier check_identity now requires evidence.observed_identity and holds it to exact_pair and served pair_id/profile. Negative CLI controls: repeat reads 2 and 3 x {fe_sha,bff_sha,registry,plugin,pair_id,profile} (12) plus stable control; verifier.main x 9 contradictory/missing records.",
+    "round4": "Reopen of head c88f9129 AC1-2: observe_deployment compares every supplied pair_id/profile (FE pairId, FE profile/deploymentProfile, BFF pair_id/profile) before fallback and records contradictions in identity_conflicts (covers verifier CLI and runner repeat reads); check_identity rejects any non-empty or malformed observed_identity.drift and re-checks each drift row against exact_pair; verifier main branches on evidence.status independently of reason: pending => exit 77, blocked => exit 1, both overall_status preserved and accepted=no. CLI regressions added for each, plus same-pair/empty-drift positive controls.",
+    "round5": "Reopen of head eb2ea94b AC1-2: observe_deployment records disagreement among deployment.json FE release claims (frontendSha, commit, frontend.commitSha) and BFF release claims (bffCommit, bffSourceCommitSha, bff.sourceCommitSha), and among plugin_id/pluginId and digest_sha256/digestSha256 in served and exact_pair plugin rows; all go through the one one_claim helper also used for pair_id/profile. CLI negatives for each of the 6 aliases (verifier, and runner on reads 1-3) plus agreeing controls.",
+    "round6": "Reopen of head f52f16fb AC1-2: parse_plugin_manifest rejects an artifact whose entry-file candidates (files with path==entry, else all files) carry more than one digest, plugin_id/pluginId disagreement, and one (plugin_id, plugin_version) repeated with a different digest; distinct versions stay valid and the files[0] guess is retired in favour of unanimity. plugin_identities (shared by observe_deployment, identity_problems, area binding) requires nonblank string plugin_id and records a non-list published plugin list instead of dropping it. _area_entry propagates plugin alias/ID conflicts of area exact_pair.plugin_artifacts into that area's failure. CLI regressions through verifier main and runner main for each; unambiguous manifest, agreeing aliases and distinct-version controls still pass.",
+    "round7": "Reopen of head efb980fa AC1-2: plugin identity is now {plugin_id, plugin_version, artifact_digest} where artifact_digest is the canonical PluginArtifactManifestV1 digest (widget_runtime_records.compute_artifact_digest, SD_FREEZE_PLUGIN_RUNTIME §2.1) over the whole emitted graph, not the entry-file sha. parse_plugin_manifest validates each served artifact with that function (lazy import; an unavailable implementation is an identity conflict, never a pass) and plugin_identities requires nonblank id/version, sha256:<64-hex> digest, and one digest per (plugin_id, plugin_version) in expected, observed, area, recorded and repeat-read rows. Area exact_pair.plugin_artifacts is now required. Legacy digest_sha256 rows and the entry-digest/alias/files[0] heuristics are removed (the closed canonical schema supersedes them). CLI regressions: changed CSS hash, version bump and swapped entry hashes on reads 1-3 through runner main and by replaying verifier main on the generated evidence; missing plugin_version/artifact_digest in expected, area and recorded rows; same-graph controls pass on both paths.",
+    "round8": "Reopen of head b2508592 AC1-2: observe_deployment records a conflict for disagreeing /bff/version source_commit_sha/commit, source_commit_known present and not true, and an explicit null/empty registry_release or registry_release_sha256; in the last case the observed Registry release is null, never the FE registryRelease. A /bff/version that omits these keys keeps the existing FE fallback (the dev app_factory handler always emits them). CLI regressions for 4 failures x persistent and reads 1-3 through runner main, replay through verifier main, and an agreeing positive control on both paths.",
+    "round9": "On rejected head 35e89eda both local CLIs returned success for a mismatched BFF URL, false bffCommitEvidence, null bff.sourceCommitSha or a changed checksum under the same release name. Runner read 2 recorded no drift. The shared observer now rejects invalid supplied aliases and nested claims, checks the flag as a boolean and compares bff.baseUrl with the probed BFF after trimming trailing slashes. A published evidence flag requires the endpoint. Repeated reads and replay compare the observed endpoint, flag and Registry checksum alongside pair_id and profile. The checksum stays out of exact_pair.",
+    "compatibility": "Absent optional aliases remain valid for flat manifests. Only an omitted BFF Registry claim permits the FE release name to stand alone. Compare published checksums verbatim, including the sha256: prefix from widget_registry.registry_file_checksum or bare 64-hex from recorded inputs. An absent or empty inline plugin list provides no pins. Keep the prerequisite build-manifest reader when neither document supplies pins. Any nonempty list must validate and conflicting identities fail."
+  },
+  "tests": {
+    "command": "timeout 120 .venv-pantheon/bin/python -m pytest scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_run_agora_viz_v23_hosted_proof.py -q -p no:cacheprovider -rs --tb=short",
+    "result": {
+      "passed": 391,
+      "failed": 0,
+      "skipped": 1
+    },
+    "skip": "One real-checkout test skipped because no execute-plans checkout with node_modules was available via AGORA_VIZ_FE_REPO or .fe-repo.",
+    "dependents": {
+      "command": "timeout 120 .venv-pantheon/bin/python -m pytest scripts/test_dev_acceptance_stage.py -q -p no:cacheprovider -rs --tb=short",
+      "result": {
+        "passed": 129,
+        "failed": 0,
+        "skipped": 0
+      },
+      "warning": "One Starlette TestClient httpx deprecation warning."
+    },
+    "focused_subset": {
+      "command": "timeout 90 .venv-pantheon/bin/python -m pytest scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_run_agora_viz_v23_hosted_proof.py -q -p no:cacheprovider -rs -k 'invalid_supplied_claims or invalid_release_binding or checksum or bff_claim' --tb=short",
+      "passed": 76,
+      "failed": 0,
+      "skipped": 0,
+      "deselected": 316,
+      "coverage": "Injected local runner.main and verifier.main inputs. Persistent invalid claims and isolated reads 1, 2, 3 fail. Changed or missing checksums fail. Stable matching documents and a trailing slash pass."
+    },
+    "size_check": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD"
+  },
+  "residuals": [
+    "Owner AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208 must supply expected_identity {registry_release, plugin_artifacts} in the reviewed static evidence for the hosted run; committed static-evidence.json does not declare it, so the runner fails closed until provided. Verifier CLI evidence.exact_pair already carries these fields.",
+    "FE build manifests sort files with localeCompare while compute_artifact_digest requires codepoint-sorted paths; a real multi-file graph with mixed-case names would be rejected (fail closed) until the FE/BE sort rule is aligned by the plugin-runtime owner. The verifier imports the BFF digest function only when /plugin-manifest.json is the identity source; a release probe extracted without services/ records a conflict rather than passing."
+  ],
+  "delivery_state": "Local validation only. Independent review, integration and hosted acceptance remain separate.",
+  "review_history": {
+    "pr": 8849,
+    "previous_base": "9132103d5c2d96b1b88ad1a091dd43f024c8238e",
+    "rejected_head": "35e89eda5fba57a3606e1c65ab6c7a34e209c769",
+    "review_id": 6314310068,
+    "prior_owner": "Claude2",
+    "prior_reviewer": "Codex",
+    "correction_owner": "Codex",
+    "independent_reviewer": "Claude",
+    "source_commit": "41e36e922cf8f2300c837312e4046858f7378bf4"
+  },
+  "writer_budget": "Existing manual workflow_dispatch writes one redacted evidence.json per attempt in RUNNER_TEMP. One observation and at most two drift rows regardless of user count. Local matching CLI fixture measured 23,380 bytes with a prefixed checksum. No hosted size measurement or new byte limit. Growth is zero on idle days and one file per run, retained for 90 days by upload-artifact with temporary files subject to runner cleanup. No hosted storage growth from this task. WRITER_CEILINGS and storage manifest checks unchanged."
+}

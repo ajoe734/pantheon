@@ -43,7 +43,7 @@ class Ports:
         return self.consult
     def queue_operator_decision(self, persona, pool, cand, consult):
         self.operator_queue.append((cand["artifact_ref"], consult["reason"]))
-        return {"decision_id": "op-1", "status": "queued"}
+        return {"decision_id": "op-1", "decision_state": "approved", "decision_mode": "paper_auto_policy"}
     def admission_dataset(self, persona, candidate): return {"records": []}
     def candidate_book(self, persona, candidate, dataset):
         return {"checksum": candidate["checksum"], "source_ref": "governed-replay:test", "since_inception": True}
@@ -306,14 +306,15 @@ def test_verified_memo_admits_with_memo_id_as_persona_initiated():
 
 
 @pytest.mark.parametrize("reason", ["risk_persona_requires_operator", "panel_conditions_require_operator", "consultation_canceled"])
-def test_oppose_or_ambiguous_answer_becomes_operator_decision_and_never_admits(reason):
+def test_policy_approval_of_opposition_still_obeys_pool_owner_refusal(reason):
     ports = Ports(candidates=CAND)
     ports.consult = {"state": "operator", "reason": reason, "decision_id": "d-1", "request_id": "r-1"}
     out = _run(ports)
     receipt = out["act"]["receipts"][0]
-    assert ports.calls == [] and receipt["status"] == "operator_decision_required"
-    assert receipt["operator_decision"]["status"] == "queued" and ports.operator_queue == [("cand", reason)]
-    assert out["learn"]["memory_entries"] == ["admission_operator_decision"]
+    assert len(ports.calls) == 1 and receipt["status"] == "refused"
+    assert ports.calls[0]["operator_decision_id"] == "op-1" and "consultation_memo_id" not in ports.calls[0]
+    assert receipt["consultation_reason"] == reason and ports.operator_queue == [("cand", reason)]
+    assert out["learn"]["memory_entries"] == ["admission_operator_decision", "admission_refused"]
 
 
 @pytest.mark.parametrize("break_it", ["missing_port", "raises"])
@@ -352,7 +353,8 @@ def test_http_ports_open_once_verify_published_memo_and_queue_operator_decision(
         seen_actor.append(actor)
         return Client()
     def transport(method, service, path, tenant, body=None):
-        posts.append((service, path, body)); return {}
+        posts.append((service, path, body))
+        return {**body, "decision_state": "approved", "review_chain": [{"decision_mode": "paper_auto_policy"}]}
     versions = {3: pool(member("a"), version=3), 4: pool(member("a"), version=4), 5: pool(member("a"), member("z"), version=5)}
     store = SimpleNamespace(version=lambda pid, tenant, n: versions[n])
     ports = HttpPoolCyclePorts(transport, consultation_factory=factory, pool_store=store, env={})
@@ -385,7 +387,9 @@ def test_http_ports_open_once_verify_published_memo_and_queue_operator_decision(
     assert oppose["state"] == "operator" and ok == {"state": "verified", "memo_id": "memo-9", "decision_id": requirement.decision_id,
                                                        "request_id": requests[0]["request_id"], "pool_version": 3}
     queued = ports.queue_operator_decision(PERSONA, pool(member("a"), version=3), cand, oppose)
-    assert queued["status"] == "queued" and posts[-1][1] == "/api/evolution/proposals"
+    assert queued["decision_state"] == "approved" and posts[-1][1] == "/api/evolution/proposals"
+    assert posts[-1][2]["metadata"]["decision_kind"] == "trial_admission"
+    assert posts[-1][2]["metadata"]["consultation_memo_id"] == "memo-9"
     assert posts[-1][2]["metadata"]["operator_required"] is True and posts[-1][2]["metadata"]["candidate"]["artifact_ref"] == "cand"
 
 
@@ -742,14 +746,16 @@ class GovernanceDouble:
 
     def __init__(self):
         self.proposals, self.posts, self.reads = {}, [], 0
+        self.policy = False  # also exercise pre-release proposals and operator decisions
 
     def post(self, body):
         self.posts.append(body)
-        if body["decision_id"] in self.proposals:  # evolution main.py: occupied decision_id -> 409
-            raise _OwnerError(409, "decision_id is already occupied by an evolution decision")
-        self.proposals[body["decision_id"]] = {**body, "decision_state": "proposed", "review_chain": [],
-                                               "approval_decision_id": None}
-        return self.proposals[body["decision_id"]]
+        record = self.proposals.setdefault(body["decision_id"], {**body, "decision_state": "proposed",
+                                                                "review_chain": [], "approval_decision_id": None})
+        if self.policy and record["decision_state"] == "proposed":
+            record["decision_state"] = "approved"
+            record["review_chain"].append({"decision_mode": "paper_auto_policy", "step_type": "approved"})
+        return record
 
     def get(self, decision_id):
         self.reads += 1
@@ -812,26 +818,43 @@ def _escalated_world(monkeypatch, *, pool_version=5):
     return world
 
 
-def test_escalated_publication_queues_one_operator_decision_with_memo_reason_and_pool_version(monkeypatch):
+@pytest.mark.parametrize("pending", [False, True])
+def test_publication_policy_publishes_and_learns_in_same_cycle(monkeypatch, pending):
     world = _escalated_world(monkeypatch)
-    first = world.cycle._publish(PERSONA, "pk-1")
-    assert first["status"] == "consultation_operator" and first["reason"] == "risk_persona_requires_operator"
-    assert first["operator_decision"]["status"] == "queued" and world.published == []
-    [body] = world.governance.posts
+    if pending:
+        held = world.cycle._publish(PERSONA, "pk-old")
+        assert held["operator_decision"]["decision_state"] == "proposed" and not world.published
+    world.governance.policy = True
+    memory = []
+    world.ports.write_memory = lambda persona, entry: memory.append(entry)
+    world.ports.recall_tried_families = lambda persona: set()
+    world.ports.family = lambda *args: None
+    world.ports.candidates = world.ports.reconcile_demands = lambda *args: []
+    world.cycle._act = lambda *args: ([], [])
+    first = world.cycle.run(PERSONA, observe(world.pool), "pk-1")["act"]["publication"]
+    assert first["status"] == "published" and first["consultation_reason"] == "risk_persona_requires_operator"
+    assert first["decision_mode"] == "paper_auto_policy"
+    assert world.published == [{"pool_version": 5, "stage": "paper", "defer_confirmation": False}]
+    body = world.governance.posts[0]
+    assert len(world.governance.posts) == 1 + int(pending)
+    assert len(world.governance.proposals) == 1
+    learned, = memory
+    assert learned["outcome"] == "publication_operator_decision"
+    for key in ("consultation_reason", "consultation_request_id", "consultation_memo_id"):
+        assert first[key] in learned["detail"]
     assert body["action_type"] == "flag_for_review" and body["target_type"] == "persona" and body["target_id"] == "p1"
     assert body["persona_id"] == "p1" and body["target_version"] == "4"
     assert body["metadata"]["consultation_memo_id"] == "consult-envelope-publication-memo-1"
     assert body["metadata"]["reason"] == "risk_persona_requires_operator" and body["metadata"]["pool_version"] == 4
     assert body["metadata"]["consultation_decision_id"] == world.consult_decision_id
-    assert first["operator_decision"]["decision_id"] == body["decision_id"]
+    assert first["operator_decision_id"] == body["decision_id"]
     # Repeat cycles (and the daily re-weight's newer version with the same membership) never queue a duplicate.
     world.pool = {**world.pool, "pool_version": 6}
     for packet in ("pk-2", "pk-3"):
         again = world.cycle._publish(PERSONA, packet)
-        assert again["status"] == "consultation_operator"
-        assert again["operator_decision"] == {"decision_id": body["decision_id"], "status": "awaiting_operator",
-                                              "decision_state": "proposed"}
-    assert len(world.governance.posts) == 1 and len(world.governance.proposals) == 1 and world.published == []
+        assert again["status"] == "published" and again["operator_decision_id"] == body["decision_id"]
+    assert len(world.governance.posts) == 1 + int(pending) and len(world.governance.proposals) == 1
+    assert len(world.governance.proposals[body["decision_id"]]["review_chain"]) == 1
     assert world.opened == []
 
 
@@ -1511,15 +1534,34 @@ def _trial_world(monkeypatch, *, members_now=None):
     return world
 
 
+@pytest.mark.parametrize("pending", [False, True])
+def test_trial_policy_admits_in_same_cycle(monkeypatch, pending):
+    world = _trial_world(monkeypatch)
+    if pending:
+        held = world.run("old")[0]
+        assert held["operator_decision"]["decision_state"] == "proposed" and not world.decided
+    world.governance.policy = True
+    receipt, = world.run("today")
+    assert receipt["decision_mode"] == "paper_auto_policy" and receipt["status"] == "applied"
+    assert receipt["consultation_memo_id"] == "memo-9"
+    assert receipt["consultation_request_id"] == "consult-" + world.consult_decision_id
+    assert receipt["consultation_reason"] == "risk_persona_requires_operator"
+    body, = world.decided
+    assert body["operator_decision_id"] == receipt["operator_decision_id"] and "consultation_memo_id" not in body
+    assert len(world.governance.proposals) == 1 and len(world.governance.posts) == 1 + int(pending)
+
+
 def test_escalated_trial_admission_queues_once_then_admits_on_operator_approval(monkeypatch):
     world = _trial_world(monkeypatch)
     first = world.run("pk-1")
     queued = first[0]["operator_decision"]
-    assert first[0]["status"] == "operator_decision_required" and queued["status"] == "queued" and world.decided == []
+    assert first[0]["status"] == "operator_decision_required" and queued["status"] == "awaiting_operator" and world.decided == []
     assert queued["decision_id"].startswith("trial-admission-op-") and len(world.governance.posts) == 1
-    held = world.run("pk-2")  # pending: held, nothing more queued
+    world.governance.proposals[queued["decision_id"]]["decision_state"] = "reviewed"
+    world.governance.policy = True
+    held = world.run("pk-2")  # reviewed: held, nothing more queued
     assert held[0]["operator_decision"] == {"decision_id": queued["decision_id"], "status": "awaiting_operator",
-                                            "decision_state": "proposed"}
+                                            "decision_state": "reviewed"}
     assert world.decided == [] and len(world.governance.posts) == 1
     world.governance.operator(queued["decision_id"], "approve", "ok")
     done = world.run("pk-3")
@@ -1551,3 +1593,46 @@ def test_unreadable_or_mismatched_trial_operator_decision_is_never_an_approval(m
     world.governance.get = lambda d: (_ for _ in ()).throw(_OwnerError(503, "down"))
     assert world.run("pk-3")[0]["operator_decision"]["status"] == "read_failed"
     assert world.decided == [] and len(world.governance.posts) == 1
+
+
+def test_refill_probe_checks_both_policy_receipts_against_owner(monkeypatch):
+    from acceptance.persona_pool_refill_day import _operator
+
+    trial = _trial_world(monkeypatch)
+    publication = _escalated_world(monkeypatch)
+    trial.governance.policy = publication.governance.policy = True
+    admission, = trial.run("pk-1")
+    published = publication.cycle._publish(PERSONA, "pk-1")
+    records = {}
+    for receipt in (admission, published):
+        did = receipt["operator_decision_id"]
+        note = (f"reason={receipt['consultation_reason']} consultation_request_id={receipt['consultation_request_id']} "
+                f"consultation_memo_id={receipt['consultation_memo_id']}")
+        records[did] = {"decision_id": did, "decision_state": "approved", "review_chain": [{
+            "step_type": "approved", "actor_role": "evolution_controller", "decision_mode": "paper_auto_policy",
+            "actor_id": "paper-pool-operator-policy-2026-12-12", "note": note}]}
+    latest = {"ref": "pk-1", "pool": {"act": {"receipts": [admission], "publication": published}}}
+    result = _operator(latest, {"status": "passed"}, records.get)
+    assert result["status"] == "passed"
+    assert {d["evidence_ref"] for d in result["values"]["decisions"]} == {"decision:" + did for did in records}
+    records[admission["operator_decision_id"]]["review_chain"][0]["note"] = "unbound"
+    assert _operator(latest, {"status": "passed"}, records.get)["reason"] == "paper_policy_evidence_mismatch"
+
+
+def test_policy_dispatch_without_owner_confirmation_stays_unconfirmed(monkeypatch):
+    world = _escalated_world(monkeypatch)
+    world.governance.policy = True
+    world.ports.publish_pool = lambda *args, **kwargs: {"status": "dispatched"}
+    receipt = world.cycle._publish(PERSONA, "pk-1")
+    assert receipt["decision_mode"] == "paper_auto_policy" and receipt["status"] == "unconfirmed"
+
+
+def test_policy_receipt_never_attributes_an_older_confirmation_to_the_new_escalation(monkeypatch):
+    world = _escalated_world(monkeypatch)
+    world.history["published"]["2"]["status"] = "dispatched"
+    world.governance.policy = True
+    result = world.cycle._publish(PERSONA, "pk-1")
+    assert result["status"] == "published" and result["pool_version"] == 5
+    assert result["envelope_artifact_id"] == "env-5" and result["decision_mode"] == "paper_auto_policy"
+    assert world.published == [{"pool_version": 2, "stage": "paper", "defer_confirmation": True},
+                               {"pool_version": 5, "stage": "paper", "defer_confirmation": False}]

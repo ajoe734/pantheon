@@ -1,6 +1,10 @@
 """Governed Library entitlement: derived from verified identity claims, fail-closed, never allow-all."""
 from __future__ import annotations
 
+import copy
+
+import pytest
+
 from ..router import make_fail_closed_entitlement_fn  # noqa: F401  (agora.router)
 from .library_entitlement import claimed_data_sources, make_governed_library_entitlement_provider
 
@@ -490,3 +494,464 @@ def test_dev_login_jwt_grants_governed_library_sources(monkeypatch, tmp_path):
     assert {"agora.candidate.members", "winner_branch.branch_flow_daily"} <= operator
     assert "options.greeks" not in operator
     assert allowed("VIEWER") == set()
+
+
+# --------------------------------------------------------------------------------------------------
+# WidgetSpec 2.2 / ChartSpec 2.1 preserved through Library save -> publish -> install -> reload
+# --------------------------------------------------------------------------------------------------
+
+def _widget22(version=_V4, **override):
+    widget = _vega_widget(version=version)
+    widget["chartSpec"]["interactions"] = [{"kind": "request_widget_revision"}]
+    widget.update(specVersion="2.2", spec_version="2.2", renderMode="chart_spec", render_mode="chart_spec", query={"strategy_id": "strat-1", "limit": 200})
+    widget.update(override)
+    return widget
+
+
+def test_widget22_chart21_survives_publish_install_and_reload():
+    from .library_test_support import h, idem, make_workspace
+    client = _client()
+    ws = make_workspace(client)
+    payload = _widget22()
+    payload["chartSpec"]["interactions"][0]["params"] = {"note": "first"}
+    created = _create(client, payload)
+    assert created.status_code == 201, created.text
+    release = _publish(client, created)
+    assert release.status_code == 201, release.text
+    lock = release.json()["data"]["release"]["dependencyLock"]
+    assert lock["registry"] == {"registry_version": _V4, "registry_checksum": _checksum(_V4)}
+    assert lock["widget_definitions"][0]["widget_spec_version"] == "2.2"
+    assert lock["widget_definitions"][0]["chart_spec_version"] == "2.1"
+    release_id = release.json()["data"]["release"]["releaseId"]
+    preview = client.post(f"{_LIB}/installations/preview", headers=h(**{"Idempotency-Key": idem()}),
+                          json={"releaseId": release_id, "workspaceId": ws["workspace"]["id"]})
+    assert preview.status_code == 201, preview.text
+    applied = client.post(f"{_LIB}/installations/apply",
+                          headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}),
+                          json={"previewId": preview.json()["data"]["previewId"]})
+    assert applied.status_code == 200, applied.text
+    wid = ws["workspace"]["id"]
+
+    def check_workspace(workspace, expected):
+        installed = [w for v in workspace["views"] for w in v["widgets"] if w["id"].startswith(payload["id"])]
+        assert len(installed) == 1
+        got = installed[0]
+        assert got["specVersion"] == "2.2" and got["registryVersion"] == _V4
+        assert got["chartSpec"] == expected["chartSpec"]
+        assert got["dependency_pins"] == expected["dependency_pins"]
+        assert got["query"] == payload["query"]
+
+    def check_install(response, expected, expected_lock):
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["installation"]["dependencyLock"] == expected_lock
+        check_workspace(data["workspace"], expected)
+        reloaded = client.get(f"/bff/agora/trading-room/workspaces/{wid}", headers=h())
+        assert reloaded.status_code == 200, reloaded.text
+        check_workspace(reloaded.json()["data"], expected)
+
+    def change_install(previous, action):
+        installation = previous.json()["data"]["installation"]["installationId"]
+        url = f"{_LIB}/installations/{installation}/{action}"
+        preview = client.post(f"{url}-preview", headers=h(**{"Idempotency-Key": idem()}), json={})
+        assert preview.status_code == 201, preview.text
+        return client.post(f"{url}-apply", headers=h(**{"Idempotency-Key": idem(), "If-Match": previous.headers["etag"]}),
+                           json={"previewId": preview.json()["data"]["previewId"]})
+
+    check_install(applied, payload, lock)
+    updated = copy.deepcopy(payload)
+    updated["chartSpec"]["interactions"][0]["params"]["note"] = "second"
+    url = f"{_LIB}/assets/{created.json()['data']['asset']['assetId']}"
+    etag = client.get(url, headers=h()).headers["etag"]
+    patch = client.patch(url, headers=h(**{"Idempotency-Key": idem(), "If-Match": etag}), json={"payload": updated})
+    assert patch.status_code == 200, patch.text
+    second = _publish(client, patch)
+    assert second.status_code == 201, second.text
+    upgraded = change_install(applied, "upgrade")
+    check_install(upgraded, updated, second.json()["data"]["release"]["dependencyLock"])
+    check_install(change_install(upgraded, "rollback"), payload, lock)
+
+
+def test_widget22_negative_controls_are_refused_and_legacy_lock_unchanged():
+    client = _client()
+    wrong = "sha256:" + "0" * 64
+    for override in ({"specVersion": "2.5", "spec_version": "2.5"},
+                     {"specVersion": "latest", "spec_version": "latest"},
+                     {"specVersion": "2.2", "spec_version": "2.1"},  # contradictory aliases
+                     {"registryVersion": "latest", "registry_version": "latest"},
+                     {"registryChecksum": wrong, "registry_checksum": wrong},
+                     {"query": {"filters": {}, "limit": 10}},  # 2.0 query shape under 2.2
+                     {"rendererAdapter": "unknown_renderer", "renderer_adapter": "unknown_renderer"}):
+        r = _create(client, _widget22(**override))
+        assert r.status_code == 422, (override, r.text)
+        assert "render_mode" not in r.text, (override, r.text)  # refused for the intended reason
+    old_chart = _widget22()
+    old_chart["chartSpec"]["spec_version"] = "2.0"  # ChartSpec 2.0 inside WidgetSpec 2.2
+    assert _create(client, old_chart).status_code == 422
+    # legacy (undeclared spec_version) vega widget keeps its 2.0 projection and publishes unchanged
+    legacy = _publish(client, _create(client, _vega_widget()))
+    assert legacy.status_code == 201, legacy.text
+    definition = legacy.json()["data"]["release"]["dependencyLock"]["widget_definitions"][0]
+    assert definition["widget_spec_version"] == "2.0" and definition["chart_spec_version"] == "2.1"
+
+
+def test_unsupported_explicit_chart_spec_version_refused_before_lock():
+    client = _client()
+    for bad in ("latest", "*", "9.9"):
+        plain = _vega_widget()  # legacy shape: no WidgetSpec runtime fields at all
+        for field in ("rendererAdapter", "renderer_adapter", "dependency_pins", "registryVersion",
+                      "registry_version", "registryChecksum"):
+            plain.pop(field)
+        for payload in (plain, _vega_widget(), _widget22()):
+            payload["chartSpec"]["spec_version"] = bad
+            r = _create(client, payload)
+            assert r.status_code == 422, (bad, r.text)
+
+
+_FACTOR_QUERY = {"rule_ref": "factor_momentum_20d", "rule_digest": "7" * 64, "dataset_ref": "tw_price_daily",
+                 "evaluator_semantics_version": "factor_rule_eval.v2", "instrument": "2330", "frequency": "1d",
+                 "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}}
+
+
+def _conflicting_chart_payloads():
+    plain = _vega_widget()  # legacy shape: no WidgetSpec runtime fields at all
+    for field in ("rendererAdapter", "renderer_adapter", "dependency_pins", "registryVersion",
+                  "registry_version", "registryChecksum"):
+        plain.pop(field)
+    for chart_patch in ({"version": "2.0"}, {"adapter": "bogus"}, {"spec_version": ["2.1"]},
+                        {"spec_version": {"a": 1}}):
+        for base in (_vega_widget, _widget22):
+            payload = copy.deepcopy(plain) if base is _vega_widget and chart_patch.get("version") else base()
+            payload["chartSpec"].update(chart_patch)
+            yield chart_patch, payload
+    echarts = _vega_widget(rendererAdapter="echarts", renderer_adapter="echarts")
+    echarts["dependency_pins"].pop("vega")
+    echarts["chartSpec"] = {"version": "2.1", "adapter": "vega_lite"}
+    yield "adapter_conflict", echarts
+    version_only = _vega_widget()
+    version_only["chartSpec"] = {"version": "2.1"}
+    yield "version_only_chart", version_only
+    factor = {**_factor_widget(), "specVersion": "2.2", "renderMode": "chart_spec"}
+    yield "factor_source_trading_query", {**factor, "query": {"strategy_id": "strat-1", "limit": 200}}
+    for digest in ("latest", "*"):
+        yield f"factor_digest_{digest}", {**factor, "query": {**_FACTOR_QUERY, "rule_digest": digest}}
+    yield "trading_source_factor_query", _widget22(query=dict(_FACTOR_QUERY))
+    yield "registry_version_list", _widget22(registryVersion=[_V4], registry_version=[_V4])
+    yield None, {**factor, "query": dict(_FACTOR_QUERY)}  # exact 64-hex pin stays valid
+    legacy = copy.deepcopy(plain)
+    legacy["chartSpec"]["version"] = "2.1"  # agreeing aliases stay valid
+    yield None, legacy
+
+
+def test_conflicting_or_malformed_chart_version_and_adapter_refused_on_library_create():
+    from .library_test_support import h
+    client = _client()
+    for patch, payload in _conflicting_chart_payloads():
+        before = client.get(f"{_LIB}/search?scope=mine&page_size=50", headers=h()).json()["data"]
+        r = _create(client, payload)
+        assert r.status_code == (201 if patch is None else 422), (patch, r.text)
+        if patch is not None:
+            assert client.get(f"{_LIB}/search?scope=mine&page_size=50", headers=h()).json()["data"] == before, patch  # no write
+
+
+_BAD_CONTAINERS22 = [(field, value) for field, values in (("query", ([], False, None, "", 0)),
+                     ("interactions", ({}, False, None, "", 0, 1))) for value in values]
+
+
+@pytest.mark.parametrize("field,value", _BAD_CONTAINERS22)
+def test_widget22_malformed_containers_refused_without_library_write(field, value):
+    from .library_test_support import h
+    client = _client()
+    r = _create(client, _widget22(**{field: value}))
+    assert r.status_code == 422, r.text
+    assert client.get(f"{_LIB}/search?scope=mine", headers=h()).json()["data"]["total"] == 0
+
+
+def test_widget22_empty_interactions_and_legacy_empty_containers_stay_valid():
+    client = _client()
+    for payload in (_widget22(interactions=[]), _vega_widget(query=None), _vega_widget(interactions=None)):
+        created = _create(client, payload)
+        assert created.status_code == 201, created.text
+        assert _publish(client, created).status_code == 201
+
+
+def _template(*widgets):
+    view = {"id": "view-1", "title": "v", "purpose": "p", "order": 1, "layoutTemplate": "grid",
+            "widgets": [{**w, "id": f"{w['id']}_{i}"} for i, w in enumerate(widgets)]}
+    return {"views": [view]}
+
+
+def _factor22(**query):
+    return {**_factor_widget(), "specVersion": "2.2", "renderMode": "chart_spec", "query": {**_FACTOR_QUERY, **query}}
+
+
+@pytest.mark.parametrize("first,second", [
+    (_factor22(), _factor22(rule_digest="8" * 64)),
+    (_factor22(rule_digest="8" * 64), _factor22()),
+    (_plugin_widget("1.0.0"), _plugin_widget("1.1.0")),
+    (_plugin_widget("1.1.0"), _plugin_widget("1.0.0")),
+], ids=["factor-7-8", "factor-8-7", "plugin-old-new", "plugin-new-old"])
+def test_template_conflicting_dependency_pins_refused_without_write(first, second):
+    from .library_test_support import h
+    client = _client()
+    r = _create(client, _template(first, second), kind="workspace_template")
+    assert r.status_code == 422, r.text
+    assert "conflicting" in r.text
+    assert client.get(f"{_LIB}/search?scope=mine", headers=h()).json()["data"]["total"] == 0
+
+
+@pytest.mark.parametrize("widget,lock_key", [(_factor22(), "factor_rules"), (_plugin_widget(), "plugins")])
+def test_template_identical_dependency_pins_lock_once(widget, lock_key):
+    client = _client()
+    created = _create(client, _template(widget, widget), kind="workspace_template")
+    assert created.status_code == 201, created.text
+    release = _publish(client, created)
+    assert release.status_code == 201, release.text
+    assert len(release.json()["data"]["release"]["dependencyLock"][lock_key]) == 1
+
+
+def _install_preview(client, release_id, ws, **body):
+    from .library_test_support import h, idem
+    return client.post(f"{_LIB}/installations/preview", headers=h(**{"Idempotency-Key": idem()}),
+                       json={"releaseId": release_id, "workspaceId": ws["workspace"]["id"], **body})
+
+
+def _apply(client, preview, ws):
+    from .library_test_support import h, idem
+    return client.post(f"{_LIB}/installations/apply", headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}),
+                       json={"previewId": preview.json()["data"]["previewId"]})
+
+
+def _slot_release(client, path):
+    payload = _template(_factor22())
+    payload["parameter_slots"] = [{"slot_id": "opt", "widget_id": "v4_factor_series_0", "path": path,
+                                   "type": "string", "required": True}]
+    release = _publish(client, _create(client, payload, kind="workspace_template"))
+    assert release.status_code == 201, release.text
+    return release.json()["data"]["release"]["releaseId"]
+
+
+@pytest.mark.parametrize("path,value", [
+    ("query.rule_digest", "8" * 64), ("query.rule_ref", "factor_other"), ("query.rule_ref", ""),
+    ("query.rule_version", "other"), ("query.evaluator_semantics_version", "factor_rule_eval.v3"),
+    ("query.parameters.window", "5d"),
+])
+def test_slot_binding_cannot_change_a_locked_factor_pin(path, value):
+    from .library_test_support import h, make_workspace
+    client = _client()
+    ws = make_workspace(client)
+    url = f"/bff/agora/trading-room/workspaces/{ws['workspace']['id']}"
+    before = client.get(url, headers=h()).json()["data"]
+    preview = _install_preview(client, _slot_release(client, path), ws, parameterBindings={"opt": value})
+    assert preview.status_code == 422, preview.text
+    assert preview.json()["detail"]["reason"] == "library_slot_invalid", preview.text
+    assert client.get(url, headers=h()).json()["data"] == before
+
+
+def test_slot_binding_of_instrument_installs():
+    from .library_test_support import make_workspace
+    client = _client()
+    ws = make_workspace(client)
+    preview = _install_preview(client, _slot_release(client, "query.instrument"), ws, parameterBindings={"opt": "2317"})
+    assert preview.status_code == 201, preview.text
+    applied = _apply(client, preview, ws)
+    assert applied.status_code == 200, applied.text
+    queries = [w["query"] for v in applied.json()["data"]["workspace"]["views"] for w in v["widgets"]
+               if w["id"].startswith("v4_factor_series")]
+    assert [(q["instrument"], q["rule_digest"]) for q in queries] == [("2317", "7" * 64)]
+
+
+def _export(client, payload, kind="widget"):
+    from .library_test_support import h, idem
+    created = client.post(f"{_LIB}/assets", headers=h(**{"Idempotency-Key": idem()}),
+                          json={"assetKind": kind, "title": "export proof", "payload": payload, "canExport": True})
+    assert created.status_code == 201, created.text
+    asset_id = created.json()["data"]["asset"]["assetId"]
+    exported = client.post(f"{_LIB}/assets/{asset_id}/export", headers=h(**{"Idempotency-Key": idem()}))
+    assert exported.status_code in (200, 201), exported.text
+    return exported.json()["data"]["package"]
+
+
+def _import(client, package):
+    from .library_test_support import h, idem
+    from .library_models import sha256_hex
+    package = {k: v for k, v in package.items() if k != "package_sha256"}
+    package["package_sha256"] = sha256_hex(package)
+    return client.post(f"{_LIB}/import", headers=h(**{"Idempotency-Key": idem()}), json={"package": package})
+
+
+def _mine(client):
+    from .library_test_support import h
+    return client.get(f"{_LIB}/search?scope=mine&page_size=50", headers=h()).json()["data"]["total"]
+
+
+def _widget21():
+    widget = _vega_widget(version="widget_registry.v2", specVersion="2.1", renderMode="chart_spec")
+    widget["chartSpec"]["spec_version"] = "2.0"
+    return widget
+
+
+@pytest.mark.parametrize("kind,payload,schema", [
+    ("widget", _vega_widget(), "widget_spec/v2"),
+    ("widget", _vega_widget(spec_version="2.0"), "widget_spec/v2"),
+    ("widget", _widget21(), "widget_spec/v2_1"),
+    ("widget", _widget22(), "widget_spec/v2_2"),
+    ("workspace_template", _template(_widget22()), "dashboard_recipe/v2"),
+])
+def test_publish_and_export_bind_schema_to_payload(kind, payload, schema):
+    from .library_test_support import make_app
+    from .store import TradingRoomStore
+
+    store = TradingRoomStore()
+    client = make_app(store)
+    expected = f"https://pantheon/agora/{schema}"
+    release = _publish(client, _create(client, payload, kind))
+    assert release.status_code == 201, release.text
+    assert release.json()["data"]["release"]["dependencyLock"]["content"]["canonical_schema_id"] == expected
+    package = _export(client, payload, kind)
+    assert package["canonical_schema_id"] == package["dependency_lock"]["content"]["canonical_schema_id"] == expected
+    imported = _import(client, package)
+    assert imported.status_code == 201, imported.text
+    assert {rev["canonical_schema_id"] for rev in store.revisions.values()} == {expected}
+
+
+def test_historical_release_read_keeps_original_lock_after_export():
+    from .library_test_support import h, idem, make_app
+    from .store import TradingRoomStore
+
+    store = TradingRoomStore()
+    client = make_app(store)
+    created = client.post(f"{_LIB}/assets", headers=h(**{"Idempotency-Key": idem()}),
+                          json={"assetKind": "widget", "title": "old", "payload": _widget21(), "canExport": True})
+    release_id = _publish(client, created).json()["data"]["release"]["releaseId"]
+    release = store.releases[release_id]
+    revision = store.revisions[release["revision_id"]]
+    # Simulate a pre-fix release whose 2.1 payload was recorded under the old constant.
+    revision["canonical_schema_id"] = "https://pantheon/agora/widget_spec/v2"
+    for row in (revision, release):
+        row["dependency_lock"]["content"]["canonical_schema_id"] = revision["canonical_schema_id"]
+    original = copy.deepcopy((revision, release))
+    url = f"{_LIB}/releases/{release_id}"
+    package = client.post(f"{url}/export", headers=h(**{"Idempotency-Key": idem()})).json()["data"]["package"]
+    assert package["canonical_schema_id"] == "https://pantheon/agora/widget_spec/v2_1"
+    assert _import(client, package).status_code == 201
+    assert client.get(url, headers=h()).json()["data"]["release"]["dependencyLock"] == original[1]["dependency_lock"]
+    assert (store.revisions[revision["revision_id"]], store.releases[release_id]) == original
+
+
+@pytest.mark.parametrize("path,value", [
+    ("canonical_schema_id", "https://pantheon/agora/widget_spec/latest"),
+    ("canonical_schema_id", None),
+    ("dependency_lock.content.canonical_schema_id", "https://pantheon/agora/widget_spec/v2_1"),
+    ("dependency_lock.content", []),
+    ("dependency_lock.content", {}),
+    ("dependency_lock.lock_schema_version", "*"),
+    ("dependency_lock.lock_schema_version", "2.0"),
+    ("dependency_lock.content.content_sha256", "0" * 64),
+    ("dependency_lock.registry", ["*"]),
+    ("dependency_lock.plugins", ["latest"]),
+    ("dependency_lock.vega_runtime", "*"),
+    ("dependency_lock.factor_rules", 1),
+])
+def test_import_rejects_conflicting_identity_before_write(path, value):
+    from .library_test_support import make_app
+    from .store import TradingRoomStore
+
+    store = TradingRoomStore()
+    client = make_app(store)
+    package = _export(client, _widget22())
+    target = package
+    *parents, key = path.split(".")
+    for parent in parents:
+        target = target[parent]
+    target[key] = value
+    before = _mine(client), set(store.assets), set(store.revisions)
+    response = _import(client, package)  # recompute the outer digest to isolate the nested check
+    assert response.status_code == 422, response.text
+    assert (_mine(client), set(store.assets), set(store.revisions)) == before
+
+
+def _definition(**patch):
+    return lambda lock: lock["widget_definitions"][0].update(patch)
+
+
+def _v3_registry(lock):
+    version = "widget_registry.v3"
+    lock["registry"] = {"registry_version": version, "registry_checksum": _checksum(version)}
+
+
+@pytest.mark.parametrize("payload,tamper", [
+    (_widget22(), _definition(widget_spec_version="latest")),
+    (_widget22(), _definition(widget_spec_version="2.0")),
+    (_widget22(), _definition(chart_spec_version="*")),
+    (_widget22(), _definition(chart_spec_version="2.0")),
+    (_widget22(), _definition(chart_spec_version="1.0")),  # "1.0" only from historical locks
+    (_widget22(), _v3_registry),
+    (_widget22(), lambda lock: lock.update(widget_definitions={})),
+    (_widget22(), lambda lock: lock["vega_runtime"].update(adapter_contract_version="9.9.9")),
+    (_factor22(), lambda lock: lock["factor_rules"][0].update(rule_digest="8" * 64)),
+    (_plugin_widget(), lambda lock: lock["plugins"][0].update(plugin_version="1.0.0")),
+], ids=["spec-latest", "spec-2.0", "chart-wildcard", "chart-2.0", "chart-1.0", "registry-v3", "definitions-shape",
+        "vega", "factor", "plugin"])
+def test_import_refuses_a_lock_that_conflicts_with_the_payload(payload, tamper):
+    client = _client()
+    package = _export(client, payload)
+    tamper(package["dependency_lock"])
+    before = _mine(client)
+    r = _import(client, package)
+    assert r.status_code == 422, r.text
+    assert _mine(client) == before  # no write
+
+
+def test_import_accepts_exact_and_historical_locks():
+    client = _client()
+    for payload in (_widget22(), _factor22(), _plugin_widget(), _vega_widget()):
+        package = _export(client, payload)
+        assert _import(client, package).status_code == 201
+        lock = package["dependency_lock"]
+        for definition in lock["widget_definitions"]:  # shape written before widget_spec_version existed
+            definition.pop("widget_spec_version")
+            definition["chart_spec_version"] = "1.0"
+        lock.update(plugins=[], factor_rules=[], vega_runtime=None)
+        package.pop("canonical_schema_id")
+        lock.pop("lock_schema_version")
+        lock["content"].pop("content_sha256")
+        r = _import(client, package)
+        assert r.status_code == 201, r.text
+
+
+def _chartless22(widget_type, source, mode):
+    base = _plugin_widget() if mode == "plugin" else _common("v4_builtin", widget_type, source, {}, [])
+    widget = {**base, "widgetType": widget_type, "dataSource": source, "specVersion": "2.2", "renderMode": mode,
+              "query": {"strategy_id": "strat-1", "limit": 200}, "interactions": [], "registryVersion": _V4,
+              "registryChecksum": _checksum(_V4)}
+    widget.pop("chartSpec")
+    widget.setdefault("dependencyPins", {"registry": {"version": _V4, "checksum": _checksum(_V4)}})
+    return widget
+
+
+@pytest.mark.parametrize("widget", [
+    _chartless22("servant_assessment", "agora.strategy.summary", "builtin"),
+    _chartless22("candidate_funnel", "agora.candidate.members", "plugin"),
+], ids=["builtin", "plugin"])
+def test_chartless_widget22_saves_publishes_and_installs_without_a_dummy_chart(widget):
+    from .library_test_support import make_workspace
+    client = _client()
+    ws = make_workspace(client)
+    created = _create(client, widget)
+    assert created.status_code == 201, created.text
+    release = _publish(client, created)
+    assert release.status_code == 201, release.text
+    definition = release.json()["data"]["release"]["dependencyLock"]["widget_definitions"][0]
+    assert definition["widget_spec_version"] == "2.2" and "chart_spec_version" not in definition
+    preview = _install_preview(client, release.json()["data"]["release"]["releaseId"], ws)
+    assert preview.status_code == 201, preview.text
+    applied = _apply(client, preview, ws)
+    assert applied.status_code == 200, applied.text
+    installed = [w for v in applied.json()["data"]["workspace"]["views"] for w in v["widgets"]
+                 if w["id"].startswith(widget["id"])]
+    assert len(installed) == 1 and "chartSpec" not in installed[0] and installed[0]["specVersion"] == "2.2"
+    assert _create(client, _widget22(chartSpec=None)).status_code == 422
+    missing = _widget22()
+    missing.pop("chartSpec")  # chart_spec render mode still requires a chart
+    assert _create(client, missing).status_code == 422

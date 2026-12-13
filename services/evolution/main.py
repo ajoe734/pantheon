@@ -98,6 +98,7 @@ from evolution_decision import (  # type: ignore
     PAPER_OPERATOR_DECISION_MARKER,
     PaperOperatorConflictError,
     PaperOperatorScopeError,
+    is_paper_operator_decision_scope,
     ThresholdSnapshot,
     normalize_tenant_id,
     utc_now,
@@ -1337,6 +1338,8 @@ def _store_proposed_decision(
     try:
         store.put(decision)
     except EvolutionDecisionError as exc:
+        if "concurrent modification" in str(exc).lower():
+            raise _delivery_conflict(str(exc)) from exc
         raise _domain_error(exc) from exc
     if link_local_postmortem and decision.linked_postmortem_id:
         try:
@@ -1706,6 +1709,7 @@ def _propose_internal(
     response: Response,
     *,
     skip_binding_verification: bool = False,
+    pool_request: Request | None = None,
 ):
     delivery = _validated_delivery_event(body)
     metadata = body.metadata if isinstance(body.metadata, Mapping) else {}
@@ -1753,20 +1757,42 @@ def _propose_internal(
     # lock with delivery admission, so omitting delivery_event is not a bypass
     # around replay ownership or an opportunity to reset review state.
     if delivery is None:
+        policy = pool_request is not None and is_paper_operator_decision_scope(
+            action_type=body.action_type, created_by_id=body.created_by_id,
+            created_by_role=body.created_by_role, metadata=metadata, target_stage=body.target_stage,
+        )
+        if policy:
+            if (body.target_type != EvolutionTargetType.PERSONA
+                    or not body.persona_id or body.persona_id != body.target_id):
+                raise HTTPException(status_code=403, detail="paper_policy_persona_mismatch")
+            # The shared Evolution bearer alone cannot identify the pool cycle.
+            # Authenticate before locking the inbox or reading the stored proposal.
+            _pool_publication_history(pool_request, _authorized_request_tenant(body.tenant_id), body.persona_id)
         with proposal_inbox.locked():
             if proposal_inbox.for_decision_unlocked(body.decision_id):
                 raise _delivery_conflict(
                     "evolution decision is bound to a durable delivery event"
                 )
-            if store.get(body.decision_id) is not None:
-                raise _delivery_conflict(
-                    "decision_id is already occupied by an evolution decision"
-                )
+            existing = store.get(body.decision_id)
+            if existing is not None and (not policy or existing.decision_state != EvolutionDecisionState.PROPOSED):
+                raise _delivery_conflict("decision_id is already occupied by an evolution decision")
             candidate = _build_proposed_decision(
-                body,
-                require_local_postmortem=True,
-                persona_id_override=persona_id_override,
+                body, require_local_postmortem=True, persona_id_override=persona_id_override,
             )
+            if existing is not None:
+                if _immutable_decision_fingerprint(existing) != _immutable_decision_fingerprint(candidate):
+                    raise _delivery_conflict("paper operator proposal does not match the stored decision")
+                # A retry may settle an identical pre-policy proposal. Keep its
+                # creation time and snapshot so a racing operator always fences us.
+                candidate = existing
+                response.status_code = 200
+            if policy:
+                try:
+                    candidate.apply_paper_operator_policy(actor_tenant_id=candidate.tenant_id)
+                except PaperOperatorConflictError as exc:
+                    raise _delivery_conflict(str(exc)) from exc
+                except EvolutionDecisionError as exc:
+                    raise _domain_error(exc) from exc
             _store_proposed_decision(candidate)
         return _decision_to_response(candidate)
 
@@ -1874,9 +1900,9 @@ def _propose_internal(
 
 
 @app.post("/api/evolution/proposals", status_code=201, response_model=DecisionResponse)
-def propose(body: ProposeRequest, response: Response):
+def propose(body: ProposeRequest, response: Response, request: Request):
     """
-    Create a new EvolutionDecision in the ``proposed`` state.
+    Create a proposal, applying the paper policy for authenticated pool escalations.
 
     Enforcement
     -----------
@@ -1888,7 +1914,9 @@ def propose(body: ProposeRequest, response: Response):
       caller-supplied value must match the inferred value.
     - Single-active-rule: the target must not already have an active decision.
     """
-    return _propose_internal(body, response, skip_binding_verification=False)
+    return _propose_internal(
+        body, response, pool_request=request if "x-pool-publication-authorization" in request.headers else None,
+    )
 
 
 @app.post(
@@ -2576,7 +2604,7 @@ class SupersedePoolPublicationRequest(BaseModel):
     note: str
 
 
-def _confirmed_publication_authority(request: Request, body: SupersedePoolPublicationRequest) -> None:
+def _pool_publication_history(request: Request, tenant_id: str, persona_id: str) -> Mapping[str, Any]:
     """Ask the existing BFF owner to authenticate the service and read its pins.
 
     The shared Evolution bearer scopes the tenant, but cannot identify persona-svc.
@@ -2586,17 +2614,15 @@ def _confirmed_publication_authority(request: Request, body: SupersedePoolPublic
     from urllib.error import HTTPError, URLError
     from urllib.parse import quote
     from urllib.request import Request as OwnerRequest, urlopen
-    from services.control_plane.persona.pool_policy import latest_publication
-    from services.persona.pool_publish_port import membership_digest
 
     credential = request.headers.get("x-pool-publication-authorization", "")
     if not credential.startswith("Bearer ") or not credential[7:].strip():
         raise HTTPException(status_code=403, detail="pool_publication_service_authority_required")
     base = os.getenv("PANTHEON_BFF_URL", "http://operator-bff:8001").rstrip("/")
-    path = f"/bff/personas/{quote(body.persona_id, safe='')}/strategy-pool/publish-history"
+    path = f"/bff/personas/{quote(persona_id, safe='')}/strategy-pool/publish-history"
     try:
         with urlopen(OwnerRequest(base + path, headers={"Authorization": credential,
-                     "X-Tenant-Id": body.tenant_id}), timeout=15) as response:
+                     "X-Tenant-Id": tenant_id}), timeout=15) as response:
             payload = json.load(response)
     except HTTPError as exc:
         raise HTTPException(status_code=403 if exc.code in (401, 403) else 503,
@@ -2606,14 +2632,27 @@ def _confirmed_publication_authority(request: Request, body: SupersedePoolPublic
     try:
         authority = payload["meta"]["publication_authority"]
         history = payload["data"]
-        confirmed = latest_publication(history)
-        current = history.get("current_envelope") or {}
         valid = (authority.get("strict_auth") is True
                  and authority.get("subject") == "persona-pool-cycle"
                  and "persona_pool_publisher" in authority.get("roles", [])
-                 and authority.get("tenant_id") == body.tenant_id
-                 and authority.get("persona_id") == body.persona_id
-                 and confirmed is not None and confirmed.get("status") == "published"
+                 and authority.get("tenant_id") == tenant_id
+                 and authority.get("persona_id") == persona_id)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise HTTPException(status_code=403, detail="pool_publication_authority_binding_mismatch")
+    return history
+
+
+def _confirmed_publication_authority(request: Request, body: SupersedePoolPublicationRequest) -> None:
+    from services.control_plane.persona.pool_policy import latest_publication
+    from services.persona.pool_publish_port import membership_digest
+
+    history = _pool_publication_history(request, body.tenant_id, body.persona_id)
+    try:
+        confirmed = latest_publication(history)
+        current = history.get("current_envelope") or {}
+        valid = (confirmed is not None and confirmed.get("status") == "published"
                  and confirmed.get("approval_decision_id") == body.superseded_by
                  and current.get("pool_version") == confirmed["pool_version"]
                  and current.get("artifact_id") == confirmed["envelope_artifact_id"]

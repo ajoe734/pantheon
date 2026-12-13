@@ -81,6 +81,19 @@ Run: `python3 -m unittest scripts.test_measure_hosted_storage scripts.test_dev_s
 | `infrastructure_health` | 7 days | `PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS=7` | Protects any `event_id` referenced by `incident.incident_cases`, `incident.postmortems`, `incidents.json`, or BFF `downstream_health.sqlite3`; never deletes rows above `safe_ingested_seq`. |
 | All other non-permanent `public.telemetry_events` rows | 14 days (2026-11-25 operator decision) | `PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14` | Never deletes rows above `safe_ingested_seq`; protects all incident/postmortem-referenced `event_id`s; preserves per-runtime snapshot/valuation anchors (`pnl_snapshot`, `drawdown_snapshot`, `position_snapshot`, `reconciliation_completed`/`reconciliation_failed`, distinct `quarter_equity.v1` valuation observations, binding oldest/newest/lifecycle anchors) and permanent canonical deploy/governance/fill/order/decision/episode rows (`< 15 KB/day` = `< 0.5 MB/month`). |
 
+## Dev restore whole-env host file (`DEV-RESTORE-WHOLE-CONTAINER-ENV-20261212`, `runtime_budgets`)
+
+One private host file, `release-artifacts/restore-env.json` (the manifest entry is
+`release-artifacts/restore-env.json` in `storage-manifest.json` `runtime_budgets`; the discovery check does
+not list `scripts/`, so this entry is registered by hand). Count: exactly 1 (cap of one file). Size: about
+104 KB of raw `Config.Env` on hosted dev (58 containers, 103626 bytes measured 2026-12-10), about 125 KB as the
+file, hard cap 512 KiB. Growth per day: 0 (each capture replaces the file whole). Mode 0600 in the owner-private
+artifact root; never uploaded, printed or logged. Cleanup: removed by the workflow when the switch ends, only if
+the recorded run, attempt and candidate match. Cleanup and publication lock the same directory without a lock file.
+Matching cleanup and the next capture sweep interrupted `images/.restore-*` stages and `.restoreenv-tmp-*` files.
+Each capture replaces any surviving environment file.
+Details: `docs/deployment/dev-exact-artifact-rollback.md` "Whole container env".
+
 ## Bounded in-memory runtime caches (0 persistent writers)
 
 | cache | owner | cadence | hosted size & count | growth/day | cap & cleanup |

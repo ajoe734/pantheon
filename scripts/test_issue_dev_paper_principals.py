@@ -90,6 +90,50 @@ def test_real_verifier_rejects_wrong_or_expired_token(overrides):
         verify(token, **overrides)
 
 
+def test_fresh_capture_keeps_expired_proposer_jwt_but_configured_file_takes_precedence(tmp_path):
+    from scripts import dev_release_artifacts as artifacts
+    from services.service_token_file import configured_service_token
+
+    variable = "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN"
+    capture = NOW + 25 * 3600
+    old = issue_environment(configured(), now=NOW)
+    fresh = issue_environment(configured(), now=capture)
+    assert verify(old[variable])["exp"] == NOW + 24 * 3600
+    with pytest.raises(AuthError):
+        verify(old[variable], now=capture + 5)
+    token_file = tmp_path / variable
+    token_file.write_text(fresh[variable])
+    token_file.chmod(0o600)
+    env = {"operator-bff": {
+        "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID": old["PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID"],
+        variable: old[variable], variable + "_FILE": str(token_file),
+        "GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED": "true",
+    }}
+    artifacts.write_restore_env(tmp_path, env, now=capture,
+                                identity={"run_id": "26001", "attempt": "1", "candidate_id": "c" * 64})
+    loaded = artifacts.load_restore_env(tmp_path, now=capture + 5)
+    assert loaded == env
+    selected = configured_service_token(variable, loaded["operator-bff"])
+    assert selected == fresh[variable]
+    assert verify(selected, now=capture + 5)["iat"] == capture
+    token_file.unlink()
+    with pytest.raises(RuntimeError):
+        configured_service_token(variable, loaded["operator-bff"])
+    assert configured_service_token(variable, {variable: old[variable]}) == old[variable]
+
+
+def test_evolution_and_consultation_tokens_are_passed_through_across_jwt_renewal():
+    tokens = {"EVOLUTION_AUTH_TOKEN": "fixture-evolution", "CONSULTATION_SERVICE_TOKEN": "fixture-service",
+              "CONSULTATION_API_TOKEN": "fixture-api"}
+    for issued in (NOW, NOW + TTL_SECONDS + issuer.REFRESH_SECONDS):
+        values = issue_environment({**configured(), **tokens}, now=issued)
+        assert {key: values[key] for key in tokens} == tokens
+        assert not any(key in names for names in CONSUMER_FILES.values() for key in tokens)
+        fallback = issue_environment({**configured(), "CONSULTATION_SERVICE_TOKEN": tokens["CONSULTATION_SERVICE_TOKEN"]},
+                                     now=issued)
+        assert fallback["CONSULTATION_API_TOKEN"] == tokens["CONSULTATION_SERVICE_TOKEN"]
+
+
 @pytest.mark.parametrize("variable", READERS)
 def test_readers_do_not_have_product_write_roles(variable):
     token = issue_environment(configured())[variable]
@@ -1570,67 +1614,21 @@ def test_persistent_secret_file_does_not_chmod_preexisting_parent_dir(tmp_path):
     assert existing_parent.stat().st_mode & 0o777 == 0o755
 
 
-def _runtime_env(tmp_path, with_broker=True, with_mcp=True):
-    secrets = tmp_path / "secrets"
-    secrets.mkdir(mode=0o700)
-    env = {"PANTHEON_ENV": "dev", "PANTHEON_SECRETS_DIR": str(secrets),
-           "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(secrets / "broker.token")}
-    if with_broker:
-        (secrets / "broker.token").write_text("b" * 40)
-        (secrets / "broker.token").chmod(0o600)
-    if with_mcp:
-        for _, _, default in issuer.DEV_P2_MCP_SECRET_SPECS:
-            path = secrets / Path(default).name
-            path.write_text("m" * 40)
-            path.chmod(0o600)
-    return env, secrets
+def test_only_one_env_path_remains_the_interim_runtime_env_helper_is_gone(tmp_path, monkeypatch, capsys):
+    """DEV-RESTORE-WHOLE-CONTAINER-ENV-20261212 AC4.
 
-
-def test_runtime_environment_reads_existing_files_without_jwt(tmp_path):
-    env, _ = _runtime_env(tmp_path)
-    values = issuer.runtime_environment(env)
-    assert values["PERSONA_TOOL_BROKER_ENABLED"] == "true"
-    assert values["PERSONA_TOOL_BROKER_TOKEN"] == "b" * 40
-    assert values["PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED"] == "true"
-    for variable, _, _ in issuer.DEV_P2_MCP_SECRET_SPECS:
-        assert values[variable] == "m" * 40
-    assert not any("JWT" in key or "PRINCIPAL" in key for key in values)
-
-
-def test_runtime_environment_never_creates_files_and_omits_partial_groups(tmp_path):
-    env, secrets = _runtime_env(tmp_path, with_broker=False, with_mcp=False)
-    assert issuer.runtime_environment(env) == {}
-    assert list(secrets.iterdir()) == []
-    env, secrets = _runtime_env(tmp_path / "x", with_broker=True, with_mcp=True) if (tmp_path / "x").mkdir() is None else (None, None)
-    (secrets / Path(issuer.DEV_P2_MCP_SECRET_SPECS[0][2]).name).unlink()
-    values = issuer.runtime_environment(env)
-    assert "PERSONA_TOOL_BROKER_TOKEN" in values
-    assert "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED" not in values
-
-
-def test_runtime_environment_rejects_symlink_empty_and_non_dev(tmp_path):
-    env, secrets = _runtime_env(tmp_path)
-    (secrets / "broker.token").write_text("")
-    assert "PERSONA_TOOL_BROKER_TOKEN" not in issuer.runtime_environment(env)
-    (secrets / "broker.token").unlink()
-    (secrets / "real").write_text("z" * 40)
-    (secrets / "broker.token").symlink_to(secrets / "real")
-    assert "PERSONA_TOOL_BROKER_TOKEN" not in issuer.runtime_environment(env)
-    with pytest.raises(ValueError):
-        issuer.runtime_environment({**env, "PANTHEON_ENV": "prod"})
-
-
-def test_cli_output_runtime_env_is_exclusive_and_hides_values(tmp_path, monkeypatch, capsys):
-    env, _ = _runtime_env(tmp_path)
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    out = tmp_path / "rt.env"
-    monkeypatch.setattr("sys.argv", ["x", "--output-runtime-env", str(out)])
-    assert issuer.main() == 0
-    assert "export PERSONA_TOOL_BROKER_ENABLED=true" in out.read_text()
-    assert oct(out.stat().st_mode & 0o777) == "0o600"
-    assert "b" * 40 not in capsys.readouterr().out
-    monkeypatch.setattr("sys.argv", ["x", "--output-runtime-env", str(out), "--revoke"])
+    Replaces the four tests of the interim ``--output-runtime-env`` helper (it re-read broker and P2 MCP
+    secret files into a shell environment for a restore). A restore now applies the container's whole
+    captured env, so that second path is deleted: the function and the flag no longer exist, and the
+    behaviour those tests protected (broker/P2 values survive a compensating restore) is covered by the
+    whole-stack restore tests in test_dev_release_artifacts.py. The normal deploy issuance of the same
+    files (broker_environment / persona_mcp_environment) is unchanged and still tested above.
+    """
+    assert not hasattr(issuer, "runtime_environment") and not hasattr(issuer, "_existing_secret_value")
+    monkeypatch.setattr("sys.argv", ["x", "--output-runtime-env", str(tmp_path / "rt.env")])
     with pytest.raises(SystemExit) as exc:
         issuer.main()
     assert exc.value.code == 2
+    usage = capsys.readouterr().err
+    assert "--output-env" in usage and "runtime" not in usage.split("error:")[0]
+    assert not (tmp_path / "rt.env").exists()

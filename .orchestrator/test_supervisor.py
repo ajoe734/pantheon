@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import supervisor
+import dispatch_policy
 import runtime_state
 import common
 from adapters.base import DeliveryResult
@@ -2182,6 +2183,194 @@ class OrphanUnmergedWorktreeStalenessTests(unittest.TestCase):
                 supervisor.prune_orphan_worktrees(config, state)
 
             self.assertTrue(worktree_path.exists())
+
+    def test_failed_dirty_archive_is_not_repeated_while_status_is_unchanged(self) -> None:
+        # 2026-12-10: an unarchivable worktree was copied again every tick and
+        # 98 partial copies filled the host disk.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _repo_root, worktree_path = self._make_repo_with_unmerged_worktree(
+                root, commit_age_days=30
+            )
+            cleanup = config["worker_worktree_cleanup"]
+            cleanup["archive_max_file_bytes"] = 8
+            cleanup["orphan_prune_interval_seconds"] = 0
+            (worktree_path / "draft.txt").write_text("uncommitted work over the cap\n", encoding="utf-8")
+            state: dict[str, object] = {"worker_worktrees": {"leases": {}}, "workers": {}}
+            key = str(worktree_path.resolve())
+            real_archive = worker_workspace._archive_dirty_worktree
+
+            with (
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+                mock.patch.object(
+                    worker_workspace, "_archive_dirty_worktree", wraps=real_archive
+                ) as archive,
+            ):
+                supervisor.prune_orphan_worktrees(config, state)
+                supervisor.prune_orphan_worktrees(config, state)
+                self.assertEqual(archive.call_count, 1)
+                failures = state["worker_worktree_cleanup"]["archive_failures"]
+                self.assertEqual(failures[key]["reason"], "incomplete")
+                self.assertEqual(failures[key]["attempts"], 1)
+                details = state["worker_worktree_cleanup"]["last_run"]["details"]
+                self.assertIn({"path": key, "disposition": "archive_failed_unchanged"}, details)
+
+                (worktree_path / "second draft.txt").write_text("more\n", encoding="utf-8")
+                supervisor.prune_orphan_worktrees(config, state)
+                self.assertEqual(archive.call_count, 2)
+
+                failures[key]["failed_at"] = "2026-01-01T00:00:00Z"
+                supervisor.prune_orphan_worktrees(config, state)
+                self.assertEqual(archive.call_count, 3)
+                self.assertEqual(failures[key]["attempts"], 2)
+
+            self.assertTrue(worktree_path.exists())
+            archive_root = root / "archive"
+            self.assertEqual(list(archive_root.iterdir()) if archive_root.exists() else [], [])
+            notices = [
+                call.args[1]
+                for call in activity.call_args_list
+                if call.args[1].get("type") == "worktree_archive_failed"
+            ]
+            # One notice per distinct worktree state, not one per retry.
+            self.assertEqual(len(notices), 2)
+
+            self._git(_repo_root, "worktree", "remove", "--force", str(worktree_path))
+            with mock.patch.object(supervisor, "write_activity_log"):
+                supervisor.prune_orphan_worktrees(config, state)
+            self.assertNotIn(key, state["worker_worktree_cleanup"]["archive_failures"])
+
+    def test_dirty_worktree_with_links_and_nested_repo_is_archived_and_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _repo_root, worktree_path = self._make_repo_with_unmerged_worktree(
+                root, commit_age_days=30
+            )
+            nested = worktree_path / ".wcs-work" / "repo"
+            nested.mkdir(parents=True)
+            self._git(nested, "init", "-q")
+            (nested / "copy.txt").write_text("scratch copy\n", encoding="utf-8")
+            (worktree_path / "link").symlink_to(root / "outside")
+            state: dict[str, object] = {"worker_worktrees": {"leases": {}}, "workers": {}}
+
+            with mock.patch.object(supervisor, "write_activity_log"):
+                supervisor.prune_orphan_worktrees(config, state)
+
+            self.assertFalse(worktree_path.exists())
+            manifests = list((root / "archive").glob("*/manifest.json"))
+            self.assertEqual(len(manifests), 1)
+            manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+            self.assertTrue(manifest["complete"])
+            self.assertEqual(manifest["symlinks"], {"link": str(root / "outside")})
+            self.assertIn(".wcs-work/repo/", manifest["trees"])
+
+
+class HostStorageDispatchGateTests(unittest.TestCase):
+    def _config(self, root: Path, floor: float) -> dict[str, object]:
+        config = config_fixture(root)
+        config["ready_dispatcher"]["min_host_disk_free_gb"] = floor
+        config["worker_worktrees"] = {"root": str(root / "worktrees")}
+        config["worker_worktree_cleanup"] = {
+            "archive_root": str(root / "archive"),
+            "worker_temp_root": str(root / "temp"),
+        }
+        return config
+
+    def test_low_disk_pauses_dispatch_once_and_resumes_with_margin(self) -> None:
+        gib = worker_workspace.host_storage.GIB
+        readings = iter(
+            [(80 * gib, "/"), (79 * gib, "/"), (12 * gib, "/"), (31 * gib, "/"), (40 * gib, "/")]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            config = self._config(Path(directory), 30)
+            state: dict[str, object] = {}
+            with (
+                mock.patch.object(
+                    worker_workspace.host_storage, "free_bytes", side_effect=lambda _paths: next(readings)
+                ),
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+            ):
+                self.assertTrue(supervisor.refresh_host_storage(config, state))
+                self.assertFalse(supervisor.refresh_host_storage(config, state))
+                self.assertFalse(dispatch_policy.host_storage_dispatch_blocked(state))
+                self.assertTrue(supervisor.refresh_host_storage(config, state))
+                self.assertTrue(dispatch_policy.host_storage_dispatch_blocked(state))
+                self.assertEqual(state["host_storage"]["free_gb"], 12.0)
+                # 31 GiB is above the floor but inside the recovery margin.
+                self.assertFalse(supervisor.refresh_host_storage(config, state))
+                self.assertTrue(dispatch_policy.host_storage_dispatch_blocked(state))
+                self.assertTrue(supervisor.refresh_host_storage(config, state))
+                self.assertFalse(dispatch_policy.host_storage_dispatch_blocked(state))
+            self.assertEqual(
+                [call.args[1]["type"] for call in activity.call_args_list],
+                ["host_storage_low", "host_storage_recovered"],
+            )
+
+    def test_low_disk_pause_survives_the_runtime_state_save_and_reload(self) -> None:
+        gib = worker_workspace.host_storage.GIB
+        readings = iter([(12 * gib, "/"), (13 * gib, "/"), (40 * gib, "/")])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".orchestrator").mkdir()
+            config = self._config(root, 30)
+            runtime_state.save_runtime_state(config, runtime_state.default_state())
+
+            def cycle() -> bool:
+                # One supervisor cycle: load the cache, refresh, persist.
+                state = runtime_state.load_runtime_state(config)
+                changed = supervisor.refresh_host_storage(config, state)
+                runtime_state.save_runtime_state(config, state)
+                return changed
+
+            with (
+                mock.patch.object(
+                    worker_workspace.host_storage, "free_bytes", side_effect=lambda _paths: next(readings)
+                ),
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+            ):
+                self.assertTrue(cycle())
+                self.assertTrue(dispatch_policy.host_storage_dispatch_blocked(runtime_state.load_runtime_state(config)))
+                self.assertFalse(cycle())
+                self.assertTrue(dispatch_policy.host_storage_dispatch_blocked(runtime_state.load_runtime_state(config)))
+                self.assertTrue(cycle())
+                self.assertFalse(dispatch_policy.host_storage_dispatch_blocked(runtime_state.load_runtime_state(config)))
+            self.assertEqual(
+                [call.args[1]["type"] for call in activity.call_args_list],
+                ["host_storage_low", "host_storage_recovered"],
+            )
+
+    def test_disabled_floor_clears_a_previous_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = self._config(Path(directory), 0)
+            state: dict[str, object] = {"host_storage": {"low": True, "min_free_gb": 30}}
+            with mock.patch.object(supervisor, "write_activity_log"):
+                self.assertTrue(supervisor.refresh_host_storage(config, state))
+                self.assertFalse(dispatch_policy.host_storage_dispatch_blocked(state))
+                self.assertFalse(supervisor.refresh_host_storage(config, state))
+
+    def test_reserved_prune_phase_refreshes_the_gate_after_cleanup(self) -> None:
+        order: list[str] = []
+        with (
+            mock.patch.object(
+                supervisor, "prune_orphan_worktrees", side_effect=lambda *a, **k: order.append("prune") or False
+            ),
+            mock.patch.object(
+                supervisor,
+                "cleanup_inactive_worker_worktrees",
+                side_effect=lambda *a, **k: order.append("cleanup") or False,
+            ),
+            mock.patch.object(
+                supervisor, "refresh_host_storage", side_effect=lambda *a: order.append("refresh") or True
+            ),
+        ):
+            self.assertTrue(supervisor._run_reserved_worktree_prunes({}, {}))
+        self.assertEqual(order, ["prune", "cleanup", "refresh"])
+        with (
+            mock.patch.object(supervisor, "prune_orphan_worktrees", return_value=True),
+            mock.patch.object(supervisor, "cleanup_inactive_worker_worktrees", return_value=False),
+            mock.patch.object(supervisor, "refresh_host_storage", side_effect=OSError("statvfs")),
+        ):
+            self.assertTrue(supervisor._run_reserved_worktree_prunes({}, {}))
 
 
 class RuntimeConfigurationContractTests(unittest.TestCase):
@@ -7813,10 +8002,11 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         queue_event_id: str = "evt-lost-1",
         agent_id: str = "codex",
         generation: int = 1,
+        task_id: str = "TASK-1",
     ) -> dict[str, object]:
         worker: dict[str, object] = {
             "run_id": run_id,
-            "task_id": "TASK-1",
+            "task_id": task_id,
             "task_generation": generation,
             "provider": agent_id,
             "agent_id": agent_id,
@@ -7834,7 +8024,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             },
         }
         worker["process_generation"] = supervisor.worker_process_generation_id(
-            task_id="TASK-1",
+            task_id=task_id,
             worker_run_id=run_id,
             queue_event_id=queue_event_id,
             pid=1234,
@@ -7853,16 +8043,269 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             {
                 "event_id": event_id,
                 "event_key": f"key-{event_id}",
-                "task_id": "TASK-1",
+                "task_id": worker["task_id"],
                 "task_generation": worker["task_generation"],
                 "target_agent": worker["agent_id"],
                 "delivery_endpoint_id": worker["agent_id"],
                 "reason": reason,
-                "metadata": {"task": {"id": "TASK-1"}},
+                "metadata": {"task": {"id": worker["task_id"]}},
             },
         )
         state["queue"]["events"][event_id]["status"] = "started"
         state["workers"][str(worker["run_id"])] = worker
+
+    def _agora_review(self, *, authors=None, generation=54):
+        """Rebuild the #8850 author distribution in a separate local Git database."""
+        self._add_agent("claude2", "Claude2")
+        self._add_agent("antigravity", "Antigravity")
+        task_id = "AGORA-VIZ-R2-SPEC-CONSUMER-BE-20261212"
+        source = self.root.parent / "source"
+        source.mkdir()
+        self.config["coordination"] = {"repositories": {"pantheon": {"local_path": str(source)}}}
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "user.name=test", "-c", "user.email=test@example.org", *args],
+                cwd=source, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+
+        def commit(agent, task=task_id):
+            git("commit", "--allow-empty", "-qm",
+                f"{task}: edit\n\nLLM-Agent: {agent}\nTask-ID: {task}\nReviewer: Claude2")
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q")
+        base = commit("Claude2")
+        commits = {}
+        for author in authors or ["Claude2"] * 14 + ["Antigravity2"] * 2 + ["Codex"] * 3:
+            head = commit(author)
+            commits.setdefault(author, []).append(head)
+        # Even the same task on a later ref must not influence this binding.
+        commit("Antigravity")
+        task = task_fixture(task_id, status="review", reviewer="Claude2")
+        task.update(generation=generation, delivery_binding={
+            **review_admission_binding(task_id, head_sha=head), "pr": 8850, "base_sha": base,
+            "repository": "ajoe734/pantheon",
+        })
+        self.config["task_state_store"]["event_log"] = str(self.root.parent / "runtime" / "review.jsonl")
+        self.status.update(tasks=[task], agents=[], handoffs=[{
+            "task_id": task_id, "from": "Codex", "to": "Claude2",
+            "message": "Review the frozen PR", "status": "pending", "created_at": supervisor.utc_now(),
+        }])
+        rewrite_task_state_store.append_state_commit(
+            self.config["task_state_store"]["event_log"], self.status, source="test-review-dispatch"
+        )
+        return task, commits
+
+    def _review_plan(self, state):
+        return supervisor.build_dispatch_plan(
+            self.config, state, supervisor.load_status(self.config),
+            supervisor.queue_events(state), live_total=0,
+        )
+
+    def test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches(self):
+        task, commits = self._agora_review()
+        state = self._state()
+        plan = self._review_plan(state)
+        self.assertEqual(plan["events"], [])
+        [(expected, message)] = plan["review_holds"]
+        self.assertIn("reviewer_authored_head: Claude2", message)
+        for sha in commits["Claude2"]:
+            self.assertIn(sha, message)
+        for sha in commits["Antigravity2"] + commits["Codex"]:
+            self.assertNotIn(sha, message.split(" on head ")[0])
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
+            self.assertFalse(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
+        self.assertFalse(supervisor.persist_task_reassignment(
+            self.config, task_id=task["id"], new_owner="Codex", new_reviewer="Antigravity",
+            message="automatic fallback",
+        ))
+        self.assertEqual(self._review_plan(state)["events"], [])
+        status = supervisor.load_status(self.config)
+        held = status["tasks"][0]
+        self.assertEqual((held["waiting_for"], held["next"]), ("Human/Ops", message))
+        self.assertEqual(held["delivery_binding"], task["delivery_binding"])
+        runtime = Path(self.config["paths"]["state_file"])
+        runtime.write_text(json.dumps(dict(state, version=2)))
+        with (
+            mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"),
+            mock.patch.object(ai_status, "load_config", return_value=self.config),
+            mock.patch.object(ai_status, "_resolve_runtime_source_leaf", return_value=runtime),
+            mock.patch.object(ai_status, "load_archived_snapshot", return_value=None),
+            mock.patch.object(ai_status, "append_log") as audit,
+        ):
+            with self.assertRaises(SystemExit) as exc:
+                ai_status.command_assign(status, [task["id"], "Codex", "Antigravity2"])
+            for sha in commits["Antigravity2"]:
+                self.assertIn(sha, str(exc.exception))
+            audit.assert_not_called()
+            ai_status.command_assign(status, [task["id"], "Codex", "Antigravity"])
+            audit.assert_called_once()
+        self.assertNotIn("waiting_for", held)
+        self.assertEqual(held["generation"], 55)
+        supervisor.write_status(self.config, status, source="test-operator-assign")
+        replacement = self._review_plan(state)
+        [event] = replacement["events"]
+        self.assertEqual(event["reason"], supervisor.REASON_REVIEW_READY)
+        self.assertEqual(event["target_agent"], "Antigravity")
+        self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, replacement))
+
+    def test_reviewer_authored_head_reopen_releases_only_the_old_head_hold(self):
+        task, commits = self._agora_review(authors=["Codex", "Claude2", "Codex"])
+        state = self._state()
+        [(expected, message)] = self._review_plan(state)["review_holds"]
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
+        held = supervisor.load_status(self.config)
+        # Resubmit just the owner commit preceding the conflicting change.
+        binding = dict(task["delivery_binding"], head_sha=commits["Codex"][0])
+        for actor in ("Codex", "Claude2", "Human/Ops"):
+            with (
+                self.subTest(actor=actor),
+                mock.patch.object(ai_status, "current_actor", return_value=actor) as current,
+                mock.patch.object(ai_status, "consume_external_mutation_preflight", return_value={}) as preflight,
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                if actor != "Human/Ops":
+                    other = copy.deepcopy(held)
+                    other["tasks"][0]["next"] = "Operator paused review"
+                    ai_status.command_reopen(other, [task["id"], "Rework"])
+                    self.assertEqual(other["tasks"][0]["waiting_for"], "Human/Ops")
+                status = copy.deepcopy(held)
+                ai_status.command_reopen(status, [task["id"], "Drop conflicting change"])
+                reopened = status["tasks"][0]
+                self.assertNotIn("waiting_for", reopened)
+                self.assertNotIn("delivery_binding", reopened)
+                supervisor.write_status(self.config, status, source="test-reopen")
+                [owner] = self._review_plan(state)["events"]
+                self.assertEqual((owner["target_agent"], owner["reason"]), ("Codex", supervisor.REASON_OWNED_IN_PROGRESS))
+                current.return_value = "Codex"
+                preflight.return_value = {"delivery_binding": binding}
+                with mock.patch.object(Path, "cwd", return_value=self.root.parent / "source"):
+                    ai_status.command_handoff(status, [task["id"], "Claude2", "Review owner change"])
+                supervisor.write_status(self.config, status, source="test-handoff")
+                plan = self._review_plan(state)
+                self.assertEqual(plan["review_holds"], [])
+                [review] = plan["events"]
+                self.assertEqual((review["target_agent"], review["reason"]), ("Claude2", supervisor.REASON_REVIEW_READY))
+
+    def test_reviewer_authored_head_queued_before_promotion_never_launches(self):
+        task, commits = self._agora_review(authors=["Claude2", "Codex"])
+        state = self._state()
+        with mock.patch.object(supervisor, "_review_author_conflict", return_value=""):
+            plan = self._review_plan(state)
+            self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, plan))
+        with (
+            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox),
+            mock.patch.object(supervisor, "load_runtime_state", return_value=state),
+            mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+            mock.patch.object(supervisor, "check_worker_tree_clean", return_value=(True, None)),
+            mock.patch.object(supervisor, "start_worker_for_request") as launch,
+        ):
+            self.assertTrue(supervisor.process_queue(self.config, state))
+            launch.assert_not_called()
+        [record] = state["queue"]["events"].values()
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["skip_reason"], "reviewer_authored_head")
+        held = supervisor.load_status(self.config)["tasks"][0]
+        self.assertIn(commits["Claude2"][0], held["next"])
+        self.assertEqual(held["waiting_for"], "Human/Ops")
+        self.assertEqual(held["status"], "review")
+
+    def test_reviewer_authored_head_lost_lease_is_held_without_replacement(self):
+        task, _ = self._agora_review(generation=52)
+        state = self._state()
+        worker = self._worker(agent_id="claude2", generation=52, task_id=task["id"])
+        worker["request_snapshot"]["reason"] = supervisor.REASON_REVIEW_READY
+        self._store_started(state, worker)
+        record = state["queue"]["events"][worker["queue_event_id"]]
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.persist_reviewer_authored_head_hold(
+                self.config, task, supervisor._review_author_conflict(self.config, task)))
+            self.assertTrue(supervisor.recover_lost_worker_lease(
+                self.config, state, worker, reason_kind="worker_process_missing", reason="no verdict"))
+            supervisor.reconcile_pending_worker_recoveries(self.config, state)
+        status = supervisor.load_status(self.config)
+        held = status["tasks"][0]
+        receipt = supervisor._canonical_worker_recovery_receipt(status, held)
+        self.assertEqual((receipt["status"], receipt["fence_generation"]), ("held", 53))
+        self.assertEqual(held["generation"], 53)
+        self.assertFalse(supervisor.task_has_active_worker_recovery(held))
+        self.assertEqual(worker["status"], "superseded")
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(self._review_plan(state)["events"], [])
+
+    def test_reviewer_authored_head_first_detected_on_lease_loss(self):
+        task, commits = self._agora_review(authors=["Claude2", "Codex"], generation=52)
+        state = self._state()
+        worker = self._worker(agent_id="claude2", generation=52, task_id=task["id"])
+        worker["request_snapshot"]["reason"] = supervisor.REASON_REVIEW_READY
+        self._store_started(state, worker)
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.recover_lost_worker_lease(
+                self.config, state, worker, reason_kind="worker_process_missing", reason="no verdict"))
+        status = supervisor.load_status(self.config)
+        held = status["tasks"][0]
+        self.assertEqual(held["waiting_for"], "Human/Ops")
+        self.assertIn(commits["Claude2"][0], held["next"])
+        receipt = supervisor._canonical_worker_recovery_receipt(status, held)
+        self.assertEqual((receipt["status"], receipt["fence_generation"]), ("held", 53))
+        self.assertFalse(supervisor.task_has_active_worker_recovery(held))
+        self.assertEqual(self._review_plan(state)["events"], [])
+
+    def test_reviewer_authored_head_releases_existing_recovery_on_restart(self):
+        task, _ = self._agora_review()
+        for phase in ("pending", "reassigned"):
+            with self.subTest(phase=phase):
+                state = self._state()
+                worker = self._worker(agent_id="claude2", generation=53, task_id=task["id"])
+                worker["request_snapshot"]["reason"] = supervisor.REASON_REVIEW_READY
+                self._store_started(state, worker)
+                previous = dict(task, generation=53)
+                receipt = supervisor.build_lost_lease_receipt(
+                    self.config, worker, previous, reason_kind="worker_process_missing",
+                    reason="review ended without verdict",
+                )
+                receipt.update(status=phase, fence_generation=54)
+                if phase == "reassigned":
+                    receipt["replacement"] = {
+                        "role": "reviewer", "agent": "Claude2", "reviewer": "Claude2",
+                        "owner": "Codex", "task_generation": 54, "queue_event_id": None,
+                        "worker_run_id": None,
+                    }
+                supervisor._fence_lost_worker_runtime(self.config, state, worker, receipt)
+                task["worker_recovery"] = supervisor._worker_recovery_pointer(receipt)
+                self.status[supervisor.WORKER_RECOVERY_RECEIPTS_KEY] = {receipt["receipt_id"]: receipt}
+                supervisor.write_status(self.config, self.status, source="test-restart")
+                with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+                    self.assertTrue(supervisor.reconcile_pending_worker_recoveries(self.config, state))
+                held = supervisor.load_status(self.config)["tasks"][0]
+                self.assertEqual(held["waiting_for"], "Human/Ops")
+                self.assertEqual(held["worker_recovery"]["status"], "held")
+                self.assertEqual(held["generation"], 54)
+                self.assertFalse(supervisor.task_has_active_worker_recovery(held))
+                self.assertEqual(worker["status"], "superseded")
+                self.assertEqual(self._review_plan(state)["events"], [])
+
+    def test_reviewer_authored_head_stale_observation_cannot_hold_new_binding(self):
+        task, _ = self._agora_review(authors=["Claude2", "Codex"])
+        [(expected, message)] = self._review_plan(self._state())["review_holds"]
+        task["delivery_binding"]["head_sha"] = "e" * 40
+        supervisor.write_status(self.config, self.status, source="test-new-handoff")
+        self.assertFalse(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
+        self.assertNotIn("waiting_for", supervisor.load_status(self.config)["tasks"][0])
+
+    def test_reviewer_authored_head_non_author_and_missing_objects_dispatch(self):
+        task, _ = self._agora_review(authors=["Claude", "Codex"])
+        state = self._state()
+        for head in [task["delivery_binding"]["head_sha"], "f" * 40]:
+            task["delivery_binding"]["head_sha"] = head
+            supervisor.write_status(self.config, self.status, source="test-head")
+            plan = self._review_plan(state)
+            self.assertEqual(plan["review_holds"], [])
+            [event] = plan["events"]
+            self.assertEqual(event["target_agent"], "Claude2")
 
     def _planned_drain(self, state, worker, *, rollback=False):
         old = {"command_root": "/incumbent", "source_sha": "a" * 40}

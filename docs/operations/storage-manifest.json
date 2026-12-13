@@ -1845,17 +1845,17 @@
     "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
    },
    "bound_status": "bounded",
-   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=44 calls/run; calls.measurement JSON capped at MAX_MEASUREMENT_BYTES = 8192); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); child_delegations: MAX_CHILD_DELEGATION_EVENTS = 2000 (TTL CHILD_DELEGATION_TTL_SECONDS = 604800s / 7 days, surviving across 1h runs TTL); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
+   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=80 granted-tool rows (sum of DEFAULT_RUN_LIMITS) plus <=32 native control rows (MAX_NATIVE_ROWS_PER_RUN; over the cap counted in native_overflow without a row) per run; refusal rows have no per-run cap and are not written once the store holds MAX_CALLS rows; calls.measurement JSON capped at MAX_MEASUREMENT_BYTES = 8192); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); child_delegations: MAX_CHILD_DELEGATION_EVENTS = 2000 (TTL CHILD_DELEGATION_TTL_SECONDS = 604800s / 7 days, surviving across 1h runs TTL); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
    "cleanup": "expired runs (expires_at <= now) and their calls deleted by _Store._prune_locked on register, find_for_session, and run_record; expired child_delegations (> 7d) and oldest rows over MAX_CHILD_DELEGATION_EVENTS = 2000 pruned in _Store._prune_locked and record_child_event; orphan calls deleted and oldest runs over MAX_RUNS or MAX_CALLS evicted atomically (runs + calls together, never deleting individual rows from a still-live run); active runs refuse fail-closed (call_store_cap_reached) if no older run can be evicted; authorizations deleted on first use and on TTL/cap at add_authorization",
    "growth_driver": "registered persona daily_cycle, panel_interpretation, and research_child runs, per-run tool calls (including bounded calls.measurement JSON receipt added by PERSONA-TOOL-P3-A-20261201), durable child_delegations recovery events (PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208), and one-time hook authorizations in SQLite (event-driven; 0 new recurring jobs)",
-   "growth_per_day": "about 3-10 runs/day (<=440 calls/day, <=45 authorizations/day, <=24 child_delegations events/day) at hosted scale; <=7 KB/day for run binding/child-lineage columns, <=48 KB/day for child_delegations before 7d TTL pruning, plus <= ~1.5 KB/call typical (<=8192 B hard cap, <= ~660 KB/day typical / <= 3.6 MB/day worst-case ceiling at 440 calls/day) for calls.measurement before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS/MAX_CHILD_DELEGATION_EVENTS",
+   "growth_per_day": "about 3-10 runs/day (<=800 granted-tool and <=320 native control rows/day plus refusal rows, <=45 authorizations/day, <=24 child_delegations events/day) at hosted scale; <=7 KB/day for run binding/child-lineage columns, <=48 KB/day for child_delegations before 7d TTL pruning, plus <= ~1.5 KB/call typical (<=8192 B hard cap, <= ~1.2 MB/day typical / <= 6.6 MB/day worst-case ceiling at 800 granted-tool rows/day; native control rows carry no measurement) for calls.measurement before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS/MAX_CHILD_DELEGATION_EVENTS",
    "kind": "sqlite_connect",
    "name": "services/openclaw-gateway-adapter/persona_tool_broker.py",
    "owner": "openclaw-gateway-adapter",
    "readers": [
     "services/openclaw-gateway-adapter/persona_tool_broker.py"
    ],
-   "task": "PERSONA-TOOL-P0-B-20261201, PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-P3-A-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208"
+   "task": "PERSONA-TOOL-P0-B-20261201, PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-P3-A-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208, PERSONA-TOOL-R1-TOOL-USE-COUNTERS-20261212"
   },
   {
    "bound_status": "unreviewed",
@@ -3257,8 +3257,8 @@
    "bound_status": "unreviewed",
    "cap": "persona_tool_broker.py bounded by MAX_CALLS = 10000, MAX_MEASUREMENT_BYTES = 8192 per call measurement JSON (PERSONA-TOOL-P3-A-20261201), and run TTL/MAX_RUNS cascade (PERSONA-TOOL-P0-B-20261201); memory_llm_bridge.py and hypothesis_card.py daily counter tables remain unreviewed under RC3 WP3.1",
    "cleanup": "persona_tool_broker.py deletes calls when their run expires (run_ttl_seconds = 3600s) or is atomically evicted by MAX_RUNS = 500 / MAX_CALLS = 10000 (never deleting individual rows from a still-live run) and refuses fail-closed when active runs fill MAX_CALLS; memory_llm_bridge.py and hypothesis_card.py cleanup tracked under RC3 WP3.1",
-   "growth_driver": "rows inserted by persona_tool_broker.py (per-run tool calls, <=44/run) plus daily counter rows in memory_llm_bridge.py and hypothesis_card.py",
-   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=440 calls/day, ~1.5 KB/call typical / <=8192 B hard cap for calls.measurement, <= ~660 KB/day typical before 3600s TTL pruning) capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
+   "growth_driver": "rows inserted by persona_tool_broker.py (per-run tool calls: <=80 granted-tool rows (sum of DEFAULT_RUN_LIMITS) plus <=32 native control rows (MAX_NATIVE_ROWS_PER_RUN; over the cap counted in native_overflow without a row) per run; refusal rows have no per-run cap and are not written once the store holds MAX_CALLS rows) plus daily counter rows in memory_llm_bridge.py and hypothesis_card.py",
+   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=800 granted-tool and <=320 native control rows/day plus refusal rows, ~1.5 KB/call typical / <=8192 B hard cap for calls.measurement on granted-tool rows only, <= ~1.2 MB/day typical before 3600s TTL pruning) capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
    "kind": "table",
    "name": "calls",
    "owner": "openclaw-gateway-adapter",
@@ -7930,8 +7930,8 @@
    "cadence": "Event-driven per brokered persona tool call recorded in PersonaToolBroker._Store.record; 0 new recurring jobs.",
    "cap": "Bounded per call by MAX_MEASUREMENT_BYTES = 8192 bytes and globally by existing SQLite broker bounds: MAX_CALLS = 10000 rows, MAX_RUNS = 500 rows, run_ttl_seconds = 3600s (min 60s).",
    "cleanup": "Existing _Store._prune_locked atomically deletes expired runs (expires_at <= now) together with their calls (including calls.measurement) and evicts whole oldest runs over MAX_RUNS / MAX_CALLS on register, find_for_session, and run_record; PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED=false stops populating calls.measurement immediately.",
-   "count_at_hosted_scale": "3 enrolled dev personas x ~1-3 runs/day x <=44 calls/run -> <=440 call rows/day (steady-state live rows bounded by 3600s TTL and MAX_CALLS = 10000).",
-   "growth_per_day": "~1.5 KB/call typical (<= 8192 B hard cap) -> <= ~660 KB/day typical (<= 3.6 MB/day worst-case) before 3600s TTL pruning; 0 B/day net steady-state.",
+   "count_at_hosted_scale": "~3-10 registered runs/day x <=80 granted-tool calls/run (sum of DEFAULT_RUN_LIMITS) -> <=800 rows/day with a measurement; native control rows from PERSONA-TOOL-R1-TOOL-USE-COUNTERS-20261212 carry none (steady-state live rows bounded by 3600s TTL and MAX_CALLS = 10000).",
+   "growth_per_day": "~1.5 KB/call typical (<= 8192 B hard cap) -> <= ~1.2 MB/day typical (<= 6.6 MB/day worst-case) before 3600s TTL pruning; 0 B/day net steady-state.",
    "kind": "sqlite_table_columns",
    "name": "PersonaToolBroker calls.measurement column (bounded JSON receipt inside SQLite calls table)",
    "owner": "openclaw-gateway-adapter (services/openclaw-gateway-adapter/persona_tool_broker.py)",
@@ -8156,6 +8156,99 @@
     "services/source_ingestion/runtime.py"
    ],
    "bound_status": "unbounded"
+  },
+  {
+   "name": "Worker worktree disposal archives (worker_worktree_cleanup.archive_root, /tmp/pantheon-worker-worktree-archive on the development host)",
+   "kind": "development_host_archive_dir",
+   "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
+   "task": "OPS-DEV-HOST-DISK-BOUND-20261212",
+   "register_class": "RC3",
+   "writer": "_archive_dirty_worktree, called by _cleanup_registered_worker_worktrees before a dirty worker worktree is removed (lifecycle cleanup every supervisor cycle, orphan prune every 600 s) and by recovery quarantine",
+   "bound_status": "bounded",
+   "cadence": "Event-driven: one archive per dirty worker worktree that is removed. A failed attempt deletes its partial copy and is not repeated while the worktree's git status is unchanged (retry after archive_failure_retry_seconds = 21600 s); before 2026-12-12 a failed attempt was kept and repeated every tick (98 copies of 358 MB on 2026-12-10)",
+   "count_at_hosted_scale": "Development host only (0 hosted product files); 3 archives (1.9 MB) on 2026-12-12 15:1x Taipei; a few per day",
+   "size": "Usually under 10 MB per archive; at most archive_max_total_bytes = 1 GiB per archive, refused before anything is copied",
+   "growth_driver": "Dirty worker worktrees removed by lifecycle or orphan cleanup",
+   "growth_per_day": "About 1 to 20 MB/day measured; at most a few GiB/day in the worst case, 0 B net once retention is reached",
+   "cap": "archive_retention_days = 14 and archive_max_total_gb = 20 for disposal archives, oldest first, archives younger than 1 hour kept; recovery quarantine archives (reason recovery_uncommitted_wip_quarantine) back a canonical recovery receipt and are not expired",
+   "cleanup": "sweep_host_storage -> host_storage.sweep_worktree_archives in prune_orphan_worktrees (host Supervisor maintenance, every orphan_prune_interval_seconds = 600 s, at most 2000 removals per pass); /tmp is also cleared on host reboot",
+   "readers": [
+    ".orchestrator/rewrite/worker_workspace.py (_quarantine_recovery_worktree replays recovery archives)",
+    "operators inspecting removed worker WIP"
+   ],
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/host_storage.py",
+    "contains": "def sweep_worktree_archives("
+   }
+  },
+  {
+   "name": "Worker temp root entries that are not per-run dirs (worker_worktree_cleanup.worker_temp_root, /tmp/pantheon-worker-temp/<name> on the development host)",
+   "kind": "development_host_temp_dir",
+   "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
+   "task": "OPS-DEV-HOST-DISK-BOUND-20261212",
+   "register_class": "RC3",
+   "writer": "Worker task commands that write directly under the shared worker temp root (venvs, pgdata, npm caches, git index files); per-run <pid>-<run_id> dirs are removed by prune_orphan_worker_temp when their runner exits",
+   "bound_status": "bounded",
+   "cadence": "Event-driven by worker task commands",
+   "count_at_hosted_scale": "Development host only; about 7 GB before the 2026-12-11 reboot, 2.7 MB on 2026-12-12",
+   "size": "From a few KB (git index files) to about 1 GB (a venv or pgdata copy)",
+   "growth_driver": "Worker task commands",
+   "growth_per_day": "Up to about 1 GB/day observed before the cap; 0 B net after 72 idle hours",
+   "cap": "worker_temp_idle_hours = 72: an entry with nothing changed under it for 72 hours and not referenced by any live process (cwd, argv, environment, open file) is removed; symlinks are unlinked, never followed",
+   "cleanup": "sweep_host_storage -> host_storage.sweep_idle_entries every 600 s (at most 2000 removals per pass); /tmp is also cleared on host reboot",
+   "readers": [
+    "worker task commands"
+   ],
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/host_storage.py",
+    "contains": "def sweep_idle_entries("
+   }
+  },
+  {
+   "name": "Antigravity CLI history of each configured Antigravity provider home (<home>/.gemini/antigravity-cli/{conversations,brain,annotations,log})",
+   "kind": "development_host_cli_history",
+   "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
+   "task": "OPS-DEV-HOST-DISK-BOUND-20261212",
+   "register_class": "RC3",
+   "writer": "The agy CLI run one-shot (agy --prompt) by Antigravity workers; Pantheon never resumes a conversation. The antigravity provider home is the login home, so its history may also hold an operator's interactive conversations",
+   "bound_status": "bounded",
+   "cadence": "One conversation, brain dir and log per Antigravity worker run",
+   "count_at_hosted_scale": "Development host only; 2026-12-12: ~/.gemini-agy2 1,832 conversations (15 GB), ~/.gemini 1,150 conversations (3.7 GB) plus brain dirs (5.5 GB) and 72k log files (1.7 GB)",
+   "size": "About 3 to 8 MB per conversation database",
+   "growth_driver": "Antigravity worker runs",
+   "growth_per_day": "About 0.7 GB/day in December 2026; 0 B net after 14 days (steady state about 10 GB at that rate)",
+   "cap": "antigravity_cli_retention_days = 14: history entries with nothing changed for 14 days and not open by a live process are removed; credentials, settings, the CLI install and conversation_summaries.db are untouched",
+   "cleanup": "sweep_host_storage -> host_storage.sweep_antigravity_cli_history every 600 s (at most 2000 removals per pass)",
+   "readers": [
+    "the agy CLI"
+   ],
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/host_storage.py",
+    "contains": "ANTIGRAVITY_HISTORY_DIRS = (\"conversations\", \"brain\", \"annotations\", \"log\")"
+   }
+  },
+  {
+   "name": "release-artifacts/restore-env.json",
+   "kind": "host_private_file",
+   "owner": "dev deploy artifact driver (Dev Root whole-stack compensation)",
+   "task": "DEV-RESTORE-WHOLE-CONTAINER-ENV-20261212",
+   "register_class": "RC1",
+   "writer": "scripts/dev_release_artifact_driver.py capture calls scripts/dev_release_artifacts.py write_restore_env: a private mkstemp file (0600) in the owner-private release-artifacts root, fsynced and renamed over the one fixed path; no new scheduler, timer or recurring writer. Also read by load_restore_env during a baseline whole-stack restore and deleted by remove_restore_env (nonprod-deploy.yml step restore_env_cleanup)",
+   "cadence": "one write per Dev Root capture (a handful per day at most); read only by whole-stack compensation of the same run; 0 writes on verify, restore, restore-final or bff-only runs without a capture",
+   "count_at_hosted_scale": "exactly 1 file at the fixed path release-artifacts/restore-env.json; at most one transient .restoreenv-tmp-* sibling during the rename and one images/.restore-* override stage during a restore, both swept by matching switch cleanup or the next capture",
+   "size": "about 104 KB of raw Config.Env (58 containers, 103626 bytes measured on hosted dev 2026-12-10) = about 125 KB as the JSON file; hard cap 512 KiB, enforced when writing and when reading",
+   "growth_per_day": "0 net bytes and 0 net files: every capture replaces the previous file whole, nothing is appended or kept per run",
+   "cap": "one file; RESTORE_ENV_MAX_BYTES = 512 * 1024; at most 128 services (STACK_MAX_SERVICES)",
+   "cleanup": "deploy-dev job (when no switch job follows) and coordinate-dev-release job (always, at the end of the switch) run remove_restore_env, which deletes the file only when its recorded run id, attempt and candidate id are this run's, and sweeps the override stage under the same exclusive directory lock as publication. The override file inside images/.restore-* is removed in a finally on success, failure and timeout; a dead runner leaves the file for the next capture to overwrite and sweep",
+   "readers": [
+    "scripts/dev_release_artifact_driver.py restore (whole-stack scope only)",
+    "scripts/dev_release_artifacts.py load_restore_env / remove_restore_env"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "scripts/dev_release_artifacts.py",
+    "contains": "RESTORE_ENV_MAX_BYTES = 512 * 1024"
+   }
   }
  ]
 }

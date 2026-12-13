@@ -155,6 +155,7 @@ from rewrite.worker_workspace import (
     isolated_workspace_commit_sha,
     prepare_worker_workspace,
     prune_orphan_worktrees,
+    refresh_host_storage,
     resolve_worker_base_snapshot,
     validate_worker_repository_source,
     validate_worker_workspace_binding,
@@ -212,6 +213,7 @@ from rewrite import worker_lifecycle as rewrite_worker_lifecycle
 from rewrite.runtime_authority import validate_supervisor_launch_authority
 from rewrite.task_identity import task_generation
 from rewrite.task_contract import (
+    _ai_status_module,
     requires_pr_delivery_binding,
     validate_reassignment_against_acceptance,
 )
@@ -4319,6 +4321,18 @@ def process_queue(
             record["error"] = late_skip_message
             changed = True
             continue
+        # An older runtime may have queued the review, or workspace
+        # preparation may have supplied objects missing during planning.
+        if event.get("reason") == REASON_REVIEW_READY:
+            task = latest_task_map[task_id]
+            conflict = _review_author_conflict(config, task)
+            if conflict:
+                persist_reviewer_authored_head_hold(config, task, conflict)
+                record.update(
+                    status="completed", processed_at=utc_now(), skip_reason="reviewer_authored_head",
+                )
+                changed = True
+                continue
         attempt_count = int(record.get("attempt_count", 0)) + 1
         try:
             ok, worker_outcome, delivery = start_worker_for_request(
@@ -10238,6 +10252,60 @@ def record_failure_loop_blocker(
 
 
 
+def _review_author_conflict(config: dict[str, Any], task: Mapping[str, Any]) -> str:
+    if (
+        task.get("status") != "review"
+        or task.get("waiting_for")
+        or task.get("review_decision_intent")
+    ):
+        return ""
+    return _ai_status_module().reviewer_authored_head_message(
+        task, str(task.get("reviewer") or ""), config=config,
+    )
+
+
+def persist_reviewer_authored_head_hold(
+    config: dict[str, Any], expected: Mapping[str, Any], message: str,
+) -> bool:
+    """CAS the observed review and any active recovery fence together.
+
+    Git runs before taking the task lock. A concurrent decision, reassignment
+    or new handoff invalidates the observation, including same-generation edits.
+    """
+    task_id = str(expected["id"])
+    with canonical_task_state_lock_file(config_path(config, "status_file"), shared=False):
+        status = load_status(config)
+        task = task_index_from_status(config, status).get(task_id)
+        if (
+            task != expected or task.get("status") != "review"
+            or task.get("waiting_for") or task.get("review_decision_intent")
+        ):
+            return False
+        timestamp = utc_now()
+        task.update(waiting_for="Human/Ops", next=message, last_update=timestamp)
+        if task_has_active_worker_recovery(task):
+            receipt = _canonical_worker_recovery_receipt(status, task)
+            if not receipt or receipt.get("recovery_role") != "reviewer":
+                return False
+            receipt.update(status="held", last_attempt_at=timestamp)
+            status[WORKER_RECOVERY_RECEIPTS_KEY][receipt["receipt_id"]] = receipt
+            task[WORKER_RECOVERY_TASK_KEY] = _worker_recovery_pointer(receipt)
+        event = {
+            "event_id": "supervisor-review-author-" + hashlib.sha256(
+                f"{task_id}\0{task_generation(task)}\0{message}".encode()
+            ).hexdigest(),
+            "ts": timestamp, "agent": "Orchestrator", "type": "reviewer_authored_head",
+            "task_id": task_id, "waiting_for": "Human/Ops", "message": message,
+        }
+        outbox = _compose_status_activity_outbox(status.get("status_activity_outbox"), event)
+        if outbox is None:
+            return False
+        status["status_activity_outbox"] = outbox
+        write_status(config, status, source="supervisor-review-author-hold")
+    sync_status_pipeline(config)
+    return True
+
+
 def _persist_worker_recovery_receipt_locked(
     config: dict[str, Any],
     receipt: Mapping[str, Any],
@@ -10297,6 +10365,8 @@ def _persist_worker_recovery_receipt_locked(
     canonical_status = str(canonical.get("status") or "pending")
     if canonical_status not in {"pending", "held", "resolved"}:
         return False
+    if canonical_status == "pending" and _ai_status_module().reviewer_authored_head_hold(task):
+        canonical_status = "held"
     canonical["status"] = canonical_status
     canonical["fence_generation"] = expected_generation + 1
     canonical["last_attempt_at"] = timestamp
@@ -10921,6 +10991,7 @@ def _persist_task_reassignment_locked(
     expected_status: str | None = None,
     expected_generation: int | None = None,
     worker_recovery_receipt: Mapping[str, Any] | None = None,
+    expected_rejection: Mapping[str, Any] | None = None,
 ) -> bool:
     status = load_status(config)
     if status.get("status_activity_outbox") not in (None, {}, []):
@@ -10929,6 +11000,15 @@ def _persist_task_reassignment_locked(
     timestamp = utc_now()
     task = next((item for item in tasks if item.get("id") == task_id), None)
     if task is None or task.get("review_decision_intent") not in (None, {}, []):
+        return False
+
+    if _ai_status_module().reviewer_authored_head_hold(task):
+        # Only an explicit local operator assignment releases this review.
+        return False
+
+    if expected_rejection is not None and (
+        task != expected_rejection or not _pending_source_rejection(status, task)
+    ):
         return False
 
     old_owner = str(task.get("owner") or "")
@@ -11176,6 +11256,7 @@ def persist_task_reassignment(
     expected_status: str | None = None,
     expected_generation: int | None = None,
     worker_recovery_receipt: Mapping[str, Any] | None = None,
+    expected_rejection: Mapping[str, Any] | None = None,
 ) -> bool:
     status_path = config_path(config, "status_file")
     with canonical_task_state_lock_file(
@@ -11199,6 +11280,7 @@ def persist_task_reassignment(
             expected_status=expected_status,
             expected_generation=expected_generation,
             worker_recovery_receipt=worker_recovery_receipt,
+            expected_rejection=expected_rejection,
         )
     if not applied:
         return False
@@ -11940,6 +12022,147 @@ def task_has_explicit_recovery_hold(
     return False
 
 
+def _source_owner_pair(
+    config: dict[str, Any], state: dict[str, Any], task: dict[str, Any],
+    candidate_owner: str, *, excluded_reviewers: set[str], ready_pairs_tried: bool = False,
+) -> tuple[str, str] | None:
+    """Defer reviewer health only, never configured capacity or independence."""
+    family = agent_family(candidate_owner)
+    if not family:
+        return None
+    configured = {
+        display_name_for(config, endpoint.endpoint_id)
+        for endpoint in _configured_delivery_endpoints(config)
+        if account_concurrency_limit(config, endpoint.endpoint_id)
+    }
+    allowed = [name for name in configured if agent_family(name) not in (None, family)]
+    # Lost-lease recovery already tried ready pairs for every owner. The
+    # rejecting reviewer is a new owner candidate here, so try ready first.
+    for require_ready in ((False,) if ready_pairs_tried else (True, False)):
+        pair = plan_task_assignment_pair(
+            config, task, state=state, owner_candidates=[candidate_owner],
+            allowed_reviewers=allowed, excluded_reviewers=excluded_reviewers,
+            require_reviewer_ready=require_ready,
+        )
+        if pair:
+            return pair
+    return None
+
+
+def _task_source_authors(
+    config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any] | None,
+) -> set[str] | None:
+    """Identify task authors at a bound head or on an unfinished owner branch."""
+    task_id = task["id"]
+    branch = worker_task_branch(config, task_id)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "--no-replace-objects", *args], cwd=source,
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+
+    try:
+        repository = validate_task_repository_scope(config, task)
+        source = worker_worktree_source_root(config, repository_id=repository)
+        base_ref = worker_repository_base_ref(config, repository)
+        if git("rev-parse", "--is-shallow-repository").strip() != "false":
+            return None
+        if binding is None:
+            # A lost lease can precede the first commit. Check both refs so
+            # neither an unpushed anchor nor a pushed partial head is missed.
+            heads = git("for-each-ref", "--format=%(objectname)",
+                        f"refs/heads/{branch}", f"refs/remotes/origin/{branch}").splitlines()
+            if not heads:
+                return set()
+        else:
+            head = str(binding.get("head_sha") or "")
+            if (binding.get("head_branch") != branch or not re.fullmatch(r"[0-9a-f]{40}", head)
+                    or base_ref != f"origin/{binding.get('base')}"):
+                return None
+            heads = [head]
+            if binding.get("kind") == "pull_request":
+                base_ref = str(binding.get("base_sha") or "")
+                if not re.fullmatch(r"[0-9a-f]{40}", base_ref):
+                    return None
+            elif (binding.get("repository") != repository_slug(config, repository)
+                  or git("rev-parse", "--verify", f"refs/heads/{branch}").strip() != head):
+                # Never infer authors from a newer branch after a rejection.
+                return None
+        base = git("rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
+        history = git("log", "-z", "--format=%H %P%n%B", *heads, f"^{base}", "--")
+        authors = set()
+        for record in history.split("\x00"):
+            if not record:
+                continue
+            header, _, body = record.partition("\n")
+            commit, *parents = header.split()
+            trailers = _BRANCH_TRAILER_RE.findall(body)
+            if len(parents) > 1 and not trailers:
+                # Attributed resolutions count as source below. Only an
+                # automatic two-parent base refresh can omit trailers. Compare
+                # against Git's automatic merge, not a combined diff (which
+                # hides resolutions matching either parent's version).
+                if len(parents) != 2:
+                    return None
+                git("merge-base", "--is-ancestor", parents[1], base)
+                if git("show", "--remerge-diff", "--format=", "--no-ext-diff",
+                       "--no-textconv", "--ignore-submodules=none", commit, "--"):
+                    return None
+                continue
+            agents = [value for key, value in trailers if key == "LLM-Agent"]
+            if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
+                return None
+            author = canonical_agent_name(config, agents[0])
+            if not agent_is_known(config, author):
+                return None
+            authors.add(author)
+        return authors if binding is None or task["owner"] in authors else None
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
+def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    intent = task_review_requeue_intent(task)
+    recovery = task.get(WORKER_RECOVERY_TASK_KEY)
+    bridge = task.get("github_review_bridge")
+    if (
+        not intent
+        or not isinstance(bridge, Mapping)
+        or bridge.get("decision") != "reopen"
+        or bridge.get("actor") != task["reviewer"]
+        or bridge.get("mode") != "pull_request_review"
+        or not bridge.get("pr")
+        or not bridge.get("github_review_id")
+        or intent["task_generation"] != task_generation(task)
+        or not task_generation(task)
+        or task.get("status") != "in_progress"
+        or intent["reopened_by"] != task["reviewer"]
+        or not re.fullmatch(r"review-requeue-[0-9a-f]{64}", str(intent["intent_id"]))
+        or not isinstance(intent["reason"], str)
+        or not intent["reason"].strip()
+        or not _parse_iso_utc(str(intent["reopened_at"]))
+        or task.get("execution_resources", []) != []
+        or "hosted" in (task.get("completion_tracks") or {})
+        or (recovery is not None and (
+            not isinstance(recovery, Mapping) or recovery.get("status") != "materialized"
+        ))
+        or any(task.get(key) is not None for key in (
+            "delivery_binding", "review_binding", "review_decision_intent",
+            "operator_acceptance", "integration_receipt", "finalize_intent",
+        ))
+    ):
+        return False
+    # command_reopen writes a pending handoff back to the unavailable owner.
+    # Only that exact transfer is part of the rejection, never another hold.
+    transfer = {
+        "task_id": task["id"], "from": task["reviewer"], "to": task["owner"],
+        "message": intent["reason"], "created_at": intent["reopened_at"], "status": "pending",
+    }
+    others = [h for h in status.get("handoffs", []) or [] if h != transfer]
+    return not task_has_explicit_recovery_hold({**status, "handoffs": others}, task)
+
+
 def reconcile_unavailable_assignments(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -12003,6 +12226,7 @@ def reconcile_unavailable_assignments(
         load_balance_watch.pop(stale_task_id, None)
         changed = True
     actions: list[dict[str, Any]] = []
+    reserved_endpoints: set[str] = set()
 
     for task in tasks:
         if len(actions) >= limit:
@@ -12126,6 +12350,21 @@ def reconcile_unavailable_assignments(
                 roots=[reviewer],
                 exclude={owner, reviewer},
             )
+            # After a change of owner, a recovered quota must not make a
+            # previous author the reviewer of their own commits.
+            binding = task.get("delivery_binding")
+            if (
+                task_generation(task) > 1 and isinstance(binding, Mapping)
+                and binding.get("kind") == "pull_request"
+                and any(agent_can_take_task(config, name, task, state=state) for name in candidates)
+            ):
+                authors = _task_source_authors(config, task, binding)
+                if not authors:
+                    continue
+                candidates = [
+                    name for name in candidates if name not in authors
+                    and (len(authors) == 1 or agent_family(name) not in (None, agent_family(owner)))
+                ]
             pair = plan_task_assignment_pair(
                 config,
                 task,
@@ -12137,6 +12376,9 @@ def reconcile_unavailable_assignments(
                 require_owner_ready=False,
             )
         else:
+            if task.get(REVIEW_REQUEUE_INTENT_KEY) is not None and not task_review_requeue_record(task):
+                # Never erase a stale reopen by treating it as ordinary work.
+                continue
             candidates = (
                 load_balance_owner_candidates
                 if is_load_balance
@@ -12154,6 +12396,46 @@ def reconcile_unavailable_assignments(
                 owner_candidates=candidates,
                 preferred_reviewers=[reviewer],
             )
+        # A rejected PR has no review authority left. Only after ordinary
+        # pairs fail may its rejecting reviewer take the implementation.
+        replacement = None
+        if (
+            pair is None and role == "owner"
+            and unavailable_reason.startswith(("terminal_quota:", "terminal_auth:"))
+            and task_id not in pending_agents_by_task
+            and not reviewer_is_explicit_human_gate(reviewer)
+            and _pending_source_rejection(status, task)
+            and reviewer in reassignment_candidate_order(
+                config, settings.get("owner_fallbacks", {}) or {}, roots=[owner], exclude={owner},
+            )
+            and agent_can_take_task(config, reviewer, task, state=state)
+        ):
+            authors = _task_source_authors(config, task, task["github_review_bridge"])
+            if not authors:
+                continue
+            pair = _source_owner_pair(config, state, task, reviewer, excluded_reviewers=authors)
+            if not pair:
+                continue
+            # Model the same generation change as the reassignment CAS. Count
+            # earlier moves before the next dispatch pass reserves real slots.
+            candidate = dict(task, owner=pair[0], reviewer=pair[1], generation=task_generation(task) + 1)
+            candidate.pop(REVIEW_REQUEUE_INTENT_KEY)
+            accounts = queued_account_counts(config, state, queue_events(state), task_map)
+            for action in actions:
+                target = action[action["role"]]
+                account = action["account"] or agent_account_id(config, normalize_agent_id(target))
+                accounts[account] = accounts.get(account, 0) + 1
+            replacement = evaluate_task_delivery_admission(
+                config, state, candidate, reviewer, task_resolver_for_config(config, task_map),
+                active_task_ids=active_task_ids,
+                pending_task_ids=set(pending_agents_by_task) | {a["task_id"] for a in actions},
+                agent_loads=agent_loads,
+                active_account_loads=active_account_counts(config, state, active_statuses),
+                pending_account_loads=accounts,
+                provisional_reserved_endpoint_ids=reserved_endpoints,
+            )
+            if not replacement.eligible:
+                continue
         if pair is None:
             continue
         new_owner, new_reviewer = pair
@@ -12214,9 +12496,12 @@ def reconcile_unavailable_assignments(
             expected_reviewer=reviewer,
             expected_status=str(task.get("status") or ""),
             expected_generation=task_generation(task),
+            expected_rejection=task if replacement else None,
         ):
             continue
         load_balance_watch.pop(task_id, None)
+        if replacement and replacement.endpoint_id:
+            reserved_endpoints.add(replacement.endpoint_id)
         task["owner"] = new_owner
         task["reviewer"] = new_reviewer
         agent_loads.setdefault(new_owner, []).append(1)
@@ -12228,6 +12513,7 @@ def reconcile_unavailable_assignments(
                 "owner": new_owner,
                 "reviewer": new_reviewer,
                 "reason": unavailable_reason,
+                "account": replacement.account_id if replacement else None,
                 "trigger": "load_balance" if is_load_balance else "durable_unavailable",
             }
         )
@@ -14279,6 +14565,30 @@ def worker_recovery_assignment_pair(
             owner=pair[0], reviewer=pair[1], target_agent=pair[0],
         ):
             return pair
+    # Exhaust ready pairs and incumbent retries first. A terminal owner
+    # should not strand source work until an independent reviewer can run.
+    if (
+        role == "owner"
+        and task.get("status") == "in_progress"
+        and owner
+        and reviewer
+        and not task.get("execution_resources")
+        and "hosted" not in (task.get("completion_tracks") or {})
+        and not task_has_explicit_recovery_hold(status, task)
+        and assignment_terminal_unavailability(config, state, owner)
+    ):
+        authors = _task_source_authors(config, task, None)
+        if authors is None:
+            return None
+        for candidate_owner in owner_candidates:
+            pair = _source_owner_pair(
+                config, state, task, candidate_owner, excluded_reviewers=authors, ready_pairs_tried=True,
+            )
+            if pair and _worker_recovery_candidate_has_capacity(
+                config, state, status, task,
+                owner=pair[0], reviewer=pair[1], target_agent=pair[0],
+            ):
+                return pair
     return None
 
 
@@ -14658,11 +14968,16 @@ def recover_lost_worker_lease(
         worker["lease_fenced_at"] = worker.get("lease_fenced_at") or utc_now()
         finalize_queue_event_record(config, state, worker, "completed")
         return True
-    # A blocked lifecycle is already a durable no-dispatch decision regardless
-    # of whether legacy rows carry waiting_for/blocker/handoff detail. Record
-    # the lost lease as held and release the active recovery fence; after the
-    # block is resolved the normal planner/availability lane owns continuation.
-    held = str(task.get("status") or "").strip().lower() == "blocked"
+    # A reviewer already running at promotion can lose its lease before
+    # the planner has observed this head. Hold it before choosing a fallback.
+    held = (
+        str(task.get("status") or "").strip().lower() == "blocked"
+        or _ai_status_module().reviewer_authored_head_hold(task)
+    )
+    if not held and role == "reviewer":
+        conflict = _review_author_conflict(config, task)
+        if conflict:
+            held = persist_reviewer_authored_head_hold(config, task, conflict)
     receipt = build_lost_lease_receipt(
         config,
         worker,
@@ -15000,6 +15315,28 @@ def reconcile_pending_worker_recoveries(
                     runtime_receipts.pop(str(receipt.get("receipt_id") or ""), None)
                 changed = True
                 status = load_status(config)
+            continue
+        if task_has_active_worker_recovery(task) and receipt.get("recovery_role") == "reviewer":
+            conflict = _review_author_conflict(config, task)
+            if conflict:
+                if not persist_reviewer_authored_head_hold(config, task, conflict):
+                    continue
+                status = load_status(config)
+                task = task_index_from_status(config, status).get(task["id"])
+                receipt = _canonical_worker_recovery_receipt(status, task) if task else None
+                changed = True
+                if not receipt:
+                    continue
+                _adopt_worker_recovery_receipt(state, receipt)
+        if receipt.get("status") == "held":
+            # Also settle a pre-promotion pending lease after a restart.
+            worker = (state.get("workers") or {}).get(receipt.get("worker_run_id"))
+            if (
+                isinstance(worker, dict) and worker.get("status") == "recovery_pending"
+                and worker.get("lost_lease_receipt_id") == receipt["receipt_id"]
+            ):
+                _fence_lost_worker_runtime(config, state, worker, receipt)
+                changed = True
             continue
         if str(receipt.get("status") or "") == "reassigned":
             receipt_id = str(receipt.get("receipt_id") or "")
@@ -15929,6 +16266,8 @@ def task_execution_dispatch_candidate(
     could actually be queued.
     """
 
+    if _ai_status_module().reviewer_authored_head_hold(task):
+        return None
     if task_has_pending_worker_recovery(task):
         # The receipt transaction already fenced the lost generation.  Do not
         # let the ordinary planner redispatch the incumbent while fallback
@@ -16828,6 +17167,7 @@ def dispatch_ready_tasks(
     queue_events_snapshot: list[dict[str, Any]] | None = None,
     live_total_snapshot: int | None = None,
     event_sink: Any | None = None,
+    review_holds: list[tuple[dict[str, Any], str]] | None = None,
 ) -> bool:
     """Plan all currently executable canonical work up to hard capacities.
 
@@ -17089,6 +17429,12 @@ def dispatch_ready_tasks(
                 continue
             task_id = str(task.get(task_id_field) or "")
             reason = str(decision["reason"])
+            if reason == REASON_REVIEW_READY:
+                conflict = _review_author_conflict(config, task)
+                if conflict:
+                    if review_holds is not None:
+                        review_holds.append((task, conflict))
+                    continue
             event = dict(decision["event"])
             queued = event_sink(config, event)
             if not queued:
@@ -17136,6 +17482,7 @@ def build_dispatch_plan(
         events.append(deepcopy(event))
         return True
 
+    review_holds: list[tuple[dict[str, Any], str]] = []
     dispatch_ready_tasks(
         config,
         scratch,
@@ -17143,6 +17490,7 @@ def build_dispatch_plan(
         queue_events_snapshot=queue_snapshot,
         live_total_snapshot=live_total,
         event_sink=capture,
+        review_holds=review_holds,
         activity_events=activity_events,
     )
     refresh_targets = list(scratch.get("delivery_health_refresh_demands") or [])
@@ -17180,6 +17528,7 @@ def build_dispatch_plan(
     )
     return {
         "planned_at": utc_now(),
+        "review_holds": review_holds,
         "events": events,
         "dispatch_cursor": cursor,
         "live_total": max(0, int(live_total)),
@@ -17810,6 +18159,11 @@ def run_once(
         )
         if not isinstance(dispatch_plan, dict):
             dispatch_plan = {"events": []}
+        for task, message in dispatch_plan.get("review_holds", []):
+            changed = bool(_safe_phase(
+                "reviewer_authored_head", persist_reviewer_authored_head_hold,
+                config, task, message, quiet=quiet, critical=True,
+            )) or changed
         dispatch_changed = bool(
             _safe_phase(
                 "dispatch_plan_transaction",
@@ -18274,7 +18628,11 @@ def _run_reserved_worktree_prunes(
     config: dict[str, Any],
     state: dict[str, Any],
 ) -> bool:
-    """Prune ordinary orphaned and inactive worker worktrees."""
+    """Prune ordinary orphaned and inactive worker worktrees.
+
+    Also refreshes the host free-space reading that gates new dispatch, so
+    the gate follows the cleanup that runs in the same phase.
+    """
 
     changed = prune_orphan_worktrees(
         config,
@@ -18282,7 +18640,7 @@ def _run_reserved_worktree_prunes(
         sweep_worker_temp=True,
         reclaim_codex_catalog=True,
     )
-    return (
+    changed = (
         cleanup_inactive_worker_worktrees(
             config,
             state,
@@ -18290,6 +18648,10 @@ def _run_reserved_worktree_prunes(
         )
         or changed
     )
+    try:
+        return refresh_host_storage(config, state) or changed
+    except Exception:  # a failed free-space reading keeps the previous gate
+        return changed
 
 
 def _finalize_runtime_cycle_locked(

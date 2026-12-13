@@ -37,9 +37,11 @@ Everything follows that chain:
    `agents.defaults.model.fallbacks` only takes effect after a restart on the
    pinned image (provider and allow-list changes apply live).
 3. Re-run persona sync so persona agents copy the new chain
-   (`scripts/openclaw-sync-persona-agents.py`). An existing persona agent whose
-   *primary* changes is reported as `model_drift_update_unavailable` (recreate
-   the agent); a fallback-only change is rewritten in place.
+   (`scripts/openclaw-sync-persona-agents.py`); the daily cycle's ensure does the
+   same for the persona it runs. A pool-default persona follows the new chain in
+   place, primary included, and the adapter logs the move. A *primary* that comes
+   from a persona route policy is not rewritten on an existing agent: it is
+   reported as `model_drift_update_unavailable` (recreate the agent).
 
 The configure step **refuses** (named error, previous chain kept, gateway never
 left without a chain, exit status 3, advisory: it does not roll a dev deploy

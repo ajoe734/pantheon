@@ -106,7 +106,14 @@ def _two_days(tmp_path, monkeypatch, *, registry, dataset, spec_id="spec-reviewe
 
     current = registry["current"]
     artifact = registry["candidate"]["metadata"]["strategy_artifact"]
+    def read_decision(tenant, pid, did, consult_id, candidate):
+        from services.persona.pool_publish_port import operator_decision_from_record
+        record = transport("GET", "evolution", "/api/evolution/proposals/" + did, tenant)
+        return operator_decision_from_record(record, decision_id=did, tenant_id=tenant, persona_id=pid,
+                                             consultation_decision_id=consult_id, candidate=candidate)
+
     pool = PersonaStrategyPoolStore(AtomicJsonRecordStore(tmp_path / "pools.json"),
+        operator_decision_reader=read_decision,
         registry_reader=lambda rid, tenant: registry[rid], owner_lister=lambda pid, tenant: [],
         # POOL-ADMISSION-GOVERNED-UNIVERSE-20261125: paper admission reads the governed boundary (MarketBoundary row shape)
         market_boundary_provider=lambda: __import__("types").SimpleNamespace(
@@ -153,13 +160,19 @@ def _two_days(tmp_path, monkeypatch, *, registry, dataset, spec_id="spec-reviewe
         if service == "evolution" and method == "POST" and path == "/api/evolution/proposals":
             if any(b["decision_id"] == body["decision_id"] for b in proposals):
                 raise type("HTTPError", (Exception,), {"code": 409})()
-            proposals.append(body)
-            return {"decision_id": body["decision_id"], "decision_state": "proposed"}
+            monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "control-plane" / "governance"))
+            from evolution_decision import EvolutionDecision
+            decision = EvolutionDecision.from_dict({**body, "decision_state": "proposed", "risk_level": "low",
+                                                    "created_at": clock[0].isoformat()})
+            decision.apply_paper_operator_policy(actor_tenant_id=tenant)
+            assert decision.validate() == []
+            proposals.append(decision.to_dict())
+            return proposals[-1]
         if service == "evolution" and method == "GET" and path.startswith("/api/evolution/proposals/"):
             decision_id = path.rsplit("/", 1)[1]
             for b in proposals:
                 if b["decision_id"] == decision_id:
-                    return {**b, "decision_state": "proposed", "review_chain": [], "approval_decision_id": None}
+                    return b
             raise type("HTTPError", (Exception,), {"code": 404})()
         if service == "memory" and method == "POST":
             memory.append(body)
@@ -377,25 +390,32 @@ def test_consultation_opened_then_trial_member_admitted_after_approving_memo(tmp
     assert out.cycle2["learn"]["memory_entries"] == ["admitted"]
 
 
-def test_risk_oppose_becomes_operator_decision_and_never_admits(tmp_path, monkeypatch):
+def test_risk_oppose_is_policy_approved_and_owner_verifies_before_admitting(tmp_path, monkeypatch):
     registry, dataset, _, _ = twse_admittable_registry()
     out = _two_days(tmp_path, monkeypatch, registry=registry, dataset=dataset, replay_books=True, answers="oppose")
     receipt = out.cycle2["act"]["receipts"][0]
-    assert receipt["status"] == "operator_decision_required" and receipt["reason"] == "risk_persona_requires_operator"
-    assert receipt["operator_decision"]["status"] == "queued"
-    assert not any(m["artifact_ref"] == "candidate" for m in out.pool.current(PID, TENANT)["members"])
+    assert receipt["status"] == "applied" and receipt["consultation_reason"] == "risk_persona_requires_operator"
+    assert receipt["decision_mode"] == "paper_auto_policy"
     (proposal,) = out.proposals
     assert proposal["metadata"]["operator_required"] is True and proposal["metadata"]["candidate"]["artifact_ref"] == "candidate"
-    # not a refused admission and not a tried family
-    assert out.cycle2["learn"]["memory_entries"] == ["admission_operator_decision"] and out.cycle2["learn"]["tried_families"] == []
+    assert proposal["metadata"]["decision_kind"] == "trial_admission"
+    assert receipt["operator_decision_id"] == proposal["decision_id"]
+    current = out.pool.current(PID, TENANT)
+    assert current["decision"]["operator_decision_id"] == proposal["decision_id"]
+    assert "consultation_memo_id" not in current["decision"]
+    assert any(m["artifact_ref"] == "candidate" and m["stage"] == "trial" for m in current["members"])
+    assert out.http.count(("GET", "evolution", "/api/evolution/proposals/" + proposal["decision_id"])) == 2
+    assert out.cycle2["learn"]["memory_entries"] == ["admission_operator_decision", "admitted"]
+    assert out.cycle2["learn"]["tried_families"] == []
     assert not any(t.startswith("tried_family:strat-tw-2883") for m in out.memory for t in m["tags"])
-    # the next daily cycle neither admits nor opens a second consultation nor queues a second decision
-    again = out.day(5)["pool_autonomy"]
-    assert again["act"]["receipts"][0]["status"] == "operator_decision_required"
-    assert again["act"]["receipts"][0]["operator_decision"] == {
-        "decision_id": proposal["decision_id"], "status": "awaiting_operator", "decision_state": "proposed"}
+    learned, = [m for m in out.memory if "admission_operator_decision" in m["tags"]]
+    for key in ("consultation_request_id", "consultation_memo_id"):
+        assert receipt[key] == proposal["metadata"][key]
+        assert receipt[key] in learned["summary"] and receipt[key] in proposal["review_chain"][0]["note"]
+    assert receipt["consultation_reason"] in learned["summary"]
+    out.day(5)
     assert len(out.consult.requests) == 1 and len(out.proposals) == 1
-    assert not any(m["artifact_ref"] == "candidate" for m in out.pool.current(PID, TENANT)["members"])
+    assert sum(m["artifact_ref"] == "candidate" for m in out.pool.current(PID, TENANT)["members"]) == 1
 
 
 def test_unanswered_consultation_stays_pending_and_missing_owner_fails_closed(tmp_path, monkeypatch):

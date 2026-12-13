@@ -174,6 +174,79 @@ def _citations_ok(output: Any) -> bool:
     return True
 
 
+_SEARCH = {"tool_search", "tool_describe", "tool_call"}
+_SEGMENT = "read_action_evidence_segment"
+_RESEARCH_MCP = {"research_run_backtest", "pricing_run_analytics"}
+_P2 = _RESEARCH_MCP | {"market_data_get_snapshot", "quant_research_run_diagnostics"}
+
+
+def _positive(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _capability(offered: bool, used: bool, effective: bool) -> dict[str, Any]:
+    effective = used and effective
+    verdict = "not_exercised" if not used else "passed" if offered and effective else "failed"
+    return {"offered": offered, "used": used, "effective": effective, "verdict": verdict}
+
+
+def _tool_capabilities(cycle: Mapping[str, Any]) -> dict[str, Any]:
+    """Only controller projections of broker records and owner receipts are evidence."""
+    use = cycle.get("tool_use") or {}
+    allowed = set(use.get("allowed_tools") or [])
+    # Legacy packets lack the run's exact allow list. Never infer a grant from a revision number.
+    if "allowed_tools" not in use:
+        profile = str(use.get("profile_revision") or "").split(":", 1)[0]
+        if profile == "persona-tool-profile-v3":
+            allowed.update(_SEARCH | {"sessions_spawn", _SEGMENT, "persona_proposal_submit"})
+        elif profile in {"persona-tool-profile-v1", "persona-tool-profile-v2"}:
+            allowed.add("persona_proposal_submit")
+
+    targets = {t for t, n in (use.get("tool_call_by_target") or {}).items() if _positive(n)}
+    grants = allowed.intersection(use.get("granted_tools") or [])
+    executed = {t for t, n in (use.get("granted_tool_calls_ok") or {}).items() if _positive(n)}
+    recorded = _positive(use.get("proposals_recorded"))
+    cited = set(use.get("cited_tools") or []) if recorded else set()
+    native_cited = cited.intersection(use.get("cited_native_targets") or [])
+    search_used = bool(targets) or any(_positive(use.get(t)) for t in ("tool_search", "tool_describe"))
+
+    # DEV-A uses the proposal channel, not a standalone gap tool. Require the
+    # owner-bound decision for that same recorded proposal, never its narrative.
+    gap_used = gap_cited = False
+    output = cycle.get("output")
+    proposals = (output.get("proposals") or []) if isinstance(output, Mapping) else []
+    for proposal, decision in zip(proposals, cycle.get("decisions") or []):
+        if (recorded and isinstance(proposal, Mapping) and isinstance(decision, Mapping)
+                and proposal.get("kind") == decision.get("kind") == "tool_capability_request"
+                and decision.get("status") == "capability_request_recorded"
+                and decision.get("engineering_eligible") is True and decision.get("request_id")
+                and decision.get("governance_decision_id")):
+            gap_used = True
+            ids = proposal.get("case_file_item_ids")
+            if ids and ids == decision.get("cited_case_file_item_ids"):
+                gap_cited = True
+
+    def tool_group(tools: set[str]) -> dict[str, Any]:
+        offered = grants & tools
+        used = executed & tools
+        result = _capability(bool(offered), bool(used), bool(used & offered & cited))
+        result["by_tool"] = {t: _capability(t in offered, t in used, t in cited) for t in sorted(tools)}
+        return result
+
+    return {
+        "v3_tool_search": _capability(_SEARCH <= allowed, search_used, bool(targets & native_cited)),
+        "research_child": _capability("sessions_spawn" in allowed, _positive(use.get("child_announce")),
+                                      _positive(use.get("child_completion"))
+                                      and _positive(use.get("child_artifact_readback_ok"))),
+        _SEGMENT: _capability(_SEGMENT in allowed, _positive(use.get("read_action_evidence_segment_ok")),
+                              _SEGMENT in cited),
+        "p1_b_granted_tools": tool_group(grants | executed),
+        "dev_a_gap_intake": _capability("persona_proposal_submit" in allowed, gap_used, gap_cited),
+        "dev_b_mcp": tool_group(_RESEARCH_MCP),
+        "p2_tools": tool_group(_P2),
+    }
+
+
 def evaluate_persona_day(persona_id: str, *, lifecycle_state: Optional[str], cron_jobs: Optional[int],
                          packets: Iterable[Mapping[str, Any]], now: datetime,
                          consultations: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
@@ -221,6 +294,11 @@ def evaluate_persona_day(persona_id: str, *, lifecycle_state: Optional[str], cro
     completed = bool(packet) and cycle.get("phase") == "terminal" and not cycle.get("failure_reason")
     checks.append(_result("cycle_health_completed", completed, pkt_ref, "" if completed else "not_completed"))
 
+    # Keep the existing daily health contract independent of capability acceptance.
+    controlled = bool(packet and (_is_controlled_or_test_packet(packet)
+                                  or (packet.get("producer") or {}).get("channel") == "controlled"))
+    capabilities = _tool_capabilities(cycle) if completed and not controlled else {}
+    capability_status = "cycle_not_run" if not completed else "controlled" if controlled else "evaluated"
     first = next((c["name"] for c in checks if c["status"] != "passed"), None)
     stamps = []
     for c in consultations:
@@ -232,6 +310,10 @@ def evaluate_persona_day(persona_id: str, *, lifecycle_state: Optional[str], cro
     last = max(stamps, default=None)
     return {"persona_id": persona_id, "trading_day": day, "cycle_day": day, "cycle_due_at_utc": cycle_due_at(day), "passed": first is None,
             "first_failed_precondition": first, "preconditions": checks,
+            "capability_status": capability_status, "capabilities": capabilities,
+            "capabilities_passed": bool(capabilities) and all(
+                v["verdict"] == "passed" and all(t["verdict"] == "passed" for t in v.get("by_tool", {}).values())
+                for v in capabilities.values()),
             "last_consultation_at": last.isoformat() if last else None,
             "no_consultation_in_7_days": last is None or last < now - timedelta(days=CONSULT_WINDOW_DAYS)}
 
@@ -595,6 +677,7 @@ def aggregate(results: list[dict[str, Any]], left_out: Optional[list] = None) ->
     ok = bool(results) and all(r["passed"] for r in results)
     days = {r.get("cycle_day") for r in results if r.get("cycle_day")}
     return {"verdict": "passed" if ok else "failed", "personas": results,
+            "capabilities_passed": bool(results) and all(r.get("capabilities_passed") is True for r in results),
             "cycle_day": min(days) if days else None,
             "cycle_due_at_utc": cycle_due_at(min(days)) if days else None,
             "reason": None if results else "no_active_trading_persona",

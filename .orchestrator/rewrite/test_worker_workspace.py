@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -505,13 +506,80 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
     def test_incomplete_archive_returns_none_to_every_cleanup_caller(self) -> None:
         self._dirty_worktree()
         original = self._snapshot()
+        failure: dict = {}
         archive = worker_workspace._archive_dirty_worktree(
             self.worktree, self.archive_root, reason="ordinary_cleanup", max_file_bytes=1,
+            failure=failure,
         )
         self.assertIsNone(archive)
-        manifests = list(self.archive_root.glob("*/manifest.json"))
-        self.assertEqual(len(manifests), 1)
-        self.assertFalse(json.loads(manifests[0].read_text(encoding="utf-8"))["complete"])
+        # The partial copy is deleted: the source still holds every byte, and
+        # a kept partial copy per tick filled the host disk (2026-12-10).
+        self.assertEqual(list(self.archive_root.iterdir()), [])
+        self.assertEqual(failure["reason"], "incomplete")
+        self.assertTrue(any("too_large" in item for item in failure["skipped"]))
+        self.assertEqual(self._snapshot(), original)
+
+    def _link_and_nested_repo(self) -> Path:
+        outside = self.root / "outside source.txt"
+        outside.write_bytes(b"external contents\n")
+        (self.worktree / "linked draft.txt").symlink_to(outside)
+        nested = self.worktree / "scratch" / "repo-copy"
+        nested.mkdir(parents=True)
+        self._git(nested, "init", "-q")
+        (nested / "copied.txt").write_bytes(b"nested work\n")
+        (nested / "dangling").symlink_to(self.root / "missing target")
+        return outside
+
+    def test_disposal_archive_keeps_links_and_nested_repositories(self) -> None:
+        self._dirty_worktree()
+        outside = self._link_and_nested_repo()
+        original = self._snapshot()
+        archive = worker_workspace._archive_dirty_worktree(
+            self.worktree, self.archive_root, reason="worker_lifecycle",
+            max_file_bytes=1024 * 1024, allow_links_and_trees=True,
+        )
+        self.assertIsNotNone(archive)
+        manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(manifest["symlinks"], {"linked draft.txt": str(outside)})
+        self.assertIn("scratch/repo-copy/", manifest["trees"])
+        files = archive / "files"
+        # The link itself is archived, never the file it points to.
+        self.assertTrue((files / "linked draft.txt").is_symlink())
+        self.assertEqual(os.readlink(files / "linked draft.txt"), str(outside))
+        self.assertEqual((files / "scratch/repo-copy/copied.txt").read_bytes(), b"nested work\n")
+        self.assertTrue((files / "scratch/repo-copy/.git").is_dir())
+        self.assertTrue((files / "scratch/repo-copy/dangling").is_symlink())
+        self.assertEqual(self._snapshot(), original)
+
+    def test_recovery_archive_still_rejects_links_and_nested_repositories(self) -> None:
+        self._dirty_worktree()
+        self._link_and_nested_repo()
+        failure: dict = {}
+        archive = worker_workspace._archive_dirty_worktree(
+            self.worktree, self.archive_root, reason="recovery_uncommitted_wip_quarantine",
+            max_file_bytes=1024 * 1024, failure=failure,
+        )
+        self.assertIsNone(archive)
+        self.assertEqual(list(self.archive_root.iterdir()), [])
+        skipped = "\n".join(failure["skipped"])
+        self.assertIn("linked draft.txt\tunsupported_path", skipped)
+        self.assertIn("scratch/repo-copy/\tunsupported_file", skipped)
+
+    def test_disposal_archive_over_total_budget_copies_nothing(self) -> None:
+        self._dirty_worktree()
+        (self.worktree / "big draft.bin").write_bytes(b"x" * 4096)
+        original = self._snapshot()
+        failure: dict = {}
+        archive = worker_workspace._archive_dirty_worktree(
+            self.worktree, self.archive_root, reason="worker_lifecycle",
+            max_file_bytes=1024 * 1024, allow_links_and_trees=True,
+            max_total_bytes=1024, failure=failure,
+        )
+        self.assertIsNone(archive)
+        self.assertEqual(failure["reason"], "total_too_large")
+        self.assertGreater(failure["planned_bytes"], 1024)
+        self.assertFalse(self.archive_root.exists())
         self.assertEqual(self._snapshot(), original)
 
     def test_archive_preserves_untracked_executable_mode(self) -> None:
@@ -1970,6 +2038,9 @@ class WorkerTempDirTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "root"
         self.root.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {
+            worker_workspace.WORKER_TEMP_ROOT_ENV: str(self.root),
+        }))
         self.outside = Path(self._tmp.name) / "outside"
         self.outside.mkdir()
         (self.outside / "keep.txt").write_text("x")
@@ -1993,6 +2064,39 @@ class WorkerTempDirTests(unittest.TestCase):
         self.assertEqual(removed, [dead.name])
         self.assertTrue(live.exists())
         self.assertTrue((self.root / "not-a-worker").exists())
+
+    def test_creation_never_adopts_a_sibling_or_symlink(self) -> None:
+        live = worker_workspace.create_worker_temp_dir("live", 222)
+        (self.root / "111-own").symlink_to(live)
+        with self.assertRaises(FileExistsError):
+            worker_workspace.create_worker_temp_dir("own", 111)
+        with self.assertRaises(FileExistsError):
+            worker_workspace.create_worker_temp_dir("live", 222)
+        alias = self.outside / "alias"
+        alias.symlink_to(self.root)
+        with self.assertRaises(RuntimeError):
+            worker_workspace.create_worker_temp_dir("own", 333, alias)
+        self.assertFalse(worker_workspace.remove_worker_temp_dir(alias / live.name, alias))
+        self.assertEqual(worker_workspace.prune_orphan_worker_temp(alias, is_alive=lambda *_: False), [])
+        self.assertTrue(live.is_dir())
+
+    def test_host_reclaims_a_reaped_process_without_a_liveness_stub(self) -> None:
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            dead = worker_workspace.create_worker_temp_dir("exited", child.pid)
+            self.assertEqual(child.wait(timeout=10), 0)
+        self.assertEqual(worker_workspace.prune_orphan_worker_temp(), [dead.name])
+        self.assertFalse(dead.exists())
+
+    def test_readonly_or_unknown_mount_never_consults_private_pids(self) -> None:
+        live = worker_workspace.create_worker_temp_dir("live", 222)
+        alive = mock.Mock(return_value=False)
+        with mock.patch.object(os, "statvfs") as mount:
+            mount.return_value.f_flag = os.ST_RDONLY
+            self.assertEqual(worker_workspace.prune_orphan_worker_temp(is_alive=alive), [])
+            mount.side_effect = OSError("unavailable")
+            self.assertEqual(worker_workspace.prune_orphan_worker_temp(is_alive=alive), [])
+        alive.assert_not_called()
+        self.assertTrue(live.is_dir())
 
     def test_prune_never_follows_symlink_out_of_root(self) -> None:
         link = self.root / "333-evil"
@@ -2030,6 +2134,61 @@ class WorkerTempDirTests(unittest.TestCase):
         dead, live = self._prune_worktrees(sweep_worker_temp=True)
         self.assertFalse(dead.exists())
         self.assertTrue(live.exists())
+
+    def test_host_storage_caps_apply_only_when_the_host_config_opts_in(self) -> None:
+        base = Path(self._tmp.name)
+        old = time.time() - 30 * 86400
+
+        def stale(path: Path) -> Path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_bytes(b"x" * 64)
+            for item in (path, path.parent):
+                os.utime(item, (old, old))
+            return path
+
+        extra = stale(self.root / "venv-pool" / "pyvenv.cfg")
+        archive = stale(base / "archive" / "task-20261101T000000Z-1" / "status.txt")
+        agy2_home = base / "agy2-home"
+        conversation = stale(agy2_home / ".gemini" / "antigravity-cli" / "conversations" / "old.db")
+        token = stale(agy2_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+        config = {
+            "worker_worktree_cleanup": {
+                "worker_temp_root": str(self.root),
+                "archive_root": str(base / "archive"),
+            },
+            "providers": {
+                "antigravity2": {
+                    "delivery_mode": "antigravity",
+                    "antigravity": {"config_home": str(agy2_home)},
+                },
+                "claude": {"delivery_mode": "claude"},
+            },
+        }
+        with mock.patch.object(worker_workspace, "write_activity_log") as activity:
+            self.assertEqual(worker_workspace.sweep_host_storage(config, {}), {})
+            for path in (extra, archive, conversation):
+                self.assertTrue(path.exists(), path)
+            config["worker_worktree_cleanup"].update(
+                archive_retention_days=14,
+                worker_temp_idle_hours=72,
+                antigravity_cli_retention_days=14,
+            )
+            state: dict = {}
+            summary = worker_workspace.sweep_host_storage(config, state)
+        self.assertEqual(
+            worker_workspace.antigravity_cli_roots(config),
+            [agy2_home / ".gemini" / "antigravity-cli"],
+        )
+        self.assertFalse(extra.parent.exists())
+        self.assertFalse(archive.parent.exists())
+        self.assertFalse(conversation.exists())
+        self.assertTrue(token.exists())
+        self.assertEqual(summary["archives_removed"], 1)
+        self.assertEqual(summary["worker_temp_removed"], ["venv-pool"])
+        self.assertEqual(summary["antigravity_history_removed"], 1)
+        self.assertEqual(state["worker_worktree_cleanup"]["host_storage_sweep"], summary)
+        self.assertEqual(activity.call_args.args[1]["type"], "host_storage_swept")
 
 
 class CodexWorkerCatalogCleanupTests(unittest.TestCase):
