@@ -22,6 +22,21 @@ class Clock:
         return self.iso
 
 
+class TickingClock:
+    """Clock that advances by ``step_seconds`` on every read (catches intra-request timestamp drift)."""
+
+    def __init__(self, iso: str = "2026-06-22T10:00:00Z", *, step_seconds: int = 1) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        self._dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+        self._step = timedelta(seconds=step_seconds)
+
+    def __call__(self) -> str:
+        out = self._dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._dt += self._step
+        return out
+
+
 class _AllowAllSources(set):
     """TEST-ONLY allowlist that contains every source (production service is fail-closed)."""
 

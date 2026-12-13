@@ -9,13 +9,14 @@ Encapsulates:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import contextvars
 import copy
 import functools
 import inspect
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 import uuid
 
 from fastapi import HTTPException
@@ -245,6 +246,23 @@ class _MutationState:
 _MUTATION: "contextvars.ContextVar[Optional[_MutationState]]" = contextvars.ContextVar(
     "agora_trading_room_mutation", default=None
 )
+_MUTATION_ACTIVE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "agora_trading_room_mutation_active", default=False
+)
+
+
+@contextmanager
+def _mutation_scope(state: _MutationState) -> Iterator[_MutationState]:
+    """Install ``state`` for the active mutation while preserving any enclosing outer state."""
+    nested = _MUTATION_ACTIVE.get()
+    state_token = _MUTATION.set(state)
+    active_token = _MUTATION_ACTIVE.set(True)
+    try:
+        yield state
+    finally:
+        _MUTATION_ACTIVE.reset(active_token)
+        if nested:
+            _MUTATION.reset(state_token)
 
 
 def _normalized_workspace_etag(workspace: Dict[str, Any]) -> str:
@@ -286,33 +304,33 @@ def idempotent_workspace_mutation(
             bound.apply_defaults()
             arguments = dict(bound.arguments)
             state = _MutationState(response_status=status_code)
-            _MUTATION.set(state)
-            key = arguments.get("idempotency_key")
-            identity = arguments["identity"]
-            if key:
-                ctx = self._build_idempotency_context(
-                    key=str(key),
-                    method=method,
-                    path=path.format(**arguments),
-                    operation_id=operation_id,
-                    resource=str(arguments[resource]),
-                    if_match=arguments.get("if_match"),
-                    body=arguments.get("body"),
-                )
-                scope = _workspace_scope(identity)
-                try:
-                    replay = self.store.idempotency_replay(
-                        scope["tenant_id"], scope["user_id"], ctx, self.utc_now()
+            with _mutation_scope(state):
+                key = arguments.get("idempotency_key")
+                identity = arguments["identity"]
+                if key:
+                    ctx = self._build_idempotency_context(
+                        key=str(key),
+                        method=method,
+                        path=path.format(**arguments),
+                        operation_id=operation_id,
+                        resource=str(arguments[resource]),
+                        if_match=arguments.get("if_match"),
+                        body=arguments.get("body"),
                     )
-                except IdempotencyPayloadMismatchError as exc:
-                    raise self._idempotency_mismatch_error(exc)
-                if replay is not None:
-                    return self._shape_replay(replay, identity, shape, state)
-                state.idem = ctx
-            try:
-                return func(self, *args, **kwargs)
-            except _ReplayShortCircuit as short:
-                return self._shape_replay(short.result, identity, shape, state)
+                    scope = _workspace_scope(identity)
+                    try:
+                        replay = self.store.idempotency_replay(
+                            scope["tenant_id"], scope["user_id"], ctx, self.utc_now()
+                        )
+                    except IdempotencyPayloadMismatchError as exc:
+                        raise self._idempotency_mismatch_error(exc)
+                    if replay is not None:
+                        return self._shape_replay(replay, identity, shape, state)
+                    state.idem = ctx
+                try:
+                    return func(self, *args, **kwargs)
+                except _ReplayShortCircuit as short:
+                    return self._shape_replay(short.result, identity, shape, state)
 
         return wrapper
 
@@ -355,50 +373,53 @@ def idempotent_receipt_call(
             bound.apply_defaults()
             arguments = dict(bound.arguments)
             state = _MutationState(response_status=status_code)
-            _MUTATION.set(state)
-            key = arguments.get("idempotency_key")
-            if not key:
-                return func(self, *args, **kwargs)
-            identity = arguments["identity"]
-            scope = _workspace_scope(identity)
-            ctx = self._build_idempotency_context(
-                key=str(key), method=method, path=path.format(**arguments), operation_id=operation_id,
-                resource=resource.format(**arguments), if_match=arguments.get("if_match"),
-                body=_jsonable_body(arguments.get("body")),
-            )
-            # ONE transaction: advisory key lock -> replay lookup -> mutation -> receipt (+ exact payload).
-            # Any failure before the receipt insert rolls the mutation back, so a retry never duplicates it.
-            with self.store.transaction():
-                self.store.lock_idempotency(
-                    scope["tenant_id"], scope["user_id"], ctx.operation_id, ctx.resource_scope_id,
-                    ctx.idempotency_key,
+            with _mutation_scope(state):
+                key = arguments.get("idempotency_key")
+                if not key:
+                    return func(self, *args, **kwargs)
+                identity = arguments["identity"]
+                scope = _workspace_scope(identity)
+                ctx = self._build_idempotency_context(
+                    key=str(key), method=method, path=path.format(**arguments), operation_id=operation_id,
+                    resource=resource.format(**arguments), if_match=arguments.get("if_match"),
+                    body=_jsonable_body(arguments.get("body")),
                 )
-                try:
-                    replay = self.store.idempotency_replay(
-                        scope["tenant_id"], scope["user_id"], ctx, self.utc_now())
-                except IdempotencyPayloadMismatchError as exc:
-                    raise self._idempotency_mismatch_error(exc)
-                if replay is not None:
-                    self._recheck_receipt_replay_access(arguments, identity, scope, replay_body=replay.response_body)
-                    state.replayed = True
-                    state.replay_etag = replay.etag
-                    state.committed_at = replay.created_at
-                    state.response_status = replay.status_code
-                    return decode(self, replay.response_body, arguments, identity)
-                result = func(self, *args, **kwargs)
-                body, ref = encode(self, result, arguments)
-                now = _norm(self.utc_now())
-                etag = etag_fn(result) if etag_fn is not None else None
-                try:
-                    self.store.record_idempotency_receipt(
-                        scope["tenant_id"], scope["user_id"], ctx, status=status_code, etag=etag,
-                        body=body, ref=ref, now=now,
+                # ONE transaction: advisory key lock -> replay lookup -> quota row lock -> mutation -> quota admit -> receipt.
+                # Any failure before the receipt insert rolls the mutation back, so a retry never duplicates it.
+                with self.store.transaction():
+                    self.store.lock_idempotency(
+                        scope["tenant_id"], scope["user_id"], ctx.operation_id, ctx.resource_scope_id,
+                        ctx.idempotency_key,
                     )
-                except LibraryError as exc:
-                    raise self._library_receipt_error(exc)
-                state.committed_at = now
-                state.committed_etag = etag
-                return result
+                    now_check = self.utc_now()
+                    try:
+                        replay = self.store.idempotency_replay(
+                            scope["tenant_id"], scope["user_id"], ctx, now_check)
+                    except IdempotencyPayloadMismatchError as exc:
+                        raise self._idempotency_mismatch_error(exc)
+                    if replay is not None:
+                        self._recheck_receipt_replay_access(arguments, identity, scope, replay_body=replay.response_body)
+                        state.replayed = True
+                        state.replay_etag = replay.etag
+                        state.committed_at = replay.created_at
+                        state.response_status = replay.status_code
+                        return decode(self, replay.response_body, arguments, identity)
+                    self.store.lock_receipt_quota(scope["tenant_id"], scope["user_id"], now=now_check)
+                    result = func(self, *args, **kwargs)
+                    body, ref = encode(self, result, arguments)
+                    now = _norm(self.utc_now())
+                    etag = etag_fn(result) if etag_fn is not None else None
+                    try:
+                        self.store.admit_receipt_quota(scope["tenant_id"], scope["user_id"], body, now=now)
+                        self.store.record_idempotency_receipt(
+                            scope["tenant_id"], scope["user_id"], ctx, status=status_code, etag=etag,
+                            body=body, ref=ref, now=now,
+                        )
+                    except LibraryError as exc:
+                        raise self._library_receipt_error(exc)
+                    state.committed_at = now
+                    state.committed_etag = etag
+                    return result
 
         return wrapper
 

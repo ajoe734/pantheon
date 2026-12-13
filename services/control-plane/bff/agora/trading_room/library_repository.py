@@ -99,6 +99,10 @@ class LibraryRepository(Protocol):
     ) -> None: ...
 
     # ---- quota / cleanup ----
+    def lock_quota_rows(
+        self, tenant_id: str, user_id: str, *, now: str
+    ) -> None: ...
+
     def admit_mutation(
         self, tenant_id: str, user_id: str, *, now: str, payload_write: bool, metadata_bytes: int
     ) -> None: ...
@@ -268,6 +272,13 @@ class PostgresLibraryRepository:
             (scope_key,),
         ).fetchone()
         return str(row[0]), int(row[1]), int(row[2])
+
+    def lock_quota_rows(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        """Lock tenant then user quota rows in SD §1.1 step 2 order before Workspace FOR UPDATE."""
+        day = norm_ts(now)[:10]
+        with self._conn(write=True) as conn:
+            self._lock_quota_row(conn, f"tenant:{tenant_id}", tenant_id, None, day)
+            self._lock_quota_row(conn, f"user:{tenant_id}:{user_id}", tenant_id, user_id, day)
 
     def admit_mutation(
         self, tenant_id: str, user_id: str, *, now: str, payload_write: bool, metadata_bytes: int
@@ -910,6 +921,9 @@ class MemoryLibraryRepository:
         return self.state.receipt_storage_plan(tenant_id, user_id, body, now=norm_ts(now))
 
     # ---- quota / cleanup ----
+
+    def lock_quota_rows(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        self.state.lock_receipt_quota(tenant_id, user_id, now=norm_ts(now))
 
     def admit_mutation(
         self, tenant_id: str, user_id: str, *, now: str, payload_write: bool, metadata_bytes: int

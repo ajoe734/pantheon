@@ -1328,3 +1328,263 @@ def test_pg16_replay_negative_controls_stale_conflict_revoked_pins_and_concurren
     fail_closed = client.post(PROPOSALS.format("strat-trunc"), headers=h(**{"Idempotency-Key": k_trunc}), json=req_body)
     assert fail_closed.status_code == 409 and fail_closed.json()["detail"]["reason"] == "library_replay_snapshot_missing"
 
+
+def test_pg16_ticking_clock_nested_trigger_and_replay_match_db_created_at():
+    """Real PG16 + ticking clock (+1s per read): nested keyless create_workspace_proposal must not drift snapshot_at."""
+    from .library_test_support import TickingClock, sample_widget
+
+    schema = _schema()
+    clock = TickingClock("2026-06-22T10:00:00Z", step_seconds=1)
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-tick-pg")
+    wid = ws["workspace"]["id"]
+
+    # 1) Nested keyless create_workspace_proposal inside POST /workspaces/{wid}/revision-proposals/triggers (V6)
+    k_trig = idem()
+    trig_body = {"trigger": "strategy_version_selected", "strategyVersion": "V6"}
+    trig_first = client.post(f"{WS_URL}/{wid}/revision-proposals/triggers",
+                             headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert trig_first.status_code == 200 and "Idempotency-Replayed" not in trig_first.headers, trig_first.text
+    db_trig_ts = _q(
+        schema,
+        "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
+        "FROM {s}.trading_room_idempotency WHERE idempotency_key=%s",
+        (k_trig,),
+    )[0][0]
+    assert trig_first.json()["meta"]["snapshot_at"] == db_trig_ts
+
+    # 2) Workspace PATCH /layout + Library POST /assets under the same ticking clock
+    k_lay = idem()
+    lay_body = _layout_body(ws["workspace"], x=2)
+    lay_first = client.patch(f"{WS_URL}/{wid}/layout",
+                             headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay_first.status_code == 200 and "Idempotency-Replayed" not in lay_first.headers, lay_first.text
+    db_lay_ts = _q(
+        schema,
+        "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
+        "FROM {s}.trading_room_idempotency WHERE idempotency_key=%s",
+        (k_lay,),
+    )[0][0]
+    assert lay_first.json()["meta"]["snapshot_at"] == db_lay_ts
+
+    k_asset = idem()
+    asset_body = {"assetKind": "widget", "title": "tick-widget", "payload": sample_widget(ws["workspace"])}
+    asset_first = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k_asset}), json=asset_body)
+    assert asset_first.status_code == 201 and "Idempotency-Replayed" not in asset_first.headers, asset_first.text
+    db_asset_ts = _q(
+        schema,
+        "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
+        "FROM {s}.trading_room_idempotency WHERE idempotency_key=%s",
+        (k_asset,),
+    )[0][0]
+    assert asset_first.json()["meta"]["snapshot_at"] == db_asset_ts
+
+    # Restart store with a continuing ticking clock and verify exact replay metadata & bodies
+    restarted = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock)
+    for orig, expected_ts, rep in (
+        (
+            trig_first,
+            db_trig_ts,
+            restarted.post(f"{WS_URL}/{wid}/revision-proposals/triggers",
+                           headers=h(**{"Idempotency-Key": k_trig}), json=trig_body),
+        ),
+        (
+            lay_first,
+            db_lay_ts,
+            restarted.patch(f"{WS_URL}/{wid}/layout",
+                            headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body),
+        ),
+        (
+            asset_first,
+            db_asset_ts,
+            restarted.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k_asset}), json=asset_body),
+        ),
+    ):
+        assert rep.status_code == orig.status_code
+        assert rep.headers.get("Idempotency-Replayed") == "true"
+        assert rep.headers.get("etag") == orig.headers.get("etag")
+        assert rep.json() == orig.json()
+        assert rep.json()["meta"]["snapshot_at"] == expected_ts
+
+
+def test_pg16_workspace_receipt_quota_inline_asset_thresholds_and_concurrent_lock_order(monkeypatch):
+    """Real PG16: inline POST /assets cap, Workspace receipt SD §1.6 admission + CAS + zero replay charge, lock order."""
+    import threading
+    from .library_models import json_bytes
+    from .library_test_support import sample_widget
+
+    schema = _schema()
+    clock = Clock("2026-06-22T10:00:00Z")
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-ws-q")
+    wid = ws["workspace"]["id"]
+
+    # --- A) Inline receipt reservation on POST /assets (sample_widget) ---
+    widget = sample_widget(ws["workspace"])
+    asset_body = {"assetKind": "widget", "title": "inline-pg16", "payload": widget}
+    baseline_a = store.user_retained_payload_bytes("t1", "u1")
+    snap_a = _pg_state_snapshot(schema)
+    quota_a = store.library_quota_snapshot("t1", "u1", clock.iso)
+    k_asset = idem()
+
+    # Cap baseline + json_bytes(widget) + 10 refuses because inline receipt bytes are counted in retained payload bytes.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline_a + json_bytes(widget) + 10)
+    r_inline = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k_asset}), json=asset_body)
+    assert r_inline.status_code == 429 and r_inline.json()["detail"]["reason"] == "library_quota_reached"
+    assert _pg_state_snapshot(schema) == snap_a
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline_a
+
+    # Measure exact inline POST /assets delta on a twin PG16 schema -> prove exact N-1 vs N threshold edge
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    twin_s = _schema()
+    twin_st = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=twin_s)
+    twin_cli = make_app(twin_st, Clock(clock.iso))
+    twin_ws = make_workspace(twin_cli, strategy="strat-ws-q")
+    twin_base = twin_st.user_retained_payload_bytes("t1", "u1")
+    twin_res = twin_cli.post(f"{A}/assets", headers=h(**K()),
+                             json={"assetKind": "widget", "title": "inline-pg16",
+                                   "payload": sample_widget(twin_ws["workspace"])})
+    assert twin_res.status_code == 201, twin_res.text
+    exact_asset_delta = twin_st.user_retained_payload_bytes("t1", "u1") - twin_base
+    assert exact_asset_delta > json_bytes(widget)
+
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline_a + exact_asset_delta - 1)
+    r_edge_no = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k_asset}), json=asset_body)
+    assert r_edge_no.status_code == 429 and r_edge_no.json()["detail"]["reason"] == "library_quota_reached"
+    assert _pg_state_snapshot(schema) == snap_a
+
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline_a + exact_asset_delta)
+    r_edge_ok = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k_asset}), json=asset_body)
+    assert r_edge_ok.status_code == 201 and "Idempotency-Replayed" not in r_edge_ok.headers
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline_a + exact_asset_delta
+    quota_after_a = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert quota_after_a["dailyMutations"] == quota_a["dailyMutations"] + 1
+    assert quota_after_a["dailyPayloadWrites"] == quota_a["dailyPayloadWrites"] + 1
+    r_edge_rep = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k_asset}), json=asset_body)
+    assert r_edge_rep.status_code == 201 and r_edge_rep.headers["Idempotency-Replayed"] == "true"
+    assert store.library_quota_snapshot("t1", "u1", clock.iso) == quota_after_a
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+
+    # --- B) Workspace POST /strategies/{sid}/trading-room/proposals V4 (@idempotent_receipt_call) ---
+    snap_p = _pg_state_snapshot(schema)
+    quota_p = store.library_quota_snapshot("t1", "u1", clock.iso)
+    k_prop = idem()
+
+    # Daily payload writes exhausted -> 429 & zero PG16 state changes
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", quota_p["dailyPayloadWrites"])
+    p_day = client.post(PROPOSALS.format("strat-ws-p1"), headers=h(**{"Idempotency-Key": k_prop}),
+                        json={"strategyVersion": "V4"})
+    assert p_day.status_code == 429 and p_day.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert _pg_state_snapshot(schema) == snap_p
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+
+    # 1 byte remaining user cap -> 429 & zero PG16 state changes
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", quota_p["retainedPayloadBytes"] + 1)
+    p_1b = client.post(PROPOSALS.format("strat-ws-p1"), headers=h(**{"Idempotency-Key": k_prop}),
+                       json={"strategyVersion": "V4"})
+    assert p_1b.status_code == 429 and p_1b.json()["detail"]["reason"] == "library_quota_reached"
+    assert _pg_state_snapshot(schema) == snap_p
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+
+    # Measure exact proposal delta on twin schema -> verify N-1 vs N edge
+    twin_p_before = twin_st.user_retained_payload_bytes("t1", "u1")
+    twin_p_ok = twin_cli.post(PROPOSALS.format("strat-ws-p1"), headers=h(**K()), json={"strategyVersion": "V4"})
+    assert twin_p_ok.status_code == 201, twin_p_ok.text
+    exact_prop_delta = twin_st.user_retained_payload_bytes("t1", "u1") - twin_p_before
+    assert exact_prop_delta > library_pg.INLINE_RECEIPT_BODY_BYTES
+
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", quota_p["retainedPayloadBytes"] + exact_prop_delta - 1)
+    p_edge_no = client.post(PROPOSALS.format("strat-ws-p1"), headers=h(**{"Idempotency-Key": k_prop}),
+                            json={"strategyVersion": "V4"})
+    assert p_edge_no.status_code == 429 and p_edge_no.json()["detail"]["reason"] == "library_quota_reached"
+    assert _pg_state_snapshot(schema) == snap_p
+
+    # Exact tenant cap refusal -> 429 & unchanged DB
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", quota_p["tenantRetainedBytes"] + 10)
+    p_ten = client.post(PROPOSALS.format("strat-ws-p1"), headers=h(**{"Idempotency-Key": k_prop}),
+                        json={"strategyVersion": "V4"})
+    assert p_ten.status_code == 429 and "tenant aggregate" in p_ten.json()["detail"]["message"]
+    assert _pg_state_snapshot(schema) == snap_p
+    monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", 64 * 1024 ** 3)
+
+    # Exact N threshold succeeds (same key!) -> +1 dailyMutations, +1 dailyPayloadWrites; replay at 0 quota charges 0
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", quota_p["retainedPayloadBytes"] + exact_prop_delta)
+    p_ok = client.post(PROPOSALS.format("strat-ws-p1"), headers=h(**{"Idempotency-Key": k_prop}),
+                       json={"strategyVersion": "V4"})
+    assert p_ok.status_code == 201 and "Idempotency-Replayed" not in p_ok.headers
+    quota_after_p = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert quota_after_p["dailyMutations"] == quota_p["dailyMutations"] + 1
+    assert quota_after_p["dailyPayloadWrites"] == quota_p["dailyPayloadWrites"] + 1
+    assert quota_after_p["retainedPayloadBytes"] == quota_p["retainedPayloadBytes"] + exact_prop_delta
+
+    def _usage(s):
+        return {k: s[k] for k in ("dailyMutations", "dailyPayloadWrites", "retainedPayloadBytes", "tenantRetainedBytes")}
+
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", quota_after_p["dailyPayloadWrites"])
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", quota_after_p["retainedPayloadBytes"])
+    p_rep = client.post(PROPOSALS.format("strat-ws-p1"), headers=h(**{"Idempotency-Key": k_prop}),
+                        json={"strategyVersion": "V4"})
+    assert p_rep.status_code == 201 and p_rep.headers["Idempotency-Replayed"] == "true"
+    assert p_rep.json() == p_ok.json()
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(quota_after_p)
+
+    # --- C) Workspace PATCH /layout (commit_workspace_mutation): CAS 412 before quota + quota rollback + replay 0 ---
+    lay_body = _layout_body(ws["workspace"], x=1)
+    k_lay = idem()
+    snap_lay = _pg_state_snapshot(schema)
+    stale_lay = client.patch(f"{WS_URL}/{wid}/layout",
+                             headers=h(**{"Idempotency-Key": k_lay, "If-Match": '"tr-workspace:stale"'}),
+                             json=lay_body)
+    assert stale_lay.status_code == 412 and stale_lay.json()["detail"]["reason"] == "workspace_etag_mismatch"
+    assert _pg_state_snapshot(schema) == snap_lay
+
+    # Valid If-Match at exhausted daily payload writes -> 429 & full PG16 rollback
+    lay_day = client.patch(f"{WS_URL}/{wid}/layout",
+                           headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay_day.status_code == 429 and lay_day.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert _pg_state_snapshot(schema) == snap_lay
+
+    # Restore limits -> same key succeeds once; replay at exhausted limits charges 0
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    lay_ok = client.patch(f"{WS_URL}/{wid}/layout",
+                          headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay_ok.status_code == 200 and "Idempotency-Replayed" not in lay_ok.headers
+    quota_after_lay = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert quota_after_lay["dailyMutations"] == quota_after_p["dailyMutations"] + 1
+    assert quota_after_lay["dailyPayloadWrites"] == quota_after_p["dailyPayloadWrites"] + 1
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", quota_after_lay["dailyPayloadWrites"])
+    lay_rep = client.patch(f"{WS_URL}/{wid}/layout",
+                           headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay_rep.status_code == 200 and lay_rep.headers["Idempotency-Replayed"] == "true"
+    assert lay_rep.json() == lay_ok.json()
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(quota_after_lay)
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+
+    # --- D) Concurrent PG16 lock-order check: Library install/apply + Workspace proposal for same (tenant, user) ---
+    rel_pub = publish(client, r_edge_ok.json()["data"]["asset"], r_edge_ok.headers["etag"], "tenant_published").json()["data"]["release"]
+    pv_conc = install(client, rel_pub["releaseId"], {"workspace": lay_ok.json()["data"]}).json()["data"]
+    c1 = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock)
+    c2 = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock)
+    pw_before_conc = store.library_quota_snapshot("t1", "u1", clock.iso)["dailyPayloadWrites"]
+    barrier = threading.Barrier(2, timeout=10)
+    out = [None, None]
+
+    def run_lib_apply():
+        barrier.wait()
+        out[0] = apply(c1, pv_conc["previewId"], lay_ok.headers["etag"], key=idem())
+
+    def run_ws_prop():
+        barrier.wait()
+        out[1] = c2.post(PROPOSALS.format("strat-ws-conc"), headers=h(**K()), json={"strategyVersion": "V4"})
+
+    ts = [threading.Thread(target=run_lib_apply), threading.Thread(target=run_ws_prop)]
+    [t.start() for t in ts]
+    [t.join(timeout=20) for t in ts]
+    assert out[0].status_code == 200, out[0].text
+    assert out[1].status_code == 201, out[1].text
+    assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyPayloadWrites"] == pw_before_conc + 2
+

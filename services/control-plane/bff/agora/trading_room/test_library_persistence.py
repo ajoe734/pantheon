@@ -546,11 +546,22 @@ def test_daily_payload_write_budget(env):
 
 
 def test_user_payload_cap_tenant_cap_release_cap_and_asset_cap(env, monkeypatch):
-    client, store, _c, ws = env
+    client, store, clock, ws = env
     one = len(json.dumps(sample_widget(ws["workspace"]), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
     baseline_user_bytes = store.user_retained_payload_bytes("t1", "u1")
+    baseline_snap = store.library_quota_snapshot("t1", "u1", clock.iso)
+    # Counted inline receipt bytes are reserved pre-commit: baseline + widget + 10 cannot fit widget + inline receipt.
     monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline_user_bytes + one + 10)
+    too_tight = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "My widget", "payload": sample_widget(ws["workspace"])})
+    assert too_tight.status_code == 429 and too_tight.json()["detail"]["reason"] == "library_quota_reached"
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline_user_bytes
+    assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyMutations"] == baseline_snap["dailyMutations"]
+    assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyPayloadWrites"] == baseline_snap["dailyPayloadWrites"]
+    assert not store.assets and not store.revisions
+    # Allow room for one widget revision plus its bounded (<= 4 KiB) inline receipt, still rejecting a second widget.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline_user_bytes + one + 2048)
     create_widget(client, ws)
+    assert store.user_retained_payload_bytes("t1", "u1") <= baseline_user_bytes + one + 2048
     r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
     assert r.status_code == 429 and r.json()["detail"]["reason"] == "library_quota_reached"
     monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
@@ -1173,4 +1184,62 @@ def test_memory_large_export_deduplicates_payload_bytes_and_preserves_replay_met
     assert rep.status_code == 200 and rep.headers["Idempotency-Replayed"] == "true"
     assert rep.json() == r1.json()
     assert rep.json()["meta"]["snapshot_at"] == "2026-06-22T10:00:00Z"
+
+
+def test_memory_inline_receipt_bytes_reserved_exact_threshold_and_rollback(env, monkeypatch):
+    """Memory parity: POST /assets reserves counted inline receipt bytes pre-commit with exact N-1/N edge and rollback."""
+    from .library_models import json_bytes
+
+    client, store, clock, ws = env
+    widget = sample_widget(ws["workspace"])
+    body = {"assetKind": "widget", "title": "inline-edge", "payload": widget}
+    baseline = store.user_retained_payload_bytes("t1", "u1")
+    snap_before = store.library_quota_snapshot("t1", "u1", clock.iso)
+    receipts_before = store.idempotency_receipt_count("t1", "u1")
+    key = idem()
+
+    def _usage(s):
+        return {k: s[k] for k in ("dailyMutations", "dailyPayloadWrites", "retainedPayloadBytes", "tenantRetainedBytes")}
+
+    # Cap baseline + json_bytes(widget) + 10 rejects because inline receipt bytes are counted in retained payload bytes.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline + json_bytes(widget) + 10)
+    refused = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": key}), json=body)
+    assert refused.status_code == 429 and refused.json()["detail"]["reason"] == "library_quota_reached"
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_before)
+    assert store.idempotency_receipt_count("t1", "u1") == receipts_before
+    assert not store.assets and not store.revisions and not store.list_library_audit("t1")
+
+    # Measure exact delta (revision payload_bytes + inline receipt_bytes) on a twin store.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    twin_store = TradingRoomStore()
+    twin_client = make_app(twin_store, Clock(clock.iso))
+    twin_ws = make_workspace(twin_client)
+    twin_base = twin_store.user_retained_payload_bytes("t1", "u1")
+    twin_ok = twin_client.post(f"{A}/assets", headers=h(**K()),
+                               json={"assetKind": "widget", "title": "inline-edge", "payload": sample_widget(twin_ws["workspace"])})
+    assert twin_ok.status_code == 201, twin_ok.text
+    exact_delta = twin_store.user_retained_payload_bytes("t1", "u1") - twin_base
+    assert exact_delta > json_bytes(widget)
+
+    # Exact N - 1 refuses and rolls back cleanly; key is never poisoned.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline + exact_delta - 1)
+    edge_no = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": key}), json=body)
+    assert edge_no.status_code == 429 and edge_no.json()["detail"]["reason"] == "library_quota_reached"
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_before)
+    assert not store.assets and not store.revisions
+
+    # Exact N succeeds and stays <= cap; replay charges 0.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline + exact_delta)
+    edge_ok = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": key}), json=body)
+    assert edge_ok.status_code == 201 and "Idempotency-Replayed" not in edge_ok.headers
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline + exact_delta
+    snap_after = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert snap_after["dailyMutations"] == snap_before["dailyMutations"] + 1
+    assert snap_after["dailyPayloadWrites"] == snap_before["dailyPayloadWrites"] + 1
+    rep = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": key}), json=body)
+    assert rep.status_code == 201 and rep.headers["Idempotency-Replayed"] == "true"
+    assert rep.json() == edge_ok.json()
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_after)
 

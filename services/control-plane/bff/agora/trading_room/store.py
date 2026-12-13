@@ -1050,11 +1050,28 @@ class PostgresTradingRoomStore(TradingRoomStore):
             )
         )
 
+    def _library_repo(self) -> Any:
+        from .library_repository import PostgresLibraryRepository
+
+        return PostgresLibraryRepository(self.schema, connect=self._connect)
+
+    def lock_receipt_quota(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        self._library_repo().lock_quota_rows(tenant_id, user_id, now=now)
+
+    def admit_receipt_quota(
+        self, tenant_id: str, user_id: str, body: Dict[str, Any], *, now: str
+    ) -> None:
+        repo = self._library_repo()
+        add_bytes, writes_new_payload = repo.receipt_storage_plan(tenant_id, user_id, body, now=now)
+        if writes_new_payload:
+            repo.admit_mutation(tenant_id, user_id, now=now, payload_write=True, metadata_bytes=0)
+        repo.admit_payload_bytes(tenant_id, user_id, add_bytes, now=now)
+
     def idempotency_receipt_count(self, tenant_id: str, user_id: str) -> int:
         return self._with_conn(lambda conn: count_user_receipts(conn, self.schema, tenant_id, user_id))
 
     def commit_workspace_mutation(self, **kwargs: Any) -> Any:
-        """Advisory key lock -> single-key replay -> Workspace CAS/commit -> single-key receipt in ONE UoW."""
+        """Advisory key lock -> single-key replay -> quota lock -> Workspace CAS/commit -> quota admit -> receipt."""
         idempotency = kwargs.get("idempotency")
         tenant_id = kwargs["tenant_id"]
         user_id = kwargs["user_id"]
@@ -1068,10 +1085,12 @@ class PostgresTradingRoomStore(TradingRoomStore):
                 replay = self.idempotency_replay(tenant_id, user_id, idempotency, now)
                 if replay is not None:
                     return replay
+                self.lock_receipt_quota(tenant_id, user_id, now=now)
             result = self._call("commit_workspace_mutation", write=True, **{**kwargs, "idempotency": None})
             if idempotency is not None:
                 ws = result.workspace or kwargs["workspace"]
                 ver = result.version or {}
+                self.admit_receipt_quota(tenant_id, user_id, result.response_body, now=now)
                 self.record_idempotency_receipt(
                     tenant_id, user_id, idempotency,
                     status=result.status_code, etag=result.etag, body=result.response_body,
@@ -1094,9 +1113,11 @@ class PostgresTradingRoomStore(TradingRoomStore):
                 replay = self.idempotency_replay(tenant_id, user_id, idempotency, now)
                 if replay is not None:
                     return replay
+                self.lock_receipt_quota(tenant_id, user_id, now=now)
             result = self._call("commit_library_workspace_operation", write=True, **{**kwargs, "idempotency": None})
             if idempotency is not None:
                 ws = result.workspace or {}
+                self.admit_receipt_quota(tenant_id, user_id, result.response_body, now=now)
                 self.record_idempotency_receipt(
                     tenant_id, user_id, idempotency,
                     status=result.status_code, etag=result.etag, body=result.response_body,

@@ -707,6 +707,20 @@ class LibraryStoreMixin:
             if self.tenant_retained_bytes(tenant_id) + add_bytes > self.effective_tenant_cap_bytes():
                 raise quota_error("library_quota_reached", "Library tenant aggregate storage cap reached")
 
+    def lock_receipt_quota(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        """Lock quota rows before Workspace state lock (memory: transaction RLock already serializes)."""
+        return None
+
+    def admit_receipt_quota(
+        self, tenant_id: str, user_id: str, body: Dict[str, Any], *, now: str
+    ) -> None:
+        """Apply shared SD §1.6 receipt byte & daily payload-write budgets before persisting a receipt."""
+        now_iso = _norm(now)
+        add_bytes, writes_new_payload = self.receipt_storage_plan(tenant_id, user_id, body, now=now_iso)
+        if writes_new_payload:
+            self._admit_mutation(tenant_id, user_id, now=now_iso, payload_write=True, metadata_bytes=0)
+        self.admit_payload_bytes(tenant_id, user_id, add_bytes, now=now_iso)
+
     def _admit_payload_write(self, tenant_id: str, user_id: str, *, now: str) -> None:
         day = now[:10]
         user_row = self._quota_row(f"user:{tenant_id}:{user_id}", tenant_id, user_id, day)
@@ -1010,11 +1024,13 @@ class LibraryStoreMixin:
                 "versionSnapshot": copy.deepcopy(version),
                 **(receipt_extra or {}),
             }
-            self._record_receipt(
-                tenant_id, user_id, idempotency,
-                status=status_code, etag=etag, body=body,
-                ref={"workspaceId": workspace["id"], "versionId": version["id"]}, now=now,
-            )
+            if idempotency is not None:
+                self.admit_receipt_quota(tenant_id, user_id, body, now=now)
+                self._record_receipt(
+                    tenant_id, user_id, idempotency,
+                    status=status_code, etag=etag, body=body,
+                    ref={"workspaceId": workspace["id"], "versionId": version["id"]}, now=now,
+                )
             return AtomicCommitResult(
                 replayed=False,
                 status_code=status_code,
@@ -1089,6 +1105,7 @@ class LibraryStoreMixin:
             }
             self.previews.sync_status()
             if idempotency is not None:
+                self.admit_receipt_quota(tenant_id, user_id, body, now=now)
                 self._record_receipt(
                     tenant_id, user_id, idempotency,
                     status=200, etag=etag, body=body, ref=built.get("ref") or {"workspaceId": workspace["id"]},

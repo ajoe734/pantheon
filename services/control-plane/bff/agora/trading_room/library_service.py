@@ -43,7 +43,6 @@ from .library_models import (
     sha256_hex,
     validation,
 )
-from .library_pg import INLINE_RECEIPT_BODY_BYTES
 from .library_repository import (
     AuthenticatedScope,
     LibraryRepository,
@@ -317,7 +316,6 @@ class LibraryService:
         *,
         now: str,
         payload_write_charged: bool,
-        include_inline_bytes: bool,
     ) -> bool:
         """Apply existing byte and daily payload-write caps to the receipt about to be persisted."""
         if idem is None:
@@ -325,12 +323,10 @@ class LibraryService:
         add_bytes, writes_new_payload = self.repo.receipt_storage_plan(
             caller["tenant_id"], caller["user_id"], body, now=now,
         )
-        large_receipt = writes_new_payload or json_bytes(body) > INLINE_RECEIPT_BODY_BYTES
-        if large_receipt or include_inline_bytes:
-            self.repo.admit_payload_bytes(caller["tenant_id"], caller["user_id"], add_bytes, now=now)
         if writes_new_payload and not payload_write_charged:
             self.repo.admit_payload_write(caller["tenant_id"], caller["user_id"], now=now)
-            return True
+            payload_write_charged = True
+        self.repo.admit_payload_bytes(caller["tenant_id"], caller["user_id"], add_bytes, now=now)
         return payload_write_charged
 
     def _commit(
@@ -375,7 +371,7 @@ class LibraryService:
                 )
                 self._admit_receipt_quota(
                     caller, idem, result.body, now=now,
-                    payload_write_charged=payload_write, include_inline_bytes=False,
+                    payload_write_charged=payload_write,
                 )
                 self.repo.record_receipt(
                     caller["tenant_id"], caller["user_id"], idem,
@@ -2147,7 +2143,7 @@ class LibraryService:
                 )
                 self._admit_receipt_quota(
                     caller, idem, result.response_body, now=now,
-                    payload_write_charged=payload_write_charged, include_inline_bytes=True,
+                    payload_write_charged=payload_write_charged,
                 )
                 self.repo.record_receipt(
                     caller["tenant_id"], caller["user_id"], idem,

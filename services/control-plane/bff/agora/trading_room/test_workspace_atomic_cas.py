@@ -447,3 +447,144 @@ def test_memory_clock_advance_workspace_proposals_and_mutations_preserve_meta_he
     bad = client.post("/bff/agora/strategies/strat-tr/trading-room/proposals",
                       headers=h(**{"Idempotency-Key": k_trunc}), json={"strategyVersion": "V4"})
     assert bad.status_code == 409 and bad.json()["detail"]["reason"] == "library_replay_snapshot_missing"
+
+
+def test_memory_ticking_clock_nested_trigger_and_workspace_replay_preserve_exact_snapshot_at():
+    """Ticking clock (+1s per read): nested keyless create_workspace_proposal must not clobber outer _MUTATION."""
+    from .library_test_support import TickingClock
+
+    store = TradingRoomStore()
+    clock = TickingClock("2026-06-22T10:00:00Z", step_seconds=1)
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-tick")
+    wid = ws["workspace"]["id"]
+
+    # Trigger strategy_version_selected V6 invokes nested keyless create_workspace_proposal inside @idempotent_receipt_call.
+    k_trig = idem()
+    trig_body = {"trigger": "strategy_version_selected", "strategyVersion": "V6"}
+    trig1 = client.post(f"{WS}/{wid}/revision-proposals/triggers",
+                        headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert trig1.status_code == 200 and "Idempotency-Replayed" not in trig1.headers, trig1.text
+    receipt_key = next(k for k in store._idempotency_receipts if k.endswith(f"|{k_trig}"))
+    stored_created_at = store._idempotency_receipts[receipt_key]["created_at"]
+    assert trig1.json()["meta"]["snapshot_at"] == stored_created_at
+
+    trig_rep = client.post(f"{WS}/{wid}/revision-proposals/triggers",
+                           headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert trig_rep.status_code == 200 and trig_rep.headers["Idempotency-Replayed"] == "true"
+    assert trig_rep.json() == trig1.json()
+    assert trig_rep.json()["meta"]["snapshot_at"] == stored_created_at
+
+    # Also verify PATCH /layout under the same ticking clock matches receipt created_at on first and replay.
+    k_lay = idem()
+    w0 = ws["workspace"]["views"][0]["widgets"][0]
+    lay_body = {"operations": [{"op": "move_widget", "widgetId": w0["id"], "placement": {**w0["placement"], "x": 2}}]}
+    lay1 = client.patch(f"{WS}/{wid}/layout",
+                        headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay1.status_code == 200 and "Idempotency-Replayed" not in lay1.headers, lay1.text
+    lay_rk = next(k for k in store._idempotency_receipts if k.endswith(f"|{k_lay}"))
+    lay_created_at = store._idempotency_receipts[lay_rk]["created_at"]
+    assert lay1.json()["meta"]["snapshot_at"] == lay_created_at
+    lay_rep = client.patch(f"{WS}/{wid}/layout",
+                           headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay_rep.status_code == 200 and lay_rep.headers["Idempotency-Replayed"] == "true"
+    assert lay_rep.json() == lay1.json()
+    assert lay_rep.json()["meta"]["snapshot_at"] == lay_created_at
+
+
+def test_memory_workspace_receipt_quota_admission_cas_and_zero_replay_charge(monkeypatch):
+    """Memory parity: Workspace receipts enforce SD §1.6 byte/daily budgets, preserve CAS, and charge 0 on replay."""
+    from . import library_budgets as B
+
+    store = TradingRoomStore()
+    clock = Clock("2026-06-22T10:00:00Z")
+    client = make_app(store, clock)
+    ws = make_workspace(client, strategy="strat-qbase")
+    wid = ws["workspace"]["id"]
+
+    def _usage(s):
+        return {k: s[k] for k in ("dailyMutations", "dailyPayloadWrites", "retainedPayloadBytes", "tenantRetainedBytes")}
+
+    # 1) POST /strategies/{sid}/trading-room/proposals V4 (@idempotent_receipt_call path)
+    snap_before = store.library_quota_snapshot("t1", "u1", clock.iso)
+    proposals_before = len(store._workspace_proposals)
+    receipts_before = store.idempotency_receipt_count("t1", "u1")
+    k_prop = idem()
+
+    # Daily payload writes exhausted -> 429 & full rollback
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", snap_before["dailyPayloadWrites"])
+    r_day = client.post("/bff/agora/strategies/strat-q1/trading-room/proposals",
+                        headers=h(**{"Idempotency-Key": k_prop}), json={"strategyVersion": "V4"})
+    assert r_day.status_code == 429 and r_day.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert len(store._workspace_proposals) == proposals_before
+    assert store.idempotency_receipt_count("t1", "u1") == receipts_before
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_before)
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+
+    # 1 B remaining user byte cap -> 429 & full rollback
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", snap_before["retainedPayloadBytes"] + 1)
+    r_bytes = client.post("/bff/agora/strategies/strat-q1/trading-room/proposals",
+                          headers=h(**{"Idempotency-Key": k_prop}), json={"strategyVersion": "V4"})
+    assert r_bytes.status_code == 429 and r_bytes.json()["detail"]["reason"] == "library_quota_reached"
+    assert len(store._workspace_proposals) == proposals_before
+    assert store.idempotency_receipt_count("t1", "u1") == receipts_before
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_before)
+
+    # Tenant aggregate cap -> 429 & full rollback
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", snap_before["tenantRetainedBytes"] + 10)
+    r_ten = client.post("/bff/agora/strategies/strat-q1/trading-room/proposals",
+                        headers=h(**{"Idempotency-Key": k_prop}), json={"strategyVersion": "V4"})
+    assert r_ten.status_code == 429 and "tenant aggregate" in r_ten.json()["detail"]["message"]
+    assert len(store._workspace_proposals) == proposals_before
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_before)
+    monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", 64 * 1024 ** 3)
+
+    # Same key succeeds once caps allow -> +1 dailyMutations, +1 dailyPayloadWrites; replay at 0 quota -> 201 & 0 charge
+    p_ok = client.post("/bff/agora/strategies/strat-q1/trading-room/proposals",
+                       headers=h(**{"Idempotency-Key": k_prop}), json={"strategyVersion": "V4"})
+    assert p_ok.status_code == 201 and "Idempotency-Replayed" not in p_ok.headers
+    snap_after_p = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert snap_after_p["dailyMutations"] == snap_before["dailyMutations"] + 1
+    assert snap_after_p["dailyPayloadWrites"] == snap_before["dailyPayloadWrites"] + 1
+    assert snap_after_p["retainedPayloadBytes"] > snap_before["retainedPayloadBytes"]
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", snap_after_p["dailyPayloadWrites"])
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", snap_after_p["retainedPayloadBytes"])
+    p_rep = client.post("/bff/agora/strategies/strat-q1/trading-room/proposals",
+                        headers=h(**{"Idempotency-Key": k_prop}), json={"strategyVersion": "V4"})
+    assert p_rep.status_code == 201 and p_rep.headers["Idempotency-Replayed"] == "true"
+    assert p_rep.json() == p_ok.json()
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_after_p)
+
+    # 2) PATCH /workspaces/{wid}/layout (commit_workspace_mutation path): CAS 412 preserved before quota refusal
+    w0 = ws["workspace"]["views"][0]["widgets"][0]
+    lay_body = {"operations": [{"op": "move_widget", "widgetId": w0["id"], "placement": {**w0["placement"], "x": 1}}]}
+    k_lay = idem()
+    stale = client.patch(f"{WS}/{wid}/layout",
+                         headers=h(**{"Idempotency-Key": k_lay, "If-Match": '"tr-workspace:stale"'}), json=lay_body)
+    assert stale.status_code == 412 and stale.json()["detail"]["reason"] == "workspace_etag_mismatch"
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_after_p)
+
+    # Valid If-Match at exhausted daily payload writes -> 429 & workspace version unchanged
+    ver_before = store.get_workspace_record(wid)["workspace"]["dashboardVersion"]
+    lay_day = client.patch(f"{WS}/{wid}/layout",
+                           headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay_day.status_code == 429 and lay_day.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert store.get_workspace_record(wid)["workspace"]["dashboardVersion"] == ver_before
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_after_p)
+
+    # Restore limits -> same key commits cleanly; replay at exhausted limits charges 0
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    lay_ok = client.patch(f"{WS}/{wid}/layout",
+                          headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay_ok.status_code == 200 and "Idempotency-Replayed" not in lay_ok.headers
+    snap_after_lay = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert snap_after_lay["dailyMutations"] == snap_after_p["dailyMutations"] + 1
+    assert snap_after_lay["dailyPayloadWrites"] == snap_after_p["dailyPayloadWrites"] + 1
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", snap_after_lay["dailyPayloadWrites"])
+    lay_rep = client.patch(f"{WS}/{wid}/layout",
+                           headers=h(**{"Idempotency-Key": k_lay, "If-Match": ws["etag"]}), json=lay_body)
+    assert lay_rep.status_code == 200 and lay_rep.headers["Idempotency-Replayed"] == "true"
+    assert lay_rep.json() == lay_ok.json()
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_after_lay)
