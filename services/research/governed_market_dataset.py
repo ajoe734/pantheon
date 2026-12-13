@@ -22,11 +22,13 @@ The work reads parquet and must run in a worker thread or process, never on an A
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
 import re
 import statistics
+import threading
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -228,6 +230,58 @@ def _reader(root: Path):
     return DailyBarsReader(root)
 
 
+_IN_FLIGHT_READER_THREADS_LOCK = threading.Lock()
+_IN_FLIGHT_READER_THREADS: set[threading.Thread] = set()
+
+
+def _shutdown_reader_pool(pool: Any, *, wait: bool) -> None:
+    try:
+        pool.shutdown(wait=wait, cancel_futures=True)
+    except TypeError:
+        pool.shutdown(wait=wait)
+
+
+def _prune_in_flight_reader_threads_locked() -> bool:
+    for thread in list(_IN_FLIGHT_READER_THREADS):
+        if not thread.is_alive():
+            _IN_FLIGHT_READER_THREADS.discard(thread)
+    return bool(_IN_FLIGHT_READER_THREADS)
+
+
+def daily_bars_read_in_flight() -> bool:
+    """True when an abandoned ``DailyBarsReader`` worker thread from a failed read is still alive."""
+    with _IN_FLIGHT_READER_THREADS_LOCK:
+        return _prune_in_flight_reader_threads_locked()
+
+
+@contextlib.contextmanager
+def _managed_reader(root: Path):
+    reader = _reader(root)
+    failed = False
+    try:
+        yield reader
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        pool = getattr(reader, "_pool", None)
+        if pool is not None:
+            threads = tuple(getattr(pool, "_threads", ()) or ())
+            if not failed:
+                _shutdown_reader_pool(pool, wait=True)
+            else:
+                _shutdown_reader_pool(pool, wait=False)
+                current = threading.current_thread()
+                for thread in threads:
+                    if thread is not current and thread.is_alive():
+                        thread.join(timeout=0.02)
+                alive = [thread for thread in threads if thread is not current and thread.is_alive()]
+                if alive:
+                    with _IN_FLIGHT_READER_THREADS_LOCK:
+                        _prune_in_flight_reader_threads_locked()
+                        _IN_FLIGHT_READER_THREADS.update(alive)
+
+
 def _window_manifests(reader: Any, as_end: str | None, policy: MarketPolicy) -> tuple[list[str], list[tuple[str, str]]]:
     """Window dates and ``(date, content_digest)`` per day, after the cheap completeness checks."""
     from services.source_ingestion.daily_bars_store import DailyBarsError
@@ -265,6 +319,8 @@ def _window_manifests(reader: Any, as_end: str | None, policy: MarketPolicy) -> 
         except (DailyBarsError, OSError, ValueError, KeyError, TypeError) as exc:
             raise GovernedMarketDatasetError("daily_bars_day_corrupt", f"{day}: {type(exc).__name__}: {exc}") from exc
         digests.append((day, digest))
+        # A window of parsed manifests is hundreds of MiB of retained heap; a later read re-parses the day it needs.
+        reader._manifest_cache.pop(day, None)
     return window, digests
 
 
@@ -291,6 +347,7 @@ def _list_stats(reader: Any, window: Sequence[str]) -> dict[str, list[Any]]:
                 held[0] += days
                 held[1], held[2] = min(held[1], first), max(held[2], last)
         reader._listing.clear()  # the cache is a per-call convenience here; keep the peak to one batch
+        reader._manifest_cache.clear()
     return stats
 
 
@@ -303,48 +360,49 @@ def build_market_boundary(
     _require_worker()
     policy = policy or MarketPolicy()
     as_of = _as_of(now)
-    reader = _reader(Path(root) if root is not None else store_root(env))
-    window, digests = _window_manifests(reader, end_date, policy)
-    latest = window[-1]
-    age = (as_of.date() - date.fromisoformat(latest)).days
-    if end_date is None and age > policy.max_stale_calendar_days:
-        raise GovernedMarketDatasetError(
-            "daily_bars_store_stale", f"newest stored day {latest} is {age} days before {as_of.date().isoformat()}"
-            f" (limit {policy.max_stale_calendar_days})")
-    stats = _list_stats(reader, window)
-    exclusions: dict[str, str] = {}
-    survivors: list[str] = []
-    for symbol in sorted(stats):
-        days, first, last = stats[symbol]
-        span_days = (date.fromisoformat(last) - date.fromisoformat(first)).days if days >= 2 else 0
-        if last != latest:
-            exclusions[symbol] = f"suspended: last bar {last}, no bar on {latest}"
-        elif days < policy.min_history_days:
-            exclusions[symbol] = f"too_short_history: {days} bars, need {policy.min_history_days}"
-        elif policy.min_history_calendar_days > 0 and span_days < policy.min_history_calendar_days:
-            exclusions[symbol] = (
-                f"too_short_history: {span_days} calendar days ({first}..{last}), "
-                f"need {policy.min_history_calendar_days}"
-            )
-        else:
-            survivors.append(symbol)
-    liquidity_window = window[-policy.liquidity_days:]
-    included: list[str] = []
-    liquidity: dict[str, float] = {}
-    for chunk in _chunks(survivors, _READ_CHUNK):
-        rows = reader.read_range(chunk, liquidity_window[0], liquidity_window[-1],
-                                 columns=["symbol", "trade_date", "traded_value"])
-        for symbol in chunk:
-            values = [r["traded_value"] for r in rows[symbol] if isinstance(r.get("traded_value"), (int, float))]
-            if len(values) < policy.min_liquidity_observations:
-                exclusions[symbol] = (f"illiquid: traded value observed on {len(values)} of the newest "
-                                      f"{len(liquidity_window)} days, need {policy.min_liquidity_observations}")
-            elif statistics.median(values) < policy.min_median_traded_value:
-                exclusions[symbol] = (f"illiquid: median traded value {statistics.median(values):.0f} "
-                                      f"< {policy.min_median_traded_value:.0f}")
+    resolved_root = Path(root) if root is not None else store_root(env)
+    with _managed_reader(resolved_root) as reader:
+        window, digests = _window_manifests(reader, end_date, policy)
+        latest = window[-1]
+        age = (as_of.date() - date.fromisoformat(latest)).days
+        if end_date is None and age > policy.max_stale_calendar_days:
+            raise GovernedMarketDatasetError(
+                "daily_bars_store_stale", f"newest stored day {latest} is {age} days before {as_of.date().isoformat()}"
+                f" (limit {policy.max_stale_calendar_days})")
+        stats = _list_stats(reader, window)
+        exclusions: dict[str, str] = {}
+        survivors: list[str] = []
+        for symbol in sorted(stats):
+            days, first, last = stats[symbol]
+            span_days = (date.fromisoformat(last) - date.fromisoformat(first)).days if days >= 2 else 0
+            if last != latest:
+                exclusions[symbol] = f"suspended: last bar {last}, no bar on {latest}"
+            elif days < policy.min_history_days:
+                exclusions[symbol] = f"too_short_history: {days} bars, need {policy.min_history_days}"
+            elif policy.min_history_calendar_days > 0 and span_days < policy.min_history_calendar_days:
+                exclusions[symbol] = (
+                    f"too_short_history: {span_days} calendar days ({first}..{last}), "
+                    f"need {policy.min_history_calendar_days}"
+                )
             else:
-                included.append(symbol)
-                liquidity[symbol] = float(statistics.median(values))
+                survivors.append(symbol)
+        liquidity_window = window[-policy.liquidity_days:]
+        included: list[str] = []
+        liquidity: dict[str, float] = {}
+        for chunk in _chunks(survivors, _READ_CHUNK):
+            rows = reader.read_range(chunk, liquidity_window[0], liquidity_window[-1],
+                                     columns=["symbol", "trade_date", "traded_value"])
+            for symbol in chunk:
+                values = [r["traded_value"] for r in rows[symbol] if isinstance(r.get("traded_value"), (int, float))]
+                if len(values) < policy.min_liquidity_observations:
+                    exclusions[symbol] = (f"illiquid: traded value observed on {len(values)} of the newest "
+                                          f"{len(liquidity_window)} days, need {policy.min_liquidity_observations}")
+                elif statistics.median(values) < policy.min_median_traded_value:
+                    exclusions[symbol] = (f"illiquid: median traded value {statistics.median(values):.0f} "
+                                          f"< {policy.min_median_traded_value:.0f}")
+                else:
+                    included.append(symbol)
+                    liquidity[symbol] = float(statistics.median(values))
     if len(included) < policy.min_symbols:
         raise GovernedMarketDatasetError(
             "market_boundary_empty", f"no symbol passes the boundary of {len(stats)} stored symbols")
@@ -363,8 +421,8 @@ def verify_snapshot(snapshot_id: str, root: str | Path | None = None, *, policy:
     if len(parts) != 5 or parts[0] != "gmd":
         return False
     end = "-".join(parts[1:4])
-    reader = _reader(Path(root) if root is not None else store_root(env))
-    _, digests = _window_manifests(reader, end, policy)
+    with _managed_reader(Path(root) if root is not None else store_root(env)) as reader:
+        _, digests = _window_manifests(reader, end, policy)
     return digests[-1][0] == end and _snapshot_id(digests, policy) == snapshot_id
 
 
@@ -385,13 +443,13 @@ def snapshot_manifest_digest(snapshot_id: str, root: str | Path | None = None, *
         return None
     active = policy or MarketPolicy()
     resolved = Path(root) if root is not None else store_root(env)
-    reader = _reader(resolved)
-    end = "-".join(str(snapshot_id).split("-")[1:4])
-    _, digests = _window_manifests(reader, end, active)
-    entries = []
-    for day, _d in digests:
-        prov = read_daily_bars_day_provenance(resolved, day, manifest=reader._manifest(day))
-        entries.append([day, int(prov["generation"]), prov["content_digest"]])
+    with _managed_reader(resolved) as reader:
+        end = "-".join(str(snapshot_id).split("-")[1:4])
+        _, digests = _window_manifests(reader, end, active)
+        entries = []
+        for day, _d in digests:
+            prov = read_daily_bars_day_provenance(resolved, day, manifest=reader._manifest(day))
+            entries.append([day, int(prov["generation"]), prov["content_digest"]])
     return _manifest_digest_of(entries)
 
 
@@ -501,28 +559,30 @@ def dataset_for(
         detail = "; ".join(f"{s} ({boundary.exclusions.get(s, 'not in the store')})" for s in outside[:5])
         raise GovernedMarketDatasetError("symbols_outside_market_boundary", detail)
     resolved_root = Path(root) if root is not None else store_root(env)
-    reader = _reader(resolved_root)
     cutoff = datetime.fromisoformat(boundary.as_of)
     records: list[dict[str, Any]] = []
     unavailable = 0
     null_days: dict[Any, int] = {}
-    for chunk in _chunks(wanted, _READ_CHUNK):
-        rows = reader.read_range(
-            chunk, boundary.window_start, boundary.window_end,
-            columns=["symbol", "trade_date", "open", "high", "low", "close", "volume", "traded_value", "available_time"])
-        for symbol in chunk:
-            for r in rows[symbol]:
-                available = r.get("available_time")
-                if available is None:
-                    null_days[r["trade_date"]] = null_days.get(r["trade_date"], 0) + 1
-                    continue
-                if not isinstance(available, datetime) or available > cutoff:
-                    unavailable += 1  # not point in time by its stored available_time: left out, never filled
-                    continue
-                records.append({
-                    "instrument": symbol, "date": r["trade_date"], "open": r["open"], "high": r["high"],
-                    "low": r["low"], "close": r["close"], "volume": r["volume"],
-                    "traded_value": r["traded_value"], "available_time": _iso(available)})
+    with _managed_reader(resolved_root) as reader:
+        for chunk in _chunks(wanted, _READ_CHUNK):
+            rows = reader.read_range(
+                chunk, boundary.window_start, boundary.window_end,
+                columns=["symbol", "trade_date", "open", "high", "low", "close", "volume", "traded_value", "available_time"])
+            for symbol in chunk:
+                for r in rows[symbol]:
+                    available = r.get("available_time")
+                    if available is None:
+                        null_days[r["trade_date"]] = null_days.get(r["trade_date"], 0) + 1
+                        continue
+                    if not isinstance(available, datetime) or available > cutoff:
+                        unavailable += 1  # not point in time by its stored available_time: left out, never filled
+                        continue
+                    records.append({
+                        "instrument": symbol, "date": r["trade_date"], "open": r["open"], "high": r["high"],
+                        "low": r["low"], "close": r["close"], "volume": r["volume"],
+                        "traded_value": r["traded_value"], "available_time": _iso(available)})
+            reader._meta_cache.clear()
+            reader._manifest_cache.clear()
     _raise_if_available_time_null(null_days)
     if not records:
         raise GovernedMarketDatasetError("dataset_records_missing", f"no bar of {len(wanted)} symbols is available")
@@ -569,8 +629,7 @@ def _resolve_symbol_sessions(
         raise GovernedMarketDatasetError(
             "dataset_symbols_over_limit", f"{len(wanted)} symbols requested, the limit is {MAX_DATASET_SYMBOLS}")
     resolved_root = Path(root) if root is not None else store_root(env)
-    reader = _reader(resolved_root)
-    try:
+    with _managed_reader(resolved_root) as reader:
         window, digests = _window_manifests(reader, end_date, policy)
         latest = window[-1]
         age = (as_of.date() - date.fromisoformat(latest)).days
@@ -653,12 +712,10 @@ def _resolve_symbol_sessions(
                                 "traded_value": r["traded_value"], "available_time": _iso(available)})
                     reader._meta_cache.clear()
                     reader._manifest_cache.clear()
-        _raise_if_available_time_null(null_days)
-        missing = [s for s in wanted if seen[s] == 0]
-        if missing:
-            raise GovernedMarketDatasetError("symbols_not_in_store", ", ".join(missing[:5]))
-    finally:
-        reader._pool.shutdown(wait=False)
+    _raise_if_available_time_null(null_days)
+    missing = [s for s in wanted if seen[s] == 0]
+    if missing:
+        raise GovernedMarketDatasetError("symbols_not_in_store", ", ".join(missing[:5]))
     if not records:
         raise GovernedMarketDatasetError("dataset_records_missing", f"no bar of {len(wanted)} symbols is available")
     actual_start = min(r["date"] for r in records)
@@ -951,10 +1008,9 @@ def read_governed_market_snapshot(
 
     active_policy = policy or MarketPolicy()
     resolved_root = Path(root) if root is not None else store_root(env)
-    reader = _reader(resolved_root)
     resolved_trace_id = _sanitize_provenance_text(trace_id, max_chars=120) or f"mkt-{uuid.uuid4().hex[:20]}"
 
-    try:
+    with _managed_reader(resolved_root) as reader:
         if snapshot_end is not None:
             effective_manifest_end = snapshot_end
         elif clean_end is not None:
@@ -1087,17 +1143,15 @@ def read_governed_market_snapshot(
                         })
                 reader._meta_cache.clear()
                 reader._manifest_cache.clear()
-        _raise_if_available_time_null(null_days)
-        missing_symbols = [s for s in wanted if seen_by_requested[s] == 0]
-        if missing_symbols:
-            raise GovernedMarketDatasetError(
-                "symbols_not_in_store",
-                ", ".join(missing_symbols[:5]),
-                source_gap=True,
-                recommended_gap_type="source_or_entitlement_gap",
-            )
-    finally:
-        reader._pool.shutdown(wait=False)
+    _raise_if_available_time_null(null_days)
+    missing_symbols = [s for s in wanted if seen_by_requested[s] == 0]
+    if missing_symbols:
+        raise GovernedMarketDatasetError(
+            "symbols_not_in_store",
+            ", ".join(missing_symbols[:5]),
+            source_gap=True,
+            recommended_gap_type="source_or_entitlement_gap",
+        )
 
     if not records:
         raise GovernedMarketDatasetError(
