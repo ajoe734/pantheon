@@ -477,6 +477,130 @@ def build_delivery_admission_snapshot(
     )
 
 
+def _wait_agent(config: Mapping[str, Any], value: str) -> str | None:
+    """Look up logical identities only. Endpoints and ambiguous aliases have no authority."""
+    key = value.strip().casefold()
+    if not key or key in {"orchestrator", "supervisor", "human", "ops", "human/ops"}:
+        return None
+    matches = []
+    for name, item in (config.get("agents") or {}).items():
+        if not isinstance(item, Mapping) or item.get("dispatch_slot_for"):
+            continue
+        display = str(item.get("display_name") or name).strip()
+        if key in {str(name).casefold(), display.casefold()}:
+            matches.append(display)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _open_waits(status: Mapping[str, Any], key: str, task_id: str) -> list[Mapping[str, Any]]:
+    return [
+        item for item in status.get(key, []) or []
+        if isinstance(item, Mapping) and item.get("task_id") == task_id
+        and str(item.get("status") or "").strip().lower() not in {"resolved", "done", "closed"}
+    ]
+
+
+def _ready_dependency(
+    status: Mapping[str, Any], task: Mapping[str, Any], blocker: Mapping[str, Any],
+) -> str | None:
+    """Only a dependency recorded at block time can be reconciled, never legacy text."""
+    from task_archive import dependency_satisfied_for
+
+    dep = blocker.get("dependency_id")
+    deps = task.get("depends_on")
+    generation = task.get("generation", 1)
+    if (
+        task.get("status") != "blocked" or blocker.get("status") != "open"
+        or blocker.get("blocker_kind") != "task_dependency"
+        or not isinstance(dep, str) or not dep or not isinstance(deps, list) or dep not in deps
+        or type(generation) is not int or generation < 1
+        or type(blocker.get("task_generation")) is not int or blocker["task_generation"] != generation
+        or blocker.get("owner") != task.get("owner")
+        or blocker.get("waiting_for") != task.get("waiting_for")
+        or not blocker.get("created_at") or blocker["created_at"] != task.get("last_update")
+        or not blocker.get("message") or blocker["message"] != task.get("next")
+        or any(task.get(k) for k in (
+            "review_binding", "delivery_binding", "github_review_bridge", "operator_acceptance",
+            "review_decision_intent", "review_requeue_intent", "integration_receipt",
+            "finalize_intent", "execution_resources", "external_gate", "dev_bridge",
+        ))
+    ):
+        return None
+    recovery = task.get("worker_recovery")
+    if recovery is not None and (
+        not isinstance(recovery, Mapping) or recovery.get("status") != "materialized"
+    ):
+        return None
+    resolver = TaskResolver(
+        status.get("tasks", []), terminal_facts=status.get("terminal_facts"),
+        allow_archive_lookup=False,
+    )
+    if resolver.get(task["id"]) != task or not all(
+        isinstance(d, str) and d and d != task["id"] and dependency_satisfied_for(task, d, resolver)
+        for d in deps
+    ):
+        return None
+    return dep
+
+
+def inspect_dispatch_wait(
+    config: Mapping[str, Any], status: Mapping[str, Any], task: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read canonical waits without mutating status, probing providers or issuing a verdict.
+
+    A targeted review handoff may run the assigned reviewer. Release of a
+    dependency is separate: it needs a fresh, governed TaskStore transaction.
+    Neither path authorizes a role change or accepts hosted work.
+    """
+    task_id = str(task.get("id") or "").strip()
+    waiting = str(task.get("waiting_for") or "").strip()
+    agent = _wait_agent(config, waiting) if waiting else None
+    operator = waiting.casefold() in {"human/ops", "human", "ops"}
+    kind = "operator" if operator else "agent" if agent else "unknown" if waiting else "none"
+    blockers = _open_waits(status, "blockers", task_id)
+    handoffs = _open_waits(status, "handoffs", task_id)
+    tracks = task.get("completion_tracks") or {}
+    hosted = tracks.get("hosted") if isinstance(tracks, Mapping) else None
+    protected = not isinstance(tracks, Mapping) or "hosted" in tracks
+    human = kind in {"operator", "unknown"} or is_operator_exact_head_acceptance(task) or any(
+        str(b.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
+        for b in blockers
+    )
+    targeted = False
+    resume = None
+    if agent and task_id and not human and not protected:
+        owner, reviewer = task.get("owner"), task.get("reviewer")
+        if owner and reviewer and owner != reviewer:
+            if len(blockers) == 1 and not handoffs:
+                resume = _ready_dependency(status, task, blockers[0])
+            if not blockers and len(handoffs) == 1 and task.get("status") == "review":
+                h = handoffs[0]
+                targeted = bool(
+                    reviewer == agent and h.get("status") == "pending"
+                    and h.get("from") == owner and h.get("to") == reviewer
+                    and h.get("created_at") and h["created_at"] == task.get("last_update")
+                    and h.get("message") and h["message"] == task.get("next")
+                    and task.get("delivery_binding") and not task.get("operator_acceptance")
+                    and not task.get("review_decision_intent") and not task.get("review_binding")
+                    and any(row == task for row in status.get("tasks", []))
+                )
+    return {
+        "kind": kind, "waiting_for": waiting, "agent": agent, "human_ops_hold": human,
+        "open_blockers": len(blockers), "open_handoffs": len(handoffs),
+        "hosted": hosted.get("status") if isinstance(hosted, Mapping) else None,
+        "needs_recheck": bool(task.get("status") == "blocked" or waiting or blockers),
+        "recovery_hold": bool(not task_id or human or waiting or blockers or handoffs
+                              or (task.get("status") == "blocked" and protected)),
+        "targeted_review": targeted, "dependency_resume": resume,
+    }
+
+
+def dispatch_wait_blocks_target(wait: Mapping[str, Any], target_agent: str) -> bool:
+    return bool(wait["waiting_for"] and not (
+        wait["targeted_review"] and wait["agent"].casefold() == target_agent.strip().casefold()
+    ))
+
+
 def evaluate_task_delivery_admission(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -493,12 +617,14 @@ def evaluate_task_delivery_admission(
     pending_resource_loads: Mapping[str, int] | None = None,
     resource_limits: Mapping[str, int] | None = None,
     live_total: int | None = None,
+    status: Mapping[str, Any] | None = None,
     requested_endpoint_id: str | None = None,
     provisional_reserved_endpoint_ids: set[str] | None = None,
 ) -> rewrite_dispatch_admission.DispatchDecision:
     """Run the exact same task/health/capacity predicate in plan and delivery."""
 
     settings = ready_dispatch_settings(config)
+    wait = inspect_dispatch_wait(config, status or {}, task) if task.get("waiting_for") else None
     task_intent = rewrite_dispatch_admission.TaskIntent(
         task_id=str(task.get("id") or ""),
         status=str(task.get("status") or ""),
@@ -509,10 +635,9 @@ def evaluate_task_delivery_admission(
             task_resolver,
             normalized_status_set(settings.get("dependency_done_statuses"), ["done"]),
         ),
+        agent_wait=bool(wait and dispatch_wait_blocks_target(wait, target_agent)),
         human_ops_hold=bool(
-            (
-                str(task.get("waiting_for") or "").strip()
-            )
+            (wait and wait["human_ops_hold"])
             or (
                 task.get("review_decision_intent") not in (None, {}, [])
                 and not review_decision_intent_replay_eligible(
@@ -643,6 +768,7 @@ def evaluate_dispatch_candidate(
         task,
         target_agent,
         task_resolver,
+        status=status,
         active_task_ids=active_task_ids,
         pending_task_ids=pending_task_ids,
         agent_loads=agent_loads,
@@ -662,6 +788,8 @@ def evaluate_dispatch_candidate(
         ]
         return {
             **reject(reason_code, reason_code.replace("_", " ")),
+            **({"dispatch_wait": inspect_dispatch_wait(config, status, task)}
+               if task.get("waiting_for") or task.get("status") == "blocked" else {}),
             "health_refresh_targets": refresh_targets,
         }
     reason_map = {
