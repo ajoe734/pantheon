@@ -8,12 +8,12 @@
   "source_base": "36c0597d1f59a2414845d54f683ceb2aba2d3293",
   "profiled_versions": {"before_commit": "86d5130744f13407da5b715f24b59d88207bbdfe", "after_commit": "56175cfac4317b353421e999fc2d3c9a7dd04a5b"},
   "tested_source_blobs": {
-    ".orchestrator/supervisor.py": "24ed0fee1cef6e083e97f9aa6ddb0a6f6c3f21bb",
-    ".orchestrator/test_supervisor.py": "e0fa4634221d47072ee1d4ab0da95d91f0c26e0a",
+    ".orchestrator/supervisor.py": "347374e07c9fe2f02ea7f4cd4365330747f91125",
+    ".orchestrator/test_supervisor.py": "a5ab56367d7f382155a93ec3be4ded4a229d6f53",
     "scripts/ai_status.py": "c3837e69873ac239c06a6c0d5eaa1b627e35d1f4",
     "scripts/test_ai_status.py": "81b91d67efa8de1419bee062a8675022144d27b4",
-    ".orchestrator/common.py": "886a992a4ac23614928d57047cba3e2071cb058c",
-    ".orchestrator/test_common.py": "45844c3a8db100b2537dfba3c0c748f49802f242"
+    ".orchestrator/common.py": "790c73f98193c8a599301a530ffdf53e6e9d6672",
+    ".orchestrator/test_common.py": "6fe65b5aacac858fd43bef84712e8df906964ca"
   },
   "incident": "Dispatch brief observed supervisor-worker-recovery-materialized to activity outbox clear at 45/46/50 s and launch to lease at 50/51/55 s (03:40:54Z-03:43:13Z, seq 111291..96), plus 07:00:49Z poll 63 s and process_queue_reserved 78 s for two replacement dispatches.",
   "findings": [
@@ -24,7 +24,8 @@
     "To preserve bounded recovery retry lineage proof across trim_worker_history rollover without changing general pruning or relaxing missing/incorrect lineage checks, common.record_recovery_retry_lineage_start and common.record_recovery_retry_lineage_requeue maintain O(1) recovery_retry_lineage metadata on the recovery queue record (wired at start_worker_for_request, _recover_runtime_phase_reservation, retry_due_workers, approval requeue, and reconcile_queue_intents; guarded in _queue_record_allows_initial_queued_crash_adoption). common.validated_recovery_retry_lineage, common.worker_retry_parent_matches_recovery_replacement, and common.worker_run_matches_recovery_replacement validate present worker rows first and accept evicted ancestors only when the exact queue-bound lineage matches.",
     "For same-generation non-recovery successor dispatches (review_ready_dispatch and owned_finalize_dispatch) that carry no recovery_receipt_id, common.record_dispatch_retry_lineage_start, common.record_dispatch_retry_lineage_requeue, common.validated_dispatch_retry_lineage, and common.worker_retry_parent_matches_dispatch_lineage maintain bounded O(1) dispatch_retry_lineage on the retried successor queue record across worker history eviction while preserving immutable recovery receipts and fail-closed rejection of missing or conflicting proof.",
     "Reserved phases defer backfill and launch-path recovery materializations via _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS until CAS/lock commit wins. _recover_runtime_phase_reservation validates exact launch intent, receipt/marker worker, and queue task/generation/queue_event_id agreement via _launch_binding_matches_identity and validated_queue_intent_binding before selecting a receipt queue or evaluating obsolete reconciliation, and under the second runtime lock validates persisted workers[run_id] internal run_id, task/generation/queue/receipt bindings and rejects other-key internal run_id collisions before any mutation. _worker_record_from_runtime_launch_marker and _runtime_launch_worker_is_conclusively_exited fail closed on a live PID with inconclusive /proc/<pid>/stat OSError reread while allowing affirmative dead-PID or proven PID-reuse exits.",
-    "scripts/ai_status.py recover snapshots committed_state inside locks and runs refresh_derived_status_views_if_current after lock release. .orchestrator/common.py compiles archive regex and lineage key sets once, caches verified archive parent dirs while keeping leaf lstat(), scans recent archives with os.scandir(), and drops undefined kwargs in _validated_activity_rotation_resolution_row."
+    "scripts/ai_status.py recover snapshots committed_state inside locks and runs refresh_derived_status_views_if_current after lock release. .orchestrator/common.py compiles archive regex and lineage key sets once, caches verified archive parent dirs while keeping leaf lstat(), scans recent archives with os.scandir(), and drops undefined kwargs in _validated_activity_rotation_resolution_row.",
+    "When an eligible recovery replacement or retried same-generation successor finalizes failed without an active worker, hold, or lost_lease_receipt_id, reconcile_queue_intents preserves its proven retry_parent_run_id and advances started->retry_queued lineage (via _recovery_retry_parent_from_failed_workers, _dispatch_retry_parent_from_failed_workers, _apply_failed_retry_requeue, and common.mark_recovery_retry_lineage_requeued_from_started / common.mark_dispatch_retry_lineage_requeued_from_started across present, prune_worker_records-pruned, and evicted failed workers), queue_event_sort_key sorts receipt-bound intents ahead of same-second non-receipt duplicates, and _run_reserved_runtime_phase accepts identity-preserving failed->retry_queued stale todo retries without CAS conflict."
   ],
   "fixture": {
     "description": "Fresh isolated paired profile on origin/dev (86d5130744f1) vs fixed P1 code (56175cfac431) using synthetic /var/tmp copies (zero live data touched), instrumenting both common.stable_sidecar_lock and runtime_state.stable_sidecar_lock entries (exclusive, shared, and re-entrant task_state checks across 5000 terminal_facts) plus real refresh_derived_status_views and in-process ai_status.main recover.",
@@ -129,35 +130,35 @@
     }
   },
   "regression_coverage": [
-    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 34 P1 tests): 3-worker in_progress/todo coalescing & fallback; CAS/race rejections; obsolete exact-token launch_receipt reconciliation preserving competing winner & unresolved live evidence while unblocking B; inconclusive /proc/<pid>/stat OSError fail-closed reread + dead-PID/PID-reuse controls; launch_receipt adoption second-lock persisted worker row validation; gen-3 recovery current-receipt/retry-lineage enforcement; paired same-generation successor lifecycle tests after materialized owner/reviewer recovery; post-start g3 todo -> in_progress 5-cycle retry -> review -> review_approved (PR review_binding + integration_receipt hold + landed finalize) with recovered todo without retry & ordinary todo+retry controls and 20 direct/multi-cycle negative bypass rejections; worker history rollover survival (max_worker_history=1 and default 200 with 200 newer retry_queued rows evicted via _finalize_runtime_cycle_locked), combined rollover+finalize, and 6 fail-closed rollover negatives; paired review/finalize successor retry eviction survival at max_worker_history=200 + multi-hop rollover + 8 paired fail-closed negatives; malformed task_generation isolation; backfill & 0-restored no-op.",
+    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 35 P1 tests): 3-worker in_progress/todo coalescing & fallback; CAS/race rejections; obsolete exact-token launch_receipt reconciliation preserving competing winner & unresolved live evidence while unblocking B; inconclusive /proc/<pid>/stat OSError fail-closed reread + dead-PID/PID-reuse controls; launch_receipt adoption second-lock persisted worker row validation; gen-3 recovery current-receipt/retry-lineage enforcement; paired same-generation successor lifecycle tests after materialized owner/reviewer recovery; post-start g3 todo -> in_progress 5-cycle retry -> review -> review_approved (PR review_binding + integration_receipt hold + landed finalize) with recovered todo without retry & ordinary todo+retry controls and 20 direct/multi-cycle negative bypass rejections; worker history rollover survival (max_worker_history=1 and default 200 with 200 newer retry_queued rows evicted via _finalize_runtime_cycle_locked), combined rollover+finalize, and 6 fail-closed rollover negatives; paired review/finalize successor retry eviction survival at max_worker_history=200 + multi-hop rollover + 8 paired fail-closed negatives; failed waiting_approval-disappeared replacement g3 in_progress/todo relaunch, deterministic same-second receipt sort tie-breaker, multi-hop rollover, paired review/review_approved failed-retry eviction survival, and 10 fail-closed hold/lost-lease/tampered-lineage/mismatched-worker negatives; malformed task_generation isolation; backfill & 0-restored no-op.",
     "scripts/test_ai_status.py (SupervisorDispatchBatchTests + recover): recover outbox replay & unlocked view refresh; optional authority-binding schema checks, 6 batch authority race rejections, 7 cross-copy intent/worker metadata conflict rejections + valid metadata-only receipt acceptance, historical materialized/held receipt distinction vs forged receipt_id rejections, 1/2-hop proven retry lineage + evicted-ancestor recovery_retry_lineage acceptance vs 7 unproven/corrupted/tampered rejections.",
-    ".orchestrator/test_common.py: symlinked archive parent/leaf rejection; fail-closed missing registered archive; unregistered legacy timestamped archive + multi-archive digest scan; _validated_activity_rotation_resolution_row without NameError; worker_run_matches_recovery_replacement and worker_retry_parent_matches_recovery_replacement (1/2/3-hop, pre-upgrade chain trace, evicted rollover, and fail-closed rejections); validated_recovery_retry_lineage, record_recovery_retry_lineage_start, and record_recovery_retry_lineage_requeue; validated_dispatch_retry_lineage, record_dispatch_retry_lineage_start, record_dispatch_retry_lineage_requeue, and worker_retry_parent_matches_dispatch_lineage (eviction, multi-hop, approval requeue, pre-upgrade present chain, and 15 fail-closed negatives); validated_queue_intent_binding and validated_worker_nested_bindings cross-copy conflict rejections + metadata-only receipt acceptance."
+    ".orchestrator/test_common.py: symlinked archive parent/leaf rejection; fail-closed missing registered archive; unregistered legacy timestamped archive + multi-archive digest scan; _validated_activity_rotation_resolution_row without NameError; worker_run_matches_recovery_replacement and worker_retry_parent_matches_recovery_replacement (1/2/3-hop, pre-upgrade chain trace, evicted rollover, and fail-closed rejections); validated_recovery_retry_lineage, record_recovery_retry_lineage_start, record_recovery_retry_lineage_requeue, and mark_recovery_retry_lineage_requeued_from_started; validated_dispatch_retry_lineage, record_dispatch_retry_lineage_start, record_dispatch_retry_lineage_requeue, mark_dispatch_retry_lineage_requeued_from_started, and worker_retry_parent_matches_dispatch_lineage (eviction, multi-hop, approval requeue, pre-upgrade present chain, and fail-closed negatives); validated_queue_intent_binding and validated_worker_nested_bindings cross-copy conflict rejections + metadata-only receipt acceptance."
   ],
   "validation": [
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py",
       "exit_code": 0,
-      "result": "516 passed, 351 subtests passed in 244.58s (0:04:04)"
+      "result": "517 passed, 367 subtests passed in 318.98s (0:05:18)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py",
       "exit_code": 0,
-      "result": "728 passed, 572 subtests passed in 63.97s (0:01:03)"
+      "result": "729 passed, 572 subtests passed in 64.02s (0:01:04)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_dispatch_wait.py",
       "exit_code": 0,
-      "result": "23 passed in 0.71s"
+      "result": "23 passed in 0.72s"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/rewrite/test_worker_recovery.py",
       "exit_code": 0,
-      "result": "19 passed, 112 subtests passed in 2.05s"
+      "result": "19 passed, 112 subtests passed in 1.99s"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor_recovery_process_e2e.py .orchestrator/test_recovery_contract_boundaries.py",
       "exit_code": 0,
-      "result": "31 passed in 30.76s"
+      "result": "31 passed in 31.88s"
     },
     {
       "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check && git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range \"origin/dev..HEAD\" && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
