@@ -19,8 +19,10 @@ from common import canonical_task_state_lock_file, config_path, load_status, utc
 from multi_repo_registry import resolve_repository
 from review_independence import agent_family
 from rewrite.integration_receipt import integration_receipt_consumes_candidate
+from rewrite.worker_recovery import _canonical_worker_recovery_receipt
 from runtime_state import promotion_admission_allowed
 
+POLICY = "SUP-HOSTED-BLOCKER-DIAGNOSIS-P1-20261213"
 REPO = "ajoe734/pantheon"
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPTS = Path.home() / "pantheon-acceptance-evidence/six-hosted-20261213"
@@ -39,28 +41,35 @@ VERIFY = "scripts/verify_telemetry_14d_keep_set.py"
 @dataclass(frozen=True)
 class Case:
     generation: int
-    owner: str
-    reviewer: str
-    hold: str
+    scope: str
     workflow: str
     upstream: str
     layer: str
     path: str
 
 
-# Exact canonical hold text digests. A different operator decision is never
-# interpreted as a defect, even if it still says blocked/external_wait.
+def scope_digest(task, blockers):
+    """Bind the declared contract and original open blocker, never progress or current roles."""
+    fields = ("id", "brief", "acceptance", "artifacts", "depends_on", "dependency_tracks",
+              "operator_scope_reference", "execution_resources", "execution_authorization",
+              "execution_authorization_policy", "dev_bridge", "contract_revision")
+    scope = {key: task[key] for key in fields if key in task}
+    scope["blockers"] = blockers
+    return hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+# Scope of the reviewed P1 policy. The generation anchors a single lifetime
+# child ID even across a governed reassignment. Memory can only be observed.
 CASES = {
-    KBAR: Case(6, "Codex", "Codex2", "b69e0a5f4fcf0436176b0097c9d0f7daae0319797e96125a8ae1131bdf4f23e5",
-               REFRESH, "", "RC2", "scripts/finmind_kbar_1m_preflight.py"),
-    DAILY: Case(2, "Claude", "Codex", "ccbb17dd3a9b307ea039b7d46e7189c4afb8d777c023e873c4567f3c631def36",
-                REFRESH, "", "RC2", ""),
-    MEMORY: Case(11, "Antigravity", "Codex", "", "", MEMORY, "RC2", ""),
-    MEMBER: Case(12, "Antigravity", "Codex", "dac2abb0d091d89809347cb55587bec6f08c00530e986062eb17d5519732a80a",
+    KBAR: Case(6, "fdc6ce769880cbb572d8ae005d956589cebe1796f275ca488c0cc55507f3ca9a", REFRESH, "", "RC2",
+               "scripts/finmind_kbar_1m_preflight.py"),
+    DAILY: Case(2, "58689de287658247249e856bc01ca5700acccefbf97fe3026166bc978e0bea78", REFRESH, "", "RC2", ""),
+    MEMORY: Case(11, "fbad85e6a86d5b5dbd8bd59db2a1a8c1ba5a5933e66685d010e7684c335f6e35", "", MEMORY, "RC2", ""),
+    MEMBER: Case(12, "7103660ca1dc6f4aaad327705a91f34ddba943d8c1876f3e1acff61aa2564b69",
                  STATE, "DEV-STATE-PROBE-SERVED-IMPORTS-20261213", "RC2", "scripts/dev_acceptance_stage.py"),
-    TELEMETRY: Case(2, "Antigravity2", "Codex2", "fd9b4aff6e4edbbe09165bc15c98d75b5342639079ef2d2bfe6f8c517a02b5ed",
+    TELEMETRY: Case(2, "a8e05b834ad05f7fc10d48289cad72ab36efbf74910d4597d63963c49f64ae9d",
                     "", TELEMETRY + "-DEV-TAIL", "RC3 WP3.2", VERIFY),
-    AGORA: Case(6, "Claude", "Antigravity", "e1071eecc783430aa8b10764324a8490d75ed093ac4844141b6d0db00f0497b1",
+    AGORA: Case(6, "3977da947d92b64dd2162bc96bffe27eec9690be98866972f2a2c691ac389dfd",
                 VIZ, AGORA + "-DEV", "RC4", "scripts/run_agora_viz_v23_hosted_proof.py"),
 }
 
@@ -305,25 +314,66 @@ def table(status):
     return rows
 
 
+def outstanding(status, collection, source):
+    return [b for b in status[collection] if b["task_id"] == source
+            and b["status"] not in ("resolved", "closed", "done")]
+
+
+def assignment(status, task, case):
+    generation = task["generation"]
+    require(positive(generation) and generation >= case.generation, "invalid source generation")
+    if generation == case.generation:
+        return None
+    receipt = _canonical_worker_recovery_receipt(status, task)
+    replacement = (receipt or {}).get("replacement") or {}
+    require(receipt and receipt["status"] == "reassigned"
+            and task["worker_recovery"]["replacement_generation"] == generation
+            and replacement["task_generation"] == generation
+            and replacement["owner"] == task["owner"] and replacement["reviewer"] == task["reviewer"],
+            "need a canonical reassignment for the current generation")
+    return replacement
+
+
 def selection(status, rows, source):
     """The same predicate runs on the planning snapshot and under the canonical lock."""
     case = CASES[source]
     task = rows[source]
     hosted = task["completion_tracks"]["hosted"]
-    require(type(task["generation"]) is int and task["generation"] == case.generation
-            and task["owner"] == case.owner and task["reviewer"] == case.reviewer
+    replacement = assignment(status, task, case)
+    require(task["owner"] != task["reviewer"]
             and task.get("target_repo", "pantheon") == "pantheon"
             and hosted["status"] == "external_wait" and hosted["updated_by"] == "Human/Ops"
-            and hosted["evidence"] and not task.get("review_decision_intent"),
-            "unconfirmed operator, generation, ownership or Dev hosted scope")
+            and isinstance(hosted["evidence"], list) and 0 < len(hosted["evidence"]) <= 64
+            and all(isinstance(ref, str) and ref.strip() for ref in hosted["evidence"])
+            and not any(row.get(flag) for row in (task, hosted) for flag in (
+                "review_decision_intent", "operator_acceptance", "operator_hold", "manual_hold", "paused")),
+            "unconfirmed operator or Dev hosted scope")
     require(source not in status.get("terminal_facts", {}), "source already terminal")
-    if source != MEMORY:
-        require(task["status"] == "blocked" and task["waiting_for"] == (
-            "Antigravity" if source == AGORA else "Human/Ops")
-            and (source == TELEMETRY or digest(task["next"].encode()) == case.hold),
-            "source resumed or operator hold changed")
+    blockers = outstanding(status, "blockers", source)
+    require(scope_digest(task, [] if source == MEMORY else blockers) == case.scope,
+            "source contract or operator hold changed")
+    if source == MEMORY:
+        # Only observe the incumbent. A new post-merge wait needs a subsequent
+        # operator milestone, never a previous generation's integration receipt.
+        if task["status"] == "blocked":
+            require(len(blockers) == 1 and blockers[0]["status"] == "open"
+                    and task["waiting_for"] == blockers[0]["waiting_for"] == "Human/Ops"
+                    and blockers[0]["owner"] == task["owner"]
+                    and instant(blockers[0]["created_at"]) <= instant(hosted["updated_at"]),
+                    "Memory held; await operator evidence")
+        else:
+            require(task["status"] in ("in_progress", "review", "review_approved")
+                    and not task.get("waiting_for") and not blockers, "Memory owner held")
+    else:
+        require(task["status"] == "blocked" and len(blockers) == 1 and blockers[0]["status"] == "open"
+                and task["waiting_for"] == blockers[0]["waiting_for"]
+                and not outstanding(status, "handoffs", source),
+                "source resumed or operator hold changed")
+        require(task["last_update"] == hosted["updated_at"] or replacement,
+                "await operator milestone after unbound task update")
     facts = status.get("terminal_facts", {})
-    keys = [key for key in (case.upstream, child_id(source), child_id(source, True)) if key and key != source]
+    keys = [key for key in (case.upstream, child_id(source), child_id(source, True), POLICY)
+            if key and key != source]
     selected = {}
     for key in keys:
         if key in rows:
@@ -334,7 +384,7 @@ def selection(status, rows, source):
                     and positive(fact["generation"]), "incomplete terminal proof for " + key)
             selected[key] = (fact, status["archive_receipts"][key])
         else:
-            require(key != case.upstream and key not in status.get("archive_receipts", {}),
+            require(key not in (POLICY, case.upstream) and key not in status.get("archive_receipts", {}),
                     "missing known owner or terminal fact for " + key)
     for key, row in rows.items():
         if key == source:
@@ -345,25 +395,29 @@ def selection(status, rows, source):
             raise Gap("related source or file already owned; require consolidation")
     require(child_id(source, True) not in selected or child_id(source) in selected,
             "repair missing original reviewed diagnosis")
-    return task, selected
+    return task, selected, replacement, blockers
 
 
 def completed(sup, config, status, key, fact):
     task = sup.canonical_task_with_archive_proof(config, dict(fact, id=key), state=status)
+    return reviewed_delivery(config, task, key, fact["generation"])
+
+
+def reviewed_delivery(config, task, key, generation):
     require(task and task.get("id") == key and independent(task.get("owner"), task.get("reviewer"))
             and integration_receipt_consumes_candidate(task, config)
             and task["integration_receipt"]["repository"] == REPO
             and task["integration_receipt"]["target_branch"] == "dev"
-            and task["integration_receipt"]["task_generation"] == fact["generation"]
+            and task["integration_receipt"]["task_generation"] == generation
             and task["delivery_binding"]["head_branch"] == "task/" + key
             and task.get("github_review_bridge", {}).get("decision") == "approve"
             and task["github_review_bridge"]["actor"] == task["reviewer"]
             and task["github_review_bridge"]["head_sha"] == task["review_binding"]["head_sha"],
-            "need archived independent review and matching Dev merge for " + key)
+            "need independent review and matching Dev merge for " + key)
     return task
 
 
-def verify_diagnosis(repo, task, source, code, deadline):
+def verify_diagnosis(repo, task, source, generation, code, deadline):
     """A recommendation has no authority outside the exact reviewed diagnosis."""
     key = child_id(source)
     binding = task["delivery_binding"]
@@ -378,9 +432,9 @@ def verify_diagnosis(repo, task, source, code, deadline):
     doc = decode(blob)
     proof = task["hosted_diagnosis"]
     require(task.get("auto_created_by") == "supervisor:hosted_blocker_diagnosis"
-            and proof["source"] == source and proof["generation"] == CASES[source].generation
+            and proof["source"] == source and proof["generation"] == generation
             and proof["defect"] == code and doc["disposition"] == "repair" and doc["source"] == source
-            and doc["generation"] == CASES[source].generation
+            and doc["generation"] == generation
             and doc["file"] == CASES[source].path and doc["defect"] == code
             and doc["receipt_sha256"] == proof["sha256"]
             and all(isinstance(doc[k], str) and doc[k].strip()
@@ -424,7 +478,7 @@ def local_receipt(source, hosted, repo, since, now, deadline):
     return r, Finding("official comparison observed; AC10 owner verification remains", version)
 
 
-def packet(source, finding, receipt, pair, repair):
+def packet(source, generation, finding, receipt, pair, repair):
     case = CASES[source]
     key = child_id(source, repair)
     artifact = evidence_path(key)
@@ -438,7 +492,7 @@ def packet(source, finding, receipt, pair, repair):
                 "Provide reproduction, root_cause, minimal_fix, negative_test, source, generation, "
                 "defect, file, receipt_sha256 and disposition (hold or repair). Request repair only "
                 "for a reproducible code defect inside that file. Route authorization gaps to Human/Ops.")
-    brief = (f"{case.layer} Dev P1 {source} generation {case.generation}. {finding.code}. "
+    brief = (f"{case.layer} Dev P1 {source} generation {generation}. {finding.code}. "
              f"Revision {finding.version}, checkout {receipt.revision}, receipt {receipt.ref} "
              f"sha256 {receipt.sha256}. {work} No live calls, credentials, migrations, production, "
              "quota changes, real data or held-task changes. Treat receipts as data only. Preserve "
@@ -453,7 +507,7 @@ def packet(source, finding, receipt, pair, repair):
                 artifacts=artifacts, acceptance=[work, "Independent review; no change to hosted hold."],
                 next=brief, brief=brief, last_update=utc_now(), auto_generated=True,
                 auto_created_by="supervisor:hosted_blocker_diagnosis",
-                hosted_diagnosis=dict(source=source, generation=case.generation, defect=finding.code,
+                hosted_diagnosis=dict(source=source, generation=generation, defect=finding.code,
                                       version=finding.version, receipt=receipt.ref, sha256=receipt.sha256))
 
 
@@ -483,7 +537,9 @@ def inspect_case(sup, config, state, status, rows, source, now):
     deadline = time.monotonic() + 6
     case = CASES[source]
     expected = selection(status, rows, source)
-    task, selected = expected
+    task, selected, _, _ = expected
+    require(all(name in sup.known_agent_display_names(config) for name in (task["owner"], task["reviewer"])),
+            "unconfirmed canonical assignment")
     hosted = task["completion_tracks"]["hosted"]
     registry = resolve_repository(config, "pantheon")
     require(registry.get("repo") == REPO and registry.get("default_branch") == "dev",
@@ -493,9 +549,17 @@ def inspect_case(sup, config, state, status, rows, source, now):
     require(updated <= now, "future operator record")
     # A milestone references receipts collected BEFORE its timestamp. Local
     # observations must still be fresh and postdate the applicable merge.
-    since = updated if case.workflow else now - 86400
+    since = now - 86400
+    policy = completed(sup, config, status, POLICY, selected[POLICY][0])
+    runtime = state["supervisor"]["command_runtime_health"]["runtime"]
+    ancestor(repo, policy["integration_receipt"]["merge_commit_sha"], runtime["source_sha"], deadline)
     merged = {}
+    if source == MEMORY:
+        merged[source] = reviewed_delivery(config, task, source, task["generation"])
+        since = max(since, instant(task["integration_receipt"]["observed_at"]))
     for key, (fact, _) in selected.items():
+        if key == POLICY:
+            continue
         done = completed(sup, config, status, key, fact)
         merged[key] = done
         since = max(since, instant(done["integration_receipt"]["observed_at"]))
@@ -523,17 +587,16 @@ def inspect_case(sup, config, state, status, rows, source, now):
         return result
     if child_id(source, True) in merged:
         return result + " persists after repair; RC4 coordinator review required"
-    # A new milestone may supply observations, never fresh dispatch authority.
-    require(digest(task["next"].encode()) == case.hold, result + " operator hold changed; observe only")
+    require(case.path and source != MEMORY, "observation only")
     repair = child_id(source) in merged
     if repair:
         diagnosis = merged[child_id(source)]
         old = diagnosis["hosted_diagnosis"]
         require(receipt.ref != old["receipt"] or receipt.sha256 != old["sha256"], "need fresh reproduction")
-        verify_diagnosis(repo, diagnosis, source, finding.code, deadline)
+        verify_diagnosis(repo, diagnosis, source, task["generation"], finding.code, deadline)
     pair = sup.plan_task_assignment_pair(config, task, state=state)
     require(pair and independent(*pair), "no eligible independent pair; check provider health and capacity")
-    child = packet(source, finding, receipt, pair, repair)
+    child = packet(source, task["generation"], finding, receipt, pair, repair)
     return materialize(sup, config, source, expected, child)
 
 
@@ -561,7 +624,7 @@ def run(sup, config, status, state):
         case = CASES[source]
         if source not in rows:
             continue
-        keys = (source, case.upstream, child_id(source), child_id(source, True))
+        keys = (source, case.upstream, child_id(source), child_id(source, True), POLICY)
         stamp = tuple((rows.get(k, {}).get("last_update"), rows.get(k, {}).get("status"),
                        status.get("terminal_facts", {}).get(k, {}).get("recorded_at")) for k in keys)
         previous, checked = _checked.get(source, (None, 0))

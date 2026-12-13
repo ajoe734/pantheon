@@ -60,7 +60,8 @@ class Diagnosis(unittest.TestCase):
             version=2, workers={}, queue={"version": 2, "events": {}}, seen_event_keys={},
             promotion=dict(phase="ready", admitted_runtime=identity),
             supervisor=dict(command_runtime_health=dict(healthy=True, runtime=runtime))))
-        self.status = dict(tasks=[], terminal_facts={}, archive_receipts={})
+        self.status = dict(tasks=[], terminal_facts={}, archive_receipts={}, blockers=[], handoffs=[])
+        self.archive(h.POLICY)
         self.log = []
         self.times = []
         self.calls = []
@@ -109,12 +110,25 @@ class Diagnosis(unittest.TestCase):
     def seed(self, source, active=False):
         self.source = source
         case = h.CASES[source]
-        hold = "isolated hold"
-        h.CASES[source] = replace(case, hold=h.digest(hold.encode()))
-        self.hosted = dict(status="external_wait", updated_by="Human/Ops", evidence=["offline"], updated_at=at(135))
-        self.task = dict(id=source, generation=case.generation, status="blocked", owner=case.owner,
-                         reviewer=case.reviewer, waiting_for="Antigravity" if source == h.AGORA else "Human/Ops",
-                         next=hold, last_update=at(120), completion_tracks=dict(hosted=self.hosted))
+        owner, reviewer = {
+            h.KBAR: ("Codex", "Codex2"), h.DAILY: ("Claude", "Codex"),
+            h.MEMORY: ("Antigravity", "Codex"), h.MEMBER: ("Antigravity", "Codex"),
+            h.TELEMETRY: ("Antigravity2", "Codex2"), h.AGORA: ("Claude", "Antigravity"),
+        }[source]
+        self.hosted = dict(status="external_wait", updated_by="Human/Ops", evidence=["offline"],
+                           updated_at=at(120), message="initial evidence")
+        self.task = dict(id=source, generation=case.generation, status="blocked", owner=owner,
+                         reviewer=reviewer, waiting_for="Antigravity" if source == h.AGORA else "Human/Ops",
+                         next=self.hosted["message"], last_update=at(120), completion_tracks=dict(hosted=self.hosted))
+        if source == h.MEMORY:
+            self.task.update(status="in_progress", waiting_for=None)
+        else:
+            self.status["blockers"].append(dict(task_id=source, owner=owner, status="open",
+                                                waiting_for=self.task["waiting_for"], created_at=at(800),
+                                                message="await hosted proof"))
+        # Substitute only the synthetic contract and open blocker for the six private originals.
+        scope = h.scope_digest(self.task, self.status["blockers"])
+        h.CASES[source] = replace(case, scope=scope)
         self.status["tasks"].append(self.task)
         if case.upstream and case.upstream != source:
             if active:
@@ -280,7 +294,7 @@ class Diagnosis(unittest.TestCase):
 
     def test_no_authority(self):
         self.seed(h.KBAR)
-        for key, value in (("generation", 7), ("next", "quota"), ("waiting_for", None), ("target_repo", "other")):
+        for key, value in (("generation", 7), ("execution_authorization", {"status": "revoked"}), ("waiting_for", None), ("target_repo", "other")):
             with patch.dict(self.task, {key: value}):
                 h._checked.clear()
                 self.assertFalse(h.run(sup, self.config, self.status, self.state))
@@ -310,7 +324,7 @@ class Diagnosis(unittest.TestCase):
     def test_late_hold_rejected(self):
         self.seed(h.KBAR)
         old = h.load_status(self.config)
-        self.task["next"] = "operator decision"
+        self.status["blockers"][0]["message"] = "operator decision"
         self.save()
         self.assertFalse(h.run(sup, self.config, old, self.state))
         self.assertIn("hold changed", self.log[-1])
@@ -343,7 +357,17 @@ class Diagnosis(unittest.TestCase):
 
     def test_memory_existing_source_and_missing_revision(self):
         self.seed(h.MEMORY)
-        self.task.update(status="in_progress", waiting_for=None)
+        self.assertFalse(self.tick())
+        self.assertIn("independent review", self.log[-1])
+        self.assertFalse(self.calls)
+        h._checked.clear()
+        binding = dict(pr=8894, head_sha=HEAD, base="dev", head_branch="task/" + h.MEMORY)
+        self.task.update(status="review_approved", review_binding=binding,
+                         delivery_binding=dict(binding, kind="pull_request"),
+                         github_review_bridge=dict(actor="Codex", decision="approve", head_sha=HEAD),
+                         integration_receipt=dict(version=1, result="landed", observation="performed_merge",
+                             task_generation=11, repository=h.REPO, target_branch="dev", pr=8894, head_sha=HEAD,
+                             merge_commit_sha=MERGE, observed_at=at(90), source="canonical_auto_integrator"))
         for kind, data in [
                 ("memory-log", dict(stable=True, polls=95, no_attribution=190, time=at(12),
                                     bridge=dict(health="running", sha=""))),
