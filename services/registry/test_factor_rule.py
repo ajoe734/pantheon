@@ -14,8 +14,11 @@ from services.registry.factor_rule import (
     DESIGN_9_2_OPERATORS,
     FactorRuleValidationError,
     FeatureDefinition,
+    INTRADAY_PRICE_VOLUME_DATASETS,
     PLAN_3_4_TIME_SERIES_OPERATORS,
+    PRICE_VOLUME_DATASETS,
     TIME_SERIES_OPERATORS,
+    _lookup_raw_feature,
     evaluate_factor_expression,
     evaluate_factor_rule_action,
     evaluate_factor_rule_view,
@@ -628,6 +631,67 @@ def test_vwap_derivation_and_feature_catalogue() -> None:
     )
     assert env["vwap"] == (100.0, 100.0)
     assert required_history_bars(logic, {"th": 1.0}) == 1
+
+
+@pytest.mark.parametrize("dataset,field,name,key", [
+    ("tw_index_daily", "close", "index_px", "close"),
+    ("tw_index_daily", "close", "close", "close"),
+    ("tw_monthly_revenue", "yoy", "rev_yoy", "yoy"),
+    ("tw_monthly_revenue", "yoy", "volume", "volume"),
+    ("tw_quarterly_statements", "eps", "revenue", "revenue"),
+    ("tw_institutional_flows", "foreign_net_shares", "foreign_net_shares", "foreign_net_shares"),
+    ("tw_price_1m", "close", "close", "close"),
+])
+def test_non_daily_input_cannot_borrow_a_bare_field(dataset, field, name, key):
+    rows = [{"event_time": "2026-03-31T08:00:00Z", "available_time": "2026-04-01T08:00:00Z", "value": 99}]
+    spec = {"name": name, "dataset": dataset, "field": field}
+    assert _lookup_raw_feature({key: rows}, **spec) is None
+    with pytest.raises(FactorRuleValidationError, match=f"needs_data:{dataset}\\.{field}"):
+        resolve_point_in_time_inputs(
+            {"inputs": [spec]}, [101], features={key: rows}, decision_time="2026-06-01T10:00:00Z"
+        )
+
+
+@pytest.mark.parametrize("field", ["close", "vwap"])
+def test_non_daily_input_cannot_borrow_closes_or_derived_vwap(field):
+    spec = {"name": "index_px", "dataset": "tw_index_daily", "field": field}
+    with pytest.raises(FactorRuleValidationError, match=rf"needs_data:tw_index_daily\.{field}"):
+        resolve_point_in_time_inputs(
+            {"inputs": [spec]}, [101], features={"TradeValue": [500], "TradeVolume": [10]}
+        )
+
+
+@pytest.mark.parametrize("layout", ["dot", "colon", "nested"])
+@pytest.mark.parametrize("name", ["close", "rev_yoy"])
+def test_qualified_fundamental_wins_and_respects_available_time(layout, name):
+    artifact = _sample_factor_rule_artifact()
+    logic = artifact["strategy_logic"]
+    logic["inputs"][0]["name"] = name
+    logic["signal"] = {"ref": name}
+    daily = [{"event_time": "2026-04-01", "available_time": "2026-04-01", "value": 99}]
+    filing = [{"event_time": "2026-03-31", "available_time": "2026-05-16T10:00:00Z", "value": 2}]
+    features = {name: daily}
+    with pytest.raises(FactorRuleValidationError, match=r"needs_data:tw_monthly_revenue\.yoy"):
+        evaluate_factor_rule_view(artifact, [101], features={}, decision_time="2026-05-16T10:00:00Z")
+    if layout == "nested":
+        features["tw_monthly_revenue"] = {"yoy": filing}
+    else:
+        features["tw_monthly_revenue.yoy" if layout == "dot" else "tw_monthly_revenue:yoy"] = filing
+    with pytest.raises(FactorRuleValidationError, match="no visible observations"):
+        evaluate_factor_rule_view(artifact, [101], features=features, decision_time="2026-05-16T09:59:59Z")
+    for decision in ("2026-05-16T10:00:00Z", "2026-05-16T10:00:01Z"):
+        view = evaluate_factor_rule_view(artifact, [101], features=features, decision_time=decision)
+        assert view["signal"] == 2
+
+
+@pytest.mark.parametrize("dataset", sorted(PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS))
+def test_daily_price_aliases_keep_field_close_and_vwap_fallbacks(dataset):
+    inputs = [{"name": f"stock_{field}", "dataset": dataset, "field": field}
+              for field in ("open", "close", "vwap")]
+    env = resolve_point_in_time_inputs(
+        {"inputs": inputs}, [101], features={"open": [98], "TradeValue": [500], "TradeVolume": [10]}
+    )
+    assert (env["stock_open"], env["stock_close"], env["stock_vwap"]) == ((98,), (101,), (50,))
 
 
 def test_shared_evaluator_rejects_timestamp_free_catalogued_feature() -> None:

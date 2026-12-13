@@ -128,7 +128,7 @@ def declared_intraday_frequency(parameters: Mapping[str, Any] | None) -> str | N
         f"allowed: {_DAILY_BAR_FREQUENCY}, {', '.join(INTRADAY_FREQUENCY_DATASETS)}"
     )
 
-PRICE_VOLUME_DATASETS: frozenset[str] = frozenset(
+_DAILY_PRICE_VOLUME_DATASETS: frozenset[str] = frozenset(
     {
         "tw_price_volume",
         "tw_price_daily",
@@ -138,7 +138,8 @@ PRICE_VOLUME_DATASETS: frozenset[str] = frozenset(
         "STOCK_DAY_ALL",
         "tpex_mainboard_daily_close_quotes",
     }
-) | INTRADAY_PRICE_VOLUME_DATASETS
+)
+PRICE_VOLUME_DATASETS = _DAILY_PRICE_VOLUME_DATASETS | INTRADAY_PRICE_VOLUME_DATASETS
 
 
 @dataclass(frozen=True)
@@ -353,21 +354,6 @@ def _require_aware_timestamp(value: Any, label: str) -> None:
         raise FactorRuleValidationError(f"{label} must be a timezone-aware minute timestamp")
 
 
-def _lookup_minute_feature(
-    features: Mapping[str, Any], *, name: str, dataset: str, field: str
-) -> Any | None:
-    """Minute-input lookup: input name or dataset-qualified keys only (no bare-field fallback)."""
-    if name in features and features[name] is not None:
-        return features[name]
-    for key in (f"{dataset}.{field}", f"{dataset}:{field}"):
-        if key in features and features[key] is not None:
-            return features[key]
-    ds_entry = features.get(dataset)
-    if isinstance(ds_entry, Mapping) and ds_entry.get(field) is not None:
-        return ds_entry[field]
-    return None
-
-
 def _require_aware_decision_time(decision_time: Any) -> None:
     if isinstance(decision_time, datetime) or (
         isinstance(decision_time, str) and decision_time.strip()
@@ -380,10 +366,10 @@ def _require_aware_decision_time(decision_time: Any) -> None:
 def _require_minute_observations(
     feature_map: Mapping[str, Any], *, name: str, dataset: str, field: str
 ) -> None:
-    series = _lookup_minute_feature(feature_map, name=name, dataset=dataset, field=field)
+    series = _lookup_raw_feature(feature_map, name=name, dataset=dataset, field=field)
     if not isinstance(series, (list, tuple)) or not series:
         raise FactorRuleValidationError(
-            f"minute input '{name}' ({dataset}.{field}) requires dataset-bound minute observations; "
+            f"needs_data:{dataset}.{field}: minute input '{name}' requires dataset-bound minute observations; "
             "daily/generic close or synthetic vwap fallback is not allowed"
         )
     for idx, obs in enumerate(series):
@@ -426,7 +412,7 @@ def assert_governed_feature_observations(
         if not isinstance(item, Mapping):
             continue
         name, dataset, field = str(item.get("name")), str(item.get("dataset")), str(item.get("field"))
-        if dataset in PRICE_VOLUME_DATASETS and dataset not in INTRADAY_PRICE_VOLUME_DATASETS:
+        if dataset in _DAILY_PRICE_VOLUME_DATASETS:
             continue
         if dataset in INTRADAY_PRICE_VOLUME_DATASETS:
             # SD §6.3: minute inputs must be dataset-bound, timezone-aware observations
@@ -445,7 +431,7 @@ def assert_governed_feature_observations(
         series = _lookup_raw_feature(feature_map, name=name, dataset=dataset, field=field)
         if not isinstance(series, (list, tuple)) or not series:
             raise FactorRuleValidationError(
-                f"feature input '{name}' ({dataset}.{field}) requires catalogued timestamped observations"
+                f"needs_data:{dataset}.{field}: feature input '{name}' requires catalogued timestamped observations"
             )
         for idx, obs in enumerate(series):
             if (
@@ -1315,21 +1301,26 @@ def _lookup_raw_feature(
     dataset: str,
     field: str,
 ) -> Any | None:
-    """Locate a feature series in ``features`` by input name, ``dataset.field``, nested mapping, or field."""
-    if name in features and features[name] is not None:
+    """Bare bar fields belong only to the symbol's daily price datasets."""
+    daily = dataset in _DAILY_PRICE_VOLUME_DATASETS
+    if daily and features.get(name) is not None:
         return features[name]
-    qualified_dot = f"{dataset}.{field}"
-    if qualified_dot in features and features[qualified_dot] is not None:
-        return features[qualified_dot]
-    qualified_colon = f"{dataset}:{field}"
-    if qualified_colon in features and features[qualified_colon] is not None:
-        return features[qualified_colon]
+    for key in (f"{dataset}.{field}", f"{dataset}:{field}"):
+        if features.get(key) is not None:
+            return features[key]
     ds_entry = features.get(dataset)
-    if isinstance(ds_entry, Mapping) and field in ds_entry and ds_entry[field] is not None:
+    if isinstance(ds_entry, Mapping) and ds_entry.get(field) is not None:
         return ds_entry[field]
-    if field in features and features[field] is not None:
-        return features[field]
-    return None
+    if daily:
+        return features.get(field)
+
+    # Feeds can supply a declared alias (e.g. rev_yoy). A bare field from
+    # another dataset cannot establish that binding, even if the names match.
+    alias = features.get(name)
+    if alias is None or any(name == other_field and dataset != other_ds
+                            for other_ds, other_field in _FEATURE_CATALOGUE):
+        return None
+    return alias
 
 
 def _derive_vwap_series(
@@ -1536,30 +1527,23 @@ def resolve_point_in_time_inputs(
 
         if dataset in INTRADAY_PRICE_VOLUME_DATASETS:
             _require_aware_decision_time(decision_time)
-            raw_series = _lookup_minute_feature(
-                feature_map, name=name, dataset=dataset, field=field
-            )
-        else:
-            raw_series = _lookup_raw_feature(
-                feature_map, name=name, dataset=dataset, field=field
-            )
+        raw_series = _lookup_raw_feature(feature_map, name=name, dataset=dataset, field=field)
         if raw_series is not None and dataset in INTRADAY_PRICE_VOLUME_DATASETS:
             _require_minute_observations(feature_map, name=name, dataset=dataset, field=field)
         if raw_series is None and dataset in INTRADAY_PRICE_VOLUME_DATASETS:
             raise FactorRuleValidationError(
-                f"missing required minute feature input '{name}' ({dataset}.{field}); "
+                f"needs_data:{dataset}.{field}: missing required minute feature input '{name}'; "
                 "daily/generic close or synthetic vwap fallback is not allowed"
             )
-        if raw_series is None:
+        if raw_series is None and dataset in _DAILY_PRICE_VOLUME_DATASETS:
             if field == "close" and close_series:
                 env[name] = close_series
                 continue
             if field == "vwap" and "vwap" in env:
                 env[name] = env["vwap"]
                 continue
-            raise FactorRuleValidationError(
-                f"missing required feature input '{name}' ({dataset}.{field})"
-            )
+        if raw_series is None:
+            raise FactorRuleValidationError(f"needs_data:{dataset}.{field}: missing required feature input '{name}'")
 
         if dataset not in PRICE_VOLUME_DATASETS:
             raw_series = _latest_visible_versions(
