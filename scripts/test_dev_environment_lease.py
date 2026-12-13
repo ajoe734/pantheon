@@ -223,10 +223,165 @@ class GitHubRetryTests(unittest.TestCase):
         sleep.assert_not_called()
 
 
+class HeartbeatOwnerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state = self.root / "state.json"
+        self.shutdown = self.root / "shutdown.json"
+        self.client = FakeClient()
+        self.client.state = state_for()
+        self.client.content_sha = "a" * 40
+        lease.atomic_write_json(self.state, self.client.state, 0o600)
+        self.args = [
+            "heartbeat-loop", "--state-file", str(self.state),
+            "--shutdown-json-out", str(self.shutdown), "--interval-seconds", "2",
+        ]
+        self.ticks = 321
+        self.elapsed = 0.0
+        self.client.sleep = self.advance
+
+    def advance(self, seconds):
+        self.elapsed += seconds
+        self.assertLess(self.elapsed, 4, "owner exit did not interrupt renewal wait")
+        if self.elapsed >= 2.5:
+            self.ticks = 322
+
+    def run_owner(self, expected=0):
+        args = lease.build_parser().parse_args(self.args + ["--owner-pid", "789654"])
+        with mock.patch.object(lease.signal, "signal"), mock.patch.object(
+            lease, "proc_start_ticks", side_effect=lambda pid: self.ticks
+        ), mock.patch.object(lease.os, "kill") as kill:
+            self.assertEqual(lease.heartbeat_loop(args, manager(self.client)), expected)
+            kill.assert_not_called()
+        record = json.loads(self.shutdown.read_text())
+        self.assertEqual(record["reason"], "owner_exited")
+        self.assertEqual(record["ownerStartTicks"], 321)
+        return record
+
+    def test_missing_marker_or_invalid_owner_refused_before_credentials(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            lease, "manager_from_args"
+        ) as create, mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            for marker in (None, "false", "TRUE", "1", ""):
+                if marker is not None:
+                    os.environ["GITHUB_ACTIONS"] = marker
+                self.assertEqual(lease.run(self.args + ["--parent-pid", "1", "--token-stdin"]), 64)
+            for invalid in ("0", "-1", str(os.getpid()), "2147483647"):
+                self.assertEqual(lease.run(self.args + ["--owner-pid", invalid]), 64)
+            create.assert_not_called()
+            self.assertIn("--owner-pid", err.getvalue())
+        self.assertFalse(self.shutdown.exists())
+
+    def test_runner_uses_signal_shutdown_without_owner_or_automatic_release(self):
+        handlers = {}
+        self.client.sleep = lambda _: handlers[signal.SIGTERM](signal.SIGTERM, None)
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), mock.patch.object(
+            lease.signal, "signal", side_effect=lambda sig, fn: handlers.update({sig: fn})
+        ):
+            args = lease.build_parser().parse_args(self.args)
+            self.assertEqual(lease.heartbeat_loop(args, manager(self.client)), 0)
+        self.assertNotIn("reason", json.loads(self.shutdown.read_text()))
+        self.assertFalse(self.client.deleted)
+
+    def test_reaped_owner_releases_on_first_poll_without_a_renewal(self):
+        import subprocess
+
+        with subprocess.Popen(["sleep", "10"]) as owner:
+            def reap(seconds):
+                self.assertLessEqual(seconds, 0.5)
+                owner.terminate()
+                owner.wait(timeout=2)
+
+            self.client.sleep = mock.Mock(side_effect=reap)
+            args = lease.build_parser().parse_args(self.args + ["--owner-pid", str(owner.pid)])
+            with mock.patch.object(lease.signal, "signal"):
+                self.assertEqual(lease.heartbeat_loop(args, manager(self.client)), 0)
+            self.client.sleep.assert_called_once()
+        self.assertTrue(self.client.deleted)
+        self.assertEqual(self.client.put_expected_shas, [])
+        self.assertEqual(json.loads(self.shutdown.read_text())["reason"], "owner_exited")
+
+    def test_pid_reuse_during_get_prevents_put_and_releases_original_only(self):
+        original = self.client.get_content
+
+        def replace(*args):
+            self.ticks += 1
+            return original(*args)
+
+        self.client.get_content = replace
+        self.assertEqual(self.run_owner()["releaseStatus"], "released")
+        self.assertTrue(self.client.deleted)
+        self.assertEqual(self.client.put_expected_shas, [])
+
+    def test_cas_conflict_and_replaced_state_file_never_release_successor(self):
+        successor = state_for(lease_id="22222222-2222-4222-8222-222222222222")
+
+        def takeover(*args, **kwargs):
+            self.client.state = successor
+            self.client.content_sha = "b" * 40
+            raise lease.LeaseConflict("successor won")
+
+        def replace_file(seconds):
+            lease.atomic_write_json(self.state, successor, 0o600)
+            self.ticks += 1
+
+        self.client.sleep = replace_file
+        self.client.delete_content = mock.Mock(side_effect=takeover)
+        record = self.run_owner(75)
+        self.assertEqual(record["releaseError"], "LeaseLost")
+        self.client.delete_content.assert_called_once()
+        self.assertEqual(self.client.delete_content.call_args.kwargs["expected_sha"], "a" * 40)
+        self.assertEqual(self.client.state, successor)
+        self.assertEqual(self.client.put_expected_shas, [])
+
+    def test_failed_release_is_terminal_and_redacts_remote_message(self):
+        self.client.delete_content = mock.Mock(side_effect=lease.GitHubApiError(403, "secret-sentinel"))
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch(
+            "sys.stderr", new_callable=io.StringIO
+        ) as err:
+            record = self.run_owner(75)
+        self.assertEqual(record["releaseStatus"], "failed")
+        self.assertEqual(record["releaseError"], "GitHubApiError")
+        self.assertNotIn("secret-sentinel", out.getvalue() + err.getvalue() + self.shutdown.read_text())
+        self.assertEqual(len(self.client.put_expected_shas), 1)
+        self.client.delete_content.assert_called_once()
+
+    def test_exit_during_primary_quota_sleep(self):
+        original = self.client.get_content
+        self.client.get_content = mock.Mock(side_effect=[
+            lease.GitHubRateLimitError(
+                403, "quota", server_now=NOW, remaining=0, reset_at=NOW + timedelta(seconds=90)
+            ),
+            original(lease.DEFAULT_REPOSITORY, lease.DEFAULT_BRANCH, lease.DEFAULT_PATH),
+        ])
+        self.assertEqual(self.run_owner()["releaseStatus"], "released")
+        self.assertEqual(self.elapsed, 2.5)
+        self.assertEqual(self.client.put_expected_shas, [])
+
+    def test_exit_during_transient_put_retry(self):
+        self.client.put_content = mock.Mock(side_effect=lease.GitHubTransportError("timeout"))
+        self.assertEqual(self.run_owner()["releaseStatus"], "released")
+        self.assertEqual(self.elapsed, 2.5)
+        self.client.put_content.assert_called_once()
+
+    def test_exit_during_http_read_backoff(self):
+        client = lease.GitHubClient("sentinel")
+        client.heartbeat_owner = lease.HeartbeatOwner(123, 321, 0.1)
+        with mock.patch.object(client, "_request_once", side_effect=lease.GitHubTransportError("timeout")) as get, mock.patch.object(
+            lease, "proc_start_ticks", side_effect=[321, lease.LeaseLost("gone")]
+        ), mock.patch.object(client, "sleep") as sleep:
+            with self.assertRaises(lease.OwnerExited):
+                client.get_content(lease.DEFAULT_REPOSITORY, lease.DEFAULT_BRANCH, lease.DEFAULT_PATH)
+        get.assert_called_once()
+        sleep.assert_called_once_with(0.1)
+
+
 class HeartbeatRecoveryTests(unittest.TestCase):
     def run_loop(self, root: Path, mgr: lease.LeaseManager) -> tuple[int, list[float]]:
         args = lease.build_parser().parse_args([
-            "heartbeat-loop", "--state-file", str(root / "state.json"),
+            "heartbeat-loop", "--owner-pid", str(os.getppid()), "--state-file", str(root / "state.json"),
             "--interval-seconds", "60", "--failure-json-out", str(root / "failure.json"),
         ])
         handlers = {}
@@ -307,6 +462,7 @@ class HeartbeatRecoveryTests(unittest.TestCase):
             )
             args = lease.build_parser().parse_args([
                 "heartbeat-loop",
+                "--owner-pid", str(os.getppid()),
                 "--state-file", str(root / "state.json"),
                 "--interval-seconds", "60",
                 "--parent-pid", "99999",
@@ -1343,6 +1499,7 @@ client.put_content = flaky_put
 
 args = argparse.Namespace(
     command="heartbeat-loop",
+    owner_pid=lease.os.getppid(),
     interval_seconds=1,
     ttl_seconds=300,
     parent_pid=0,
@@ -1404,6 +1561,7 @@ raise SystemExit(lease.heartbeat_loop(args, mgr))
 
             args = argparse.Namespace(
                 command="heartbeat-loop",
+                owner_pid=os.getppid(),
                 interval_seconds=1,
                 ttl_seconds=300,
                 parent_pid=0,
@@ -1678,6 +1836,7 @@ class RateLimitHandlingTests(unittest.TestCase):
             hb_args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -1816,6 +1975,7 @@ class RateLimitHandlingTests(unittest.TestCase):
             args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -2083,6 +2243,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
             args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -2303,6 +2464,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
             args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -2408,6 +2570,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
             args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -2633,6 +2796,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
                     args = lease.build_parser().parse_args(
                         [
                             "heartbeat-loop",
+                            "--owner-pid", str(os.getppid()),
                             "--state-file",
                             str(state_file),
                             "--interval-seconds",
@@ -2802,6 +2966,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
                         args = lease.build_parser().parse_args(
                             [
                                 "heartbeat-loop",
+                                "--owner-pid", str(os.getppid()),
                                 "--state-file",
                                 str(state_file),
                                 "--interval-seconds",

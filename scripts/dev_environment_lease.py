@@ -21,6 +21,7 @@ import base64
 import email.utils
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -484,7 +485,7 @@ def read_token_from_stdin() -> str:
 
 def proc_start_ticks(pid: int) -> int:
     try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise LeaseLost(f"heartbeat process {pid} stat is unavailable: {exc}") from exc
     close = raw.rfind(")")
@@ -493,10 +494,33 @@ def proc_start_ticks(pid: int) -> int:
     fields = raw[close + 1 :].strip().split()
     if len(fields) <= 19:
         raise LeaseLost(f"heartbeat process {pid} stat lacks start ticks")
+    if fields[0] in {"Z", "X", "x"}:
+        raise LeaseLost(f"process {pid} has exited")
     try:
         return int(fields[19])
     except ValueError as exc:
         raise LeaseLost(f"heartbeat process {pid} start ticks are invalid") from exc
+
+
+class OwnerExited(LeaseError):
+    """Stop renewal even inside a read retry or between the GET and CAS PUT."""
+
+
+@dataclass(frozen=True)
+class HeartbeatOwner:
+    pid: int
+    start_ticks: int
+    poll_seconds: float
+
+    def alive(self) -> bool:
+        try:
+            return proc_start_ticks(self.pid) == self.start_ticks
+        except LeaseLost:
+            return False
+
+    def check(self) -> None:
+        if not self.alive():
+            raise OwnerExited("heartbeat owner exited")
 
 
 def proc_cmdline(pid: int) -> bytes:
@@ -608,6 +632,7 @@ def verify_heartbeat_identity(
 class GitHubClient:
     def __init__(self, token: str, api_url: str = DEFAULT_API_URL) -> None:
         self.token = _require_text(token, TOKEN_ENV)
+        self.heartbeat_owner: HeartbeatOwner | None = None
         self.api_url = api_url.rstrip("/")
         self._deadline_monotonic: float | None = None
         self._sleep_offset: float = 0.0
@@ -714,7 +739,15 @@ class GitHubClient:
                         if remaining <= MIN_RENEWAL_BUDGET_SECONDS:
                             raise
                         retry_delay = min(1.0, remaining / 2.0)
-                self.sleep(retry_delay)
+                if self.heartbeat_owner is None:
+                    self.sleep(retry_delay)
+                else:
+                    self.heartbeat_owner.check()
+                    while retry_delay > 0:
+                        chunk = min(retry_delay, self.heartbeat_owner.poll_seconds)
+                        self.sleep(chunk)
+                        retry_delay -= chunk
+                        self.heartbeat_owner.check()
         raise AssertionError("unreachable")
 
     def _request_once(
@@ -1255,12 +1288,17 @@ class LeaseManager:
         self._now_monotonic()
 
     @contextmanager
-    def _client_deadline(self, deadline_monotonic: float | None) -> Iterator[None]:
+    def _client_deadline(
+        self, deadline_monotonic: float | None, *, owner: HeartbeatOwner | None = None
+    ) -> Iterator[None]:
         previous = getattr(self.client, "_deadline_monotonic", None)
         setattr(self.client, "_deadline_monotonic", deadline_monotonic)
+        previous_owner = getattr(self.client, "heartbeat_owner", None)
+        self.client.heartbeat_owner = owner
         try:
             yield
         finally:
+            self.client.heartbeat_owner = previous_owner
             setattr(self.client, "_deadline_monotonic", previous)
 
     def _validated(self, remote: RemoteContent) -> dict[str, Any]:
@@ -1978,6 +2016,7 @@ class LeaseManager:
         max_heartbeat_age_seconds: int | None = None,
         min_remaining_quota: int | None = None,
         allow_stale_heartbeat_after_quota_wait: bool = False,
+        owner: HeartbeatOwner | None = None,
     ) -> tuple[dict[str, Any], str, datetime]:
         if ttl_seconds < 30 or ttl_seconds > MAX_LEASE_TTL_SECONDS:
             raise LeaseError("ttl-seconds must be between 30 and 3600")
@@ -2000,7 +2039,7 @@ class LeaseManager:
             )
         read_started_monotonic = self._now_monotonic()
         try:
-            with self._client_deadline(self._active_deadline_monotonic):
+            with self._client_deadline(self._active_deadline_monotonic, owner=owner):
                 state, remote = self._matching_remote(local_state, require_active=True)
         except GitHubRateLimitError as exc:
             local_expires_at: datetime | None = None
@@ -2112,6 +2151,9 @@ class LeaseManager:
             )
         )
         try:
+            # The owner may have exited while the authoritative GET was in flight.
+            if owner is not None:
+                owner.check()
             with self._client_deadline(deadline_monotonic):
                 content_sha, written_at = self.client.put_content(
                     self.repository,
@@ -2265,6 +2307,10 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     heartbeat.add_argument("--parent-pid", type=int, default=0)
+    heartbeat.add_argument(
+        "--owner-pid", type=int,
+        help="live guarded command PID (required outside GitHub Actions)",
+    )
 
     identity = subparsers.add_parser(
         "verify-heartbeat-identity",
@@ -2316,8 +2362,13 @@ def _retry_sleep_seconds(
     return min(interval_seconds, 1.0, remaining_seconds / 2.0)
 
 
-def heartbeat_loop(args: argparse.Namespace, manager: LeaseManager) -> int:
-    if args.interval_seconds <= 0 or args.interval_seconds >= args.ttl_seconds:
+def heartbeat_loop(args: argparse.Namespace, manager: LeaseManager | None = None) -> int:
+    if args.owner_pid is None and os.environ.get("GITHUB_ACTIONS") != "true":
+        print("heartbeat-loop requires --owner-pid outside GitHub Actions", file=sys.stderr)
+        return 64
+    if not math.isfinite(args.interval_seconds) or not (
+        0 < args.interval_seconds < args.ttl_seconds
+    ):
         raise LeaseError("interval-seconds must be positive and less than ttl-seconds")
     if args.parent_pid < 0:
         raise LeaseError("parent-pid must be non-negative")
@@ -2326,9 +2377,24 @@ def heartbeat_loop(args: argparse.Namespace, manager: LeaseManager) -> int:
     )
     if max_heartbeat_age_seconds <= 0:
         raise LeaseError("max-heartbeat-age-seconds must be positive")
+    owner = None
+    if args.owner_pid is not None:
+        try:
+            if args.owner_pid <= 0 or args.owner_pid == os.getpid():
+                raise LeaseLost("invalid owner")
+            owner = HeartbeatOwner(
+                args.owner_pid, proc_start_ticks(args.owner_pid), min(0.5, args.interval_seconds)
+            )
+        except LeaseLost:
+            print("--owner-pid must identify a live guarded command", file=sys.stderr)
+            return 64
+    if manager is None:
+        manager = manager_from_args(args)
     manager.max_heartbeat_age_seconds = min(
         int(max_heartbeat_age_seconds), DEFAULT_MAX_HEARTBEAT_AGE_SECONDS
     )
+    # Bind release to this acquisition, even if another run replaces the file.
+    acquisition = read_json_file(args.state_file, "lease state file") if owner else {}
     stop = False
 
     def handle_signal(_signum: int, _frame: Any) -> None:
@@ -2340,43 +2406,49 @@ def heartbeat_loop(args: argparse.Namespace, manager: LeaseManager) -> int:
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if args.identity_json_out:
-        atomic_write_json(
-            args.identity_json_out,
-            heartbeat_identity_payload(
-                os.getpid(),
-                expected_cli=__file__,
-                state_file=args.state_file,
-            ),
-            0o644,
+        identity = heartbeat_identity_payload(
+            os.getpid(), expected_cli=__file__, state_file=args.state_file
         )
+        if owner:
+            identity.update(ownerPid=owner.pid, ownerStartTicks=owner.start_ticks)
+        atomic_write_json(args.identity_json_out, identity, 0o644)
+    owner_exited = False
     sleep_seconds = args.interval_seconds
     recovering_from_quota_wait = False
     while not stop:
         slept = 0.0
         while not stop and slept < sleep_seconds:
-            interval = min(0.5, sleep_seconds - slept)
+            if owner and not owner.alive():
+                owner_exited = True
+                break
+            interval = min(owner.poll_seconds if owner else 0.5, sleep_seconds - slept)
             manager._sleep(interval)
             slept += interval
-        if stop:
+        if owner_exited or stop:
             break
         try:
             local = read_json_file(args.state_file, "lease state file")
-            if recovering_from_quota_wait:
-                state, content_sha, _ = manager.heartbeat(
-                    local,
-                    ttl_seconds=args.ttl_seconds,
-                    allow_stale_heartbeat_after_quota_wait=True,
-                )
-            else:
-                state, content_sha, _ = manager.heartbeat(
-                    local, ttl_seconds=args.ttl_seconds
-                )
+            if owner:
+                owner.check()
+                if any(
+                    local.get(k) != acquisition.get(k) for k in ACQUISITION_IMMUTABLE_FIELDS
+                ):
+                    raise LeaseLost("local heartbeat acquisition changed")
+            state, content_sha, _ = manager.heartbeat(
+                local,
+                ttl_seconds=args.ttl_seconds,
+                allow_stale_heartbeat_after_quota_wait=recovering_from_quota_wait,
+                owner=owner,
+            )
             atomic_write_json(
                 args.state_file, public_state(state, content_sha=content_sha), 0o600
             )
             recovering_from_quota_wait = False
             sleep_seconds = args.interval_seconds
         except Exception as exc:
+            if owner and (isinstance(exc, OwnerExited) or not owner.alive()):
+                owner_exited = True
+                break
             # A transient PUT failure after a verified fresh authoritative
             # same-owner GET may recover while conservative validity remains
             # within min(remote expiresAt, remote heartbeatAt + freshness<=120s).
@@ -2504,10 +2576,23 @@ def heartbeat_loop(args: argparse.Namespace, manager: LeaseManager) -> int:
         "heartbeatPid": os.getpid(),
         "recordedAt": utc_iso(datetime.now(timezone.utc)),
     }
+    result = 0
+    if owner:
+        if owner_exited or not owner.alive():
+            stopped.update(
+                reason="owner_exited", ownerPid=owner.pid, ownerStartTicks=owner.start_ticks
+            )
+            try:
+                manager.release(acquisition)
+                stopped["releaseStatus"] = "released"
+            except Exception as exc:
+                # A remote response may contain sensitive text. Never echo it.
+                stopped.update(releaseStatus="failed", releaseError=type(exc).__name__)
+                result = 75
     if args.shutdown_json_out:
         atomic_write_json(args.shutdown_json_out, stopped, 0o644)
     print(json.dumps(stopped, sort_keys=True))
-    return 0
+    return result
 
 
 def _resolve_min_remaining_quota(cli_value: int | None) -> int:
@@ -2536,6 +2621,8 @@ def run(argv: Sequence[str] | None = None) -> int:
             args.json_out,
         )
         return 0
+    if args.command == "heartbeat-loop":
+        return heartbeat_loop(args)
     manager = manager_from_args(args)
     if args.command == "bootstrap":
         emit(manager.bootstrap(args.base_branch), args.json_out)
@@ -2588,8 +2675,6 @@ def run(argv: Sequence[str] | None = None) -> int:
             args.json_out,
         )
         return 0
-    if args.command == "heartbeat-loop":
-        return heartbeat_loop(args, manager)
     if args.command == "release":
         local = read_json_file(args.state_file, "lease state file")
         emit(manager.release(local), args.json_out)

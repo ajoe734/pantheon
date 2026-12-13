@@ -54,7 +54,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ajoe734/pantheon
-          ref: 09955f592202d0896ccc982fd76862184ee16859
+          ref: 40b2926c4ef34a780e0cd4ff761de9966fdc1829
           path: .lease-controller
           fetch-depth: 1
           persist-credentials: false
@@ -71,9 +71,9 @@ jobs:
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
-          [[ "$(git -C "${CONTROLLER}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
+          [[ "$(git -C "${CONTROLLER}" rev-parse HEAD)" == "40b2926c4ef34a780e0cd4ff761de9966fdc1829" ]]
           printf '%s  %s\n' \
-            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${CONTROLLER}/scripts/dev_environment_lease.py" \
+            dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43 "${CONTROLLER}/scripts/dev_environment_lease.py" \
             cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${CONTROLLER}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
@@ -102,6 +102,7 @@ jobs:
           env -i \
             PATH="${PATH}" HOME="${HOME}" LANG=C.UTF-8 \
             PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONSTARTUP= PYTHONINSPECT= \
+            GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
             python3 "${CONTROLLER}/scripts/dev_environment_lease.py" heartbeat-loop \
               --repository ajoe734/execute-plans \
               --branch environment-coordination \

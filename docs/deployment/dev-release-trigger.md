@@ -186,6 +186,24 @@ enabled (`gh workflow list`) afterwards.
 
 Evidence: `docs/deployment/evidence/DEV-DEPLOY-QUIET-WINDOWS-20261118/evidence.json`.
 
+## Manual qualification on Linux
+
+1. Use a private, per-run directory. Run `acquire --mode qualification --owner "$run_id"
+   --state-file "$state"` with the short-lived lease credential. Keep the guarded command
+   waiting for heartbeat readiness and capture its PID in the same Linux PID namespace.
+2. Start `heartbeat-loop --owner-pid "$guarded_pid" --state-file "$state" --token-stdin
+   --identity-json-out "$identity" --shutdown-json-out "$shutdown"`. Pass the credential
+   only through a closed stdin pipe, with token variables removed from the heartbeat
+   environment. Verify heartbeat identity before allowing work. The owner must live through
+   the actual operation, including remote work. A launcher that exits early is unsafe.
+   `--parent-pid` only signals failure. Outside Actions, omitting `--owner-pid` exits 64.
+3. On command exit, wait for `reason=owner_exited` and `releaseStatus=released`. The loop
+   checks Linux start ticks, treats zombies and PID reuse as exits, and releases only the
+   original acquisition. If startup failed or release was not confirmed, use
+   `release --state-file "$state"` with the original private state after work has stopped.
+   Respect ownership loss and quarantine. Never force an unlock. Remove private run files
+   after reviewing the result.
+
 ## Lease controller pin: single workflow source and legacy payload transition
 
 Tasks: DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209 (extends DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208; register RC1 / WP1.4, instances Root 48039381445 and Root 48095284903).
@@ -201,42 +219,38 @@ and `Compensate rejected release to exact hosted baseline` with exit 75 (`lease 
 the pinned trust root`, Root 48039381445). Holding only in `scripts/auto_deploy_dev_pair.py`
 (`DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208`) did not cover manual dispatches.
 
-Single-source contract:
-- **One definition in `nonprod-deploy.yml`.** Top-level `env:` defines `DEV_LEASE_CONTROLLER_SHA`,
-  `DEV_LEASE_CLI_SHA256`, and `DEV_LEASE_WRAPPER_SHA256` once. Every `Checkout pinned lease
-  controller` step checks out `${{ env.DEV_LEASE_CONTROLLER_SHA }}`, every plain-git pinned
-  controller fetch and every lease verification step in `nonprod-deploy.yml` reads those three
-  workflow variables, and no step carries a second literal pin or file hash.
-- **Workflow-supplied verification in `scripts/compensate_cross_repo_release.sh`.** The payload
-  script carries no `PINNED_LEASE_CONTROLLER_SHA`, `LEASE_CLI_SHA256`, or `LEASE_WRAPPER_SHA256`
-  constant. Instead, all four steps that run it (`Verify and seal admitted final candidate`,
-  `Roundtrip baseline restore under shared dev lease`, `Roundtrip same-final return under shared
-  dev lease`, and `Compensate rejected release to exact hosted baseline`) pass
-  `PANTHEON_LEASE_CONTROLLER_SHA`, `PANTHEON_LEASE_CLI_SHA256`, and `PANTHEON_LEASE_WRAPPER_SHA256`
-  from the workflow's single definition. The script verifies the checked-out `.lease-controller`
-  HEAD and both file SHA-256 digests against those values and fails closed with exit 75 if any
-  value is missing, malformed, or differs. Once a payload carries this change, a later lease
-  controller pin bump on `dev` seals and compensates without exit 75.
+The workflow defines `DEV_LEASE_CONTROLLER_SHA`, `DEV_LEASE_CLI_SHA256`,
+`DEV_LEASE_WRAPPER_SHA256` and `DEV_LEASE_COMPENSATOR_SHA256` once. The following rules
+apply to DEV-LEASE-HEARTBEAT-ENDS-WITH-OWNER-R2-20261213.
+
+- **Checked compensation launcher.** Final candidate verification and rollback both
+  check the controller HEAD and launcher digest before running
+  `.lease-controller/scripts/compensate_cross_repo_release.sh`. The launcher checks
+  the workflow-supplied controller SHA and CLI and wrapper digests. It still uses
+  `.target` for deployment and evidence helpers. This preserves the runner's actual
+  `GITHUB_ACTIONS` value through `env -i` even for older payloads that dropped it.
 - **Pre-lease transition guard for legacy payloads.** Payloads merged before this change still
   carry their own `PINNED_LEASE_CONTROLLER_SHA`. `Resolve and validate dev payload` (before the
   lease, build, and switch) checks `.target/scripts/compensate_cross_repo_release.sh`: if it still
   defines `PINNED_LEASE_CONTROLLER_SHA` and that commit differs from `DEV_LEASE_CONTROLLER_SHA`
-  (or is malformed), the step fails closed and names both commits. This is a consistency
-  precondition like the existing green Branch CI check and not a functional gate; it covers manual
-  dispatches as well as automated ones. Payloads without their own `PINNED_LEASE_CONTROLLER_SHA`
-  pass unconditionally.
+  (or is malformed), the step fails closed and names both commits. This check
+  covers manual and automated dispatches. The launcher digest must
+  also match the current controller or the single previous unpinned script from
+  `c4a92200e`. Those scripts differ only by the runner marker. Review compatibility
+  and update the digest fixtures on future launcher changes.
 - **No pin check in `scripts/auto_deploy_dev_pair.py`.** The dispatcher reads no workflow or
   payload pin and has no `held_lease_controller_pin_mismatch` state
   (`DEV-PAIR-LEGACY-PIN-HOLD-DELETION-20261210`): the selector only returns the served backend or a
   newer dev commit, all of which are after `DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209`, so
   the hold could never trigger. The `Resolve and validate dev payload` check above is the single
   pin check.
-- **Unchanged workflows and runtime budget.** Other workflows that check out the lease controller
-  (`dev-tw-market-refresh.yml`, `agora-hosted-acceptance.yml`, `dev-finmind-broker-backfill.yml`,
-  `persona-owner-contract.yml`) are unchanged. No new recurring job, persistent writer,
-  credential, or functional gate is added; the dispatcher makes no GitHub Contents API read for pins.
+- **Runner lifecycle.** Deploy, rollback, Agora, Taiwan market refresh and FinMind
+  keep their existing runner-owned heartbeat and cleanup. The persona contract suite
+  fetches the same immutable controller. Preserve the anchor commit when merging.
+  No additional job, persistent file or credential is required.
 
-Evidence: `docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json`
+See [owner-bound heartbeat evidence](evidence/DEV-LEASE-HEARTBEAT-ENDS-WITH-OWNER-R2-20261213/evidence.json)
+and `docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json`
 (previous dispatcher-only hold: `docs/deployment/evidence/DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208/evidence.json`).
 
 ## A frontend candidate also needs a green dev push integration gate
