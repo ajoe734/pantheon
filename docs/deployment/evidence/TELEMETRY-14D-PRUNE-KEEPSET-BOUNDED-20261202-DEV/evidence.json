@@ -1,0 +1,47 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202-DEV",
+  "development_for": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "independent_review": {"status": "pending"},
+  "register_class": "RC3",
+  "work_package": "WP3.2",
+  "base_commit": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
+  "scope": [
+    "scripts/verify_telemetry_14d_keep_set.py",
+    "scripts/test_verify_telemetry_14d_keep_set.py"
+  ],
+  "offline": {
+    "environment": "Disposable PostgreSQL 16 via pg_cluster, db_migrate.sh and the deployed anchor schema. Production sync seeds the comparison side only.",
+    "oracle": "services/telemetry/test_heartbeat_retention.py::_reference_protected_telemetry_anchor_event_ids",
+    "setup": "python3 scripts/dev/provision_python_distribution.py",
+    "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q -rs --tb=short scripts/test_verify_telemetry_14d_keep_set.py services/telemetry/test_heartbeat_retention.py::test_14d_keep_set_matches_reference_query_on_hosted_row_shapes_and_rebuilds_safely",
+    "exit_code": 0,
+    "passed": 6,
+    "skipped": 0,
+    "parity": {
+      "source_rows": 27,
+      "batch_sizes": [1, 2, 3, 7, 27, 5000],
+      "distinct_legacy_ids": 16,
+      "missing": 0,
+      "extra": 0,
+      "coverage": "Exact ID equality across all eight rules, tied times, sparse sequence, late older rows, JSON fallback fields, distinct valuation, PnL and portfolio values, dedicated exclusions and tenant-capacity."
+    },
+    "negative_checks": [
+      "An equal-size winner substitution returned missing=1, extra=1 and exit 1. Removing an additional stored winner returned missing=2, extra=1 and exit 2. A corrupt empty key increased extra to 2.",
+      "Missing state, unready anchors, checkpoint behind or ahead, uncovered lower bound, NULL count and changed digest all failed closed.",
+      "The server reported read-only repeatable read. A concurrent commit changing both tables appeared only in the next verification. Nested transactions were rejected."
+    ],
+    "plan": "EXPLAIN ANALYZE on 20000 excluded rows read 7 rows from idx_telemetry_events_ingested_seq for a 7-row page after sequence 12000."
+  },
+  "original_task_handoff": {
+    "location": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC10, independent legacy anchor equality over remaining rows",
+    "hosted_evidence_collected": false,
+    "usage": "After independent review, the original authorized collector supplies TELEMETRY_VERIFY_PG_DSN through the environment and runs python3 -B scripts/verify_telemetry_14d_keep_set.py --batch-size 5000 with asyncpg. Record aggregate JSON and exit code with the original release observation.",
+    "interpretation": "Exit 0 requires ready state, covered source bounds, matching count and digest, and zero differences. Missing counts legacy IDs absent from storage. Extra counts stored IDs absent from legacy. Exit 1 means unequal sets. Exit 2 means invalid or incomplete evidence. If ingestion has advanced beyond the checkpoint, retry after normal synchronization.",
+    "still_required": "On hosted dev the authorized collector must obtain the independent comparison, confirm zero remaining prunable rows older than 14 days and observe a full 24 hours without a 14-day statement timeout after the switch. Preserve any observation gaps."
+  },
+  "runtime_budget": "One operator invocation, no schedule, no new database objects, files, persistent rows or bytes per day. Each source or anchor page holds at most 5000 rows. Metric sorting uses at most twice the page size. Winner groups and distinct IDs remain in memory until exit. The read-only transaction ends on return or error.",
+  "residual_findings": []
+}
