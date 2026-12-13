@@ -16799,7 +16799,8 @@ def reconcile_review_requeue_materializations(
     pending = {
         str(task["id"]): intent
         for task in status.get("tasks", []) or []
-        if isinstance(task, Mapping) and task.get("id")
+        if isinstance(task, Mapping)
+        and task.get("id")
         and (intent := task_review_requeue_intent(task)) is not None
     }
     if not pending:
@@ -16823,24 +16824,26 @@ def reconcile_review_requeue_materializations(
         event_key = queued.get("event_key")
         created_at = queued.get("created_at")
         if (
-            not all(isinstance(v, str) and v and v == v.strip()
-                    for v in (event_id, event_key, created_at))
+            not all(
+                isinstance(v, str) and v and v == v.strip()
+                for v in (event_id, event_key, created_at)
+            )
             or queued.get("event_id") != event_id
             or row.get("event_key") != event_key
             or event_key not in seen
             or not isinstance(embedded, Mapping)
+            or embedded.get("id") != task_id
+            or embedded.get("generation") != queued.get("task_generation")
+            or metadata.get("review_requeue_intent_id") != intent["intent_id"]
             or embedded.get(REVIEW_REQUEUE_INTENT_KEY) != intent
         ):
             continue
-        try:
-            generation = int(queued.get("task_generation") or 0)
-        except (TypeError, ValueError):
-            continue
-        if generation == int(intent["task_generation"]):
+        generation = queued.get("task_generation")
+        if type(generation) is int and generation == int(intent["task_generation"]):
             matches[task_id] = _ReviewRequeueReceipt(
                 task_id, intent["intent_id"], generation, event_id, event_key, created_at, intent
             )
-    receipts = [matches[key] for key in pending if matches.get(key) is not None]
+    receipts = [receipt for key in pending if (receipt := matches.get(key)) is not None]
     return _commit_review_requeue_receipts(config, receipts) or changed
 
 
