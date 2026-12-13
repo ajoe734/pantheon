@@ -3191,3 +3191,102 @@ def test_workspace_add_refuses_malformed_widget22_containers_without_write():
         )
         assert added.status_code == 422, (field, value, added.text)
     assert client.get(url, headers=auth).json()["data"] == before
+
+
+def test_decision_and_shadow_handoff_not_blocked_by_library_quota_and_replay_without_orphan_or_duplicate_lock(
+    monkeypatch,
+):
+    from . import library_budgets as B
+
+    store = TradingRoomStore()
+    store.upsert_decision_event(_make_event(event_id="evt-dec-001"))
+    store.upsert_decision_event(_make_event(event_id="evt-001"))
+    store.upsert_intent(_make_intent("int-shadow"))
+    store.upsert_intent(_make_intent("int-wd"))
+    client = _client(store)
+
+    # Seed 1 Workspace proposal so user dailyMutations == 1.
+    seed_prop = client.post(
+        "/bff/agora/strategies/strat-quota-seed/trading-room/proposals",
+        headers=_write_headers("k-seed-prop"),
+        json={"strategyVersion": "V4"},
+    )
+    assert seed_prop.status_code == 201, seed_prop.text
+    assert store.library_quota_snapshot("tenant-001", "user-001", "2026-06-22T10:00:00Z")["dailyMutations"] == 1
+
+    # 1) Exhaust daily mutations cap (1/1): Workspace proposal refuses 429, decision reject succeeds 201 & replays 201.
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 1)
+    ws_refused = client.post(
+        "/bff/agora/strategies/strat-quota-neg/trading-room/proposals",
+        headers=_write_headers("k-ws-neg-daily"),
+        json={"strategyVersion": "V4"},
+    )
+    assert ws_refused.status_code == 429
+    assert ws_refused.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+
+    lock_url = "/bff/agora/trading-room/decision-events/evt-dec-001/decision-lock"
+    assert client.get(lock_url, headers=_write_headers("k-lock-before")).status_code == 404
+
+    dec_url = "/bff/agora/trading-room/decision-events/evt-dec-001/decisions"
+    dec_body = {"decision": "reject", "rationale": "reject under exhausted lib quota"}
+    dec1 = client.post(dec_url, headers=_write_headers("k-dec-reject"), json=dec_body)
+    assert dec1.status_code == 201, dec1.text
+    assert client.get(lock_url, headers=_write_headers("k-lock-after")).json()["data"]["human_decision_id"] == (
+        dec1.json()["data"]["human_decision_id"]
+    )
+    assert store.get_decision_event("evt-dec-001")["state"] == "decided"
+    assert store.library_quota_snapshot("tenant-001", "user-001", "2026-06-22T10:00:00Z")["dailyMutations"] == 1
+
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 200)
+    dec2 = client.post(dec_url, headers=_write_headers("k-dec-reject"), json=dec_body)
+    assert dec2.status_code == 201, dec2.text
+    assert dec2.json()["data"] == dec1.json()["data"]
+
+    # 2) Set user retained bytes cap to 1: Workspace proposal refuses 429, shadow handoff succeeds 202 with evt-001
+    #    and replays 202 without creating a duplicate evt-001:shadow:int-shadow lock.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 1)
+    ws_bytes_refused = client.post(
+        "/bff/agora/strategies/strat-quota-neg2/trading-room/proposals",
+        headers=_write_headers("k-ws-neg-bytes"),
+        json={"strategyVersion": "V4"},
+    )
+    assert ws_bytes_refused.status_code == 429
+    assert ws_bytes_refused.json()["detail"]["reason"] == "library_quota_reached"
+
+    handoff_url = "/bff/agora/trading-intents/int-shadow/handoffs"
+    handoff_body = _make_handoff(
+        intent_id="int-shadow",
+        handoff_id="hof-shadow",
+        requested_stage="shadow",
+        handoff_type="shadow_start",
+    )
+    sh1 = client.post(handoff_url, headers=_write_headers("k-shadow-1"), json=handoff_body)
+    assert sh1.status_code == 202, sh1.text
+    assert sh1.json()["data"]["decision_event_id"] == "evt-001"
+    assert store.get_intent_state("int-shadow") == "converted"
+    assert client.get(
+        "/bff/agora/trading-room/decision-events/evt-001/decision-lock",
+        headers=_write_headers("k-read-evt1"),
+    ).json()["data"]["human_decision_id"] == sh1.json()["data"]["human_decision_id"]
+    assert client.get(
+        "/bff/agora/trading-room/decision-events/evt-001:shadow:int-shadow/decision-lock",
+        headers=_write_headers("k-read-dup"),
+    ).status_code == 404
+
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    sh2 = client.post(handoff_url, headers=_write_headers("k-shadow-1"), json=handoff_body)
+    assert sh2.status_code == 202, sh2.text
+    assert sh2.json()["data"] == sh1.json()["data"]
+    assert client.get(
+        "/bff/agora/trading-room/decision-events/evt-001:shadow:int-shadow/decision-lock",
+        headers=_write_headers("k-read-dup-after"),
+    ).status_code == 404
+
+    # 3) Withdraw also stays outside Library quota under both exhausted caps.
+    monkeypatch.setattr(B, "LIBRARY_DAILY_MUTATIONS_PER_USER", 1)
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 1)
+    wd1 = client.post("/bff/agora/trading-intents/int-wd/withdraw", headers=_write_headers("k-wd-1"))
+    assert wd1.status_code == 200, wd1.text
+    wd2 = client.post("/bff/agora/trading-intents/int-wd/withdraw", headers=_write_headers("k-wd-1"))
+    assert wd2.status_code == 200, wd2.text
+    assert wd2.json()["data"] == wd1.json()["data"]

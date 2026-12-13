@@ -45,6 +45,7 @@ class AtomicCommitResult:
     workspace: Optional[Dict[str, Any]] = None
     version: Optional[Dict[str, Any]] = None
     installation: Optional[Dict[str, Any]] = None
+    created_at: Optional[str] = None
 
 
 class WorkspaceCasConflictError(Exception):

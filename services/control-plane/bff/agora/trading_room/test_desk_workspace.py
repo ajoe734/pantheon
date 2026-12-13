@@ -699,6 +699,8 @@ def test_workspace_versions_are_capped_and_prune_oldest_on_layout_write():
 
     total_mutations = cap + 5
     for idx in range(total_mutations):
+        # Advance UTC day every 15 mutations so SD §1.6's 20/day replay-payload cap does not mask version pruning.
+        clock.iso = f"2026-06-{22 + (idx // 15):02d}T10:00:00Z"
         patch = client.patch(
             f"{WS}/{desk_id}/layout",
             headers=_tenant_headers("t1", "u1", **{"Idempotency-Key": idem(), "If-Match": etag}),
@@ -728,11 +730,13 @@ def test_workspace_versions_are_capped_and_prune_oldest_on_layout_write():
     assert all(v["status"] == "superseded" for v in versions[:-1])
 
     # Verify cap also bounds strategy workspace versions
+    clock.iso = "2026-06-26T10:00:00Z"
     strat = make_workspace(client, strategy="strat-cap")
     strat_id = strat["workspace"]["id"]
     strat_etag = strat["etag"]
     strat_wid = strat["workspace"]["views"][0]["widgets"][0]["id"]
     for idx in range(cap + 2):
+        clock.iso = f"2026-06-{27 + (idx // 15):02d}T10:00:00Z"
         patch = client.patch(
             f"{WS}/{strat_id}/layout",
             headers=_tenant_headers("t1", "u1", **{"Idempotency-Key": idem(), "If-Match": strat_etag}),
