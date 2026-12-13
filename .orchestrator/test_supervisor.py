@@ -8839,6 +8839,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
                 "queue_event_id": replacement_event["event_id"],
                 "recovery_receipt_id": receipt_id,
                 "status": "running",
+                "lease_expires_at": supervisor.worker_lease_expiry(self.config),
             }
             # Simulate restart after the runtime launch receipt committed but
             # before canonical lineage backfill. The shared boot/poll
