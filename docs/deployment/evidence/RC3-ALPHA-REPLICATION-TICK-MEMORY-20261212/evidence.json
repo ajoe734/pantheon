@@ -9,14 +9,14 @@
   "deployed": "no",
   "accepted": "no: AC1 actual-store attribution, AC3 card liveness, AC6 hosted sampling and AC7 review are open"
  },
- "source_base": "origin/dev 7e9e1850dfa10c797810737828a7ea5d20a5f5b3 (dev has since advanced; not merged here); served ea4eb09fc is an ancestor",
+ "source_base": "frozen AC1 base-tree 7e9e1850dfa10c797810737828a7ea5d20a5f5b3 (PR branch merged with origin/dev 3770d3b0917ebac9f2040e68e233d7286231496e at 9037afbe232fedf1ae077150ccfe12a7f2aa182e); served ea4eb09fc is an ancestor",
  "ac1_reproducer": {
   "status": "NOT DISCHARGED. The one Dev attempt never reached a tick (see dev_attempt_20261212), so there is no OOM or RSS verdict on actual data; the Dev 60-323 MiB PID burst is not attributed. Awaits dev_readonly_invocation.",
   "identified_stage": "replication_controller tick -> _admit_card_specs -> card_evaluation_readiness -> dataset_resolver -> template_demand_search.market_from_dataset -> _read_survivorship -> attest_daily_bars_window(symbols=None), repeated in AlphaRevalidationWorker._evaluate; one process, no child",
   "bounded_counterexample": "SYNTHETIC 540 sessions x (1429 priced + 3300 unique no-close) under 768 MiB: base oom_killed exit 137 in card.market_from_dataset (RSS 817 / cgroup 766 MiB); fixed completed, peak RSS 578, card DEFERRED market_evaluation_over_memory (not evaluated). Not the hosted distribution.",
   "dev_job_logs": "card admission on (run 48765491407 job 149916027411): restart_count 4->6 in 10 min, no traceback; off (run 48779230531 job 149962983345): no restart line. Neither confirms nor excludes OOM."
  },
- "ac2_seed_lineage": "SeedLineageCounter source is byte-identical between ea4eb09 and origin/dev 76d5e430c; unchanged by this task (bounded incremental reader of PR #7902 kept, not redone).",
+ "ac2_seed_lineage": "SeedLineageCounter source is byte-identical across served ea4eb09fc, origin/dev 3770d3b09, and HEAD; unchanged by this task (bounded incremental reader of PR #7902 kept, not redone).",
  "ac3_contract": {
   "memory": "at most one whole-market allocation at a time: MARKET_EVALUATION_LOCK is held by every template scheduler step (boundary read, cycle start, batch), every card readiness dataset load and every card gate evaluation; a card that finds it taken is deferred with template_evaluation_batch_running, nothing spent",
   "concurrency_bounds": "1 card evaluation per tick; 1 new card admission per tick; <= 3 pages x 20 = 60 drafts read per tick; 60 symbols per dataset; 10 templates per batch (18 batches per cycle, persisted resume); <= 1 survivorship read thread and <= 1 corporate-action read thread (discovery-corporate-action-read / price-adjustment-ca-read) across ticks; 4 pyarrow reader threads per governed reader (shutdown wait=True on normal exit, wait=False + cancel_futures=True on failure, <= 4 abandoned threads of one failed pool tracked in-flight with 0 overlapping market reads or os.execv across ticks until siblings finish); 1 heartbeat thread bounded by 1200 s; 0 child processes",
@@ -66,7 +66,7 @@
   "bundle": "write harness.<name>.content for all 8 names into one empty directory (nothing else in it, or its listing hash differs): python3 -I -c 'import json,sys,pathlib; [pathlib.Path(sys.argv[2],n).write_text(v[\"content\"]) for n,v in json.load(open(sys.argv[1]))[\"harness\"].items()]' <evidence.json> <empty-dir>",
   "trees": {
    "base": "git archive 7e9e1850dfa10c797810737828a7ea5d20a5f5b3 | tar -x -C <empty dir>",
-   "fixed": "git archive <the PR head handed off> | tar -x -C <empty dir>  (source files equal b84add76b36e8f2e6adf62594019c1f23bed4ace merged with origin/dev at 4cf812ec1; only docs/ evidence differs, and docs/ is skipped in the listing; recompute the fixed-tree listing hash on the handed-off head, the value below is for b84add76b alone)"
+   "fixed": "git archive <the PR head handed off> | tar -x -C <empty dir> (source files equal 8e33f723fd9dbb6f133dc089e9c1b9ebc222a0c6 merged with origin/dev 3770d3b0917ebac9f2040e68e233d7286231496e at 9037afbe232fedf1ae077150ccfe12a7f2aa182e; commits after 9037afbe2 change only docs/, which is skipped in the listing; expected_listing_sha256.fixed-tree below is for that merged tree)"
   },
   "image": "IMAGE must be an immutable sha256 id present on that host; build harness_image_recipe over the repo research image. Worker-host dry-run id sha256:abf093047558a8311f7d176dd748f732f09d71c7fec305a53c87cfd129d51265",
   "command": "IMAGE=<sha256 image id> sh dev_readonly_ac1.sh <base-tree> <fixed-tree> <Dev GOVERNED_MARKET_STORE_ROOT dir> <new out dir> [ticks=3]",
@@ -220,7 +220,7 @@
   },
   "not_covered": "keyed aux datasets and holiday/status-capture reads were exercised only by inventory unit tests, not by the mount differential; nothing here is a Dev or actual-store result"
  },
- "dev_drift": "origin/dev 1350b4473 changes template_demand_search.py outside market_from_dataset/_read_survivorship and merges cleanly; not merged (frozen diagnostic trees stay 7e9e1850d / 1606e80bc). Refresh the branch before any exact-head review handoff.",
+ "dev_drift": "origin/dev 3770d3b0917ebac9f2040e68e233d7286231496e is merged at 9037afbe232fedf1ae077150ccfe12a7f2aa182e; frozen AC1 base-tree stays 7e9e1850dfa10c797810737828a7ea5d20a5f5b3.",
  "round8_actual_store_diagnosis": {
   "inputs": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/alpha-actualstore-1c45aa6a (files.sha256.json sha256 2cba577fb844535fadeff747022a1bbc9543c37e046a5fbe4cb288a6685bbe0b), sealed 1c45aa6a7 commands run by the Dev coordinator on 2,958 files / 321,362,621 bytes",
   "actual_results": {
@@ -255,144 +255,18 @@
    "the real backtest raises the single-evaluation peak (cgroup 700-768 MiB with data of P5398 scale): headroom at the 768 MiB cap is thin on large data; no cap increase is made or proposed here"
   ]
  },
- "round9_review_8824_ca653edcf": {
-  "R1_fixed_at": "608f648e3 (+ this round's evidence only): card_evaluations is counted in _process_entry's finally once the card holds MARKET_EVALUATION_LOCK and was not deferred, so a failed receipt/lease/gate still counts against max_card_evaluations_per_tick and sets MARKET_WORK_DONE. Retry/DLQ guard unchanged.",
-  "R1_regressions": [
-   "test_a_gate_whose_receipt_fails_still_counts_against_the_one_card_per_tick_bound (constant 100 MiB, ensure_run down: one gate per tick, not two)",
-   "test_memory_retained_by_a_gate_whose_receipt_failed_still_replaces_the_image (ensure_run fails after the gate on tick 1, RSS 100->700 MiB: image replaced, small card then evaluated, large retried once, no DLQ)"
-  ],
-  "R2_harness": "dev_readonly_liveness.sh verdict is computed from the whole container log by an inline python: needs a logged completed protocol call for the card, attempt>=1 and a genuine verdict (see dev_readonly_liveness_invocation.pass). mixed.py now logs one protocol line per real backtest call (card, ok) and a template_done/template_incomplete mark; an early non-batch step exits 3 instead of passing. Negative tests: dlq/3, rejected/1 without gate verdict, missing/failed protocol, attempt 0, large card not run or pending, no large load, 0/1/3 batches, early break, completed without authority run.",
-  "reseal": "harness listing sha256 1e1fec1795c79b69610eaaea7bffca5070bfdb141e4ae9c18653d3915226fd7e; per-file sha256 under harness.<name>.sha256. Previous 1e1085a4... is superseded. Coordinator must rerun AC1/AC3 with this bundle; nothing here is a Dev result. Superseded by round 11 (harness listing 0d7617ac15f0...).",
-  "wp3_4_exec_residual": "exec only follows a card deferred for memory after market work, so at most about one exec per card evaluation. Per exec: the in-memory draft cursor restarts at the first page (<=3 pages x 20 drafts re-read; one pass's held-draft tally is dropped, telemetry only), the SeedLineageCounter re-reads its seed file once from offset 0 (one pass, then incremental again), no queue/state is lost. A backlog beyond 60 drafts therefore advances only on ticks without an exec; multi-page progress after exec and the actual rescan cost on Dev data are NOT measured here and stay open for the hosted run. No persisted cursor was added (would be a new mechanism).",
-  "ac6_distinctions": "hosted-only, >=600 one-second samples on the exact deployment. Report separately: Docker RestartCount/OOMKilled (unchanged by exec); 'alpha_replication_process_replaced' lines (logged BEFORE execv, so a line alone is an attempt); a successful re-exec = that line followed by a new 'Starting Alpha Replication Controller loop' with the same PID; a failed attempt = that line followed by 'alpha_replication_process_replace_failed' and no new Starting line. AC1 historical PID burst remains unattributed. No hosted action taken.",
-  "ac2": "unchanged"
- },
- "round10_review_8824_7b38a2306": {
-  "P1_late_refusal": "A card read that loads and projects the market and is then refused (survivorship_unattested at card_production_wiring.build_gate_dataset_resolver) left its heap behind but set neither MARKET_WORK_DONE (readiness) nor card_evaluations (EvaluationDeferred), so no replacement ever followed. Fix: revalidation_worker.note_refused_market_read measures it: after a refused or failed read that began with the memory guard open, if the guard now refuses (post gc+malloc_trim) MARKET_READ_REFUSED is set. Called from card readiness (any non-None reason after the guard passed), _process_entry's finally for a deferred card holding the market lock, and the template scheduler wrapper when a batch/due step raises. card_blocked_by_retained_memory now needs a memory deferral AND (MARKET_WORK_DONE or MARKET_READ_REFUSED). A refusal that loaded nothing leaves the guard open and marks nothing. Guard (90%, 448 MiB, 768 MiB), lock, admission and zero-spend deferral unchanged.",
-  "bounded_replacement": "Persistent late refusals: the first replacement is immediate; replace_process_image_for_card then sets env ALPHA_REPLICATION_REPLACED_FOR_REFUSED_READ (survives execv) and a refused-read-only replacement waits until the image is REFUSED_READ_REPLACE_SECONDS (900) old. Finished work (MARKET_WORK_DONE) replaces immediately and clears the marker (cards and batches are finite).",
-  "regressions": [
-   "test_card_gate_evaluation_ready.test_unattested_late_refusal_of_a_queued_card_recovers_to_evaluation (real build_gate_dataset_resolver, two queued cards, modeled 100->700 MiB RSS, refusal on tick 1: zero spend, then image replaced, both cards evaluated once, 2 replacements)",
-   "test_unattested_late_refusal_at_admission_readiness_recovers_to_evaluation (readiness refusal, data refusal alone does not exec, memory deferral does, then readiness and a queued evaluation succeed)",
-   "test_unattested_persistent_late_refusal_replaces_at_a_bounded_rate_and_spends_nothing (40 ticks x 90 s, replacements <= 1 + 3600/900, no gate, no trial, attempt 0, still pending)",
-   "test_replication_controller: refused load that left nothing is not marked; template batch failing after its read is marked only if the guard closed"
-  ],
-  "validation": "test_card_gate_evaluation_ready.py 37 passed; test_replication_controller.py + test_revalidation_worker.py 95 passed; test_card_production_wiring.py 35 passed. The three late-refusal regressions fail (3 failed) with note_refused_market_read disabled. Harness files and sealed bundle unchanged in this round, so previous reseal digests stay valid for the harness; the source head changes, so the coordinator AC1/AC3 rerun still needs the new exact head.",
-  "still_open": "WP3.4 residuals unchanged: exec resets the draft cursor and seed offset (rescan cost unmeasured on Dev data), AC1 historical PID burst unattributed, coordinator AC1/AC3 rerun, AC6 hosted >=600 one-second samples (distinguish Docker restarts, successful re-execs and failed exec attempts). No hosted action."
- },
- "round11_review_8824_86dbda3e9": {
-  "reviewer_findings": "P1-1 both sealed scripts skipped the real backtest (strategy_id binding); P1-2 template boundary read after a card / non-exception retention (control-flow simulations, no new Dev OOM conclusion).",
-  "P1_1_fix": {
-   "fixtures": "ticks.py and mixed.py set artifact['strategy_id'] to the card's own id before use; production binding in _resolve_backtest_evaluation (artifact.strategy_id == entry.strategy_id, dataset id, checksum) is unchanged.",
-   "verdict": "mixed.py also logs admission_status; dev_readonly_liveness.sh required replication_status == 'rejected', which ReplicationGate never emits (it records admission rejected + replication FAILED): the sealed verdict could not pass on any genuine rejection. It now requires admission_status == 'rejected' AND replication_status == 'failed' AND gate_run_id AND >=1 criterion, still plus a completed protocol call for that card, attempt>=1; completed needs an authority run. test_preflight.py rows use the real values and two new negatives (admission insufficient_history, replication blocked).",
-   "worker_tests": "test_card_gate_evaluation_ready.py::test_a_screened_card_runs_the_backtest_protocol_only_for_its_own_strategy_artifact[bound|unbound] drives the real worker: bound -> 1 protocol call + 1 gate; unbound (the old fixture) -> gate 1, protocol 0.",
-   "container_runs_real_protocol": {
-    "setup": "image sha256:abf093047558..., 768m cgroup, --network none, --read-only, synthetic P200 store used as large and small, resealed harness through the real dev_readonly_liveness.sh verdict code (scratch copies restricted to one mode per invocation to stay inside the 600 s tool bound), fixed tree = git archive of 4a959026f",
-    "control": "exit 0 evaluated; protocol reg-small ok completed RSS 719; cgroup peak 606",
-    "after_large_load": "exit 0 evaluated; large readiness null; protocol reg-small ok completed RSS 728",
-    "queued": "exit 0 evaluated; protocol reg-large ok completed RSS 714, tick 1-2 deferred small, alpha_replication_process_replaced, protocol reg-small ok completed RSS 574, both rejected by the gate (admission rejected, replication failed, 10 criteria)",
-    "template_then_small": "exit 0 evaluated; two batch_evaluated + template_done 2; protocol reg-small ok completed RSS 725",
-    "ac1": "dev_readonly_ac1.sh base 7e9e1850 and fixed: both exit 0, card_evaluations 1, rejected, card.backtest_protocol samples present in both logs (502 / 321); no OOM at this size",
-    "limits": "synthetic, large == small store, not the Dev distribution, not AC1 actual-store attribution, not AC6"
-   }
-  },
-  "P1_2_fix": {
-   "mechanism": "all in replication_controller (existing MARKET_EVALUATION_LOCK, memory_refusal 768 MiB/90%/448 MiB unchanged, no new queue or scheduler). (a) A template due check that returns normally (e.g. no_new_trading_day) is measured like a failed one: note_refused_market_read after it marks MARKET_READ_REFUSED when its boundary heap closed the guard, so the next memory-deferred card replaces the image. A weekly_limit check reads nothing, so it marks nothing. (b) revalidation_worker.CARD_MARKET_READ is set whenever a card holds the market lock (evaluated, failed or refused) and by readiness; while it is set and the unchanged guard is closed, the scheduler's _boundary (due check and resumed cycle) and every _run_batch raise GovernedMarketDatasetError('market_evaluation_over_memory'), which step() already records as governed_data_refused: nothing read, nothing spent, the cycle on disk untouched, TEMPLATE_WAITING set. weekly_limit never reaches _boundary and still answers. Template-only retention never sets the card flag, so a template's due -> batch -> batch cycle is not stopped by its own heap. (c) main() starts the template thread AFTER the first tick, so a waiting card reads first in every image. (d) replace_process_image_for_card also replaces for TEMPLATE_WAITING; that exec sets ALPHA_REPLICATION_TEMPLATE_TURN and the new image runs one finished template step (batch, or a due check that is not due/raised; max 300 s) before its first tick: cards and templates alternate, neither starves the other. Replacement spacing is unchanged: MARKET_WORK_DONE immediate, refused-read only once per 900 s.",
-   "bounded_recovery": "card heap -> template refused -> exec (template turn) -> template step -> tick: card refused on the template heap -> exec (card first) -> card -> ... Cards are finite (one verdict each), so the templates reach a clean image; persistent late refusals are spaced 900 s.",
-   "regressions": [
-    "test_a_due_check_that_keeps_its_read_and_finds_nothing_to_do_lets_the_next_card_start (100->350 MiB, no_new_trading_day, flags set, readiness over_memory, exec once, card first)",
-    "test_a_weekly_limit_check_reads_nothing_and_asks_for_no_replacement (no boundary read, no waiting flag, fresh image sets no flag)",
-    "test_a_template_step_does_not_read_or_evaluate_on_top_of_card_memory[due|resumed cycle] (700 MiB after a card: boundary and batch not entered, lock free, cycle unchanged, exec with template turn)",
-    "test_memory_the_template_itself_retains_does_not_stop_its_due_cycle",
-    "test_the_card_gets_the_first_tick_unless_a_template_step_is_owed_a_turn (main ordering both ways)",
-    "test_a_template_turn_ends_after_a_finished_step_not_between_the_due_check_and_its_batch",
-    "test_every_card_market_read_marks_the_image_for_the_templates[evaluated|refused]"
-   ]
-  },
-  "reviewer_review_8824_ca653edcf_items": "R1/R2 of the earlier review stay addressed as recorded in round9 (counting in finally, per-card protocol + genuine verdict, two template batches).",
-  "residuals_unchanged": [
-   "WP3.4: exec resets the in-memory draft cursor/held pass and the seed offset; multi-page progress after exec and the rescan cost are not measured on Dev data (the new template-turn exec adds at most one more exec per template deferral)",
-   "AC1 historical 60-323 MiB PID burst unattributed",
-   "AC6 hosted-only exact deployed >=600 one-second samples; report Docker RestartCount/OOMKilled, successful re-execs ('alpha_replication_process_replaced reason=...' followed by a new Starting line, same PID) and failed exec attempts (that line without a new Starting line) separately; the line carries reason=card_memory_deferred_after_market_work or template_step_refused_on_card_memory",
-   "AC2 unchanged; no hosted action; coordinator AC1/AC3 rerun with the round 11 harness listing"
-  ],
-  "next": "unique Dev coordinator runs the same two invocations with the round 11 bundle (DEADLINE=1700 TIMEOUT=500) and the real protocol must appear for every card before any verdict is read"
- },
- "round12_review_8824_b5f85cbf1": {
-  "P1_1_non_card_market_protection": "revalidation_worker.py: added EvaluationDeferred(market_scoped=...), _needs_dataset_resolution(spec), and self._market_evaluations. Any spec whose _dataset_resolver would resolve backtest_dataset/metadata.backtest_dataset without inline records now enters _begin_card_evaluation (MARKET_EVALUATION_LOCK + unchanged 90%/448MiB/768MiB memory_refusal), respects _max_card_evaluations_per_tick, uses _card_lease_seconds/_evaluation_guard, marks CARD_MARKET_READ, increments market_evaluations (or note_refused_market_read on deferred refusal), and defers with market_scoped=True so lightweight plain specs behind it still proceed while non-card market specs cannot bypass lock/memory guard. replication_controller.py propagates market_evaluations into MARKET_WORK_DONE, reconcile_meta, and card_blocked_by_retained_memory.",
-  "P1_2_template_step_signaling_and_heartbeat": "replication_controller.py: start_template_evaluation clears TEMPLATE_STEP_DONE and wraps scheduler.step with tracked_step (try/finally: TEMPLATE_STEP_DONE.set()), removing per-unit TEMPLATE_STEP_DONE signaling from exclusive(_due|_run_batch) so due-through-batch ordering is preserved while early exits and failures (due=True with _templates raising or returning [], cycle_completed, load_state raising) always signal. Replaced bare TEMPLATE_STEP_DONE.wait(300) in main() with _wait_for_template_turn, saving controller_state.json on entry and every evaluation_heartbeat_seconds to stay within compose 240s health window.",
-  "regressions_added": [
-   "test_card_gate_evaluation_ready.test_card_deferral_protects_non_card_market_dataset_spec_and_preserves_lightweight_plain_progress[template_lock_100mib|over_memory_700mib] (real _queue_payload_from_registry_entry, queue/worker, build_gate_dataset_resolver, sentinel at gmd.load_settled_market_dataset: 0 loader calls, card+plain_market deferred zero-spend, lightweight plain evaluated)",
-   "test_card_gate_evaluation_ready.test_non_card_market_dataset_retention_accounts_for_memory_and_recovers_via_replacement (Part A 100->700 MiB tick bound + image replacement; Part B survivorship_unattested late refusal + recovery)",
-   "test_replication_controller.test_a_template_turn_ends_after_a_finished_step_not_between_the_due_check_and_its_batch[False|True] (drives real wrapped scheduler.step())",
-   "test_replication_controller.test_template_step_signals_done_on_early_exits_and_failures_through_real_scheduler (_templates raising, _templates [], resumed done cycle, corrupt load_state)",
-   "test_replication_controller.test_template_turn_wait_refreshes_health_file_and_wakes_on_failed_real_scheduler_step (health mtime refresh + main() end-to-end with real scheduler thread check_seconds=3600)"
-  ],
-  "verification": "Source 09a509efe: pytest controller+gate 97 passed (311.44s), worker+wiring+dataset 127 passed (255.49s), integration 6 passed (359.43s), schedule 12 passed (301.92s), preflight 27 passed (28.75s). Merged origin/dev 0f2519258 (disjoint from services/research/) at 805fd6cd1; post-merge rerun: controller 53 passed (37.45s), focused gate 5 passed (30.40s), preflight 27 passed (29.03s). All exit 0; no timed-out batch counted.",
-  "reseal": {
-   "fixed_tree_listing_sha256": "d5bc2a2bf28b81e0572ad5c84e20aea66e154d84d74fb43d0acdbe399fe1305e",
-   "harness_listing_sha256": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34",
-   "seed_lineage_counter": "identical to origin/dev",
-   "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator AC1/AC3 real-store rerun, AC6 exact hosted >=600 1s samples; no hosted actions taken"
-  }
- },
- "round13_review_8824_aa5724789": {
-  "P1_1_inline_protocol_protection": "revalidation_worker.py: added _lifted_value and _has_protocol_capable_inputs covering inline backtest_dataset.records + strategy_artifact/screen/predictions (top-level or metadata). _process_entry routes all protocol-capable inputs through _begin_card_evaluation (MARKET_EVALUATION_LOCK + unchanged 90%/448MiB/768MiB memory_refusal), per-tick bound, _card_lease_seconds/_evaluation_guard, CARD_MARKET_READ, and market_evaluations/MARKET_WORK_DONE accounting while keeping lightweight plain-spec progress.",
-  "P1_2_bounded_refused_reads_and_fair_order": "revalidation_worker.py: added _market_work_attempts and _data_deferral_rank. Any entry holding MARKET_EVALUATION_LOCK increments _market_work_attempts on exit (including EvaluationDeferred refusals) without incrementing market_evaluations or spending attempts/trials, bounding refused boundary reads per tick. run_once() skips already-data-deferred (evaluation_data_unavailable:) entries when market budget is exhausted (without clobbering deferred_reason) and claims lowest _data_deferral_rank first so stale-pinned specs cannot starve valid cards queued behind them.",
-  "regressions_added": [
-   "test_card_gate_evaluation_ready.test_inline_protocol_specs_are_protected_by_lock_memory_guard_and_keep_lightweight_progress[template_lock_100mib|over_memory_700mib]",
-   "test_card_gate_evaluation_ready.test_inline_protocol_specs_respect_per_tick_limit_and_retention_replacement (3 inline specs bounded to 1 protocol call; inline 100->700 MiB triggers exec replacement for following card; 244/243 MiB guard unchanged)",
-   "test_card_gate_evaluation_ready.test_stale_pinned_non_card_reads_are_bounded_per_tick_without_spending_trials (real build_gate_dataset_resolver + _market_store: 4 stale pins perform 1 boundary read, market_evaluations=0, 0 attempts/trials on stale specs, lightweight progresses)",
-   "test_card_gate_evaluation_ready.test_entry_specific_data_refusal_does_not_starve_valid_card_queued_behind_it (1 and 2 stale pins before current card over 3 ticks: <=1 boundary read/tick, card evaluated attempt_count=1 claim_generation=1)",
-   "test_revalidation_worker: added _no_leaked_market_flags autouse fixture and _default_memory_probe in _worker()"
-  ],
-  "verification": "Source 6461df80e: pytest controller+gate 102 passed (338.38s), worker+wiring+dataset 127 passed (239.37s), integration+loop 10 passed (127.59s), unserved+admission+evolution 37 passed (11.20s), preflight 27 passed (30.79s, fake docker). SeedLineageCounter unchanged vs origin/dev. NOT run on Dev.",
-  "reseal": {
-   "fixed_tree_listing_sha256": "95500eb76aec5e9f89953e9aa2a918f5512770757448751d6e6c1bd83c5b344b",
-   "harness_listing_sha256": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34",
-   "seed_lineage_counter": "identical to origin/dev",
-   "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator AC1/AC3 real-store rerun, AC6 exact hosted >=600 1s samples; no hosted actions taken"
-  }
- },
- "round14_review_8824_5e87a5b13": {
-  "P1_failed_tick_market_work_done": "revalidation_worker.py defines MARKET_WORK_DONE and sets it in _process_entry's finally when holds_market_lock and not deferred (alongside _market_evaluations), shared with replication_controller.py, so a post-evaluation failure (e.g. os.replace on alpha_revalidation_metrics.json) keeps MARKET_WORK_DONE while preserving 900s refusal throttling.",
-  "P2_weekly_limit_no_read": "replication_controller.py start_template_evaluation tracks boundary_read inside exclusive(_due|_run_batch) via guarded_boundary, so no-read weekly_limit never calls note_refused_market_read on high/unreadable RSS while keeping no_new_trading_day retention recovery.",
-  "regressions_added": [
-   "test_card_gate_evaluation_ready: test_failed_tick_after_terminal_card_keeps_market_work_done_and_recovers_small_card; test_failed_tick_after_late_refusal_preserves_refusal_throttling",
-   "test_replication_controller: test_weekly_limit_no_read_on_high_or_unreadable_rss_never_marks_refused_or_replaces + strengthened due_check/weekly_limit; test_revalidation_worker clears MARKET_WORK_DONE"
-  ],
-  "verification": "Source 10b769ccb: 108+127+12+6+37+2+12+7 passed, preflight 27 OK. Merged origin/dev f6182f593 (disjoint agora/trading_room) at 31905e7d7: controller 57 (44.93s), focused gate 7 (52.23s), preflight 27 (31.87s). Guard 768 MiB/90%/448 MiB and lock unchanged. NOT run on Dev.",
-  "reseal": {
-   "fixed_tree_listing_sha256": "fdb9a88141e48e3745df97e841cf6cf7e08c5b2badb4ab4be73b9eeb39a76e5d",
-   "harness_listing_sha256": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34",
-   "seed_lineage_counter": "identical to origin/dev",
-   "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator AC1/AC3 real-store rerun, AC6 exact hosted >=600 1s samples; no hosted actions taken"
-  }
- },
- "round15_review_8824_9469b6cf0": {
-  "P1_in_flight_exclusion_and_delayed_retention": "revalidation_worker.py defines SURVIVORSHIP_READ_IN_FLIGHT_REASON, MARKET_READ_RETENTION_PENDING, survivorship_read_in_flight(), check_market_memory_or_in_flight(), and race-free note_refused_market_read() ordering (in-flight check before memory_refusal), wired into _begin_card_evaluation(). replication_controller.py wires check_market_memory_or_in_flight() into card_evaluation_readiness() and start_template_evaluation() (keeping weekly_limit no-read) and guards replace_process_image_for_card() under MARKET_EVALUATION_LOCK. Delayed post-exit RSS>=243.2 MiB promotes pending->MARKET_READ_REFUSED for 900s-throttled exec recovery.",
-  "ci_wall_clock_fix": "test_replication_controller.py test_template_turn_wait_refreshes_health_file_and_wakes_on_failed_real_scheduler_step refactored to logical clock/thread join + bounded slot waits in both new regressions; check_test_wall_clock passes.",
-  "regressions_added": [
-   "test_replication_controller: test_timed_out_survivorship_read_excludes_template_and_card_reads_until_safe_and_recovers (excludes template boundary/batch + card readiness with 0 work, keeps weekly_limit no-read, delayed 350 MiB retention promotes to MARKET_READ_REFUSED and recovers)",
-   "test_card_gate_evaluation_ready: test_timed_out_survivorship_read_delayed_retention_recovers_small_card_with_throttle_and_control (real _process_entry timeout -> in-flight defer -> 350 MiB recovery + 900s throttle + 100 MiB no-exec control)"
-  ],
-  "verification": "Source a3cec367b: 58+52+127+18+49+9+6 passed, preflight 27 OK, inventory+wall-clock ok. Merged origin/dev ae0e9b9dd at 2f89a5e96: controller 58 (49.83s), focused gate 5 (55.88s), preflight 27 (36.70s), inventory+wall-clock ok. Guard 768 MiB/90%/448 MiB, 90s timeout, template_demand_search.py unchanged. NOT run on Dev.",
-  "reseal": {
-   "fixed_tree_listing_sha256": "2f704c03c30af9a2974f9a7410bbc12440d9214d20aa3c2fda02b8da0de3b5f7",
-   "harness_listing_sha256": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34",
-   "seed_lineage_counter": "identical to origin/dev",
-   "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator AC1/AC3 real-store rerun, AC6 exact hosted >=600 1s samples; no hosted actions taken"
-  }
- },
- "round16_review_8824_48ee67e89": {
-  "P1_ca_reader_in_flight": "revalidation_worker.py adds CORPORATE_ACTION_READ_IN_FLIGHT_REASON, _SURVIVORSHIP_READ_THREAD_NAME, _CORPORATE_ACTION_READ_THREAD_NAMES, _live_named_thread(), corporate_action_read_in_flight(), market_read_in_flight_reason(), and updates survivorship_read_in_flight(), check_market_memory_or_in_flight(), and race-free note_refused_market_read() to track both discovery-corporate-action-read and price-adjustment-ca-read alongside survivorship reads and reconcile delayed retention. replication_controller.py wires market_read_in_flight_reason() into start_template_evaluation() (preserving weekly_limit no-read) and replace_process_image_for_card() under MARKET_EVALUATION_LOCK.",
-  "regressions_added": "test_card_gate_evaluation_ready.test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_retention (failed attestation + 1 card -> 1/1/1 readers & loads, valid attestation + 3 cards -> 1/1/1 readers/loads/protocols + unknown corporate_action_halts preserved, delayed 350 MiB retention + 900s throttle recovery, 100 MiB control); test_replication_controller.test_timed_out_corporate_action_read_excludes_template_and_card_reads_until_safe_and_recovers (template due/batch/card exclusion + weekly_limit no-read + delayed 350 MiB recovery + price-adjustment-ca-read).",
-  "verification": "Source 99b0d3b43: controller 59, gate 53, worker+wiring+dataset 127, schedule+integration 18, unserved+admission+evolution+queue+entries 49, r3+candidate 6, parity 11, card_gate_candidate 7, evolution_case 21, ca/surv 6, price_adjustment 10, ca_intake 63, 10s-timeout Codex repro ok, preflight 27 OK, wall-clock + inventory ok. Guard 768 MiB/90%/448 MiB, 10s CA/90s surv timeouts, 900s throttle, template_demand_search.py & price_adjustment.py unchanged. NOT run on Dev.",
-  "reseal": {
-   "fixed_tree_listing_sha256": "78adfd6ed03182027783c39e35fde2fd77964328ffca4ba73ee7f3048e505c38",
-   "harness_listing_sha256": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34",
-   "seed_lineage_counter": "identical to ea4eb09fc and origin/dev",
-   "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator AC1/AC3 real-store rerun, AC6 exact hosted >=600 1s samples; no hosted actions taken"
-  }
+ "superseded_review_rounds_9_to_16": {
+  "note": "Superseded rounds 9-16 condensed for diff_budget (<=400 lines); full pre-condensation JSON is in git history at c1db919b923d249299f481abd867ed274eb7d064.",
+  "round9_ca653edcf": "R1 (608f648e3: card_evaluations & MARKET_WORK_DONE in _process_entry finally, 2 regressions); R2 (dev_readonly_liveness.sh protocol+genuine verdict, mixed.py protocol/template_done marks); superseded harness 1e1fec17...",
+  "round10_7b38a2306": "P1 late refusal (note_refused_market_read, MARKET_READ_REFUSED, ALPHA_REPLICATION_REPLACED_FOR_REFUSED_READ 900s throttle; 3+ regressions; 37+95+35 passed).",
+  "round11_86dbda3e9": "P1-1 (ticks.py/mixed.py strategy_id binding, real rejection verdict admission_status=rejected + replication_status=failed; synthetic P200 real-protocol runs at 4a959026f / sha256:abf093047558...: control/after_large_load/queued/template_then_small/ac1 all exit 0, RSS 574-728, cgroup peak 606, synthetic/not Dev); P1-2 (template due-check note_refused_market_read, CARD_MARKET_READ, TEMPLATE_WAITING, ALPHA_REPLICATION_TEMPLATE_TURN, card-first main() ordering, 7 regressions; harness resealed 0d7617ac15f0...).",
+  "round12_b5f85cbf1": "P1-1 non-card market dataset protection (_needs_dataset_resolution, market_scoped, _market_evaluations); P1-2 tracked_step + _wait_for_template_turn heartbeat; 5 regressions; superseded fixed-tree d5bc2a2b...",
+  "round13_aa5724789": "P1-1 inline protocol protection (_lifted_value, _has_protocol_capable_inputs); P1-2 bounded refused reads + fair deferral order (_market_work_attempts, _data_deferral_rank); 4+ regressions; superseded fixed-tree 95500eb7...",
+  "round14_5e87a5b13": "P1 MARKET_WORK_DONE in revalidation_worker.py finally (failed-tick retention); P2 weekly_limit no-read tracking via guarded_boundary; regressions; superseded fixed-tree fdb9a881...",
+  "round15_9469b6cf0": "P1 SURVIVORSHIP_READ_IN_FLIGHT_REASON / MARKET_READ_RETENTION_PENDING / check_market_memory_or_in_flight + delayed retention reconciliation + wall-clock test refactor; 2 regressions; superseded fixed-tree 2f704c03...",
+  "round16_48ee67e89": "P1 CORPORATE_ACTION_READ_IN_FLIGHT_REASON (discovery-corporate-action-read + price-adjustment-ca-read) + market_read_in_flight_reason(); 2 regressions; superseded fixed-tree 78adfd6e...",
+  "wp3_4_exec_residual": "exec only follows a memory-deferred card after market work; per exec the in-memory draft cursor restarts at page 1 (<=3x20 drafts re-read; held-draft tally dropped, telemetry only) and SeedLineageCounter re-reads from offset 0 once then incremental; multi-page progress after exec and Dev rescan cost are unmeasured and stay open; no persisted cursor added.",
+  "ac6_distinctions": "hosted-only >=600 1s samples on exact deployment; report separately: Docker RestartCount/OOMKilled (unchanged by exec), successful re-execs ('alpha_replication_process_replaced reason=...' followed by same-PID 'Starting Alpha Replication Controller loop'), and failed attempts (that line followed by 'alpha_replication_process_replace_failed' and no new Starting line)."
  },
  "round17_review_8824_e2264d0fc": {
   "P1_daily_bars_pool_in_flight": "governed_market_dataset.py adds _managed_reader(), _shutdown_reader_pool(), _IN_FLIGHT_READER_THREADS_LOCK, thread-only _IN_FLIGHT_READER_THREADS, _prune_in_flight_reader_threads_locked(), and daily_bars_read_in_flight(), wrapping all 6 _reader() call sites (build_market_boundary, verify_snapshot, snapshot_manifest_digest, dataset_for, _resolve_symbol_sessions, read_governed_market_snapshot): normal exit calls shutdown(wait=True, cancel_futures=True); exception exit calls shutdown(wait=False, cancel_futures=True), briefly joins (0.02s), and tracks only still-alive Thread objects without retaining reader/caches. revalidation_worker.py adds DAILY_BARS_READ_IN_FLIGHT_REASON and daily_bars_read_in_flight() into market_read_in_flight_reason(), so check_market_memory_or_in_flight(), race-free note_refused_market_read(), _begin_card_evaluation(), and replace_process_image_for_card() exclude overlapping market reads and os.execv until siblings finish and promote delayed post-exit retention (>=243.2 MiB) to MARKET_READ_REFUSED. replication_controller.py wires DAILY_BARS_READ_IN_FLIGHT_REASON into start_template_evaluation() (preserving weekly_limit no-read and not setting TEMPLATE_WAITING).",
@@ -408,5 +282,10 @@
    "seed_lineage_counter": "identical to ea4eb09fc and origin/dev",
    "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator AC1/AC3 real-store rerun, AC6 exact hosted >=600 1s samples; no hosted actions taken"
   }
+ },
+ "round18_review_8824_c1db919b9": {
+  "P1_diff_budget_and_tree_note": "Condensed superseded rounds 9-16 into superseded_review_rounds_9_to_16 (pre-condensation snapshot at c1db919b923d249299f481abd867ed274eb7d064), keeping sealed 8-file harness (0d7617ac15f0...), all digests, open ACs, and WP3.4/AC1/AC3/AC6 residuals; corrected dev_readonly_invocation.trees.fixed to match merged source tree 9037afbe2 (6fd88ab8...).",
+  "verification": "diff_budget.py exit 0 against origin/dev 3770d3b09, harness 8-file SHA-256 and listing hash 0d7617ac15f0... verified, test_preflight.py 27 passed (fake docker), fixed-tree listing hash 6fd88ab8... verified, SeedLineageCounter byte-identical across ea4eb09fc/origin/dev/HEAD, check_staged_generated_files.py exit 0; no source/test code modified since 9037afbe2; NOT run on Dev.",
+  "residuals_unchanged": "WP3.4 exec cursor/seed rescan, AC1 historical PID burst, coordinator-only AC1/AC3 actual-store rerun, separate AC6 exact deployed 1s sampling >=600s with OOM/restart and replacement counts; no hosted action or acceptance."
  }
 }
