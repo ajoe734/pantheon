@@ -4014,6 +4014,141 @@ class LogicalActivityReaderTests(unittest.TestCase):
         self.assertEqual(counts.get("outbox-rotated"), 1)
         self.assertEqual(counts.get("outbox-pending"), 1)
 
+    def test_lineage_and_recent_activity_reject_symlinked_archive_parent_and_leaf(self):
+        self._rotate_into_archives([{"event_id": f"sym-{i}"} for i in range(4)])
+        archives = sorted(self.archive_dir.glob("*.gz"))
+        self.assertGreaterEqual(len(archives), 2)
+
+        leaf = archives[-1]
+        moved_leaf = self.root / "external-leaf.gz"
+        leaf.rename(moved_leaf)
+        os.symlink(moved_leaf, leaf)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                common._load_activity_rotation_lineage_unlocked(self.log_path, validate_archives=True)
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                self._recent_digests({"sym-0"}, not_before=0)
+        finally:
+            leaf.unlink()
+            moved_leaf.rename(leaf)
+
+        real_dir = self.root / "real-archives"
+        self.archive_dir.rename(real_dir)
+        os.symlink(real_dir, self.archive_dir)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                common._load_activity_rotation_lineage_unlocked(self.log_path, validate_archives=True)
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                self._recent_digests({"sym-0"}, not_before=0)
+        finally:
+            self.archive_dir.unlink()
+            real_dir.rename(self.archive_dir)
+
+    def test_lineage_fails_closed_on_missing_registered_archive(self):
+        self._rotate_into_archives([{"event_id": f"miss-{i}"} for i in range(4)])
+        archives = sorted(self.archive_dir.glob("*.gz"))
+        self.assertGreaterEqual(len(archives), 2)
+        archives[-1].unlink()
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            common._load_activity_rotation_lineage_unlocked(self.log_path, validate_archives=True)
+
+    def test_recent_activity_scans_unregistered_legacy_archives_and_multi_archive_digests(self):
+        self._rotate_into_archives([{"event_id": f"multi-{i}"} for i in range(6)])
+        legacy_archive = self.archive_dir / f"{self.log_path.name}-20261201T000000Z.gz"
+        self._write_gz(
+            legacy_archive,
+            [{"event_id": "legacy-unregistered", "ts": "2026-12-13T00:00:00Z"}],
+        )
+        digests = self._recent_digests(
+            {"multi-0", "multi-3", "multi-5", "legacy-unregistered"},
+            not_before=0,
+        )
+        self.assertEqual(
+            set(digests),
+            {"multi-0", "multi-3", "multi-5", "legacy-unregistered"},
+        )
+        for digest in digests.values():
+            self.assertEqual(len(digest), 64)
+            self.assertTrue(all(ch in "0123456789abcdef" for ch in digest))
+
+    def test_validated_activity_rotation_resolution_row_validates_cleanly(self):
+        payload = common._canonical_json_line({"event_id": "res-1", "ts": "2026-12-01T00:00:00Z", "type": "t"})
+        gz_bytes = gzip.compress(payload, 1, mtime=0)
+        payload_sha = common._sha256_bytes(payload)
+        gz_sha = common._sha256_bytes(gz_bytes)
+        archive_rel = f"{common.ACTIVITY_LOG_ARCHIVE_SUBDIR}/{self.log_path.name}-{payload_sha}.gz"
+        archive_path = self.root / archive_rel
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        archive_path.write_bytes(gz_bytes)
+        sup_rel = f"{common.ACTIVITY_LOG_ARCHIVE_SUBDIR}/{self.log_path.name}-2026-12-01T0000Z.gz"
+        sup_path = self.root / sup_rel
+        sup_path.write_bytes(gz_bytes)
+
+        empty_sha = common._sha256_bytes(b"")
+        seed = {
+            "schema_version": 1,
+            "log_name": self.log_path.name,
+            "source_sha256": payload_sha,
+            "archive_sha256": payload_sha,
+            "tail_sha256": empty_sha,
+            "archive_relative_path": archive_rel,
+        }
+        intent_payload = dict(seed, transaction_id="activity-rotation-" + common._canonical_json_sha256(seed))
+        prev_sha = hashlib.sha256().hexdigest()
+        row = {
+            "record_type": common.ACTIVITY_ROTATION_RESOLUTION_RECORD_TYPE,
+            "schema_version": common.ACTIVITY_LOG_ROTATION_SCHEMA_VERSION,
+            "resolution_type": common.ACTIVITY_ROTATION_RESOLUTION_TYPE_SUPERSEDED,
+            "log_name": self.log_path.name,
+            "sequence": 1,
+            "resolution_id": "",
+            "previous_resolutions_sha256": prev_sha,
+            "resolved_transaction_id": intent_payload["transaction_id"],
+            "intent_schema_version": 1,
+            "intent_sha256": common._canonical_json_sha256(intent_payload),
+            "intent_payload": intent_payload,
+            "archive_relative_path": archive_rel,
+            "archive_gzip_sha256": gz_sha,
+            "archive_payload_sha256": payload_sha,
+            "archive_byte_count": len(payload),
+            "archive_line_count": 1,
+            "stage_tail_sha256": empty_sha,
+            "stage_tail_byte_count": 0,
+            "stage_tail_line_count": 0,
+            "source_sha256": payload_sha,
+            "source_byte_count": len(payload),
+            "source_line_count": 1,
+            "superseding_relative_path": sup_rel,
+            "superseding_gzip_sha256": gz_sha,
+            "superseding_payload_sha256": payload_sha,
+            "superseding_byte_count": len(payload),
+            "superseding_line_count": 1,
+            "post_intent_suffix_sha256": empty_sha,
+            "post_intent_suffix_byte_count": 0,
+            "post_intent_suffix_line_count": 0,
+            "active_sha256": empty_sha,
+            "active_byte_count": 0,
+            "active_line_count": 0,
+            "retained_overlap_sha256": empty_sha,
+            "retained_overlap_byte_count": 0,
+            "retained_overlap_line_count": 0,
+            "post_rotation_suffix_sha256": empty_sha,
+            "post_rotation_suffix_byte_count": 0,
+            "post_rotation_suffix_line_count": 0,
+            "inventory_sha256": empty_sha,
+            "writer_guard_attestation": "test-guard",
+            "preserved_relative_dir": "preserved",
+        }
+        row["resolution_id"] = common.activity_rotation_resolution_id(row)
+        validated = common._validated_activity_rotation_resolution_row(
+            self.log_path,
+            row,
+            expected_sequence=1,
+            previous_resolutions_sha256=prev_sha,
+            validate_archives=True,
+        )
+        self.assertEqual(validated.resolve(), archive_path.resolve())
+
     def test_sqlite_snapshot_is_unlinked_during_all_lifecycle_events(self):
         # Prepare a valid file
         f1 = self.archive_dir / "ai-activity-log.jsonl-2026-07-16T0358Z.gz"

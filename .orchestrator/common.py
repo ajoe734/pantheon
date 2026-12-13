@@ -3396,8 +3396,6 @@ def _validated_activity_rotation_resolution_row(
     archive_path = _normalize_activity_lineage_archive_path(
         log_path,
         row.get("archive_relative_path"),
-        verified_parents=verified_parents,
-        log_parent_abs=log_parent_abs,
     )
     _assert_content_addressed_archive_identity(
         archive_path,

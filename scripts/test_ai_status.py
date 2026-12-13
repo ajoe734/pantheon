@@ -15547,13 +15547,18 @@ class ArchiveWorkflowTests(unittest.TestCase):
         }
         logs = [{"event_id": "pending-event"}]
 
+        def _replay_activity(state: dict) -> bool:
+            state.pop(ai_status.STATUS_ACTIVITY_OUTBOX_KEY, None)
+            ai_status.STATUS_FILE.write_text(json.dumps(state), encoding="utf-8")
+            return True
+
         with (
             mock.patch.object(ai_status, "validate_status_root_binding"),
             mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
             mock.patch.object(ai_status, "canonical_task_state_lock", return_value=NullLock()) as lock_mock,
             mock.patch.object(ai_status, "load_state", return_value=pending_state),
             mock.patch.object(ai_status, "recover_status_archive_outbox", return_value=False) as archive_recovery,
-            mock.patch.object(ai_status, "recover_status_activity_outbox", return_value=True) as activity_recovery,
+            mock.patch.object(ai_status, "recover_status_activity_outbox", side_effect=_replay_activity) as activity_recovery,
             mock.patch.object(ai_status, "load_logs", return_value=logs),
             mock.patch.object(ai_status, "write_current_work") as current_work,
             mock.patch.object(ai_status, "write_dashboard_bundle") as dashboard,
@@ -15612,6 +15617,63 @@ class ArchiveWorkflowTests(unittest.TestCase):
         )
         refresh_views.assert_not_called()
         lease_validation.assert_not_called()
+
+    def test_recover_main_refreshes_derived_views_after_releasing_locks(self) -> None:
+        held_locks: set[str] = set()
+        observed_locks_on_refresh: list[set[str]] = []
+
+        class TrackingLock:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def __enter__(self):
+                held_locks.add(self.name)
+                return None
+
+            def __exit__(self, exc_type, exc, tb):
+                held_locks.discard(self.name)
+                return False
+
+        pending_state = deepcopy(self.state)
+        pending_state[ai_status.STATUS_ACTIVITY_OUTBOX_KEY] = {
+            "schema_version": 1,
+            "transaction_id": "pending-locks",
+            "events": [{"event_id": "pending-event"}],
+        }
+
+        def _replay_activity(state: dict) -> bool:
+            self.assertEqual(held_locks, {"runtime", "canonical"})
+            state.pop(ai_status.STATUS_ACTIVITY_OUTBOX_KEY, None)
+            ai_status.STATUS_FILE.write_text(json.dumps(state), encoding="utf-8")
+            return True
+
+        def _capture_refresh(_state: dict) -> None:
+            observed_locks_on_refresh.append(set(held_locks))
+
+        with (
+            mock.patch.object(ai_status, "validate_status_root_binding"),
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+            mock.patch.object(ai_status, "runtime_state_lock", side_effect=lambda *_a, **_kw: TrackingLock("runtime")),
+            mock.patch.object(ai_status, "canonical_task_state_lock", side_effect=lambda *_a, **_kw: TrackingLock("canonical")),
+            mock.patch.object(ai_status, "load_state", return_value=pending_state),
+            mock.patch.object(ai_status, "recover_status_archive_outbox", return_value=False),
+            mock.patch.object(ai_status, "recover_status_activity_outbox", side_effect=_replay_activity),
+            mock.patch.object(ai_status, "refresh_derived_status_views", side_effect=_capture_refresh),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            rc = ai_status.main(["ai_status.py", "recover"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed_locks_on_refresh, [set()])
+
+        stale_state = deepcopy(self.state)
+        stale_state["note"] = "stale-projection"
+        newer_state = deepcopy(self.state)
+        newer_state["note"] = "newer-projection"
+        ai_status.STATUS_FILE.write_text(json.dumps(newer_state), encoding="utf-8")
+        with mock.patch.object(ai_status, "refresh_derived_status_views") as refresh_views:
+            self.assertFalse(ai_status.refresh_derived_status_views_if_current(stale_state))
+        refresh_views.assert_not_called()
 
     def test_status_write_pending_indicators_feature_flag_and_per_task_counting(self) -> None:
         state = deepcopy(self.state)

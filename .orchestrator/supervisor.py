@@ -15,7 +15,6 @@ import random
 import re
 import signal
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -149,7 +148,6 @@ from rewrite.worker_workspace import (
     _staged_index_split_paths_matching_head,
     _task_id_slug,
     _worker_worktree_base_root,
-    _worktree_archive_root,
     _worktree_last_activity_epoch,
     _worktree_record_branch,
     active_worker_workspace_roots,
@@ -165,7 +163,6 @@ from rewrite.worker_workspace import (
     worker_request_repository_id,
     worker_task_branch,
     worker_task_worktree_path,
-    worker_temp_root,
     worker_worktree_base_relation,
     worker_worktree_settings,
     worker_worktree_source_root,
@@ -205,7 +202,6 @@ from watch_events import (
 # Supervisor Authority V2 modules.
 from rewrite import concurrency as rewrite_concurrency
 from rewrite import dispatch_admission as rewrite_dispatch_admission
-from rewrite import host_storage
 from rewrite import integration_receipt
 from rewrite import provider_health as rewrite_provider_health
 from rewrite import task_machine as rewrite_task_machine
@@ -416,16 +412,6 @@ def _record_cycle_batch_count(name: str, count: int) -> None:
     batches[name] = int(batches.get(name, 0)) + max(0, int(count))
 
 
-def _record_cycle_deferred_phase(name: str, reason: str) -> None:
-    metrics = _CYCLE_METRICS.get()
-    if not isinstance(metrics, dict):
-        return
-    deferred = metrics.setdefault("deferred_phases", {})
-    if len(deferred) >= CYCLE_PHASE_METRICS_MAX and name not in deferred:
-        return
-    deferred[str(name)[:80]] = str(reason)[:120]
-
-
 def _record_cycle_runtime_lock_hold(elapsed_seconds: float) -> None:
     """Retain the longest *transaction* hold, never slow reserved phase work."""
 
@@ -501,12 +487,6 @@ def _bounded_cycle_metrics_snapshot(*, finished_monotonic: float) -> dict[str, A
             max(0.0, float(metrics["runtime_lock_hold_seconds"])),
             3,
         )
-    deferred = metrics.get("deferred_phases")
-    if isinstance(deferred, dict) and deferred:
-        snapshot["deferred_phases"] = {
-            str(name)[:80]: str(reason)[:120]
-            for name, reason in list(deferred.items())[:CYCLE_PHASE_METRICS_MAX]
-        }
     return snapshot
 
 
@@ -4129,7 +4109,7 @@ def process_queue(
     if command_runtime_dispatch_block_reason(state):
         return False
     changed = False
-    task_map: dict[str, dict[str, Any]] | None = None
+    task_map = task_index_from_status(config, load_status(config))
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     queued_events = sorted(queue_events(state), key=queue_event_sort_key)
     for event in queued_events:
@@ -4243,8 +4223,6 @@ def process_queue(
             )
             changed = True
             continue
-        if task_map is None:
-            task_map = task_index_from_status(config, load_status(config))
         skip_message = stale_dispatch_skip_message(config, event, task_map)
         if skip_message:
             record["status"] = "completed"
@@ -8405,29 +8383,6 @@ def _run_reserved_runtime_phase(
         )
         if phase_error is None and cas_matches:
             rejection_reason = "canonical_transition_revalidation_failed"
-            res_workers = reserved.get("workers") or {}
-            scr_workers = scratch.get("workers") or {}
-            res_queue = (reserved.get("queue") or {}).get("events") or {}
-            scr_queue = (scratch.get("queue") or {}).get("events") or {}
-            needs_canonical_revalidation = bool(deferred_terminations)
-            if not needs_canonical_revalidation:
-                for r_id, r_worker in res_workers.items():
-                    if not isinstance(r_worker, Mapping) or not str(r_worker.get("task_id") or ""):
-                        continue
-                    s_worker = scr_workers.get(r_id)
-                    r_status = str(r_worker.get("status") or "")
-                    s_status = str((s_worker or {}).get("status") or "")
-                    q_ev_id = r_worker.get("queue_event_id")
-                    q_res_status = str((res_queue.get(q_ev_id) or {}).get("status") or "")
-                    q_scr_status = str((scr_queue.get(q_ev_id) or {}).get("status") or "")
-                    if (
-                        (r_status != "superseded" and s_status == "superseded")
-                        or (s_status == "superseded" and bool(q_ev_id) and q_res_status != "completed" and q_scr_status == "completed")
-                        or (r_status != "completed" and (s_status == "completed" or (s_worker is None and q_scr_status == "completed")))
-                        or (bool(q_ev_id) and q_res_status != "completed" and q_scr_status == "completed")
-                    ):
-                        needs_canonical_revalidation = True
-                        break
             status_file = (
                 config.get("paths", {}).get("status_file")
                 if isinstance(config.get("paths"), Mapping)
@@ -8435,20 +8390,17 @@ def _run_reserved_runtime_phase(
             )
             task_lock = (
                 canonical_task_state_lock_file(status_file, shared=True)
-                if status_file and needs_canonical_revalidation
+                if status_file
                 else nullcontext()
             )
             with task_lock:
-                if needs_canonical_revalidation:
-                    has_log_path = (
-                        bool((config.get("paths") or {}).get("activity_log"))
-                        if isinstance(config.get("paths"), Mapping)
-                        else False
-                    )
-                    disk_events = recent_governance_activity_events(dict(config))
-                    fresh_events = disk_events if has_log_path else (disk_events or [])
-                else:
-                    fresh_events = []
+                has_log_path = (
+                    bool((config.get("paths") or {}).get("activity_log"))
+                    if isinstance(config.get("paths"), Mapping)
+                    else False
+                )
+                disk_events = recent_governance_activity_events(dict(config))
+                fresh_events = disk_events if has_log_path else (disk_events or [])
 
                 if deferred_terminations:
                     now_dt = datetime.now(timezone.utc)
@@ -8510,7 +8462,12 @@ def _run_reserved_runtime_phase(
                                 cas_matches = False
                                 break
 
-                if cas_matches and needs_canonical_revalidation:
+                if cas_matches:
+                    res_workers = reserved.get("workers") or {}
+                    scr_workers = scratch.get("workers") or {}
+                    res_queue = (reserved.get("queue") or {}).get("events") or {}
+                    scr_queue = (scratch.get("queue") or {}).get("events") or {}
+
                     for r_id, r_worker in res_workers.items():
                         if not isinstance(r_worker, Mapping):
                             continue
@@ -8688,7 +8645,11 @@ def _run_reserved_runtime_phase(
 
     record_reserved_phase_outcome(phase_name, committed=True)
     batch_dispatches = _DELIVERY_BATCH_DISPATCH_SYNCS.get()
-    if batch_dispatches is not None and deferred_dispatches:
+    if (
+        batch_dispatches is not None
+        and phase_name == "process_queue"
+        and deferred_dispatches
+    ):
         batch_dispatches.extend(deferred_dispatches)
         phase_dispatch_syncs: list[tuple[dict[str, Any], str | None, str | None]] = []
     else:
@@ -11347,6 +11308,80 @@ def persist_task_reassignment(
     return sync_status_pipeline(config)
 
 
+def _mark_worker_recovery_materialized_locked(
+    config: dict[str, Any],
+    *,
+    receipt_id: str,
+    task_id: str,
+    expected_generation: int,
+    queue_event_id: str,
+    worker_run_id: str,
+) -> bool:
+    """Backfill replacement lineage after the runtime launch receipt is durable."""
+
+    status = load_status(config)
+    task = next(
+        (item for item in (status.get("tasks") or []) if item.get("id") == task_id),
+        None,
+    )
+    if (
+        task is None
+        or task.get("review_decision_intent") not in (None, {}, [])
+        or task_generation(task) != expected_generation
+    ):
+        return False
+    receipt = _canonical_worker_recovery_receipt(status, task)
+    if receipt is None or str(receipt.get("receipt_id") or "") != receipt_id:
+        return False
+    replacement = receipt.get("replacement")
+    if not isinstance(replacement, Mapping):
+        return False
+    if int(replacement.get("task_generation") or 0) != expected_generation:
+        return False
+    prior_queue = str(replacement.get("queue_event_id") or "")
+    prior_worker = str(replacement.get("worker_run_id") or "")
+    if prior_queue and prior_queue != queue_event_id:
+        return False
+    if prior_worker and prior_worker != worker_run_id:
+        return False
+    if (
+        str(receipt.get("status") or "") == "materialized"
+        and prior_queue == queue_event_id
+        and prior_worker == worker_run_id
+    ):
+        return True
+    timestamp = utc_now()
+    receipt["status"] = "materialized"
+    receipt["materialized_at"] = timestamp
+    receipt["replacement"] = {
+        **dict(replacement),
+        "queue_event_id": queue_event_id,
+        "worker_run_id": worker_run_id,
+    }
+    receipts = status.get(WORKER_RECOVERY_RECEIPTS_KEY)
+    if not isinstance(receipts, dict):
+        return False
+    receipts[receipt_id] = deepcopy(receipt)
+    task[WORKER_RECOVERY_TASK_KEY] = _worker_recovery_pointer(receipt)
+    event = _worker_recovery_activity_event(
+        receipt,
+        event_type="worker_lost_lease_recovery_materialized",
+        timestamp=timestamp,
+        message=(
+            f"Lost-lease recovery {receipt_id} materialized replacement worker "
+            f"{worker_run_id} from queue intent {queue_event_id}."
+        ),
+    )
+    composed = _compose_status_activity_outbox(
+        status.get("status_activity_outbox"), event
+    )
+    if composed is None:
+        return False
+    status["status_activity_outbox"] = composed
+    write_status(config, status, source="supervisor-worker-recovery-materialized")
+    return True
+
+
 class _WorkerRecoveryMaterialization(NamedTuple):
     receipt_id: str
     task_id: str
@@ -11426,9 +11461,13 @@ def _commit_worker_recovery_materializations(
                     f"{item.worker_run_id} from queue intent {item.queue_event_id}."
                 ),
             )
-            existing = by_id.setdefault(event["event_id"], event)
-            if existing != event:
-                return False
+            existing = by_id.get(event["event_id"])
+            if existing is not None:
+                if existing != event:
+                    continue
+                replay = True
+            else:
+                by_id[event["event_id"]] = event
             receipts[item.receipt_id] = updated_receipt
             task[WORKER_RECOVERY_TASK_KEY] = _worker_recovery_pointer(updated_receipt)
             applied = True
@@ -11439,80 +11478,6 @@ def _commit_worker_recovery_materializations(
         return False
     if sync_projection:
         sync_status_pipeline(config)
-    return True
-
-
-def _mark_worker_recovery_materialized_locked(
-    config: dict[str, Any],
-    *,
-    receipt_id: str,
-    task_id: str,
-    expected_generation: int,
-    queue_event_id: str,
-    worker_run_id: str,
-) -> bool:
-    """Backfill replacement lineage after the runtime launch receipt is durable."""
-
-    status = load_status(config)
-    task = next(
-        (item for item in (status.get("tasks") or []) if item.get("id") == task_id),
-        None,
-    )
-    if (
-        task is None
-        or task.get("review_decision_intent") not in (None, {}, [])
-        or task_generation(task) != expected_generation
-    ):
-        return False
-    receipt = _canonical_worker_recovery_receipt(status, task)
-    if receipt is None or str(receipt.get("receipt_id") or "") != receipt_id:
-        return False
-    replacement = receipt.get("replacement")
-    if not isinstance(replacement, Mapping):
-        return False
-    if int(replacement.get("task_generation") or 0) != expected_generation:
-        return False
-    prior_queue = str(replacement.get("queue_event_id") or "")
-    prior_worker = str(replacement.get("worker_run_id") or "")
-    if prior_queue and prior_queue != queue_event_id:
-        return False
-    if prior_worker and prior_worker != worker_run_id:
-        return False
-    if (
-        str(receipt.get("status") or "") == "materialized"
-        and prior_queue == queue_event_id
-        and prior_worker == worker_run_id
-    ):
-        return True
-    timestamp = utc_now()
-    receipt["status"] = "materialized"
-    receipt["materialized_at"] = timestamp
-    receipt["replacement"] = {
-        **dict(replacement),
-        "queue_event_id": queue_event_id,
-        "worker_run_id": worker_run_id,
-    }
-    receipts = status.get(WORKER_RECOVERY_RECEIPTS_KEY)
-    if not isinstance(receipts, dict):
-        return False
-    receipts[receipt_id] = deepcopy(receipt)
-    task[WORKER_RECOVERY_TASK_KEY] = _worker_recovery_pointer(receipt)
-    event = _worker_recovery_activity_event(
-        receipt,
-        event_type="worker_lost_lease_recovery_materialized",
-        timestamp=timestamp,
-        message=(
-            f"Lost-lease recovery {receipt_id} materialized replacement worker "
-            f"{worker_run_id} from queue intent {queue_event_id}."
-        ),
-    )
-    composed = _compose_status_activity_outbox(
-        status.get("status_activity_outbox"), event
-    )
-    if composed is None:
-        return False
-    status["status_activity_outbox"] = composed
-    write_status(config, status, source="supervisor-worker-recovery-materialized")
     return True
 
 
@@ -12315,8 +12280,6 @@ def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]
 def reconcile_unavailable_assignments(
     config: dict[str, Any],
     state: dict[str, Any],
-    *,
-    status: dict[str, Any] | None = None,
 ) -> bool:
     """Bounded recovery for assignments on durably unavailable lanes, plus
     optional load-balance recovery for saturated or transiently-blocked
@@ -12343,8 +12306,7 @@ def reconcile_unavailable_assignments(
         return False
     load_balance = load_balance_settings(config)
 
-    if status is None:
-        status = load_status(config)
+    status = load_status(config)
     tasks = [task for task in status.get("tasks", []) if isinstance(task, dict)]
     active_statuses = normalized_status_set(
         ready_dispatch_settings(config).get("active_worker_statuses"), []
@@ -12674,12 +12636,7 @@ def reconcile_unavailable_assignments(
     return changed
 
 
-def reconcile_failure_loops(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    *,
-    status: dict[str, Any] | None = None,
-) -> bool:
+def reconcile_failure_loops(config: dict[str, Any], state: dict[str, Any]) -> bool:
     """Bounded auto-governance for a task that keeps failing under its owner.
 
     Off by default (``worker_reassignment.failure_loop.enabled``).  Two-tier
@@ -12706,8 +12663,7 @@ def reconcile_failure_loops(
     if not reassignment_settings.get("enabled", True):
         return False
 
-    if status is None:
-        status = load_status(config)
+    status = load_status(config)
     tasks = [task for task in status.get("tasks", []) if isinstance(task, dict)]
     task_map = {str(task.get("id") or ""): task for task in tasks}
     active_statuses = normalized_status_set(
@@ -13937,21 +13893,13 @@ def poll_workers(
         "expired_lease_workers_superseded": 0,
     }
     workers = state.setdefault("workers", {})
-    has_non_settled_worker = any(
-        isinstance(worker, Mapping)
-        and str(worker.get("status") or "") not in SETTLED_WORKER_STATUSES
-        for worker in workers.values()
-    )
-    if has_non_settled_worker and not activity_events:
+    if workers and not activity_events:
         activity_events = recent_governance_activity_events(config)
-    if has_non_settled_worker and not governance_activity_events:
+    if workers and not governance_activity_events:
         governance_activity_events = activity_events or recent_governance_activity_events(config)
-    canonical_mutated = False
     for run_id, worker in list(workers.items()):
         if promotion_state.valid_promotion_drain(state, worker) and not pid_is_alive(worker.get("pid")):
-            if recover_lost_worker_lease(config, state, worker, reason_kind="promotion_drained", reason="Planned runtime promotion drain.", status=status_snapshot):
-                changed = True
-                canonical_mutated = True
+            changed = recover_lost_worker_lease(config, state, worker, reason_kind="promotion_drained", reason="Planned runtime promotion drain.", status=status_snapshot) or changed
             continue
         orphan = poll_worker_orphan_stage(
             config,
@@ -14050,7 +13998,6 @@ def poll_workers(
             )
             changed = recovered or changed
             if recovered:
-                canonical_mutated = True
                 count_lost_worker_recovery_outcome(
                     poll_counts,
                     state,
@@ -14117,17 +14064,9 @@ def poll_workers(
             governance_activity_events=governance_activity_events,
         )
         changed = bool(completion["changed"]) or changed
-    recovery_changed = reconcile_pending_worker_recoveries(
-        config, state, status=None if canonical_mutated else status_snapshot
-    )
-    changed = recovery_changed or changed
+    changed = reconcile_pending_worker_recoveries(config, state) or changed
     changed = (
-        reconcile_review_decision_intent_lease_recovery(
-            config,
-            state,
-            status=None if (canonical_mutated or recovery_changed) else status_snapshot,
-        )
-        or changed
+        reconcile_review_decision_intent_lease_recovery(config, state) or changed
     )
     record_worker_runtime_measurement(
         config,
@@ -15371,8 +15310,6 @@ def persist_review_decision_intent_recovery_receipt(
 def reconcile_review_decision_intent_lease_recovery(
     config: dict[str, Any],
     state: dict[str, Any],
-    *,
-    status: dict[str, Any] | None = None,
 ) -> bool:
     """Mint replay receipts for review decision intents with a lost lease.
 
@@ -15385,8 +15322,7 @@ def reconcile_review_decision_intent_lease_recovery(
     redispatch through.
     """
 
-    if status is None:
-        status = load_status(config)
+    status = load_status(config)
     changed = False
     for task in status.get("tasks", []) or []:
         if not isinstance(task, dict):
@@ -15451,13 +15387,10 @@ def reconcile_review_decision_intent_lease_recovery(
 def reconcile_pending_worker_recoveries(
     config: dict[str, Any],
     state: dict[str, Any],
-    *,
-    status: dict[str, Any] | None = None,
 ) -> bool:
     """Adopt and retry canonical recovery receipts on every boot/poll cycle."""
 
-    if status is None:
-        status = load_status(config)
+    status = load_status(config)
     changed = False
     if status.get("status_activity_outbox") not in (None, {}, []):
         # Recovery receipts in held/reassigned/materialized states do not enter
@@ -15917,18 +15850,12 @@ def record_retry_exhausted_worker_terminal_outcome(
     )
 
 
-def reconcile_runtime_on_boot(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    *,
-    status: dict[str, Any] | None = None,
-) -> bool:
+def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> bool:
     if state.get("promotion") and state["promotion"].get("phase") not in {"ready", "rolled_back"}:
         return False
     # Account topology is V2 configuration, not runtime state to migrate.
     # Starting from a persisted V2 cache therefore needs no account rewrite.
     changed = False
-    canonical_mutated = False
     now = datetime.now(timezone.utc)
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     redispatch_statuses = redispatch_candidate_statuses(config)
@@ -15949,22 +15876,18 @@ def reconcile_runtime_on_boot(
         "started_queue_records_failed": 0,
         "stale_queue_records_completed": 0,
     }
-    if status is None:
-        try:
-            status_snapshot = load_status(config)
-        except KeyError:
-            status_snapshot = {}
-    else:
-        status_snapshot = status
-    task_map = task_index_from_status(config, status_snapshot)
-    governance_activity_events: list[dict[str, Any]] | None = None
+    try:
+        status_snapshot = load_status(config)
+        task_map = task_index_from_status(config, status_snapshot)
+    except KeyError:
+        status_snapshot = {}
+        task_map = {}
+    governance_activity_events = recent_governance_activity_events(config)
     workers = state.setdefault("workers", {})
 
     for run_id, worker in list(workers.items()):
         if promotion_state.valid_promotion_drain(state, worker) and not pid_is_alive(worker.get("pid")):
-            if recover_lost_worker_lease(config, state, worker, reason_kind="promotion_drained", reason="Planned runtime promotion drain.", status=status_snapshot):
-                changed = True
-                canonical_mutated = True
+            changed = recover_lost_worker_lease(config, state, worker, reason_kind="promotion_drained", reason="Planned runtime promotion drain.", status=status_snapshot) or changed
             continue
         if worker.get("status") not in active_statuses:
             continue
@@ -15991,8 +15914,6 @@ def reconcile_runtime_on_boot(
             continue
         if not missing_process and not expired_lease:
             continue
-        if governance_activity_events is None:
-            governance_activity_events = recent_governance_activity_events(config)
         if alive and not terminate_worker_pid(worker.get("pid")):
             # The post-lock confirmer owns the signal path. Do not classify the
             # still-live worker as terminal during this admission transaction.
@@ -16066,7 +15987,6 @@ def reconcile_runtime_on_boot(
             reason=reason,
             status=status_snapshot,
         ):
-            canonical_mutated = True
             count_lost_worker_recovery_outcome(
                 counts,
                 state,
@@ -16116,21 +16036,9 @@ def reconcile_runtime_on_boot(
             record["error"] = "Started queue record had no active worker and task is no longer redispatchable."
             counts["started_queue_records_failed"] += 1
         changed = True
-    recovery_changed = reconcile_pending_worker_recoveries(
-        config,
-        state,
-        status=None if canonical_mutated else (status_snapshot if status_snapshot else None),
-    )
-    changed = recovery_changed or changed
+    changed = reconcile_pending_worker_recoveries(config, state) or changed
     changed = (
-        reconcile_review_decision_intent_lease_recovery(
-            config,
-            state,
-            status=None
-            if (canonical_mutated or recovery_changed)
-            else (status_snapshot if status_snapshot else None),
-        )
-        or changed
+        reconcile_review_decision_intent_lease_recovery(config, state) or changed
     )
     corrective_counts = {
         key: value
@@ -16269,12 +16177,7 @@ def finalize_queue_event_record(config: dict[str, Any], state: dict[str, Any], w
         record["error"] = error
 
 
-def reconcile_queue_intents(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    *,
-    status: dict[str, Any] | None = None,
-) -> bool:
+def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bool:
     """Reconcile leases against intents held in the same runtime snapshot.
 
     A queued intent without a worker is normal: it is the durable work waiting
@@ -16283,9 +16186,7 @@ def reconcile_queue_intents(
     """
 
     events = queue_events(state)
-    task_map: dict[str, dict[str, Any]] | None = (
-        task_index_from_status(config, status) if status is not None else None
-    )
+    task_map = task_index_from_status(config, load_status(config))
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     redispatch_statuses = redispatch_candidate_statuses(config)
     queue_records = state.setdefault("queue", {}).setdefault("events", {})
@@ -16358,8 +16259,6 @@ def reconcile_queue_intents(
             changed = True
             continue
 
-        if task_map is None:
-            task_map = task_index_from_status(config, load_status(config))
         skip_message = stale_dispatch_skip_message(config, event, task_map)
 
         if skip_message and not has_active_worker:
@@ -18167,305 +18066,13 @@ def commit_delivery_health_observations(
     genuine concurrent-writer CAS race, which the next cycle redoes.
     """
 
-    if not observations:
-        return False
-    obs_list = list(observations)
-    if not obs_list:
-        return False
     return bool(
         _run_reserved_runtime_phase(
             config,
             DELIVERY_HEALTH_OBSERVATION_PHASE,
-            lambda state: apply_delivery_health_observations(config, state, obs_list),
+            lambda state: apply_delivery_health_observations(config, state, observations),
         )
     )
-
-
-DEFAULT_TASK_STATE_PROJECTION_INTERVAL_SECONDS = 180
-DEFAULT_POST_DISPATCH_MAINTENANCE_INTERVAL_SECONDS = 180
-DEFAULT_INACTIVE_WORKTREE_CLEANUP_INTERVAL_SECONDS = 180
-
-
-def _stat_file_fingerprint(path: Path) -> list[int] | None:
-    try:
-        st = path.lstat()
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    return [int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)]
-
-
-def _canonical_files_fingerprint(config: dict[str, Any]) -> dict[str, list[int] | None]:
-    result: dict[str, list[int] | None] = {
-        "status_file": None,
-        "event_log": None,
-        "event_head": None,
-    }
-    try:
-        status_path = config_path(config, "status_file")
-    except (KeyError, OSError, RuntimeError):
-        status_path = None
-    if status_path is not None:
-        result["status_file"] = _stat_file_fingerprint(status_path)
-    try:
-        runtime_env = task_state_store_runtime_env(config)
-        raw_event_log = str(runtime_env.get("PANTHEON_TASK_STATE_EVENT_LOG") or "").strip()
-    except Exception:
-        raw_event_log = ""
-    if raw_event_log:
-        event_log = Path(raw_event_log)
-        result["event_log"] = _stat_file_fingerprint(event_log)
-        head_path = event_log.with_name(
-            f"{event_log.name}{rewrite_task_state_store.HEAD_SUFFIX}"
-        )
-        result["event_head"] = _stat_file_fingerprint(head_path)
-    return result
-
-
-def _interval_elapsed_or_due(
-    last_at_raw: Any,
-    interval_seconds: int,
-    now: datetime,
-) -> bool:
-    if interval_seconds <= 0:
-        return True
-    last_dt = _parse_iso_utc(str(last_at_raw or ""))
-    if last_dt is None:
-        return True
-    elapsed = (now - last_dt).total_seconds()
-    return elapsed < 0 or elapsed >= interval_seconds
-
-
-def _has_actionable_queue_work(
-    config: dict[str, Any],
-    state: Mapping[str, Any],
-    *,
-    now: datetime | None = None,
-) -> bool:
-    reservations = (state.get("supervisor") or {}).get("runtime_phase_reservations") or {}
-    if isinstance(reservations, Mapping) and isinstance(reservations.get("process_queue"), dict):
-        return True
-    if not bool(ready_dispatch_settings(config).get("enabled", False)):
-        return False
-    if command_runtime_dispatch_block_reason(state):
-        return False
-    queue_records = (state.get("queue") or {}).get("events") or {}
-    if not isinstance(queue_records, Mapping):
-        queue_records = {}
-    current_now = now or datetime.now(timezone.utc)
-    for event in queue_events(dict(state)):
-        event_id = event.get("event_id")
-        if not event_id:
-            continue
-        record = queue_records.get(event_id, {})
-        if not isinstance(record, Mapping):
-            record = {}
-        status_val = record.get("status")
-        if status_val in {"completed", "failed"}:
-            continue
-        if (
-            status_val in {"started", "waiting_approval"}
-            and record.get("lease_owner")
-            and record.get("run_id")
-        ):
-            continue
-        if status_val == "retry_backoff":
-            next_retry_at = _parse_iso_utc(str(record.get("next_retry_at") or ""))
-            if next_retry_at is not None and next_retry_at > current_now:
-                continue
-        return True
-    return False
-
-
-def _task_state_projection_due(
-    config: dict[str, Any],
-    runtime_snapshot: Mapping[str, Any],
-    *,
-    cycle_had_activity: bool,
-    status_fingerprint: Mapping[str, Any],
-    now: datetime,
-) -> tuple[bool, str]:
-    supervisor_cfg = config.get("supervisor") if isinstance(config.get("supervisor"), Mapping) else {}
-    interval = int(
-        supervisor_cfg.get(
-            "task_state_projection_interval_seconds",
-            DEFAULT_TASK_STATE_PROJECTION_INTERVAL_SECONDS,
-        )
-        if supervisor_cfg.get("task_state_projection_interval_seconds") is not None
-        else DEFAULT_TASK_STATE_PROJECTION_INTERVAL_SECONDS
-    )
-    if interval <= 0:
-        return True, "interval_disabled"
-    if cycle_had_activity:
-        return True, "cycle_had_activity"
-    previous = (runtime_snapshot.get("supervisor") or {}).get("task_state_projection")
-    if not isinstance(previous, Mapping):
-        return True, "no_prior_projection"
-    if previous.get("ok") is not True or previous.get("caught_up") is not True:
-        return True, "prior_projection_not_ok"
-    if previous.get("verified_files_fingerprint") != dict(status_fingerprint):
-        return True, "canonical_files_changed"
-    if _interval_elapsed_or_due(previous.get("last_checked_at"), interval, now):
-        return True, "interval_elapsed"
-    return False, "unchanged_files_within_interval"
-
-
-def _post_dispatch_maintenance_due(
-    config: dict[str, Any],
-    runtime_snapshot: Mapping[str, Any],
-    *,
-    cycle_had_activity: bool,
-    bridge_snapshot: Mapping[str, Any] | None,
-    projection_snapshot: Mapping[str, Any] | None,
-    status_fingerprint: Mapping[str, Any],
-    now: datetime,
-) -> tuple[bool, str]:
-    supervisor_cfg = config.get("supervisor") if isinstance(config.get("supervisor"), Mapping) else {}
-    interval = int(
-        supervisor_cfg.get(
-            "post_dispatch_maintenance_interval_seconds",
-            DEFAULT_POST_DISPATCH_MAINTENANCE_INTERVAL_SECONDS,
-        )
-        if supervisor_cfg.get("post_dispatch_maintenance_interval_seconds") is not None
-        else DEFAULT_POST_DISPATCH_MAINTENANCE_INTERVAL_SECONDS
-    )
-    if interval <= 0:
-        return True, "interval_disabled"
-    if cycle_had_activity:
-        return True, "cycle_had_activity"
-    if bridge_snapshot is not None:
-        return True, "assistant_dev_bridge_snapshot"
-    if projection_snapshot is not None:
-        return True, "task_state_projection_snapshot"
-    sup_state = runtime_snapshot.get("supervisor")
-    sup_state = sup_state if isinstance(sup_state, Mapping) else {}
-    reservations = sup_state.get("runtime_phase_reservations")
-    if isinstance(reservations, Mapping) and isinstance(reservations.get("post_dispatch_maintenance"), dict):
-        return True, "pending_reservation"
-    if _interval_elapsed_or_due(sup_state.get("last_post_dispatch_maintenance_at"), interval, now):
-        return True, "interval_elapsed"
-    if sup_state.get("last_post_dispatch_maintenance_fingerprint") != dict(status_fingerprint):
-        return True, "canonical_files_changed"
-
-    active_statuses = {
-        str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])
-    }
-    for worker in (runtime_snapshot.get("workers") or {}).values():
-        if not isinstance(worker, Mapping):
-            continue
-        w_status = str(worker.get("status") or "")
-        if w_status in active_statuses or w_status not in SETTLED_WORKER_STATUSES:
-            return True, "active_or_unsettled_worker"
-    queue_records = (runtime_snapshot.get("queue") or {}).get("events") or {}
-    if isinstance(queue_records, Mapping):
-        for record in queue_records.values():
-            if isinstance(record, Mapping) and str(record.get("status") or "") not in {"completed", "failed"}:
-                return True, "non_terminal_queue_record"
-    receipts = runtime_snapshot.get(WORKER_RECOVERY_RECEIPTS_KEY)
-    if isinstance(receipts, Mapping):
-        for receipt in receipts.values():
-            if isinstance(receipt, Mapping) and str(receipt.get("status") or "") in {"pending", "reassigned"}:
-                return True, "active_recovery_receipt"
-    if runtime_snapshot.get("load_balance_watch") or runtime_snapshot.get("failure_loop_watch"):
-        return True, "active_reassignment_watch"
-
-    archive_cfg = auto_commit_archive_settings(config)
-    if archive_cfg["enabled"]:
-        bucket = runtime_snapshot.get("auto_commit_archive")
-        bucket = bucket if isinstance(bucket, Mapping) else {}
-        if str(bucket.get("pending_token") or "").strip():
-            if _interval_elapsed_or_due(bucket.get("pending_since"), archive_cfg["pending_stale_seconds"], now):
-                return True, "archive_pending_stale"
-        elif _interval_elapsed_or_due(bucket.get("last_run_at"), archive_cfg["tick_interval_seconds"], now):
-            return True, "archive_due"
-
-    authority = _delivery_health_refresh_authority(runtime_snapshot)
-    if authority.get("topology_fingerprint") != _delivery_health_topology_fingerprint(config):
-        return True, "delivery_health_topology_changed"
-    if authority.get("human_ops_refresh_requested_at"):
-        return True, "human_ops_refresh_requested"
-    health = runtime_snapshot.get("delivery_health")
-    if isinstance(health, Mapping):
-        endpoints = _configured_delivery_endpoints(config)
-        allowed_endpoints = {normalize_agent_id(ep.endpoint_id) for ep in endpoints}
-        allowed_accounts = {normalize_agent_id(ep.account_id) for ep in endpoints}
-        if any(str(k) not in allowed_endpoints for k in (health.get("endpoints") or {})):
-            return True, "delivery_health_orphan_endpoint"
-        if any(str(k) not in allowed_accounts for k in (health.get("accounts") or {})):
-            return True, "delivery_health_orphan_account"
-    return False, "idle_within_bounded_interval"
-
-
-def _host_storage_refresh_needed(
-    config: dict[str, Any],
-    state: Mapping[str, Any],
-) -> bool:
-    settings = host_storage.host_storage_settings(config)
-    record = state.get("host_storage") if isinstance(state.get("host_storage"), Mapping) else {}
-    was_low = bool(record.get("low"))
-    min_free_gb = float(settings["min_free_gb"])
-    if min_free_gb <= 0:
-        return bool(was_low or record.get("min_free_gb") not in (None, 0, 0.0))
-    try:
-        status_root = config_path(config, "status_file").parents[0]
-        paths = [
-            _worker_worktree_base_root(config, worker_worktree_settings(config)),
-            status_root,
-            _worktree_archive_root(config),
-            worker_temp_root(config),
-        ]
-    except Exception:
-        return True
-    measured = host_storage.free_bytes(paths)
-    if measured is None:
-        return False
-    free, _path = measured
-    low = host_storage.next_low_state(was_low=was_low, free=free, min_free_gb=min_free_gb)
-    if record and low == was_low and record.get("min_free_gb") == min_free_gb:
-        return False
-    return True
-
-
-def _worktree_prune_due(
-    config: dict[str, Any],
-    runtime_snapshot: Mapping[str, Any],
-    *,
-    worker_lifecycle_changed: bool,
-    now: datetime,
-) -> tuple[bool, str]:
-    reservations = (runtime_snapshot.get("supervisor") or {}).get("runtime_phase_reservations")
-    if isinstance(reservations, Mapping) and isinstance(reservations.get("prune_worktrees"), dict):
-        return True, "pending_reservation"
-    if _host_storage_refresh_needed(config, runtime_snapshot):
-        return True, "host_storage_refresh_needed"
-    if worker_lifecycle_changed:
-        return True, "worker_lifecycle_changed"
-    settings = worktree_cleanup_settings(config)
-    if not settings["enabled"]:
-        return False, "cleanup_disabled_storage_unchanged"
-    bucket = runtime_snapshot.get("worker_worktree_cleanup")
-    bucket = bucket if isinstance(bucket, Mapping) else {}
-    if _interval_elapsed_or_due(
-        bucket.get("last_orphan_prune_at"),
-        int(settings["orphan_prune_interval_seconds"]),
-        now,
-    ):
-        return True, "orphan_prune_due"
-    if settings["cleanup_inactive_leases"]:
-        raw_cleanup = config.get("worker_worktree_cleanup")
-        raw_cleanup = raw_cleanup if isinstance(raw_cleanup, Mapping) else {}
-        inactive_interval = int(
-            raw_cleanup.get(
-                "inactive_cleanup_interval_seconds",
-                DEFAULT_INACTIVE_WORKTREE_CLEANUP_INTERVAL_SECONDS,
-            )
-            if raw_cleanup.get("inactive_cleanup_interval_seconds") is not None
-            else DEFAULT_INACTIVE_WORKTREE_CLEANUP_INTERVAL_SECONDS
-        )
-        if _interval_elapsed_or_due(bucket.get("last_inactive_cleanup_at"), inactive_interval, now):
-            return True, "inactive_cleanup_due"
-    return False, "cleanup_not_due_storage_unchanged"
 
 
 def apply_post_dispatch_maintenance(
@@ -18479,17 +18086,7 @@ def apply_post_dispatch_maintenance(
 ) -> bool:
     """Apply slow observations after launch; their effects feed the next plan."""
 
-    shared_status: dict[str, Any] | None = None
-    if isinstance(config.get("paths"), Mapping) and config["paths"].get("status_file"):
-        try:
-            shared_status = load_status(config)
-        except (KeyError, OSError, RuntimeError):
-            shared_status = None
-
-    boot_changed = bool(reconcile_runtime_on_boot(config, state, status=shared_status))
-    if boot_changed:
-        shared_status = None
-    changed = boot_changed
+    changed = bool(reconcile_runtime_on_boot(config, state))
     changed = bool(
         apply_delivery_health_observations(
             config, state, delivery_health_observations
@@ -18503,36 +18100,21 @@ def apply_post_dispatch_maintenance(
         bool(record_delivery_health_refresh_authority_consumed(config, state))
         or changed
     )
-    reassigned_unavailable = bool(
-        reconcile_unavailable_assignments(config, state, status=shared_status)
-    )
-    if reassigned_unavailable:
-        shared_status = None
-    changed = reassigned_unavailable or changed
-    reassigned_loops = bool(
-        reconcile_failure_loops(config, state, status=shared_status)
-    )
-    if reassigned_loops:
-        shared_status = None
-    changed = reassigned_loops or changed
+    changed = bool(reconcile_unavailable_assignments(config, state)) or changed
+    changed = bool(reconcile_failure_loops(config, state)) or changed
     if isinstance(assistant_dev_bridge_snapshot, dict):
         bridge_state = assistant_dev_bridge_snapshot.get("state")
         if isinstance(bridge_state, dict):
             state["assistant_dev_bridge"] = deepcopy(bridge_state)
             changed = bool(assistant_dev_bridge_snapshot.get("changed")) or changed
     changed = bool(reconcile_queue_records(config, state)) or changed
-    changed = bool(reconcile_queue_intents(config, state, status=shared_status)) or changed
+    changed = bool(reconcile_queue_intents(config, state)) or changed
     changed = bool(maybe_auto_commit_archive(config, state)) or changed
     if isinstance(task_state_projection_snapshot, dict):
         report = task_state_projection_snapshot.get("report")
         if isinstance(report, dict):
             state.setdefault("supervisor", {})["task_state_projection"] = deepcopy(report)
             changed = bool(task_state_projection_snapshot.get("changed")) or changed
-    supervisor_bucket = state.setdefault("supervisor", {})
-    supervisor_bucket["last_post_dispatch_maintenance_at"] = utc_now()
-    fp = _canonical_files_fingerprint(config)
-    if any(fp.values()):
-        supervisor_bucket["last_post_dispatch_maintenance_fingerprint"] = fp
     return changed
 
 
@@ -18608,14 +18190,14 @@ def run_once(
         )
         # Stamp identity in one short transaction, then plan/queue outside the
         # exclusive lock against immutable local snapshots.
-        lock_init_changed = _run_with_deferred_dispatch_status_syncs(
+        changed = _run_with_deferred_dispatch_status_syncs(
             config,
             lambda: _run_once_locked(
                 config,
                 quiet=quiet,
             )
         )
-        changed = unblock_materialized or lock_init_changed
+        changed = unblock_materialized or changed
         pruned_approvals = _safe_phase(
             "prune_stale_approvals",
             prune_stale_approvals,
@@ -18674,39 +18256,20 @@ def run_once(
                 "reason": "command_runtime_health_unavailable",
                 "error": "Supervisor could not produce a command-runtime health result",
             }
-        has_legacy_health_reservation = isinstance(
-            ((initial_runtime_snapshot.get("supervisor") or {}).get("runtime_phase_reservations") or {}).get("command_runtime_health"),
-            dict,
+        runtime_health_changed = bool(
+            _safe_phase(
+                "record_command_runtime_health_reserved",
+                _run_reserved_runtime_phase,
+                config,
+                "command_runtime_health",
+                lambda state: record_command_runtime_health(
+                    state,
+                    command_runtime_health,
+                ),
+                quiet=quiet,
+                critical=True,
+            )
         )
-        if has_legacy_health_reservation:
-            runtime_health_changed = bool(
-                _safe_phase(
-                    "record_command_runtime_health_reserved",
-                    _run_reserved_runtime_phase,
-                    config,
-                    "command_runtime_health",
-                    lambda state: record_command_runtime_health(
-                        state,
-                        command_runtime_health,
-                    ),
-                    quiet=quiet,
-                    critical=True,
-                )
-            )
-        else:
-            runtime_health_changed = bool(
-                _safe_phase(
-                    "record_command_runtime_health_reserved",
-                    _run_dispatch_plan_transaction,
-                    config,
-                    lambda state: record_command_runtime_health(
-                        state,
-                        command_runtime_health,
-                    ),
-                    quiet=quiet,
-                    critical=True,
-                )
-            )
         changed = runtime_health_changed or changed
 
         dispatch_status_snapshot = _safe_phase(
@@ -18764,44 +18327,31 @@ def run_once(
                 "reviewer_authored_head", persist_reviewer_authored_head_hold,
                 config, task, message, quiet=quiet, critical=True,
             )) or changed
-        if dispatch_plan.get("events"):
-            dispatch_changed = bool(
-                _safe_phase(
-                    "dispatch_plan_transaction",
-                    _run_dispatch_plan_transaction,
-                    config,
-                    lambda state: (
-                        False
-                        if watchdog_safe_mode_active(state)
-                        else reserve_dispatch_plan(config, state, dispatch_plan)
-                    ),
-                    quiet=quiet,
-                    critical=True,
-                )
+        dispatch_changed = bool(
+            _safe_phase(
+                "dispatch_plan_transaction",
+                _run_dispatch_plan_transaction,
+                config,
+                lambda state: (
+                    False
+                    if watchdog_safe_mode_active(state)
+                    else reserve_dispatch_plan(config, state, dispatch_plan)
+                ),
+                quiet=quiet,
+                critical=True,
             )
-        else:
-            dispatch_changed = False
-            _record_cycle_phase_elapsed("dispatch_plan_transaction", 0.0)
-            _record_cycle_deferred_phase("dispatch_plan_transaction", "empty_plan")
+        )
         changed = dispatch_changed or changed
-        if dispatch_changed:
-            requeue_after_changed = bool(
-                _safe_phase(
-                    "reconcile_review_requeue_materializations_after_reserve",
-                    reconcile_review_requeue_materializations,
-                    config,
-                    quiet=quiet,
-                    critical=True,
-                )
-            )
-        else:
-            requeue_after_changed = False
-            _record_cycle_deferred_phase(
+        requeue_ack_changed = bool(
+            _safe_phase(
                 "reconcile_review_requeue_materializations_after_reserve",
-                "no_new_dispatch_reserved",
+                reconcile_review_requeue_materializations,
+                config,
+                quiet=quiet,
+                critical=True,
             )
-        requeue_ack_changed = requeue_ack_changed or requeue_after_changed
-        changed = requeue_after_changed or changed
+        )
+        changed = requeue_ack_changed or changed
         process_changed = False
         max_delivery_launches = max(
             0,
@@ -18814,60 +18364,47 @@ def run_once(
         worker_base_snapshots: dict[str, dict[str, str]] = {}
         delivery_batch_dispatches: list[tuple[dict[str, Any], str | None, str | None]] = []
         delivery_batch_recovery_pending: list[bool] = []
-        should_run_queue = dispatch_changed or _has_actionable_queue_work(
-            config, planning_runtime_snapshot
+        batch_dispatch_token = _DELIVERY_BATCH_DISPATCH_SYNCS.set(delivery_batch_dispatches)
+        batch_recovery_token = _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING.set(
+            delivery_batch_recovery_pending
         )
-        if not should_run_queue:
-            _record_cycle_phase_elapsed("process_queue_reserved", 0.0)
-            _record_cycle_deferred_phase("process_queue_reserved", "no_actionable_queue_work")
-        else:
-            batch_dispatch_token = _DELIVERY_BATCH_DISPATCH_SYNCS.set(delivery_batch_dispatches)
-            batch_recovery_token = _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING.set(
-                delivery_batch_recovery_pending
-            )
-            try:
-                for _delivery_index in range(max_delivery_launches):
-                    delivery_outcome: dict[str, bool] = {}
-                    delivery_changed = bool(
-                        _safe_phase(
-                            "process_queue_reserved",
-                            _run_reserved_runtime_phase,
-                            config,
-                            "process_queue",
-                            lambda state: (
-                                False
-                                if watchdog_safe_mode_active(state)
-                                else process_queue(
-                                    config,
-                                    state,
-                                    delivery_outcome=delivery_outcome,
-                                    health_refresh_demand=queued_health_refresh_demand,
-                                    worker_base_snapshots=worker_base_snapshots,
-                                )
-                            ),
-                            quiet=quiet,
-                            critical=True,
-                        )
+        try:
+            for _delivery_index in range(max_delivery_launches):
+                delivery_outcome: dict[str, bool] = {}
+                delivery_changed = bool(
+                    _safe_phase(
+                        "process_queue_reserved",
+                        _run_reserved_runtime_phase,
+                        config,
+                        "process_queue",
+                        lambda state: (
+                            False
+                            if watchdog_safe_mode_active(state)
+                            else process_queue(
+                                config,
+                                state,
+                                delivery_outcome=delivery_outcome,
+                                health_refresh_demand=queued_health_refresh_demand,
+                                worker_base_snapshots=worker_base_snapshots,
+                            )
+                        ),
+                        quiet=quiet,
+                        critical=True,
                     )
-                    process_changed = delivery_changed or process_changed
-                    if not delivery_changed or not delivery_outcome.get("launched", False):
-                        break
-                    if _delivery_index + 1 < max_delivery_launches:
-                        post_launch_snapshot = load_runtime_state_snapshot(config)
-                        if isinstance(post_launch_snapshot, dict) and not _has_actionable_queue_work(
-                            config, post_launch_snapshot
-                        ):
-                            break
-            finally:
-                _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING.reset(batch_recovery_token)
-                _DELIVERY_BATCH_DISPATCH_SYNCS.reset(batch_dispatch_token)
-                batch_sync_changed = _flush_delivery_batch_post_launch_syncs(
-                    config,
-                    dispatch_syncs=delivery_batch_dispatches,
-                    recovery_projection_pending=delivery_batch_recovery_pending,
-                    quiet=quiet,
                 )
-                process_changed = batch_sync_changed or process_changed
+                process_changed = delivery_changed or process_changed
+                if not delivery_changed or not delivery_outcome.get("launched", False):
+                    break
+        finally:
+            _DELIVERY_BATCH_RECOVERY_PROJECTION_PENDING.reset(batch_recovery_token)
+            _DELIVERY_BATCH_DISPATCH_SYNCS.reset(batch_dispatch_token)
+            batch_sync_changed = _flush_delivery_batch_post_launch_syncs(
+                config,
+                dispatch_syncs=delivery_batch_dispatches,
+                recovery_projection_pending=delivery_batch_recovery_pending,
+                quiet=quiet,
+            )
+            process_changed = batch_sync_changed or process_changed
         changed = process_changed or changed
 
         # Slow observation/maintenance follows launch and feeds the next cycle.
@@ -18916,37 +18453,13 @@ def run_once(
             quiet=quiet,
             state=maintenance_runtime_snapshot,
         )
-        cycle_now = datetime.now(timezone.utc)
-        status_fingerprint = _canonical_files_fingerprint(config)
-        cycle_had_activity = bool(
-            unblock_materialized
-            or lock_init_changed
-            or pruned_approvals
-            or pre_plan_poll_changed
-            or requeue_ack_changed
-            or dispatch_plan.get("review_holds")
-            or dispatch_changed
-            or process_changed
-            or bridge_drain_changed
-        )
-        projection_due, projection_reason = _task_state_projection_due(
+        task_state_projection_snapshot = _safe_phase(
+            "prefetch_task_state_projection",
+            prefetch_task_state_projection,
             config,
             maintenance_runtime_snapshot,
-            cycle_had_activity=cycle_had_activity,
-            status_fingerprint=status_fingerprint,
-            now=cycle_now,
+            quiet=quiet,
         )
-        if projection_due:
-            task_state_projection_snapshot = _safe_phase(
-                "prefetch_task_state_projection",
-                prefetch_task_state_projection,
-                config,
-                maintenance_runtime_snapshot,
-                quiet=quiet,
-            )
-        else:
-            task_state_projection_snapshot = None
-            _record_cycle_deferred_phase("prefetch_task_state_projection", projection_reason)
         # Delivery health is read-only evidence about a provider endpoint: it
         # takes part in no worker or queue transition, so it must not be
         # discarded by one.  Committing it in the maintenance phase meant every
@@ -18968,62 +18481,35 @@ def run_once(
             )
         )
         changed = health_changed or changed
-        cycle_had_activity = cycle_had_activity or health_changed
-        maintenance_due, maintenance_reason = _post_dispatch_maintenance_due(
-            config,
-            maintenance_runtime_snapshot,
-            cycle_had_activity=cycle_had_activity,
-            bridge_snapshot=bridge_snapshot,
-            projection_snapshot=task_state_projection_snapshot,
-            status_fingerprint=status_fingerprint,
-            now=cycle_now,
-        )
-        if maintenance_due:
-            maintenance_changed = bool(
-                _safe_phase(
-                    "apply_post_dispatch_maintenance",
-                    _run_reserved_runtime_phase,
+        maintenance_changed = bool(
+            _safe_phase(
+                "apply_post_dispatch_maintenance",
+                _run_reserved_runtime_phase,
+                config,
+                "post_dispatch_maintenance",
+                lambda state: apply_post_dispatch_maintenance(
                     config,
-                    "post_dispatch_maintenance",
-                    lambda state: apply_post_dispatch_maintenance(
-                        config,
-                        state,
-                        # Already committed above in its own transaction.
-                        delivery_health_observations=(),
-                        task_state_projection_snapshot=task_state_projection_snapshot,
-                        assistant_dev_bridge_snapshot=bridge_snapshot,
-                        quiet=quiet,
-                    ),
+                    state,
+                    # Already committed above in its own transaction.
+                    delivery_health_observations=(),
+                    task_state_projection_snapshot=task_state_projection_snapshot,
+                    assistant_dev_bridge_snapshot=bridge_snapshot,
                     quiet=quiet,
-                )
+                ),
+                quiet=quiet,
             )
-        else:
-            maintenance_changed = False
-            _record_cycle_deferred_phase("apply_post_dispatch_maintenance", maintenance_reason)
+        )
         changed = maintenance_changed or changed
-        worker_lifecycle_changed = bool(
-            pre_plan_poll_changed or process_changed or maintenance_changed
-        )
-        prune_due, prune_reason = _worktree_prune_due(
-            config,
-            maintenance_runtime_snapshot,
-            worker_lifecycle_changed=worker_lifecycle_changed,
-            now=cycle_now,
-        )
-        if prune_due:
-            prune_changed = bool(
-                _safe_phase(
-                    "prune_worktrees_reserved",
-                    _run_reserved_runtime_phase,
-                    config,
-                    "prune_worktrees",
-                    lambda state: _run_reserved_worktree_prunes(config, state),
-                    quiet=quiet,
-                )
+        prune_changed = bool(
+            _safe_phase(
+                "prune_worktrees_reserved",
+                _run_reserved_runtime_phase,
+                config,
+                "prune_worktrees",
+                lambda state: _run_reserved_worktree_prunes(config, state),
+                quiet=quiet,
             )
-        else:
-            prune_changed = False
-            _record_cycle_deferred_phase("prune_worktrees_reserved", prune_reason)
+        )
         changed = prune_changed or changed
         finalized = bool(
             _safe_phase(
@@ -19128,7 +18614,6 @@ def sync_task_state_projection(config: dict[str, Any], state: dict[str, Any]) ->
                     "task-state projection remains divergent after reconciliation"
                 )
 
-        verified_fp = _canonical_files_fingerprint(config)
         supervisor_state["task_state_projection"] = {
             "mode": "authoritative",
             "ok": True,
@@ -19139,7 +18624,6 @@ def sync_task_state_projection(config: dict[str, Any], state: dict[str, Any]) ->
             # Parity after reconciliation, not "a write happened".
             "caught_up": caught_up,
             "repaired": repaired,
-            **({"verified_files_fingerprint": verified_fp} if any(verified_fp.values()) else {}),
             **report,
         }
         return repaired
@@ -19262,6 +18746,7 @@ def _run_once_locked(
         lifecycle="running",
         loop_started_at=loop_started_at,
     )
+    save_runtime_state(config, state)
     changed = False
     try:
         changed = normalize_runtime_delivery_health(state) or changed
@@ -19343,7 +18828,6 @@ def _run_reserved_worktree_prunes(
         )
         or changed
     )
-    state.setdefault("worker_worktree_cleanup", {})["last_inactive_cleanup_at"] = utc_now()
     try:
         return refresh_host_storage(config, state) or changed
     except Exception:  # a failed free-space reading keeps the previous gate
