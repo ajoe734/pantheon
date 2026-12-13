@@ -84,27 +84,34 @@
         "HostedShapedReplay.test_replacement_without_recovery_gives_what_todays_recovery_gives (asserts full-run counts: recovery 0, fold 0, corporate action recompute 0 for the candidate; recovery >0 and fold >= fills for the baseline)"
       ],
       "keys_that_differ_and_why": {
-        "candidate_vs_baseline_on_this_branch": "none: every summary key is equal within the test's allowance (projection_updated_at and ledger_cash_as_of are clocks); ledger_cash, positions, series, counters, labels, lineage and the lineage fill rate are equal",
+        "candidate_vs_baseline_on_this_branch": "none among the allowed clocks: summary keys are equal except the recompute and recovery state not carried (the same list as above) plus projection_updated_at and ledger_cash_as_of; ledger_cash, positions, series, counters, labels, lineage and the lineage fill rate are equal (the test asserts this)",
         "candidate_vs_base_commit_c4a92200_same_stream_recovery_on (one off probe, not a test)": {
-          "differing_keys": [
-            "_applied_corporate_action_ids",
-            "_book_fill_log",
-            "_book_fill_log_complete",
-            "_cost_applied_fill_count",
-            "_cost_by_symbol",
-            "_counted_fill_ahead",
-            "_counted_fill_ids",
-            "_counted_fill_through",
-            "_paper_account",
-            "_paper_account_fill_watermark",
-            "_paper_account_lineage",
-            "_paper_account_replayed_event_ids",
-            "_paper_order_history_error",
-            "_positions_by_symbol",
-            "initial_cash",
-            "ledger_book",
-            "ledger_cash_as_of"
-          ],
+          "method": "one off probe, not a test: the current HostedShapedReplay.stream (fills with trade_decision long_cash, liveness heartbeats, snapshots, h1/h2, proving book, h3) replayed through the frozen base runtime_summary.py (c4a92200, recovery connected) and through the current candidate (recovery returns nothing, recompute folds and maps off)",
+          "differing_keys": {
+            "all_four_accounts": [
+              "_applied_corporate_action_ids",
+              "_book_fill_log",
+              "_book_fill_log_complete",
+              "_cost_applied_fill_count",
+              "_cost_by_symbol",
+              "_counted_fill_ahead",
+              "_counted_fill_ids",
+              "_counted_fill_through",
+              "_decision_by_key",
+              "_paper_account",
+              "_paper_account_fill_watermark",
+              "_paper_account_lineage",
+              "_paper_account_replayed_event_ids",
+              "_positions_by_symbol",
+              "initial_cash",
+              "ledger_book",
+              "ledger_cash_as_of",
+              "projection_updated_at"
+            ],
+            "holder_only_additionally": [
+              "positions"
+            ]
+          },
           "why": {
             "recompute_and_recovery_state_not_carried_by_design": [
               "_applied_corporate_action_ids",
@@ -116,7 +123,6 @@
               "_paper_account_fill_watermark",
               "_paper_account_lineage",
               "_paper_account_replayed_event_ids",
-              "_paper_order_history_error",
               "_positions_by_symbol",
               "initial_cash"
             ],
@@ -125,10 +131,81 @@
               "_counted_fill_ids",
               "_counted_fill_through"
             ],
+            "_decision_by_key": "differs on all four accounts: the base commit loses the reason_code long_cash (carried only by trade_decision.expression_decision) when the recovery rebuilds the maps from fills at h3; the candidate keeps it (AC4, _keep_proven_labels), so decision_id dec-<fills> now carries reason_code long_cash",
+            "positions": "differs on the holder rt-persona-paper-9a93b9d77c9fb6cbafb8 only: its open row gains reason_code long_cash for the same reason; the flat accounts have no rows. quantity, average_price, currency, broker_id and decision_id are equal",
             "ledger_book": "only the paper_account field differs (the recovery supplied it at the base commit)",
-            "ledger_cash_as_of": "base commit keeps the recompute's last fill time (2026-12-01T10:06:00Z for rt-3252fa75); the candidate stamps the time the book cash was first seen (2026-12-02T10:02:00Z)"
+            "ledger_cash_as_of": "base commit keeps the recompute's last fill time (2026-12-01T10:06:00Z for rt-3252fa75); the candidate stamps the time the book cash was first seen (2026-12-02T10:02:00Z)",
+            "projection_updated_at": "event clock of the last projected event"
           },
-          "equal": "ledger_cash (6/8/8/1 fills: 99411.2453125, 116455.28419624998, 101905.27712500001, 9978569.505), ledger_cash_fill_count, positions, quarter_equity_observations, order_execution_observations, executed_trade_count, total_trades, row labels, paper_account_lineage_binding_ids"
+          "preserved_reason_code": "long_cash is kept on both current paths; the base commit does not keep it",
+          "_paper_order_history_error": "no longer differs (equal on all paths)",
+          "equal": [
+            "ledger_cash (6/8/8/1 fills: 99411.2453125, 116455.28419624998, 101905.27712500001, 9978569.505)",
+            "ledger_cash_fill_count",
+            "quarter_equity_observations",
+            "order_execution_observations",
+            "executed_trade_count",
+            "total_trades",
+            "_currency_by_symbol",
+            "_broker_by_symbol",
+            "paper_account_lineage_binding_ids",
+            "positions on the three flat accounts",
+            "fill rate"
+          ],
+          "current_recovery_on_control_vs_base": {
+            "differing_keys": [
+              "_counted_fill_ahead",
+              "_counted_fill_ids",
+              "_counted_fill_through",
+              "_decision_by_key",
+              "ledger_book",
+              "projection_updated_at"
+            ],
+            "holder_only_additionally": [
+              "positions"
+            ],
+            "note": "the control (current code, recovery connected) shows the differences are the intended label retention and new identity state, not the removed recompute"
+          },
+          "calls": {
+            "frozen_base_recovery_on": {
+              "rt-3252fa75": {
+                "recovery": 2,
+                "fold": 12
+              },
+              "rt-3b65a843": {
+                "recovery": 2,
+                "fold": 16
+              },
+              "rt-ad81501b": {
+                "recovery": 2,
+                "fold": 16
+              },
+              "rt-persona-paper-9a93b9d77c9fb6cbafb8": {
+                "recovery": 2,
+                "fold": 2
+              }
+            },
+            "current_recovery_on_control_including_h3": {
+              "rt-3252fa75": {
+                "recovery": 3,
+                "fold": 18
+              },
+              "rt-3b65a843": {
+                "recovery": 3,
+                "fold": 24
+              },
+              "rt-ad81501b": {
+                "recovery": 3,
+                "fold": 24
+              },
+              "rt-persona-paper-9a93b9d77c9fb6cbafb8": {
+                "recovery": 3,
+                "fold": 3
+              }
+            },
+            "candidate": "recovery 0, fold 0, corporate_action_recompute 0 for all four"
+          },
+          "fill_rate": "1.0 on all three paths (frozen base, current recovery-on control, candidate) for all four accounts"
         }
       },
       "per_account": {
@@ -213,7 +290,26 @@
             "fold": 2
           }
         },
-        "candidate": "recovery 0, fold 0, corporate_action_recompute 0 for all four accounts"
+        "candidate": "recovery 0, fold 0, corporate_action_recompute 0 for all four accounts",
+        "baseline_note": "frozen base c4a92200 with recovery; the current recovery-on control (including h3) is 3 recoveries and folds 18/24/24/3",
+        "current_recovery_on_control": {
+          "rt-3252fa75": {
+            "recovery": 3,
+            "fold": 18
+          },
+          "rt-3b65a843": {
+            "recovery": 3,
+            "fold": 24
+          },
+          "rt-ad81501b": {
+            "recovery": 3,
+            "fold": 24
+          },
+          "rt-persona-paper-9a93b9d77c9fb6cbafb8": {
+            "recovery": 3,
+            "fold": 3
+          }
+        }
       }
     },
     "AC8": {
@@ -287,6 +383,14 @@
       "pytest bff performance/holdings/portfolio book/trade_journey/expression_inputs/trading_performance/quarterly rank + acceptance probe test -> 220 passed (exit 0)",
       "pytest test_paper_runtime.py -k 'heartbeat or PaperAccountCarry' -> 28 passed (exit 0)",
       "the new tests fail on c3e424e4 (9 failures) and pass now"
+    ]
+  },
+  "review_round_5": {
+    "addresses": "PR #8876 review of 351325c5 (2 findings)",
+    "finding_1_AC4_AC9": "_open_label_keys now ranks keys (2 the published book's open rows, 1 rows only the recompute shows open); _trim_label_map evicts unprotected keys first, then recompute-only keys, then book rows, so a stale recompute-only phantom (2199.TW=-10 after a rollover) no longer evicts a still-open published row under the 200 cap. Test: OpenRowLabelsSurviveEviction.test_published_open_rows_outrank_a_stale_recompute_only_key_under_the_cap (fails on 351325c5).",
+    "finding_2_AC7": "evidence keys, equal list, calls and reason code re-derived by replaying the current stream against the frozen base and a recovery-on control",
+    "verification": [
+      "pytest the four telemetry runtime_summary test files -> 238 passed (exit 0)"
     ]
   }
 }

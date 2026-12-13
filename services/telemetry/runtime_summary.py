@@ -127,20 +127,30 @@ def _facts_kind(facts: Any) -> str:
 def _trim_label_map(mapping: dict[str, Any], keep: Any, newest: Any = None) -> dict[str, Any]:
     """At most _LABEL_MAP_LIMIT rows: the oldest rows that are not open go first, open rows last."""
     if len(mapping) > _LABEL_MAP_LIMIT:
-        victims = [k for k in mapping if k not in keep and k != newest] + [
-            k for k in mapping if k in keep and k != newest]
+        # ``keep`` may rank its keys (a dict): the published book's open rows outrank a key only the
+        # recompute still shows open, which can be a stale phantom after a rollover.
+        rank = (lambda k: keep.get(k, 0)) if isinstance(keep, dict) else (lambda k: 1 if k in keep else 0)
+        victims = sorted((k for k in mapping if k != newest), key=rank)  # stable: oldest first per rank
         for victim in victims[: len(mapping) - _LABEL_MAP_LIMIT]:
             mapping.pop(victim)
     return mapping
 
 
-def _open_label_keys(current: dict[str, Any]) -> set[str]:
-    """Keys of the rows that are open now: the recompute's quantities and the published book's rows."""
-    keys = {k for k, qty in (current.get("_positions_by_symbol") or {}).items() if qty}
+def _open_label_keys(current: dict[str, Any]) -> dict[str, int]:
+    """Keys of the rows that are open now, ranked: 2 the published book's rows, 1 only the recompute's."""
+    keys = {k: 1 for k, qty in (current.get("_positions_by_symbol") or {}).items() if qty}
     stored = current.get("ledger_book")
     rows = ((stored or {}).get("account_facts") or {}).get("positions") if isinstance(stored, dict) else None
-    keys |= _book_row_keys(rows)
+    keys.update({k: 2 for k in _book_row_keys(rows)})
     return keys
+
+
+def _union_label_keys(*sets: dict[str, int]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for one in sets:
+        for key, rank in one.items():
+            out[key] = max(out.get(key, 0), rank)
+    return out
 
 
 def _book_row_keys(rows: Any) -> set[str]:
@@ -2274,7 +2284,7 @@ class RuntimeSummaryProjectionStore:
                 held = {key: current.pop(key) for key in _ACCOUNT_CARRY_KEYS if key in current}
                 if prior_switch is not None:
                     prior_held = prior_switch.get("held") or {}
-                    held = _merge_account_facts(prior_held, held, open_now | _open_label_keys(prior_held))
+                    held = _merge_account_facts(prior_held, held, _union_label_keys(open_now, _open_label_keys(prior_held)))
                 chain = list(prior_switch.get("chain") or []) if prior_switch else []
                 chain.append(existing_binding)
                 current.pop(_BINDING_SWITCH_KEY, None)

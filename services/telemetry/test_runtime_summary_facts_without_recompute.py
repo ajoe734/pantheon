@@ -884,6 +884,32 @@ class OpenRowLabelsSurviveEviction(unittest.TestCase):
             self.assertIn("rb4.TW", out[key])
 
 
+    def test_published_open_rows_outrank_a_stale_recompute_only_key_under_the_cap(self):
+        def row(sym):
+            return {**ROW_2330, "instrument_id": f"eq:{sym[:4]}", "symbol": sym, "quantity": 10.0}
+        syms = [f"{2000 + i}.TW" for i in range(200)]
+        feed = Feed()
+        for i, sym in enumerate(syms):
+            feed.fill(i + 1, 10.0, 100.0, symbol=sym)
+        feed.snapshot(facts(5, fill_count=200, lineage=("rb",), rows=[row(s) for s in syms]))
+        feed.heartbeat("rb2", parent="rb")
+        feed.snapshot(facts(6, fill_count=200, lineage=("rb", "rb2"), rows=[row(s) for s in syms]), binding="rb2")
+        # the whole 2199.TW position is sold; the new recompute never saw the buy, so it shows -10
+        feed.fill(201, -10.0, 100.0, binding="rb2", symbol="2199.TW")
+        feed.snapshot(facts(7, fill_count=201, lineage=("rb", "rb2"), rows=[row(s) for s in syms[:199]]),
+                      binding="rb2")
+        feed.fill(202, 10.0, 100.0, binding="rb2", symbol="2200.TW")
+        out = feed.snapshot(facts(8, fill_count=202, lineage=("rb", "rb2"),
+                                  rows=[row(s) for s in [*syms[:199], "2200.TW"]]), binding="rb2")
+        self.assertEqual(len(out["positions"]), 200)
+        for key in ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key"):
+            self.assertLessEqual(len(out[key]), 200)
+            self.assertIn("2000.TW", out[key])
+        first = next(r for r in out["positions"] if r["symbol"] == "2000.TW")
+        self.assertEqual((first["currency"], first["broker_id"], first["decision_id"], first["reason_code"]),
+                         ("TWD", "paper-broker", "dec-1", "alpha_entry"))
+
+
 class RecoveredLabels(unittest.TestCase):
     def test_only_the_same_decision_keeps_the_reason_code(self):
         kept = {"_decision_by_key": {"A": {"decision_id": "d1", "reason_code": "long_cash"},
