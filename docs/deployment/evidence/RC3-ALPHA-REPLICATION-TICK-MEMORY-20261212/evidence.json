@@ -73,7 +73,7 @@
   "expected_listing_sha256": {
    "store_synthetic_dryrun_only": "1e5eb2b79f3463e7a0243fe71fb4ad7b20972f19b1d3de8dd157be13178b88d1",
    "base-tree": "48489998edac56c9719cf03e8e5ecb4abe079967a0687a96f56d7f67786964b4",
-   "fixed-tree": "080f02582de78ae04e58fdccbadb2e66f3e64dab65a835860a1beb847796f41e (source commit 4a959026f; later commits of this task change only docs/, which is skipped. Recompute with git archive <PR head>)",
+   "fixed-tree": "1232f6655d9544e1413df6b0adcdaf24cc3e0cb7938ac06a7d4180dcfbd0fae4 (source after merging origin/dev at 643476bdf, docs skipped; commits after it change only docs/. 080f0258... was the same source before that merge, 4a959026f, which the container runs above used. Recompute with git archive <PR head>)",
    "harness": "0d7617ac15f0dd8e88141f5cb05718c88fa0d749cad5a8ef6d9d4feb4545ae34 (the 8 files of this document at round 11; per-file sha256 under harness.<name>.sha256)"
   },
   "enumerated_inputs": "daily_bars/ (all day manifests and parts; every manifest-named part must exist at the declared size), lineage/, for each of tw_trading_suspension, tw_trading_holidays, tw_market_status_capture: keyed/<ds>/ if it has a day manifest else normalized/<ds>/ if present, and normalized/tw_corporate_action/actions.sqlite3 (price adjustment and halts; non-empty -wal/-journal refused). Nothing else is listed, hashed or mounted. No symbol, date or row is dropped.",
