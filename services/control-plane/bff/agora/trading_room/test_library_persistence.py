@@ -1270,12 +1270,43 @@ def test_search_vector_ngrams_and_tsquery_helper_contract():
     # Adversarial long query is bounded
     long_tsq = search_query_tsquery(["abcdefghijklmnop", "qrstuvwxyz123456", "0123456789abcdef", "zzzzzzzzzz999"])
     assert long_tsq is not None and len(long_tsq.split(" & ")) <= MAX_QUERY_GRAMS_TOTAL
-    # Unicode non-ASCII whitespace splits identically to Python str.split(), and max 3,330 non-space CJK chars is <= 3,331 grams
+    # Unicode non-ASCII whitespace splits identically to Python str.split()
     ws_grams = search_vector_grams("alpha\u00a0beta\u2007gamma\u202fdelta\u1680epsilon\u001c\u001fzeta\u3000eta")
     assert "~alp" in ws_grams and "~bet" in ws_grams and "~gam" in ws_grams
     assert not any("\u00a0" in g or "\u2007" in g or "\u202f" in g or "\u1680" in g or "\u001c" in g for g in ws_grams)
-    cjk_max = "".join(chr(0x4E00 + i) for i in range(3330))
-    assert len(search_vector_grams(cjk_max)) == 3331
+
+    # Pure no-expansion CJK sample (3,330 chars -> 3,331 grams), distinct from post-lowercase upper bound below
+    cjk_no_expand = "".join(chr(0x4E00 + i) for i in range(3330))
+    assert len(search_vector_grams(cjk_no_expand)) == 3331
+
+    # Exhaustive Unicode str.lower() expansion across all non-surrogate scalar values:
+    # only U+0130 ('İ' -> 'i\u0307') expands in char count (2x), and only U+0130/U+023A/U+023E expand in UTF-8 bytes (1.5x).
+    max_char_exp = max(
+        len(chr(cp).lower()) for cp in range(0x110000) if not (0xD800 <= cp <= 0xDFFF)
+    )
+    assert max_char_exp == 2
+    max_byte_ratio = max(
+        len(chr(cp).lower().encode("utf-8")) / len(chr(cp).encode("utf-8"))
+        for cp in range(0x110000)
+        if not (0xD800 <= cp <= 0xDFFF)
+    )
+    assert max_byte_ratio == 1.5
+
+    # Codex reproducer: 1,560 x ('İ' + distinct CJK) fits 8 KiB listing cap and expands after .lower() to 4,686 chars / 4,687 grams
+    s_repro = "".join("\u0130" + chr(0x4E00 + i) for i in range(1560))
+    repro_text = " ".join([
+        s_repro[:160],
+        s_repro[160:2160],
+        *[s_repro[2160:][i : i + 48] for i in range(0, len(s_repro[2160:]), 48)],
+        "widget",
+    ]).lower()
+    assert sum(len(w) for w in repro_text.split()) == 4686
+    assert len(search_vector_grams(repro_text)) == 4687 <= 6643
+
+    # Worst-case post-lowercase non-space char ceiling: 3,312 x U+0130 + 'workspace_template' => 6,642 chars, <= 6,643 grams
+    worst_post_lower = (" ".join(["\u0130" * 160, "\u0130" * 2000, *(["\u0130" * 48] * 24), "workspace_template"])).lower()
+    assert sum(len(w) for w in worst_post_lower.split()) == 6642
+    assert len(search_vector_grams(worst_post_lower)) <= 6643
 
 
 def test_memory_search_partial_multilingual_revoked_grants_and_tie_cursor(env):

@@ -3125,3 +3125,145 @@ def test_pg16_real_backup_restore_into_empty_db_verifies_pins_receipts_grants_cl
             aconn.execute(f'DROP DATABASE IF EXISTS "{restore_db}" WITH (FORCE)')
             aconn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
+
+def test_pg16_unicode_lowercase_expansion_regression_and_tsvector_bounds():
+    """Post-lowercase U+0130 expansion + compound simple hword regression: 201 publish, bounds, untruncated search, budget split."""
+    import psycopg
+    from .library_models import json_bytes
+
+    schema = _schema()
+    try:
+        store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        client = make_app(store, Clock("2026-06-22T10:00:00Z"))
+        ws = make_workspace(client, "u1", "t1", strategy="strat-u0130")
+        repo = PostgresLibraryRepository(schema, connect=store._connect)
+
+        # 1. Exact Codex reproducer: pre-lowercase field limits + 8 KiB listing cap allow 1,560 x ('İ' + CJK)
+        s = "".join("\u0130" + chr(0x4E00 + i) for i in range(1560))
+        listing_title = s[:160]
+        listing_summary = s[160:2160]
+        chunks = [s[2160:][i : i + 48] for i in range(0, len(s[2160:]), 48)]
+        cats, tags = chunks[:8], chunks[8:]
+        assert len(cats) == 8 and len(tags) == 12
+        assert json_bytes({"t": listing_title, "s": listing_summary, "c": cats, "g": tags}) == 7887 <= B.LIBRARY_MAX_RELEASE_LISTING_BYTES
+
+        asset1, etag1 = create_widget(client, ws, title="base-u0130")
+        pub1 = publish(
+            client,
+            asset1,
+            etag1,
+            "tenant_published",
+            listingTitle=listing_title,
+            listingSummary=listing_summary,
+            categories=cats,
+            tags=tags,
+        )
+        assert pub1.status_code == 201, pub1.text
+        rel1 = pub1.json()["data"]["release"]
+        row_id1 = f"rel:{rel1['releaseId']}"
+
+        with psycopg.connect(_dsn()) as conn:
+            stext, stored_b, detoast_b, proj_b, n_simple = conn.execute(
+                f"""
+                SELECT
+                    extra->>'search_text',
+                    pg_column_size(search_vector),
+                    pg_column_size(search_vector || ''::tsvector),
+                    octet_length(projection_json::text),
+                    COALESCE(array_length(tsvector_to_array(to_tsvector('simple', coalesce(extra->>'search_text', ''))), 1), 0)
+                FROM "{schema}"."library_search_index"
+                WHERE search_row_id = %s
+                """,
+                (row_id1,),
+            ).fetchone()
+            pg_grams = {
+                r[0]
+                for r in conn.execute(
+                    f"""
+                    SELECT lex FROM "{schema}"."library_search_index",
+                    LATERAL unnest(tsvector_to_array(search_vector)) AS lex
+                    WHERE search_row_id = %s AND (lex = '^ng1' OR lex LIKE '~%%')
+                    """,
+                    (row_id1,),
+                ).fetchall()
+            }
+
+        # U+0130 -> 'i\u0307' expands search_text to 4,686 non-space chars and 4,687 grams (> 3,331), within 6,643 / 154,324 B bounds
+        assert sum(len(w) for w in stext.split()) == 4686
+        py_grams = library_pg.search_vector_grams(stext)
+        assert len(py_grams) == 4687 <= 6643
+        assert pg_grams == set(py_grams)
+        assert n_simple >= 20
+        assert stored_b <= detoast_b <= 154_324
+        assert detoast_b < 1_048_575
+        assert proj_b <= 3072 and proj_b < stored_b
+
+        # Untruncated substring semantics across title start, mid-summary, and final tag (plus decomposed lowercase form)
+        for q in (
+            "\u0130" + chr(0x4E00),
+            "\u0130" + chr(0x4E00 + 700),
+            "\u0130" + chr(0x4E00 + 1559),
+            "i\u0307" + chr(0x4E00 + 1559),
+        ):
+            res = client.get(f"{A}/search", headers=h("u2", "t1"), params={"scope": "tenant", "q": q})
+            assert res.status_code == 200 and res.json()["data"]["total"] == 1
+        assert _q(schema, f"SELECT count(*) FROM {{s}}.library_search_index WHERE search_row_id = %s AND search_vector @@ plainto_tsquery('simple', 'widget')", (row_id1,))[0][0] == 1
+
+        # 2. Adversarial compound hword + U+0130 listing (> 1,000 simple lexemes + > 3,330 post-lowercase grams inside 8 KiB)
+        h_groups = [
+            "-".join("\u0130" + chr(0x6000 + g * 5 + j) for j in range(5))
+            for g in range(212)
+        ]
+        h_title = " ".join(h_groups[:10])
+        h_summary = " ".join(h_groups[10:140])
+        h_cats = [" ".join(h_groups[140 + i * 3 : 140 + (i + 1) * 3]) for i in range(8)]
+        h_tags = [" ".join(h_groups[164 + i * 3 : 164 + (i + 1) * 3]) for i in range(16)]
+        assert json_bytes({"t": h_title, "s": h_summary, "c": h_cats, "g": h_tags}) <= B.LIBRARY_MAX_RELEASE_LISTING_BYTES
+
+        asset2, etag2 = create_widget(client, ws, title="base-hword")
+        pub2 = publish(
+            client,
+            asset2,
+            etag2,
+            "tenant_published",
+            listingTitle=h_title,
+            listingSummary=h_summary,
+            categories=h_cats,
+            tags=h_tags,
+        )
+        assert pub2.status_code == 201, pub2.text
+        rel2 = pub2.json()["data"]["release"]
+        row_id2 = f"rel:{rel2['releaseId']}"
+
+        with psycopg.connect(_dsn()) as conn:
+            h_stext, h_stored_b, h_detoast_b, h_proj_b, h_simple = conn.execute(
+                f"""
+                SELECT
+                    extra->>'search_text',
+                    pg_column_size(search_vector),
+                    pg_column_size(search_vector || ''::tsvector),
+                    octet_length(projection_json::text),
+                    COALESCE(array_length(tsvector_to_array(to_tsvector('simple', coalesce(extra->>'search_text', ''))), 1), 0)
+                FROM "{schema}"."library_search_index"
+                WHERE search_row_id = %s
+                """,
+                (row_id2,),
+            ).fetchone()
+        assert sum(len(w) for w in h_stext.split()) > 3330
+        assert len(library_pg.search_vector_grams(h_stext)) <= 6643
+        assert h_simple > 1000
+        assert h_stored_b <= h_detoast_b <= 154_324
+        assert h_proj_b <= 3072 and h_proj_b < h_stored_b
+        for q in (h_groups[0], h_groups[-1]):
+            res = client.get(f"{A}/search", headers=h("u2", "t1"), params={"scope": "tenant", "q": q})
+            assert res.status_code == 200 and res.json()["data"]["total"] == 1
+
+        # 3. Prove tenant_retained_bytes counts projection_json only (library_repository.py:358), not search_vector/index overhead
+        retained_with = repo.tenant_retained_bytes("t1")
+        repo.delete_search_row(row_id1)
+        retained_without = repo.tenant_retained_bytes("t1")
+        assert retained_with - retained_without == proj_b
+    finally:
+        with psycopg.connect(_dsn(), autocommit=True) as aconn:
+            aconn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
