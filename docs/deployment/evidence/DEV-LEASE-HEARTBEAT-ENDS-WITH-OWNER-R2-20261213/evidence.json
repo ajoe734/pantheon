@@ -41,6 +41,18 @@
       {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_dev_paper_diagnostics_failure_path.py scripts/test_dev_artifact_compensation_evidence.py", "passed": 132, "exit": 0}
     ]
   },
+  "quota_test_followup": {
+    "trigger": "PR #8873 head 7c84b9d1a, Smoke acceptance run 49054531131 job 150898106176. The test read the initial expiry of 03:00:18Z after counting a PUT. The reset was 02:59:54Z, requiring expiry at or after 03:01:54Z.",
+    "AC4_AC9": "Commit ae6b054b5ee34af6f8e69a008c0ff07800c68573 waits for the CLI to atomically publish a changed contentSha matching the mock server. The server increments put_count before it responds. Check expiry on that same local snapshot. Keep the six-second deadline, PUT requirement, reset plus 120 seconds, both wait events, command progress, post-reset renewal and cleanup checks. No runtime or workflow change.",
+    "reproduction": "Delayed only the first successful PUT response by 250 ms with an in-memory BaseHTTPRequestHandler.send_response hook. The original test failed at the expiry assertion (exit 1). The updated test passed with the same delay (exit 0).",
+    "negative_control": "In a temporary copy, reducing EXTENDED_EXPIRY_RESET_BUFFER_SECONDS from 120 to 119 failed the updated expiry assertion by exactly one second (pytest exit 1).",
+    "validation": [
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_dev_environment_lease.py scripts/test_dev_environment_lease_guard.py", "passed": 87, "subtests_passed": 79, "exit": 0},
+      {"command": "python3 scripts/check_test_wall_clock.py check", "exit": 0},
+      {"command": "python3 scripts/ci_test_inventory.py check", "exit": 0},
+      {"checks": "git diff --check against origin/dev, controller ancestor and three pinned files unchanged from 40b2926c4, SHA-256 values match source above", "exit": 0}
+    ]
+  },
   "assumptions": [
     "The trusted launcher supplies a live guarded command in the same Linux PID namespace, visible through procfs, and private state unique to that acquisition. If the owner has already disappeared at startup, admission fails and the caller retains cleanup responsibility.",
     "GITHUB_ACTIONS must be the literal true supplied by the runner. Marker simulations are confined to isolated tests. A manual caller must never set it to bypass owner binding.",
@@ -60,6 +72,11 @@
       "class": "RC1 deployment compensation, DEV-COMPENSATION-RETAG-BASELINE-20261208",
       "finding": "Initial deploy suite had 274 passes and one failure. test_dev_root_phase_failure_prevents_release_admission_and_switch also failed on an isolated git archive of unmodified c4a92200e because 0d5cb1423 added image retagging to build failure cleanup.",
       "disposition": "Updated only the exact expected command in the scoped deployment fixture to require the retag step. Full rerun passed. No change to deployment behavior."
+    },
+    {
+      "class": "Build-input reader inventory, CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202",
+      "finding": "Run 49054531131 job 150898106176 also reported an advisory inventory mismatch for scripts/dev_release_artifacts.py:1454, _directory(directory, private=True).iterdir(). This site came from 657a1b75c in #8860 and is unchanged from dev.",
+      "disposition": "Refer to the release coordinator for inventory review. The advisory step continues on error. This task leaves the reader and inventory unchanged."
     }
   ]
 }
