@@ -54,7 +54,7 @@ def test_baseline_is_guarded_and_uploaded_before_candidate_mutation():
     assert "run_with_dev_environment_lease.sh" in capture["run"]
     assert '"${DEV_LEASE_CLI_SHA256}"' in capture["run"]
     assert '"${DEV_LEASE_WRAPPER_SHA256}"' in capture["run"]
-    assert WORKFLOW["env"]["DEV_LEASE_CLI_SHA256"] == "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
+    assert WORKFLOW["env"]["DEV_LEASE_CLI_SHA256"] == "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43"
     assert WORKFLOW["env"]["DEV_LEASE_WRAPPER_SHA256"] == "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
     assert "capture_dev_artifact_baseline.py" in capture["run"]
     assert "acquire" not in capture["run"]  # no replacement lease authority
@@ -817,7 +817,7 @@ def test_cleanup_step_rejects_a_malformed_candidate_identity_before_any_transpor
 
 
 def test_workflow_change_leaves_the_lease_controller_pins_and_checksums_intact():
-    assert WORKFLOW["env"]["DEV_LEASE_CLI_SHA256"] == "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
+    assert WORKFLOW["env"]["DEV_LEASE_CLI_SHA256"] == "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43"
     assert WORKFLOW["env"]["DEV_LEASE_WRAPPER_SHA256"] == "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
     for job in (DEPLOY, COORDINATE):
         run_text = step(job, "restore_env_cleanup")["run"]

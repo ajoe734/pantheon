@@ -226,7 +226,7 @@ class GitHubRetryTests(unittest.TestCase):
 class HeartbeatRecoveryTests(unittest.TestCase):
     def run_loop(self, root: Path, mgr: lease.LeaseManager) -> tuple[int, list[float]]:
         args = lease.build_parser().parse_args([
-            "heartbeat-loop", "--state-file", str(root / "state.json"),
+            "heartbeat-loop", "--owner-pid", str(os.getppid()), "--state-file", str(root / "state.json"),
             "--interval-seconds", "60", "--failure-json-out", str(root / "failure.json"),
         ])
         handlers = {}
@@ -307,6 +307,7 @@ class HeartbeatRecoveryTests(unittest.TestCase):
             )
             args = lease.build_parser().parse_args([
                 "heartbeat-loop",
+                "--owner-pid", str(os.getppid()),
                 "--state-file", str(root / "state.json"),
                 "--interval-seconds", "60",
                 "--parent-pid", "99999",
@@ -1343,6 +1344,7 @@ client.put_content = flaky_put
 
 args = argparse.Namespace(
     command="heartbeat-loop",
+    owner_pid=lease.os.getppid(),
     interval_seconds=1,
     ttl_seconds=300,
     parent_pid=0,
@@ -1404,6 +1406,7 @@ raise SystemExit(lease.heartbeat_loop(args, mgr))
 
             args = argparse.Namespace(
                 command="heartbeat-loop",
+                owner_pid=os.getppid(),
                 interval_seconds=1,
                 ttl_seconds=300,
                 parent_pid=0,
@@ -1678,6 +1681,7 @@ class RateLimitHandlingTests(unittest.TestCase):
             hb_args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -1816,6 +1820,7 @@ class RateLimitHandlingTests(unittest.TestCase):
             args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -2083,6 +2088,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
             args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -2303,6 +2309,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
             args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -2408,6 +2415,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
             args = lease.build_parser().parse_args(
                 [
                     "heartbeat-loop",
+                    "--owner-pid", str(os.getppid()),
                     "--state-file",
                     str(state_file),
                     "--interval-seconds",
@@ -2633,6 +2641,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
                     args = lease.build_parser().parse_args(
                         [
                             "heartbeat-loop",
+                            "--owner-pid", str(os.getppid()),
                             "--state-file",
                             str(state_file),
                             "--interval-seconds",
@@ -2802,6 +2811,7 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
                         args = lease.build_parser().parse_args(
                             [
                                 "heartbeat-loop",
+                                "--owner-pid", str(os.getppid()),
                                 "--state-file",
                                 str(state_file),
                                 "--interval-seconds",

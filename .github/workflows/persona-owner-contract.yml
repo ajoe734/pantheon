@@ -73,8 +73,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: Fetch immutable lease controller for compensation fixtures
         run: |
-          git fetch --no-tags --depth=1 origin 09955f592202d0896ccc982fd76862184ee16859
-          git cat-file -e 09955f592202d0896ccc982fd76862184ee16859^{commit}
+          git fetch --no-tags --depth=1 origin 40b2926c4ef34a780e0cd4ff761de9966fdc1829
+          git cat-file -e 40b2926c4ef34a780e0cd4ff761de9966fdc1829^{commit}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"

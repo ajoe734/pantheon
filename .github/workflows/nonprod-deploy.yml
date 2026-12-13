@@ -65,10 +65,11 @@ concurrency:
 
 # Single source of truth for the immutable dev environment lease controller
 # trust root across every job and step in this workflow (and passed into
-# .target/scripts/compensate_cross_repo_release.sh).
+# .lease-controller/scripts/compensate_cross_repo_release.sh).
 env:
-  DEV_LEASE_CONTROLLER_SHA: "09955f592202d0896ccc982fd76862184ee16859"
-  DEV_LEASE_CLI_SHA256: "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
+  DEV_LEASE_CONTROLLER_SHA: "40b2926c4ef34a780e0cd4ff761de9966fdc1829"
+  DEV_LEASE_CLI_SHA256: "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43"
+  DEV_LEASE_COMPENSATOR_SHA256: "aac86a0b01e41ee29186d506b5c7bffd608a0ed1fb92000d852f6ab87f8cf3e0"
   DEV_LEASE_WRAPPER_SHA256: "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
 
 jobs:
@@ -247,6 +248,20 @@ jobs:
                   f"workflow lease controller pin {workflow_pin}"
               )
           PY
+          # All eligible single-pin payloads before this rollout use the same
+          # launcher, differing only by the clean-environment marker line.
+          # Keep deployment and evidence helpers in .target, but always run
+          # the checked controller launcher for final verification and rollback.
+          [[ "${GITHUB_ACTIONS:-}" == true ]]
+          launcher=".lease-controller/scripts/compensate_cross_repo_release.sh"
+          [[ "$(git -C ../.lease-controller rev-parse HEAD)" == "${DEV_LEASE_CONTROLLER_SHA}" ]]
+          [[ -f "../${launcher}" && ! -L "../${launcher}" ]]
+          printf '%s  %s\n' "${DEV_LEASE_COMPENSATOR_SHA256}" "../${launcher}" | sha256sum --check --strict
+          payload_digest="$(sha256sum scripts/compensate_cross_repo_release.sh | cut -d' ' -f1)"
+          case "${payload_digest}" in
+            "${DEV_LEASE_COMPENSATOR_SHA256}"|8d622bca9463ba5d36b7321bd9dd0190c6d3ba1f98e72541e11085d1fc91d1d6) ;;
+            *) echo "Incompatible lease compensation launcher for payload ${sha}" >&2; exit 1 ;;
+          esac
           case "${TARGET_COMPONENT}" in
             auto|root|bff) ;;
             *) echo "Invalid dev deployment component: ${TARGET_COMPONENT}" >&2; exit 1 ;;
@@ -1037,6 +1052,7 @@ jobs:
             PATH="${PATH}" HOME="${HOME}" LANG=C.UTF-8 \
             PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA="${PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA:-1500}" \
             PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONSTARTUP= PYTHONINSPECT= \
+            GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
             python3 "${controller}/scripts/dev_environment_lease.py" heartbeat-loop \
               --repository ajoe734/execute-plans \
               --branch environment-coordination \
@@ -2046,6 +2062,7 @@ jobs:
             env -i \
               PATH="${PATH}" HOME="${HOME}" LANG=C.UTF-8 \
               PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONSTARTUP= PYTHONINSPECT= \
+              GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
               python3 "${controller}/scripts/dev_environment_lease.py" heartbeat-loop \
                 --repository ajoe734/execute-plans \
                 --branch environment-coordination \
@@ -2576,7 +2593,11 @@ jobs:
           [[ "$(stat -c '%a' "${key_file}")" == "600" ]]
           [[ "$(stat -c '%a' "${known_hosts_file}")" == "600" ]]
 
-          bash .target/scripts/compensate_cross_repo_release.sh
+          launcher=".lease-controller/scripts/compensate_cross_repo_release.sh"
+          [[ "$(git -C .lease-controller rev-parse HEAD)" == "${DEV_LEASE_CONTROLLER_SHA}" ]]
+          [[ -f "${launcher}" && ! -L "${launcher}" ]]
+          printf '%s  %s\n' "${DEV_LEASE_COMPENSATOR_SHA256}" "${launcher}" | sha256sum --check --strict
+          bash "${launcher}"
 
       - name: Authenticate rollback to Google Cloud
         if: ${{ always() && (steps.frontend_release.outcome != 'success' || (steps.final_artifact_verify.conclusion != 'skipped' && steps.final_artifact_verify.outcome != 'success')) }}
@@ -2708,7 +2729,12 @@ jobs:
           PANTHEON_DEV_DOCKER_PRUNE: ${{ vars.PANTHEON_DEV_DOCKER_PRUNE || 'false' }}
           OPENCLAW_MODEL_CHAIN: ${{ vars.OPENCLAW_MODEL_CHAIN }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
-        run: bash .target/scripts/compensate_cross_repo_release.sh
+        run: |
+          launcher=".lease-controller/scripts/compensate_cross_repo_release.sh"
+          [[ "$(git -C .lease-controller rev-parse HEAD)" == "${DEV_LEASE_CONTROLLER_SHA}" ]]
+          [[ -f "${launcher}" && ! -L "${launcher}" ]]
+          printf '%s  %s\n' "${DEV_LEASE_COMPENSATOR_SHA256}" "${launcher}" | sha256sum --check --strict
+          bash "${launcher}"
 
       - name: Remove the restore environment file at the end of the switch
         id: restore_env_cleanup
