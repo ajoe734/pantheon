@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -306,6 +307,7 @@ def test_real_cli_heartbeat_identity_binds_pid_start_cmdline_cli_and_state() -> 
                 sys.executable,
                 str(LEASE_CLI),
                 "heartbeat-loop",
+                "--owner-pid", str(os.getpid()),
                 "--state-file",
                 str(state_file),
                 "--ttl-seconds",
@@ -676,12 +678,40 @@ def test_rate_limited_heartbeat_loss_preserves_rate_limit_failure_json_for_compe
         assert persisted["rateLimitResetAt"] == "2026-11-14T07:58:56Z"
 
 
-def _make_real_cli_proxy_fixture(root: Path, api_url: str) -> dict[str, Path]:
+class _HeartbeatClock:
+    """Pause inside the first poll after two renewals, until the owner is a zombie."""
+
+    def __init__(self, root: Path, interval: float):
+        self.root = root
+        self.pause_at = 2 * interval
+        self.elapsed = 0.0
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        if self.elapsed == self.pause_at:
+            (self.root / "poll-started").write_text(str(self.elapsed))
+            wait_for_file(self.root / "owner-exited")
+        self.elapsed += seconds
+        (self.root / "clock").write_text(str(self.elapsed))
+
+
+def _make_real_cli_proxy_fixture(
+    root: Path, api_url: str, *, controlled_interval: float | None = None
+) -> dict[str, Path]:
     guard_dir = root / "guard"
     guard_dir.mkdir()
     guard = guard_dir / GUARD_SCRIPT.name
     shutil.copy2(GUARD_SCRIPT, guard)
     adjacent_cli = guard_dir / "dev_environment_lease.py"
+    clock_setup = ""
+    if controlled_interval is not None:
+        clock_setup = (
+            "from pathlib import Path\n"
+            "from test_dev_environment_lease_guard import _HeartbeatClock\n"
+            f"lease.time = _HeartbeatClock(Path({str(root)!r}), {controlled_interval!r})\n"
+        )
     adjacent_cli.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
@@ -690,6 +720,7 @@ def _make_real_cli_proxy_fixture(root: Path, api_url: str) -> dict[str, Path]:
         "argv = list(sys.argv[1:])\n"
         "if argv and argv[0] in ('verify', 'heartbeat-loop', 'acquire', 'release'):\n"
         f"    argv.extend(['--api-url', {api_url!r}])\n"
+        f"{clock_setup}"
         "lease.__file__ = __file__\n"
         "sys.argv = [__file__, *argv]\n"
         "lease.main()\n",
@@ -709,10 +740,13 @@ def _make_real_cli_proxy_fixture(root: Path, api_url: str) -> dict[str, Path]:
 
 
 class _MockGitHubLeaseServer:
-    def __init__(self, initial_state: dict, content_sha: str) -> None:
+    def __init__(
+        self, initial_state: dict, content_sha: str, *, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         self.lock = threading.Lock()
         self.state = dict(initial_state)
         self.content_sha = content_sha
+        self.deleted_at = None
         self.put_count = 0
         self.post_reset_puts = 0
         self.mode = "ok"
@@ -795,6 +829,18 @@ class _MockGitHubLeaseServer:
                     }
                 self._send(200, payload, headers)
 
+            def do_DELETE(self) -> None:
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with outer.lock:
+                    if self.headers.get("Authorization") != f"Bearer {TEST_TOKEN}":
+                        self._send(401, {})
+                        return
+                    if request["sha"] != outer.content_sha or outer.deleted_at is not None:
+                        self._send(409, {})
+                        return
+                    outer.deleted_at = clock()
+                self._send(200, {})
+
             def do_PUT(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length else b"{}"
@@ -834,16 +880,19 @@ class _MockGitHubLeaseServer:
 
 
 def _start_real_heartbeat(
-    paths: dict[str, Path], *, interval_seconds: float = 1.0, ttl_seconds: int = 30
+    paths: dict[str, Path], *, interval_seconds: float = 1.0, ttl_seconds: int = 30,
+    owner_pid: int | None = None,
 ) -> subprocess.Popen[str]:
     env = dict(os.environ)
     env.pop(TOKEN_ENV, None)
+    env.pop("GITHUB_ACTIONS", None)
     log_handle = open(paths["heartbeat_log"], "w", encoding="utf-8")
     proc = subprocess.Popen(
         [
             sys.executable,
             str(paths["cli"]),
             "heartbeat-loop",
+            "--owner-pid", str(owner_pid if owner_pid is not None else os.getpid()),
             "--state-file",
             str(paths["state"]),
             "--ttl-seconds",
@@ -957,7 +1006,8 @@ def test_root_47959867093_guard_ends_deploy_when_unextended_heartbeat_hits_12min
 def test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_at_without_starving_command() -> None:
     now = datetime.now(timezone.utc)
     initial = _initial_lease_state(now, expires=now + timedelta(seconds=30))
-    mock_gh = _MockGitHubLeaseServer(initial, "1" * 40)
+    initial_sha = "1" * 40
+    mock_gh = _MockGitHubLeaseServer(initial, initial_sha)
     # First renewal observes remaining < 1500 and extends expiresAt to reset + 120s.
     reset_target = now + timedelta(seconds=6)
     mock_gh.remaining = 1200
@@ -968,19 +1018,23 @@ def test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_a
             root = Path(tmp)
             paths = _make_real_cli_proxy_fixture(root, mock_gh.url)
             paths["state"].write_text(
-                json.dumps({**initial, "contentSha": "1" * 40}) + "\n", encoding="utf-8"
+                json.dumps({**initial, "contentSha": initial_sha}) + "\n", encoding="utf-8"
             )
             heartbeat = _start_real_heartbeat(paths, interval_seconds=1.0, ttl_seconds=30)
             tick_log = root / "command-ticks.txt"
             try:
-                # Wait for the first low-quota renewal to extend expiresAt in state.json.
+                # The server counts a PUT before sending its response. Wait for the
+                # CLI to publish that response's SHA, then check the same snapshot.
                 deadline = time.monotonic() + 6.0
                 while time.monotonic() < deadline:
-                    if mock_gh.put_count >= 1:
-                        break
+                    extended_state = json.loads(paths["state"].read_text(encoding="utf-8"))
+                    with mock_gh.lock:
+                        if initial_sha != extended_state["contentSha"] == mock_gh.content_sha:
+                            break
                     time.sleep(0.05)
+                else:
+                    raise AssertionError("heartbeat did not persist the renewed lease SHA")
                 assert mock_gh.put_count >= 1
-                extended_state = json.loads(paths["state"].read_text(encoding="utf-8"))
                 extended_exp = datetime.fromisoformat(
                     extended_state["expiresAt"].replace("Z", "+00:00")
                 )
@@ -1150,3 +1204,47 @@ def test_guard_fails_closed_on_secondary_429_and_plain_403_even_with_extended_ex
                 assert guard.returncode == 75, (mode, stderr)
         finally:
             mock_gh.stop()
+
+
+def test_manual_owner_renews_then_releases_before_next_interval_even_as_zombie(tmp_path):
+    now = datetime.now(timezone.utc)
+    initial = _initial_lease_state(now, expires=now + timedelta(seconds=300))
+    initial["mode"] = "qualification"
+    server = _MockGitHubLeaseServer(
+        initial, "1" * 40, clock=lambda: float((tmp_path / "clock").read_text())
+    )
+    server.start()
+    owner = subprocess.Popen(["sleep", "20"])
+    try:
+        interval = 1.5
+        paths = _make_real_cli_proxy_fixture(tmp_path, server.url, controlled_interval=interval)
+        paths["state"].write_text(json.dumps({**initial, "contentSha": "1" * 40}))
+        heartbeat = _start_real_heartbeat(paths, interval_seconds=interval, owner_pid=owner.pid)
+        try:
+            identity = json.loads(paths["heartbeat_identity"].read_text())
+            assert identity["ownerPid"] == owner.pid
+            assert identity["ownerStartTicks"] > 0
+            wait_for_file(tmp_path / "poll-started", timeout=6)
+            exited = float((tmp_path / "poll-started").read_text())
+            assert exited == 2 * interval
+            assert server.put_count == 2
+            assert server.deleted_at is None
+            owner.terminate()  # Deliberately leave /proc/<pid>/stat present until after release.
+            assert_processes_terminated([owner.pid])
+            assert process_state(owner.pid) == "Z"
+            (tmp_path / "owner-exited").write_text("resume")
+            assert heartbeat.wait(timeout=3) == 0, paths["heartbeat_log"].read_text()
+            assert process_state(owner.pid) == "Z"
+            assert server.put_count == 2
+            assert exited < server.deleted_at < exited + interval
+            record = json.loads(paths["shutdown"].read_text())
+            assert record["reason"] == "owner_exited"
+            assert record["ownerStartTicks"] == identity["ownerStartTicks"]
+            assert record["releaseStatus"] == "released"
+            for key in ("state", "heartbeat_identity", "heartbeat_log", "shutdown"):
+                assert TEST_TOKEN not in paths[key].read_text()
+        finally:
+            stop_process(heartbeat)
+    finally:
+        stop_process(owner)
+        server.stop()
