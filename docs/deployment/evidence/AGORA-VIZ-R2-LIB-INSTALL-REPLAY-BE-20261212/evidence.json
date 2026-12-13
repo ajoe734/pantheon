@@ -2,7 +2,7 @@
   "task_id": "AGORA-VIZ-R2-LIB-INSTALL-REPLAY-BE-20261212",
   "delivery_state": "Local verification ready for independent Codex PR review. No hosted actions, deployments, or hosted claims.",
   "base": {
-    "target_dev": "origin/dev 326badd3f7407b97d03324e3f80c1ef557c8668c",
+    "target_dev": "origin/dev f5d523327139cb99e26b343032a68039b0bf58c0",
     "verified_dev_baselines": {
       "pantheon": "9d37dcf7db26d77805a6a84e4ca71864379087e8",
       "execute_plans": "53a0df641a175eee5bae795a2d539153d8aff79a"
@@ -25,7 +25,8 @@
       "Reopen2 (3) service.py:851-861: _shape_replay fell back to live workspace when workspaceSnapshot was absent, returning v3 data under v2 ETag on pre-snapshot CAS receipts.",
       "Reopen2 (4) service.py:408-414,3567: _tr_publish emitted trading_room.workspace.revision_proposed before quota/receipt commit, leaking SSE events on 429 refusals and TX faults.",
       "Reopen3 (1) service.py:3501,4346 + library_store.py:1022-23: 60 KiB widget rollback (296,636 B) and title-only widget revision accept apply (320,048 B) duplicated identical views/widgets 3x across workspaceSnapshot, versionSnapshot, and rollbackOfVersionSnapshot/proposalSnapshot, triggering 413 idempotency_response_too_large while base succeeded (197,983 B / 197,276 B).",
-      "Reopen3 (2) service.py:916-923 + store.py:892: legacy rollbackOfVersion lookup without rollbackOfVersionSnapshot assumed stored target versions were immutable, returning status=superseded instead of active after restart when rolling back to current v1."
+      "Reopen3 (2) service.py:916-923 + store.py:892: legacy rollbackOfVersion lookup without rollbackOfVersionSnapshot assumed stored target versions were immutable, returning status=superseded instead of active after restart when rolling back to current v1.",
+      "Reopen4 (P1) PR #8874 e01c23e9ea08dc910f37f720355779df93c4ef80: idempotent_receipt_call in service.py:438-444 called func before lock/admit_receipt_quota. Exhausted Library daily mutations (1/1) or retained bytes (1 B) caused 429 refusal after record_trader_decision or shadow submit_intent_handoff had already written an immutable Agora decision lock via _write_shadow_lock, stranding an orphan lock and failing identical-key retry (409 decision_lock_exists) or creating a second evt-001:shadow:int-shadow lock."
     ]
   },
   "changes": {
@@ -37,7 +38,7 @@
     "store.py": "Added _library_repo, lock_receipt_quota, and admit_receipt_quota on PostgresTradingRoomStore (unconditionally admitting every fresh receipt via repo.admit_mutation(..., payload_write=writes_new_payload)). Updated commit_workspace_mutation and commit_library_workspace_operation (when idempotency is not None) to lock quota rows in tenant->user order before trading-room-v1 FOR UPDATE (SD §1.1) and admit shared SD §1.6 receipt mutation, byte & daily payload-write quotas before record_idempotency_receipt, preserving CAS 412 before quota and zero replay charge.",
     "routes/common.py": "Extended TradingRoomRouteContext._meta to accept optional snapshot_at so replayed routes preserve original committed snapshot_at.",
     "routes/library.py": "Updated finish and finish_workspace to pass snapshot_at=result.created_at and set response.status_code=result.status_code.",
-    "service.py": "Extended _MutationState with committed_etag, committed_at, response_status; added _MUTATION_ACTIVE + _mutation_scope context manager and _DEFERRED_EVENTS + _publish_or_defer so nested calls restore outer _MUTATION and SSE _tr_publish defers until commit. Reauthorized linked workspace/scope on widget revision reject replay (403/404, zero writes). Added lock_receipt_quota and admit_receipt_quota inside idempotent_receipt_call's single UoW. Preserved compacted proposalSnapshot (_proposedSpecRef/_beforeSpecRef/_beforeSpecDiffFromProposed) and rollbackOfVersionSnapshot (_viewsRef='workspace') inside workspace receipts without raising 256 KiB limits; hydrated compacted snapshots in _shape_replay. Re-checked proposal ownership on create_workspace_proposal replay; removed dead _truncated decoders; updated _shape_replay with _recover_legacy_rollback_target (proving original active vs superseded status for legacy receipts via previousVersionId, dashboardVersion, rollbackOfVersionId, and normalized views) and made unrecoverable/tampered legacy version/rollback/proposal receipts fail closed (409 library_replay_snapshot_missing).",
+    "service.py": "Extended _MutationState with committed_etag, committed_at, response_status; added _MUTATION_ACTIVE + _mutation_scope context manager and _DEFERRED_EVENTS + _publish_or_defer so nested calls restore outer _MUTATION and SSE _tr_publish defers until commit. Reauthorized linked workspace/scope on widget revision reject replay (403/404, zero writes). Added lock_receipt_quota and admit_receipt_quota inside idempotent_receipt_call's single UoW gated by enforce_quota: bool = False (enforce_quota=True on the 5 Workspace receipt endpoints; enforce_quota=False on record_trader_decision, submit_intent_handoff, and withdraw_intent so Library/Workspace quota admission cannot fail after external Agora decision-lock or intent writes). Preserved compacted proposalSnapshot (_proposedSpecRef/_beforeSpecRef/_beforeSpecDiffFromProposed) and rollbackOfVersionSnapshot (_viewsRef='workspace') inside workspace receipts without raising 256 KiB limits; hydrated compacted snapshots in _shape_replay. Re-checked proposal ownership on create_workspace_proposal replay; removed dead _truncated decoders; updated _shape_replay with _recover_legacy_rollback_target (proving original active vs superseded status for legacy receipts via previousVersionId, dashboardVersion, rollbackOfVersionId, and normalized views) and made unrecoverable/tampered legacy version/rollback/proposal receipts fail closed (409 library_replay_snapshot_missing).",
     "routes/workspaces.py": "Added _mark_replay(ctx, response) to all 5 previously missing routes (create_workspace_proposal, reject_workspace_proposal, create_widget_revision_proposal, reject_widget_revision_proposal, evaluate_workspace_revision_triggers), passed snapshot_at=ctx.service.response_snapshot_at() on all 13 mutating routes, and preserved committed ETag via response_etag/response_etag_or.",
     "library_test_support.py": "Added TickingClock (+1s per read) alongside Clock for testing intra-request timestamp stability.",
     "test_desk_workspace.py": "Updated test_workspace_versions_are_capped_and_prune_oldest_on_layout_write (4 lines) to advance clock.iso across UTC days every 15 writes during its 55+52 idempotent PATCH /layout loop so AC5 version pruning stays within SD §1.6's 20/day replay-payload cap."
@@ -61,24 +62,28 @@
   },
   "tests_and_verification": [
     {
-      "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-pg16-4mods\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py\\\", \\\"services/control-plane/bff/agora/trading_room/test_library_persistence.py\\\", \\\"services/control-plane/bff/agora/trading_room/test_workspace_atomic_cas.py\\\", \\\"services/control-plane/bff/agora/trading_room/test_desk_workspace.py\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
-      "result": "118 passed, 0 failed, 0 skipped, 5 warnings in 329.23s (exit 0)"
+      "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-pg16-full\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/trading_room/\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
+      "result": "302 passed, 0 failed, 0 skipped, 4 warnings in 450.33s (exit 0)"
     },
     {
-      "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-pg16-full\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/trading_room/\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
-      "result": "300 passed, 0 failed, 0 skipped, 4 warnings in 441.81s (exit 0)"
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_trading_room.py",
+      "result": "90 passed, 0 failed, 0 skipped, 3 warnings in 86.90s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py tests/agora_write_owner/ tests/contracts/test_agora_registry_v3_bundle.py services/control-plane/bff/agora/trading_data/test_p0_wiring.py",
-      "result": "165 passed, 0 failed, 0 skipped, 3 warnings in 180.20s (exit 0)"
+      "result": "165 passed, 0 failed, 0 skipped, 3 warnings in 119.31s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_shadow_mode.py services/control-plane/bff/tests/test_agora_shadow_comparison_owner_route.py services/control-plane/bff/tests/test_agora_paper_intent_execution.py",
+      "result": "77 passed, 0 failed, 0 skipped, 3 warnings in 66.14s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-wrs-pg16\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/test_widget_runtime_status.py\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
-      "result": "12 passed, 0 failed, 0 skipped, 3 warnings in 14.44s (exit 0)"
+      "result": "12 passed, 0 failed, 0 skipped, 3 warnings in 10.07s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
-      "result": "179 passed, 0 failed, 1 skipped, 3 warnings in 200.72s (exit 0)"
+      "result": "179 passed, 0 failed, 1 skipped, 3 warnings in 155.35s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
@@ -86,7 +91,7 @@
     },
     {
       "cmd": "git diff --check && python3 scripts/git/diff_budget.py --base origin/dev",
-      "result": "clean; diff_budget exit 0 (net production +748, test +2338, docs/evidence +130; evidence file 130 lines under 400-line cap)"
+      "result": "clean; diff_budget exit 0 (evidence file under 400-line cap)"
     }
   ],
   "new_tests": {
@@ -102,7 +107,11 @@
       "test_pg16_sse_revision_proposed_deferred_until_commit (trading_room.workspace.revision_proposed emits 0 on 429 refusal, TX fault, and replay, and 1 on commit)",
       "test_pg16_large_widget_rollback_and_widget_revision_accept_dedup_replay_and_genuine_oversize (60 KiB widget rollback & widget revision apply/keep_copy deduplicate shared views/widgets under 256 KiB cap, +5h restart replay, 1 quota charge, genuine >256 KiB rollback -> 413 & unchanged PG DB)",
       "test_pg16_legacy_rollback_recovers_provable_status_or_fails_closed (legacy rollbackOfVersion to v1 recovers active vs superseded on +5h restart; unrecoverable/tampered rollback & proposal fail closed 409 library_replay_snapshot_missing)",
-      "test_migration_creates_ten_library_tables_and_is_idempotent (updated stale single-file migration ledger assertion to verify all migrations in library_pg.migration_files(), including 002_agora_plugin_runtime_records.sql)"
+      "test_migration_creates_ten_library_tables_and_is_idempotent (updated stale single-file migration ledger assertion to verify all migrations in library_pg.migration_files(), including 002_agora_plugin_runtime_records.sql)",
+      "test_pg16_decision_and_shadow_handoff_preserve_owner_boundary_and_retry_under_exhausted_library_quota (PG16 probes 1 & 2 + withdraw: decision reject at 1/1 daily mutations -> 201 + retry 201 no 409; shadow handoff at 1 B cap -> 202 + retry 202 no duplicate evt-001:shadow:int-shadow lock; Workspace proposals still 429)"
+    ],
+    "test_trading_room.py": [
+      "test_decision_and_shadow_handoff_not_blocked_by_library_quota_and_replay_without_orphan_or_duplicate_lock (memory parity for decision reject at 1/1 daily mutations, shadow handoff at 1 B cap, withdraw, retry consistency, and Workspace 429 negative controls)"
     ],
     "test_library_persistence.py": [
       "test_user_payload_cap_tenant_cap_release_cap_and_asset_cap (updated to verify baseline + widget + 10 refuses idempotent POST /assets with 429 and full rollback before allowing 1 widget + inline receipt)",
@@ -123,7 +132,7 @@
     ]
   },
   "residual_findings": [
-    "Out-of-scope routes/decisions.py (record_trader_decision) and routes/intents.py (submit_intent_handoff, withdraw_trading_intent) use @idempotent_receipt_call in service.py (which now stores created_at, applies shared receipt quota admission, and marks _mstate().replayed) but those two route files are outside this task's scoped artifacts and do not yet emit Idempotency-Replayed: true or pass snapshot_at=ctx.service.response_snapshot_at() to ctx._meta(...). Follow-up needed under RC4.",
+    "Out-of-scope routes/decisions.py (record_trader_decision) and routes/intents.py (submit_intent_handoff, withdraw_trading_intent) use @idempotent_receipt_call(..., enforce_quota=False) in service.py (preserving Agora decision-lock and intent owner boundaries while storing created_at and marking _mstate().replayed), but those two route files are outside this task's scoped artifacts and do not yet emit Idempotency-Replayed: true or pass snapshot_at=ctx.service.response_snapshot_at() to ctx._meta(...). Follow-up needed under RC4.",
     "Pre-existing dev defect under real PG16 in test_library_normalized_pg.py::test_migration_creates_ten_library_tables_and_is_idempotent (hardcoded 001 migration list missed 002_agora_plugin_runtime_records.sql) was fixed within this scoped test file.",
     "Hosted same-pair quota, replay, and installation readback stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208."
   ]

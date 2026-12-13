@@ -379,6 +379,7 @@ def idempotent_receipt_call(
     decode: Callable[["TradingRoomService", Dict[str, Any], Dict[str, Any], Any], Any],
     status_code: int = 200,
     etag_fn: Optional[Callable[[Any], Optional[str]]] = None,
+    enforce_quota: bool = False,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Request-hash idempotency receipt for non-Workspace-CAS mutations (replaces boolean pre-marking).
 
@@ -386,6 +387,11 @@ def idempotent_receipt_call(
     mutation succeeded, so validation/precondition failures never poison an ``Idempotency-Key`` (the legacy
     ``check_idempotency`` consumed the key before the work ran). A repeat with the same key + same request replays
     the recorded response; the same key with a different request is a 409 ``idempotency_payload_mismatch``.
+
+    ``enforce_quota=True`` applies SD §1.6 Library/Workspace receipt quota admission inside the Trading Room UoW
+    (for Library/Workspace operations whose mutations roll back atomically). ``enforce_quota=False`` leaves
+    decision/intent operations outside Library/Workspace quota so independent owners (such as immutable Agora
+    decision locks) cannot be orphaned or duplicated on post-mutation refusal.
     """
 
     def decorate(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -435,13 +441,15 @@ def idempotent_receipt_call(
                             state.committed_at = replay.created_at
                             state.response_status = replay.status_code
                             return decoded
-                        self.store.lock_receipt_quota(scope["tenant_id"], scope["user_id"], now=now_check)
+                        if enforce_quota:
+                            self.store.lock_receipt_quota(scope["tenant_id"], scope["user_id"], now=now_check)
                         result = func(self, *args, **kwargs)
                         body, ref = encode(self, result, arguments)
                         now = _norm(self.utc_now())
                         etag = etag_fn(result) if etag_fn is not None else None
                         try:
-                            self.store.admit_receipt_quota(scope["tenant_id"], scope["user_id"], body, now=now)
+                            if enforce_quota:
+                                self.store.admit_receipt_quota(scope["tenant_id"], scope["user_id"], body, now=now)
                             self.store.record_idempotency_receipt(
                                 scope["tenant_id"], scope["user_id"], ctx, status=status_code, etag=etag,
                                 body=body, ref=ref, now=now,
@@ -1372,7 +1380,7 @@ class TradingRoomService:
     @idempotent_receipt_call(
         method="POST", path="/bff/agora/trading-room/decision-events/{decision_event_id}/decisions",
         operation_id="trading_room.decision.record", resource="{decision_event_id}",
-        encode=_enc_plain, decode=_dec_plain, status_code=201)
+        encode=_enc_plain, decode=_dec_plain, status_code=201, enforce_quota=False)
     def record_trader_decision(
         self,
         *,
@@ -2112,7 +2120,7 @@ class TradingRoomService:
     @idempotent_receipt_call(
         method="POST", path="/bff/agora/trading-intents/{intent_id}/handoffs",
         operation_id="trading_room.intent.handoff", resource="{intent_id}",
-        encode=_enc_plain, decode=_dec_plain, status_code=202)
+        encode=_enc_plain, decode=_dec_plain, status_code=202, enforce_quota=False)
     def submit_intent_handoff(
         self,
         *,
@@ -2547,7 +2555,8 @@ class TradingRoomService:
 
     @idempotent_receipt_call(
         method="POST", path="/bff/agora/trading-intents/{intent_id}/withdraw",
-        operation_id="trading_room.intent.withdraw", resource="{intent_id}", encode=_enc_plain, decode=_dec_plain)
+        operation_id="trading_room.intent.withdraw", resource="{intent_id}",
+        encode=_enc_plain, decode=_dec_plain, enforce_quota=False)
     def withdraw_intent(
         self,
         *,
@@ -2644,7 +2653,7 @@ class TradingRoomService:
         method="POST", path="/bff/agora/strategies/{strategy_id}/trading-room/proposals",
         operation_id="trading_room.workspace_proposal.create", resource="{strategy_id}",
         encode=_enc_workspace_proposal, decode=_dec_workspace_proposal,
-        status_code=201, etag_fn=lambda res: _proposal_etag(res[0]))
+        status_code=201, etag_fn=lambda res: _proposal_etag(res[0]), enforce_quota=True)
     def create_workspace_proposal(
         self,
         strategy_id: str,
@@ -2975,7 +2984,7 @@ class TradingRoomService:
         method="POST", path="/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/reject",
         operation_id="trading_room.workspace_proposal.reject", resource="{proposal_id}",
         encode=_enc_reject_ref("proposalId"), decode=_dec_plain,
-        etag_fn=lambda res: _proposal_etag(res["proposal"]))
+        etag_fn=lambda res: _proposal_etag(res["proposal"]), enforce_quota=True)
     def reject_workspace_proposal(
         self,
         strategy_id: str,
@@ -3400,7 +3409,7 @@ class TradingRoomService:
         method="POST", path="/bff/agora/trading-room/workspaces/{workspace_id}/widgets/{widget_id}/revision-proposals",
         operation_id="trading_room.widget_revision_proposal.create", resource="{workspace_id}/{widget_id}",
         encode=_enc_ref_by("id"), decode=_dec_plain,
-        status_code=201, etag_fn=_revision_proposal_etag)
+        status_code=201, etag_fn=_revision_proposal_etag, enforce_quota=True)
     def create_widget_revision_proposal(
         self,
         workspace_id: str,
@@ -3678,7 +3687,7 @@ class TradingRoomService:
         method="POST", path="/bff/agora/trading-room/widget-revision-proposals/{proposal_id}/reject",
         operation_id="trading_room.widget_revision_proposal.reject", resource="{proposal_id}",
         encode=_enc_reject_ref("id"), decode=_dec_plain,
-        etag_fn=lambda res: _revision_proposal_etag(res["proposal"]))
+        etag_fn=lambda res: _revision_proposal_etag(res["proposal"]), enforce_quota=True)
     def reject_widget_revision_proposal(
         self,
         proposal_id: str,
@@ -3976,7 +3985,7 @@ class TradingRoomService:
     @idempotent_receipt_call(
         method="POST", path="/bff/agora/trading-room/workspaces/{workspace_id}/revision-proposals/triggers",
         operation_id="trading_room.revision_triggers.evaluate", resource="{workspace_id}",
-        encode=_enc_plain, decode=_dec_plain)
+        encode=_enc_plain, decode=_dec_plain, enforce_quota=True)
     def evaluate_workspace_revision_triggers(
         self,
         workspace_id: str,
