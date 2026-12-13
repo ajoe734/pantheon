@@ -24,7 +24,7 @@ from copy import deepcopy
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, NamedTuple
 from zoneinfo import ZoneInfo
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -16654,36 +16654,20 @@ def task_review_requeue_intent(
     return record
 
 
+class _ReviewRequeueReceipt(NamedTuple):
+    task_id: str
+    intent_id: str
+    generation: int
+    queue_event_id: str
+    event_key: str
+    materialized_at: str
+    expected_intent: dict[str, Any] | None = None
 
 
-def _mark_review_requeue_materialized_locked(
-    config: dict[str, Any],
-    *,
-    task_id: str,
-    intent_id: str,
-    expected_generation: int,
-    queue_event_id: str,
-    event_key: str,
-    materialized_at: str,
-) -> bool:
-    """Acknowledge one runtime queue append in canonical TaskStore truth."""
-
-    status = load_status(config)
-    task = task_index_from_status(config, status).get(task_id)
-    if task is None or task_generation(task) != expected_generation:
-        return False
-    record = task_review_requeue_record(task)
-    if record is None or str(record.get("intent_id") or "") != intent_id:
-        return False
-    if record.get("status") == "materialized":
-        return bool(
-            str(record.get("queue_event_id") or "") == queue_event_id
-            and str(record.get("event_key") or "") == event_key
-            and str(record.get("materialized_at") or "") == materialized_at
-        )
-    if record.get("status") != "pending":
-        return False
-
+def _review_requeue_activity(
+    record: dict[str, Any], receipt: _ReviewRequeueReceipt
+) -> dict[str, Any]:
+    task_id, intent_id, _, queue_event_id, event_key, materialized_at, _ = receipt
     materialized = {
         **record,
         "status": "materialized",
@@ -16691,8 +16675,7 @@ def _mark_review_requeue_materialized_locked(
         "event_key": event_key,
         "materialized_at": materialized_at,
     }
-    task[REVIEW_REQUEUE_INTENT_KEY] = materialized
-    event = {
+    return {
         "event_id": f"supervisor-review-requeue-materialized-{intent_id}",
         "ts": materialized_at,
         "agent": "Orchestrator",
@@ -16702,19 +16685,63 @@ def _mark_review_requeue_materialized_locked(
         "queue_event_id": queue_event_id,
         "event_key": event_key,
         "review_requeue_intent_id": intent_id,
-        REVIEW_REQUEUE_INTENT_KEY: deepcopy(materialized),
+        REVIEW_REQUEUE_INTENT_KEY: materialized,
         "message": (
             f"Canonical review-requeue intent {intent_id} materialized as "
             f"runtime queue event {queue_event_id}."
         ),
     }
-    composed = _compose_status_activity_outbox(
-        status.get("status_activity_outbox"), event
-    )
-    if composed is None:
+
+
+def _commit_review_requeue_receipts(
+    config: dict[str, Any], receipts: list[_ReviewRequeueReceipt]
+) -> bool:
+    """Commit matching acknowledgements and their audit events together."""
+    if not receipts:
         return False
-    status["status_activity_outbox"] = composed
-    write_status(config, status, source="supervisor-review-requeue-materialized")
+    with canonical_task_state_lock_file(
+        config_path(config, "status_file"), shared=False, nonblocking=False
+    ):
+        status = load_status(config)
+        tasks = task_index_from_status(config, status)
+        events = _validated_status_activity_outbox_events(
+            status.get("status_activity_outbox")
+        )
+        if events is None:
+            return False
+        by_id = {event["event_id"]: event for event in events}
+        applied = replay = False
+        for receipt in receipts:
+            task = tasks.get(receipt.task_id)
+            if task is None or task_generation(task) != receipt.generation:
+                continue
+            record = task_review_requeue_record(task)
+            if record is None or record["intent_id"] != receipt.intent_id:
+                continue
+            # The scanner saw a pending row before acquiring the lock. Even a
+            # same-generation edit must invalidate that receipt.
+            if receipt.expected_intent is not None and record != receipt.expected_intent:
+                continue
+            if record["status"] == "materialized":
+                replay = replay or (
+                    record["queue_event_id"] == receipt.queue_event_id
+                    and record["event_key"] == receipt.event_key
+                    and record["materialized_at"] == receipt.materialized_at
+                )
+                continue
+            event = _review_requeue_activity(record, receipt)
+            existing = by_id.setdefault(event["event_id"], event)
+            if existing != event:
+                return False
+            task[REVIEW_REQUEUE_INTENT_KEY] = event[REVIEW_REQUEUE_INTENT_KEY]
+            applied = True
+        if applied:
+            status["status_activity_outbox"] = _status_activity_outbox(list(by_id.values()))
+            write_status(config, status, source="supervisor-review-requeue-materialized")
+    if not (applied or replay):
+        return False
+    # The durable outbox remains retryable if recovery loses the lock or fails.
+    sync_status_pipeline(config)
     return True
 
 
@@ -16732,25 +16759,10 @@ def mark_review_requeue_materialized(
         (task_id, intent_id, queue_event_id, event_key, materialized_at)
     ):
         return False
-    status_path = config_path(config, "status_file")
-    with canonical_task_state_lock_file(
-        status_path,
-        shared=False,
-        nonblocking=False,
-    ):
-        applied = _mark_review_requeue_materialized_locked(
-            config,
-            task_id=task_id,
-            intent_id=intent_id,
-            expected_generation=task_generation,
-            queue_event_id=queue_event_id,
-            event_key=event_key,
-            materialized_at=materialized_at,
-        )
-    if not applied:
-        return False
-    sync_status_pipeline(config)
-    return True
+    receipt = _ReviewRequeueReceipt(
+        task_id, intent_id, task_generation, queue_event_id, event_key, materialized_at
+    )
+    return _commit_review_requeue_receipts(config, [receipt])
 
 
 def reconcile_review_requeue_materializations(
@@ -16784,64 +16796,52 @@ def reconcile_review_requeue_materializations(
         if status.get("status_activity_outbox") not in (None, {}, []):
             return False
         changed = True
-    for task in status.get("tasks", []) or []:
-        if not isinstance(task, Mapping):
+    pending = {
+        str(task["id"]): intent
+        for task in status.get("tasks", []) or []
+        if isinstance(task, Mapping) and task.get("id")
+        and (intent := task_review_requeue_intent(task)) is not None
+    }
+    if not pending:
+        return changed
+    matches: dict[str, _ReviewRequeueReceipt | None] = {}
+    for event_id, row in queue_records.items():
+        queued = row.get("intent") if isinstance(row, Mapping) else None
+        if not isinstance(queued, Mapping):
             continue
-        intent = task_review_requeue_intent(task)
-        if intent is None:
+        task_id = str(queued.get("task_id") or "")
+        intent = pending.get(task_id)
+        if intent is None or queued.get("review_requeue_intent_id") != intent["intent_id"]:
             continue
-        intent_id = str(intent.get("intent_id") or "")
-        matches: list[tuple[str, str, str]] = []
-        for raw_event_id, raw_record in queue_records.items():
-            if not isinstance(raw_record, Mapping):
-                continue
-            queued = raw_record.get("intent")
-            if not isinstance(queued, Mapping):
-                continue
-            event_key = str(queued.get("event_key") or "")
-            embedded_task = (
-                ((queued.get("metadata") or {}).get("task") or {})
-                if isinstance(queued.get("metadata"), Mapping)
-                else {}
-            )
-            embedded_intent = (
-                embedded_task.get(REVIEW_REQUEUE_INTENT_KEY)
-                if isinstance(embedded_task, Mapping)
-                else None
-            )
-            try:
-                queued_generation = int(queued.get("task_generation") or 0)
-                intent_generation = int(intent.get("task_generation") or 0)
-            except (TypeError, ValueError):
-                continue
-            if (
-                str(queued.get("review_requeue_intent_id") or "") != intent_id
-                or str(queued.get("task_id") or "") != str(task.get("id") or "")
-                or queued_generation != intent_generation
-                or raw_record.get("event_key") != event_key
-                or event_key not in seen
-                or embedded_intent != intent
-            ):
-                continue
-            event_id = str(raw_event_id or "").strip()
-            created_at = str(queued.get("created_at") or "").strip()
-            if event_id and event_key and created_at:
-                matches.append((event_id, event_key, created_at))
-        if len(matches) != 1:
+        # Two queue records claiming this intent make the receipt ambiguous.
+        if task_id in matches:
+            matches[task_id] = None
             continue
-        queue_event_id, event_key, materialized_at = matches[0]
-        if mark_review_requeue_materialized(
-            config,
-            task_id=str(task.get("id") or ""),
-            intent_id=intent_id,
-            task_generation=task_generation(task),
-            queue_event_id=queue_event_id,
-            event_key=event_key,
-            materialized_at=materialized_at,
+        matches[task_id] = None
+        metadata = queued.get("metadata")
+        embedded = metadata.get("task") if isinstance(metadata, Mapping) else None
+        event_key = queued.get("event_key")
+        created_at = queued.get("created_at")
+        if (
+            not all(isinstance(v, str) and v and v == v.strip()
+                    for v in (event_id, event_key, created_at))
+            or queued.get("event_id") != event_id
+            or row.get("event_key") != event_key
+            or event_key not in seen
+            or not isinstance(embedded, Mapping)
+            or embedded.get(REVIEW_REQUEUE_INTENT_KEY) != intent
         ):
-            changed = True
-            status = load_status(config)
-    return changed
+            continue
+        try:
+            generation = int(queued.get("task_generation") or 0)
+        except (TypeError, ValueError):
+            continue
+        if generation == int(intent["task_generation"]):
+            matches[task_id] = _ReviewRequeueReceipt(
+                task_id, intent["intent_id"], generation, event_id, event_key, created_at, intent
+            )
+    receipts = [matches[key] for key in pending if matches.get(key) is not None]
+    return _commit_review_requeue_receipts(config, receipts) or changed
 
 
 def task_integration_resume_revision(
