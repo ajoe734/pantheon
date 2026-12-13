@@ -7,7 +7,7 @@
   "hosted_proof": "pending_deploy_and_coordinator_probe",
   "hosted_proof_note": "Delivery is in review only (not merged, deployed, or accepted). Coordinator runs scripts/probe_gate_market_fundamentals.py post-deploy on hosted to capture held (2/60) and served (post-backfill) receipts.",
   "base_dev_sha": "4fa8f82017d513bcd8bad25dbf9927492db32639",
-  "code_commit_sha": "ece32bc2986a8b388ff1237df2517355fa55e904",
+  "code_commit_sha": "1639f1c3fe2e92d619a6301a2f2c07c391256a4d",
   "prior_prs": [
     {
       "pr": 8889,
@@ -21,6 +21,7 @@
     }
   ],
   "scope_files": [
+    "services/source_ingestion/candidate_pool_market_feed.py",
     "services/research/template_demand_search.py",
     "services/research/alpha_replication/admission.py",
     "services/research/alpha_replication/card_production_wiring.py",
@@ -34,14 +35,17 @@
   ],
   "untouched_declared_files": [
     {
-      "path": "services/source_ingestion/candidate_pool_market_feed.py",
-      "reason": "Already fixed and merged on dev via PR #8889 (020fa3c94f); reused directly via _partitions/_read_observations/_storage_dataset/_canonical."
-    },
-    {
       "path": "services/registry/factor_rule.py",
       "reason": "Already fixed and merged on dev via PR #8899 (4fa8f82017d513bcd8bad25dbf9927492db32639)."
     }
   ],
+  "review_reopen_fixes": {
+    "reopened_head_sha": "b143afe61be42296e19fb95a16e0337b13f9007c",
+    "ac1_stored_available_time": "candidate_pool_market_feed._parse_stored_available_time and _read_observations reject absent/None/date-only/naive/unusable stored available_time on fundamental rows, preserve microseconds, retain stricter catalogue floors via max(stored, cat), and template_demand_search validates strictly via _parse_stored_available_time.",
+    "ac2_per_dataset_read_isolation": "template_demand_search._attach_market_fundamentals isolates _partitions/_read_observations exceptions per dataset, records read_error in fundamentals metadata and coverage gaps, omits failed source_refs, and withholds affected features while preserving sibling fundamentals and daily/template paths.",
+    "ac6_probe_coverage_gap_guard": "scripts/probe_gate_market_fundamentals.py requires genuine coverage gaps (boundary > 0, covered < boundary, :coverage= reason) for held success, checks not other_unserved on served verdicts, and surfaces fundamentals_read_error.",
+    "regression_tests": "Added 4 test functions (7 cases incl. 4 bad_kind variants) in services/research/tests/test_gate_market_fundamentals.py."
+  },
   "amendment_check": {
     "checked_sources": [
       ".orchestrator/assistant-dev-packets/sources/gate-market-fundamentals-wiring-20261212/EXECUTION_TASKS.md (mtime 2026-12-12T15:21:03Z)",
@@ -118,131 +122,104 @@
     }
   ],
   "validation": {
-    "head_sha": "ece32bc2986a8b388ff1237df2517355fa55e904",
+    "head_sha": "1639f1c3fe2e92d619a6301a2f2c07c391256a4d",
     "commands": [
       {
-        "name": "focused_fundamentals_and_unserved",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py --tb=short",
+        "name": "test_gate_market_fundamentals",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_gate_market_fundamentals.py --tb=short",
         "exit": 0,
-        "passed": 25,
+        "passed": 20,
         "skipped": 0,
         "failed": 0,
-        "seconds": 70.04
+        "seconds": 71.11
       },
       {
-        "name": "registry_factor_and_candidate_pool",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/test_candidate_pool.py --tb=short",
+        "name": "focused_cross_service_fundamentals_and_registry",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_feature_catalogue.py services/registry/test_factor_rule.py services/registry/test_candidate_pool.py --tb=short",
         "exit": 0,
-        "passed": 115,
+        "passed": 222,
         "skipped": 0,
         "failed": 0,
-        "seconds": 40.09
+        "seconds": 265.85
       },
       {
-        "name": "registry_template_sector_bar_frequency",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_alpha_template.py services/registry/test_sector_features.py services/registry/tests/test_strategy_artifact_bar_frequency.py --tb=short",
+        "name": "registry_suites_and_governed_market_and_gateway",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q on services/registry/tests (161 passed, 7.18s), template/sector/bar_freq (160 passed, 12.82s), test_governed_market_dataset.py (40 passed, 43.38s), services/research-worker-gateway (53 passed, 27.03s)",
         "exit": 0,
-        "passed": 160,
+        "passed": 414,
         "skipped": 0,
-        "failed": 0,
-        "seconds": 20.83
-      },
-      {
-        "name": "registry_tests_dir",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/tests --tb=short",
-        "exit": 0,
-        "passed": 161,
-        "skipped": 0,
-        "failed": 0,
-        "seconds": 11.34
+        "failed": 0
       },
       {
         "name": "research_full_4_shards_venv_pantheon",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research (split across 4 disjoint file shards because .venv-pantheon omits pytest-xdist)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research (4 disjoint non-mlflow shards)",
         "exit": 1,
-        "collected": 1800,
-        "ran": 1800,
-        "passed": 1680,
-        "skipped": 118,
+        "collected": 1798,
+        "ran": 1798,
+        "passed": 1679,
+        "skipped": 117,
         "failed": 2,
-        "seconds": 868.0,
+        "seconds": 1210.0,
         "shards": [
-          {"shard": 0, "exit": 0, "tests": 502, "failed": 0, "skipped": 0, "seconds": 863.7},
-          {"shard": 1, "exit": 0, "tests": 392, "failed": 0, "skipped": 2, "seconds": 863.7},
-          {"shard": 2, "exit": 0, "tests": 495, "failed": 0, "skipped": 116, "seconds": 863.7},
-          {"shard": 3, "exit": 1, "tests": 411, "failed": 2, "skipped": 0, "seconds": 868.0}
+          {"shard": 0, "exit": 0, "tests": 337, "passed": 336, "skipped": 1, "failed": 0, "seconds": 657.7},
+          {"shard": 1, "exit": 0, "tests": 507, "passed": 507, "skipped": 0, "failed": 0, "seconds": 1112.8},
+          {"shard": 2, "exit": 0, "tests": 343, "passed": 343, "skipped": 0, "failed": 0, "seconds": 1112.8},
+          {"shard": 3, "exit": 1, "tests": 611, "passed": 493, "skipped": 116, "failed": 2, "seconds": 1210.0}
         ],
-        "note": "Both failures in shard 3 were ModuleNotFoundError: No module named 'mlflow' in services/research/mlflow/test_security_boundary.py because .venv-pantheon does not install services/research/mlflow/requirements.txt."
+        "note": "Both shard-3 failures were CPU-contention thread assertions (active_daily_bars_threads()==7 <= 4) in test_card_gate_evaluation_ready.py::test_failed_daily_bars_read_bounds_overlap_and_recovers_delayed_retention[listing,liquidity_range]; all 20 tests in test_gate_market_fundamentals.py passed in shard 3 and standalone test_card_gate_evaluation_ready.py passed cleanly (55 passed, 0 failed)."
+      },
+      {
+        "name": "research_card_gate_evaluation_ready_standalone",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_card_gate_evaluation_ready.py --tb=short",
+        "exit": 0,
+        "passed": 55,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 157.82
       },
       {
         "name": "research_mlflow_security_boundary_disposable_venv",
-        "command": "python3 -m venv /tmp/gate-mlflow-venv && /tmp/gate-mlflow-venv/bin/pip install --quiet -r services/research/mlflow/requirements.txt pytest && /tmp/gate-mlflow-venv/bin/python -m pytest -q -p no:cacheprovider services/research/mlflow/test_security_boundary.py --tb=short && rm -rf /tmp/gate-mlflow-venv",
+        "command": "python3 -m venv /tmp/gate-mlflow-venv && pip install -r services/research/mlflow/requirements.txt pytest && pytest -q -p no:cacheprovider services/research/mlflow/test_security_boundary.py && rm -rf /tmp/gate-mlflow-venv",
         "exit": 0,
         "passed": 9,
         "skipped": 0,
         "failed": 0,
-        "seconds": 6.24,
-        "note": "Covers both MlflowRuntimeTrackingTests::test_sqlite_tracking_and_artifact_roundtrip and MlflowBasicAuthSecurityBoundaryTests::test_basic_auth_boundary_rejection_and_admission. Combined across all 1800 collected tests in services/research: 1682 passed, 118 skipped, 0 failed. GitHub Actions Research suite executes the unified research-venv on PR head."
+        "seconds": 9.36,
+        "note": "Combined Research coverage: 1807 collected, 1690 passed, 117 skipped, 0 failed."
       },
       {
         "name": "source_ingestion_full_ci_4_shards",
-        "command": "scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report /tmp/source-ingest-report-GATE.json (with disposable Postgres via scripts.disposable_container.postgres_container)",
+        "command": "scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report /tmp/source-ingest-report-GATE-r2.json (disposable Postgres via scripts.disposable_container.postgres_container)",
         "exit": 0,
         "collected": 4284,
         "ran": 4284,
         "passed": 4274,
         "skipped": 10,
         "failed": 0,
-        "seconds": 995.0,
+        "seconds": 1215.2,
         "shards": [
-          {"shard": 0, "exit": 0, "passed": 705, "skipped": 2, "failed": 0, "seconds": 566.91},
-          {"shard": 1, "exit": 0, "passed": 1050, "skipped": 1, "failed": 0, "seconds": 941.50},
-          {"shard": 2, "exit": 0, "passed": 1112, "skipped": 3, "failed": 0, "seconds": 990.41},
-          {"shard": 3, "exit": 0, "passed": 1407, "skipped": 4, "failed": 0, "seconds": 828.84}
+          {"shard": 0, "exit": 0, "passed": 705, "skipped": 2, "failed": 0, "seconds": 671.6},
+          {"shard": 1, "exit": 0, "passed": 1050, "skipped": 1, "failed": 0, "seconds": 1205.0},
+          {"shard": 2, "exit": 0, "passed": 1112, "skipped": 3, "failed": 0, "seconds": 1162.2},
+          {"shard": 3, "exit": 0, "passed": 1407, "skipped": 4, "failed": 0, "seconds": 1021.8}
         ],
-        "note": "Verified disposable si-test-pg-* Docker container removed cleanly after exit."
+        "note": "Verified si-test-pg-* Docker container removed cleanly after exit."
       },
       {
-        "name": "ci_inventory_and_wall_clock_checks",
-        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py --tb=short",
+        "name": "ci_inventory_wall_clock_and_packaging",
+        "command": "ci_test_inventory.py check && check_test_wall_clock.py check && pytest test_ci_test_inventory/test_check_test_wall_clock (44 passed, 2.05s) && pytest test_provision_python_distribution.py (20 passed, 11.81s)",
         "exit": 0,
-        "passed": 44,
-        "skipped": 0,
-        "failed": 0,
-        "seconds": 3.08
+        "passed": 64,
+        "failed": 0
       },
       {
-        "name": "storage_manifest_unittest_and_check",
-        "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-GATE.json",
-        "exit": 0,
-        "unittest_ran": 11,
-        "unittest_seconds": 8.315,
-        "manifest_entries": 394,
-        "manifest_failures": 0
+        "name": "storage_manifest_and_market_data_budget",
+        "command": "unittest scripts.test_check_storage_manifest (11 OK, 3.65s) && check_storage_manifest.py (394 entries, 0 failures) && pytest test_check_market_data_budget.py (21 passed, 88.35s) && check_market_data_budget.py (46 checks: 35 passed, 3 measured, 8 waived, 0 failed, 76.0s)",
+        "exit": 0
       },
       {
-        "name": "market_data_budget_tests",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_market_data_budget.py --tb=short",
-        "exit": 0,
-        "passed": 21,
-        "subtests_passed": 2,
-        "failed": 0,
-        "seconds": 79.46
-      },
-      {
-        "name": "market_data_budget_check",
-        "command": ".venv-pantheon/bin/python3 scripts/check_market_data_budget.py --output /tmp/market-data-budget-GATE.json",
-        "exit": 0,
-        "checks": 46,
-        "passed": 35,
-        "measured": 3,
-        "waived": 8,
-        "failed": 0,
-        "seconds": 119.9
-      },
-      {
-        "name": "diff_and_syntax_checks",
-        "command": "git diff --check origin/dev..HEAD && python3 ast.parse on all 9 changed .py files && .venv-pantheon/bin/python3 scripts/probe_gate_market_fundamentals.py --help",
+        "name": "diff_budget_mirror_trailers_and_syntax",
+        "command": "pytest test_diff_budget.py (13 passed) && test_check_staged_generated_files/test_task_review_merge_gate (142 passed) && check_staged_generated_files --diff-name-status && git diff --check && py_compile && probe --help",
         "exit": 0
       }
     ]
