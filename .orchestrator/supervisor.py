@@ -97,6 +97,8 @@ from dispatch_policy import (
     dispatch_reason_priority,
     evaluate_dispatch_candidate,
     evaluate_task_delivery_admission,
+    dispatch_wait_blocks_target,
+    inspect_dispatch_wait,
     is_execution_dispatch_reason,
     is_non_default_repository_finalization_pending,
     is_operator_exact_head_acceptance,
@@ -4098,7 +4100,8 @@ def process_queue(
     if command_runtime_dispatch_block_reason(state):
         return False
     changed = False
-    task_map = task_index_from_status(config, load_status(config))
+    dispatch_status = load_status(config)
+    task_map = task_index_from_status(config, dispatch_status)
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     queued_events = sorted(queue_events(state), key=queue_event_sort_key)
     for event in queued_events:
@@ -4242,6 +4245,7 @@ def process_queue(
             event,
             task_map,
             queued_events,
+            status=dispatch_status,
         )
         if decision is None:
             record["status"] = "completed"
@@ -4256,6 +4260,7 @@ def process_queue(
                 "task_leased",
                 "task_pending",
                 "human_hold",
+                "agent_wait",
                 "no_delivery_endpoint",
             }:
                 record["status"] = "completed"
@@ -4308,7 +4313,15 @@ def process_queue(
             record["dirty_tree_guard_at"] = utc_now()
             changed = True
             continue
-        latest_task_map = task_index_from_status(config, load_status(config))
+        latest_status = load_status(config)
+        latest_task_map = task_index_from_status(config, latest_status)
+        latest_task = latest_task_map.get(task_id)
+        if latest_task and latest_task.get("waiting_for"):
+            wait = inspect_dispatch_wait(config, latest_status, latest_task)
+            if dispatch_wait_blocks_target(wait, str(event.get("target_agent") or "")):
+                record.update(status="completed", processed_at=utc_now(), skip_reason="wait_before_launch")
+                changed = True
+                continue
         late_skip_message = stale_dispatch_skip_message(
             config,
             event,
@@ -11014,6 +11027,10 @@ def _persist_task_reassignment_locked(
     old_owner = str(task.get("owner") or "")
     old_reviewer = str(task.get("reviewer") or "")
     old_status = str(task.get("status") or "")
+    if old_status == "blocked" and lifecycle_action is not None and task_has_explicit_recovery_hold(
+        status, task, config=config,
+    ):
+        return False  # A new canonical hold can arrive between planning and commit.
     old_generation = task_generation(task)
     if expected_owner is not None and old_owner != expected_owner:
         return False
@@ -11993,33 +12010,10 @@ def queued_intent_health_refresh_targets(
 
 
 def task_has_explicit_recovery_hold(
-    status: Mapping[str, Any], task: Mapping[str, Any]
+    status: Mapping[str, Any], task: Mapping[str, Any], *, config: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Whether a blocked task carries an explicit non-provider wait.
-
-    A durable quota/auth pause is enough to move a stranded execution
-    assignment, but it must never erase a Human/Ops wait, an unresolved
-    blocker, or a pending handoff.  Legacy rows with none of those markers are
-    the only blocked rows eligible for the same recovery transition as a
-    stranded todo/in-progress task.
-    """
-
-    if str(task.get("waiting_for") or "").strip():
-        return True
-    task_id = str(task.get("id") or "").strip()
-    if not task_id:
-        return True
-    for blocker in status.get("blockers", []) or []:
-        if not isinstance(blocker, Mapping) or str(blocker.get("task_id") or "") != task_id:
-            continue
-        if str(blocker.get("status") or "").strip().lower() not in {"resolved", "done", "closed"}:
-            return True
-    for handoff in status.get("handoffs", []) or []:
-        if not isinstance(handoff, Mapping) or str(handoff.get("task_id") or "") != task_id:
-            continue
-        if str(handoff.get("status") or "").strip().lower() not in {"done", "resolved", "closed"}:
-            return True
-    return False
+    """Never use provider reassignment to resolve a canonical task dependency."""
+    return inspect_dispatch_wait(config or {}, status, task)["recovery_hold"]
 
 
 def _source_owner_pair(
@@ -12240,7 +12234,7 @@ def reconcile_unavailable_assignments(
             continue
         if task_has_active_worker_recovery(task):
             continue
-        if task_status == "blocked" and task_has_explicit_recovery_hold(status, task):
+        if task_status == "blocked" and task_has_explicit_recovery_hold(status, task, config=config):
             continue
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
         reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
@@ -14296,6 +14290,7 @@ def _worker_recovery_candidate_has_capacity(
         candidate,
         target_agent,
         task_resolver_for_config(config, task_map),
+        status=candidate_status,
         active_task_ids=active_task_ids,
         pending_task_ids=pending_task_ids,
         agent_loads=agent_dispatch_loads(
@@ -14574,7 +14569,7 @@ def worker_recovery_assignment_pair(
         and reviewer
         and not task.get("execution_resources")
         and "hosted" not in (task.get("completion_tracks") or {})
-        and not task_has_explicit_recovery_hold(status, task)
+        and not task_has_explicit_recovery_hold(status, task, config=config)
         and assignment_terminal_unavailability(config, state, owner)
     ):
         authors = _task_source_authors(config, task, None)
@@ -14790,7 +14785,7 @@ def attempt_worker_recovery_reassignment(
             return _adopt_worker_recovery_receipt(state, receipt)
     if (
         str(task.get("status") or "").strip().lower() == "blocked"
-        and task_has_explicit_recovery_hold(status, task)
+        and task_has_explicit_recovery_hold(status, task, config=config)
     ):
         return _adopt_worker_recovery_receipt(state, receipt)
     pair = worker_recovery_assignment_pair(config, state, status, task, receipt)
@@ -17060,6 +17055,7 @@ def evaluate_queued_delivery_admission(
     event: Mapping[str, Any],
     task_map: dict[str, dict[str, Any]],
     queue_events: list[dict[str, Any]],
+    *, status: Mapping[str, Any] | None = None,
 ) -> rewrite_dispatch_admission.DispatchDecision | None:
     """Late revalidate one queue intent with the planner's exact predicate.
 
@@ -17123,6 +17119,7 @@ def evaluate_queued_delivery_admission(
         task,
         target_agent,
         resolver,
+        status=status,
         active_task_ids=active_task_ids,
         pending_task_ids=pending_task_ids,
         agent_loads=agent_loads,
@@ -17561,7 +17558,8 @@ def reserve_dispatch_plan(
     settings = ready_dispatch_settings(config)
     active_statuses = normalized_status_set(settings.get("active_worker_statuses"), [])
     queued_events = queue_events(state)
-    task_map = task_index_from_status(config, load_status(config))
+    dispatch_status = load_status(config)
+    task_map = task_index_from_status(config, dispatch_status)
     _active_agents, active_pairs = active_worker_indexes(state, active_statuses)
     _pending_agents, pending_pairs, pending_keys = outstanding_delivery_indexes(
         config,
@@ -17632,6 +17630,7 @@ def reserve_dispatch_plan(
             task_obj,
             target_agent,
             resolver,
+            status=dispatch_status,
             active_task_ids=active_task_ids,
             pending_task_ids=pending_task_ids,
             agent_loads=agent_loads,

@@ -29,6 +29,7 @@ class HealthScope(str, Enum):
 
 class DispatchBlockReason(str, Enum):
     HUMAN_HOLD = "human_hold"
+    AGENT_WAIT = "agent_wait"
     TASK_NOT_DISPATCHABLE = "task_not_dispatchable"
     TASK_LEASED = "task_leased"
     TASK_PENDING = "task_pending"
@@ -59,6 +60,7 @@ class TaskIntent:
     human_ops_hold: bool = False
     review_binding_current: bool = True
     execution_resources: tuple[str, ...] = ()
+    agent_wait: bool = False
 
 
 @dataclass(frozen=True)
@@ -342,6 +344,8 @@ def evaluate_dispatch_intent(
         )
     if intent.human_ops_hold:
         return DispatchDecision(False, DispatchBlockReason.HUMAN_HOLD, None, lane_id)
+    if intent.agent_wait:
+        return DispatchDecision(False, DispatchBlockReason.AGENT_WAIT, None, lane_id)
     if not lane.enabled:
         return DispatchDecision(
             False,
