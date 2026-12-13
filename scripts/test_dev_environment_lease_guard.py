@@ -714,6 +714,7 @@ class _MockGitHubLeaseServer:
         self.lock = threading.Lock()
         self.state = dict(initial_state)
         self.content_sha = content_sha
+        self.deleted_at = None
         self.put_count = 0
         self.post_reset_puts = 0
         self.mode = "ok"
@@ -796,6 +797,18 @@ class _MockGitHubLeaseServer:
                     }
                 self._send(200, payload, headers)
 
+            def do_DELETE(self) -> None:
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with outer.lock:
+                    if self.headers.get("Authorization") != f"Bearer {TEST_TOKEN}":
+                        self._send(401, {})
+                        return
+                    if request["sha"] != outer.content_sha or outer.deleted_at is not None:
+                        self._send(409, {})
+                        return
+                    outer.deleted_at = time.monotonic()
+                self._send(200, {})
+
             def do_PUT(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length else b"{}"
@@ -835,17 +848,19 @@ class _MockGitHubLeaseServer:
 
 
 def _start_real_heartbeat(
-    paths: dict[str, Path], *, interval_seconds: float = 1.0, ttl_seconds: int = 30
+    paths: dict[str, Path], *, interval_seconds: float = 1.0, ttl_seconds: int = 30,
+    owner_pid: int | None = None,
 ) -> subprocess.Popen[str]:
     env = dict(os.environ)
     env.pop(TOKEN_ENV, None)
+    env.pop("GITHUB_ACTIONS", None)
     log_handle = open(paths["heartbeat_log"], "w", encoding="utf-8")
     proc = subprocess.Popen(
         [
             sys.executable,
             str(paths["cli"]),
             "heartbeat-loop",
-            "--owner-pid", str(os.getpid()),
+            "--owner-pid", str(owner_pid if owner_pid is not None else os.getpid()),
             "--state-file",
             str(paths["state"]),
             "--ttl-seconds",
@@ -1152,3 +1167,43 @@ def test_guard_fails_closed_on_secondary_429_and_plain_403_even_with_extended_ex
                 assert guard.returncode == 75, (mode, stderr)
         finally:
             mock_gh.stop()
+
+
+def test_manual_owner_renews_then_releases_before_next_interval_even_as_zombie(tmp_path):
+    now = datetime.now(timezone.utc)
+    initial = _initial_lease_state(now, expires=now + timedelta(seconds=300))
+    initial["mode"] = "qualification"
+    server = _MockGitHubLeaseServer(initial, "1" * 40)
+    server.start()
+    owner = subprocess.Popen(["sleep", "20"])
+    try:
+        paths = _make_real_cli_proxy_fixture(tmp_path, server.url)
+        paths["state"].write_text(json.dumps({**initial, "contentSha": "1" * 40}))
+        interval = 1.5
+        heartbeat = _start_real_heartbeat(paths, interval_seconds=interval, owner_pid=owner.pid)
+        try:
+            identity = json.loads(paths["heartbeat_identity"].read_text())
+            assert identity["ownerPid"] == owner.pid
+            assert identity["ownerStartTicks"] > 0
+            deadline = time.monotonic() + 6
+            while server.put_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert server.put_count == 2
+            assert server.deleted_at is None
+            exited = time.monotonic()
+            owner.terminate()  # Deliberately leave /proc/<pid>/stat present until after release.
+            assert heartbeat.wait(timeout=3) == 0, paths["heartbeat_log"].read_text()
+            assert Path(f"/proc/{owner.pid}/stat").read_text().split()[2] == "Z"
+            assert server.put_count == 2
+            assert exited <= server.deleted_at < exited + interval
+            record = json.loads(paths["shutdown"].read_text())
+            assert record["reason"] == "owner_exited"
+            assert record["ownerStartTicks"] == identity["ownerStartTicks"]
+            assert record["releaseStatus"] == "released"
+            for key in ("state", "heartbeat_identity", "heartbeat_log", "shutdown"):
+                assert TEST_TOKEN not in paths[key].read_text()
+        finally:
+            stop_process(heartbeat)
+    finally:
+        stop_process(owner)
+        server.stop()

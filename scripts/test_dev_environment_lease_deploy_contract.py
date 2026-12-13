@@ -117,6 +117,46 @@ def test_controller_checksums_match_pinned_controller_files() -> None:
     assert hashlib.sha256((SCRIPTS / "run_with_dev_environment_lease.sh").read_bytes()).hexdigest() == CONTROLLER_WRAPPER_SHA256
 
 
+def test_compensation_launcher_matches_pinned_and_working_bytes():
+    import yaml
+
+    script = "scripts/compensate_cross_repo_release.sh"
+    digest = yaml.safe_load(_workflow())["env"]["DEV_LEASE_COMPENSATOR_SHA256"]
+    assert _git_show_sha256(f"{CONTROLLER_SHA}:{script}") == digest
+    assert hashlib.sha256((ROOT / script).read_bytes()).hexdigest() == digest
+    assert _workflow().count(digest) == 1
+
+
+def test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker():
+    expected = {
+        "nonprod-deploy": 2,
+        "dev-tw-market-refresh": 3,
+        "agora-hosted-acceptance": 1,
+        "agora-viz-v23-hosted-proof": 1,
+        "dev-finmind-broker-backfill": 1,
+    }
+    sources = {WORKFLOW.with_name(f"{name}.yml"): count for name, count in expected.items()}
+    sources[SCRIPTS / "compensate_cross_repo_release.sh"] = 1
+    for path, count in sources.items():
+        source = path.read_text()
+        launches = list(re.finditer(r'python3 "[^"]+" heartbeat-loop', source))
+        assert len(launches) == count, path
+        for match in launches:
+            prefix = source[:match.start()].rsplit("env -i ", 1)[1]
+            assert 'GITHUB_ACTIONS="${GITHUB_ACTIONS:-}"' in prefix
+            assert "--token-stdin" in source[match.end():].split("&", 1)[0]
+            for marker in (None, "false", "true"):
+                env = {"PATH": os.environ["PATH"], "HOME": "/tmp", lease.TOKEN_ENV: "sentinel"}
+                if marker is not None:
+                    env["GITHUB_ACTIONS"] = marker
+                clean = subprocess.check_output(
+                    ["bash", "-eu", "-c", "env -i " + prefix + "env"],
+                    env=env, text=True, timeout=5,
+                )
+                assert f"GITHUB_ACTIONS={marker or ''}" in clean.splitlines()
+                assert "sentinel" not in clean
+
+
 def test_heartbeat_forwards_quota_floor_and_cleanup_surfaces_heartbeat_log() -> None:
     steps = _dev_steps()
     heartbeat = next(step for step in steps if step.get("id") == "heartbeat")
@@ -132,6 +172,8 @@ def test_heartbeat_forwards_quota_floor_and_cleanup_surfaces_heartbeat_log() -> 
 def test_compensation_and_other_lease_callers_use_the_repaired_controller(tmp_path: Path) -> None:
     for relative in (
         ".github/workflows/agora-hosted-acceptance.yml",
+        ".github/workflows/agora-viz-v23-hosted-proof.yml",
+        ".github/workflows/dev-finmind-broker-backfill.yml",
         ".github/workflows/dev-tw-market-refresh.yml",
     ):
         text = (ROOT / relative).read_text(encoding="utf-8")
@@ -1325,7 +1367,7 @@ def test_dev_root_phase_failure_prevents_release_admission_and_switch() -> None:
 
     deploy_script = DEPLOY.read_text(encoding="utf-8")
     root_section = deploy_script.split("case \"${PANTHEON_DEPLOY_COMPONENT}\" in", 1)[1].split("root)", 1)[1].split(";;", 1)[0]
-    assert "docker compose -p pantheon -f docker-compose.yml build \\\n      || { dump_dev_root_failure_diagnostics; exit 1; }" in root_section
+    assert "docker compose -p pantheon -f docker-compose.yml build \\\n      || { dump_dev_root_failure_diagnostics; repoint_dev_compose_image_refs || true; exit 1; }" in root_section
     assert "run_dev_candidate_compose up -d \\\n      || rollback_dev_bff_on_failure \"docker_compose_up\"" in root_section
 
 
