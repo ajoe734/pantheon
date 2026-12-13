@@ -240,8 +240,8 @@
         {
           "file": "services/telemetry/test_runtime_summary_ledger_book.py",
           "test": "OnlyBookSourcedKeysDependOnTheBook.test_every_other_summary_key_is_identical_with_and_without_the_new_fields",
-          "change": "ledger_cash, ledger_cash_fill_count and ledger_cash_as_of added to the keys allowed to differ",
-          "why": "step 3b-1 makes them book sourced when a book is used (AC1); every other key is still compared equal"
+          "change": "ledger_cash/ledger_cash_fill_count/ledger_cash_as_of added; on recovery_error=True also executed_trade_count/total_trades/last_fill/_counted_fill_ids/_book_fill_log_complete with explicit decoupled/withheld-recompute assertions",
+          "why": "step 3b-1 makes cash book-sourced (AC1) and decouples accepted fill facts from non-validation recovery errors for a used published book while withholding recompute and keeping no-book gating (recovery_error=False unchanged)"
         },
         {
           "file": "services/telemetry/test_runtime_summary_projection.py",
@@ -355,6 +355,23 @@
     ],
     "AC7": "unchanged",
     "AC10": "no new job/writer/table/file; full JSON load performs 0 disk writes; _load_normalized_cash_keys is in-memory only",
+    "residual_not_in_this_task": "WP4.4 stale same-revision refusal (_store_ledger_book) remains tracked separately",
+    "hosted_access": "none"
+  },
+  "review_round_12": {
+    "addresses": "Codex review of PR #8876 head 2c424d7bae744bad56d2f486158a73f8c5024836 (AC4/5/6/9: post-proof paper_account_futures_recovery_requires_settlement_history gated subsequent fill facts on a published book)",
+    "fix": "decoupled accepted fill facts (dedup, counters, last_fill, pre-book/since-book tracking, labels, fallback instrument descriptor/margin) from non-validation _paper_account_recovery_error on non-superseded published books while preserving _fill_paper_account_mismatch/sequence validation, withholding unsafe fill recompute (_positions_by_symbol, _cost_by_symbol, _book_fill_log, fill cash, CA recompute; _book_fill_log_complete=False), and keeping no-book/superseded-book gating",
+    "tests": [
+      "PublishedPredecessorWithRecoveryConnected.test_post_proof_futures_history_refusal_keeps_new_fill_facts_replay_and_probe",
+      "PublishedPredecessorWithRecoveryConnected.test_post_proof_future_fill_after_history_refusal_keeps_fallback_margin_labels_and_probe",
+      "PublishedPredecessorWithRecoveryConnected.test_published_book_preserves_account_validation_and_no_book_still_gates_fills"
+    ],
+    "verification": [
+      "facts_without_recompute: 61 passed (57 subtests); ledger_book+positions+projection: 194 passed (57 subtests); retry+pool_risk+persist_cost+probe: 77 passed, 1 skipped (25 subtests)",
+      "downstream readers+probe (8 files): 220 passed (10 subtests); emitter/carry: 19 passed (47 subtests); diff_budget --base origin/dev: exit 0"
+    ],
+    "AC7": "unchanged",
+    "AC10": "unchanged (no new job/writer/table/file)",
     "residual_not_in_this_task": "WP4.4 stale same-revision refusal (_store_ledger_book) remains tracked separately",
     "hosted_access": "none"
   }

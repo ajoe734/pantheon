@@ -607,7 +607,8 @@ class PublishedPredecessorWithRecoveryConnected(unittest.TestCase):
         self.rows[0]["metadata"].update(ledger_initial_cash=100000, fee=1, tax=0, order_id="o1")
         self.rows[0]["metrics"].update(order_quantity=6)
         self.bindings = bindings = F.bindings()
-        owner, self.source = Mock(), Mock()
+        self.owner, self.source = Mock(), Mock()
+        owner = self.owner
         source = self.source
         owner.get_binding.side_effect = lambda bid: next(b for b in bindings if b["binding_id"] == bid)
         owner.list_by_pool.side_effect = lambda _pool: bindings
@@ -743,6 +744,230 @@ class PublishedPredecessorWithRecoveryConnected(unittest.TestCase):
         out = self.snapshot(facts(7, cash=99_398.0, lineage=("old", "new")), 4)
         self.assertEqual((out["positions_source"], out["ledger_cash"]), ("ledger_book", 99_398.0))
         self.assertTrue(out["quarter_equity_observations"])
+
+    def _connected_setup_with_labeled_old_book(self, *, with_old_book=True):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest as F
+        identity = paper_account_identity(self.bindings[-1])
+        self.rows = [self.rows[0]]
+        self.rows[0]["metadata"].update(
+            currency="TWD", broker="paper-broker", decision_id="dec-1", reason_code="alpha_entry",
+        )
+        self.base = self.rows[0]
+        self.store = RuntimeSummaryProjectionStore(None)
+        self.store.set_paper_account_history_source(self.owner, self.reader)
+        self.n = 0
+        row_2330 = {
+            **ROW_2330, "quantity": 6.0, "average_entry_price": 100.0, "costs": 1.0,
+            "opened_session": "2026-12-01", "last_fill_session": "2026-12-01",
+        }
+        row_qff = {
+            **ROW_QFF, "instrument_id": "ssf:QFF:202612", "contract_month": "202612",
+            "multiplier": 2000.0, "quantity": 1.0, "average_entry_price": 100.0, "costs": 2.0,
+            "opened_session": "2026-12-02", "last_fill_session": "2026-12-02",
+        }
+        row_2317 = {
+            **ROW_2330, "instrument_id": "eq:2317", "symbol": "2317.TW", "normalised_underlying": "2317",
+            "quantity": 5.0, "average_entry_price": 200.0, "costs": 1.0,
+            "opened_session": "2026-12-02", "last_fill_session": "2026-12-02",
+        }
+
+        def saved_and_book(revision, fill_count, cash, lineage, rows):
+            total_costs = round(sum(float(r.get("costs") or 0.0) for r in rows), 6)
+            saved = {
+                "initial_cash": 100_000.0, "cash": cash, "fill_count": fill_count,
+                "ledger_revision": revision, "realized_pnl": 0.0, "total_costs": total_costs,
+                "instrument_positions": rows, "binding_lineage": list(lineage),
+                "turnover_by_session": {"2026-12-02": 1600.0},
+            }
+            return saved, {**ledger_book_from_state(saved), "ledger_revision": revision}
+
+        def future_fill(minute=2):
+            ev = F.fill("new-qff-2", "new", 2, 1, 100, minute)
+            ev["created_at"] = f"2026-12-02T10:{minute:02d}:00Z"
+            ev["metadata"].update(
+                symbol="2330.TW", instrument_id="ssf:QFF:202612", kind="stock_future",
+                contract_month="202612", multiplier=2000.0, initial_margin_reserved=40_000.0,
+                currency="TWD", broker="paper-broker", decision_id="dec-2", reason_code="fut_entry",
+                fee=2, tax=0, paper_account=identity, ledger_cash=99_397.0,
+            )
+            return ev
+
+        def eq_fill(minute=5):
+            ev = F.fill("new-2317-3", "new", 3, 5, 200, minute)
+            ev["created_at"] = f"2026-12-02T10:{minute:02d}:00Z"
+            ev["metadata"].update(
+                symbol="2317.TW", currency="TWD", broker="paper-broker",
+                decision_id="dec-3", reason_code="eq_entry", fee=1, tax=0,
+                paper_account=identity, ledger_cash=98_396.0,
+            )
+            return ev
+
+        self.send(self.rows[0])
+        if with_old_book:
+            self.send(self.hb(self.base, "old", "q1", "2026-12-02T08:00:00Z"))
+            _, old_book = saved_and_book(5, 1, 99_399.0, ("old",), [row_2330])
+            self.send(self.snap(self.base, "old", "book-old", "2026-12-02T08:05:00Z",
+                                old_book, "marks_unavailable"))
+        return identity, row_2330, row_qff, row_2317, saved_and_book, future_fill, eq_fill
+
+    def test_post_proof_futures_history_refusal_keeps_new_fill_facts_replay_and_probe(self):
+        compare_account = _probe_compare_account()
+        identity, row_2330, row_qff, row_2317, saved_and_book, future_fill, eq_fill = (
+            self._connected_setup_with_labeled_old_book()
+        )
+        self.heartbeat(0)
+        self.snapshot(refusal("paper_ledger_book_unsaved"), 1)
+        f2 = future_fill(2)
+        self.rows.append(f2)
+        out = self.send(f2)
+        self.assertEqual((out["executed_trade_count"], out["total_trades"]), (1, 1))  # held old fill waits
+        self.heartbeat(3)
+        saved_2, book_2 = saved_and_book(6, 2, 99_397.0, ("old", "new"), [row_2330, row_qff])
+        out = self.snapshot(book_2, 4)
+        self.assertEqual((out["positions_source"], out["executed_trade_count"], out["total_trades"]),
+                         ("ledger_book", 2, 2))
+        self.assertEqual(compare_account(saved_2, out, self.bindings[1]), [])
+
+        # Next heartbeat retries history recovery and fails with the futures settlement refusal.
+        out = self.heartbeat(5)
+        self.assertEqual(out.get("_paper_account_recovery_error"),
+                         "paper_account_futures_recovery_requires_settlement_history")
+        self.assertEqual(out["positions_source"], "ledger_book")
+        self.assertNotIn("positions_status", out)
+        before_recompute_pos = dict(out.get("_positions_by_symbol") or {})
+        before_recompute_cost = dict(out.get("_cost_by_symbol") or {})
+        before_fill_log = list(out.get("_book_fill_log") or [])
+
+        # New fill #3 and snapshot #3 must update counters, last_fill, labels and probe, while withholding recompute.
+        f3 = eq_fill(6)
+        self.rows.append(f3)
+        out = self.send(f3)
+        saved_3, book_3 = saved_and_book(7, 3, 98_396.0, ("old", "new"), [row_2330, row_qff, row_2317])
+        out = self.snapshot(book_3, 7)
+        self.assertEqual((out["executed_trade_count"], out["total_trades"], out["ledger_cash_fill_count"]),
+                         (3, 3, 3))
+        self.assertEqual(out["last_fill"]["symbol"], "2317.TW")
+        self.assertEqual(out["positions_source"], "ledger_book")
+        self.assertEqual(compare_account(saved_3, out, self.bindings[1]), [])
+        by_key = {(r["instrument_id"] if r.get("kind") == "stock_future" else r["symbol"]): r for r in out["positions"]}
+        self.assertEqual((by_key["2317.TW"]["currency"], by_key["2317.TW"]["broker_id"],
+                          by_key["2317.TW"]["decision_id"], by_key["2317.TW"]["reason_code"]),
+                         ("TWD", "paper-broker", "dec-3", "eq_entry"))
+        self.assertEqual(by_key["ssf:QFF:202612"]["margin_reserved"], 40_000.0)
+        self.assertEqual(out.get("_positions_by_symbol") or {}, before_recompute_pos)
+        self.assertEqual(out.get("_cost_by_symbol") or {}, before_recompute_cost)
+        self.assertEqual(out.get("_book_fill_log") or [], before_fill_log)
+        self.assertIsNot(out.get("_book_fill_log_complete"), True)
+
+        # Replaying #3 or #2 (same event_id or fresh event_id with same ledger_fill_count) must not double-count.
+        for replay_ev in (f3, {**f3, "event_id": "new-2317-3-replay"},
+                          f2, {**f2, "event_id": "new-qff-2-replay"}):
+            out = self.send(replay_ev)
+            self.assertEqual((out["executed_trade_count"], out["total_trades"]), (3, 3))
+            self.assertEqual(out["last_fill"]["symbol"], "2317.TW")
+        self.assertEqual(compare_account(saved_3, out, self.bindings[1]), [])
+
+    def test_post_proof_future_fill_after_history_refusal_keeps_fallback_margin_labels_and_probe(self):
+        compare_account = _probe_compare_account()
+        _identity, row_2330, row_qff, _row_2317, saved_and_book, future_fill, _eq_fill = (
+            self._connected_setup_with_labeled_old_book()
+        )
+        self.heartbeat(0)
+        self.snapshot(refusal("paper_ledger_book_unsaved"), 1)
+        f2 = future_fill(2)
+        # Future fill is already in durable history before telemetry sees the fill event.
+        self.rows.append(f2)
+        self.heartbeat(3)
+        saved_2, book_2 = saved_and_book(6, 2, 99_397.0, ("old", "new"), [row_2330, row_qff])
+        out = self.snapshot(book_2, 4)
+        self.assertEqual(out["positions_source"], "ledger_book")
+        # Next heartbeat fails recovery because durable history contains the stock future.
+        out = self.heartbeat(5)
+        self.assertEqual(out.get("_paper_account_recovery_error"),
+                         "paper_account_futures_recovery_requires_settlement_history")
+        before_qff = next(r for r in out["positions"] if r.get("instrument_id") == "ssf:QFF:202612")
+        self.assertEqual(before_qff["margin_reserved"], 0.0)
+
+        # Now the stock-future fill arrives for the first time after proof+refusal.
+        out = self.send(f2)
+        self.assertEqual((out["executed_trade_count"], out["total_trades"]), (2, 2))
+        self.assertEqual(out["last_fill"]["instrument_id"], "ssf:QFF:202612")
+        qff = next(r for r in out["positions"] if r.get("instrument_id") == "ssf:QFF:202612")
+        self.assertEqual((qff["margin_reserved"], qff["currency"], qff["broker_id"],
+                          qff["decision_id"], qff["reason_code"]),
+                         (40_000.0, "TWD", "paper-broker", "dec-2", "fut_entry"))
+        self.assertNotIn("ssf:QFF:202612", out.get("_positions_by_symbol") or {})
+        self.assertNotIn("ssf:QFF:202612", out.get("_cost_by_symbol") or {})
+        self.assertEqual(compare_account(saved_2, out, self.bindings[1]), [])
+
+        for replay_ev in (f2, {**f2, "event_id": "new-qff-2-replay"}):
+            out = self.send(replay_ev)
+            self.assertEqual((out["executed_trade_count"], out["total_trades"]), (2, 2))
+        qff = next(r for r in out["positions"] if r.get("instrument_id") == "ssf:QFF:202612")
+        self.assertEqual(qff["margin_reserved"], 40_000.0)
+
+    def test_published_book_preserves_account_validation_and_no_book_still_gates_fills(self):
+        with self.subTest("mismatch_after_post_proof_refusal_on_published_book"):
+            identity, row_2330, row_qff, _row_2317, saved_and_book, future_fill, eq_fill = (
+                self._connected_setup_with_labeled_old_book()
+            )
+            self.heartbeat(0)
+            f2 = future_fill(2)
+            self.rows.append(f2)
+            self.send(f2)
+            _, book_2 = saved_and_book(6, 2, 99_397.0, ("old", "new"), [row_2330, row_qff])
+            self.snapshot(book_2, 4)
+            before = self.heartbeat(5)
+            self.assertEqual(before.get("_paper_account_recovery_error"),
+                             "paper_account_futures_recovery_requires_settlement_history")
+            bad = eq_fill(6)
+            bad["metadata"]["paper_account"] = {**identity, "capital_pool_id": "wrong-pool"}
+            out = self.send(bad)
+            self.assertEqual(out.get("_paper_account_recovery_error"), "paper_account_fill_account_mismatch")
+            self.assertEqual((out["executed_trade_count"], out["total_trades"]), (2, 2))
+            self.assertEqual(out["last_fill"]["instrument_id"], "ssf:QFF:202612")
+            self.assertNotIn("2317.TW", out.get("_currency_by_symbol") or {})
+            self.assertNotIn("2317.TW", out.get("_positions_by_symbol") or {})
+
+        with self.subTest("mismatch_when_paper_account_recovered_on_published_book"):
+            identity, row_2330, _row_qff, _row_2317, saved_and_book, _future_fill, eq_fill = (
+                self._connected_setup_with_labeled_old_book()
+            )
+            self.heartbeat(0)
+            _, book_1 = saved_and_book(6, 1, 99_399.0, ("old", "new"), [row_2330])
+            self.snapshot(book_1, 1)
+            ok = self.heartbeat(2)
+            self.assertEqual(ok["_paper_account"], identity)
+            bad = eq_fill(3)
+            bad["metadata"].update(ledger_fill_count=2, paper_account={**identity, "capital_pool_id": "wrong-pool"})
+            out = self.send(bad)
+            self.assertEqual(out.get("_paper_account_recovery_error"), "paper_account_fill_account_mismatch")
+            self.assertEqual((out["executed_trade_count"], out["total_trades"]), (1, 1))
+            self.assertNotIn("2317.TW", out.get("_currency_by_symbol") or {})
+            # Subsequent fill stays gated while fill account mismatch is active.
+            next_fill = eq_fill(4)
+            next_fill["event_id"] = "new-2317-2b"
+            next_fill["metadata"]["ledger_fill_count"] = 2
+            out = self.send(next_fill)
+            self.assertEqual((out["executed_trade_count"], out["total_trades"]), (1, 1))
+            self.assertNotIn("2317.TW", out.get("_currency_by_symbol") or {})
+
+        with self.subTest("no_book_still_gates_fills_on_recovery_error"):
+            _identity, _row_2330, _row_qff, _row_2317, _saved_and_book, future_fill, eq_fill = (
+                self._connected_setup_with_labeled_old_book(with_old_book=False)
+            )
+            f2 = future_fill(2)
+            self.rows.append(f2)
+            out = self.heartbeat(0)
+            self.assertEqual(out.get("_paper_account_recovery_error"),
+                             "paper_account_futures_recovery_requires_settlement_history")
+            self.assertEqual((out["positions_status"], out["positions"]), ("unavailable", []))
+            out = self.send(eq_fill(3))
+            self.assertEqual((out["positions_status"], out["positions"]), ("unavailable", []))
+            self.assertEqual(out.get("executed_trade_count"), None)
+            self.assertNotIn("2317.TW", out.get("_currency_by_symbol") or {})
+            self.assertNotIn("2317.TW", out.get("_positions_by_symbol") or {})
 
 
 class StaleSnapshots(unittest.TestCase):

@@ -105,6 +105,12 @@ _SWITCH_BOUND_REASON = "ledger_book_pending_after_binding_switch"
 _LABEL_MAP_KEYS = ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key", "_instrument_by_key")
 _LABEL_SPILL_KEY = "_label_spill"  # labels over the bound while open rows are not certain
 _PRE_BOOK_OPEN_QTY_KEY = "_pre_book_open_qty"  # net open qty from counted fills before the first usable book
+_FILL_VALIDATION_ERRORS = frozenset({
+    "paper_account_fill_account_mismatch",
+    "paper_account_projection_pending_limit",
+    "paper_account_committed_fill_sequence_gap",
+})
+_PAPER_ACCOUNT_IDENTITY_KEYS = ("tenant_id", "runtime_id", "capital_pool_id", "deployment_mode")
 # What a proven same-account replacement keeps without the history recovery.
 _ACCOUNT_CARRY_KEYS = (
     *_PAPER_ACCOUNT_SERIES_KEYS, "ledger_book", *_LABEL_MAP_KEYS,
@@ -112,6 +118,26 @@ _ACCOUNT_CARRY_KEYS = (
     "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead", "_fills_since_book",
     _LABEL_SPILL_KEY, _PRE_BOOK_OPEN_QTY_KEY,
 )
+
+
+def _fill_paper_account_mismatch(current: dict[str, Any], raw_account: Any) -> bool:
+    """Validate explicit fill paper_account metadata even before _paper_account is recovered."""
+    stored = current.get("ledger_book")
+    book_account = stored.get("paper_account") if isinstance(stored, dict) else None
+    if isinstance(book_account, dict):
+        return raw_account != book_account
+    if current.get("deployment_stage") == "paper":
+        if not isinstance(raw_account, dict) or set(raw_account) != set(_PAPER_ACCOUNT_IDENTITY_KEYS):
+            return True
+        if raw_account.get("deployment_mode") != "paper":
+            return True
+        for key in ("tenant_id", "runtime_id", "capital_pool_id"):
+            val = raw_account.get(key)
+            if not isinstance(val, str) or not val:
+                return True
+            if current.get(key) and val != current[key]:
+                return True
+    return False
 
 
 def _facts_kind(facts: Any) -> str:
@@ -2798,28 +2824,49 @@ class RuntimeSummaryProjectionStore:
                     current["_pending_decision_by_instrument"] = pending_decisions
 
             replayed_fill = event.get("event_id") in current.get("_paper_account_replayed_event_ids", [])
-            if event_type == "paper_fill_simulated" and current.get("_paper_account") and not replayed_fill:
-                if metadata.get("paper_account") != current["_paper_account"]:
-                    current["_paper_account_recovery_error"] = "paper_account_fill_account_mismatch"
-                count = metadata.get("ledger_fill_count")
-                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
-                    current["ledger_fill_count"] = max(int(current.get("ledger_fill_count") or 0), count)
-                    watermark = int(current.get("_paper_account_fill_watermark") or 0)
-                    pending_counts = set(current.get("_paper_account_pending_fill_counts") or [])
-                    replayed_fill = count <= watermark or count in pending_counts
-                    if not replayed_fill:
-                        pending_counts.add(count)
-                        while watermark + 1 in pending_counts:
-                            watermark += 1
-                            pending_counts.remove(watermark)
-                        if len(pending_counts) > _MAX_PENDING_COST_FILLS:
-                            current["_paper_account_recovery_error"] = "paper_account_projection_pending_limit"
-                        current["_paper_account_fill_watermark"] = watermark
-                        current["_paper_account_pending_fill_counts"] = sorted(pending_counts)[:_MAX_PENDING_COST_FILLS]
-                else:
-                    current["_paper_account_recovery_error"] = "paper_account_committed_fill_sequence_gap"
-            if (event_type == "paper_fill_simulated" and not replayed_fill
-                    and not current.get("_paper_account_recovery_error")):
+            fill_account_mismatch = False
+            if event_type == "paper_fill_simulated" and not replayed_fill:
+                if current.get("_paper_account"):
+                    if metadata.get("paper_account") != current["_paper_account"]:
+                        fill_account_mismatch = True
+                        current["_paper_account_recovery_error"] = "paper_account_fill_account_mismatch"
+                    else:
+                        count = metadata.get("ledger_fill_count")
+                        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                            current["ledger_fill_count"] = max(int(current.get("ledger_fill_count") or 0), count)
+                            watermark = int(current.get("_paper_account_fill_watermark") or 0)
+                            pending_counts = set(current.get("_paper_account_pending_fill_counts") or [])
+                            replayed_fill = count <= watermark or count in pending_counts
+                            if not replayed_fill:
+                                pending_counts.add(count)
+                                while watermark + 1 in pending_counts:
+                                    watermark += 1
+                                    pending_counts.remove(watermark)
+                                if len(pending_counts) > _MAX_PENDING_COST_FILLS:
+                                    current["_paper_account_recovery_error"] = "paper_account_projection_pending_limit"
+                                current["_paper_account_fill_watermark"] = watermark
+                                current["_paper_account_pending_fill_counts"] = sorted(pending_counts)[:_MAX_PENDING_COST_FILLS]
+                        else:
+                            current["_paper_account_recovery_error"] = "paper_account_committed_fill_sequence_gap"
+                elif metadata.get("paper_account") is not None:
+                    if _fill_paper_account_mismatch(current, metadata.get("paper_account")):
+                        fill_account_mismatch = True
+                        current["_paper_account_recovery_error"] = "paper_account_fill_account_mismatch"
+            recovery_error = current.get("_paper_account_recovery_error")
+            published_book_for_fill = (
+                bool(recovery_error)
+                and recovery_error not in _FILL_VALIDATION_ERRORS
+                and isinstance(current.get("ledger_book"), dict)
+                and not self._book_superseded(current)
+            )
+            allow_fill_facts = (
+                event_type == "paper_fill_simulated"
+                and not replayed_fill
+                and not fill_account_mismatch
+                and (not recovery_error or published_book_for_fill)
+            )
+            allow_fill_recompute = allow_fill_facts and not recovery_error
+            if allow_fill_facts:
                 symbol = metadata.get("symbol") or metrics.get("symbol")
                 fill_qty = metrics.get("fill_quantity")
                 fill_price = metrics.get("fill_price")
@@ -2872,28 +2919,31 @@ class RuntimeSummaryProjectionStore:
                         [*counted_list, fill_event_id] if fill_event_id else counted_list)[-_COUNTED_FILL_IDS_LIMIT:]
                     current["_counted_fill_through"] = through
                     current["_counted_fill_ahead"] = format(bits, "x")
-                    if "_book_fill_log" not in current:
-                        current["_book_fill_log_complete"] = int(
-                            current.get("executed_trade_count") or 0
-                        ) == 0
-                    # The paper ledger's cash after this fill, kept so readers
-                    # (the expression-layer inputs) can size against published
-                    # truth. The highest ledger fill count wins, so a late or
-                    # replayed fill cannot move cash backwards.
-                    raw_cash = metadata.get("ledger_cash")
-                    usable_fill_cash = (
-                        usable_lfc
-                        and isinstance(raw_cash, (int, float))
-                        and not isinstance(raw_cash, bool)
-                        and math.isfinite(float(raw_cash))
-                    )
-                    if (
-                        usable_fill_cash
-                        and raw_lfc >= int(current.get("ledger_cash_fill_count") or 0)
-                    ):
-                        current["ledger_cash"] = float(raw_cash)
-                        current["ledger_cash_fill_count"] = raw_lfc
-                        current["ledger_cash_as_of"] = event_time
+                    if allow_fill_recompute:
+                        if "_book_fill_log" not in current:
+                            current["_book_fill_log_complete"] = int(
+                                current.get("executed_trade_count") or 0
+                            ) == 0
+                        # The paper ledger's cash after this fill, kept so readers
+                        # (the expression-layer inputs) can size against published
+                        # truth. The highest ledger fill count wins, so a late or
+                        # replayed fill cannot move cash backwards.
+                        raw_cash = metadata.get("ledger_cash")
+                        usable_fill_cash = (
+                            usable_lfc
+                            and isinstance(raw_cash, (int, float))
+                            and not isinstance(raw_cash, bool)
+                            and math.isfinite(float(raw_cash))
+                        )
+                        if (
+                            usable_fill_cash
+                            and raw_lfc >= int(current.get("ledger_cash_fill_count") or 0)
+                        ):
+                            current["ledger_cash"] = float(raw_cash)
+                            current["ledger_cash_fill_count"] = raw_lfc
+                            current["ledger_cash_as_of"] = event_time
+                    elif current.get("_book_fill_log_complete") is True:
+                        current["_book_fill_log_complete"] = False
                     trade_count = int(current.get("executed_trade_count") or 0) + 1
                     current["executed_trade_count"] = trade_count
                     # total_trades may also arrive via metrics; the executed counter is
@@ -2914,7 +2964,7 @@ class RuntimeSummaryProjectionStore:
                         and math.isfinite(float(fill_price))
                         and float(fill_price) > 0.0
                     )
-                    if current.get("_book_fill_log_complete") is True:
+                    if allow_fill_recompute and current.get("_book_fill_log_complete") is True:
                         fill_log = list(current.get("_book_fill_log") or [])
                         if len(fill_log) >= _MAX_BOOK_FILL_LOG:
                             current["_book_fill_log_complete"] = False
@@ -2998,81 +3048,84 @@ class RuntimeSummaryProjectionStore:
                             if fill_descriptor.get("instrument_id"):
                                 current["_instrument_by_key"] = _newest_put(
                                     current.get("_instrument_by_key"), pos_key, dict(fill_descriptor))
-                        positions = current.get("_positions_by_symbol")
-                        positions = (
-                            dict(positions)
-                            if isinstance(positions, dict)
-                            else {}
-                        )
-                        if isinstance(fill_qty, (int, float)) and not isinstance(
-                            fill_qty, bool
-                        ):
-                            positions[pos_key] = float(
-                                positions.get(pos_key, 0.0)
-                            ) + float(fill_qty)
-                        current["_positions_by_symbol"] = positions
-
-                    if (
-                        not current.get("_cost_withheld")
-                        and usable_lfc
-                        and usable_symbol
-                        and usable_qty
-                        and usable_price
-                    ):
-                        cost_by_symbol = current.get("_cost_by_symbol")
-                        if not isinstance(cost_by_symbol, dict):
-                            cost_by_symbol = {}
-                        else:
-                            cost_by_symbol = dict(cost_by_symbol)
-                        if raw_lfc == applied_lfc + 1:
-                            cost_by_symbol[pos_key] = _fold_symbol_cost(
-                                cost_by_symbol.get(pos_key),
-                                float(fill_qty),
-                                float(fill_price),
-                                fill_multiplier,
-                                fill_cost,
-                                fill_descriptor.get("kind"),
+                        if allow_fill_recompute:
+                            positions = current.get("_positions_by_symbol")
+                            positions = (
+                                dict(positions)
+                                if isinstance(positions, dict)
+                                else {}
                             )
-                            applied_lfc += 1
-                            while str(applied_lfc + 1) in pending_fills:
-                                next_fill = pending_fills.pop(str(applied_lfc + 1))
-                                next_sym = str(next_fill["symbol"])
-                                cost_by_symbol[next_sym] = _fold_symbol_cost(
-                                    cost_by_symbol.get(next_sym),
-                                    float(next_fill["quantity"]),
-                                    float(next_fill["price"]),
-                                    float(next_fill.get("multiplier") or 1.0),
-                                    next_fill.get("cost"),
-                                    next_fill.get("kind"),
+                            if isinstance(fill_qty, (int, float)) and not isinstance(
+                                fill_qty, bool
+                            ):
+                                positions[pos_key] = float(
+                                    positions.get(pos_key, 0.0)
+                                ) + float(fill_qty)
+                            current["_positions_by_symbol"] = positions
+
+                    if allow_fill_recompute:
+
+                        if (
+                            not current.get("_cost_withheld")
+                            and usable_lfc
+                            and usable_symbol
+                            and usable_qty
+                            and usable_price
+                        ):
+                            cost_by_symbol = current.get("_cost_by_symbol")
+                            if not isinstance(cost_by_symbol, dict):
+                                cost_by_symbol = {}
+                            else:
+                                cost_by_symbol = dict(cost_by_symbol)
+                            if raw_lfc == applied_lfc + 1:
+                                cost_by_symbol[pos_key] = _fold_symbol_cost(
+                                    cost_by_symbol.get(pos_key),
+                                    float(fill_qty),
+                                    float(fill_price),
+                                    fill_multiplier,
+                                    fill_cost,
+                                    fill_descriptor.get("kind"),
                                 )
                                 applied_lfc += 1
-                            current["_cost_by_symbol"] = cost_by_symbol
-                            current["_cost_applied_fill_count"] = applied_lfc
-                            if pending_fills:
-                                current["_cost_pending_fills"] = pending_fills
-                            else:
-                                current.pop("_cost_pending_fills", None)
-                        else:
-                            if len(pending_fills) >= _MAX_PENDING_COST_FILLS:
-                                _withhold_cost(current)
-                            else:
-                                pending_fills[str(raw_lfc)] = {
-                                    "symbol": pos_key,
-                                    "quantity": float(fill_qty),
-                                    "price": float(fill_price),
-                                    "multiplier": fill_multiplier,
-                                    "cost": fill_cost,
-                                    "kind": fill_descriptor.get("kind"),
-                                }
-                                current["_cost_pending_fills"] = pending_fills
+                                while str(applied_lfc + 1) in pending_fills:
+                                    next_fill = pending_fills.pop(str(applied_lfc + 1))
+                                    next_sym = str(next_fill["symbol"])
+                                    cost_by_symbol[next_sym] = _fold_symbol_cost(
+                                        cost_by_symbol.get(next_sym),
+                                        float(next_fill["quantity"]),
+                                        float(next_fill["price"]),
+                                        float(next_fill.get("multiplier") or 1.0),
+                                        next_fill.get("cost"),
+                                        next_fill.get("kind"),
+                                    )
+                                    applied_lfc += 1
                                 current["_cost_by_symbol"] = cost_by_symbol
                                 current["_cost_applied_fill_count"] = applied_lfc
-                    else:
-                        _withhold_cost(current)
+                                if pending_fills:
+                                    current["_cost_pending_fills"] = pending_fills
+                                else:
+                                    current.pop("_cost_pending_fills", None)
+                            else:
+                                if len(pending_fills) >= _MAX_PENDING_COST_FILLS:
+                                    _withhold_cost(current)
+                                else:
+                                    pending_fills[str(raw_lfc)] = {
+                                        "symbol": pos_key,
+                                        "quantity": float(fill_qty),
+                                        "price": float(fill_price),
+                                        "multiplier": fill_multiplier,
+                                        "cost": fill_cost,
+                                        "kind": fill_descriptor.get("kind"),
+                                    }
+                                    current["_cost_pending_fills"] = pending_fills
+                                    current["_cost_by_symbol"] = cost_by_symbol
+                                    current["_cost_applied_fill_count"] = applied_lfc
+                        else:
+                            _withhold_cost(current)
 
-                    if current.get("_corporate_action_log"):
-                        _recompute_book_with_corporate_actions(current)
-                        rebuild_positions_needed = True
+                        if current.get("_corporate_action_log"):
+                            _recompute_book_with_corporate_actions(current)
+                            rebuild_positions_needed = True
 
                     if symbol is not None:
                         rebuild_positions_needed = True
