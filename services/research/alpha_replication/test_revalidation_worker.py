@@ -20,6 +20,7 @@ from .queue import AlphaReplicationQueue
 from services.research.alpha_replication.revalidation_worker import (
     CARD_MARKET_READ,
     MARKET_READ_REFUSED,
+    MARKET_READ_RETENTION_PENDING,
     MARKET_WORK_DONE,
     AlphaRevalidationWorker,
     EvaluationDeferred,
@@ -33,10 +34,12 @@ from services.research.alpha_replication.revalidation_worker import (
 def _no_leaked_market_flags():
     CARD_MARKET_READ.clear()
     MARKET_READ_REFUSED.clear()
+    MARKET_READ_RETENTION_PENDING.clear()
     MARKET_WORK_DONE.clear()
     yield
     CARD_MARKET_READ.clear()
     MARKET_READ_REFUSED.clear()
+    MARKET_READ_RETENTION_PENDING.clear()
     MARKET_WORK_DONE.clear()
 
 

@@ -834,11 +834,16 @@ def test_memory_retained_by_a_gate_whose_receipt_failed_still_replaces_the_image
 
 @pytest.fixture(autouse=True)
 def _no_leaked_market_flags():
-    from services.research.alpha_replication.revalidation_worker import CARD_MARKET_READ, MARKET_READ_REFUSED
+    from services.research.alpha_replication.revalidation_worker import (
+        CARD_MARKET_READ,
+        MARKET_READ_REFUSED,
+        MARKET_READ_RETENTION_PENDING,
+    )
 
     yield
     CARD_MARKET_READ.clear()
     MARKET_READ_REFUSED.clear()
+    MARKET_READ_RETENTION_PENDING.clear()
     replication_controller.MARKET_WORK_DONE.clear()
     replication_controller.TEMPLATE_WAITING.clear()
 
@@ -1654,3 +1659,252 @@ def test_failed_tick_after_late_refusal_preserves_refusal_throttling(tmp_path, m
     replication_controller.replace_process_image_for_card(tick4)
     assert sim["replaced"] == 1
     assert queue.get_entry("tenant-a", card_p["strategy_spec_id"])["attempt_count"] == 0
+
+
+def test_timed_out_survivorship_read_delayed_retention_recovers_small_card_with_throttle_and_control(
+        tmp_path, monkeypatch):
+    """A timed-out survivorship daemon in ``_process_entry`` can retain heap only after the market lock is
+    released. While alive, subsequent cards defer with ``survivorship_read_in_flight`` (0 loader calls, 0 execv);
+    once exited at 350 MiB, the unchanged guard refuses, ``MARKET_READ_REFUSED`` is promoted, and throttled
+    replacement recovers the queued small card (retaining 900s refusal throttling and 100 MiB no-exec control)."""
+    from services.research import template_demand_search as tds
+    from services.research.alpha_replication.revalidation_worker import (
+        MARKET_READ_RETENTION_PENDING,
+        SURVIVORSHIP_READ_IN_FLIGHT_REASON,
+        survivorship_read_in_flight,
+    )
+
+    assert tds.SURVIVORSHIP_READ_TIMEOUT_SECONDS == 90.0
+    sim: dict[str, Any] = {"rss": 100 * MIB, "delayed_rss": 350 * MIB, "replaced": 0, "clock": 0.0, "loads": 0}
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def stub_settled_dataset(**_kwargs: Any) -> dict[str, Any]:
+        sim["loads"] += 1
+        return {
+            "dataset_id": CURRENT,
+            "records": [{
+                "date": "2026-12-09",
+                "instrument": "2330.TW",
+                "close": 100.0,
+                "open": 99.0,
+                "high": 101.0,
+                "low": 98.0,
+                "volume": 1000.0,
+                "available_time": "2026-12-09T06:00:00Z",
+            }],
+        }
+
+    def blocked_attest(_root: Any, sessions: list[str], **_kwargs: Any) -> dict[str, Any]:
+        entered.set()
+        release.wait(5)
+        try:
+            return {
+                "schema_version": "survivorship_attestation.v1",
+                "store": "daily_bars",
+                "evidence_digest": "digest-1",
+                "includes_delisted": True,
+                "includes_suspended": True,
+                "window": {"first": sessions[0], "last": sessions[-1], "sessions": len(sessions)},
+                "delisted": {"attested": True, "reasons": [], "gaps": []},
+                "suspended": {"attested": True, "reasons": [], "gaps": []},
+            }
+        finally:
+            finished.set()
+
+    real_market_from_dataset = tds.market_from_dataset
+
+    def short_timeout_market_from_dataset(dataset: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["timeout_seconds"] = 0.1
+        return real_market_from_dataset(dataset, **kwargs)
+
+    monkeypatch.setattr(gmd, "load_settled_market_dataset", stub_settled_dataset)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", blocked_attest)
+    monkeypatch.setattr(tds, "_corporate_action_halts",
+                        lambda *a, **k: {"schema_version": "corporate_action_halts.v1", "status": "known", "windows": []})
+    monkeypatch.setattr(tds, "market_from_dataset", short_timeout_market_from_dataset)
+    from services.registry.candidate_pool import missing_survivorship_attestations
+
+    monkeypatch.setattr("services.registry.candidate_pool.market_survivorship_attested",
+                        lambda market: not missing_survivorship_attestations(market))
+
+    marker = replication_controller._REPLACED_FOR_REFUSED_READ_ENV
+    monkeypatch.setenv(marker, "")
+    monkeypatch.delenv(marker)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: sim["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        sim.update(rss=100 * MIB, replaced=sim["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", sim["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        revalidation_worker.MARKET_READ_REFUSED.clear()
+        MARKET_READ_RETENTION_PENDING.clear()
+        revalidation_worker.CARD_MARKET_READ.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+
+    real_resolver = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)
+    use_healthy = {"enabled": False}
+
+    def switched_resolver(binding: dict[str, Any]) -> dict[str, Any]:
+        if use_healthy["enabled"]:
+            return _current_dataset(binding)
+        return real_resolver(binding)
+
+    def wait_daemon_exit() -> None:
+        assert finished.wait(5)
+        for _ in range(200):
+            if not survivorship_read_in_flight():
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("survivorship read slot remained held")
+
+    try:
+        # Part A: delayed 350 MiB retention + in-flight exclusion + 900s refusal throttling.
+        dir_a = tmp_path / "part_a"
+        dir_a.mkdir()
+        slow_p, slow_e = _card(dir_a, "slow")
+        small_p, small_e = _card(dir_a, "small")
+        plain_spec = _strategy_spec(strategy_id="strat-plain-light")
+        plain_p = _queue_payload(strategy_spec_id="reg-plain-light-1.0.0", strategy_id="strat-plain-light")
+        plain_e = _registry_entry(plain_p, plain_spec)
+        queue_a, worker_a = _worker(dir_a, FakeAuthority(), resolver=switched_resolver,
+                                    probe=lambda: (sim["rss"], 768 * MIB))
+        for e in (slow_e, small_e, plain_e):
+            queue_a.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+        pr_a = Probe(dir_a, {
+            slow_p["strategy_spec_id"]: slow_e,
+            small_p["strategy_spec_id"]: small_e,
+            plain_p["strategy_spec_id"]: plain_e,
+        })
+
+        # Tick 1: slow times out at 0.1s; lightweight plain progresses; cards stay attempt 0.
+        t1 = pr_a.run(worker_a)
+        assert entered.is_set() and survivorship_read_in_flight()
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        assert not revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        assert "survivorship_read_timeout" in t1["deferred"][0]["reason"]
+        assert t1["card_evaluations"] == 0 and t1["market_evaluations"] == 0
+        assert sim["loads"] == 1
+        assert queue_a.get_entry("tenant-a", plain_p["strategy_spec_id"])["status"] == "rejected"
+        assert [r.metadata["strategy_spec_id"] for r in pr_a.gate_requests] == [plain_p["strategy_spec_id"]]
+        for p in (slow_p, small_p):
+            row = queue_a.get_entry("tenant-a", p["strategy_spec_id"])
+            assert row["status"] == "pending" and row["attempt_count"] == 0
+        _replace_after(t1)
+        assert sim["replaced"] == 0
+
+        # Tick 1b while daemon is still alive: excluded immediately with survivorship_read_in_flight, 0 loader calls.
+        t1b = pr_a.run(worker_a)
+        assert sim["loads"] == 1
+        assert all(d["reason"] == SURVIVORSHIP_READ_IN_FLIGHT_REASON for d in t1b["deferred"])
+        assert len(pr_a.gate_requests) == 1
+        _replace_after(t1b)
+        assert sim["replaced"] == 0
+
+        # Simulate daemon retaining 350 MiB ONLY AFTER tick returned, then exit & switch resolver.
+        sim["rss"] = sim["delayed_rss"]
+        release.set()
+        wait_daemon_exit()
+        use_healthy["enabled"] = True
+
+        # Tick 2: small & slow defer at 367001600+469762048:805306368, MARKET_READ_REFUSED promoted, 0 gate on cards.
+        t2 = pr_a.run(worker_a)
+        assert all(d["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+                   for d in t2["deferred"])
+        assert revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        assert len(pr_a.gate_requests) == 1
+        _replace_after(t2)
+        assert sim["replaced"] == 1 and os.environ.get(marker) == "1"
+
+        # Tick 3 in fresh image: evaluates small card (rank 0 ahead of data-deferred slow card) cleanly.
+        t3 = pr_a.run(worker_a)
+        assert t3["card_evaluations"] == 1
+        assert queue_a.get_entry("tenant-a", small_p["strategy_spec_id"])["status"] == "rejected"
+        assert queue_a.get_entry("tenant-a", small_p["strategy_spec_id"])["attempt_count"] == 1
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 0
+
+        # Complete recovery for slow too while verifying 900s refusal throttling on a 2nd timeout.
+        entered.clear()
+        release.clear()
+        finished.clear()
+        use_healthy["enabled"] = False
+        revalidation_worker.CARD_MARKET_READ.clear()
+        replication_controller.MARKET_WORK_DONE.clear()
+        sim["clock"] += 60.0
+
+        t4 = pr_a.run(worker_a)
+        assert "survivorship_read_timeout" in t4["deferred"][0]["reason"]
+        sim["rss"] = 350 * MIB
+        release.set()
+        wait_daemon_exit()
+        use_healthy["enabled"] = True
+
+        t5 = pr_a.run(worker_a)
+        assert t5["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        assert revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        _replace_after(t5)
+        assert sim["replaced"] == 1  # throttled within 900s window
+
+        sim["clock"] += replication_controller.REFUSED_READ_REPLACE_SECONDS
+        _replace_after(t5)
+        assert sim["replaced"] == 2  # allowed after 900s window
+
+        t6 = pr_a.run(worker_a)
+        assert t6["card_evaluations"] == 1
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["status"] == "rejected"
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 1
+        assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
+        assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+
+        # Part B: Control at 100 MiB (daemon finishes without raising RSS -> evaluates immediately with 0 execv).
+        exec_again()
+        os.environ.pop(marker, None)
+        sim["replaced"] = 0
+        sim["rss"] = 100 * MIB
+        entered.clear()
+        release.clear()
+        finished.clear()
+        use_healthy["enabled"] = False
+
+        dir_b = tmp_path / "part_b"
+        dir_b.mkdir()
+        ctrl_slow_p, ctrl_slow_e = _card(dir_b, "ctrl-slow")
+        ctrl_small_p, ctrl_small_e = _card(dir_b, "ctrl-small")
+        queue_b, worker_b = _worker(dir_b, FakeAuthority(), resolver=switched_resolver,
+                                    probe=lambda: (sim["rss"], 768 * MIB))
+        for e in (ctrl_slow_e, ctrl_small_e):
+            queue_b.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+        pr_b = Probe(dir_b, {
+            ctrl_slow_p["strategy_spec_id"]: ctrl_slow_e,
+            ctrl_small_p["strategy_spec_id"]: ctrl_small_e,
+        })
+
+        cb1 = pr_b.run(worker_b)
+        assert "survivorship_read_timeout" in cb1["deferred"][0]["reason"]
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        release.set()
+        wait_daemon_exit()
+        use_healthy["enabled"] = True
+
+        cb2 = pr_b.run(worker_b)
+        assert cb2["card_evaluations"] == 1 and sim["replaced"] == 0
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert queue_b.get_entry("tenant-a", ctrl_small_p["strategy_spec_id"])["status"] == "rejected"
+        assert queue_b.get_entry("tenant-a", ctrl_small_p["strategy_spec_id"])["attempt_count"] == 1
+    finally:
+        release.set()
+        if entered.is_set():
+            finished.wait(5)
+            for _ in range(200):
+                if not survivorship_read_in_flight():
+                    break
+                time.sleep(0.01)

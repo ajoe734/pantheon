@@ -181,6 +181,11 @@ MAX_CARD_EVALUATIONS_PER_TICK = 1
 # never waits: it is deferred, with a named reason and nothing spent, while a batch runs.
 MARKET_EVALUATION_LOCK = threading.Lock()
 TEMPLATE_BATCH_RUNNING_REASON = "template_evaluation_batch_running"
+SURVIVORSHIP_READ_IN_FLIGHT_REASON = "survivorship_read_in_flight"
+# Set when a refused/failed read exits while an abandoned survivorship daemon thread still holds
+# ``template_demand_search._SURVIVORSHIP_READ_SLOT``. That daemon may retain heap only after the market lock
+# was released, so the next admission/memory check promotes this to ``MARKET_READ_REFUSED`` once the guard closes.
+MARKET_READ_RETENTION_PENDING = threading.Event()
 # A whole-market read that started with the memory guard open and ended refused or failed can leave the guard closed:
 # late refusals (survivorship) come after the full load, and a template due check keeps what its boundary read built.
 # Set by ``note_refused_market_read``, read by the controller.
@@ -211,13 +216,54 @@ def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = N
     return reason
 
 
+def survivorship_read_in_flight() -> bool:
+    """True when an abandoned ``template_demand_search._read_survivorship`` daemon thread still holds its slot.
+
+    Non-blocking probe: acquires and immediately releases the single-slot semaphore. Never waits on the daemon."""
+    from services.research import template_demand_search as tds
+
+    slot = getattr(tds, "_SURVIVORSHIP_READ_SLOT", None)
+    if slot is None:
+        return False
+    if slot.acquire(blocking=False):
+        slot.release()
+        return False
+    return True
+
+
+def check_market_memory_or_in_flight(
+    probe: Callable[[], tuple[int | None, int | None]] | None = None,
+    increment_bytes: int | None = None,
+) -> str | None:
+    """Admission guard under ``MARKET_EVALUATION_LOCK``: refuse while an abandoned survivorship read is in flight,
+    or when RSS + increment exceeds the unchanged 90% / 448 MiB memory guard.
+
+    Also reconciles delayed retention from a prior timed-out survivorship read: once the daemon releases its slot,
+    if the guard is now closed ``MARKET_READ_REFUSED`` is set so throttled replacement can recover; otherwise the
+    pending marker is cleared."""
+    if survivorship_read_in_flight():
+        MARKET_READ_RETENTION_PENDING.set()
+        return SURVIVORSHIP_READ_IN_FLIGHT_REASON
+    reason = memory_refusal(probe, increment_bytes)
+    if MARKET_READ_RETENTION_PENDING.is_set():
+        if reason:
+            MARKET_READ_REFUSED.set()
+        MARKET_READ_RETENTION_PENDING.clear()
+    return reason
+
+
 def note_refused_market_read(probe: Callable[[], tuple[int | None, int | None]] | None = None,
                              increment_bytes: int | None = None) -> None:
-    """After a refused or failed read that began with the guard open: remember it if its heap now closes the guard.
+    """After a refused or failed read that began with the guard open: remember it if its heap now closes the guard,
+    or if an abandoned survivorship reader is still in flight and may retain heap after unlock.
 
-    Measured, not inferred from the error: a refusal that loaded nothing leaves the guard open and marks nothing."""
+    Checks the survivorship slot BEFORE sampling RSS so a daemon that finishes allocating and releases its slot
+    concurrently is observed either as in-flight (pending) or in the immediately following RSS sample."""
+    if survivorship_read_in_flight():
+        MARKET_READ_RETENTION_PENDING.set()
     if memory_refusal(probe, increment_bytes):
         MARKET_READ_REFUSED.set()
+        MARKET_READ_RETENTION_PENDING.clear()
 
 
 def release_free_memory() -> None:
@@ -956,7 +1002,7 @@ class AlphaRevalidationWorker:
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
             raise EvaluationDeferred(TEMPLATE_BATCH_RUNNING_REASON, market_scoped=True)
         try:
-            reason = self._memory_refusal()
+            reason = check_market_memory_or_in_flight(self._memory_probe, self._memory_increment_bytes)
             if reason:
                 raise EvaluationDeferred(reason, market_scoped=True)
             if not self._queue.renew_claim(

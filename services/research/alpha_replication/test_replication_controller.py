@@ -36,6 +36,7 @@ from services.research.alpha_replication.replication_controller import (
 from services.research.alpha_replication.revalidation_worker import (
     CARD_MARKET_READ,
     MARKET_READ_REFUSED,
+    MARKET_READ_RETENTION_PENDING,
     MARKET_EVALUATION_LOCK,
     TEMPLATE_BATCH_RUNNING_REASON,
 )
@@ -885,6 +886,7 @@ def _reset_image():
     replication_controller.TEMPLATE_WAITING.clear()
     replication_controller.TEMPLATE_STEP_DONE.clear()
     MARKET_READ_REFUSED.clear()
+    MARKET_READ_RETENTION_PENDING.clear()
     CARD_MARKET_READ.clear()
     os.environ.pop(replication_controller._REPLACED_FOR_REFUSED_READ_ENV, None)
     os.environ.pop(replication_controller._TEMPLATE_TURN_ENV, None)
@@ -1279,23 +1281,35 @@ def test_template_turn_wait_refreshes_health_file_and_wakes_on_failed_real_sched
     state = ControllerState(controller_id="c", controller_name="alpha-replication-controller",
                             tenant_id="tenant-a", environment="dev", deployment={"git_sha": "t"})
     store.save(state)
-    stale_time = time.time() - 60.0
+    stale_time = 1_000_000.0
     os.utime(state_path, (stale_time, stale_time))
 
+    clock = [0.0]
+    wait_timeouts: list[float] = []
     save_times: list[float] = []
     real_save = store.save
 
     def spying_save(s: ControllerState) -> None:
-        save_times.append(time.monotonic())
+        save_times.append(clock[0])
         real_save(s)
 
+    def fake_wait(timeout: float | None = None) -> bool:
+        assert timeout is not None
+        wait_timeouts.append(timeout)
+        clock[0] += timeout
+        return False
+
     monkeypatch.setattr(store, "save", spying_save)
-    monkeypatch.setattr(replication_controller, "TEMPLATE_TURN_WAIT_SECONDS", 0.22)
-    config = mock.Mock(evaluation_heartbeat_seconds=0.05)
-    assert replication_controller._wait_for_template_turn(config, state, store) is False
-    assert len(save_times) >= 3
-    assert max(b - a for a, b in zip(save_times, save_times[1:])) < 0.15
-    assert state_path.stat().st_mtime > stale_time + 30.0
+    monkeypatch.setattr(replication_controller, "TEMPLATE_TURN_WAIT_SECONDS", 300)
+    config = mock.Mock(evaluation_heartbeat_seconds=60.0)
+    with (
+        mock.patch.object(replication_controller.time, "monotonic", lambda: clock[0]),
+        mock.patch.object(replication_controller.TEMPLATE_STEP_DONE, "wait", side_effect=fake_wait),
+    ):
+        assert replication_controller._wait_for_template_turn(config, state, store) is False
+    assert save_times == [0.0, 60.0, 120.0, 180.0, 240.0, 300.0]
+    assert wait_timeouts == [60.0, 60.0, 60.0, 60.0, 60.0]
+    assert state_path.stat().st_mtime > stale_time
 
     # End-to-end main() with real scheduler thread (check_seconds=3600), due=True, _templates raising:
     from services.research.alpha_templates import schedule
@@ -1339,13 +1353,218 @@ def test_template_turn_wait_refreshes_health_file_and_wakes_on_failed_real_sched
     monkeypatch.setattr(replication_controller, "run_controller_tick", lambda **kw: tick_calls.append(1) or {})
     monkeypatch.setenv(replication_controller._TEMPLATE_TURN_ENV, "1")
 
-    started_at = time.monotonic()
+    wait_results: list[bool] = []
+    real_wait = replication_controller._wait_for_template_turn
+
+    def spying_wait_for_turn(cfg: Any, st: Any, str_store: Any) -> bool:
+        woke = real_wait(cfg, st, str_store)
+        wait_results.append(woke)
+        return woke
+
+    monkeypatch.setattr(replication_controller, "_wait_for_template_turn", spying_wait_for_turn)
+    result: list[int] = []
+    errors: list[BaseException] = []
+
+    def run_main() -> None:
+        try:
+            result.append(replication_controller.main())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=run_main, daemon=True)
+    t.start()
     try:
-        assert replication_controller.main() == 0
+        t.join(timeout=10.0)
     finally:
         for ev in captured_stop:
             ev.set()
-    elapsed = time.monotonic() - started_at
-    assert elapsed < 5.0
+        if t.is_alive():
+            t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert errors == []
+    assert result == [0]
+    assert wait_results == [True]
     assert tick_calls == [1]
     assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+
+
+def test_timed_out_survivorship_read_excludes_template_and_card_reads_until_safe_and_recovers(tmp_path, monkeypatch):
+    """A timed-out survivorship daemon still holds ``_SURVIVORSHIP_READ_SLOT`` after ``card_evaluation_readiness``
+    returns and unlocks ``MARKET_EVALUATION_LOCK``. While in flight, competing template boundary/batch steps and
+    card readiness loads must be excluded without unbounded waits (``weekly_limit`` still runs with 0 reads), and
+    delayed RSS retention after the daemon exits must promote to ``MARKET_READ_REFUSED`` so throttled replacement
+    recovers on the unchanged 90% / 448 MiB / 768 MiB guard."""
+    from services.research import template_demand_search as tds
+    from services.research.alpha_replication import card_production_wiring as wiring
+    from services.research.alpha_replication.revalidation_worker import (
+        SURVIVORSHIP_READ_IN_FLIGHT_REASON,
+        survivorship_read_in_flight,
+    )
+    from services.research.alpha_templates import schedule
+
+    assert tds.SURVIVORSHIP_READ_TIMEOUT_SECONDS == 90.0
+    image: dict[str, Any] = {"rss": 100 * _MIB, "delayed_rss": 350 * _MIB, "replaced": 0, "clock": 0.0}
+    loader_calls = 0
+    boundary_calls = 0
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def stub_settled_dataset(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal loader_calls
+        loader_calls += 1
+        return {
+            "dataset_id": "gmd-2026-12-09-bbbbbbbbbbbb",
+            "records": [{
+                "date": "2026-12-09",
+                "instrument": "2330.TW",
+                "close": 100.0,
+                "open": 99.0,
+                "high": 101.0,
+                "low": 98.0,
+                "volume": 1000.0,
+                "available_time": "2026-12-09T06:00:00Z",
+            }],
+        }
+
+    def blocked_attest(_root: Any, sessions: list[str], **_kwargs: Any) -> dict[str, Any]:
+        entered.set()
+        release.wait(5)
+        image["rss"] = image["delayed_rss"]
+        try:
+            return {
+                "schema_version": "survivorship_attestation.v1",
+                "store": "daily_bars",
+                "evidence_digest": "digest-1",
+                "includes_delisted": True,
+                "includes_suspended": True,
+                "window": {"first": sessions[0], "last": sessions[-1], "sessions": len(sessions)},
+                "delisted": {"attested": True, "reasons": [], "gaps": []},
+                "suspended": {"attested": True, "reasons": [], "gaps": []},
+            }
+        finally:
+            finished.set()
+
+    real_market_from_dataset = tds.market_from_dataset
+
+    def short_timeout_market_from_dataset(dataset: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["timeout_seconds"] = 0.1
+        return real_market_from_dataset(dataset, **kwargs)
+
+    monkeypatch.setattr(governed, "load_settled_market_dataset", stub_settled_dataset)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", blocked_attest)
+    monkeypatch.setattr(tds, "_corporate_action_halts",
+                        lambda *a, **k: {"schema_version": "corporate_action_halts.v1", "status": "known", "windows": []})
+    monkeypatch.setattr(tds, "market_from_dataset", short_timeout_market_from_dataset)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: image["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        image.update(rss=100 * _MIB, replaced=image["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", image["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        replication_controller.TEMPLATE_WAITING.clear()
+        replication_controller.TEMPLATE_STEP_DONE.clear()
+        MARKET_READ_REFUSED.clear()
+        MARKET_READ_RETENTION_PENDING.clear()
+        CARD_MARKET_READ.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+
+    real_resolver = wiring.build_gate_dataset_resolver({governed.STORE_ROOT_ENV: str(tmp_path / "store")})
+    use_healthy = {"enabled": False}
+
+    def switched_resolver(binding: Any) -> dict[str, Any]:
+        if use_healthy["enabled"]:
+            return {"records": [1]}
+        return real_resolver(binding)
+
+    def counting_boundary(**_kwargs: Any) -> Any:
+        nonlocal boundary_calls
+        boundary_calls += 1
+        return SimpleNamespace(window_end="2026-12-09")
+
+    batch_mock = mock.Mock(return_value={"action": "batch_evaluated"})
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch_mock)
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, counting_boundary,
+                                   probe=lambda: (image["rss"], 768 * _MIB))
+    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 768 * _MIB), dataset_resolver=switched_resolver)
+    readiness = replication_controller.card_evaluation_readiness(config)
+
+    try:
+        # 1. Tick 1 readiness times out at 0.1s while daemon still holds _SURVIVORSHIP_READ_SLOT.
+        reason1 = readiness({}, {})
+        assert reason1.startswith("evaluation_data_unavailable:GovernedMarketDatasetError:")
+        assert "survivorship_read_timeout" in reason1
+        assert entered.is_set()
+        assert survivorship_read_in_flight()
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        assert not MARKET_READ_REFUSED.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        # 2. While daemon is blocked: due check, resumed batch, and 2nd card readiness are excluded with 0 work;
+        #    weekly_limit still runs with 0 boundary reads and no TEMPLATE_WAITING.
+        _completed_cycle(scheduler, days_ago=30)
+        due_outcome = scheduler.step()
+        assert due_outcome["action"] == "governed_data_refused"
+        assert SURVIVORSHIP_READ_IN_FLIGHT_REASON in due_outcome["reason"]
+        assert boundary_calls == 0
+        assert not replication_controller.TEMPLATE_WAITING.is_set()
+        assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        resumed_cycle = {"cycle_id": "c1", "window_end": "2026-12-09", "done_batches": [], "batches": [{"index": 0}]}
+        _completed_cycle(scheduler, days_ago=30, cycle=resumed_cycle)
+        replication_controller.TEMPLATE_STEP_DONE.clear()
+        batch_outcome = scheduler.step()
+        assert batch_outcome["action"] == "governed_data_refused"
+        assert SURVIVORSHIP_READ_IN_FLIGHT_REASON in batch_outcome["reason"]
+        assert batch_mock.call_count == 0
+        assert scheduler.load_state()["cycle"] == resumed_cycle
+        assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        _completed_cycle(scheduler, days_ago=1)
+        weekly_outcome = scheduler.step()
+        assert weekly_outcome["action"] == "not_due" and weekly_outcome["reason"].startswith("weekly_limit:")
+        assert boundary_calls == 0
+        assert not replication_controller.TEMPLATE_WAITING.is_set()
+        assert not MARKET_READ_REFUSED.is_set()
+
+        assert readiness({}, {}) == SURVIVORSHIP_READ_IN_FLIGHT_REASON
+        assert loader_calls == 1
+        replication_controller.replace_process_image_for_card(_tick(admissions=[reason1]))
+        assert image["replaced"] == 0
+
+        # 3. Release daemon -> delayed RSS becomes 350 MiB, slot releases. Switch resolver to healthy.
+        release.set()
+        assert finished.wait(5)
+        for _ in range(200):
+            if not survivorship_read_in_flight():
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("survivorship read slot remained held")
+        use_healthy["enabled"] = True
+
+        # 4. Next readiness detects 350 MiB > 243.2 MiB, promotes MARKET_READ_RETENTION_PENDING -> MARKET_READ_REFUSED.
+        reason2 = readiness({}, {})
+        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{448 * _MIB}:{768 * _MIB}"
+        assert MARKET_READ_REFUSED.is_set()
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+
+        # 5. Image replacement recovers (sets refused-read throttle marker), and fresh image at 100 MiB succeeds.
+        replication_controller.replace_process_image_for_card(_tick(admissions=[reason2]))
+        assert image["replaced"] == 1
+        assert os.environ.get(replication_controller._REPLACED_FOR_REFUSED_READ_ENV) == "1"
+        assert readiness({}, {}) is None
+    finally:
+        release.set()
+        if entered.is_set():
+            finished.wait(5)
+            for _ in range(200):
+                if not survivorship_read_in_flight():
+                    break
+                time.sleep(0.01)

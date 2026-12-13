@@ -302,7 +302,7 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
         CARD_MARKET_READ,
         MARKET_EVALUATION_LOCK,
         TEMPLATE_BATCH_RUNNING_REASON,
-        memory_refusal,
+        check_market_memory_or_in_flight,
         note_refused_market_read,
     )
 
@@ -311,9 +311,9 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
             return TEMPLATE_BATCH_RUNNING_REASON
         try:
-            over = memory_refusal(config.memory_probe)
-            if over:
-                return over
+            blocked = check_market_memory_or_in_flight(config.memory_probe)
+            if blocked:
+                return blocked
             reason = load()
             CARD_MARKET_READ.set()
             if reason is None:
@@ -834,8 +834,11 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
         from services.research.alpha_replication.revalidation_worker import (
             CARD_MARKET_READ,
             MARKET_EVALUATION_LOCK,
-            memory_refusal,
+            MARKET_READ_RETENTION_PENDING,
+            SURVIVORSHIP_READ_IN_FLIGHT_REASON,
+            check_market_memory_or_in_flight,
             note_refused_market_read,
+            survivorship_read_in_flight,
         )
         from services.research.alpha_templates.schedule import build_production_scheduler
         from services.research.governed_market_dataset import GovernedMarketDatasetError
@@ -845,8 +848,23 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
         scheduler = build_production_scheduler(config.data_dir)
 
         def refuse_on_card_memory() -> None:
-            reason = memory_refusal(config.memory_probe) if CARD_MARKET_READ.is_set() else None
+            if survivorship_read_in_flight():
+                MARKET_READ_RETENTION_PENDING.set()
+                raise GovernedMarketDatasetError(
+                    SURVIVORSHIP_READ_IN_FLIGHT_REASON,
+                    "abandoned survivorship read still in flight",
+                )
+            reason = (
+                check_market_memory_or_in_flight(config.memory_probe)
+                if CARD_MARKET_READ.is_set() or MARKET_READ_RETENTION_PENDING.is_set()
+                else None
+            )
             if reason:
+                if reason == SURVIVORSHIP_READ_IN_FLIGHT_REASON:
+                    raise GovernedMarketDatasetError(
+                        SURVIVORSHIP_READ_IN_FLIGHT_REASON,
+                        "abandoned survivorship read still in flight",
+                    )
                 TEMPLATE_WAITING.set()
                 raise GovernedMarketDatasetError(*reason.split(":", 1))
 
@@ -934,11 +952,16 @@ def replace_process_image_for_card(tick: Mapping[str, Any]) -> None:
     card_blocked = card_blocked_by_retained_memory(tick)  # first: it also records this tick's card work
     if not (card_blocked or TEMPLATE_WAITING.is_set()):
         return
-    from services.research.alpha_replication.revalidation_worker import MARKET_EVALUATION_LOCK
+    from services.research.alpha_replication.revalidation_worker import (
+        MARKET_EVALUATION_LOCK,
+        survivorship_read_in_flight,
+    )
 
     if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
         return  # a template step is running: a later tick replaces the process
     try:
+        if survivorship_read_in_flight():
+            return  # an abandoned survivorship read is still in flight: wait until it exits
         if MARKET_WORK_DONE.is_set():
             os.environ.pop(_REPLACED_FOR_REFUSED_READ_ENV, None)
         elif (os.environ.get(_REPLACED_FOR_REFUSED_READ_ENV)
