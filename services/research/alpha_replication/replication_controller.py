@@ -834,6 +834,7 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
         from services.research.alpha_replication.revalidation_worker import (
             CARD_MARKET_READ,
             CORPORATE_ACTION_READ_IN_FLIGHT_REASON,
+            DAILY_BARS_READ_IN_FLIGHT_REASON,
             MARKET_EVALUATION_LOCK,
             MARKET_READ_RETENTION_PENDING,
             SURVIVORSHIP_READ_IN_FLIGHT_REASON,
@@ -865,6 +866,7 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
                 if reason in (
                     SURVIVORSHIP_READ_IN_FLIGHT_REASON,
                     CORPORATE_ACTION_READ_IN_FLIGHT_REASON,
+                    DAILY_BARS_READ_IN_FLIGHT_REASON,
                 ):
                     raise GovernedMarketDatasetError(
                         reason,
@@ -966,7 +968,7 @@ def replace_process_image_for_card(tick: Mapping[str, Any]) -> None:
         return  # a template step is running: a later tick replaces the process
     try:
         if market_read_in_flight_reason():
-            return  # an abandoned survivorship or corporate-action read is still in flight: wait until it exits
+            return  # an abandoned survivorship, corporate-action, or daily-bars read is still in flight: wait until it exits
         if MARKET_WORK_DONE.is_set():
             os.environ.pop(_REPLACED_FOR_REFUSED_READ_ENV, None)
         elif (os.environ.get(_REPLACED_FOR_REFUSED_READ_ENV)

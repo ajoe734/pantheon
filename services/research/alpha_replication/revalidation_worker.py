@@ -183,14 +183,15 @@ MARKET_EVALUATION_LOCK = threading.Lock()
 TEMPLATE_BATCH_RUNNING_REASON = "template_evaluation_batch_running"
 SURVIVORSHIP_READ_IN_FLIGHT_REASON = "survivorship_read_in_flight"
 CORPORATE_ACTION_READ_IN_FLIGHT_REASON = "corporate_action_read_in_flight"
+DAILY_BARS_READ_IN_FLIGHT_REASON = "daily_bars_read_in_flight"
 _SURVIVORSHIP_READ_THREAD_NAME = "discovery-survivorship-read"
 _CORPORATE_ACTION_READ_THREAD_NAMES = frozenset({
     "discovery-corporate-action-read",
     "price-adjustment-ca-read",
 })
-# Set when a refused/failed read exits while an abandoned survivorship or corporate-action daemon thread still
-# runs in the background. That daemon may retain heap only after the market lock was released, so the next
-# admission/memory check promotes this to ``MARKET_READ_REFUSED`` once the guard closes.
+# Set when a refused/failed read exits while an abandoned survivorship, corporate-action, or daily-bars reader
+# thread still runs in the background. That background work may retain heap only after the market lock was
+# released, so the next admission/memory check promotes this to ``MARKET_READ_REFUSED`` once the guard closes.
 MARKET_READ_RETENTION_PENDING = threading.Event()
 # A whole-market read that started with the memory guard open and ended refused or failed can leave the guard closed:
 # late refusals (survivorship) come after the full load, and a template due check keeps what its boundary read built.
@@ -254,12 +255,21 @@ def corporate_action_read_in_flight() -> bool:
     return _live_named_thread(_CORPORATE_ACTION_READ_THREAD_NAMES)
 
 
+def daily_bars_read_in_flight() -> bool:
+    """True when an abandoned ``DailyBarsReader`` sibling thread from a failed governed read is still alive."""
+    from services.research import governed_market_dataset as gmd
+
+    return bool(gmd.daily_bars_read_in_flight())
+
+
 def market_read_in_flight_reason() -> str | None:
-    """Return the named deferral reason when an abandoned market/corporate-action reader daemon is still alive."""
+    """Return the named deferral reason when an abandoned market, corporate-action, or daily-bars reader is alive."""
     if survivorship_read_in_flight():
         return SURVIVORSHIP_READ_IN_FLIGHT_REASON
     if corporate_action_read_in_flight():
         return CORPORATE_ACTION_READ_IN_FLIGHT_REASON
+    if daily_bars_read_in_flight():
+        return DAILY_BARS_READ_IN_FLIGHT_REASON
     return None
 
 
@@ -267,10 +277,10 @@ def check_market_memory_or_in_flight(
     probe: Callable[[], tuple[int | None, int | None]] | None = None,
     increment_bytes: int | None = None,
 ) -> str | None:
-    """Admission guard under ``MARKET_EVALUATION_LOCK``: refuse while an abandoned survivorship or corporate-action
-    read is in flight, or when RSS + increment exceeds the unchanged 90% / 448 MiB memory guard.
+    """Admission guard under ``MARKET_EVALUATION_LOCK``: refuse while an abandoned survivorship, corporate-action,
+    or daily-bars read is in flight, or when RSS + increment exceeds the unchanged 90% / 448 MiB memory guard.
 
-    Also reconciles delayed retention from a prior timed-out market read: once the daemon exits,
+    Also reconciles delayed retention from a prior failed/timed-out market read: once the background thread(s) exit,
     if the guard is now closed ``MARKET_READ_REFUSED`` is set so throttled replacement can recover; otherwise the
     pending marker is cleared."""
     in_flight = market_read_in_flight_reason()
@@ -288,9 +298,10 @@ def check_market_memory_or_in_flight(
 def note_refused_market_read(probe: Callable[[], tuple[int | None, int | None]] | None = None,
                              increment_bytes: int | None = None) -> None:
     """After a refused or failed read that began with the guard open: remember it if its heap now closes the guard,
-    or if an abandoned survivorship or corporate-action reader is still in flight and may retain heap after unlock.
+    or if an abandoned survivorship, corporate-action, or daily-bars reader is still in flight and may retain heap
+    after unlock.
 
-    Checks the in-flight readers BEFORE sampling RSS so a daemon that finishes allocating and exits
+    Checks the in-flight readers BEFORE sampling RSS so a thread that finishes allocating and exits
     concurrently is observed either as in-flight (pending) or in the immediately following RSS sample."""
     if market_read_in_flight_reason():
         MARKET_READ_RETENTION_PENDING.set()

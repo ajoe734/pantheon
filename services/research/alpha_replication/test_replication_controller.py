@@ -1768,3 +1768,206 @@ def test_timed_out_corporate_action_read_excludes_template_and_card_reads_until_
                 if not corporate_action_read_in_flight():
                     break
                 time.sleep(0.01)
+
+
+def test_failed_daily_bars_read_excludes_template_and_card_reads_until_siblings_finish_and_recovers(
+    tmp_path, monkeypatch
+):
+    """A partial failure in ``DailyBarsReader`` during ``card_evaluation_readiness`` leaves up to 3 sibling
+    threads blocked after ``MARKET_EVALUATION_LOCK`` releases. While alive, template due/batch steps and card
+    readiness loads are excluded with 0 work (``weekly_limit`` still runs with 0 reads), delayed 350 MiB
+    retention promotes to ``MARKET_READ_REFUSED`` for throttled replacement, and 100 MiB controls proceed."""
+    import pyarrow.parquet as pq
+    from services.research import governed_market_dataset as governed
+    from services.research.alpha_replication import card_production_wiring as wiring
+    from services.research.alpha_replication.revalidation_worker import (
+        DAILY_BARS_READ_IN_FLIGHT_REASON,
+        daily_bars_read_in_flight,
+    )
+    from services.research.alpha_templates import schedule
+    from services.research.tests.test_governed_market_dataset import build_store
+
+    store_dir = tmp_path / "store"
+    ds = build_store(store_dir, days=25)
+    small_policy = governed.MarketPolicy(
+        window_days=25, min_history_days=10, liquidity_days=5,
+        min_liquidity_observations=3, min_median_traded_value=1_000_000.0,
+    )
+    monkeypatch.setattr(governed, "settled_market_policy", lambda: small_policy)
+
+    image: dict[str, Any] = {
+        "rss": 100 * _MIB,
+        "delayed_rss": 350 * _MIB,
+        "replaced": 0,
+        "clock": 0.0,
+        "armed": True,
+        "blocked": 0,
+    }
+    loader_calls = 0
+    boundary_calls = 0
+    lock = threading.Lock()
+    barrier = threading.Barrier(4)
+    entered = threading.Event()
+    release = threading.Event()
+    listing_targets = tuple(ds[:4])
+    fail_day = listing_targets[0]
+
+    orig_read_table = pq.read_table
+
+    def guarded_read_table(path, *args, **kwargs):
+        with lock:
+            armed = image["armed"]
+        if armed and any(d in str(path) for d in listing_targets):
+            barrier.wait(5)
+            if fail_day in str(path):
+                raise OSError("simulated controller listing failure")
+            with lock:
+                image["blocked"] += 1
+            entered.set()
+            release.wait(5)
+        return orig_read_table(path, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", guarded_read_table)
+
+    real_load = governed.load_settled_market_dataset
+
+    def counting_load(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal loader_calls
+        loader_calls += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(governed, "load_settled_market_dataset", counting_load)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: image["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        image.update(rss=100 * _MIB, replaced=image["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", image["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        replication_controller.TEMPLATE_WAITING.clear()
+        replication_controller.TEMPLATE_STEP_DONE.clear()
+        MARKET_READ_REFUSED.clear()
+        MARKET_READ_RETENTION_PENDING.clear()
+        CARD_MARKET_READ.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+
+    real_resolver = wiring.build_gate_dataset_resolver(
+        {governed.STORE_ROOT_ENV: str(store_dir)},
+        now=lambda: datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc),
+    )
+    use_healthy = {"enabled": False}
+
+    def switched_resolver(binding: Any) -> dict[str, Any]:
+        if use_healthy["enabled"]:
+            return {"records": [1]}
+        return real_resolver(binding)
+
+    def counting_boundary(**_kwargs: Any) -> Any:
+        nonlocal boundary_calls
+        boundary_calls += 1
+        return SimpleNamespace(window_end="2026-11-24")
+
+    batch_mock = mock.Mock(return_value={"action": "batch_evaluated"})
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch_mock)
+    scheduler = _wrapped_scheduler(
+        tmp_path, monkeypatch, counting_boundary, probe=lambda: (image["rss"], 768 * _MIB)
+    )
+    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 768 * _MIB), dataset_resolver=switched_resolver)
+    readiness = replication_controller.card_evaluation_readiness(config)
+
+    def wait_siblings_exit() -> None:
+        for _ in range(200):
+            if not daily_bars_read_in_flight():
+                return
+            time.sleep(0.01)
+        pytest.fail("daily-bars reader threads remained alive")
+
+    try:
+        # 1. Tick 1 readiness fails in DailyBarsReader while 3 siblings stay blocked.
+        reason1 = readiness({}, {})
+        assert reason1.startswith("evaluation_data_unavailable:OSError:")
+        assert entered.is_set() and image["blocked"] == 3
+        assert daily_bars_read_in_flight()
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        assert not MARKET_READ_REFUSED.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        # 2. While siblings are blocked: due check, resumed batch, and 2nd card readiness are excluded with 0 work;
+        #    weekly_limit still runs with 0 boundary reads and no TEMPLATE_WAITING.
+        _completed_cycle(scheduler, days_ago=30)
+        due_outcome = scheduler.step()
+        assert due_outcome["action"] == "governed_data_refused"
+        assert DAILY_BARS_READ_IN_FLIGHT_REASON in due_outcome["reason"]
+        assert boundary_calls == 0
+        assert not replication_controller.TEMPLATE_WAITING.is_set()
+        assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        resumed_cycle = {"cycle_id": "c1", "window_end": "2026-11-24", "done_batches": [], "batches": [{"index": 0}]}
+        _completed_cycle(scheduler, days_ago=30, cycle=resumed_cycle)
+        replication_controller.TEMPLATE_STEP_DONE.clear()
+        batch_outcome = scheduler.step()
+        assert batch_outcome["action"] == "governed_data_refused"
+        assert DAILY_BARS_READ_IN_FLIGHT_REASON in batch_outcome["reason"]
+        assert batch_mock.call_count == 0
+        assert scheduler.load_state()["cycle"] == resumed_cycle
+        assert replication_controller.TEMPLATE_STEP_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+
+        _completed_cycle(scheduler, days_ago=1)
+        weekly_outcome = scheduler.step()
+        assert weekly_outcome["action"] == "not_due" and weekly_outcome["reason"].startswith("weekly_limit:")
+        assert boundary_calls == 0
+        assert not replication_controller.TEMPLATE_WAITING.is_set()
+        assert not MARKET_READ_REFUSED.is_set()
+
+        assert readiness({}, {}) == DAILY_BARS_READ_IN_FLIGHT_REASON
+        assert loader_calls == 1
+        replication_controller.replace_process_image_for_card(_tick(admissions=[reason1]))
+        assert image["replaced"] == 0
+
+        # 3. Release siblings with 350 MiB delayed RSS -> promotes to MARKET_READ_REFUSED and recovers via execv.
+        image["armed"] = False
+        image["rss"] = image["delayed_rss"]
+        release.set()
+        wait_siblings_exit()
+        use_healthy["enabled"] = True
+
+        reason2 = readiness({}, {})
+        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{448 * _MIB}:{768 * _MIB}"
+        assert MARKET_READ_REFUSED.is_set()
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+
+        replication_controller.replace_process_image_for_card(_tick(admissions=[reason2]))
+        assert image["replaced"] == 1
+        assert os.environ.get(replication_controller._REPLACED_FOR_REFUSED_READ_ENV) == "1"
+        assert readiness({}, {}) is None
+
+        # 4. Low-RSS 100 MiB control clears pending and passes readiness immediately with 0 execv.
+        exec_again()
+        os.environ.pop(replication_controller._REPLACED_FOR_REFUSED_READ_ENV, None)
+        image.update(rss=100 * _MIB, replaced=0, blocked=0, armed=True)
+        barrier.reset()
+        entered.clear()
+        release.clear()
+        use_healthy["enabled"] = False
+
+        reason3 = readiness({}, {})
+        assert reason3.startswith("evaluation_data_unavailable:OSError:")
+        assert daily_bars_read_in_flight()
+        image["armed"] = False
+        release.set()
+        wait_siblings_exit()
+        use_healthy["enabled"] = True
+
+        assert readiness({}, {}) is None
+        assert image["replaced"] == 0
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not MARKET_READ_REFUSED.is_set()
+    finally:
+        image["armed"] = False
+        release.set()
+        wait_siblings_exit()

@@ -1276,3 +1276,96 @@ def test_r2_series_values_must_bind_to_owner_bars() -> None:
         with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
             gmd.verify_series_bound_to_owner_bars("gmd-x", {"A": a[-n:]}, {})
         assert exc.value.code == "governed_series_unbound"
+
+
+def test_managed_reader_bounds_pool_lifetime_on_success_and_partial_failure(tmp_path, monkeypatch):
+    import threading
+    import time
+    import pyarrow.parquet as pq
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
+    def daily_bars_threads() -> list[threading.Thread]:
+        return [t for t in threading.enumerate() if t.is_alive() and t.name.startswith("daily-bars-read")]
+
+    def wait_no_daily_bars_threads() -> None:
+        for _ in range(200):
+            if not gmd.daily_bars_read_in_flight() and not daily_bars_threads():
+                return
+            time.sleep(0.01)
+        pytest.fail("daily-bars reader threads remained alive")
+
+    ds = build_store(tmp_path, days=25)
+
+    # 1. Normal success shuts down the reader pool cleanly with zero lingering threads.
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    dataset = gmd.dataset_for(boundary, root=tmp_path)
+    assert dataset["records"]
+    assert not gmd.daily_bars_read_in_flight()
+    assert daily_bars_threads() == []
+
+    # 2. Partial failure in list_symbols cancels queued futures, marks in-flight while siblings block, and cleans up.
+    orig_read_table = pq.read_table
+    state: dict[str, Any] = {"armed": True, "blocked": 0}
+    lock = threading.Lock()
+    barrier = threading.Barrier(4)
+    release = threading.Event()
+    listing_targets = tuple(ds[:4])
+    fail_day = listing_targets[0]
+
+    def guarded_read_table(path, *args, **kwargs):
+        with lock:
+            armed = state["armed"]
+        if armed and any(d in str(path) for d in listing_targets):
+            barrier.wait(5)
+            if fail_day in str(path):
+                raise OSError("simulated listing read failure")
+            with lock:
+                state["blocked"] += 1
+            release.wait(5)
+        return orig_read_table(path, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", guarded_read_table)
+    try:
+        with pytest.raises(OSError, match="simulated listing read failure"):
+            gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+        assert state["blocked"] == 3
+        assert gmd.daily_bars_read_in_flight()
+        assert 3 <= len(daily_bars_threads()) <= 4
+    finally:
+        state["armed"] = False
+        release.set()
+        wait_no_daily_bars_threads()
+    monkeypatch.undo()
+
+    # 3. Partial failure in read_range (liquidity & dataset_for) cancels queued futures and tracks siblings cleanly.
+    orig_read_one_date = DailyBarsReader._read_one_date
+    for target_dates, fn in (
+        (ds[-SMALL.liquidity_days : -SMALL.liquidity_days + 4], lambda: gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)),
+        (ds[:4], lambda: gmd.dataset_for(boundary, root=tmp_path)),
+    ):
+        r_state: dict[str, Any] = {"armed": True, "blocked": 0}
+        r_barrier = threading.Barrier(4)
+        r_release = threading.Event()
+
+        def guarded_read_one_date(self, trade_date, wanted, columns=None):
+            if r_state["armed"] and trade_date in target_dates:
+                r_barrier.wait(5)
+                if trade_date == target_dates[0]:
+                    raise OSError(f"simulated read_range failure on {trade_date}")
+                with lock:
+                    r_state["blocked"] += 1
+                r_release.wait(5)
+            return orig_read_one_date(self, trade_date, wanted, columns)
+
+        monkeypatch.setattr(DailyBarsReader, "_read_one_date", guarded_read_one_date)
+        try:
+            with pytest.raises(OSError, match="simulated read_range failure"):
+                fn()
+            assert r_state["blocked"] == 3
+            assert gmd.daily_bars_read_in_flight()
+            assert 3 <= len(daily_bars_threads()) <= 4
+        finally:
+            r_state["armed"] = False
+            r_release.set()
+            wait_no_daily_bars_threads()
+        monkeypatch.undo()

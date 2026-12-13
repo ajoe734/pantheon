@@ -2213,3 +2213,244 @@ def test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_ret
                 if not corporate_action_read_in_flight():
                     break
                 time.sleep(0.01)
+
+
+@pytest.mark.parametrize("failure_stage", ["listing", "liquidity_range"])
+def test_failed_daily_bars_read_bounds_overlap_and_recovers_delayed_retention(tmp_path, monkeypatch, failure_stage):
+    """A partial failure in ``DailyBarsReader`` (``list_symbols`` or ``read_range``) must shut down the pool,
+    cancel queued dates, bound blocked siblings across ticks via ``daily_bars_read_in_flight`` (never 3/6/9/12),
+    promote delayed 350 MiB retention to ``MARKET_READ_REFUSED`` for 900s-throttled recovery, and let 100 MiB
+    controls evaluate immediately without exec."""
+    import pyarrow.parquet as pq
+    from services.research.alpha_replication.revalidation_worker import (
+        DAILY_BARS_READ_IN_FLIGHT_REASON,
+        MARKET_READ_RETENTION_PENDING,
+        daily_bars_read_in_flight,
+    )
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
+    store_dir = tmp_path / "store"
+    days = _market_store(store_dir, count=25)
+    small_policy = gmd.MarketPolicy(
+        window_days=25, min_history_days=10, liquidity_days=20,
+        min_liquidity_observations=5, min_median_traded_value=1_000_000.0,
+    )
+    monkeypatch.setattr(gmd, "settled_market_policy", lambda: small_policy)
+
+    sim: dict[str, Any] = {
+        "rss": 100 * MIB,
+        "delayed_rss": 350 * MIB,
+        "replaced": 0,
+        "clock": 0.0,
+        "loads": 0,
+        "armed": True,
+        "blocked": 0,
+    }
+    lock = threading.Lock()
+    barrier = threading.Barrier(4)
+    release = threading.Event()
+    entered = threading.Event()
+
+    orig_read_table = pq.read_table
+    orig_read_one_date = DailyBarsReader._read_one_date
+    listing_targets = tuple(days[:4])
+    listing_fail_day = listing_targets[0]
+    liq_targets = days[-20:-16]
+
+    def guarded_read_table(path, *args, **kwargs):
+        with lock:
+            armed = sim["armed"]
+        if failure_stage == "listing" and armed and any(d in str(path) for d in listing_targets):
+            barrier.wait(5)
+            if listing_fail_day in str(path):
+                raise OSError("simulated daily bars listing failure")
+            with lock:
+                sim["blocked"] += 1
+            entered.set()
+            release.wait(5)
+        return orig_read_table(path, *args, **kwargs)
+
+    def guarded_read_one_date(self, trade_date, wanted, columns=None):
+        with lock:
+            armed = sim["armed"]
+        if failure_stage == "liquidity_range" and armed and trade_date in liq_targets:
+            barrier.wait(5)
+            if trade_date == liq_targets[0]:
+                raise OSError(f"simulated liquidity read failure on {trade_date}")
+            with lock:
+                sim["blocked"] += 1
+            entered.set()
+            release.wait(5)
+        return orig_read_one_date(self, trade_date, wanted, columns)
+
+    monkeypatch.setattr(pq, "read_table", guarded_read_table)
+    monkeypatch.setattr(DailyBarsReader, "_read_one_date", guarded_read_one_date)
+
+    real_load = gmd.load_settled_market_dataset
+
+    def counting_load(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        sim["loads"] += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(gmd, "load_settled_market_dataset", counting_load)
+
+    marker = replication_controller._REPLACED_FOR_REFUSED_READ_ENV
+    monkeypatch.setenv(marker, "")
+    monkeypatch.delenv(marker)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: sim["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        sim.update(rss=100 * MIB, replaced=sim["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", sim["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        revalidation_worker.MARKET_READ_REFUSED.clear()
+        MARKET_READ_RETENTION_PENDING.clear()
+        revalidation_worker.CARD_MARKET_READ.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+
+    real_resolver = wiring.build_gate_dataset_resolver(_env(store_dir), now=lambda: AS_OF)
+
+    def active_daily_bars_threads() -> int:
+        return sum(1 for t in threading.enumerate() if t.is_alive() and t.name.startswith("daily-bars-read"))
+
+    def wait_siblings_exit() -> None:
+        for _ in range(200):
+            if not daily_bars_read_in_flight() and active_daily_bars_threads() == 0:
+                return
+            time.sleep(0.01)
+        pytest.fail("daily-bars reader sibling threads remained alive")
+
+    try:
+        # Part A: partial failure -> 3 blocked reads (never 6/9/12), lightweight progresses, 350 MiB recovery + 900s throttle.
+        dir_a = tmp_path / "part_a"
+        dir_a.mkdir()
+        slow_p, slow_e = _card(dir_a, "slow-db")
+        small_p, small_e = _card(dir_a, "small-db")
+        plain_spec = _strategy_spec(strategy_id="strat-plain-db")
+        plain_p = _queue_payload(strategy_spec_id="reg-plain-db-1.0.0", strategy_id="strat-plain-db")
+        plain_e = _registry_entry(plain_p, plain_spec)
+        queue_a, worker_a = _worker(dir_a, FakeAuthority(), resolver=real_resolver,
+                                    probe=lambda: (sim["rss"], 768 * MIB))
+        for e in (slow_e, small_e, plain_e):
+            queue_a.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+        pr_a = Probe(dir_a, {
+            slow_p["strategy_spec_id"]: slow_e,
+            small_p["strategy_spec_id"]: small_e,
+            plain_p["strategy_spec_id"]: plain_e,
+        })
+
+        t1 = pr_a.run(worker_a)
+        assert entered.is_set() and daily_bars_read_in_flight()
+        assert sim["blocked"] == 3 and 3 <= active_daily_bars_threads() <= 4 and sim["loads"] == 1
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        assert not revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        assert not MARKET_EVALUATION_LOCK.locked()
+        assert "OSError" in t1["deferred"][0]["reason"]
+        assert queue_a.get_entry("tenant-a", plain_p["strategy_spec_id"])["status"] == "rejected"
+        for p in (slow_p, small_p):
+            row = queue_a.get_entry("tenant-a", p["strategy_spec_id"])
+            assert row["status"] == "pending" and row["attempt_count"] == 0
+        _replace_after(t1)
+        assert sim["replaced"] == 0
+
+        for _ in (2, 3):
+            tn = pr_a.run(worker_a)
+            assert all(d["reason"] == DAILY_BARS_READ_IN_FLIGHT_REASON for d in tn["deferred"])
+            assert sim["blocked"] == 3 and 3 <= active_daily_bars_threads() <= 4 and sim["loads"] == 1
+            for p in (slow_p, small_p):
+                assert queue_a.get_entry("tenant-a", p["strategy_spec_id"])["attempt_count"] == 0
+            _replace_after(tn)
+            assert sim["replaced"] == 0
+
+        sim["armed"] = False
+        sim["rss"] = sim["delayed_rss"]
+        release.set()
+        wait_siblings_exit()
+
+        t4 = pr_a.run(worker_a)
+        assert all(d["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+                   for d in t4["deferred"])
+        assert revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not replication_controller.MARKET_WORK_DONE.is_set()
+        _replace_after(t4)
+        assert sim["replaced"] == 1 and os.environ.get(marker) == "1"
+
+        t5 = pr_a.run(worker_a)
+        assert t5["card_evaluations"] == 1
+        assert queue_a.get_entry("tenant-a", small_p["strategy_spec_id"])["status"] == "rejected"
+        assert queue_a.get_entry("tenant-a", small_p["strategy_spec_id"])["attempt_count"] == 1
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 0
+
+        # Second delayed failure within 900s preserves refusal throttling.
+        exec_again()
+        sim["replaced"] = 1
+        sim.update(rss=100 * MIB, blocked=0, armed=True)
+        barrier.reset()
+        entered.clear()
+        release.clear()
+        sim["clock"] += 60.0
+
+        t6 = pr_a.run(worker_a)
+        assert "OSError" in t6["deferred"][0]["reason"]
+        sim["armed"] = False
+        sim["rss"] = 350 * MIB
+        release.set()
+        wait_siblings_exit()
+
+        t7 = pr_a.run(worker_a)
+        assert t7["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        _replace_after(t7)
+        assert sim["replaced"] == 1  # throttled inside 900s window
+        sim["clock"] += replication_controller.REFUSED_READ_REPLACE_SECONDS
+        _replace_after(t7)
+        assert sim["replaced"] == 2  # allowed after 900s window
+
+        t8 = pr_a.run(worker_a)
+        assert t8["card_evaluations"] == 1
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["status"] == "rejected"
+        assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 1
+        assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
+        assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+
+        # Part B: 100 MiB control evaluates directly with 0 execv once siblings exit.
+        exec_again()
+        os.environ.pop(marker, None)
+        sim.update(rss=100 * MIB, replaced=0, loads=0, blocked=0, armed=True)
+        barrier.reset()
+        entered.clear()
+        release.clear()
+
+        dir_b = tmp_path / "part_b"
+        dir_b.mkdir()
+        c_slow_p, c_slow_e = _card(dir_b, "ctrl-db-slow")
+        c_small_p, c_small_e = _card(dir_b, "ctrl-db-small")
+        queue_b, worker_b = _worker(dir_b, FakeAuthority(), resolver=real_resolver,
+                                    probe=lambda: (sim["rss"], 768 * MIB))
+        for e in (c_slow_e, c_small_e):
+            queue_b.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+        pr_b = Probe(dir_b, {
+            c_slow_p["strategy_spec_id"]: c_slow_e,
+            c_small_p["strategy_spec_id"]: c_small_e,
+        })
+
+        cb1 = pr_b.run(worker_b)
+        assert "OSError" in cb1["deferred"][0]["reason"]
+        assert MARKET_READ_RETENTION_PENDING.is_set()
+        sim["armed"] = False
+        release.set()
+        wait_siblings_exit()
+
+        cb2 = pr_b.run(worker_b)
+        assert cb2["card_evaluations"] == 1 and sim["replaced"] == 0
+        assert not MARKET_READ_RETENTION_PENDING.is_set()
+        assert not revalidation_worker.MARKET_READ_REFUSED.is_set()
+        assert queue_b.get_entry("tenant-a", c_small_p["strategy_spec_id"])["status"] == "rejected"
+        assert queue_b.get_entry("tenant-a", c_small_p["strategy_spec_id"])["attempt_count"] == 1
+    finally:
+        sim["armed"] = False
+        release.set()
+        wait_siblings_exit()
