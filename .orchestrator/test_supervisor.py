@@ -26698,6 +26698,330 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             "run-retry-current",
         )
 
+    def test_p1_historical_materialized_receipt_allows_new_generation_start_and_crash_replay(self) -> None:
+        def _seed_gen4(*, with_history: bool) -> None:
+            self.setUp()
+            task = task_fixture(
+                "TASK-HIST",
+                status="todo",
+                owner="Codex",
+                reviewer="Codex2",
+            )
+            task["generation"] = 4
+            payload: dict[str, Any] = {"tasks": [task], "blockers": [], "handoffs": []}
+            if with_history:
+                receipt_id = "rcpt-hist-3"
+                task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+                    "receipt_id": receipt_id,
+                    "status": "materialized",
+                    "task_generation": 1,
+                    "fence_generation": 2,
+                    "replacement_generation": 3,
+                }
+                payload[supervisor.WORKER_RECOVERY_RECEIPTS_KEY] = {
+                    receipt_id: {
+                        "receipt_id": receipt_id,
+                        "task_id": "TASK-HIST",
+                        "task_generation": 1,
+                        "fence_generation": 2,
+                        "status": "materialized",
+                        "reason_kind": "worker_process_missing",
+                        "replacement": {
+                            "task_generation": 3,
+                            "agent": "Codex",
+                            "owner": "Codex",
+                            "reviewer": "Codex2",
+                            "queue_event_id": "evt-hist-3",
+                            "worker_run_id": "run-hist-3",
+                        },
+                    }
+                }
+            self._seed_canonical(payload)
+
+        # Case 1: Normal flush with historical materialized receipt vs clean control.
+        for with_history in (True, False):
+            with self.subTest(mode="normal_flush", with_history=with_history):
+                _seed_gen4(with_history=with_history)
+                for cycle in range(3):
+                    stack, _fake_drain, _fake_batch = self._run_cycle_patches()
+                    with stack, self._real_ai_status_bridge() as real_drain:
+                        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain):
+                            supervisor.run_once(self.config, quiet=True, once=True)
+                    if cycle == 0:
+                        rt = runtime_state.load_runtime_state(self.config)
+                        started_q = [
+                            q for q in (rt.get("queue", {}).get("events") or {}).values()
+                            if q.get("status") == "started"
+                        ]
+                        self.assertEqual(len(started_q), 1)
+                        intent = started_q[0]["intent"]
+                        self.assertEqual(intent["task_generation"], 4)
+                        self.assertNotIn("recovery_receipt_id", intent)
+                        self.assertNotIn(supervisor.WORKER_RECOVERY_TASK_KEY, intent.get("task", {}))
+                        running = [w for w in rt.get("workers", {}).values() if w.get("status") == "running"]
+                        self.assertEqual(len(running), 1)
+                        self.assertIsNone(running[0].get("recovery_receipt_id"))
+                        post = supervisor.load_status(self.config)
+                        self.assertEqual(post["tasks"][0]["status"], "in_progress")
+                        if with_history:
+                            hist = post[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-hist-3"]
+                            self.assertEqual(hist["status"], "materialized")
+                            self.assertEqual(hist["replacement"]["worker_run_id"], "run-hist-3")
+                events = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                start_events = [e for e in events if e.get("type") == "start"]
+                self.assertEqual([e.get("task_id") for e in start_events], ["TASK-HIST"])
+
+        # Case 2: Crash before flush, then 3 restart cycles replay start exactly once.
+        _seed_gen4(with_history=True)
+        stack_crash, _d, _b = self._run_cycle_patches()
+        with stack_crash, self._real_ai_status_bridge() as real_drain:
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                mock.patch.object(
+                    supervisor,
+                    "_flush_delivery_batch_post_launch_syncs",
+                    side_effect=RuntimeError("simulated crash before flush"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash before flush"):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+
+        crashed_rt = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(len([w for w in crashed_rt.get("workers", {}).values() if w.get("status") == "running"]), 1)
+        crashed_st = supervisor.load_status(self.config)
+        self.assertEqual(crashed_st["tasks"][0]["status"], "todo")
+        self.assertEqual(crashed_st["tasks"][0]["generation"], 4)
+
+        for _ in range(3):
+            stack_rec, _d_rec, _b_rec = self._run_cycle_patches()
+            with stack_rec, self._real_ai_status_bridge() as real_drain_rec:
+                with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_rec):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+
+        final_st = supervisor.load_status(self.config)
+        self.assertEqual(final_st["tasks"][0]["status"], "in_progress")
+        self.assertEqual(
+            final_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-hist-3"]["replacement"]["worker_run_id"],
+            "run-hist-3",
+        )
+        events = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        start_events = [e for e in events if e.get("type") == "start"]
+        self.assertEqual([e.get("task_id") for e in start_events], ["TASK-HIST"])
+
+        # Case 3: Historical receipt ID carried on gen-4 event/worker is rejected,
+        # while current-generation (rep_gen==4) recovery still enforces exact match.
+        _seed_gen4(with_history=True)
+        hist_st = supervisor.load_status(self.config)
+        future_iso = (datetime.now(timezone.utc) + timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+        forged_event = {
+            "event_id": "evt-gen4",
+            "task_id": "TASK-HIST",
+            "task_generation": 4,
+            "target_agent": "Codex",
+            "target_display_name": "Codex",
+            "reason": supervisor.REASON_OWNED_READY,
+            "recovery_receipt_id": "rcpt-hist-3",
+        }
+        self.assertIsNone(
+            supervisor.prepare_dispatched_task_status_mutation(
+                self.config,
+                forged_event,
+                run_id="run-gen4",
+                workspace_path=str(self.root),
+                status=hist_st,
+            )
+        )
+        forged_rt = runtime_state.default_state()
+        forged_rt["workers"]["run-gen4"] = {
+            "run_id": "run-gen4",
+            "task_id": "TASK-HIST",
+            "task_generation": 4,
+            "agent_id": "codex",
+            "logical_agent_id": "codex",
+            "queue_event_id": "evt-gen4",
+            "status": "running",
+            "lease_expires_at": future_iso,
+            "pid": os.getpid(),
+            "workspace_path": str(self.root),
+            "recovery_receipt_id": "rcpt-hist-3",
+        }
+        forged_rt["queue"]["events"]["evt-gen4"] = {
+            "status": "started",
+            "run_id": "run-gen4",
+            "lease_owner": "run-gen4",
+            "lease_expires_at": future_iso,
+            "recovery_receipt_id": "rcpt-hist-3",
+            "intent": dict(forged_event),
+        }
+        self.assertEqual(
+            supervisor._collect_pending_dispatched_task_starts(self.config, forged_rt, hist_st),
+            [],
+        )
+        # Current-generation receipt (rep_gen=4) rejects mismatched run_id and accepts exact match.
+        cur_st = copy.deepcopy(hist_st)
+        cur_st["tasks"][0][supervisor.WORKER_RECOVERY_TASK_KEY]["replacement_generation"] = 4
+        cur_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-hist-3"]["replacement"]["task_generation"] = 4
+        cur_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-hist-3"]["replacement"]["queue_event_id"] = "evt-gen4"
+        cur_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-hist-3"]["replacement"]["worker_run_id"] = "run-other"
+        self.assertEqual(
+            supervisor._collect_pending_dispatched_task_starts(self.config, forged_rt, cur_st),
+            [],
+        )
+        cur_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-hist-3"]["replacement"]["worker_run_id"] = "run-gen4"
+        self.assertEqual(
+            len(supervisor._collect_pending_dispatched_task_starts(self.config, forged_rt, cur_st)),
+            1,
+        )
+
+    def test_p1_reserved_poll_backfill_revalidates_runtime_race_and_never_publishes_stale_a(self) -> None:
+        future_iso = (datetime.now(timezone.utc) + timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+
+        def _seed_two_started() -> None:
+            self.setUp()
+            approval_queue = self.root / ".orchestrator" / "approval-queue.json"
+            approval_queue.write_text('{"requests": []}\n', encoding="utf-8")
+            self.config["paths"]["approval_queue"] = str(approval_queue)
+            self._seed_restored_workers(
+                [
+                    ("TASK-A", "Codex", "Codex2", "in_progress"),
+                    ("TASK-B", "Codex2", "Codex", "in_progress"),
+                ]
+            )
+            rt = runtime_state.load_runtime_state(self.config)
+            for idx, (tid, owner, run_id) in enumerate(
+                (("TASK-A", "codex", "run-A-old"), ("TASK-B", "codex2", "run-B")),
+                start=1,
+            ):
+                ev_id = f"evt-restore-{idx}"
+                rt["queue"]["events"][ev_id]["status"] = "started"
+                rt["queue"]["events"][ev_id]["run_id"] = run_id
+                rt["queue"]["events"][ev_id]["lease_owner"] = run_id
+                rt["queue"]["events"][ev_id]["lease_expires_at"] = future_iso
+                rt["workers"][run_id] = {
+                    "run_id": run_id,
+                    "task_id": tid,
+                    "task_generation": 1,
+                    "agent_id": owner,
+                    "provider": owner,
+                    "logical_agent_id": owner,
+                    "queue_event_id": ev_id,
+                    "status": "running",
+                    "lease_expires_at": future_iso,
+                    "pid": os.getpid(),
+                    "workspace_path": str(self.root),
+                    "recovery_receipt_id": f"rcpt-{tid}",
+                    "request_snapshot": {
+                        "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                        "task_generation": 1,
+                        "metadata": {"task_generation": 1, "workspace_path": str(self.root)},
+                    },
+                }
+            runtime_state.save_runtime_state(self.config, rt)
+
+        def _switch_a_to_retry_under_runtime_lock() -> None:
+            with supervisor.runtime_state_lock(self.config, shared=False, nonblocking=False):
+                live_rt = runtime_state.load_runtime_state(self.config)
+                live_rt["workers"]["run-A-old"]["status"] = "failed"
+                retry_worker = copy.deepcopy(live_rt["workers"]["run-A-old"])
+                retry_worker["run_id"] = "run-A-retry"
+                retry_worker["status"] = "running"
+                live_rt["workers"]["run-A-retry"] = retry_worker
+                live_rt["queue"]["events"]["evt-restore-1"]["run_id"] = "run-A-retry"
+                live_rt["queue"]["events"]["evt-restore-1"]["lease_owner"] = "run-A-retry"
+                runtime_state.save_runtime_state(self.config, live_rt)
+
+        def _poll_phase() -> bool:
+            return supervisor._run_reserved_runtime_phase(
+                self.config,
+                "poll_workers",
+                lambda state: supervisor.poll_workers(
+                    self.config,
+                    state,
+                    activity_events=[],
+                    governance_activity_events=[],
+                ),
+            )
+
+        # Subcase A: Race occurs before _run_reserved_runtime_phase CAS; CAS discards
+        # the stale phase so run-A-old never commits or publishes.
+        _seed_two_started()
+        raced_cas = {"done": False}
+        real_reconcile = supervisor.reconcile_pending_worker_recoveries
+
+        def _race_before_cas(cfg, state):
+            res = real_reconcile(cfg, state)
+            if not raced_cas["done"]:
+                raced_cas["done"] = True
+                _switch_a_to_retry_under_runtime_lock()
+            return res
+
+        stack_a, _d_a, _b_a = self._run_cycle_patches()
+        with stack_a, self._real_ai_status_bridge() as real_drain_a:
+            with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_a):
+                with mock.patch.object(
+                    supervisor, "reconcile_pending_worker_recoveries", side_effect=_race_before_cas
+                ):
+                    self.assertFalse(_poll_phase())
+                self.assertTrue(raced_cas["done"])
+                mid_st = supervisor.load_status(self.config)
+                self.assertEqual(mid_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "reassigned")
+                self.assertEqual(mid_st[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"], "reassigned")
+
+                self.assertTrue(_poll_phase())
+                _poll_phase()
+
+        post_a = supervisor.load_status(self.config)
+        self.assertEqual(post_a[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"], "run-A-retry")
+        self.assertEqual(post_a[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["replacement"]["worker_run_id"], "run-B")
+        events_a = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        mat_a = [e for e in events_a if e.get("type") == "worker_lost_lease_recovery_materialized"]
+        self.assertEqual(
+            sorted((e["task_id"], e["worker_recovery_receipt"]["replacement"]["worker_run_id"]) for e in mat_a),
+            [("TASK-A", "run-A-retry"), ("TASK-B", "run-B")],
+        )
+
+        # Subcase B: Race occurs under runtime lock immediately before
+        # _commit_worker_recovery_materializations after CAS win.
+        _seed_two_started()
+        raced_commit = {"done": False}
+        real_commit = supervisor._commit_worker_recovery_materializations
+
+        def _race_before_commit(cfg, materializations, **kwargs):
+            if not raced_commit["done"]:
+                raced_commit["done"] = True
+                _switch_a_to_retry_under_runtime_lock()
+            return real_commit(cfg, materializations, **kwargs)
+
+        stack_b, _d_b, _b_b = self._run_cycle_patches()
+        with stack_b, self._real_ai_status_bridge() as real_drain_b:
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_b),
+                mock.patch.object(
+                    supervisor, "_commit_worker_recovery_materializations", side_effect=_race_before_commit
+                ),
+            ):
+                self.assertTrue(_poll_phase())
+                self.assertTrue(raced_commit["done"])
+                mid_b = supervisor.load_status(self.config)
+                self.assertEqual(mid_b[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "reassigned")
+                self.assertEqual(mid_b[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"], "materialized")
+                self.assertEqual(mid_b[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["replacement"]["worker_run_id"], "run-B")
+
+                self.assertTrue(_poll_phase())
+                _poll_phase()
+                self.assertFalse(_poll_phase())
+
+        post_b = supervisor.load_status(self.config)
+        self.assertEqual(post_b[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "materialized")
+        self.assertEqual(post_b[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"], "run-A-retry")
+        self.assertEqual(post_b[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["replacement"]["worker_run_id"], "run-B")
+        events_b = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        mat_b = [e for e in events_b if e.get("type") == "worker_lost_lease_recovery_materialized"]
+        self.assertEqual(
+            [(e["task_id"], e["worker_recovery_receipt"]["replacement"]["worker_run_id"]) for e in mat_b],
+            [("TASK-B", "run-B"), ("TASK-A", "run-A-retry")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

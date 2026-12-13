@@ -308,6 +308,9 @@ def review_decision_intent_recovery_is_current(
 _DEFERRED_DISPATCH_STATUS_SYNCS: ContextVar[
     list[tuple[dict[str, Any], str | None, str | None]] | None
 ] = ContextVar("deferred_dispatch_status_syncs", default=None)
+_DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS: ContextVar[
+    list["_WorkerRecoveryMaterialization"] | None
+] = ContextVar("deferred_worker_recovery_materializations", default=None)
 _DELIVERY_BATCH_DISPATCH_SYNCS: ContextVar[
     list[tuple[dict[str, Any], str | None, str | None]] | None
 ] = ContextVar("delivery_batch_dispatch_syncs", default=None)
@@ -7099,25 +7102,40 @@ def prepare_dispatched_task_status_mutation(
             if not isinstance(canonical_receipt, Mapping):
                 return None
             receipt_id = str(canonical_receipt.get("receipt_id") or "").strip()
-            if not receipt_id or str(canonical_receipt.get("status") or "").strip() != "materialized":
+            receipt_status = str(canonical_receipt.get("status") or "").strip()
+            if not receipt_id:
                 return None
-            replacement = canonical_receipt.get("replacement")
-            if not isinstance(replacement, Mapping):
-                return None
-            rep_gen = _strict_positive_int(replacement.get("task_generation"))
-            if rep_gen is None:
-                return None
-            if rep_gen != current_generation:
-                if recovery_receipt_id or not (1 <= rep_gen < current_generation):
+            if receipt_status in {"held", "resolved"}:
+                fence_gen = _strict_positive_int(canonical_receipt.get("fence_generation"))
+                if recovery_receipt_id or fence_gen is None or fence_gen > current_generation:
                     return None
+            elif receipt_status == "materialized":
+                replacement = canonical_receipt.get("replacement")
+                if not isinstance(replacement, Mapping):
+                    return None
+                rep_gen = _strict_positive_int(replacement.get("task_generation"))
+                if rep_gen is None:
+                    return None
+                pointer = task.get(WORKER_RECOVERY_TASK_KEY)
+                if (
+                    isinstance(pointer, Mapping)
+                    and pointer.get("replacement_generation") is not None
+                    and _strict_positive_int(pointer.get("replacement_generation")) != rep_gen
+                ):
+                    return None
+                if rep_gen != current_generation:
+                    if recovery_receipt_id or not (1 <= rep_gen < current_generation):
+                        return None
+                else:
+                    if recovery_receipt_id and recovery_receipt_id != receipt_id:
+                        return None
+                    recovery_receipt_id = receipt_id
+                    if queue_event_id and str(replacement.get("queue_event_id") or "").strip() != queue_event_id:
+                        return None
+                    if lease_run_id and str(replacement.get("worker_run_id") or "").strip() != lease_run_id:
+                        return None
             else:
-                if recovery_receipt_id and recovery_receipt_id != receipt_id:
-                    return None
-                recovery_receipt_id = receipt_id
-                if queue_event_id and str(replacement.get("queue_event_id") or "").strip() != queue_event_id:
-                    return None
-                if lease_run_id and str(replacement.get("worker_run_id") or "").strip() != lease_run_id:
-                    return None
+                return None
 
     message = {
         REASON_OWNED_READY: f"Supervisor auto-started {task_id} after successful dispatch.",
@@ -7315,6 +7333,7 @@ def _flush_deferred_runtime_side_effects(
     worker_terminations: list[tuple[int, int]],
     auto_commit_archives: list[dict[str, Any]],
     activity_events: list[tuple[dict[str, Any], dict[str, Any]]],
+    worker_recovery_materializations: list["_WorkerRecoveryMaterialization"] | None = None,
 ) -> bool:
     """Run all subprocess/audit side effects after the short state commit."""
 
@@ -7331,11 +7350,20 @@ def _flush_deferred_runtime_side_effects(
             or archive_changed
         )
 
+    recovery_changed = False
+    if worker_recovery_materializations:
+        recovery_changed = _commit_worker_recovery_materializations(
+            config,
+            list(worker_recovery_materializations),
+            sync_projection=True,
+            revalidate_runtime=True,
+        )
+
     sync_changed = sync_dispatched_task_status_batch(
         config,
         dispatch_status_syncs,
     )
-    return archive_changed or sync_changed
+    return archive_changed or recovery_changed or sync_changed
 
 
 def _runtime_state_cas_digest(state: Mapping[str, Any]) -> str:
@@ -8430,10 +8458,14 @@ def _run_reserved_runtime_phase(
     deferred_terminations: list[tuple[int, int]] = []
     deferred_archives: list[dict[str, Any]] = []
     deferred_activity_events: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    deferred_materializations: list[_WorkerRecoveryMaterialization] = []
     dispatch_token = _DEFERRED_DISPATCH_STATUS_SYNCS.set(deferred_dispatches)
     termination_token = _DEFERRED_WORKER_TERMINATIONS.set(deferred_terminations)
     archive_token = _DEFERRED_AUTO_COMMIT_ARCHIVES.set(deferred_archives)
     activity_token = _DEFERRED_ACTIVITY_EVENTS.set(deferred_activity_events)
+    materialization_token = _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS.set(
+        deferred_materializations
+    )
     phase_token = _RUNTIME_PHASE_RESERVATION.set(reservation_token)
     phase_context_token = _RUNTIME_PHASE_CONTEXT.set(phase_context)
     phase_error: BaseException | None = None
@@ -8445,6 +8477,7 @@ def _run_reserved_runtime_phase(
     finally:
         _RUNTIME_PHASE_CONTEXT.reset(phase_context_token)
         _RUNTIME_PHASE_RESERVATION.reset(phase_token)
+        _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS.reset(materialization_token)
         _DEFERRED_DISPATCH_STATUS_SYNCS.reset(dispatch_token)
         _DEFERRED_WORKER_TERMINATIONS.reset(termination_token)
         _DEFERRED_AUTO_COMMIT_ARCHIVES.reset(archive_token)
@@ -8744,6 +8777,7 @@ def _run_reserved_runtime_phase(
         worker_terminations=deferred_terminations,
         auto_commit_archives=deferred_archives,
         activity_events=deferred_activity_events,
+        worker_recovery_materializations=deferred_materializations,
     )
     return changed or side_effect_changed
 
@@ -8780,10 +8814,14 @@ def _run_with_deferred_dispatch_status_syncs(
     deferred_terminations: list[tuple[int, int]] = []
     deferred_archives: list[dict[str, Any]] = []
     deferred_activity_events: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    deferred_materializations: list[_WorkerRecoveryMaterialization] = []
     token = _DEFERRED_DISPATCH_STATUS_SYNCS.set(deferred)
     termination_token = _DEFERRED_WORKER_TERMINATIONS.set(deferred_terminations)
     archive_token = _DEFERRED_AUTO_COMMIT_ARCHIVES.set(deferred_archives)
     activity_token = _DEFERRED_ACTIVITY_EVENTS.set(deferred_activity_events)
+    materialization_token = _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS.set(
+        deferred_materializations
+    )
     changed = False
     operation_error: BaseException | None = None
     try:
@@ -8792,6 +8830,7 @@ def _run_with_deferred_dispatch_status_syncs(
     except BaseException as exc:
         operation_error = exc
     finally:
+        _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS.reset(materialization_token)
         _DEFERRED_DISPATCH_STATUS_SYNCS.reset(token)
         _DEFERRED_WORKER_TERMINATIONS.reset(termination_token)
         _DEFERRED_AUTO_COMMIT_ARCHIVES.reset(archive_token)
@@ -8812,6 +8851,7 @@ def _run_with_deferred_dispatch_status_syncs(
         worker_terminations=deferred_terminations,
         auto_commit_archives=deferred_archives,
         activity_events=deferred_activity_events,
+        worker_recovery_materializations=deferred_materializations,
     )
     return changed or side_effect_changed
 
@@ -11479,138 +11519,156 @@ def _commit_worker_recovery_materializations(
     materializations: list[_WorkerRecoveryMaterialization],
     *,
     sync_projection: bool = True,
+    revalidate_runtime: bool = False,
 ) -> bool:
     """Backfill matching replacement lineage receipts in one canonical commit."""
     if not materializations:
         return False
     status_path = config_path(config, "status_file")
     applied = replay = False
-    with canonical_task_state_lock_file(
-        status_path,
-        shared=False,
-        nonblocking=False,
-    ):
-        status = load_status(config)
-        tasks = task_index_from_status(config, status)
-        events = _validated_status_activity_outbox_events(
-            status.get("status_activity_outbox")
-        )
-        if events is None:
-            return False
-        by_id = {event["event_id"]: event for event in events}
-        receipts = status.get(WORKER_RECOVERY_RECEIPTS_KEY)
-        if not isinstance(receipts, dict):
-            return False
-        seen_receipt_ids: set[str] = set()
-        staged_events: dict[str, dict[str, Any]] = {}
-        staged: list[
-            tuple[
-                str,
-                dict[str, Any],
-                dict[str, Any],
-                dict[str, Any],
-                dict[str, Any],
-            ]
-        ] = []
-        for item in materializations:
-            receipt_id = str(item.receipt_id or "").strip()
-            task_id = str(item.task_id or "").strip()
-            queue_event_id = str(item.queue_event_id or "").strip()
-            worker_run_id = str(item.worker_run_id or "").strip()
-            expected_gen = _strict_positive_int(item.expected_generation)
-            if (
-                not receipt_id
-                or not task_id
-                or not queue_event_id
-                or not worker_run_id
-                or expected_gen is None
-                or receipt_id in seen_receipt_ids
-            ):
-                continue
-            task = tasks.get(task_id)
-            if (
-                not isinstance(task, dict)
-                or task.get("review_decision_intent") not in (None, {}, [])
-            ):
-                continue
-            try:
-                current_gen = task_generation(task)
-            except (TypeError, ValueError, RuntimeError):
-                continue
-            if current_gen != expected_gen:
-                continue
-            receipt = _canonical_worker_recovery_receipt(status, task)
-            if receipt is None or str(receipt.get("receipt_id") or "") != receipt_id:
-                continue
-            receipt_status = str(receipt.get("status") or "")
-            if receipt_status not in {"reassigned", "materialized"}:
-                continue
-            replacement = receipt.get("replacement")
-            if not isinstance(replacement, Mapping):
-                continue
-            if _strict_positive_int(replacement.get("task_generation")) != expected_gen:
-                continue
-            prior_queue = str(replacement.get("queue_event_id") or "")
-            prior_worker = str(replacement.get("worker_run_id") or "")
-            if prior_queue and prior_queue != queue_event_id:
-                continue
-            if prior_worker and prior_worker != worker_run_id:
-                continue
-            if receipt_status == "materialized":
-                if prior_queue == queue_event_id and prior_worker == worker_run_id:
-                    replay = True
-                continue
-            worker_info = receipt.get("worker")
-            if worker_info is not None and not isinstance(worker_info, Mapping):
-                continue
-            timestamp = utc_now()
-            try:
-                updated_receipt = deepcopy(receipt)
-                updated_receipt["status"] = "materialized"
-                updated_receipt["materialized_at"] = timestamp
-                updated_receipt["replacement"] = {
-                    **dict(replacement),
-                    "queue_event_id": queue_event_id,
-                    "worker_run_id": worker_run_id,
-                }
-                pointer = _worker_recovery_pointer(updated_receipt)
-                event = _worker_recovery_activity_event(
-                    updated_receipt,
-                    event_type="worker_lost_lease_recovery_materialized",
-                    timestamp=timestamp,
-                    message=(
-                        f"Lost-lease recovery {receipt_id} materialized replacement worker "
-                        f"{worker_run_id} from queue intent {queue_event_id}."
-                    ),
-                )
-            except (AttributeError, KeyError, TypeError, ValueError):
-                continue
-            event_id = str(event.get("event_id") or "")
-            if not event_id:
-                continue
-            existing = (
-                staged_events.get(event_id)
-                if event_id in staged_events
-                else by_id.get(event_id)
+    runtime_lock = (
+        runtime_state_lock(config, shared=True, nonblocking=False)
+        if revalidate_runtime
+        else nullcontext()
+    )
+    with runtime_lock:
+        live_runtime = load_runtime_state(config) if revalidate_runtime else None
+        with canonical_task_state_lock_file(
+            status_path,
+            shared=False,
+            nonblocking=False,
+        ):
+            status = load_status(config)
+            tasks = task_index_from_status(config, status)
+            events = _validated_status_activity_outbox_events(
+                status.get("status_activity_outbox")
             )
-            if existing is not None:
-                if existing != event:
+            if events is None:
+                return False
+            by_id = {event["event_id"]: event for event in events}
+            receipts = status.get(WORKER_RECOVERY_RECEIPTS_KEY)
+            if not isinstance(receipts, dict):
+                return False
+            seen_receipt_ids: set[str] = set()
+            staged_events: dict[str, dict[str, Any]] = {}
+            staged: list[
+                tuple[
+                    str,
+                    dict[str, Any],
+                    dict[str, Any],
+                    dict[str, Any],
+                    dict[str, Any],
+                ]
+            ] = []
+            for item in materializations:
+                receipt_id = str(item.receipt_id or "").strip()
+                task_id = str(item.task_id or "").strip()
+                queue_event_id = str(item.queue_event_id or "").strip()
+                worker_run_id = str(item.worker_run_id or "").strip()
+                expected_gen = _strict_positive_int(item.expected_generation)
+                if (
+                    not receipt_id
+                    or not task_id
+                    or not queue_event_id
+                    or not worker_run_id
+                    or expected_gen is None
+                    or receipt_id in seen_receipt_ids
+                ):
                     continue
-                replay = True
-            else:
-                staged_events[event_id] = event
-            seen_receipt_ids.add(receipt_id)
-            staged.append((receipt_id, task, updated_receipt, pointer, event))
-        if staged:
-            for receipt_id, task, updated_receipt, pointer, event in staged:
-                by_id.setdefault(event["event_id"], event)
-                receipts[receipt_id] = updated_receipt
-                task[WORKER_RECOVERY_TASK_KEY] = pointer
-            status["status_activity_outbox"] = _status_activity_outbox(
-                list(by_id.values())
-            )
-            write_status(config, status, source="supervisor-worker-recovery-materialized")
-            applied = True
+                task = tasks.get(task_id)
+                if (
+                    not isinstance(task, dict)
+                    or task.get("review_decision_intent") not in (None, {}, [])
+                ):
+                    continue
+                try:
+                    current_gen = task_generation(task)
+                except (TypeError, ValueError, RuntimeError):
+                    continue
+                if current_gen != expected_gen:
+                    continue
+                receipt = _canonical_worker_recovery_receipt(status, task)
+                if receipt is None or str(receipt.get("receipt_id") or "") != receipt_id:
+                    continue
+                receipt_status = str(receipt.get("status") or "")
+                if receipt_status not in {"reassigned", "materialized"}:
+                    continue
+                replacement = receipt.get("replacement")
+                if not isinstance(replacement, Mapping):
+                    continue
+                if _strict_positive_int(replacement.get("task_generation")) != expected_gen:
+                    continue
+                prior_queue = str(replacement.get("queue_event_id") or "")
+                prior_worker = str(replacement.get("worker_run_id") or "")
+                if prior_queue and prior_queue != queue_event_id:
+                    continue
+                if prior_worker and prior_worker != worker_run_id:
+                    continue
+                if receipt_status == "materialized":
+                    if prior_queue == queue_event_id and prior_worker == worker_run_id:
+                        replay = True
+                    continue
+                if live_runtime is not None:
+                    matched, ambiguous = _match_worker_recovery_backfill_candidate(
+                        config,
+                        live_runtime,
+                        receipt_id=receipt_id,
+                        task_id=task_id,
+                        generation=expected_gen,
+                    )
+                    if ambiguous or matched != (queue_event_id, worker_run_id):
+                        continue
+                worker_info = receipt.get("worker")
+                if worker_info is not None and not isinstance(worker_info, Mapping):
+                    continue
+                timestamp = utc_now()
+                try:
+                    updated_receipt = deepcopy(receipt)
+                    updated_receipt["status"] = "materialized"
+                    updated_receipt["materialized_at"] = timestamp
+                    updated_receipt["replacement"] = {
+                        **dict(replacement),
+                        "queue_event_id": queue_event_id,
+                        "worker_run_id": worker_run_id,
+                    }
+                    pointer = _worker_recovery_pointer(updated_receipt)
+                    event = _worker_recovery_activity_event(
+                        updated_receipt,
+                        event_type="worker_lost_lease_recovery_materialized",
+                        timestamp=timestamp,
+                        message=(
+                            f"Lost-lease recovery {receipt_id} materialized replacement worker "
+                            f"{worker_run_id} from queue intent {queue_event_id}."
+                        ),
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    continue
+                event_id = str(event.get("event_id") or "")
+                if not event_id:
+                    continue
+                existing = (
+                    staged_events.get(event_id)
+                    if event_id in staged_events
+                    else by_id.get(event_id)
+                )
+                if existing is not None:
+                    if existing != event:
+                        continue
+                    replay = True
+                else:
+                    staged_events[event_id] = event
+                seen_receipt_ids.add(receipt_id)
+                staged.append((receipt_id, task, updated_receipt, pointer, event))
+            if staged:
+                for receipt_id, task, updated_receipt, pointer, event in staged:
+                    by_id.setdefault(event["event_id"], event)
+                    receipts[receipt_id] = updated_receipt
+                    task[WORKER_RECOVERY_TASK_KEY] = pointer
+                status["status_activity_outbox"] = _status_activity_outbox(
+                    list(by_id.values())
+                )
+                write_status(config, status, source="supervisor-worker-recovery-materialized")
+                applied = True
     if not (applied or replay):
         return False
     if sync_projection:
@@ -15521,6 +15579,111 @@ def reconcile_review_decision_intent_lease_recovery(
 
 
 
+def _match_worker_recovery_backfill_candidate(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    *,
+    receipt_id: str,
+    task_id: str,
+    generation: int,
+) -> tuple[tuple[str, str] | None, bool]:
+    """Resolve the unique active replacement queue/worker pair under runtime authority."""
+
+    active_statuses = normalized_status_set(
+        ready_dispatch_settings(config).get("active_worker_statuses"),
+        ["running", "waiting_approval"],
+    )
+    workers_map = (
+        state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
+    )
+    queue_events_map = (
+        (state.get("queue") or {}).get("events")
+        if isinstance(state.get("queue"), Mapping)
+        else {}
+    )
+    started_matches: list[tuple[str, str]] = []
+    queued_active_matches: list[tuple[str, str]] = []
+    if isinstance(workers_map, Mapping) and isinstance(queue_events_map, Mapping):
+        for raw_event_id, queue_record in queue_events_map.items():
+            event_id = str(raw_event_id or "").strip()
+            if not event_id or not isinstance(queue_record, Mapping):
+                continue
+            record_receipt_id = str(
+                queue_record.get("recovery_receipt_id") or ""
+            ).strip()
+            if record_receipt_id and record_receipt_id != receipt_id:
+                continue
+            queue_intent = queue_record.get("intent")
+            if not isinstance(queue_intent, Mapping):
+                continue
+            intent_event_id = str(queue_intent.get("event_id") or "").strip()
+            if intent_event_id and intent_event_id != event_id:
+                continue
+            if (
+                str(queue_intent.get("recovery_receipt_id") or "").strip()
+                != receipt_id
+                or str(queue_intent.get("task_id") or "").strip() != task_id
+                or _strict_positive_int(queue_intent.get("task_generation"))
+                != generation
+            ):
+                continue
+            queue_status = str(queue_record.get("status") or "").strip()
+            queue_run_id = str(queue_record.get("run_id") or "").strip()
+            lease_owner = str(queue_record.get("lease_owner") or "").strip()
+            if queue_status in {"started", "waiting_approval"}:
+                if not queue_run_id or lease_owner != queue_run_id:
+                    continue
+                worker = workers_map.get(queue_run_id)
+                if not isinstance(worker, Mapping):
+                    continue
+                if (
+                    str(worker.get("run_id") or "").strip() != queue_run_id
+                    or str(worker.get("queue_event_id") or "").strip() != event_id
+                    or str(worker.get("status") or "").strip()
+                    not in active_statuses
+                    or str(worker.get("recovery_receipt_id") or "").strip()
+                    != receipt_id
+                    or str(worker.get("task_id") or "").strip() != task_id
+                    or _strict_positive_int(worker.get("task_generation"))
+                    != generation
+                ):
+                    continue
+                started_matches.append((event_id, queue_run_id))
+            elif (
+                queue_status == "queued"
+                and not queue_run_id
+                and not lease_owner
+            ):
+                for raw_run_id, worker in workers_map.items():
+                    if not isinstance(worker, Mapping):
+                        continue
+                    w_run_id = str(worker.get("run_id") or "").strip()
+                    if (
+                        not w_run_id
+                        or w_run_id != str(raw_run_id or "").strip()
+                        or str(worker.get("queue_event_id") or "").strip()
+                        != event_id
+                        or str(worker.get("status") or "").strip()
+                        not in active_statuses
+                        or str(worker.get("recovery_receipt_id") or "").strip()
+                        != receipt_id
+                        or str(worker.get("task_id") or "").strip() != task_id
+                        or _strict_positive_int(worker.get("task_generation"))
+                        != generation
+                    ):
+                        continue
+                    queued_active_matches.append((event_id, w_run_id))
+    if started_matches:
+        if len(started_matches) == 1:
+            return started_matches[0], False
+        return None, True
+    if queued_active_matches:
+        if len(queued_active_matches) == 1:
+            return queued_active_matches[0], False
+        return None, True
+    return None, False
+
+
 def reconcile_pending_worker_recoveries(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -15595,102 +15758,15 @@ def reconcile_pending_worker_recoveries(
             receipt_id = str(receipt.get("receipt_id") or "")
             task_id = str(task.get("id") or "")
             generation = task_generation(task)
-            active_statuses = normalized_status_set(
-                ready_dispatch_settings(config).get("active_worker_statuses"),
-                ["running", "waiting_approval"],
+            matched_replacement, ambiguous_replacement = (
+                _match_worker_recovery_backfill_candidate(
+                    config,
+                    state,
+                    receipt_id=receipt_id,
+                    task_id=task_id,
+                    generation=generation,
+                )
             )
-            workers_map = (
-                state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
-            )
-            queue_events_map = (
-                (state.get("queue") or {}).get("events")
-                if isinstance(state.get("queue"), Mapping)
-                else {}
-            )
-            started_matches: list[tuple[str, str]] = []
-            queued_active_matches: list[tuple[str, str]] = []
-            if isinstance(workers_map, Mapping) and isinstance(queue_events_map, Mapping):
-                for raw_event_id, queue_record in queue_events_map.items():
-                    event_id = str(raw_event_id or "").strip()
-                    if not event_id or not isinstance(queue_record, Mapping):
-                        continue
-                    record_receipt_id = str(
-                        queue_record.get("recovery_receipt_id") or ""
-                    ).strip()
-                    if record_receipt_id and record_receipt_id != receipt_id:
-                        continue
-                    queue_intent = queue_record.get("intent")
-                    if not isinstance(queue_intent, Mapping):
-                        continue
-                    intent_event_id = str(queue_intent.get("event_id") or "").strip()
-                    if intent_event_id and intent_event_id != event_id:
-                        continue
-                    if (
-                        str(queue_intent.get("recovery_receipt_id") or "").strip()
-                        != receipt_id
-                        or str(queue_intent.get("task_id") or "").strip() != task_id
-                        or _strict_positive_int(queue_intent.get("task_generation"))
-                        != generation
-                    ):
-                        continue
-                    queue_status = str(queue_record.get("status") or "").strip()
-                    queue_run_id = str(queue_record.get("run_id") or "").strip()
-                    lease_owner = str(queue_record.get("lease_owner") or "").strip()
-                    if queue_status in {"started", "waiting_approval"}:
-                        if not queue_run_id or lease_owner != queue_run_id:
-                            continue
-                        worker = workers_map.get(queue_run_id)
-                        if not isinstance(worker, Mapping):
-                            continue
-                        if (
-                            str(worker.get("run_id") or "").strip() != queue_run_id
-                            or str(worker.get("queue_event_id") or "").strip() != event_id
-                            or str(worker.get("status") or "").strip()
-                            not in active_statuses
-                            or str(worker.get("recovery_receipt_id") or "").strip()
-                            != receipt_id
-                            or str(worker.get("task_id") or "").strip() != task_id
-                            or _strict_positive_int(worker.get("task_generation"))
-                            != generation
-                        ):
-                            continue
-                        started_matches.append((event_id, queue_run_id))
-                    elif (
-                        queue_status == "queued"
-                        and not queue_run_id
-                        and not lease_owner
-                    ):
-                        for raw_run_id, worker in workers_map.items():
-                            if not isinstance(worker, Mapping):
-                                continue
-                            w_run_id = str(worker.get("run_id") or "").strip()
-                            if (
-                                not w_run_id
-                                or w_run_id != str(raw_run_id or "").strip()
-                                or str(worker.get("queue_event_id") or "").strip()
-                                != event_id
-                                or str(worker.get("status") or "").strip()
-                                not in active_statuses
-                                or str(worker.get("recovery_receipt_id") or "").strip()
-                                != receipt_id
-                                or str(worker.get("task_id") or "").strip() != task_id
-                                or _strict_positive_int(worker.get("task_generation"))
-                                != generation
-                            ):
-                                continue
-                            queued_active_matches.append((event_id, w_run_id))
-            matched_replacement: tuple[str, str] | None = None
-            ambiguous_replacement = False
-            if started_matches:
-                if len(started_matches) == 1:
-                    matched_replacement = started_matches[0]
-                else:
-                    ambiguous_replacement = True
-            elif queued_active_matches:
-                if len(queued_active_matches) == 1:
-                    matched_replacement = queued_active_matches[0]
-                else:
-                    ambiguous_replacement = True
             if matched_replacement is not None:
                 matched_event_id, matched_run_id = matched_replacement
                 pending_materializations.append(
@@ -15853,21 +15929,33 @@ def reconcile_pending_worker_recoveries(
         )
         if changed:
             status = load_status(config)
-    if pending_materializations and _commit_worker_recovery_materializations(
-        config, pending_materializations, sync_projection=True
-    ):
-        status = load_status(config)
-        refreshed_index = task_index_from_status(config, status)
-        for task_id in materialized_task_ids:
-            refreshed_task = refreshed_index.get(task_id)
-            refreshed = (
-                _canonical_worker_recovery_receipt(status, refreshed_task)
-                if refreshed_task is not None
-                else None
-            )
-            if refreshed is not None and str(refreshed.get("status") or "") == "materialized":
-                _adopt_worker_recovery_receipt(state, refreshed)
-        changed = True
+    if pending_materializations:
+        deferred_materializations = _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS.get()
+        if deferred_materializations is not None:
+            existing_keys = {
+                (item.receipt_id, item.queue_event_id, item.worker_run_id)
+                for item in deferred_materializations
+            }
+            for item in pending_materializations:
+                key = (item.receipt_id, item.queue_event_id, item.worker_run_id)
+                if key not in existing_keys:
+                    deferred_materializations.append(item)
+                    existing_keys.add(key)
+        elif _commit_worker_recovery_materializations(
+            config, pending_materializations, sync_projection=True
+        ):
+            status = load_status(config)
+            refreshed_index = task_index_from_status(config, status)
+            for task_id in materialized_task_ids:
+                refreshed_task = refreshed_index.get(task_id)
+                refreshed = (
+                    _canonical_worker_recovery_receipt(status, refreshed_task)
+                    if refreshed_task is not None
+                    else None
+                )
+                if refreshed is not None and str(refreshed.get("status") or "") == "materialized":
+                    _adopt_worker_recovery_receipt(state, refreshed)
+            changed = True
     changed = (
         reconcile_pending_dispatched_task_starts(config, state, status=status)
         or changed
@@ -15990,30 +16078,55 @@ def _collect_pending_dispatched_task_starts(
         ).strip()
         worker_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
         record_receipt_id = str(record.get("recovery_receipt_id") or "").strip()
+        any_runtime_receipt = any(
+            (intent_receipt_id, worker_receipt_id, record_receipt_id)
+        )
         canonical_receipt = _canonical_worker_recovery_receipt(status, task)
         if task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, []) and canonical_receipt is None:
             continue
-        if any((intent_receipt_id, worker_receipt_id, record_receipt_id, canonical_receipt is not None)):
+        if any_runtime_receipt or canonical_receipt is not None:
             if not isinstance(canonical_receipt, Mapping):
                 continue
             receipt_id = str(canonical_receipt.get("receipt_id") or "").strip()
-            if not receipt_id or str(canonical_receipt.get("status") or "").strip() != "materialized":
+            receipt_status = str(canonical_receipt.get("status") or "").strip()
+            if not receipt_id:
                 continue
-            if intent_receipt_id != receipt_id or worker_receipt_id != receipt_id:
-                continue
-            if record_receipt_id and record_receipt_id != receipt_id:
-                continue
-            replacement = canonical_receipt.get("replacement")
-            if not isinstance(replacement, Mapping):
-                continue
-            replacement_generation = _strict_positive_int(
-                replacement.get("task_generation")
-            )
-            if replacement_generation is None or replacement_generation != current_generation:
-                continue
-            if str(replacement.get("queue_event_id") or "").strip() != event_id:
-                continue
-            if str(replacement.get("worker_run_id") or "").strip() != run_id:
+            if receipt_status in {"held", "resolved"}:
+                fence_gen = _strict_positive_int(canonical_receipt.get("fence_generation"))
+                if any_runtime_receipt or fence_gen is None or fence_gen > current_generation:
+                    continue
+            elif receipt_status == "materialized":
+                replacement = canonical_receipt.get("replacement")
+                if not isinstance(replacement, Mapping):
+                    continue
+                replacement_generation = _strict_positive_int(
+                    replacement.get("task_generation")
+                )
+                if replacement_generation is None:
+                    continue
+                pointer = task.get(WORKER_RECOVERY_TASK_KEY)
+                if (
+                    isinstance(pointer, Mapping)
+                    and pointer.get("replacement_generation") is not None
+                    and _strict_positive_int(pointer.get("replacement_generation"))
+                    != replacement_generation
+                ):
+                    continue
+                if replacement_generation != current_generation:
+                    if any_runtime_receipt or not (
+                        1 <= replacement_generation < current_generation
+                    ):
+                        continue
+                else:
+                    if intent_receipt_id != receipt_id or worker_receipt_id != receipt_id:
+                        continue
+                    if record_receipt_id and record_receipt_id != receipt_id:
+                        continue
+                    if str(replacement.get("queue_event_id") or "").strip() != event_id:
+                        continue
+                    if str(replacement.get("worker_run_id") or "").strip() != run_id:
+                        continue
+            else:
                 continue
 
         event_payload = dict(intent)
@@ -17529,12 +17642,28 @@ def build_dispatch_event(
         task_payload["integration_resume_revision"] = resume_revision
     if requeue_intent is not None:
         task_payload[REVIEW_REQUEUE_INTENT_KEY] = deepcopy(requeue_intent)
+    current_generation = task_generation(task)
     recovery_pointer = task.get(WORKER_RECOVERY_TASK_KEY)
-    recovery_receipt_id = (
-        str(recovery_pointer.get("receipt_id") or "")
+    pointer_status = (
+        str(recovery_pointer.get("status") or "").strip()
         if isinstance(recovery_pointer, Mapping)
-        and str(recovery_pointer.get("status") or "")
-        in {"reassigned", "materialized"}
+        else ""
+    )
+    raw_pointer_rep_gen = (
+        recovery_pointer.get("replacement_generation")
+        if isinstance(recovery_pointer, Mapping)
+        else None
+    )
+    pointer_rep_gen = _strict_positive_int(raw_pointer_rep_gen)
+    recovery_receipt_id = (
+        str(recovery_pointer.get("receipt_id") or "").strip()
+        if isinstance(recovery_pointer, Mapping)
+        and pointer_status in {"reassigned", "materialized"}
+        and (
+            pointer_rep_gen == current_generation
+            if raw_pointer_rep_gen is not None
+            else pointer_status == "reassigned"
+        )
         else ""
     )
     if recovery_receipt_id:
@@ -17545,7 +17674,7 @@ def build_dispatch_event(
     event: dict[str, Any] = {
         "key": f"dispatcher:{target_agent}:{task.get('id')}:{reason}:{signature}",
         "task_id": task.get("id"),
-        "task_generation": task_generation(task),
+        "task_generation": current_generation,
         "target_agent": target_agent,
         "reason": reason,
         "task": task_payload,

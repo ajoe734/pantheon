@@ -2946,6 +2946,102 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
             )
         self.assertEqual(ai_status.get_task(st_ok, "BATCH-ONE")["status"], "in_progress")
 
+        def _historical_materialized_fixture():
+            st, _mut, rt = _fixture()
+            st["tasks"][0]["generation"] = 4
+            st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": "rcpt-one",
+                "status": "materialized",
+                "task_generation": 1,
+                "fence_generation": 2,
+                "replacement_generation": 3,
+            }
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["fence_generation"] = 2
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"] = {
+                "task_generation": 3,
+                "agent": "Codex",
+                "owner": "Codex",
+                "reviewer": "Human/Ops",
+                "queue_event_id": "evt-hist-3",
+                "worker_run_id": "run-hist-3",
+            }
+            mutation = {
+                **self.mutations[0],
+                "queue_event_id": "evt-gen4",
+                "task_generation": 4,
+            }
+            rt["workers"]["run-one"]["task_generation"] = 4
+            rt["workers"]["run-one"]["queue_event_id"] = "evt-gen4"
+            rt["workers"]["run-one"].pop("recovery_receipt_id", None)
+            rt["queue"]["events"] = {
+                "evt-gen4": {
+                    "status": "started",
+                    "run_id": "run-one",
+                    "lease_owner": "run-one",
+                    "lease_expires_at": future_iso,
+                    "intent": {
+                        "event_id": "evt-gen4",
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 4,
+                        "target_agent": "Codex",
+                        "target_display_name": "Codex",
+                    },
+                }
+            }
+            return st, mutation, rt
+
+        st_hist, mut_hist, rt_hist = _historical_materialized_fixture()
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_hist, [mut_hist], commands=commands, runtime_snapshot=rt_hist, config={}
+            )
+        self.assertEqual(ai_status.get_task(st_hist, "BATCH-ONE")["status"], "in_progress")
+
+        st_hist_bad, mut_hist_bad, rt_hist_bad = _historical_materialized_fixture()
+        mut_hist_bad["recovery_receipt_id"] = "rcpt-one"
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+            self.assertRaises(RuntimeError),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_hist_bad, [mut_hist_bad], commands=commands, runtime_snapshot=rt_hist_bad, config={}
+            )
+
+        st_held_ok, mut_held_ok, rt_held_ok = _historical_materialized_fixture()
+        st_held_ok["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = {
+            "receipt_id": "rcpt-one",
+            "status": "held",
+            "task_generation": 1,
+            "fence_generation": 2,
+        }
+        st_held_ok[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["status"] = "held"
+        st_held_ok[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"].pop("replacement", None)
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_held_ok, [mut_held_ok], commands=commands, runtime_snapshot=rt_held_ok, config={}
+            )
+        self.assertEqual(ai_status.get_task(st_held_ok, "BATCH-ONE")["status"], "in_progress")
+
+        st_held_bad, mut_held_bad, rt_held_bad = _historical_materialized_fixture()
+        st_held_bad["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY]["status"] = "held"
+        st_held_bad[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["status"] = "held"
+        rt_held_bad["workers"]["run-one"]["recovery_receipt_id"] = "rcpt-one"
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+            self.assertRaises(RuntimeError),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_held_bad, [mut_held_bad], commands=commands, runtime_snapshot=rt_held_bad, config={}
+            )
+
 
 class TerminalFactRepairTests(unittest.TestCase):
     def test_local_human_ops_records_missing_historical_terminal_dependency(self) -> None:

@@ -11580,6 +11580,12 @@ def supervisor_dispatch_mutation_environment(mutation: Mapping[str, Any]):
         _clear_status_command_lease_binding()
 
 
+def _strict_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 1 else None
+
+
 def _canonical_worker_recovery_receipt_in_state(
     state: Mapping[str, Any],
     task: Mapping[str, Any],
@@ -11775,51 +11781,72 @@ def _validate_supervisor_dispatch_batch_authority(
                 f"Supervisor dispatch batch missing canonical recovery receipt for {task_id}"
             )
         receipt_id = str(canonical_receipt.get("receipt_id") or "").strip()
-        if not receipt_id or str(canonical_receipt.get("status") or "").strip() != "materialized":
+        receipt_status = str(canonical_receipt.get("status") or "").strip()
+        if not receipt_id:
             raise RuntimeError(
-                f"Supervisor dispatch batch recovery receipt {receipt_id or '?'} is not materialized for {task_id}"
+                f"Supervisor dispatch batch recovery receipt {receipt_id or '?'} is missing receipt_id for {task_id}"
             )
-        replacement = canonical_receipt.get("replacement")
-        if not isinstance(replacement, Mapping):
-            raise RuntimeError(
-                f"Supervisor dispatch batch recovery receipt {receipt_id} missing replacement for {task_id}"
-            )
-        rep_gen = replacement.get("task_generation")
-        if isinstance(rep_gen, bool) or not isinstance(rep_gen, int):
-            raise RuntimeError(
-                f"Supervisor dispatch batch recovery receipt {receipt_id} has invalid replacement generation for {task_id}"
-            )
-        if rep_gen != current_generation:
-            if any_runtime_receipt or not (1 <= rep_gen < current_generation):
+        if receipt_status in {"held", "resolved"}:
+            fence_gen = _strict_positive_int(canonical_receipt.get("fence_generation"))
+            if any_runtime_receipt or fence_gen is None or fence_gen > current_generation:
                 raise RuntimeError(
-                    f"Supervisor dispatch batch recovery receipt {receipt_id} generation mismatch for {task_id}: "
-                    f"{rep_gen} != {current_generation}"
+                    f"Supervisor dispatch batch historical recovery receipt {receipt_id} ({receipt_status}) mismatch for {task_id}"
                 )
+        elif receipt_status == "materialized":
+            replacement = canonical_receipt.get("replacement")
+            if not isinstance(replacement, Mapping):
+                raise RuntimeError(
+                    f"Supervisor dispatch batch recovery receipt {receipt_id} missing replacement for {task_id}"
+                )
+            rep_gen = _strict_positive_int(replacement.get("task_generation"))
+            if rep_gen is None:
+                raise RuntimeError(
+                    f"Supervisor dispatch batch recovery receipt {receipt_id} has invalid replacement generation for {task_id}"
+                )
+            pointer = task.get(WORKER_RECOVERY_TASK_KEY)
+            if (
+                isinstance(pointer, Mapping)
+                and pointer.get("replacement_generation") is not None
+                and _strict_positive_int(pointer.get("replacement_generation")) != rep_gen
+            ):
+                raise RuntimeError(
+                    f"Supervisor dispatch batch recovery pointer replacement_generation mismatch for {task_id}"
+                )
+            if rep_gen != current_generation:
+                if any_runtime_receipt or not (1 <= rep_gen < current_generation):
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch recovery receipt {receipt_id} generation mismatch for {task_id}: "
+                        f"{rep_gen} != {current_generation}"
+                    )
+            else:
+                if mutation_receipt_id and mutation_receipt_id != receipt_id:
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch mutation receipt mismatch for {task_id}: "
+                        f"{mutation_receipt_id} != {receipt_id}"
+                    )
+                if has_runtime_binding:
+                    if intent_receipt_id != receipt_id or worker_receipt_id != receipt_id:
+                        raise RuntimeError(
+                            f"Supervisor dispatch batch runtime receipt mismatch for {task_id}"
+                        )
+                    if record_receipt_id and record_receipt_id != receipt_id:
+                        raise RuntimeError(
+                            f"Supervisor dispatch batch queue record receipt mismatch for {task_id}"
+                        )
+                    if str(replacement.get("queue_event_id") or "").strip() != queue_event_id:
+                        raise RuntimeError(
+                            f"Supervisor dispatch batch receipt queue mismatch for {task_id}: "
+                            f"{replacement.get('queue_event_id')!r} != {queue_event_id!r}"
+                        )
+                if str(replacement.get("worker_run_id") or "").strip() != expected_run_id:
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch receipt run mismatch for {task_id}: "
+                        f"{replacement.get('worker_run_id')!r} != {expected_run_id!r}"
+                    )
         else:
-            if mutation_receipt_id and mutation_receipt_id != receipt_id:
-                raise RuntimeError(
-                    f"Supervisor dispatch batch mutation receipt mismatch for {task_id}: "
-                    f"{mutation_receipt_id} != {receipt_id}"
-                )
-            if has_runtime_binding:
-                if intent_receipt_id != receipt_id or worker_receipt_id != receipt_id:
-                    raise RuntimeError(
-                        f"Supervisor dispatch batch runtime receipt mismatch for {task_id}"
-                    )
-                if record_receipt_id and record_receipt_id != receipt_id:
-                    raise RuntimeError(
-                        f"Supervisor dispatch batch queue record receipt mismatch for {task_id}"
-                    )
-                if str(replacement.get("queue_event_id") or "").strip() != queue_event_id:
-                    raise RuntimeError(
-                        f"Supervisor dispatch batch receipt queue mismatch for {task_id}: "
-                        f"{replacement.get('queue_event_id')!r} != {queue_event_id!r}"
-                    )
-            if str(replacement.get("worker_run_id") or "").strip() != expected_run_id:
-                raise RuntimeError(
-                    f"Supervisor dispatch batch receipt run mismatch for {task_id}: "
-                    f"{replacement.get('worker_run_id')!r} != {expected_run_id!r}"
-                )
+            raise RuntimeError(
+                f"Supervisor dispatch batch recovery receipt {receipt_id} is not materialized ({receipt_status}) for {task_id}"
+            )
 
 
 def run_supervisor_dispatch_batch(
