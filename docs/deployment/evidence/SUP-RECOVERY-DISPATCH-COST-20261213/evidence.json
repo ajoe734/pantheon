@@ -364,30 +364,11 @@
     ".orchestrator/test_common.py (6 tests): symlinked archive parent and leaf rejection in lineage and recent activity scans; fail-closed missing registered archive; unregistered legacy timestamped archive + multi-archive digest scan; _validated_activity_rotation_resolution_row without NameError; worker_run_matches_recovery_replacement direct/1-hop/2-hop/approval lineage & 10 corruption/cycle rejections."
   ],
   "validation": [
-    {
-      "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py",
-      "exit_code": 0,
-      "result": "501 passed, 236 subtests passed in 168.65s (0:02:48)"
-    },
-    {
-      "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py",
-      "exit_code": 0,
-      "result": "723 passed, 533 subtests passed in 124.95s (0:02:04)"
-    },
-    {
-      "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/rewrite/test_worker_recovery.py",
-      "exit_code": 0,
-      "result": "19 passed, 112 subtests passed in 4.58s"
-    },
-    {
-      "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor_recovery_process_e2e.py .orchestrator/test_recovery_contract_boundaries.py",
-      "exit_code": 0,
-      "result": "31 passed in 70.68s (0:01:10)"
-    },
-    {
-      "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-      "exit_code": 0
-    }
+    {"command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py", "exit_code": 0, "result": "501 passed, 236 subtests passed in 168.65s (0:02:48)"},
+    {"command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py", "exit_code": 0, "result": "723 passed, 533 subtests passed in 124.95s (0:02:04)"},
+    {"command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/rewrite/test_worker_recovery.py", "exit_code": 0, "result": "19 passed, 112 subtests passed in 4.58s"},
+    {"command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor_recovery_process_e2e.py .orchestrator/test_recovery_contract_boundaries.py", "exit_code": 0, "result": "31 passed in 70.68s (0:01:10)"},
+    {"command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0}
   ],
   "isolation": "All pytest suites ran with fresh /var/tmp TMPDIRs (avoiding /tmp/.git) and minimal env -i. Profiler ran sequential isolated subprocesses on copied temp status/runtime/event-log trees under /var/tmp; zero live state, config, or workers were touched.",
   "runtime_budget": {
