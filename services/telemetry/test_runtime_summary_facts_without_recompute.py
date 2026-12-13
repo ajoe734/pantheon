@@ -7,9 +7,12 @@ and asserts no value that only the recovery could supply. Event shapes follow th
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import importlib.machinery
 import importlib.util
+import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -1237,6 +1240,362 @@ class RecoveredLabels(unittest.TestCase):
         self.assertEqual(current["_decision_by_key"],
                          {"A": {"decision_id": "d1", "reason_code": "long_cash"}, "B": {"decision_id": "d3"}})
         self.assertEqual(current["_currency_by_symbol"], {"A": "TWD"})
+
+
+class LoadedBookCashNormalization(unittest.TestCase):
+    """AC1 on upgrade: persisted full JSON and JSON + delta journal normalize book cash on load before reads."""
+
+    class _EmptyRetainedStore:
+        def retained_paper_fill_events(self, **_kwargs):
+            return []
+
+    @staticmethod
+    def _summary_key(summary):
+        return json.dumps(
+            (str(summary["tenant_id"]).strip(), str(summary["runtime_id"]).strip()),
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    @staticmethod
+    def _write_persisted(path, summaries, delta_records=()):
+        by_key = {LoadedBookCashNormalization._summary_key(s): s for s in summaries}
+        path.write_text(json.dumps(by_key, indent=2, sort_keys=True), encoding="utf-8")
+        delta_path = path.with_name(f"{path.name}.delta.jsonl")
+        if delta_records:
+            delta_path.write_text(
+                "".join(json.dumps(rec, separators=(",", ":"), sort_keys=True) + "\n" for rec in delta_records),
+                encoding="utf-8",
+            )
+        elif delta_path.exists():
+            delta_path.unlink()
+
+    @staticmethod
+    def _settled_stock_future_case(tmp_dir):
+        from services.execution.lean_runtime.instrument_candidates import governed_twse_holidays
+        from services.execution.lean_runtime.paper_runtime import (
+            PaperExecutionAlgorithm,
+            paper_account_identity,
+        )
+        from services.execution.lean_runtime import test_paper_runtime as tpr
+
+        bindings = tpr.PaperAccountCarryTest.native_bindings()
+        binding = bindings[-1]
+        identity = paper_account_identity(binding)
+        base = {k: v for k, v in identity.items() if k != "deployment_mode"}
+        events = []
+        state_path = Path(tmp_dir) / "ledger.json"
+        algo = PaperExecutionAlgorithm(
+            initial_cash=1_000_000.0,
+            state_path=state_path,
+            event_sink=events.append,
+            in_process_broker=True,
+            holidays=governed_twse_holidays("2026-11-18"),
+            risk_policy=tpr.TEST_POOL_RECORD["risk_policy"],
+        )
+        algo._ensure_starting_cash()
+        algo._ledger_started_at = "2026-11-01T00:00:00Z"
+        algo._paper_account, algo._binding_lineage = dict(identity), ["new"]
+        algo._performance_binding_id = algo._default_persona_binding_id = "new"
+        algo._current_signal_metadata = {}
+        algo.SetCurrentSignalContext({
+            "instrument_id": "ssf:QFF:202611", "kind": "stock_future", "contract": "QFF",
+            "contract_month": "202611", "multiplier": 100.0, "persona_binding_id": "new",
+            "price_basis": "futures_daily_settlement_prev_session", "futures_settlement_price": 2247.0,
+            "price_date": "2026-11-11", "trade_date": "2026-11-12",
+        })
+        algo.SubmitTaiwanBrokerOrder(
+            "2330.TW", signal_id="s-sell", side="sell", quantity=1.0,
+            quantity_type="CONTRACTS", action="SELL",
+        )
+        open_book = algo.published_ledger_book()
+        algo.MarkFuturesSession("2026-11-16", {"ssf:QFF:202611": 2230.0})
+        algo.SettleExpiringFutures("2026-11-18", final_settlement_source=None)
+        algo.SettleExpiringFutures("2026-11-18", final_settlement_source=[{
+            "Date": "20261118", "ContractCode": "QFF", "SettlementMonth": "202611", "SettlementPrice": "2215.40",
+        }])
+        settled_book = algo.published_ledger_book()
+        saved_ledger = json.loads(state_path.read_text(encoding="utf-8"))
+        open_at = "2026-12-09T23:00:00Z"
+        settled_at = "2026-12-09T23:05:00Z"
+        open_stored_book = {
+            "revision": open_book["ledger_revision"],
+            "event_time": open_at,
+            "binding_id": "new",
+            "paper_account": None,
+            "account_facts": {key: open_book.get(key) for key in rs._LEDGER_BOOK_KEYS},
+            "refusal": None,
+        }
+        settled_stored_book = {
+            "revision": settled_book["ledger_revision"],
+            "event_time": settled_at,
+            "binding_id": "new",
+            "paper_account": None,
+            "account_facts": {key: settled_book.get(key) for key in rs._LEDGER_BOOK_KEYS},
+            "refusal": None,
+        }
+        open_summary = {
+            **base,
+            "binding_id": "new",
+            "runtime_binding_id": "new",
+            "deployment_stage": "paper",
+            "environment": "paper",
+            "state": "active",
+            "connectivity_status": "connected",
+            "last_heartbeat_at": settled_at,
+            "positions_source": "ledger_book",
+            "positions_status": "known",
+            "positions": [{"symbol": "2330.TW", "instrument_id": "ssf:QFF:202611", "quantity": -1.0}],
+            "position_count": 1,
+            "paper_account_lineage_binding_ids": ["new"],
+            "ledger_fill_count": 1,
+            "executed_trade_count": 1,
+            "ledger_cash": 999990.506,
+            "ledger_cash_fill_count": 1,
+            "ledger_cash_as_of": open_at,
+            "ledger_book": open_stored_book,
+        }
+        settled_stale_summary = {
+            **open_summary,
+            "positions": [],
+            "position_count": 0,
+            "ledger_book": settled_stored_book,
+        }
+        return binding, saved_ledger, open_summary, settled_stale_summary, settled_book, settled_at
+
+    def test_settled_future_upgrade_from_full_json_and_delta_journal_before_next_event(self):
+        compare_account = _probe_compare_account()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            binding, saved_ledger, open_summary, settled_stale_summary, settled_book, settled_at = (
+                self._settled_stock_future_case(tmp_dir)
+            )
+            now = datetime(2026, 12, 9, 23, 5, 30, tzinfo=timezone.utc)
+            rt_id = settled_stale_summary["runtime_id"]
+            tenant_id = settled_stale_summary["tenant_id"]
+
+            # Form A: persisted full JSON only -> zero writes on load.
+            full_path = Path(tmp_dir) / "full_summaries.json"
+            self._write_persisted(full_path, [settled_stale_summary])
+            raw_before = full_path.read_bytes()
+            store_full = RuntimeSummaryProjectionStore(full_path)
+            self.assertEqual((store_full._full_persist_count, store_full._delta_persist_count), (0, 0))
+            self.assertFalse(full_path.with_name(f"{full_path.name}.delta.jsonl").exists())
+            self.assertEqual(full_path.read_bytes(), raw_before)
+            self.assertEqual(store_full.backfill_open_position_costs(self._EmptyRetainedStore()), 0)
+            for got in (
+                store_full.get(rt_id, tenant_id=tenant_id),
+                store_full.get(rt_id, tenant_id=tenant_id, now=now),
+                store_full.list(tenant_id=tenant_id)[0],
+                store_full.list(tenant_id=tenant_id, now=now)[0],
+            ):
+                self.assertAlmostEqual(got["ledger_cash"], settled_book["cash"], places=6)
+                self.assertEqual(got["ledger_cash_fill_count"], 1)
+                self.assertEqual(got["ledger_cash_as_of"], settled_at)
+                self.assertEqual(compare_account(saved_ledger, got, binding), [])
+
+            # Form B: persisted base JSON + delta journal -> normalized after delta replay.
+            delta_path = Path(tmp_dir) / "delta_summaries.json"
+            skey = self._summary_key(open_summary)
+            self._write_persisted(
+                delta_path,
+                [open_summary],
+                delta_records=[{
+                    "op": "patch",
+                    "key": skey,
+                    "set": {
+                        "positions": [],
+                        "position_count": 0,
+                        "ledger_book": settled_stale_summary["ledger_book"],
+                    },
+                }],
+            )
+            store_delta = RuntimeSummaryProjectionStore(delta_path)
+            self.assertEqual((store_delta._full_persist_count, store_delta._delta_persist_count), (1, 0))
+            self.assertEqual(store_delta.backfill_open_position_costs(self._EmptyRetainedStore()), 0)
+            for got in (
+                store_delta.get(rt_id, tenant_id=tenant_id),
+                store_delta.get(rt_id, tenant_id=tenant_id, now=now),
+                store_delta.list(tenant_id=tenant_id)[0],
+                store_delta.list(tenant_id=tenant_id, now=now)[0],
+            ):
+                self.assertAlmostEqual(got["ledger_cash"], settled_book["cash"], places=6)
+                self.assertEqual(got["ledger_cash_fill_count"], 1)
+                self.assertEqual(got["ledger_cash_as_of"], settled_at)
+                self.assertEqual(compare_account(saved_ledger, got, binding), [])
+
+    def test_absent_stale_and_matching_cash_or_count_in_both_persisted_forms(self):
+        base_book = {
+            "revision": 5,
+            "event_time": "2026-12-04T02:00:00Z",
+            "binding_id": "rb",
+            "paper_account": None,
+            "account_facts": facts(5, cash=978_000.0, fill_count=2),
+            "refusal": None,
+        }
+        cases = (
+            ("absent", {}, 978_000.0, 2, "2026-12-04T02:00:00Z"),
+            ("stale_count", {"ledger_cash": 978_000.0, "ledger_cash_fill_count": 1,
+                             "ledger_cash_as_of": "2026-12-04T01:00:00Z"},
+             978_000.0, 2, "2026-12-04T02:00:00Z"),
+            ("bool_count", {"ledger_cash": 978_000.0, "ledger_cash_fill_count": True,
+                            "ledger_cash_as_of": "2026-12-04T01:00:00Z"},
+             978_000.0, 2, "2026-12-04T02:00:00Z"),
+            ("matching_preserves_as_of", {"ledger_cash": 978_000.0, "ledger_cash_fill_count": 2,
+                                          "ledger_cash_as_of": "2026-12-04T01:30:00Z"},
+             978_000.0, 2, "2026-12-04T01:30:00Z"),
+            ("matching_missing_as_of", {"ledger_cash": 978_000.0, "ledger_cash_fill_count": 2},
+             978_000.0, 2, "2026-12-04T02:00:00Z"),
+        )
+        for name, extra, want_cash, want_count, want_as_of in cases:
+            for form in ("full", "delta"):
+                with self.subTest(case=name, form=form), tempfile.TemporaryDirectory() as tmp_dir:
+                    path = Path(tmp_dir) / "summaries.json"
+                    base = {
+                        "tenant_id": "default", "runtime_id": f"rt-{name}", "binding_id": "rb",
+                        "positions_source": "ledger_book", "positions_status": "known",
+                        "positions": [dict(ROW_2330)], "ledger_book": _clone(base_book),
+                    }
+                    if form == "full":
+                        self._write_persisted(path, [{**base, **extra}])
+                        raw_before = path.read_bytes()
+                        store = RuntimeSummaryProjectionStore(path)
+                        self.assertEqual((store._full_persist_count, store._delta_persist_count), (0, 0))
+                        self.assertEqual(path.read_bytes(), raw_before)
+                    else:
+                        skey = self._summary_key(base)
+                        self._write_persisted(
+                            path,
+                            [{**base, "ledger_cash": 1.0, "ledger_cash_fill_count": 0}],
+                            delta_records=[{
+                                "op": "patch",
+                                "key": skey,
+                                "set": extra,
+                                "unset": [k for k in rs._LEDGER_CASH_KEYS if k not in extra],
+                            }],
+                        )
+                        store = RuntimeSummaryProjectionStore(path)
+                        self.assertEqual((store._full_persist_count, store._delta_persist_count), (1, 0))
+                    for got in (store.get(f"rt-{name}", tenant_id="default"), store.list(tenant_id="default")[0]):
+                        self.assertEqual(got["ledger_cash"], want_cash)
+                        self.assertEqual(got["ledger_cash_fill_count"], want_count)
+                        self.assertEqual(got["ledger_cash_as_of"], want_as_of)
+
+    def test_preserves_no_book_unavailable_superseded_and_clears_pending_switch_on_load(self):
+        for form in ("full", "delta"):
+            with self.subTest(form=form), tempfile.TemporaryDirectory() as tmp_dir:
+                path = Path(tmp_dir) / "summaries.json"
+                no_book = {
+                    "tenant_id": "default", "runtime_id": "rt-nobook", "binding_id": "rb",
+                    "positions_source": "recompute", "positions_status": "known", "positions": [],
+                    "ledger_cash": 123_456.0, "ledger_cash_fill_count": 3,
+                    "ledger_cash_as_of": "2026-12-04T01:00:00Z",
+                }
+                refused = {
+                    "tenant_id": "default", "runtime_id": "rt-refused", "binding_id": "rb",
+                    "positions_source": "ledger_book_unavailable", "positions_status": "unavailable",
+                    "positions_unavailable_reason": "paper_ledger_persist_error", "positions": [],
+                    "ledger_cash": 555_000.0, "ledger_cash_fill_count": 4,
+                    "ledger_cash_as_of": "2026-12-04T01:05:00Z",
+                    "ledger_book": {
+                        "revision": 5, "event_time": "2026-12-04T01:00:00Z", "binding_id": "rb",
+                        "paper_account": None, "account_facts": facts(5, cash=978_000.0, fill_count=1),
+                        "refusal": {"code": "paper_ledger_persist_error", "at": "2026-12-04T01:05:00Z"},
+                    },
+                }
+                pending_switch = {
+                    "tenant_id": "default", "runtime_id": "rt-switch", "binding_id": "rb2",
+                    "positions_source": "ledger_book_unavailable", "positions_status": "unavailable",
+                    "positions_unavailable_reason": "ledger_book_awaiting_after_binding_switch", "positions": [],
+                    "ledger_cash": 777_000.0, "ledger_cash_fill_count": 1,
+                    "ledger_cash_as_of": "2026-12-04T01:00:00Z",
+                    rs._BINDING_SWITCH_KEY: {"chain": ["rb"], "heartbeat_ids": ["h1"], "held": {}},
+                }
+                superseded_old = {
+                    "tenant_id": "default", "runtime_id": "rt-old", "binding_id": "rb",
+                    "positions_source": "ledger_book", "positions_status": "known", "positions": [],
+                    "ledger_cash": 888_000.0, "ledger_cash_fill_count": 1,
+                    "ledger_cash_as_of": "2026-12-04T01:00:00Z",
+                    "ledger_book": {
+                        "revision": 5, "event_time": "2026-12-04T01:00:00Z", "binding_id": "rb",
+                        "paper_account": None, "account_facts": facts(5, cash=978_000.0, fill_count=1, lineage=("rb",)),
+                        "refusal": None,
+                    },
+                }
+                newer = {
+                    "tenant_id": "default", "runtime_id": "rt-new", "binding_id": "rb2",
+                    "positions_source": "ledger_book", "positions_status": "known", "positions": [],
+                    "ledger_cash": 1.0, "ledger_cash_fill_count": 0,
+                    "ledger_cash_as_of": "2026-12-04T01:00:00Z",
+                    "ledger_book": {
+                        "revision": 6, "event_time": "2026-12-04T02:00:00Z", "binding_id": "rb2",
+                        "paper_account": None,
+                        "account_facts": facts(6, cash=990_000.0, fill_count=2, lineage=("rb", "rb2")),
+                        "refusal": None,
+                    },
+                }
+                summaries = [no_book, refused, pending_switch, superseded_old, newer]
+                if form == "full":
+                    self._write_persisted(path, summaries)
+                    raw_before = path.read_bytes()
+                    store = RuntimeSummaryProjectionStore(path)
+                    self.assertEqual((store._full_persist_count, store._delta_persist_count), (0, 0))
+                    self.assertEqual(path.read_bytes(), raw_before)
+                else:
+                    self._write_persisted(
+                        path,
+                        summaries[:-1],
+                        delta_records=[{"op": "set", "key": self._summary_key(newer), "summary": newer}],
+                    )
+                    store = RuntimeSummaryProjectionStore(path)
+                    self.assertEqual((store._full_persist_count, store._delta_persist_count), (1, 0))
+
+                got_nobook = store.get("rt-nobook", tenant_id="default")
+                self.assertEqual((got_nobook["positions_source"], got_nobook["ledger_cash"],
+                                  got_nobook["ledger_cash_fill_count"]), ("recompute", 123_456.0, 3))
+                got_refused = store.get("rt-refused", tenant_id="default")
+                self.assertEqual((got_refused["positions_status"], got_refused["positions_unavailable_reason"],
+                                  got_refused["ledger_cash"]), ("unavailable", "paper_ledger_persist_error", 555_000.0))
+                got_switch = store.get("rt-switch", tenant_id="default")
+                self.assertNotIn("ledger_cash", got_switch)
+                self.assertNotIn("ledger_cash_fill_count", got_switch)
+                self.assertNotIn("ledger_cash_as_of", got_switch)
+                got_old = store.get("rt-old", tenant_id="default")
+                self.assertEqual(got_old["ledger_cash"], 888_000.0)
+                got_new = store.get("rt-new", tenant_id="default")
+                self.assertEqual((got_new["ledger_cash"], got_new["ledger_cash_fill_count"],
+                                  got_new["ledger_cash_as_of"]), (990_000.0, 2, "2026-12-04T02:00:00Z"))
+
+    def test_zero_write_load_normalization_is_persisted_on_next_delta_patch(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            _, _, _, settled_stale_summary, settled_book, settled_at = self._settled_stock_future_case(tmp_dir)
+            path = Path(tmp_dir) / "summaries.json"
+            self._write_persisted(path, [settled_stale_summary])
+            store = RuntimeSummaryProjectionStore(path)
+            self.assertEqual((store._full_persist_count, store._delta_persist_count), (0, 0))
+            # A later refusal patch must still carry the normalized cash keys into the delta journal.
+            store.project_event({
+                "event_id": "ev-refusal-after-upgrade",
+                "event_type": "runtime_state_snapshot",
+                "created_at": "2026-12-09T23:06:00Z",
+                "tenant_id": settled_stale_summary["tenant_id"],
+                "runtime_id": settled_stale_summary["runtime_id"],
+                "capital_pool_id": settled_stale_summary["capital_pool_id"],
+                "binding_id": "new",
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": {"state_snapshot": 1},
+                "metadata": {
+                    "runtime_package": "paper_execution_runtime",
+                    "state_digest": "d-refusal",
+                    "account_facts": refusal("paper_ledger_persist_error"),
+                    "member_virtual_books": [],
+                },
+            })
+            reloaded = RuntimeSummaryProjectionStore(path)
+            got = reloaded.get(settled_stale_summary["runtime_id"], tenant_id=settled_stale_summary["tenant_id"])
+            self.assertAlmostEqual(got["ledger_cash"], settled_book["cash"], places=6)
+            self.assertEqual(got["ledger_cash_fill_count"], 1)
+            self.assertEqual(got["ledger_cash_as_of"], settled_at)
 
 
 def _clone(value):

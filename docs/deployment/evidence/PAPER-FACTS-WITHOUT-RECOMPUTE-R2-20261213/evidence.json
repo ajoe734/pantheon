@@ -13,11 +13,12 @@
   },
   "acceptance": {
     "AC1": {
-      "what": "with positions_source ledger_book, ledger_cash/ledger_cash_fill_count/ledger_cash_as_of are the book's cash, fill_count and first-seen time (_sync_ledger_cash_from_book, called last in project_event).",
+      "what": "with positions_source ledger_book, ledger_cash/ledger_cash_fill_count/ledger_cash_as_of are the book's cash, fill_count and first-seen time (_sync_ledger_cash_from_book, called last in project_event, in _load after JSON/delta replay before any reads, and after _rebuild_positions in _apply_staleness and backfill_open_position_costs).",
       "tests": [
         "BookCash.test_cash_and_fill_count_come_from_the_used_book_and_follow_cash_without_a_fill (futures settlement and corporate action cash, no fill)",
         "BookCash.test_expression_inputs_keep_working_with_the_recovery_off",
-        "BookCash.test_without_a_book_todays_recompute_cash_is_kept"
+        "BookCash.test_without_a_book_todays_recompute_cash_is_kept",
+        "LoadedBookCashNormalization.*"
       ],
       "pre_switch_hosted_comparison": {
         "receipt": "~/pantheon-acceptance-evidence/unblock-20261213/pre-switch-ledger.json",
@@ -341,6 +342,19 @@
     ],
     "AC7": "unchanged (HostedShapedReplay never exceeds 200 rows; recovery=0, fold=0, corporate_action_recompute=0)",
     "AC10": "no new job/writer/table/file; label maps <=200, _label_spill <=200/map while pre-book/behind/gapped, _pre_book_open_qty <=400 until first usable book",
+    "residual_not_in_this_task": "WP4.4 stale same-revision refusal (_store_ledger_book) remains tracked separately",
+    "hosted_access": "none"
+  },
+  "review_round_11": {
+    "addresses": "Codex review of PR #8876 head 04b590795 (AC1 fails on upgrade before the next event for full JSON and JSON + delta journal)",
+    "reproduction_on_0f2519258": "settled stock future persisted full JSON and JSON + delta journal from base 0f2519258 now load with backfill_open_position_costs==0, serve 1003144.0752000001 at fill_count=1 from get/list, pass compare_account==[], and perform 0 writes on full JSON load",
+    "fix": "normalize ledger_cash/ledger_cash_fill_count/ledger_cash_as_of from the used book in _load() after JSON load and delta replay (and after _rebuild_positions in _apply_staleness/backfill_open_position_costs); track zero-write normalized keys in _load_normalized_cash_keys for crash-safe subsequent delta patches; preserve no-book, ordinary unavailable, and superseded-book behavior",
+    "verification": [
+      "telemetry runtime_summary 4 files: 252 passed (111 subtests); pool_risk+recovery_retry: 48 passed (25 subtests); persist_cost: 6 passed 1 skipped",
+      "downstream readers+probe (8 files): 220 passed (10 subtests); emitter contract: 28 passed (47 subtests); diff_budget --base origin/dev: exit 0"
+    ],
+    "AC7": "unchanged",
+    "AC10": "no new job/writer/table/file; full JSON load performs 0 disk writes; _load_normalized_cash_keys is in-memory only",
     "residual_not_in_this_task": "WP4.4 stale same-revision refusal (_store_ledger_book) remains tracked separately",
     "hosted_access": "none"
   }

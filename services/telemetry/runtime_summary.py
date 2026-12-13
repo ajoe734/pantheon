@@ -325,6 +325,9 @@ def _keep_proven_labels(current: dict[str, Any], kept: dict[str, Any]) -> None:
         current[key] = merged
 
 
+_LEDGER_CASH_KEYS = ("ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of")
+
+
 def _sync_ledger_cash_from_book(current: dict[str, Any]) -> None:
     """With a used book, ledger_cash is the book's cash and its fill count (it includes settlement and
     corporate action cash that no fill carries). While a binding switch waits for its book there is none."""
@@ -334,15 +337,19 @@ def _sync_ledger_cash_from_book(current: dict[str, Any]) -> None:
         facts = stored.get("account_facts") or {}
         cash, count = _finite_number(facts.get("cash")), facts.get("fill_count")
         if cash is not None and isinstance(count, int) and not isinstance(count, bool) and count >= 0:
-            if (current.get("ledger_cash"), current.get("ledger_cash_fill_count")) != (cash, count) or not current.get(
-                    "ledger_cash_as_of"):
+            if (
+                current.get("ledger_cash") != cash
+                or isinstance(current.get("ledger_cash_fill_count"), bool)
+                or current.get("ledger_cash_fill_count") != count
+                or not current.get("ledger_cash_as_of")
+            ):
                 current["ledger_cash_as_of"] = stored.get("event_time")  # when this cash was first seen
             current["ledger_cash"] = cash
             current["ledger_cash_fill_count"] = count
             return
     elif not (source == "ledger_book_unavailable" and isinstance(current.get(_BINDING_SWITCH_KEY), dict)):
         return
-    for key in ("ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of"):
+    for key in _LEDGER_CASH_KEYS:
         current.pop(key, None)
 
 
@@ -1947,6 +1954,7 @@ class RuntimeSummaryProjectionStore:
         self._full_persist_count = 0
         self._delta_persist_count = 0
         self._delta_fd: Optional[int] = None
+        self._load_normalized_cash_keys: set[str] = set()
         self._paper_account_binding_store: Any = None
         self._paper_account_history_reader: Any = None
         self._paper_account_attempts: dict[str, str] = {}
@@ -4152,6 +4160,7 @@ class RuntimeSummaryProjectionStore:
                     )
 
                 _rebuild_positions(current, book_superseded=self._book_superseded(current))
+                _sync_ledger_cash_from_book(current)
                 self._summaries[summary_key] = current
                 updated_count += 1
 
@@ -4290,6 +4299,7 @@ class RuntimeSummaryProjectionStore:
                 projected, reference_at=now.astimezone(timezone.utc),
                 book_superseded=self._book_superseded(projected),
             )
+            _sync_ledger_cash_from_book(projected)
         heartbeat_at = _parse_rfc3339(projected.get("last_heartbeat_at"))
         if heartbeat_at is None or projected.get("retired") is True:
             return projected
@@ -4424,6 +4434,23 @@ class RuntimeSummaryProjectionStore:
         if delta_exists:
             replayed_deltas = self._replay_delta_journal(normalized)
         self._summaries = normalized
+        self._load_normalized_cash_keys.clear()
+        for key, item in self._summaries.items():
+            source = item.get("positions_source")
+            if source == "ledger_book":
+                if self._book_superseded(item):
+                    continue
+                book = _book_view(item)
+                if book is None or book["unavailable"]:
+                    continue
+            elif not (source == "ledger_book_unavailable" and isinstance(item.get(_BINDING_SWITCH_KEY), dict)):
+                continue
+            before = tuple((k in item, type(item.get(k)), item.get(k)) for k in _LEDGER_CASH_KEYS)
+            _sync_ledger_cash_from_book(item)
+            if replayed_deltas == 0 and tuple(
+                (k in item, type(item.get(k)), item.get(k)) for k in _LEDGER_CASH_KEYS
+            ) != before:
+                self._load_normalized_cash_keys.add(key)
         if replayed_deltas > 0:
             self._persist()
         elif delta_exists and self._delta_path is not None:
@@ -4487,6 +4514,7 @@ class RuntimeSummaryProjectionStore:
             if self._last_full_persist_at is None:
                 self._last_full_persist_at = now
             if prior_summary is None:
+                self._load_normalized_cash_keys.discard(summary_key)
                 record: dict[str, Any] = {
                     "op": "set",
                     "key": summary_key,
@@ -4499,6 +4527,13 @@ class RuntimeSummaryProjectionStore:
                     if k not in prior_summary or not _json_value_equal(prior_summary[k], v)
                 }
                 removed_fields = [k for k in prior_summary if k not in current]
+                if summary_key in self._load_normalized_cash_keys:
+                    for cash_key in _LEDGER_CASH_KEYS:
+                        if cash_key in current:
+                            changed_fields[cash_key] = current[cash_key]
+                        elif cash_key not in removed_fields:
+                            removed_fields.append(cash_key)
+                    self._load_normalized_cash_keys.discard(summary_key)
                 record = {
                     "op": "patch",
                     "key": summary_key,
@@ -4542,5 +4577,6 @@ class RuntimeSummaryProjectionStore:
                 except FileNotFoundError:
                     pass
             self._dirty_since_full_persist = False
+            self._load_normalized_cash_keys.clear()
             self._last_full_persist_at = time.monotonic()
             self._full_persist_count += 1
