@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "root_cause_class": "RC4 WP4.3 supervisor recovery (#8878 follow-up)",
   "scope_note": "P1 ONLY per operator 2026-12-13T07:16:53Z amendment withdrawing all P2 idle/maintenance/cadence/pruning/scheduler/delivery-health changes (AC3 and idle parts of AC1/AC5). Also fixed undefined verified_parents/log_parent_abs kwargs in common._validated_activity_rotation_resolution_row.",
-  "source_base": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
+  "source_base": "ae0e9b9dd50fe4a93f337366bc351c52371d2542",
   "tested_source_blobs": {
     ".orchestrator/supervisor.py": "8e5bf8d2679075f0963f162ec1ed2070bd5f8d20",
     ".orchestrator/test_supervisor.py": "97649861ab6347ab6a0a615b7a1137627ad50f02",
