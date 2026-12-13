@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from services.execution.lean_runtime.expression_inputs import build_expression_inputs
+from services.execution.lean_runtime.paper_runtime import ledger_book_from_state
 from services.execution.lean_runtime.test_expression_inputs import POLICY, _pool
 from services.capital.risk_policy import RiskPolicy
 from services.telemetry import runtime_summary as rs
@@ -1002,6 +1003,44 @@ class OpenRowLabelsSurviveEviction(unittest.TestCase):
                     binding, lineage = "rb4", (*lineage, "rb4")
                 out = feed.snapshot(facts(8, fill_count=202, lineage=lineage, rows=after), binding=binding)
                 self.assert_first_row_keeps_its_labels(out)
+
+    def test_a_book_over_the_row_limit_keeps_the_labels_until_a_book_names_the_open_rows(self):
+        def published(revision, fill_count, rows):
+            book = ledger_book_from_state({
+                "initial_cash": 1_000_000.0, "cash": 978_000.0, "fill_count": fill_count,
+                "instrument_positions": rows, "binding_lineage": ["rb", "rb2"]})
+            return {**book, "ledger_revision": revision}
+
+        for recompute in (False, True):
+            with self.subTest(recompute=recompute):
+                feed, rows, after = self.full_book_after_replacement(True)
+
+                def check_bound():
+                    if not recompute:
+                        for key in ("_positions_by_symbol", "_cost_by_symbol"):
+                            feed.summary.pop(key, None)
+                    for key in rs._LABEL_MAP_KEYS:
+                        self.assertLessEqual(len(feed.summary.get(key) or {}), 200)
+                        self.assertLessEqual(len(feed.summary.get(rs._LABEL_SPILL_KEY, {}).get(key) or {}), 200)
+
+                check_bound()
+                feed.fill(201, 10.0, 100.0, binding="rb2", symbol="2200.TW")
+                check_bound()
+                over = published(7, 201, [*rows, after[-1]])
+                self.assertEqual((over["positions"], over["unavailable_reason"]),
+                                 (None, "paper_account_position_row_limit"))
+                feed.snapshot(over, binding="rb2")
+                check_bound()
+                feed.heartbeat("rb2")
+                check_bound()
+                feed.fill(202, -10.0, 100.0, binding="rb2", symbol="2199.TW")
+                check_bound()
+                for revision in (8, 9):
+                    out = feed.snapshot(published(revision, 202, after), binding="rb2")
+                    self.assert_first_row_keeps_its_labels(out)
+                    self.assertNotIn("2199.TW", out["_currency_by_symbol"])
+                    self.assertNotIn(rs._LABEL_SPILL_KEY, out)
+                    feed.heartbeat("rb2")
 
     def test_the_fill_record_holds_only_fills_newer_than_the_book_and_no_book_keeps_none(self):
         feed = Feed()

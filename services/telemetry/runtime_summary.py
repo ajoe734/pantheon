@@ -130,12 +130,16 @@ def _bound_label_maps(state: dict[str, Any], keep: dict[str, int]) -> None:
 
     ``keep`` ranks the open rows: the published book's outrank a key only the recompute still shows open,
     which can be a stale phantom after a rollover. The knowledge is not final while a ledger fill is
-    missing (a buy can arrive before the sell it followed), or when a row the book still shows open has to
-    leave: the book holds at most as many rows as a map, so it predates a close (an expiry settlement
-    closes a future without a fill). The rows that leave are then staged, at most _LABEL_MAP_LIMIT per
-    map, and ranked again on every event until neither holds.
+    missing (a buy can arrive before the sell it followed), while the stored book lists no rows (over its
+    row limit), or when a row the book still shows open has to leave: the book holds at most as many rows
+    as a map, so it predates a close (an expiry settlement closes a future without a fill). The rows that
+    leave are then staged, at most _LABEL_MAP_LIMIT per map, and ranked again on every event until none
+    of these holds.
     """
     spill = state.pop(_LABEL_SPILL_KEY, None) or {}
+    stored = state.get("ledger_book")
+    rows_unlisted = isinstance(stored, dict) and not isinstance(
+        (stored.get("account_facts") or {}).get("positions"), list)
     staged: dict[str, Any] = {}
     for name in _LABEL_MAP_KEYS:
         live = state.get(name)
@@ -145,7 +149,7 @@ def _bound_label_maps(state: dict[str, Any], keep: dict[str, int]) -> None:
         victims = sorted(rows, key=lambda k: keep.get(k, 0))  # stable: oldest first per rank
         out = {k: rows.pop(k) for k in victims[: max(len(rows) - _LABEL_MAP_LIMIT, 0)]}
         state[name] = rows
-        if out and (_fill_bits(state) or any(keep.get(k) == 2 for k in out)):
+        if out and (rows_unlisted or _fill_bits(state) or any(keep.get(k) == 2 for k in out)):
             staged[name] = dict(list(out.items())[-_LABEL_MAP_LIMIT:])
     if staged:
         state[_LABEL_SPILL_KEY] = staged
