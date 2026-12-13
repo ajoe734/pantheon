@@ -1303,24 +1303,24 @@ def _lookup_raw_feature(
 ) -> Any | None:
     """Bare bar fields belong only to the symbol's daily price datasets."""
     daily = dataset in _DAILY_PRICE_VOLUME_DATASETS
-    if daily and features.get(name) is not None:
-        return features[name]
+    alias = features.get(name)
+    if not daily and alias is not None:
+        # Feeds supply aliases such as rev_yoy, but a bar or catalogue field
+        # from another dataset cannot establish that binding.
+        if name in {"TradeValue", "trade_value", "TradeVolume", "trade_volume"} or any(
+            name == other_field and dataset != other_ds for other_ds, other_field in _FEATURE_CATALOGUE
+        ):
+            alias = None
+    # Preserve explicit price overrides, including dated minute replay aliases.
+    if dataset in PRICE_VOLUME_DATASETS and alias is not None:
+        return alias
     for key in (f"{dataset}.{field}", f"{dataset}:{field}"):
         if features.get(key) is not None:
             return features[key]
     ds_entry = features.get(dataset)
     if isinstance(ds_entry, Mapping) and ds_entry.get(field) is not None:
         return ds_entry[field]
-    if daily:
-        return features.get(field)
-
-    # Feeds can supply a declared alias (e.g. rev_yoy). A bare field from
-    # another dataset cannot establish that binding, even if the names match.
-    alias = features.get(name)
-    if alias is None or any(name == other_field and dataset != other_ds
-                            for other_ds, other_field in _FEATURE_CATALOGUE):
-        return None
-    return alias
+    return features.get(field) if daily else alias
 
 
 def _derive_vwap_series(
@@ -1506,7 +1506,9 @@ def resolve_point_in_time_inputs(
                 feature_map, close_series, decision_time=decision_time
             )
 
-    # Resolve declared inputs[]
+    # A declared alias may shadow the built-in in env, but cannot supply a
+    # later daily input's derived VWAP.
+    daily_vwap = env.get("vwap")
     for item in strategy_logic.get("inputs", ()):
         if not isinstance(item, Mapping):
             continue
@@ -1539,8 +1541,8 @@ def resolve_point_in_time_inputs(
             if field == "close" and close_series:
                 env[name] = close_series
                 continue
-            if field == "vwap" and "vwap" in env:
-                env[name] = env["vwap"]
+            if field == "vwap" and daily_vwap is not None:
+                env[name] = daily_vwap
                 continue
         if raw_series is None:
             raise FactorRuleValidationError(f"needs_data:{dataset}.{field}: missing required feature input '{name}'")

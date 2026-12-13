@@ -638,6 +638,7 @@ def test_vwap_derivation_and_feature_catalogue() -> None:
     ("tw_index_daily", "close", "close", "close"),
     ("tw_monthly_revenue", "yoy", "rev_yoy", "yoy"),
     ("tw_monthly_revenue", "yoy", "volume", "volume"),
+    ("tw_monthly_revenue", "yoy", "TradeValue", "TradeValue"),
     ("tw_quarterly_statements", "eps", "revenue", "revenue"),
     ("tw_institutional_flows", "foreign_net_shares", "foreign_net_shares", "foreign_net_shares"),
     ("tw_price_1m", "close", "close", "close"),
@@ -646,7 +647,7 @@ def test_non_daily_input_cannot_borrow_a_bare_field(dataset, field, name, key):
     rows = [{"event_time": "2026-03-31T08:00:00Z", "available_time": "2026-04-01T08:00:00Z", "value": 99}]
     spec = {"name": name, "dataset": dataset, "field": field}
     assert _lookup_raw_feature({key: rows}, **spec) is None
-    with pytest.raises(FactorRuleValidationError, match=f"needs_data:{dataset}\\.{field}"):
+    with pytest.raises(FactorRuleValidationError, match=rf"needs_data:{dataset}\.{field}"):
         resolve_point_in_time_inputs(
             {"inputs": [spec]}, [101], features={key: rows}, decision_time="2026-06-01T10:00:00Z"
         )
@@ -661,6 +662,16 @@ def test_non_daily_input_cannot_borrow_closes_or_derived_vwap(field):
         )
 
 
+def test_shared_evaluator_reports_missing_fundamental_despite_matching_daily_name():
+    artifact = _sample_factor_rule_artifact()
+    logic = artifact["strategy_logic"]
+    logic["inputs"][0]["name"] = "close"
+    logic["signal"] = {"ref": "close"}
+    daily = [{"event_time": "2026-04-01", "available_time": "2026-04-01", "value": 99}]
+    with pytest.raises(FactorRuleValidationError, match=r"needs_data:tw_monthly_revenue\.yoy"):
+        evaluate_factor_rule_view(artifact, [101], features={"close": daily}, decision_time="2026-05-16")
+
+
 @pytest.mark.parametrize("layout", ["dot", "colon", "nested"])
 @pytest.mark.parametrize("name", ["close", "rev_yoy"])
 def test_qualified_fundamental_wins_and_respects_available_time(layout, name):
@@ -671,8 +682,6 @@ def test_qualified_fundamental_wins_and_respects_available_time(layout, name):
     daily = [{"event_time": "2026-04-01", "available_time": "2026-04-01", "value": 99}]
     filing = [{"event_time": "2026-03-31", "available_time": "2026-05-16T10:00:00Z", "value": 2}]
     features = {name: daily}
-    with pytest.raises(FactorRuleValidationError, match=r"needs_data:tw_monthly_revenue\.yoy"):
-        evaluate_factor_rule_view(artifact, [101], features={}, decision_time="2026-05-16T10:00:00Z")
     if layout == "nested":
         features["tw_monthly_revenue"] = {"yoy": filing}
     else:
@@ -692,6 +701,29 @@ def test_daily_price_aliases_keep_field_close_and_vwap_fallbacks(dataset):
         {"inputs": inputs}, [101], features={"open": [98], "TradeValue": [500], "TradeVolume": [10]}
     )
     assert (env["stock_open"], env["stock_close"], env["stock_vwap"]) == ((98,), (101,), (50,))
+
+
+def test_daily_vwap_cannot_come_from_a_preceding_fundamental_alias():
+    inputs = [
+        {"name": "vwap", "dataset": "tw_quarterly_statements", "field": "eps"},
+        {"name": "stock_vwap", "dataset": "tw_price_daily", "field": "vwap"},
+    ]
+    filing = [{"event_time": "2026-03-31", "available_time": "2026-05-16", "value": 2}]
+    env = resolve_point_in_time_inputs(
+        {"inputs": inputs}, [101], features={"tw_quarterly_statements.eps": filing}, decision_time="2026-06-01"
+    )
+    assert env["vwap"] == (2,)
+    assert env["stock_vwap"] == (101,)
+
+
+def test_dated_minute_alias_keeps_priority_over_generated_column():
+    spec = {"name": "px", "dataset": "tw_price_5m", "field": "close"}
+    row = {"event_time": "2026-05-18T01:05:00Z", "available_time": "2026-05-18T01:05:00Z", "value": 1}
+    features = {"px": [dict(row, value=2)], "tw_price_5m": {"close": [row]}}
+    env = resolve_point_in_time_inputs(
+        {"inputs": [spec]}, None, features=features, decision_time="2026-05-18T01:10:00Z"
+    )
+    assert env["px"] == (2,)
 
 
 def test_shared_evaluator_rejects_timestamp_free_catalogued_feature() -> None:
