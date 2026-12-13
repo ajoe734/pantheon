@@ -241,3 +241,226 @@ def test_index_page_is_bounded_before_filtering(database):
             await conn.close()
 
     asyncio.run(check())
+
+
+async def _append_tail(conn, checkpoint, size):
+    # Leave gaps so the bound is on retained rows, not sequence distance.
+    await conn.execute("""
+        INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload, ingested_seq)
+        SELECT 'private-tail-' || i,
+               (ARRAY['heartbeat', 'infrastructure_health', 'runtime_state_snapshot'])[1 + i % 3],
+               now(), '{"tenant_id":"tenant-capacity"}', $1::bigint + i * 3
+        FROM generate_series(1, $2::int) i
+    """, checkpoint, size)
+
+
+def _tail_cli(dsn, status, size=3):
+    proc = subprocess.run(
+        [sys.executable, "-B", probe.__file__, "--prove-excluded-tail", "--batch-size", str(size)],
+        env={**os.environ, "TELEMETRY_VERIFY_PG_DSN": dsn},
+        capture_output=True, text=True, timeout=25,
+    )
+    assert proc.returncode == status and not proc.stderr
+    counts = json.loads(proc.stdout)
+    assert all(type(n) is int for n in counts.values())
+    assert counts["exit_code"] == status
+    assert "private-tail" not in proc.stdout and "books" not in proc.stdout
+    return counts
+
+
+def test_excluded_tail_full_legacy_walk_and_equal_size_substitution(database):
+    async def check():
+        conn, total, cp = await _seed(database)
+        try:
+            assert _tail_cli(database, 0)["strict_exit_code"] == 0
+            await _append_tail(conn, cp, 7)
+            assert _cli(database, 2) == {"coverage_errors": 1}
+            counts = _tail_cli(database, 0)
+            assert counts["checkpoint_seq"] == cp
+            assert (counts["snapshot_min_seq"], counts["snapshot_max_seq"]) == (3, cp + 21)
+            assert counts["coverage_errors"] == 1 and counts["strict_exit_code"] == 2
+            assert counts["tail_rows"] == 7 and counts["source_rows"] == total + 7
+            assert counts["missing"] == counts["extra"] == counts["sync_errors"] == 0
+            assert counts["stored_ids"] == counts["legacy_ids"] == 16
+            assert await probe.legacy_ids(conn, cp + 21, 2) == (
+                await _reference_protected_telemetry_anchor_event_ids(conn), total + 7,
+            )
+            await conn.execute("UPDATE public.telemetry_events SET payload = '{}' WHERE event_id = 'books'")
+            diff = _tail_cli(database, 1)
+            assert diff["strict_exit_code"] == 2 and diff["source_rows"] == total + 7
+            assert diff["legacy_ids"] == diff["stored_ids"]
+            assert diff["missing"] == diff["extra"] == 1
+        finally:
+            await conn.close()
+
+    asyncio.run(check())
+
+
+def test_tail_must_be_excluded_even_if_event_cannot_change_winners(database):
+    async def check():
+        conn, _, cp = await _seed(database)
+        try:
+            await _append_tail(conn, cp, 8)
+            await conn.execute("ALTER TABLE public.telemetry_events ALTER COLUMN event_type DROP NOT NULL")
+            # First, middle and last pages, including tenant-capacity rows.
+            for i, kind in ((1, "pnl_snapshot"), (5, "order_filled"), (8, "unknown"), (8, None)):
+                await conn.execute(
+                    "UPDATE public.telemetry_events SET event_type = $1 WHERE ingested_seq = $2",
+                    kind, cp + i * 3,
+                )
+                rejected = _tail_cli(database, 2)
+                assert rejected["strict_exit_code"] == 2 and rejected["tail_errors"] == 1
+                assert "tail_exit_code" not in rejected
+                await conn.execute(
+                    "UPDATE public.telemetry_events SET event_type = 'heartbeat' WHERE ingested_seq = $1",
+                    cp + i * 3,
+                )
+        finally:
+            await conn.close()
+
+    asyncio.run(check())
+
+
+def test_tail_requires_checkpoint_lower_bound_and_intact_anchors(database):
+    async def check():
+        conn, _, cp = await _seed(database)
+        try:
+            await _append_tail(conn, cp, 3)
+            state = "public.telemetry_retention_14d_state"
+            original = await conn.fetchrow(f"SELECT * FROM {state}")
+            for field, value, error in (
+                ("anchor_ready", False, "sync_errors"),
+                ("anchor_checkpoint_seq", 0, "coverage_errors"),
+                ("anchor_checkpoint_seq", cp + 1, "tail_errors"),  # gap, anchors still in range
+                ("anchor_checkpoint_seq", cp + 10, "coverage_errors"),
+                ("anchor_min_source_seq", 0, "coverage_errors"),
+                ("anchor_min_source_seq", 4, "coverage_errors"),
+                ("anchor_row_count", None, "sync_errors"),
+                ("anchor_digest_lo", None, "sync_errors"),
+                ("anchor_digest_hi", original["anchor_digest_hi"] ^ 1, "sync_errors"),
+            ):
+                await conn.execute(f"UPDATE {state} SET {field} = $1", value)
+                counts = await probe.verify(conn, 2, prove_excluded_tail=True)
+                assert counts[error] and "tail_exit_code" not in counts
+                await conn.execute(f"UPDATE {state} SET {field} = $1", original[field])
+            # A real earlier checkpoint with valid digest but anchors beyond it.
+            await conn.execute(f"UPDATE {state} SET anchor_checkpoint_seq = $1", cp - 3)
+            outside = _tail_cli(database, 2)
+            assert outside["coverage_errors"] > 1 and outside["sync_errors"] == 0
+            await conn.execute(f"DELETE FROM {state}")
+            assert _tail_cli(database, 2)["sync_errors"] == 1
+        finally:
+            await conn.close()
+
+    asyncio.run(check())
+    assert _tail_cli("", 2)["verification_errors"] == 1
+
+
+def test_tail_limit_and_index_plan(database):
+    async def check():
+        conn, total, cp = await _seed(database)
+        try:
+            assert probe.MAX_TAIL_ROWS == 5000
+            await _append_tail(conn, cp, 5000)
+            good = _tail_cli(database, 0, 5000)
+            assert good["tail_rows"] == good["tail_limit"] == 5000
+            assert good["source_rows"] == total + 5000
+            await conn.execute("""
+                INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload, ingested_seq)
+                VALUES ('one-more', 'heartbeat', now(), '{}', $1)
+            """, cp + 15001)
+            assert _tail_cli(database, 2, 4999)["tail_errors"] == 1
+            for invalid in (0, 5001):
+                assert _tail_cli(database, 2, invalid)["verification_errors"] == 1
+            await conn.execute("ANALYZE public.telemetry_events")
+            plan = await conn.fetchval(
+                "EXPLAIN (ANALYZE, FORMAT JSON) " + probe.TAIL_PAGE, cp + 6000, cp + 15001, 7,
+            )
+            nodes = _collect_plan_nodes_for_relation(json.loads(plan)[0]["Plan"], "telemetry_events")
+            assert len(nodes) == 1 and nodes[0]["Index Name"] == "idx_telemetry_events_ingested_seq"
+            assert nodes[0]["Actual Rows"] == 7
+        finally:
+            await conn.close()
+
+    asyncio.run(check())
+
+
+def test_tail_and_legacy_pages_share_snapshot_during_concurrent_commits(database):
+    import asyncpg
+
+    async def check():
+        reader, total, cp = await _seed(database)
+        writer = await asyncpg.connect(database)
+        try:
+            await _append_tail(reader, cp, 5)
+
+            class ConcurrentWrite:
+                transaction = reader.transaction
+                is_in_transaction = reader.is_in_transaction
+                fetchval = reader.fetchval
+                fetchrow = reader.fetchrow
+                pages = []
+
+                async def fetch(self, sql, *args):
+                    page = await reader.fetch(sql, *args)
+                    if sql == probe.TAIL_PAGE:
+                        self.pages.append(args)
+                        if len(self.pages) == 1:
+                            assert await reader.fetchval("SHOW transaction_read_only") == "on"
+                            assert await reader.fetchval("SHOW transaction_isolation") == "repeatable read"
+                            await writer.execute("""
+                                UPDATE public.telemetry_events SET payload = '{}' WHERE event_id = 'books';
+                                UPDATE public.telemetry_events SET event_type = 'trade_decision', payload = '{}'
+                                WHERE event_id = 'private-tail-4';
+                                INSERT INTO public.telemetry_events
+                                    (event_id, event_type, created_at, payload, ingested_seq)
+                                VALUES ('concurrent', 'deploy_started', now(), '{}', 1000);
+                            """)
+                    return page
+
+            concurrent = ConcurrentWrite()
+            result = await probe.verify(concurrent, 2, prove_excluded_tail=True)
+            assert concurrent.pages == [(cp + offset, cp + 15, 2) for offset in (0, 6, 12)]
+            assert result["tail_exit_code"] == 0 and result["source_rows"] == total + 5
+            assert result["snapshot_max_seq"] == cp + 15 and result["tail_rows"] == 5
+            after = _tail_cli(database, 2, 2)
+            assert after["snapshot_max_seq"] == 1000 and after["tail_errors"] == 1
+        finally:
+            await reader.close()
+            await writer.close()
+
+    asyncio.run(check())
+
+
+def test_incomplete_tail_or_legacy_page_never_proves_equality(database):
+    async def check():
+        conn, _, cp = await _seed(database)
+        try:
+            await _append_tail(conn, cp, 5)
+
+            class MissingRow:
+                transaction = conn.transaction
+                is_in_transaction = conn.is_in_transaction
+                fetchval = conn.fetchval
+                fetchrow = conn.fetchrow
+
+                async def fetch(self, sql, *args):
+                    page = await conn.fetch(sql, *args)
+                    if sql == self.query:
+                        return [r for r in page if r["ingested_seq"] != self.seq]
+                    return page
+
+            broken = MissingRow()
+            broken.query = probe.TAIL_PAGE
+            broken.seq = cp + 15
+            assert (await probe.verify(broken, 2, prove_excluded_tail=True))["tail_errors"] == 1
+            for query in (probe.TAIL_PAGE, probe.SOURCE_PAGE):
+                broken.query = query
+                broken.seq = cp + 6
+                with pytest.raises(ValueError, match="tail sequence mismatch"):
+                    await probe.verify(broken, 2, prove_excluded_tail=True)
+                assert not conn.is_in_transaction()
+        finally:
+            await conn.close()
+
+    asyncio.run(check())
