@@ -1,6 +1,15 @@
 # Memory writeback wiring evidence
 
-Task: `MEMORY-WRITEBACK-WIRING-20261112`. Owner: Codex. Reviewer: Claude.
+Task: `MEMORY-WRITEBACK-WIRING-20261112`. Current owner: Claude2. Reviewer: Codex.
+
+## 2026-12-13 residual: historical attribution conflict
+
+Current delivery record: `residual_20261213_historical_attribution_conflict` in
+`evidence.json`. Memory now answers 409 for immutable attribution conflicts and
+the bridge holds them instead of re-posting every 30 s. Stored receipts are not
+repaired; the dry run, preconditions and rollback are in
+`services/memory/MEMORY_LAYER_DESIGN_NOTE.md`. Hosted acceptance stays
+`external_wait`. The sections below record earlier deliveries.
 
 ## Source delivery
 
