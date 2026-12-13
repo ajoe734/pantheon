@@ -4916,6 +4916,23 @@ def _materialized_recovery_allows_successor_dispatch(
     return False
 
 
+def _is_historical_materialized_recovery_pointer(
+    task: Mapping[str, Any],
+    expected_generation: int,
+) -> bool:
+    """Return True only for a well-formed materialized pointer from a prior generation."""
+
+    pointer = task.get(WORKER_RECOVERY_TASK_KEY)
+    if not isinstance(pointer, Mapping):
+        return False
+    if str(pointer.get("status") or "").strip() != "materialized":
+        return False
+    if not str(pointer.get("receipt_id") or "").strip():
+        return False
+    rep_gen = _strict_positive_int(pointer.get("replacement_generation"))
+    return rep_gen is not None and 1 <= rep_gen < expected_generation
+
+
 def _validate_queue_launch_binding(
     *,
     record: Mapping[str, Any] | None,
@@ -4976,6 +4993,12 @@ def _validate_queue_launch_binding(
         if (
             task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, [])
             and canonical_receipt is None
+            and (
+                validated_receipt
+                or not _is_historical_materialized_recovery_pointer(
+                    task, expected_gen
+                )
+            )
         ):
             return False, ""
         if validated_receipt or canonical_receipt is not None:
@@ -9572,7 +9595,16 @@ def prepare_dispatched_task_status_mutation(
     recovery_receipt_id = event_receipt_id or meta_receipt_id
     if canonical_status is not None:
         canonical_receipt = _canonical_worker_recovery_receipt(canonical_status, task)
-        if task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, []) and canonical_receipt is None:
+        if (
+            task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, [])
+            and canonical_receipt is None
+            and (
+                recovery_receipt_id
+                or not _is_historical_materialized_recovery_pointer(
+                    task, current_generation
+                )
+            )
+        ):
             return None
         if recovery_receipt_id or canonical_receipt is not None:
             if not isinstance(canonical_receipt, Mapping):
@@ -18934,12 +18966,15 @@ def _match_worker_recovery_backfill_candidate(
                     or _strict_positive_int(candidate.get("task_generation")) != generation
                 ):
                     return False
-                w_exp = _parse_iso_utc(str(candidate.get("lease_expires_at") or ""))
-                if (
-                    w_exp is None
-                    or now > w_exp
-                    or worker_lease_is_expired(config, dict(candidate), now)
-                ):
+                if "lease_expires_at" in candidate and candidate.get("lease_expires_at") is not None:
+                    w_exp = _parse_iso_utc(str(candidate.get("lease_expires_at") or ""))
+                    if (
+                        w_exp is None
+                        or now > w_exp
+                        or worker_lease_is_expired(config, dict(candidate), now)
+                    ):
+                        return False
+                elif worker_lease_is_expired(config, dict(candidate), now):
                     return False
                 nested_ok, _ = validated_worker_nested_bindings(
                     candidate,
@@ -19394,7 +19429,16 @@ def _collect_pending_dispatched_task_starts(
             (intent_receipt_id, worker_receipt_id, nested_worker_receipt_id, record_receipt_id)
         )
         canonical_receipt = _canonical_worker_recovery_receipt(status, task)
-        if task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, []) and canonical_receipt is None:
+        if (
+            task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, [])
+            and canonical_receipt is None
+            and (
+                any_runtime_receipt
+                or not _is_historical_materialized_recovery_pointer(
+                    task, current_generation
+                )
+            )
+        ):
             continue
         if any_runtime_receipt or canonical_receipt is not None:
             if not isinstance(canonical_receipt, Mapping):

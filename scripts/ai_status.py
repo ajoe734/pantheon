@@ -11655,6 +11655,23 @@ def _canonical_worker_recovery_receipt_in_state(
     return receipt
 
 
+def _is_historical_materialized_recovery_pointer(
+    task: Mapping[str, Any],
+    expected_generation: int,
+) -> bool:
+    """Return True only for a well-formed materialized pointer from a prior generation."""
+
+    pointer = task.get(WORKER_RECOVERY_TASK_KEY)
+    if not isinstance(pointer, Mapping):
+        return False
+    if str(pointer.get("status") or "").strip() != "materialized":
+        return False
+    if not str(pointer.get("receipt_id") or "").strip():
+        return False
+    rep_gen = _strict_positive_int(pointer.get("replacement_generation"))
+    return rep_gen is not None and 1 <= rep_gen < expected_generation
+
+
 def _validate_supervisor_dispatch_batch_authority(
     state: Mapping[str, Any],
     task: Mapping[str, Any],
@@ -11826,11 +11843,6 @@ def _validate_supervisor_dispatch_batch_authority(
         worker_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
         record_receipt_id = str(queue_record.get("recovery_receipt_id") or "").strip()
 
-    canonical_receipt = _canonical_worker_recovery_receipt_in_state(state, task)
-    if task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, []) and canonical_receipt is None:
-        raise RuntimeError(
-            f"Supervisor dispatch batch canonical recovery pointer mismatch for {task_id}"
-        )
     any_runtime_receipt = any(
         (
             mutation_receipt_id,
@@ -11840,6 +11852,20 @@ def _validate_supervisor_dispatch_batch_authority(
             record_receipt_id,
         )
     )
+    canonical_receipt = _canonical_worker_recovery_receipt_in_state(state, task)
+    if (
+        task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, [])
+        and canonical_receipt is None
+        and (
+            any_runtime_receipt
+            or not _is_historical_materialized_recovery_pointer(
+                task, current_generation
+            )
+        )
+    ):
+        raise RuntimeError(
+            f"Supervisor dispatch batch canonical recovery pointer mismatch for {task_id}"
+        )
     if any_runtime_receipt or canonical_receipt is not None:
         if not isinstance(canonical_receipt, Mapping):
             raise RuntimeError(

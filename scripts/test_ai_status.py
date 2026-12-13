@@ -3382,6 +3382,122 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
             )
         self.assertEqual(ai_status.get_task(st_ok, "BATCH-ONE")["status"], "in_progress")
 
+    def test_batch_authority_revalidation_historical_materialized_pointer_absent_receipt(
+        self,
+    ) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        def _hist_fixture(
+            *,
+            pointer: dict[str, Any],
+            mutation_receipt: str = "",
+            worker_receipt: str = "",
+            queue_receipt: str = "",
+        ):
+            st = deepcopy(self.state)
+            st["tasks"][0]["generation"] = 4
+            st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = dict(pointer)
+            mutation = {
+                **self.mutations[0],
+                "queue_event_id": "evt-gen4",
+                "task_generation": 4,
+            }
+            if mutation_receipt:
+                mutation["recovery_receipt_id"] = mutation_receipt
+            worker = {
+                "run_id": "run-one",
+                "task_id": "BATCH-ONE",
+                "task_generation": 4,
+                "queue_event_id": "evt-gen4",
+                "status": "running",
+                "lease_expires_at": future_iso,
+            }
+            if worker_receipt:
+                worker["recovery_receipt_id"] = worker_receipt
+            intent = {
+                "event_id": "evt-gen4",
+                "queue_event_id": "evt-gen4",
+                "task_id": "BATCH-ONE",
+                "task_generation": 4,
+                "target_agent": "Codex",
+                "target_display_name": "Codex",
+            }
+            record = {
+                "status": "started",
+                "run_id": "run-one",
+                "lease_owner": "run-one",
+                "lease_expires_at": future_iso,
+                "intent": intent,
+            }
+            if queue_receipt:
+                intent["recovery_receipt_id"] = queue_receipt
+                record["recovery_receipt_id"] = queue_receipt
+            rt = {"workers": {"run-one": worker}, "queue": {"events": {"evt-gen4": record}}}
+            return st, mutation, rt
+
+        commands = {"start": ai_status.command_start}
+        st_ok, mut_ok, rt_ok = _hist_fixture(
+            pointer={"receipt_id": "old", "status": "materialized", "replacement_generation": 3}
+        )
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_ok, [mut_ok], commands=commands, runtime_snapshot=rt_ok, config={}
+            )
+        self.assertEqual(ai_status.get_task(st_ok, "BATCH-ONE")["status"], "in_progress")
+
+        for label, kwargs in (
+            (
+                "same_generation_pointer",
+                {"pointer": {"receipt_id": "old", "status": "materialized", "replacement_generation": 4}},
+            ),
+            (
+                "reassigned_pointer",
+                {"pointer": {"receipt_id": "old", "status": "reassigned", "replacement_generation": 3}},
+            ),
+            (
+                "blank_receipt_id",
+                {"pointer": {"receipt_id": "", "status": "materialized", "replacement_generation": 3}},
+            ),
+            (
+                "mutation_receipt_present",
+                {
+                    "pointer": {"receipt_id": "old", "status": "materialized", "replacement_generation": 3},
+                    "mutation_receipt": "old",
+                },
+            ),
+            (
+                "worker_receipt_present",
+                {
+                    "pointer": {"receipt_id": "old", "status": "materialized", "replacement_generation": 3},
+                    "worker_receipt": "old",
+                },
+            ),
+            (
+                "queue_receipt_present",
+                {
+                    "pointer": {"receipt_id": "old", "status": "materialized", "replacement_generation": 3},
+                    "queue_receipt": "old",
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                st_bad, mut_bad, rt_bad = _hist_fixture(**kwargs)
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaises(RuntimeError),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st_bad, [mut_bad], commands=commands, runtime_snapshot=rt_bad, config={}
+                    )
+
 
 class TerminalFactRepairTests(unittest.TestCase):
     def test_local_human_ops_records_missing_historical_terminal_dependency(self) -> None:

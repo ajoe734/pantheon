@@ -35830,6 +35830,217 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                             self.assertIsNone(delivery)
                 self.assertEqual(deliver_calls, [])
 
+    def test_p1_queued_crash_adoption_lease_presence_and_historical_materialized_pointer(self) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        past_iso = (
+            (datetime.now(timezone.utc) - timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        # Part A: Queued crash adoption admits omitted lease_expires_at on a minimal
+        # replacement worker row while failing closed on "", malformed, or expired leases.
+        for lease_mode, expected_status in (
+            ("omitted", "materialized"),
+            ("none", "materialized"),
+            ("empty", "reassigned"),
+            ("malformed", "reassigned"),
+            ("expired", "reassigned"),
+        ):
+            with self.subTest(queued_lease_mode=lease_mode):
+                self.setUp()
+                self._seed_restored_workers([("TASK-A", "Codex", "Codex2", "in_progress")])
+                rt_q = runtime_state.load_runtime_state(self.config)
+                worker = {
+                    "run_id": "run-A-adopted",
+                    "task_id": "TASK-A",
+                    "task_generation": 1,
+                    "agent_id": "codex",
+                    "provider": "codex",
+                    "logical_agent_id": "codex",
+                    "queue_event_id": "evt-restore-1",
+                    "status": "running",
+                    "pid": os.getpid(),
+                    "workspace_path": str(self.root),
+                    "recovery_receipt_id": "rcpt-TASK-A",
+                    "request_snapshot": {
+                        "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                        "task_generation": 1,
+                        "metadata": {"task_generation": 1, "workspace_path": str(self.root)},
+                    },
+                }
+                if lease_mode == "none":
+                    worker["lease_expires_at"] = None
+                elif lease_mode == "empty":
+                    worker["lease_expires_at"] = ""
+                elif lease_mode == "malformed":
+                    worker["lease_expires_at"] = "not-a-date"
+                elif lease_mode == "expired":
+                    worker["lease_expires_at"] = past_iso
+                rt_q["workers"]["run-A-adopted"] = worker
+                runtime_state.save_runtime_state(self.config, rt_q)
+
+                matched = supervisor._match_worker_recovery_backfill_candidate(
+                    self.config,
+                    rt_q,
+                    receipt_id="rcpt-TASK-A",
+                    task_id="TASK-A",
+                    generation=1,
+                )
+                if expected_status == "materialized":
+                    self.assertEqual(matched, (("evt-restore-1", "run-A-adopted"), False, False))
+                else:
+                    self.assertEqual(matched, (None, False, False))
+
+                stack_q, _d_q, _b_q = self._run_cycle_patches()
+                with stack_q, self._real_ai_status_bridge() as real_drain_q:
+                    with (
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_q),
+                        mock.patch.object(supervisor, "terminate_worker_pid", return_value=True),
+                        mock.patch.object(supervisor, "terminate_worker_process_generation", return_value=True),
+                        mock.patch.object(supervisor, "_confirm_deferred_worker_terminations"),
+                    ):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "poll_workers",
+                            lambda state: supervisor.poll_workers(
+                                self.config,
+                                state,
+                                activity_events=[],
+                                governance_activity_events=[],
+                            ),
+                        )
+                post_q = supervisor.load_status(self.config)
+                self.assertEqual(
+                    post_q[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    expected_status,
+                )
+
+        # Part B: Historical materialized pointer (replacement_generation < task generation)
+        # with absent canonical receipt and no runtime receipt is allowed for gen-4
+        # dispatch/status sync, while same-gen/non-materialized/runtime-receipt variants fail closed.
+        for label, pointer, runtime_rcpt, expected_ok in (
+            (
+                "historical_materialized_gen3_for_gen4",
+                {"receipt_id": "old", "status": "materialized", "replacement_generation": 3},
+                "",
+                True,
+            ),
+            (
+                "same_generation_pointer",
+                {"receipt_id": "old", "status": "materialized", "replacement_generation": 4},
+                "",
+                False,
+            ),
+            (
+                "reassigned_pointer",
+                {"receipt_id": "old", "status": "reassigned", "replacement_generation": 3},
+                "",
+                False,
+            ),
+            (
+                "blank_receipt_id_pointer",
+                {"receipt_id": "", "status": "materialized", "replacement_generation": 3},
+                "",
+                False,
+            ),
+            (
+                "runtime_receipt_present",
+                {"receipt_id": "old", "status": "materialized", "replacement_generation": 3},
+                "old",
+                False,
+            ),
+        ):
+            with self.subTest(historical_pointer=label):
+                self.setUp()
+                task = task_fixture("TASK-A", status="todo", owner="Codex", reviewer="Codex2")
+                task["generation"] = 4
+                task[supervisor.WORKER_RECOVERY_TASK_KEY] = dict(pointer)
+                status = {"tasks": [task], "blockers": [], "handoffs": []}
+                self._seed_canonical(status)
+
+                event = supervisor.build_dispatch_event(
+                    task,
+                    "Codex",
+                    supervisor.REASON_OWNED_READY,
+                    {"TASK-A": task},
+                    config=self.config,
+                )
+                event["event_id"] = "evt-gen4"
+                if runtime_rcpt:
+                    event["recovery_receipt_id"] = runtime_rcpt
+                record = {
+                    "event_id": "evt-gen4",
+                    "status": "started",
+                    "run_id": "run-gen4",
+                    "lease_owner": "run-gen4",
+                    "lease_expires_at": future_iso,
+                    "intent": dict(event),
+                }
+                if runtime_rcpt:
+                    record["recovery_receipt_id"] = runtime_rcpt
+                rt = runtime_state.load_runtime_state(self.config)
+                rt["queue"]["events"] = {"evt-gen4": record}
+                rt["workers"] = {
+                    "run-gen4": {
+                        "run_id": "run-gen4",
+                        "task_id": "TASK-A",
+                        "task_generation": 4,
+                        "agent_id": "codex",
+                        "provider": "codex",
+                        "logical_agent_id": "codex",
+                        "queue_event_id": "evt-gen4",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "pid": os.getpid(),
+                        "workspace_path": str(self.root),
+                        "request_snapshot": {
+                            "task_id": "TASK-A",
+                            "task_generation": 4,
+                            "reason": supervisor.REASON_OWNED_READY,
+                            "metadata": {"task_generation": 4, "workspace_path": str(self.root)},
+                        },
+                    }
+                }
+                if runtime_rcpt:
+                    rt["workers"]["run-gen4"]["recovery_receipt_id"] = runtime_rcpt
+
+                binding_ok, binding_rcpt = supervisor._validate_queue_launch_binding(
+                    record=record,
+                    event=event,
+                    event_id="evt-gen4",
+                    task_id="TASK-A",
+                    expected_task_generation=4,
+                    canonical_status=status,
+                    task=task,
+                    runtime_state=rt,
+                    config=self.config,
+                )
+                mutation = supervisor.prepare_dispatched_task_status_mutation(
+                    self.config,
+                    event,
+                    run_id="run-gen4",
+                    workspace_path=str(self.root),
+                    task_map={"TASK-A": task},
+                    status=status,
+                    runtime_state=rt,
+                )
+                pending_starts = supervisor._collect_pending_dispatched_task_starts(
+                    self.config, rt, status
+                )
+                self.assertEqual(binding_ok, expected_ok)
+                self.assertEqual(binding_rcpt, "")
+                if expected_ok:
+                    self.assertIsNotNone(mutation)
+                    self.assertEqual(len(pending_starts), 1)
+                else:
+                    self.assertIsNone(mutation)
+                    self.assertEqual(pending_starts, [])
+
 
 if __name__ == "__main__":
     unittest.main()
