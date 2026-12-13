@@ -1,0 +1,23 @@
+{
+  "task": "DEV-STATE-PROBE-SHALLOW-ANCESTRY-20261213",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "scope": "source and tests only; no hosted action, no VM, no secret read",
+  "hostedFailure": {"run": 49051024015, "stateArtifact": 16649436789,
+    "servedBackend": "0f854c87ab69aa4f1ce59ff29dbb6ac5880ade8d",
+    "servedFrontend": "1808c9ce5017d1315a236e2d2e6ad1d1cbf82013",
+    "checkout": "c4a92200e94a999d5b741ea06291c2b37dd48770",
+    "reason": "probe_source_unavailable: not on repository dev line"},
+  "cause": "In a depth-one checkout, git fetch --depth=1000 origin +refs/heads/dev:refs/remotes/origin/dev <served-sha> exits 0 but leaves the checkout tip as the shallow boundary (first-parent count stays 1), so merge-base --is-ancestor returns 1 for a genuine dev ancestor. Reproduced with real git 2.43.0 over file:// against a bare origin holding the real dev history at c4a92200e: with the extra SHA want count=1 and ancestor=1; dev refspec alone at the same depth gives count=3187 and ancestor=0 (true).",
+  "fix": "materialize_probe_source in scripts/dev_acceptance_stage.py fetches only the dev refspec; the served SHA is no longer a second want. Ancestry of the served SHA on refs/remotes/origin/dev stays mandatory.",
+  "bounds": {"fetchesPerRun": 1, "depth": 1000, "unshallow": false, "deepenRetry": false, "allHistory": false,
+    "transport": "unchanged pinned origin fetch; workflow unchanged (fetch-depth: 1, no new credentials, service or scheduler)"},
+  "preserved": ["40-hex identity check before any git call", "off-line commit present locally rejected",
+    "unreachable origin or unknown commit => probe_source_unavailable/pending", "served==HEAD uses checkout without network",
+    "identity_split/identity_changed pending outcomes"],
+  "verification": {
+    "command": "pytest scripts/test_dev_state_probe_shallow_ancestry.py scripts/test_dev_acceptance_stage.py scripts/test_acceptance_workflows_truthful.py",
+    "result": "145 passed, 1 warning in 32.95s",
+    "newTestsFailOnOldCode": "test_unchanged_tip_shallow_checkout_supplies_served_probes"},
+  "hostedFollowUp": "After merge an operator must verify a later official state workflow: probeRevision equals served backend and state probes are nonempty. Not accepted on source or job success alone."
+}
