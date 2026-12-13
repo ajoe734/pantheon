@@ -96,7 +96,7 @@ _LEDGER_BOOK_KEYS = (
 # --- RC4 WP4.4 step 3b-1: facts that no longer need the telemetry recompute ---------------------
 _LABEL_MAP_LIMIT = 200  # rows kept per label map, the same bound as the published book rows
 _COUNTED_FILL_IDS_LIMIT = 1000  # event ids kept; the ledger sequence is covered by a watermark instead
-_COUNTED_FILL_AHEAD_LIMIT = 256
+_COUNTED_FILL_AHEAD_LIMIT = 256  # [low, high] ranges of counted sequence numbers above a gap
 _BINDING_SWITCH_KEY = "_binding_switch"
 _BINDING_SWITCH_HEARTBEATS = 4  # distinct accepted heartbeats of the new binding before the wait is shown
 _BOOK_UNSAVED_CODE = "paper_ledger_book_unsaved"
@@ -176,8 +176,8 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any], keep: Any
     old_ids, new_ids = list(older.get("_counted_fill_ids") or []), list(newer.get("_counted_fill_ids") or [])
     overlap = len(set(old_ids) & set(new_ids))
     through = max(int(older.get("_counted_fill_through") or 0), int(newer.get("_counted_fill_through") or 0))
-    ahead = {*(older.get("_counted_fill_ahead") or ()), *(newer.get("_counted_fill_ahead") or ())}
-    through, ahead = _advance_fill_sequence(through, ahead)
+    through, ahead = _advance_fill_sequence(
+        through, [*(older.get("_counted_fill_ahead") or ()), *(newer.get("_counted_fill_ahead") or ())])
     if through or ahead:
         merged["_counted_fill_through"], merged["_counted_fill_ahead"] = through, ahead
     if "executed_trade_count" in older or "executed_trade_count" in newer:
@@ -196,18 +196,21 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any], keep: Any
     return merged
 
 
-def _open_held_keys(held: dict[str, Any]) -> set[str]:
-    return _open_label_keys({k: held.get(k) for k in ("_positions_by_symbol", "ledger_book")})
-
-
-def _advance_fill_sequence(through: int, ahead: Any) -> tuple[int, list[int]]:
-    """Ledger fill sequence coverage: every number up to ``through`` is counted, plus the sparse ``ahead``."""
-    pending = {int(n) for n in ahead if isinstance(n, int) and not isinstance(n, bool) and n > through}
-    while through + 1 in pending:
-        through += 1
-        pending.discard(through)
-    kept = sorted(pending)
-    return through, kept[-_COUNTED_FILL_AHEAD_LIMIT:]
+def _advance_fill_sequence(through: int, ahead: Any) -> tuple[int, list[list[int]]]:
+    """Ledger fill sequence coverage: every number up to ``through`` is counted, plus the ``ahead``
+    ranges above gaps. A contiguous run is one range, however long."""
+    kept: list[list[int]] = []
+    for low, high in sorted(list(r) for r in ahead):
+        if low <= through + 1:
+            through = max(through, high)
+        elif kept and low <= kept[-1][1] + 1:
+            kept[-1][1] = max(kept[-1][1], high)
+        else:
+            kept.append([low, high])
+    while len(kept) > _COUNTED_FILL_AHEAD_LIMIT:
+        # Too many gaps: close the lowest one, so a replay is still never counted twice.
+        kept[1][0] = kept.pop(0)[0]
+    return through, kept
 
 
 def _sync_ledger_cash_from_book(current: dict[str, Any]) -> None:
@@ -2254,9 +2257,11 @@ class RuntimeSummaryProjectionStore:
                 # Account facts are taken aside first; what is kept again is decided below by proof.
                 prior_switch = current.get(_BINDING_SWITCH_KEY)
                 prior_switch = prior_switch if isinstance(prior_switch, dict) else None
+                open_now = _open_label_keys(current)
                 held = {key: current.pop(key) for key in _ACCOUNT_CARRY_KEYS if key in current}
                 if prior_switch is not None:
-                    held = _merge_account_facts(prior_switch.get("held") or {}, held, _open_held_keys(held))
+                    prior_held = prior_switch.get("held") or {}
+                    held = _merge_account_facts(prior_held, held, open_now | _open_label_keys(prior_held))
                 chain = list(prior_switch.get("chain") or []) if prior_switch else []
                 chain.append(existing_binding)
                 current.pop(_BINDING_SWITCH_KEY, None)
@@ -2733,17 +2738,18 @@ class RuntimeSummaryProjectionStore:
                                     *(i["event_id"] for i in (current.get("_book_fill_log") or [])
                                       if isinstance(i, dict) and i.get("event_id"))]
                     through = applied_lfc
-                    ahead_seq = {int(k) for k in pending_fills if str(k).isdigit()}
+                    ahead_ranges = [[int(k), int(k)] for k in pending_fills if str(k).isdigit()]
                 else:
-                    ahead_seq = set(current.get("_counted_fill_ahead") or ())
+                    ahead_ranges = list(current.get("_counted_fill_ahead") or ())
                 fill_event_id = str(event.get("event_id") or "").strip()
                 is_duplicate_lfc = (fill_event_id in set(counted_list) if fill_event_id else False) or (
-                    usable_lfc and (raw_lfc <= through or raw_lfc in ahead_seq))
-                max_counted_lfc = max([through, *ahead_seq])
+                    usable_lfc and (raw_lfc <= through or any(
+                        low <= raw_lfc <= high for low, high in ahead_ranges)))
+                max_counted_lfc = max([through, *(high for _, high in ahead_ranges)])
                 if not is_duplicate_lfc:
                     if usable_lfc:
-                        ahead_seq.add(raw_lfc)
-                    through, ahead_list = _advance_fill_sequence(through, ahead_seq)
+                        ahead_ranges.append([raw_lfc, raw_lfc])
+                    through, ahead_list = _advance_fill_sequence(through, ahead_ranges)
                     current["_counted_fill_ids"] = (
                         [*counted_list, fill_event_id] if fill_event_id else counted_list)[-_COUNTED_FILL_IDS_LIMIT:]
                     current["_counted_fill_through"] = through
@@ -3119,10 +3125,11 @@ class RuntimeSummaryProjectionStore:
                     ):
                         switch["heartbeat_ids"] = [*heartbeat_ids, heartbeat_id][-_BINDING_SWITCH_HEARTBEATS:]
                         switch["heartbeat_at"] = event_time
-                if facts_kind in ("refusal", "unsaved") and (
-                        switch.get("facts_at") is None or not _later_than(switch["facts_at"], event_time)):
-                    # Only a not older state fact moves the wait: a stale unsaved snapshot never clears a
-                    # newer refusal.
+                if facts_kind != "none" and switch.get("facts_at") and _later_than(switch["facts_at"], event_time):
+                    # Older than the state fact already applied: it neither resolves the wait nor is stored,
+                    # so a delayed book or unsaved snapshot never hides a newer refusal.
+                    account_facts, facts_kind = None, "none"
+                if facts_kind in ("refusal", "unsaved"):
                     switch["facts_at"] = event_time
                     switch["refusal"] = carried["unavailable_reason"] if facts_kind == "refusal" else None
                 if facts_kind == "book":
