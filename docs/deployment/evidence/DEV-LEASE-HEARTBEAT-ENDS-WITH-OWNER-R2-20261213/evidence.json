@@ -9,6 +9,7 @@
     "controller_commit": "40b2926c4ef34a780e0cd4ff761de9966fdc1829",
     "workflow_commit": "b33a0ec494c0859ecff579096ac65dc613fbf692",
     "regression_commit": "36cb49b038f165b13a4062bdbdfaf40c608e2011",
+    "controlled_clock_commit": "16659bd9c24bef7f25620847b588c0b9672f643f",
     "integration": "MERGE must preserve the controller ancestor for immutable checkouts. Independent review, GitHub checks and integration are separate from this local evidence.",
     "sha256": {
       "scripts/dev_environment_lease.py": "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43",
@@ -24,6 +25,21 @@
     "AC7": "No new recurring job, emitter, persistent writer, path or credential. One existing dev lease at a time. Poll /proc in memory at min(0.5s, interval), no polling API traffic. Normal renewal stays one CAS PUT per interval (60s default, up to 1440/day at that cadence) to the same document. At exit one existing release operation, capped at three CAS attempts. Existing optional identity and shutdown records are each overwritten once per run, typically under 1 KiB at default paths, with fixed owner and result fields. Zero additional retained files or daily file-count growth. Runner or operator removes private run files. On release failure TTL remains capped at 3600s.",
     "AC8": "Only isolated source checks were run. No VM, SSH, live lease writes, deployment or reauthorization. Dev coordinator f4c32790 retains hosted proof. Compare the next manual guarded owner exit with coordination branch release history within one interval and verify that the following Root acquires without waiting.",
     "AC9": "Existing identity and recovery fixtures now supply live owner PIDs. Pin expectations moved to the preserved anchor without changing wrapper or weakening checksum comparisons. Compensation tests now execute the workflow preflight and pinned launcher from the real two-directory layout with offline doubles. The exact Root build failure assertion also requires existing repoint_dev_compose_image_refs || true between diagnostics and exit 1. The old two-step fixture failed unchanged on base. All original switch, quarantine, failure and rollback conditions remain required."
+  },
+  "review_followup": {
+    "trigger": "Branch CI 49050556151 job 150881116923 rejected the measured elapsed-time assertion on PR #8873 at 30b59244f. The new head requires fresh independent review.",
+    "AC4_AC9": "The real heartbeat subprocess now advances a test clock by the requested sleeps. After two PUTs it pauses inside the next poll at logical time 3.0. The test terminates the real owner, observes Z in procfs and resumes the poll without reaping the owner. The mock server reads that same clock at DELETE after checking the bearer token and current SHA. Release must occur strictly between 3.0 and 4.5 with no third PUT. The shutdown, identity and redaction checks remain. Only bounded synchronization uses real waits. The baseline, controller, wrapper and workflow pins are unchanged.",
+    "negative_control": "In a temporary copy only, changing the owner poll from min(0.5, args.interval_seconds) to args.interval_seconds made the zombie test fail at 4.5 < 3.0 + 1.5 (pytest exit 1). The unmodified controller passed.",
+    "batch_history": "The first combined run of all eight focused files exceeded the 240s batch limit and was killed (exit 137, excluded). All eight files were rerun in four separately bounded batches below, with no changes to test timeouts or thresholds.",
+    "validation": [
+      {"command": "python3 scripts/check_test_wall_clock.py check", "exit": 0},
+      {"command": "python3 scripts/ci_test_inventory.py check", "exit": 0},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py", "passed": 44, "exit": 0},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_dev_environment_lease.py scripts/test_dev_environment_lease_guard.py", "passed": 87, "subtests_passed": 79, "exit": 0},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_dev_environment_lease_deploy_contract.py", "passed": 275, "exit": 0},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_dev_finmind_broker_backfill_workflow.py scripts/test_dev_tw_market_refresh_workflow.py scripts/test_nonprod_dev_artifact_workflow.py", "passed": 289, "exit": 0},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_dev_paper_diagnostics_failure_path.py scripts/test_dev_artifact_compensation_evidence.py", "passed": 132, "exit": 0}
+    ]
   },
   "assumptions": [
     "The trusted launcher supplies a live guarded command in the same Linux PID namespace, visible through procfs, and private state unique to that acquisition. If the owner has already disappeared at startup, admission fails and the caller retains cleanup responsibility.",
