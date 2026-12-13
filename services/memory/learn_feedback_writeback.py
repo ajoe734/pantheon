@@ -1,6 +1,7 @@
 """Learn feedback writeback adapter for persona and institutional memory."""
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 from uuid import NAMESPACE_URL, uuid5
@@ -83,6 +84,13 @@ class LearnFeedbackWritebackError(ValueError):
     """Raised when a Learn feedback writeback payload is malformed."""
 
 
+ATTRIBUTION_CONFLICT_CODE = "learn_feedback_attribution_conflict"
+
+
+class LearnFeedbackAttributionConflictError(LearnFeedbackWritebackError):
+    """Stored receipts attribute this source event differently; replay cannot fix it."""
+
+
 class LearnFeedbackUnauthorizedError(PermissionError):
     """Raised when a source service is not authorized to write Learn feedback."""
 
@@ -156,10 +164,14 @@ def write_learn_feedback(
             raise LearnFeedbackWritebackError(
                 "Persona-private source event conflicts with an existing institutional entry"
             )
-    else:
-        for entry in existing_institutional_entries:
-            if set(entry.contributing_persona_ids) != set(normalized["institutional_persona_ids"]):
-                raise LearnFeedbackWritebackError("Source event persona attribution cannot change on replay")
+    # Either half of the pair pins attribution, including a lone persona entry.
+    if any(
+        _attribution_differs(entry, normalized)
+        for entry in [*existing_persona_entries, *existing_institutional_entries]
+    ):
+        raise LearnFeedbackAttributionConflictError(
+            "Source event persona attribution cannot change on replay"
+        )
 
     persona_entries = _build_persona_entries(normalized)
     existing_persona = {entry.memory_id: entry for entry in existing_persona_entries}
@@ -239,6 +251,78 @@ def write_learn_feedback(
         persona_entries=saved_persona,
         institutional_entries=saved_institutional_list,
     )
+
+
+def _attribution_differs(entry: Any, normalized: Mapping[str, Any]) -> bool:
+    """Compare a stored receipt's owner, sponsor and contributors with a replay."""
+    stored = entry.content.get("structured_payload") or {}
+    sponsor = stored.get("sponsor_persona_id")
+    contributors = stored.get("contributing_persona_ids")
+    if sponsor and sponsor != normalized["sponsor_persona_id"]:
+        return True
+    if contributors and set(contributors) != set(normalized["contributing_persona_ids"]):
+        return True
+    if isinstance(entry, PersonaMemoryEntry):
+        return entry.persona_id not in normalized["contributing_persona_ids"]
+    return set(entry.contributing_persona_ids) != set(normalized["institutional_persona_ids"])
+
+
+def plan_attribution_reconciliation(
+    payload: Mapping[str, Any],
+    *,
+    persona_store: PersonaMemoryStore,
+    institutional_store: InstitutionalMemoryStore,
+) -> Dict[str, Any]:
+    """Dry run only: describe how stored receipts differ from ``payload``.
+
+    Calls no store mutator. Any repair needs its own authorization. Refuses,
+    without receipt details, unless every receipt is in the explicit tenant.
+    Only single-owner conflicts are repair candidates.
+    """
+    normalized = _normalize_payload(payload)
+    if not normalized["tenant_id"]:
+        raise LearnFeedbackUnauthorizedError("Reconciliation requires an explicit tenant_id")
+    query = {
+        key: normalized[key] for key in ("source_event_type", "source_event_id", "write_authority")
+    }
+    persona_entries = persona_store.find_by_source_event(**query, active_only=False)
+    institutional_entries = institutional_store.find_by_source_event(**query, active_only=False)
+    entries = [*persona_entries, *institutional_entries]
+    if any(entry.tenant_id != normalized["tenant_id"] for entry in entries):
+        raise LearnFeedbackUnauthorizedError("Source event receipts are not all in the requested tenant")
+    intended = sorted(set(normalized["institutional_persona_ids"]))
+    receipts = [
+        {
+            "store": store,
+            "id": getattr(entry, id_field),
+            "tenant_id": entry.tenant_id,
+            "persona_ids": sorted(owners),
+            "sha256": hashlib.sha256(
+                json.dumps(entry.to_dict(), sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest(),
+        }
+        for store, id_field, rows in (
+            ("persona", "memory_id", [(e, [e.persona_id]) for e in persona_entries]),
+            ("institutional", "entry_id", [(e, e.contributing_persona_ids) for e in institutional_entries]),
+        )
+        for entry, owners in rows
+    ]
+    blockers = []
+    if len(intended) != 1 or any(len(row["persona_ids"]) != 1 for row in receipts):
+        blockers.append("only a single-owner conflict can be repaired")
+    if len(persona_entries) != 1 or len(institutional_entries) != 1:
+        blockers.append("expected exactly one persona and one institutional receipt")
+    conflict = any(_attribution_differs(entry, normalized) for entry in entries)
+    return {
+        "dry_run": True,
+        **query,
+        "tenant_id": normalized["tenant_id"],
+        "intended_persona_ids": intended,
+        "receipts": receipts,
+        "attribution_conflict": conflict,
+        "blockers": blockers,
+        "repair_candidate": conflict and not blockers,
+    }
 
 
 def _normalize_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
