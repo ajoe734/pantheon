@@ -320,7 +320,8 @@ def selection(status, rows, source):
     if source != MEMORY:
         require(task["status"] == "blocked" and task["waiting_for"] == (
             "Antigravity" if source == AGORA else "Human/Ops")
-            and digest(task["next"].encode()) == case.hold, "source resumed or operator hold changed")
+            and (source == TELEMETRY or digest(task["next"].encode()) == case.hold),
+            "source resumed or operator hold changed")
     facts = status.get("terminal_facts", {})
     keys = [key for key in (case.upstream, child_id(source), child_id(source, True)) if key and key != source]
     selected = {}
@@ -488,12 +489,20 @@ def inspect_case(sup, config, state, status, rows, source, now):
     require(registry.get("repo") == REPO and registry.get("default_branch") == "dev",
             "not the canonical Pantheon Dev repository")
     repo = sup.worker_worktree_source_root(config, repository_id="pantheon")
-    since = max(instant(hosted["updated_at"]), instant(task["last_update"]))
+    updated = max(instant(hosted["updated_at"]), instant(task["last_update"]))
+    require(updated <= now, "future operator record")
+    # A milestone references receipts collected BEFORE its timestamp. Local
+    # observations must still be fresh and postdate the applicable merge.
+    since = updated if case.workflow else now - 86400
     merged = {}
     for key, (fact, _) in selected.items():
         done = completed(sup, config, status, key, fact)
         merged[key] = done
         since = max(since, instant(done["integration_receipt"]["observed_at"]))
+    if case.workflow == REFRESH:
+        current = datetime.fromtimestamp(now, timezone.utc)
+        require(current.weekday() < 5 and 470 <= current.hour*60 + current.minute < 960,
+                "await weekday 15:50 Taipei, existing schedule, lease, real session and official bars")
     if case.workflow:
         receipt = workflow(case.workflow, since, now, deadline)
         finding = classify(source, receipt)
@@ -510,8 +519,12 @@ def inspect_case(sup, config, state, status, rows, source, now):
         if source in (MEMBER, MEMORY) and key != child_id(source) and finding.version != receipt.revision:
             ancestor(repo, merge, finding.version, deadline)
     result = f"{finding.code} {receipt.ref} {finding.version[:12]}"
-    if not finding.defect or child_id(source, True) in merged:
+    if not finding.defect:
         return result
+    if child_id(source, True) in merged:
+        return result + " persists after repair; RC4 coordinator review required"
+    # A new milestone may supply observations, never fresh dispatch authority.
+    require(digest(task["next"].encode()) == case.hold, result + " operator hold changed; observe only")
     repair = child_id(source) in merged
     if repair:
         diagnosis = merged[child_id(source)]
@@ -532,7 +545,8 @@ _checked = {}
 def run(sup, config, status, state):
     health = state.get("supervisor", {}).get("command_runtime_health", {})
     runtime = health.get("runtime", {})
-    if not (health.get("healthy") is True and re.fullmatch("[0-9a-f]{40}", runtime.get("source_sha", "")) and runtime.get("remote") == REPO
+    if not (health.get("healthy") is True and runtime.get("remote") == REPO
+            and re.fullmatch("[0-9a-f]{40}", runtime.get("source_sha", ""))
             and runtime.get("base_ref") == "origin/dev" and runtime.get("command_root") == str(ROOT)
             and state.get("promotion") and promotion_admission_allowed(state, runtime)
             and config.get("task_state_store", {}).get("mode") == "authoritative"
@@ -542,7 +556,9 @@ def run(sup, config, status, state):
     rows = table(status)
     now = time.time()
     window = max(900, int(sup.ready_dispatch_settings(config).get("unchanged_task_cooldown_seconds", 900)))
-    for source, case in CASES.items():
+    # Oldest observation wins even under a burst of newer canonical events.
+    for source in sorted(CASES, key=lambda k: _checked.get(k, (None, 0))[1]):
+        case = CASES[source]
         if source not in rows:
             continue
         keys = (source, case.upstream, child_id(source), child_id(source, True))
@@ -559,7 +575,8 @@ def run(sup, config, status, state):
         except BlockingIOError:
             outcome = "canonical lock busy; retry next window"
         except Exception as exc:
-            outcome = "unavailable or malformed proof: " + type(exc).__name__
+            # Avoid logging arbitrary text from receipt keys, subprocesses or paths.
+            outcome = "unavailable or malformed proof " + type(exc).__name__
         sup.console_log(f"hosted-diagnosis {source} {outcome}")
         return outcome.startswith("canonical todo ")
     return False

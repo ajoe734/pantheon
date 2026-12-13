@@ -432,3 +432,56 @@ class Diagnosis(unittest.TestCase):
             h.bounded([sys.executable, "-c", "print(1000)"], time.monotonic()+2, 2)
         with self.assertRaisesRegex(h.Gap, "timeout"):
             h.bounded([sys.executable, "-c", "import time; time.sleep(1)"], time.monotonic()+0.1)
+
+    def test_postlock_caller_and_rollback(self):
+        self.seed(h.KBAR)
+        phases = []
+        def phase(name, fn, *args, **kw):
+            phases.append(name)
+            if name == "hosted_blocker_diagnosis":
+                return fn(*args)
+            if name == "load_dispatch_status_snapshot":
+                return h.load_status(self.config)
+            if name == "load_postlock_runtime_snapshot":
+                return self.state
+            if name == "inspect_command_runtime_health":
+                return self.state["supervisor"]["command_runtime_health"]
+            return None
+        with (patch.object(sup, "_safe_phase", side_effect=phase),
+              patch.object(sup, "load_runtime_state_snapshot", return_value=self.state),
+              patch.object(sup, "_run_with_deferred_dispatch_status_syncs", return_value=False),
+              patch.object(sup, "write_supervisor_pid"),
+              patch.object(sup, "probe_demanded_delivery_health", return_value=[])):
+            self.state["promotion"]["phase"] = "rolled_back"
+            self.state["promotion"]["admitted_runtime"]["source_sha"] = FE
+            self.assertFalse(sup.run_once(self.config))
+            self.assertFalse(self.calls)
+            self.state["promotion"]["admitted_runtime"]["source_sha"] = HEAD
+            self.state["promotion"]["phase"] = "ready"
+            self.assertTrue(sup.run_once(self.config))
+        self.assertLess(phases.index("finalize_runtime_cycle"), phases.index("hosted_blocker_diagnosis"))
+        self.assertEqual(len(h.load_status(self.config)["tasks"]), 2)
+
+    def test_weekend_no_github(self):
+        self.seed(h.DAILY)
+        with patch.object(h.time, "time", return_value=NOW+5*86400):
+            self.assertFalse(self.tick())
+        self.assertIn("15:50 Taipei", self.log[-1])
+        self.assertFalse(self.calls)
+
+    def test_no_repair_from_unreviewed_blob(self):
+        self.seed(h.KBAR)
+        self.assertTrue(self.tick())
+        self.status = h.load_status(self.config)
+        child = self.status["tasks"][1]
+        child["status"] = "done"
+        self.save()
+        self.status["tasks"].pop()
+        self.archive(child["id"], child, dict(disposition="repair"))
+        self.save()
+        h._checked.clear()
+        self.rid += 1
+        with patch.object(h, "bounded", return_value=b"{}"):
+            self.assertFalse(self.tick())
+        self.assertIn("blob mismatch", self.log[-1])
+        self.assertEqual(len(h.load_status(self.config)["tasks"]), 1)
