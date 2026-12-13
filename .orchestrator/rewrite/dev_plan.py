@@ -18,6 +18,7 @@ _RESERVED = {
     "catalog_task_contract_sha256", "artifact_conflict_guard", "proof_ownership",
     "archive_collision_disposition", "operator_acceptance", "operator_hold",
     "human_gate", "requires_human_approval", "dispatch_hold_reason", "non_dispatchable",
+    "operator_pause", "manual_hold", "credential_gate", "production_gate",
     "review_decision_intent", "review_decision_intent_recovery", "review_decision_resume",
     "review_requeue_intent", "review_binding", "delivery_binding", "review_file",
     "review_evidence", "github_review_bridge", "integration_receipt", "finalize_intent",
@@ -58,6 +59,8 @@ def _authority(api, state):
     validate_supervisor_launch_authority(live, supervisor_path=root / ".orchestrator/supervisor.py")
     repo = api.resolve_repository(live, "pantheon")
     _require(state["project"] == "pantheon" and repo["repo"] == "ajoe734/pantheon"
+             and str(live.get("project", "pantheon")).casefold() == "pantheon"
+             and live.get("environment", "dev") == state.get("environment", "dev") == "dev"
              and live["branch_workflow"]["dev_branch"] == repo["default_branch"] == "dev",
              "only Pantheon Dev is supported")
 
@@ -71,6 +74,8 @@ def _authority(api, state):
         _require(lock and lock["plane"] == plane and (plane != "task_state" or not lock["shared"]),
                  f"missing {plane} lock")
         common._assert_stable_lock_identity(path, lock["handle"].fileno())
+    # The caller composes assignment/resume *after* the plan. Otherwise a
+    # detached caller could omit a competing writer or supply a completed edge.
     _require(state == api.load_state(), "plan must start from the current TaskStore snapshot")
     runtime = json.loads(api.read_regular_file_bytes(runtime_path, source="Dev plan admission"))
     _require(runtime["version"] == 2, "expected V2 runtime")
@@ -84,7 +89,8 @@ def _editable(api, live, task):
              and task.get("environment", "dev") == "dev"
              and task.get("target_branch", "dev") == "dev", "outside Pantheon Dev")
     _require(task["owner"] != "Human/Ops"
-             and task.get("task_class") not in {"release", "external", "human_gate", "security", "live"}
+             and task.get("task_class") not in {"release", "external", "human_gate", "security", "live", "production"}
+             and task.get("work_class") not in {"security", "live", "production"}
              and not any(task.get(key) for key in _RESERVED), "reserved task or delivery authority")
     api._dependency_contract_validate_worker_recovery(task["id"], task)
 
@@ -101,18 +107,22 @@ def _artifacts(api, live, task, value):
     paths = _strings(value, "artifacts")
     previous = set(task.get("artifacts", []))
     required = set(task.get("required_artifacts", []))
-    required.update(p for p in previous if api._EVIDENCE_MANIFEST_ARTIFACT_RE.search(p))
+    required.update(p for p in previous if p.removeprefix("pantheon:").startswith("docs/deployment/evidence/"))
     _require(paths and required.issubset(paths), "retain required artifacts and evidence")
+    roots = {api.STATUS_ROOT, api.ROOT, api.repository_local_path(live, "pantheon")}
     for raw in set(paths) - previous:
         _require(api._normalize_contract_artifact(raw) == raw and raw != "."
-                 and not raw.startswith(("-", "~")) and not any(c in raw for c in ":*?[]"),
+                 and not raw.startswith(("-", "~", "!")) and not any(c in raw for c in ":*?[]|;&$`<>"),
                  "expected a literal repository path")
         path = Path(raw)
         _require(not {".git", ".ssh", ".codex", ".orchestrator", "ai-task-archive"}.intersection(path.parts)
                  and not any(part == ".env" or part.startswith(".env.") for part in path.parts)
+                 and path.suffix.lower() not in {".pem", ".key", ".p12", ".pfx"}
                  and raw not in {"ai-status.json", "ai-activity-log.jsonl", "current-work.md"},
                  "protected path")
-        for root in (api.STATUS_ROOT, api.ROOT):
+        if raw.startswith("docs/deployment/evidence/"):
+            _require(raw.startswith(f"docs/deployment/evidence/{task['id']}/"), "foreign evidence")
+        for root in roots:
             target = root / path
             _require(target.resolve() == target and not target.is_dir(), "symlink or directory")
     _require(api.validate_task_repository_scope(live, {**task, "artifacts": paths}) == "pantheon",
@@ -120,12 +130,12 @@ def _artifacts(api, live, task, value):
     return paths
 
 
-def _dependencies(api, state, task, candidate, value):
+def _dependencies(api, live, state, task, candidate, value):
     old = _strings(task.get("depends_on", []), "existing dependencies")
     deps = _strings(value, "dependencies")
     tracks = task.get("dependency_tracks", {})
     _require(isinstance(tracks, dict) and all(
-        k in old and v in {"functional", "hosted", "terminal"} for k, v in tracks.items()
+        k in old and v in api.task_archive_module.COMPLETION_TRACKS for k, v in tracks.items()
     ), "invalid existing dependency tracks")
     resolver = api.task_resolver(dict(state))
     _require(len(deps) <= 256 and task["id"] not in deps, "invalid dependency list")
@@ -133,6 +143,10 @@ def _dependencies(api, state, task, candidate, value):
         source = resolver.get(dep)
         _require(source and source.get("terminal_outcome") != "superseded",
                  "unknown or superseded dependency")
+        if dep not in old:
+            _require(api.validate_task_repository_scope(live, source) == "pantheon"
+                     and source.get("project", "pantheon") == "pantheon",
+                     "cross-project dependency")
     for dep in set(old) - set(deps):
         _require(api.dependency_is_satisfied(resolver, dep, task),
                  f"unfinished prerequisite: {dep}")
@@ -141,28 +155,36 @@ def _dependencies(api, state, task, candidate, value):
         candidate["dependency_tracks"] = {k: v for k, v in tracks.items() if k in deps}
 
 
-def _validate_writers(api, state, tasks, candidate):
+def _overlaps(api, left, right):
+    return any(repo == r and api._artifact_paths_overlap(path, p)
+               for repo, path in left for r, p in right)
+
+
+def _validate_writers(api, state, tasks, candidate, runtime):
     key = candidate["id"]
     api.enforce_artifact_conflict_admission(state, candidate)
     prospective = {**tasks, key: candidate}
     api._dependency_contract_reachability(prospective, terminal_only=False)
     after = api._dependency_contract_reachability(prospective, terminal_only=True)
-    before = api._dependency_contract_reachability(tasks, terminal_only=True)
-    scope = api._normalized_task_artifact_scope(candidate)
-    previous = api._normalized_task_artifact_scope(tasks[key])
-    for other, row in tasks.items():
-        if other == key or row["status"] in TERMINAL_TASK_STATUSES:
+    scopes = {k: set(api._normalized_task_artifact_scope(row))
+              for k, row in prospective.items() if row["status"] not in TERMINAL_TASK_STATUSES}
+    # Only satisfied dependencies can be removed. Check that no transitive
+    # ordering between still-active writers is lost through such a removal.
+    if set(tasks[key].get("depends_on", [])) - set(candidate.get("depends_on", [])):
+        before = api._dependency_contract_reachability(tasks, terminal_only=True)
+        for writer in scopes:
+            for parent in (before[writer] - after[writer]) & scopes.keys():
+                _require(not _overlaps(api, scopes[writer], scopes[parent]), "lost writer ordering")
+    added = scopes[key].difference(api._normalized_task_artifact_scope(tasks[key]))
+    affected = {key}
+    for other, scope in scopes.items():
+        if other == key or not _overlaps(api, added, scope):
             continue
-        other_scope = api._normalized_task_artifact_scope(row)
-        for repo, path in scope:
-            if not any(repo == r and api._artifact_paths_overlap(path, p) for r, p in other_scope):
-                continue
-            ordered = other in after[key] or key in after[other]
-            if (repo, path) not in previous:
-                _require(ordered and row["status"] in {"todo", "blocked"},
-                         f"conflicting writer: {other}")
-            if other in before[key] or key in before[other]:
-                _require(ordered, f"lost writer ordering: {other}")
+        ordered = other in after[key] or key in after[other]
+        _require(ordered and tasks[other]["status"] in {"todo", "blocked"},
+                 f"conflicting writer: {other}")
+        affected.add(other)
+    api._dependency_contract_runtime_fence(runtime, affected, tasks)
 
 
 def _prepare(api, state, task_id, expected_sha256, changes, reason):
@@ -177,35 +199,38 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
     _require(api.task_mutation_cas_digest(task) == expected_sha256, "stale plan")
     _editable(api, live, task)
     api.validate_reassignment_runtime_admission(task_id)
-    api._dependency_contract_runtime_fence(runtime, {task_id}, tasks)
 
     candidate = deepcopy(task)
     if "artifacts" in changes:
         candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"])
     if "depends_on" in changes:
-        _dependencies(api, state, task, candidate, changes["depends_on"])
+        _dependencies(api, live, state, task, candidate, changes["depends_on"])
     if "brief" in changes:
         note = api.validate_task_brief(changes["brief"])
         original = task.get("brief", "")
         _require(isinstance(original, str), "invalid original brief")
         candidate["brief"] = original + "\n\n[Dev engineering supplement]\n" + note
         api.validate_task_brief(candidate["brief"])
+        _require(len(candidate["brief"].encode()) <= api.TASK_BRIEF_MAX_BYTES, "brief exceeds budget")
     if "next" in changes:
         step = api.validate_task_brief(changes["next"])
         _require(len(step) <= 6000, "next too long")
+        if task["status"] == "todo" and task.get("waiting_for") == "Human/Ops":
+            _require(step == task.get("next"), "preserve operator hold instructions")
         candidate["next"] = step
     _require(candidate != task, "no plan change")
-    _validate_writers(api, state, tasks, candidate)
+    _validate_writers(api, state, tasks, candidate, runtime)
     candidate.update(generation=api.task_assignment_generation(task) + 1, last_update=api.iso_now())
-    api.validate_state({**deepcopy(state), "tasks": [
-        candidate if key == task_id else deepcopy(row) for key, row in tasks.items()
-    ]})
+    prospective = deepcopy(state)
+    api.get_task(prospective, task_id).update(candidate)
+    api.validate_state(prospective)
     diff = {k: [task.get(k), v] for k, v in candidate.items() if task.get(k) != v}
     event = {
         "ts": candidate["last_update"], "agent": api.current_actor(), "type": "dev_plan_revised",
         "task_id": task_id, "message": reason.strip(), "changes": diff,
         "expected_sha256": expected_sha256, "result_sha256": api.task_mutation_cas_digest(candidate),
     }
+    _require(len(json.dumps(event, ensure_ascii=False).encode()) <= 1_048_576, "plan audit exceeds 1 MiB")
     return task, candidate, event
 
 

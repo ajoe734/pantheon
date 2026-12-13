@@ -50,6 +50,7 @@ def sandbox(tmp_path, monkeypatch):
         live.write_text(json.dumps(config))
         for name, value in {
             "AI_NAME": "Orchestrator", "PANTHEON_STATUS_ROOT": str(root),
+            "AI_STATUS_ROOT": str(root), "ORCH_STATUS_ROOT": str(root),
             "PANTHEON_LIVE_SUPERVISOR_CONFIG": str(live),
             "PANTHEON_TASK_STATE_STORE_MODE": "authoritative",
             "PANTHEON_TASK_STATE_EVENT_LOG": str(journal),
@@ -251,3 +252,122 @@ def test_external_board_transaction(sandbox, monkeypatch, tmp_path):
     result = board.transaction(cfg, "external", operation)
     assert result["external"]["next"] == "adapter integration"
     assert result["external"] == store.load_snapshot(journal)["state"]["tasks"][0]
+
+
+def test_ordered_writer_with_assignment_in_same_generation(sandbox):
+    journal = sandbox(row("child", generation=5), row("parent", artifacts=["src/lib/"]))
+    with transaction() as (state, events):
+        task = state["tasks"][0]
+        generation = api.task_assignment_generation(task)
+        revise(state, {"artifacts": ["src/lib/parser.py"], "depends_on": ["parent"]})
+        assignment = api.task_machine.assignment_transition(
+            task["owner"], task["reviewer"], "Claude", task["reviewer"],
+            actor="Orchestrator", reason="balance workload",
+        )
+        task.update(owner="Claude", generation=generation + 1)
+        api.append_log(api.task_machine.build_assignment_activity_event(
+            task_id=task["id"], timestamp=task["last_update"], assignment=assignment,
+            old_generation=generation, new_generation=generation + 1,
+        ))
+        assert len(events) == 2
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]["tasks"][0]
+    assert saved["owner"] == "Claude" and saved["generation"] == 6
+    assert saved["depends_on"] == ["parent"] and saved["artifacts"] == ["src/lib/parser.py"]
+
+
+def test_queued_overlapping_writer(sandbox):
+    runtime = {"queue": {"events": {"e": {"intent": {"task_id": "other"}, "status": "queued"}}}}
+    journal = sandbox(row("a"), row("other", artifacts=["src/lib/"]), runtime=runtime)
+    refused(journal, {"artifacts": ["src/lib/file.py"], "depends_on": ["other"]})
+
+
+def test_catalog_veto_even_when_ordered(sandbox):
+    guard = dict(schema_version=1, program_id="suite", task_id="other", catalog_sha256="a" * 64,
+                 artifact_scope=[dict(repo="pantheon", path="src/lib")], allowed_overlap_task_ids=[])
+    journal = sandbox(row("a"), row("other", artifacts=["src/lib/"], artifact_conflict_guard=guard))
+    refused(journal, {"artifacts": ["src/lib/file.py"], "depends_on": ["other"]})
+
+
+def test_reject_loss_of_transitive_writer_ordering(sandbox):
+    # A closed intermediate task is satisfied but its own parent is still active.
+    journal = sandbox(row("a", depends_on=["closed"], artifacts=["a.py"]),
+                      row("closed", status="done", depends_on=["parent"], artifacts=[]),
+                      row("downstream", depends_on=["a"]), row("parent"))
+    refused(journal, {"depends_on": []})
+
+
+@pytest.mark.parametrize("track", [None, "functional", "hosted"])
+def test_cannot_replace_open_dependency(sandbox, track):
+    journal = sandbox(row("a", depends_on=["b"], dependency_tracks={"b": track} if track else {}),
+                      row("b", artifacts=[]), row("replacement", artifacts=[]))
+    refused(journal, {"depends_on": ["replacement"]})
+
+
+def test_abort_before_sync_and_reject_stale_replay(sandbox):
+    journal = sandbox(row("a"))
+    original = store.load_snapshot(journal)
+    with pytest.raises(ValueError, match="outer abort"):
+        with transaction() as (state, events):
+            digest = api.task_mutation_cas_digest(state["tasks"][0])
+            revise(state, {"next": "draft"})
+            assert len(events) == 1
+            raise ValueError("outer abort")
+    assert not api.LOG_FILE.exists() and store.load_snapshot(journal) == original
+    with transaction() as (state, events):
+        revise(state, {"next": "draft"})
+        api.sync_all(state, refresh_views=False)
+    refused(journal, {"next": "replay"}, expected_sha256=digest)
+
+
+def test_operator_wait_kept_without_blocking_engineering(sandbox):
+    journal = sandbox(row("a", waiting_for="Human/Ops", next="operator paused"))
+    with transaction() as (state, events):
+        revise(state, {"brief": "check integration"})
+        assert state["tasks"][0]["next"] == "operator paused"
+        api.sync_all(state, refresh_views=False)
+    assert store.load_snapshot(journal)["state"]["tasks"][0]["waiting_for"] == "Human/Ops"
+
+
+def test_cannot_overwrite_hold_instructions(sandbox):
+    journal = sandbox(row("a", waiting_for="Human/Ops", next="operator paused"))
+    refused(journal, {"next": "go"})
+
+
+def test_foreign_or_superseded_dependency(sandbox):
+    journal = sandbox(row("a"), row("b", target_repo="execute-plans"),
+                      row("c", status="done", terminal_outcome="superseded"))
+    refused(journal, {"depends_on": ["b"]})
+    refused(journal, {"depends_on": ["c"]})
+
+
+@pytest.mark.parametrize("key", ["state_file", "event_log", "supervisor_command"])
+def test_wrong_live_source(sandbox, key):
+    journal = sandbox(row("a"))
+    path = api._live_supervisor_config_path()
+    config = json.loads(path.read_text())
+    if key == "state_file":
+        config["paths"][key] = str(path.parent / "other-state")
+    elif key == "event_log":
+        config["task_state_store"][key] = str(path.parent / "other-journal")
+    else:
+        config["watchdog"][key] = [str(path.parent / ".orchestrator/supervisor.py")]
+    path.write_text(json.dumps(config))
+    refused(journal, {"next": "edit"})
+
+
+def test_terminal_fact_prevents_revising_active_twin(sandbox):
+    journal = sandbox(row("a"), terminal_facts={
+        "a": dict(status="done", generation=1, terminal_outcome="completed", recorded_at=api.iso_now())
+    })
+    refused(journal, {"next": "edit"})
+
+
+def test_log_failure_leaves_original_untouched(sandbox, monkeypatch):
+    journal = sandbox(row("a"))
+
+    def unavailable(event):
+        raise OSError("fixture audit failure")
+
+    monkeypatch.setattr(api, "append_log", unavailable)
+    refused(journal, {"brief": "extra"})
