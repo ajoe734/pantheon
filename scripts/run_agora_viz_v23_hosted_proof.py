@@ -287,35 +287,19 @@ def login(ctx: Context, name: str, client_id: str, secret: str) -> Actor:
 
 # --------------------------------------------------------------------------- live checks
 
-PLUGIN_MANIFEST_VERSION = "plugin_build_manifest.v2"
+PLUGIN_MANIFEST_VERSION = verifier.PLUGIN_MANIFEST_VERSION
+parse_plugin_manifest = verifier.parse_plugin_manifest
 
 
-def parse_plugin_manifest(document: Any) -> list[dict[str, str]]:
-    """``{plugin_id, digest_sha256}`` per artifact of the FE build manifest; any malformed artifact raises.
+def expected_identity(ctx: Context) -> dict[str, Any]:
+    declared = (ctx.static or {}).get("expected_identity") if isinstance(ctx.static, Mapping) else None
+    declared = declared if isinstance(declared, Mapping) else {}
+    return {"registry_release": declared.get("registry_release"),
+            "plugin_artifacts": declared.get("plugin_artifacts") or []}
 
-    The digest is that of the emitted entry file (``files[0]`` when no file path equals ``entry``).
-    """
-    if not isinstance(document, Mapping) or document.get("manifest_version") != PLUGIN_MANIFEST_VERSION:
-        raise ValueError(f"not a {PLUGIN_MANIFEST_VERSION} document")
-    artifacts = document.get("artifacts")
-    if not isinstance(artifacts, list) or not artifacts:
-        raise ValueError("artifacts must be a non-empty list")
-    identities: list[dict[str, str]] = []
-    for index, artifact in enumerate(artifacts):
-        if not isinstance(artifact, Mapping):
-            raise ValueError(f"artifacts[{index}] is not an object")
-        plugin_id = artifact.get("plugin_id")
-        if not isinstance(plugin_id, str) or not plugin_id.strip():
-            raise ValueError(f"artifacts[{index}] has no plugin_id")
-        files = artifact.get("files")
-        if not isinstance(files, list) or not files or not all(isinstance(f, Mapping) for f in files):
-            raise ValueError(f"artifacts[{index}] files must be a non-empty list of objects")
-        entry = next((f for f in files if f.get("path") == artifact.get("entry")), files[0])
-        digest = str(entry.get("sha256") or "").removeprefix("sha256:")
-        if not verifier.SHA256.fullmatch(digest):
-            raise ValueError(f"artifacts[{index}] entry file sha256 is not 64-hex")
-        identities.append({"plugin_id": plugin_id, "digest_sha256": digest})
-    return identities
+
+def expected_pair(ctx: Context) -> dict[str, Any]:
+    return {"frontend_sha": ctx.expected_fe_sha, "backend_sha": ctx.expected_bff_sha, **expected_identity(ctx)}
 
 
 def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
@@ -330,20 +314,16 @@ def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> t
             problems.append(f"{label} SHA {got!r} != expected {want!r}")
     if not str(observed.get("registry_release") or "").strip():
         problems.append("no registry release published by FE manifest or /bff/version")
-    plugins = manifest.get("pluginArtifacts") or version.get("plugin_artifacts") or []
-    if plugins:
-        observed["plugin_artifacts"] = [
-            {"plugin_id": p.get("plugin_id") or p.get("pluginId"),
-             "digest_sha256": p.get("digest_sha256") or p.get("digestSha256")}
-            for p in plugins if isinstance(p, Mapping)]
-        if not observed["plugin_artifacts"]:
-            problems.append("no plugin artifact identities published (pluginArtifacts / plugin_artifacts)")
+    problems.extend(observed.get("identity_conflicts") or [])
+    # Expected Registry release / plugin identities come from the reviewed static evidence, never from the
+    # served documents; the verifier compares the two and an undeclared expectation cannot be accepted.
+    expected = expected_identity(ctx)
+    if problems:
+        pass  # observation already failed; comparing an incomplete observation would only repeat the cause
+    elif not expected["registry_release"] or not expected["plugin_artifacts"]:
+        problems.append("static evidence expected_identity {registry_release, plugin_artifacts} not declared")
     else:
-        observed["plugin_artifacts"] = []
-        try:
-            observed["plugin_artifacts"] = parse_plugin_manifest(fetch(f"{ctx.fe}/plugin-manifest.json"))
-        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
-            problems.append(f"no plugin artifact identities: /plugin-manifest.json rejected: {exc}")
+        problems.extend(verifier.identity_problems(expected_pair(ctx), observed, lambda *_: None))
     return observed, problems
 
 
@@ -1123,7 +1103,8 @@ def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
 def check_edge(ctx: Context, ledger: Ledger, fetch: Callable[[str], Mapping[str, Any]],
                raw: verifier.RawFetch, manifest_path: Path | None = None) -> dict[str, Any]:
     """Reuse the verifier's live read-only assertions, then add a real-browser CSP check (fail closed)."""
-    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path or verifier.STORAGE_MANIFEST)
+    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path or verifier.STORAGE_MANIFEST,
+                                expected=expected_pair(ctx))
     for name, result in live.items():
         ledger.record(("delivery_truth.checks.complete",), result["status"] == "passed",
                       f"live:{name} {'; '.join(result['problems'])}".strip())
@@ -1168,10 +1149,13 @@ def playwright_browser_check(fe_url: str) -> list[str]:
 # --------------------------------------------------------------------------- evidence assembly
 
 def build_evidence(ledger: Ledger, observed: Mapping[str, Any], *, static: Mapping[str, Any],
-                   writer_budget: Mapping[str, Any], manifest_path: Path, head_sha: str) -> dict[str, Any]:
+                   writer_budget: Mapping[str, Any], manifest_path: Path, head_sha: str,
+                   expected: Mapping[str, Any]) -> dict[str, Any]:
+    """``exact_pair`` is the EXPECTED identity (CLI SHAs + reviewed static evidence); served facts stay in
+    ``observed`` and are compared by the verifier, never copied into the expectation."""
     now = verifier._now().isoformat().replace("+00:00", "Z")
-    pair = {"backend_sha": observed.get("backend_sha"), "frontend_sha": observed.get("frontend_sha"),
-            "registry_release": observed.get("registry_release"), "plugin_artifacts": observed.get("plugin_artifacts") or []}
+    pair = {"backend_sha": expected.get("backend_sha"), "frontend_sha": expected.get("frontend_sha"),
+            "registry_release": expected.get("registry_release"), "plugin_artifacts": expected.get("plugin_artifacts") or []}
     areas: dict[str, Any] = {}
     unproven: list[str] = []
     for area, blocks in REQUIRED.items():
@@ -1205,7 +1189,10 @@ def build_evidence(ledger: Ledger, observed: Mapping[str, Any], *, static: Mappi
     manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest() if manifest_path.is_file() else ""
     evidence: dict[str, Any] = {
         "schema_version": verifier.EVIDENCE_SCHEMA, "generated_by": TASK_ID, "generated_at": now,
-        "exact_pair": pair, "areas": areas, "unproven_keys": sorted(unproven),
+        "exact_pair": pair, "observed_identity": {k: observed.get(k) for k in (
+            "frontend_sha", "backend_sha", "bff_version_sha", "registry_release", "plugin_artifacts",
+            *verifier.OBSERVED_PROVENANCE, "deployment_state", "identity_conflicts", "drift")},
+        "areas": areas, "unproven_keys": sorted(unproven),
         "storage_manifest": {"registered": registered, "manifest_sha256": manifest_sha, "commit": head_sha},
         "writer_budget": {k: v for k, v in writer_budget.items() if v is not None},
         "notes": ledger.notes,
@@ -1231,6 +1218,7 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
             static: Mapping[str, Any], creds: Mapping[str, tuple[str, str]], manifest_path: Path,
             head_sha: str, ancestry: verifier.Ancestry) -> tuple[dict[str, Any], dict[str, Any]]:
     ledger = Ledger()
+    edge: Mapping[str, Any] = {}
     ctx.static = static or ctx.static
     try:
         observed, problems = check_identity(ctx, fetch)
@@ -1246,7 +1234,7 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
                 raise ProofError("operator/peer/viewer dev-login identities must be distinct")
             resolve_auto_fixtures(ctx)
             ledger.notes.extend(ctx.discovery_errors)
-            check_edge(ctx, ledger, fetch, raw, manifest_path)
+            edge = check_edge(ctx, ledger, fetch, raw, manifest_path)
             check_library(ctx, ledger)
             check_concurrent_tenants(ctx, ledger)
             check_plugin_status_lease(ctx, ledger)
@@ -1260,9 +1248,23 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
         finally:
             cleanup(ctx, ledger)
     budget = run_writer_budget(ctx, ledger) if not problems else {}
-    evidence = build_evidence(ledger, observed, static=static, writer_budget=budget,
-                              manifest_path=manifest_path, head_sha=head_sha)
-    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path) if observed else {}
+    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path,
+                                expected=expected_pair(ctx)) if observed else {}
+    record = dict(observed)
+    for checks in (edge, live):  # every repeat read is held to the same identities; drift is kept as evidence
+        parity = checks.get("identity_parity") or {}
+        seen = parity.get("observed")
+        if not seen:
+            continue
+        drift = list(parity["problems"]) + [
+            f"{key} changed between reads: {observed.get(key)!r} -> {seen.get(key)!r}"
+            for key in verifier.OBSERVED_PROVENANCE if seen.get(key) != observed.get(key)]
+        if drift:
+            record["identity_conflicts"] = [*record.get("identity_conflicts", []), *drift]
+            record["drift"] = [*record.get("drift", []), seen]
+            ledger.record(("delivery_truth.checks.complete",), False, "repeat observation: " + "; ".join(drift))
+    evidence = build_evidence(ledger, record, static=static, writer_budget=budget,
+                              manifest_path=manifest_path, head_sha=head_sha, expected=expected_pair(ctx))
     report = verifier.verify(evidence, observed, manifest_path=manifest_path, live=live, ancestry=ancestry) \
         if observed else {"overall_status": "failed", "problems": problems}
     return evidence, report
