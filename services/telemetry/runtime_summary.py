@@ -96,7 +96,7 @@ _LEDGER_BOOK_KEYS = (
 # --- RC4 WP4.4 step 3b-1: facts that no longer need the telemetry recompute ---------------------
 _LABEL_MAP_LIMIT = 200  # rows kept per label map, the same bound as the published book rows
 _COUNTED_FILL_IDS_LIMIT = 1000  # event ids kept; the ledger sequence is covered by a watermark instead
-_COUNTED_FILL_AHEAD_LIMIT = 256  # [low, high] ranges of counted sequence numbers above a gap
+_COUNTED_FILL_WINDOW = 65536  # sequence numbers tracked exactly above the first gap (one bit each, 8 KiB)
 _BINDING_SWITCH_KEY = "_binding_switch"
 _BINDING_SWITCH_HEARTBEATS = 4  # distinct accepted heartbeats of the new binding before the wait is shown
 _BOOK_UNSAVED_CODE = "paper_ledger_book_unsaved"
@@ -176,10 +176,12 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any], keep: Any
     old_ids, new_ids = list(older.get("_counted_fill_ids") or []), list(newer.get("_counted_fill_ids") or [])
     overlap = len(set(old_ids) & set(new_ids))
     through = max(int(older.get("_counted_fill_through") or 0), int(newer.get("_counted_fill_through") or 0))
-    through, ahead = _advance_fill_sequence(
-        through, [*(older.get("_counted_fill_ahead") or ()), *(newer.get("_counted_fill_ahead") or ())])
-    if through or ahead:
-        merged["_counted_fill_through"], merged["_counted_fill_ahead"] = through, ahead
+    bits = 0
+    for side in (older, newer):
+        bits |= _fill_bits(side) >> (through - int(side.get("_counted_fill_through") or 0))
+    through, bits = _advance_fill_sequence(through, bits)
+    if through or bits:
+        merged["_counted_fill_through"], merged["_counted_fill_ahead"] = through, format(bits, "x")
     if "executed_trade_count" in older or "executed_trade_count" in newer:
         merged["executed_trade_count"] = max(
             int(older.get("executed_trade_count") or 0) + int(newer.get("executed_trade_count") or 0) - overlap, 0)
@@ -196,21 +198,32 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any], keep: Any
     return merged
 
 
-def _advance_fill_sequence(through: int, ahead: Any) -> tuple[int, list[list[int]]]:
-    """Ledger fill sequence coverage: every number up to ``through`` is counted, plus the ``ahead``
-    ranges above gaps. A contiguous run is one range, however long."""
-    kept: list[list[int]] = []
-    for low, high in sorted(list(r) for r in ahead):
-        if low <= through + 1:
-            through = max(through, high)
-        elif kept and low <= kept[-1][1] + 1:
-            kept[-1][1] = max(kept[-1][1], high)
-        else:
-            kept.append([low, high])
-    while len(kept) > _COUNTED_FILL_AHEAD_LIMIT:
-        # Too many gaps: close the lowest one, so a replay is still never counted twice.
-        kept[1][0] = kept.pop(0)[0]
-    return through, kept
+def _fill_bits(state: dict[str, Any]) -> int:
+    """Bit ``i`` set: ledger fill ``_counted_fill_through + 1 + i`` is counted (stored as hex)."""
+    return int(state.get("_counted_fill_ahead") or "0", 16)
+
+
+def _advance_fill_sequence(through: int, bits: int) -> tuple[int, int]:
+    """Move the watermark over the counted run that now touches it; a missing number is never skipped."""
+    run = (~bits & (bits + 1)).bit_length() - 1
+    return through + run, bits >> run
+
+
+def _keep_proven_labels(current: dict[str, Any], kept: dict[str, Any]) -> None:
+    """The history recovery rebuilds the label maps from fill events alone. A label it cannot supply
+    (a reason_code that only the trade_decision carried, a row it has no fill for) is not dropped."""
+    open_keys = _open_label_keys(current)
+    for key, before in kept.items():
+        if not isinstance(before, dict):
+            continue
+        merged = dict(before)
+        for row, value in (current.get(key) or {}).items():
+            old = merged.get(row)
+            if (key == "_decision_by_key" and isinstance(old, dict)
+                    and old.get("decision_id") == value.get("decision_id")):
+                value = {**old, **value}
+            merged[row] = value
+        current[key] = _trim_label_map(merged, open_keys)
 
 
 def _sync_ledger_cash_from_book(current: dict[str, Any]) -> None:
@@ -2325,10 +2338,9 @@ class RuntimeSummaryProjectionStore:
                     book_proven = not conflict and (
                         verified_forward or bool(kept_account and new_account and kept_account == new_account)
                     )
-                if kind == "book" and not series_proven and isinstance(held.get("ledger_book"), dict):
-                    # The predecessor's order facts are never merged back by a later recovery either.
-                    current["_unproven_series_bindings"] = sorted(
-                        {*current.get("_unproven_series_bindings", []), *chain})
+                if not series_proven and (kind == "book" or conflict):
+                    # No later recovery merges back anything older than this binding.
+                    current["_series_floor_binding"] = binding_id
                 if series_proven or book_proven:
                     for key, value in held.items():
                         if key == "ledger_book" and not book_proven:
@@ -2375,7 +2387,10 @@ class RuntimeSummaryProjectionStore:
                 )
 
             if recovered_book is not None:
+                proven_labels: dict[str, Any] = {}
                 if "_paper_account" in recovered_book:
+                    if isinstance(current.get("ledger_book"), dict):
+                        proven_labels = {key: current.get(key) for key in _LABEL_MAP_KEYS}
                     for key in (*_PAPER_ACCOUNT_BOOK_KEYS, "_cost_withheld", "_cost_pending_fills",
                                 "positions_status", "positions_unavailable_reason",
                                 "positions_unavailable_error_class"):
@@ -2389,14 +2404,17 @@ class RuntimeSummaryProjectionStore:
                 # history read failed transiently; positions stay unavailable.
                 verified_lineage = recovered_book.pop("_paper_account_verified_lineage", None)
                 current.update(recovered_book)
+                _keep_proven_labels(current, proven_labels)
                 current.pop("paper_account_lineage_binding_ids", None)
                 if "_paper_account" in recovered_book:
                     current["paper_account_lineage_binding_ids"] = list(recovered_book["_paper_account_lineage"])
                     if recovered_orders is not None and "_paper_account" in recovered_book:
-                        unproven = set(current.get("_unproven_series_bindings") or ())
-                        if unproven and isinstance(recovered_orders.get("facts"), list):
+                        floor = current.get("_series_floor_binding")
+                        if floor and isinstance(recovered_orders.get("facts"), list):
+                            ids = list(recovered_book["_paper_account_lineage"])
+                            since = ids[ids.index(floor):] if floor in ids else [binding_id]
                             recovered_orders = {**recovered_orders, "facts": [
-                                f for f in recovered_orders["facts"] if f.get("binding_id") not in unproven]}
+                                f for f in recovered_orders["facts"] if f.get("binding_id") in since]}
                         self._merge_order_facts(current, recovered_orders)
                         _bound_account_series(current, event_at=event_boundary_at)
                 elif verified_lineage:
@@ -2738,22 +2756,27 @@ class RuntimeSummaryProjectionStore:
                                     *(i["event_id"] for i in (current.get("_book_fill_log") or [])
                                       if isinstance(i, dict) and i.get("event_id"))]
                     through = applied_lfc
-                    ahead_ranges = [[int(k), int(k)] for k in pending_fills if str(k).isdigit()]
+                    bits = 0
+                    for k in pending_fills:
+                        if str(k).isdigit() and 0 < int(k) - through <= _COUNTED_FILL_WINDOW:
+                            bits |= 1 << (int(k) - through - 1)
                 else:
-                    ahead_ranges = list(current.get("_counted_fill_ahead") or ())
+                    bits = _fill_bits(current)
                 fill_event_id = str(event.get("event_id") or "").strip()
+                # A number beyond the window is identified by its event id only; no gap is ever marked.
+                offset = raw_lfc - through if usable_lfc else 0
+                in_window = 0 < offset <= _COUNTED_FILL_WINDOW
                 is_duplicate_lfc = (fill_event_id in set(counted_list) if fill_event_id else False) or (
-                    usable_lfc and (raw_lfc <= through or any(
-                        low <= raw_lfc <= high for low, high in ahead_ranges)))
-                max_counted_lfc = max([through, *(high for _, high in ahead_ranges)])
+                    usable_lfc and (offset <= 0 or (in_window and bool(bits >> (offset - 1) & 1))))
+                max_counted_lfc = through + bits.bit_length()
                 if not is_duplicate_lfc:
-                    if usable_lfc:
-                        ahead_ranges.append([raw_lfc, raw_lfc])
-                    through, ahead_list = _advance_fill_sequence(through, ahead_ranges)
+                    if in_window:
+                        bits |= 1 << (offset - 1)
+                    through, bits = _advance_fill_sequence(through, bits)
                     current["_counted_fill_ids"] = (
                         [*counted_list, fill_event_id] if fill_event_id else counted_list)[-_COUNTED_FILL_IDS_LIMIT:]
                     current["_counted_fill_through"] = through
-                    current["_counted_fill_ahead"] = ahead_list
+                    current["_counted_fill_ahead"] = format(bits, "x")
                     if "_book_fill_log" not in current:
                         current["_book_fill_log_complete"] = int(
                             current.get("executed_trade_count") or 0
@@ -3143,8 +3166,7 @@ class RuntimeSummaryProjectionStore:
                         current.update(_merge_account_facts(
                             switch.get("held") or {}, own, _book_row_keys(carried.get("positions"))))
                     else:
-                        current["_unproven_series_bindings"] = sorted(
-                            {*current.get("_unproven_series_bindings", []), *(switch.get("chain") or [])})
+                        current["_series_floor_binding"] = binding_id
                 else:
                     current[_BINDING_SWITCH_KEY] = switch
                 rebuild_positions_needed = True

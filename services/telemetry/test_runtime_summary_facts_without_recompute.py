@@ -434,7 +434,7 @@ RECOMPUTE_ONLY_KEYS = {
     "_book_fill_log", "_book_fill_log_complete", "_cost_by_symbol", "_cost_applied_fill_count",
     "_cost_pending_fills", "_cost_withheld", "_positions_by_symbol", "_paper_account", "_paper_account_lineage",
     "_paper_account_replayed_event_ids", "_paper_account_fill_watermark", "_paper_account_pending_fill_counts",
-    "_applied_corporate_action_ids", "initial_cash", "_paper_order_history_error",
+    "_applied_corporate_action_ids", "initial_cash",
 }
 RECOMPUTE_MAP_KEYS = ("_positions_by_symbol", "_cost_by_symbol", "_cost_applied_fill_count", "_cost_pending_fills",
                       "_cost_withheld", "_book_fill_log", "_book_fill_log_complete")
@@ -453,8 +453,7 @@ class HostedShapedReplay(unittest.TestCase):
         for n in range(1, fills + 1):
             qty = quantity if (n % 2 == 1) else -quantity  # flat accounts end flat: buy, sell, buy, sell ...
             row = F.fill(f"{runtime_id}-f{n}", "old", n, qty, price, n)
-            row["metadata"].update(order_id=f"{runtime_id}-o{n}", decision_id=f"dec-{n}", reason_code="alpha_entry",
-                                   currency="TWD", broker="paper-broker", sim_fill_flag=True,
+            row["metadata"].update(order_id=f"{runtime_id}-o{n}", decision_id=f"dec-{n}", currency="TWD", broker="paper-broker", sim_fill_flag=True,
                                    instrument_id="eq:2330", kind="cash_share", multiplier=1.0)
             row["metrics"].update(order_quantity=abs(qty))
             rows.append(row)
@@ -488,8 +487,13 @@ class HostedShapedReplay(unittest.TestCase):
             revision, cash=cash, fill_count=fills, lineage=lineage,
             rows=() if held is None else (dict(ROW_2330, quantity=held[1], average_entry_price=held[2],
                                               costs=0.0),))
+        def decided(row):  # the reason_code is on the trade_decision only, never on the fill
+            meta = {"decision_id": row["metadata"]["decision_id"],
+                    "expression_decision": {"instrument_id": "eq:2330", "reason_code": "long_cash"}}
+            return cls.event(row, "trade_decision", "old", f"{row['event_id']}-d", row["created_at"], meta, {})
+
         return rows, [
-            *rows,
+            *[event for row in rows for event in (decided(row), row)],
             cls.liveness(base, "old", "q1", "2026-12-01T11:00:00Z"),
             cls.snapshot(base, "old", "book-old", "2026-12-01T11:00:00Z", book(8, ("old",)), "marks_unavailable"),
             cls.liveness(base, "old", "q2", "2026-12-01T11:05:00Z"),
@@ -498,6 +502,7 @@ class HostedShapedReplay(unittest.TestCase):
             cls.liveness(base, "new", "h1", "2026-12-02T10:00:00Z"),
             cls.liveness(base, "new", "h2", "2026-12-02T10:01:00Z"),
             cls.snapshot(base, "new", "book-new", "2026-12-02T10:02:00Z", book(9, ("old", "new"))),
+            cls.liveness(base, "new", "h3", "2026-12-02T10:03:00Z"),  # today's recovery runs again here
         ]
 
     def run_account(self, runtime_id, cash, fills, *, recovery):
@@ -523,6 +528,7 @@ class HostedShapedReplay(unittest.TestCase):
             owner.get_binding.side_effect = lambda bid: next(b for b in bindings if b["binding_id"] == bid)
             owner.list_by_pool.side_effect = lambda _pool: bindings
             source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": rows}
+            source.paper_order_snapshot.side_effect = lambda *_: {"complete": True, "events": []}
             store.set_paper_account_history_source(owner, CanonicalFillHistoryReader(None, source))
         else:
             store._recover_paper_account_book = lambda *a, **k: None
@@ -553,7 +559,13 @@ class HostedShapedReplay(unittest.TestCase):
                 today, baseline_calls = self.run_account(runtime_id, cash, fills, recovery=True)
                 cand, calls = self.run_account(runtime_id, cash, fills, recovery=False)
                 # the baseline really recovers and recomputes; the candidate never does, over the whole run
-                self.assertGreater(baseline_calls["recovery"], 0)
+                self.assertGreaterEqual(baseline_calls["recovery"], 2)  # once before and once after the wait
+                self.assertNotIn("_paper_order_history_error", today)
+                for summary in (today, cand):
+                    self.assertEqual(summary["_decision_by_key"]["2330.TW"],
+                                     {"decision_id": f"dec-{fills}", "reason_code": "long_cash"})
+                    self.assertEqual([r["reason_code"] for r in summary["positions"]],
+                                     [] if runtime_id != HOSTED_ACCOUNTS[3][0] else ["long_cash"])
                 self.assertGreaterEqual(baseline_calls["fold"], fills)
                 self.assertEqual(calls, {"recovery": 0, "fold": 0, "corporate_action_recompute": 0})
                 self.assertFalse(set(RECOMPUTE_MAP_KEYS) & set(cand))
@@ -587,11 +599,13 @@ class PublishedPredecessorWithRecoveryConnected(unittest.TestCase):
         self.rows = [F.fill("old-f1", "old", 1, 6, 100, 1)]
         self.rows[0]["metadata"].update(ledger_initial_cash=100000, fee=1, tax=0, order_id="o1")
         self.rows[0]["metrics"].update(order_quantity=6)
-        bindings = F.bindings()
-        owner, source = Mock(), Mock()
+        self.bindings = bindings = F.bindings()
+        owner, self.source = Mock(), Mock()
+        source = self.source
         owner.get_binding.side_effect = lambda bid: next(b for b in bindings if b["binding_id"] == bid)
         owner.list_by_pool.side_effect = lambda _pool: bindings
         source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": self.rows}
+        source.paper_order_snapshot.side_effect = lambda *_: {"complete": True, "events": []}
         self.reader = CanonicalFillHistoryReader(None, source)
         self.store = RuntimeSummaryProjectionStore(None)
         self.store.set_paper_account_history_source(owner, self.reader)
@@ -615,6 +629,50 @@ class PublishedPredecessorWithRecoveryConnected(unittest.TestCase):
         self.n += 1
         return self.send(self.snap(self.base, "new", f"s{self.n}", f"2026-12-02T10:{minute:02d}:00Z",
                                    account_facts))
+
+    def third_binding(self, event_type, minute, account_facts=None):
+        """The account moves on once more: old -> new -> third, all forward replacements."""
+        if len(self.bindings) == 2:
+            new = self.bindings[1]
+            self.bindings[1] = {**new, "status": "retired", "retired_at": "2026-12-03T09:00:00Z"}
+            self.bindings.append({**new, "binding_id": "third", "effective_at": "2026-12-03T09:00:00Z",
+                                  "metadata": {**new["metadata"], "replacement_parent_binding_id": "new"}})
+        self.n += 1
+        at = f"2026-12-03T10:{minute:02d}:00Z"
+        event = (self.hb(self.base, "third", f"t{self.n}", at) if event_type == "heartbeat"
+                 else self.snap(self.base, "third", f"t{self.n}", at, account_facts))
+        return self.send({**event, "rollback_parent": "new"})
+
+    def test_discarded_predecessor_history_is_not_recovered_again_even_after_a_retry(self):
+        from unittest.mock import Mock
+        for first in ("heartbeat", "snapshot"):  # resolved after a wait, or at once
+            with self.subTest(first=first):
+                self.setUp()
+                second = _clone(self.rows[0])
+                second.update(event_id="old-f2", created_at="2026-12-01T10:05:00Z")
+                second["metadata"].update(order_id="o2", ledger_fill_count=2)
+                self.rows.append(second)
+                self.send(second)
+                self.heartbeat(0)
+                self.snapshot(facts(6, lineage=("old", "new")), 1)
+                out = self.heartbeat(2)
+                self.assertEqual(len(out["order_execution_observations"]), 4)
+                if first == "heartbeat":
+                    self.third_binding("heartbeat", 0)
+                out = self.third_binding("snapshot", 1, facts(7, lineage=None))
+                self.assertEqual(out.get("order_execution_observations", []), [])
+                # a transient read failure, then the retry succeeds and offers the old order facts again
+                reads = Mock(side_effect=[TimeoutError(), {"complete": True, "events": self.rows}])
+                self.source.paper_account_snapshot.side_effect = reads
+                self.store._paper_account_attempts.clear()
+                self.third_binding("heartbeat", 2)
+                with patch.object(rs.time, "monotonic", return_value=rs.time.monotonic() + 3600):
+                    out = self.third_binding("heartbeat", 3)
+                self.assertEqual(reads.call_count, 2)
+                self.assertEqual(out["_paper_account_lineage"], ["old", "new", "third"])
+                self.assertNotIn("_paper_order_history_error", out)
+                self.assertEqual(out.get("order_execution_observations", []), [])
+                self.assertNotIn("quarter_equity_observations", out)
 
     def test_a_liveness_heartbeat_does_not_bring_back_the_old_book_even_when_the_recovery_verifies_it(self):
         out = self.heartbeat(0)
@@ -725,12 +783,6 @@ class FillSequenceCoverage(unittest.TestCase):
         self.assertEqual(out["_positions_by_symbol"], {"2330.TW": 502.0})
         self.assertEqual(out["_counted_fill_through"], 502)
 
-    def test_the_sequence_list_stays_bounded_when_a_fill_is_missing(self):
-        feed = Feed()
-        for n in range(2, 600):  # fill 1 never arrives
-            feed.fill(n, 1.0, 10.0, event_id=f"f{n}")
-        self.assertLessEqual(len(feed.summary["_counted_fill_ahead"]), rs._COUNTED_FILL_AHEAD_LIMIT)
-
     def test_a_run_above_a_gap_longer_than_the_id_window_is_still_covered_after_the_gap_closes(self):
         feed = Feed()
         for n in range(2, 1004):
@@ -740,17 +792,37 @@ class FillSequenceCoverage(unittest.TestCase):
         self.assertNotIn("f2", feed.summary["_counted_fill_ids"])
         out = feed.fill(2, 1.0, 10.0, event_id="f2")
         self.assertEqual((out["executed_trade_count"], out["total_trades"]), (1003, 1003))
-        self.assertEqual((out["_counted_fill_through"], out["_counted_fill_ahead"]), (1003, []))
+        self.assertEqual((out["_counted_fill_through"], out["_counted_fill_ahead"]), (1003, "0"))
 
-    def test_more_gaps_than_the_bound_never_count_a_replay_twice(self):
+    def test_many_gaps_never_hide_an_unseen_fill_and_never_count_one_twice(self):
         feed = Feed()
-        numbers = list(range(2, 2 * rs._COUNTED_FILL_AHEAD_LIMIT + 20, 2))  # every number is its own range
-        for n in numbers:
+        evens = list(range(2, 516, 2))  # 257 separate gaps
+        for n in evens:
             feed.fill(n, 1.0, 10.0, event_id=f"f{n}")
-        feed.summary["_counted_fill_ids"] = []
-        out = feed.fill(2, 1.0, 10.0, event_id="f2")
-        self.assertEqual(out["executed_trade_count"], len(numbers))
-        self.assertLessEqual(len(out["_counted_fill_ahead"]), rs._COUNTED_FILL_AHEAD_LIMIT)
+        for n in (3, 5, 1):  # first deliveries inside the gaps
+            out = feed.fill(n, 1.0, 10.0, event_id=f"f{n}")
+        self.assertEqual((out["executed_trade_count"], out["total_trades"]), (260, 260))
+        self.assertEqual(out["_positions_by_symbol"], {"2330.TW": 260.0})
+        feed.summary["_counted_fill_ids"] = []  # replays beyond the event id window
+        for n in (1, 2, 3, 5, 514):
+            out = feed.fill(n, 1.0, 10.0, event_id=f"again-{n}")
+        self.assertEqual(out["executed_trade_count"], 260)
+        for n in range(7, 516, 2):  # every remaining hole is still open
+            out = feed.fill(n, 1.0, 10.0, event_id=f"f{n}")
+        self.assertEqual(out["executed_trade_count"], 515)
+        self.assertEqual((out["_counted_fill_through"], out["_counted_fill_ahead"]), (515, "0"))
+
+    def test_the_state_is_bounded_and_a_number_beyond_the_window_marks_no_gap(self):
+        feed = Feed()
+        with patch.object(rs, "_COUNTED_FILL_WINDOW", 8):
+            for n in (2, 9, 100):  # fill 1 is late; 100 is beyond the window
+                out = feed.fill(n, 1.0, 10.0, event_id=f"f{n}")
+            self.assertLess(int(out["_counted_fill_ahead"], 16), 1 << 8)
+            out = feed.fill(100, 1.0, 10.0, event_id="f100")
+            self.assertEqual(out["executed_trade_count"], 3)
+            for n in (1, 3):
+                out = feed.fill(n, 1.0, 10.0, event_id=f"f{n}")
+        self.assertEqual((out["executed_trade_count"], out["_counted_fill_through"]), (5, 3))
 
 
 class OpenRowLabelsSurviveEviction(unittest.TestCase):
@@ -810,6 +882,18 @@ class OpenRowLabelsSurviveEviction(unittest.TestCase):
         for key in ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key"):
             self.assertLessEqual(len(out[key]), 200)
             self.assertIn("rb4.TW", out[key])
+
+
+class RecoveredLabels(unittest.TestCase):
+    def test_only_the_same_decision_keeps_the_reason_code(self):
+        kept = {"_decision_by_key": {"A": {"decision_id": "d1", "reason_code": "long_cash"},
+                                     "B": {"decision_id": "d2", "reason_code": "long_cash"}},
+                "_currency_by_symbol": {"A": "TWD"}}
+        current = {"_decision_by_key": {"A": {"decision_id": "d1"}, "B": {"decision_id": "d3"}}}
+        rs._keep_proven_labels(current, kept)
+        self.assertEqual(current["_decision_by_key"],
+                         {"A": {"decision_id": "d1", "reason_code": "long_cash"}, "B": {"decision_id": "d3"}})
+        self.assertEqual(current["_currency_by_symbol"], {"A": "TWD"})
 
 
 def _clone(value):
