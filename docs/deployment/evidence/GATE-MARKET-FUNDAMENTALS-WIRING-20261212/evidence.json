@@ -7,7 +7,7 @@
   "hosted_proof": "pending_deploy_and_coordinator_probe",
   "hosted_proof_note": "Delivery is in review only (not merged, deployed, or accepted). Coordinator runs scripts/probe_gate_market_fundamentals.py post-deploy on hosted to capture held (2/60) and served (post-backfill) receipts.",
   "base_dev_sha": "4fa8f82017d513bcd8bad25dbf9927492db32639",
-  "code_commit_sha": "3bf7ce57df88247196bbf79908405aa5cd8f5666",
+  "code_commit_sha": "6a4fd6714a0b51717d772dddc841e322f3f21bf9",
   "prior_prs": [
     {
       "pr": 8889,
@@ -52,6 +52,12 @@
     "ac2_needs_data_demotion_and_price_only_progress": "revalidation_worker._data_deferral_rank demotes needs_data: alongside evaluation_data_unavailable: (rank >= 1 vs 0); replication_controller._has_waiting_card_for_admission ignores pending needs_data: holds so fresh price-only admissions/evaluations are unblocked while claimed, fresh pending, and non-needs_data deferrals still wait, per-tick caps hold, and the fundamentals card recovers automatically at 60/60.",
     "ac7_branch_ci_clean_evidence": "Replaced prior exit-1 Research shard entry with clean exit-0 branch-ci.yml runs on code commit 3bf7ce57df88247196bbf79908405aa5cd8f5666 for services/research (-n 4 --dist=loadfile in CI-compatible venv: 1692 passed, 117 skipped, 0 failed) and services/source_ingestion (4 shards w/ disposable Postgres: 4274 passed, 10 skipped, 0 failed).",
     "regression_tests": "Added test_worker_holds_fundamental_card_for_inline_missing_market_and_no_resolver (4 subcases) and test_needs_data_deferred_card_demotes_allows_price_only_admission_and_recovers in services/research/tests/test_gate_market_fundamentals.py (22 collected tests)."
+  },
+  "review_reopen_fixes_r3": {
+    "reopened_head_sha": "c4d3296bd31e62cd3673fc573c851d87e58fc7d4",
+    "ac2_governed_records_canonical_boundary_and_is_start": "Added _parse_iso_day, _canonical_boundary_symbol, _governed_records_boundary, and optional dataset parameter on gate_market_fundamental_coverage_gaps in services/research/template_demand_search.py to union canonical dataset['records'] symbols with market['symbols'], take min(record_first_day, market_first_day) as _cutoff, and fail closed when records/market are missing or incomplete; forwarded dataset through card_fundamental_coverage_gaps/reason, replication_controller (first/reused readiness + _loaded_resolved post-stop hold tally), revalidation_worker._lift_card_inputs (resolved & inline paths), card_production_wiring.build_gate_dataset_resolver, and scripts/probe_gate_market_fundamentals.py while preserving vectorbt_adapter._screened_artifact_replay set(keyed) != set(symbols).",
+    "ac2_card_spec_admission_owner_default_readiness_none": "Updated CardSpecAdmissionOwner.admit in services/research/alpha_replication/admission.py so when readiness is None, card_fundamental_coverage_reason(entry, None) still executes and returns {'status': 'draft', 'reason': not_ready, 'registry_id': registry_id} for fundamental cards while preserving price-only card behavior.",
+    "regression_tests": "Updated inline_no_market expected reason (coverage=0/60) and added test_governed_records_boundary_overrides_subset_market_on_admission_and_worker, test_governed_records_earlier_is_start_overrides_later_market_window, and test_card_spec_admission_owner_default_readiness_none_fails_closed_for_fundamentals_only in services/research/tests/test_gate_market_fundamentals.py (25 collected tests)."
   },
   "amendment_check": {
     "checked_sources": [
@@ -129,51 +135,50 @@
     }
   ],
   "validation": {
-    "head_sha": "3bf7ce57df88247196bbf79908405aa5cd8f5666",
+    "head_sha": "6a4fd6714a0b51717d772dddc841e322f3f21bf9",
     "commands": [
       {
         "name": "research_branch_ci_full_4_shards",
         "command": "/tmp/gate-research-ci-venv/bin/python -m pytest -q -n 4 --dist=loadfile services/research (disposable branch-ci.yml venv w/ requirements.txt, quantlib, mlflow, vectorbt, statsmodels==0.15.0, ruptures==1.1.10, pytest-xdist==3.6.1; pip check exit 0; removed after run)",
         "exit": 0,
-        "collected": 1809,
-        "ran": 1809,
-        "passed": 1692,
+        "collected": 1812,
+        "ran": 1812,
+        "passed": 1695,
         "skipped": 117,
         "failed": 0,
         "subtests_passed": 10,
-        "seconds": 697.33,
-        "note": "Includes services/research/mlflow/test_security_boundary.py, test_card_gate_evaluation_ready.py, and all 22 tests in test_gate_market_fundamentals.py."
+        "seconds": 760.43,
+        "note": "Includes services/research/mlflow/test_security_boundary.py, test_card_gate_evaluation_ready.py, and all 25 tests in test_gate_market_fundamentals.py."
       },
       {
         "name": "source_ingestion_branch_ci_4_shards",
-        "command": "scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report /tmp/source-ingest-report-GATE-r3.json (disposable postgres:16-alpine via scripts.disposable_container.postgres_container)",
+        "command": "scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report /tmp/source-ingest-report-GATE-r4.json (disposable postgres:16-alpine via scripts.disposable_container.postgres_container)",
         "exit": 0,
         "collected": 4284,
         "ran": 4284,
         "passed": 4274,
         "skipped": 10,
         "failed": 0,
-        "seconds": 1079.5,
+        "seconds": 1216.5,
         "shards": [
-          {"shard": 0, "exit": 0, "passed": 705, "skipped": 2, "failed": 0, "seconds": 601.5},
-          {"shard": 1, "exit": 0, "passed": 1050, "skipped": 1, "failed": 0, "seconds": 1069.5},
-          {"shard": 2, "exit": 0, "passed": 1112, "skipped": 3, "failed": 0, "seconds": 991.7},
-          {"shard": 3, "exit": 0, "passed": 1407, "skipped": 4, "failed": 0, "seconds": 881.9}
+          {"shard": 0, "exit": 0, "passed": 705, "skipped": 2, "failed": 0, "seconds": 651.5},
+          {"shard": 1, "exit": 0, "passed": 1050, "skipped": 1, "failed": 0, "seconds": 1207.4},
+          {"shard": 2, "exit": 0, "passed": 1112, "skipped": 3, "failed": 0, "seconds": 1155.8},
+          {"shard": 3, "exit": 0, "passed": 1407, "skipped": 4, "failed": 0, "seconds": 1015.2}
         ],
         "note": "Verified si-test-pg-* Docker container removed cleanly after exit."
       },
       {
-        "name": "research_focused_5_files",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_card_gate_evaluation_ready.py services/research/alpha_replication/test_revalidation_worker.py services/research/alpha_replication/test_replication_controller.py --tb=short",
+        "name": "research_focused_suites",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q across test_gate_market_fundamentals.py (25 passed, 84.02s), 6 admission/worker/controller/ready/candidate files (191 passed, 417.44s), card_production_wiring + production_integration (41 passed, 249.68s), test_governed_market_dataset.py (40 passed, 39.59s), test_alpha_template_evaluation.py (28 passed, 34.46s)",
         "exit": 0,
-        "passed": 202,
+        "passed": 325,
         "skipped": 0,
-        "failed": 0,
-        "seconds": 360.17
+        "failed": 0
       },
       {
         "name": "registry_gateway_and_feed_suites",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q on services/registry/{tests,test_factor_rule.py,test_candidate_pool.py} (276 passed, 48.94s), services/research-worker-gateway (53 passed, 26.38s), services/source_ingestion/tests/{test_candidate_pool_market_feed.py,test_feature_catalogue.py} (75 passed, 25.49s)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q on services/registry/tests (161 passed, 7.45s), test_factor_rule/test_candidate_pool/test_candidate_pool_market_feed/test_feature_catalogue (190 passed, 68.02s), services/research-worker-gateway (53 passed, 20.94s)",
         "exit": 0,
         "passed": 404,
         "skipped": 0,
@@ -181,19 +186,25 @@
       },
       {
         "name": "ci_inventory_wall_clock_and_packaging",
-        "command": "ci_test_inventory.py check && check_test_wall_clock.py check && pytest test_ci_test_inventory/test_check_test_wall_clock (44 passed, 1.98s) && pytest scripts/dev/test_provision_python_distribution.py (20 passed, 8 subtests, 8.46s)",
+        "command": "provision_python_distribution --check-only && ci_test_inventory.py check && check_test_wall_clock.py check && pytest test_ci_test_inventory/test_check_test_wall_clock/test_provision_python_distribution/test_diff_budget (77 passed, 10 subtests, 13.19s)",
         "exit": 0,
-        "passed": 64,
+        "passed": 77,
+        "subtests_passed": 10,
         "failed": 0
       },
       {
         "name": "storage_manifest_and_market_data_budget",
-        "command": "unittest scripts.test_check_storage_manifest (11 OK, 3.71s) && check_storage_manifest.py (394 entries, 0 failures) && check_market_data_budget.py (46 checks: 35 passed, 3 measured, 8 waived, 0 failed, 109.8s)",
+        "command": "unittest scripts.test_check_storage_manifest (11 OK) && check_storage_manifest.py (394 entries, 0 failures) && pytest scripts/test_check_market_data_budget.py (21 passed, 2 subtests, 95.52s) && check_market_data_budget.py (46 checks: 35 passed, 3 measured, 8 waived, 0 failed, 93.9s)",
+        "exit": 0
+      },
+      {
+        "name": "smoke_acceptance_static_gates",
+        "command": "pytest test_bff_test_architecture.py test_tenant_fallback_audit.py (179 passed, 1 skipped, 167.31s) && unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision (42 OK, 12.856s); advisory test_auto_deploy_dev_pair reader inventory (continue-on-error: true) flagged pre-existing dev_release_artifacts.py + PR #8889 candidate_pool_market_feed.py",
         "exit": 0
       },
       {
         "name": "diff_budget_mirror_trailers_and_syntax",
-        "command": "pytest test_diff_budget.py (13 passed, 2 subtests) && test_task_review_merge_gate/test_check_staged_generated_files (142 passed, 241 subtests) && check_staged_generated_files --diff-name-status && check_commit_trailers --range origin/dev..HEAD && diff_budget.py && git diff --check && py_compile && probe --help",
+        "command": "pytest test_task_review_merge_gate/test_check_staged_generated_files (142 passed, 241 subtests) && check_staged_generated_files --diff-name-status && check_commit_trailers --range origin/dev..HEAD && diff_budget.py && test -z execute-plans && git diff --check && py_compile && probe --help",
         "exit": 0
       }
     ]
