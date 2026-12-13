@@ -34,6 +34,10 @@ LEDGER_TABLE = "trading_room_schema_migrations"
 INLINE_RECEIPT_BODY_BYTES = 3_500  # 4 KiB logical receipt budget minus envelope; larger bodies use one payload artifact
 RECEIPT_SHAPE_ID = "inline.v1"
 RECEIPT_SERIALIZER = "json.v1"
+SEARCH_VECTOR_NGRAM_SENTINEL = "^ng1"
+SEARCH_VECTOR_NGRAM_PREFIX = "~"
+MAX_QUERY_GRAMS_PER_TOKEN = 8
+MAX_QUERY_GRAMS_TOTAL = 32
 _SCHEMA_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TS_FMT = 'YYYY-MM-DD"T"HH24:MI:SS"Z"'
 
@@ -81,6 +85,75 @@ def migration_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def search_vector_grams(search_text: str) -> List[str]:
+    """Build disjoint sentinel + 3-char tail-gram lexemes for GIN substring prefiltering."""
+    out = [SEARCH_VECTOR_NGRAM_SENTINEL]
+    seen = {SEARCH_VECTOR_NGRAM_SENTINEL}
+    for word in str(search_text or "").split():
+        for i in range(len(word)):
+            gram = SEARCH_VECTOR_NGRAM_PREFIX + word[i : i + 3]
+            if "\x00" in gram or gram in seen:
+                continue
+            seen.add(gram)
+            out.append(gram)
+    return out
+
+
+def _escape_tsquery_lexeme(lexeme: str) -> str:
+    escaped = lexeme.replace("\\", "\\\\").replace("'", "''")
+    return f"'{escaped}'"
+
+
+def search_query_tsquery(
+    tokens: Sequence[str],
+    *,
+    max_grams_per_token: int = MAX_QUERY_GRAMS_PER_TOKEN,
+    max_total_grams: int = MAX_QUERY_GRAMS_TOTAL,
+) -> Optional[str]:
+    """Compile whitespace-free substring tokens into a sound GIN tsquery superset."""
+    parts: List[str] = []
+    seen: set[str] = set()
+    for raw_tok in tokens:
+        tok = str(raw_tok or "")
+        if not tok or "\x00" in tok:
+            continue
+        if len(tok) >= 3:
+            grams = list(dict.fromkeys(tok[i : i + 3] for i in range(len(tok) - 2)))[:max_grams_per_token]
+            for gram in grams:
+                expr = _escape_tsquery_lexeme(SEARCH_VECTOR_NGRAM_PREFIX + gram)
+                if expr not in seen:
+                    seen.add(expr)
+                    parts.append(expr)
+                    if len(parts) >= max_total_grams:
+                        return " & ".join(parts)
+        else:
+            expr = f"{_escape_tsquery_lexeme(SEARCH_VECTOR_NGRAM_PREFIX + tok)}:*"
+            if expr not in seen:
+                seen.add(expr)
+                parts.append(expr)
+                if len(parts) >= max_total_grams:
+                    return " & ".join(parts)
+    return " & ".join(parts) if parts else None
+
+
+def backfill_search_vector_ngrams(conn: Any, schema: str) -> int:
+    """Idempotently enrich legacy library_search_index rows missing the ^ng1 n-gram marker."""
+    validate_schema(schema)
+    tbl = qtable(schema, "library_search_index")
+    cur = conn.execute(
+        f"UPDATE {tbl} SET search_vector = "
+        "to_tsvector('simple', coalesce(extra->>'search_text', '')) || array_to_tsvector("
+        f"ARRAY['{SEARCH_VECTOR_NGRAM_SENTINEL}'] || COALESCE(("
+        "SELECT array_agg(DISTINCT '~' || substr(w, i, 3)) "
+        "FROM unnest(regexp_split_to_array(coalesce(extra->>'search_text', ''), '[[:space:]]+')) AS w "
+        "CROSS JOIN LATERAL generate_series(1, char_length(w)) AS i "
+        "WHERE char_length(w) > 0"
+        "), ARRAY[]::text[])) "
+        f"WHERE NOT (search_vector @@ '''{SEARCH_VECTOR_NGRAM_SENTINEL}'''::tsquery)"
+    )
+    return int(cur.rowcount or 0)
+
+
 def run_migrations(conn: Any, schema: str) -> List[str]:
     """Apply pending migrations; return the versions applied by this call. Idempotent and concurrency-safe."""
     validate_schema(schema)
@@ -108,6 +181,7 @@ def run_migrations(conn: Any, schema: str) -> List[str]:
             (path.name, digest),
         )
         applied.append(path.name)
+    backfill_search_vector_ngrams(conn, schema)
     return applied
 
 
@@ -266,8 +340,9 @@ def upsert_row(conn: Any, schema: str, spec: TableSpec, row: Dict[str, Any], *, 
     if spec.table == "library_search_index":
         stext = str(data.get("search_text") or "")
         names.append("search_vector")
-        ph.append("to_tsvector('simple', %s)")
+        ph.append("to_tsvector('simple', %s) || array_to_tsvector(%s::text[])")
         vals.append(stext)
+        vals.append(search_vector_grams(stext))
         extra["search_text"] = stext
     names.append("extra")
     ph.append("%s")
