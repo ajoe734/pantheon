@@ -261,14 +261,14 @@ def _overlaps(api, left, right):
                for repo, path in left for r, p in right)
 
 
-def _validate_hosted_handoff(api, live, state, task):
-    """Prove a blocked peer has finished source work without closing its hosted track."""
+def _validate_hosted_wait(api, state, task):
+    """A blocked peer may retain external obligations without a source assignment."""
     key = task["id"]
     generation = api.task_assignment_generation(task)
-    tracks = task["completion_tracks"]
+    tracks = task.get("completion_tracks")
     _require(task["status"] == "blocked" and task.get("waiting_for")
              and not api.has_terminal_fact(state, key)
-             and set(tracks) == api.task_archive_module.COMPLETION_TRACKS
+             and isinstance(tracks, dict) and set(tracks) == api.task_archive_module.COMPLETION_TRACKS
              and tracks["functional"]["status"] == "done"
              and tracks["hosted"]["status"] == "external_wait",
              f"conflicting writer: {key}")
@@ -279,7 +279,8 @@ def _validate_hosted_handoff(api, live, state, task):
     _require(not any(task.get(k) for k in (
         "terminal_outcome", "delivery", "operator_acceptance", "review_decision_intent",
         "review_decision_intent_recovery", "review_decision_resume", "review_requeue_intent",
-        "finalize_intent", "acceptance_review_request",
+        "finalize_intent", "acceptance_review_request", "pending_review_decision",
+        "candidate_sha", "approved_head", "approval_binding",
     )), "unsettled or contradictory delivery")
     _require(all(h["status"] == "done" for h in state.get("handoffs", []) if h["task_id"] == key),
              "outstanding handoff")
@@ -293,7 +294,12 @@ def _validate_hosted_handoff(api, live, state, task):
                  and not blocker.get("dependency_id"), "contradictory blocker")
 
     api._dependency_contract_validate_worker_recovery(key, task)
-    api.validate_reassignment_runtime_admission(key)
+
+
+def _validate_landed_source(api, live, task):
+    """Check the frozen PR, independent approval and canonical merge as one identity."""
+    key = task["id"]
+    generation = api.task_assignment_generation(task)
     delivery = api.require_current_pr_delivery_binding(task, action="share directory scope")
     review = task["review_binding"]
     api.validate_delivery_binding_for_approval(task, review)
@@ -316,14 +322,29 @@ def _validate_hosted_handoff(api, live, state, task):
 
     # The integrator may consume historical receipts across reassignment.
     # Releasing a source conflict requires proof for this assignment itself.
-    receipt = api.integration_receipt.parse_integration_receipt(task["integration_receipt"])
+    receipt = api.integration_receipt.parse_integration_receipt(task.get("integration_receipt"))
+    records = (delivery, review, task.get("github_review_bridge", {}), *task["completion_tracks"].values())
     _require(receipt and receipt["task_generation"] == generation
              and api.integration_receipt.integration_receipt_consumes_candidate(task, config=live)
+             and receipt["merge_commit_sha"] not in {delivery["head_sha"], delivery["base_sha"]}
              and task.get("merge_sha", receipt["merge_commit_sha"]) == receipt["merge_commit_sha"]
-             and all(record.get(field, generation) == generation
-                     for record in (delivery, review, *tracks.values())
-                     for field in ("generation", "task_generation")),
+             and all(type(record[field]) is int and record[field] == generation
+                     for record in records for field in ("generation", "task_generation") if field in record),
              "missing or stale landed receipt")
+
+
+def _validate_handoff_runtime(api, runtime, key):
+    api.validate_reassignment_runtime_admission(key)
+    # The native dependency fence checks the request's task_id. A separate
+    # request can also borrow this workspace under workspace_task_id.
+    for workspace, lease in runtime.get("worker_worktrees", {}).get("leases", {}).items():
+        if key not in (workspace, lease.get("workspace_task_id"), lease.get("task_id")):
+            continue
+        _require(lease.get("task_id") == lease.get("workspace_task_id") == key,
+                 "ambiguous worktree lease")
+        event = runtime["queue"]["events"].get(lease.get("last_queue_event_id"))
+        _require(event and event["intent"]["task_id"] == key and event.get("task_id", key) == key,
+                 "unbound worktree lease")
 
 
 def _validate_writers(api, live, state, tasks, candidate, runtime):
@@ -368,7 +389,9 @@ def _validate_writers(api, live, state, tasks, candidate, runtime):
                          for repo, path in added for r, parent in scope
                          if repo == r and api._artifact_paths_overlap(path, parent)),
                      f"conflicting writer: {other}")
-            _validate_hosted_handoff(api, live, state, peer)
+            _validate_hosted_wait(api, state, peer)
+            _validate_landed_source(api, live, peer)
+            _validate_handoff_runtime(api, runtime, other)
         affected.add(other)
     api._dependency_contract_runtime_fence(runtime, affected, tasks)
 

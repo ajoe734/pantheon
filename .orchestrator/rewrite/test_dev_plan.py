@@ -323,6 +323,96 @@ def test_directory_handoff_keeps_real_hosted_dependency(sandbox):
     assert saved["artifacts"] == changes["artifacts"]
 
 
+@pytest.mark.parametrize("path,value", [
+    ("status", "todo"), ("status", "in_progress"), ("status", "review_approved"),
+    ("status", "unknown"), ("waiting_for", ""), ("generation", 5),
+    ("completion_tracks.functional.status", "in_progress"),
+    ("completion_tracks.functional.evidence", []), ("completion_tracks.functional.evidence", [" "]),
+    ("completion_tracks.hosted.status", "pending"), ("completion_tracks.hosted.status", "done"),
+    ("completion_tracks.hosted.status", "in_progress"), ("completion_tracks.other", {}),
+    ("delivery_binding", None), ("delivery_binding.base_sha", ""),
+    ("delivery_binding.evidence_manifest.blob_sha", ""), ("review_file", "unbound.json"),
+    ("delivery_binding.task_generation", 3), ("review_binding.generation", 3),
+    ("review_binding", None), ("review_binding.pr", 84), ("review_binding.head_sha", "e" * 40),
+    ("review_binding.head_branch", "task/foreign"), ("review_binding.base", "master"),
+    ("github_review_bridge", None), ("github_review_bridge.actor", "Codex"),
+    ("github_review_bridge.decision", "reopen"), ("operator_acceptance", {"pr": 37}),
+    ("integration_receipt", None), ("integration_receipt.task_generation", 3),
+    ("integration_receipt.task_generation", 5), ("integration_receipt.pr", 84),
+    ("integration_receipt.head_sha", "e" * 40), ("integration_receipt.merge_commit_sha", ""),
+    ("integration_receipt.merge_commit_sha", "a" * 40),
+    ("integration_receipt.result", "unknown"), ("integration_receipt.source", "other"),
+    ("integration_receipt.repository", "another/project"), ("integration_receipt.target_branch", "main"),
+    ("review_decision_intent", {"status": "pending"}), ("review_requeue_intent", {"status": "pending"}),
+    ("worker_recovery", {"status": "pending"}), ("finalize_intent", {"status": "pending"}),
+    ("merge_sha", "e" * 40), ("terminal_outcome", "superseded"),
+])
+def test_directory_handoff_rejects_uncertain_peer(sandbox, path, value):
+    prior = awaiting_hosted()
+    fields = path.split(".")
+    record = prior
+    for field in fields[:-1]:
+        record = record[field]
+    record[fields[-1]] = value
+    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py"]})
+
+
+@pytest.mark.parametrize("runtime", [
+    {"workers": {"w": {"task_id": "prior", "status": "running"}}},
+    {"workers": {"w": {"task_id": "prior", "status": "expired"}}},
+    {"queue": {"events": {"e": {"intent": {"task_id": "prior"}, "status": "queued"}}}},
+    {"worker_worktrees": {"leases": {"w": {"task_id": "prior"}}}},
+    {"worker_worktrees": {"leases": {"prior": {"task_id": "helper", "workspace_task_id": "prior"}}}},
+    {"supervisor": {"runtime_phase_reservations": {"r": {"launch_intent": {"task_id": "prior"}}}}},
+])
+def test_directory_handoff_fences_peer_runtime(sandbox, runtime):
+    refused(sandbox(row("a"), awaiting_hosted(), runtime=runtime), {"artifacts": ["tests/test_new.py"]})
+
+
+def test_directory_handoff_requires_settled_matching_allocation(sandbox):
+    lease = dict(task_id="prior", workspace_task_id="prior", branch="task/prior", path="/tmp/fixture",
+                 source_root=str(api.STATUS_ROOT), status_root=str(api.STATUS_ROOT), repository_id="pantheon",
+                 base_ref="origin/dev", base_sha="c" * 40, last_used_at=api.iso_now(), last_queue_event_id="e")
+    event = dict(intent={"task_id": "another"}, status="completed")
+    runtime = {"worker_worktrees": {"leases": {"prior": lease}}, "queue": {"events": {"e": event}}}
+    changes = {"artifacts": ["tests/test_new.py"]}
+    refused(sandbox(row("a"), awaiting_hosted(), runtime=runtime), changes)
+    event["intent"]["task_id"] = "prior"
+    sandbox(row("a"), awaiting_hosted(), runtime=runtime)
+    with transaction() as (state, events):
+        revise(state, changes)
+        assert len(events) == 1
+
+
+def test_directory_handoff_keeps_other_conflicts(sandbox):
+    prior = awaiting_hosted()
+    changes = {"artifacts": ["tests/test_new.py"]}
+    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py", "tests/test_previous.py"]})
+    refused(sandbox(row("a"), prior, handoffs=[{"task_id": "prior", "status": "pending",
+                                                "from": "Codex", "to": "Antigravity"}]), changes)
+    refused(sandbox(row("a"), prior, blockers=[dict(task_id="prior", status="open", owner="Codex",
+                    waiting_for="Human/Ops", blocker_kind="task_dependency", dependency_id="dep")]), changes)
+    refused(sandbox(row("a"), prior, row("writer", artifacts=["tests/"])), changes)
+
+
+def test_directory_handoff_rejects_wildcard(sandbox):
+    prior = awaiting_hosted()
+    prior["artifacts"].append("tests/*.py")
+    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py"]})
+
+
+@pytest.mark.parametrize("grant", ["tests/", "pantheon/tests/"])
+def test_directory_handoff_respects_catalog_veto(sandbox, grant):
+    prior = awaiting_hosted()
+    prior["artifacts"][0] = grant
+    scope = [dict(repo=r, path=p) for r, p in sorted(api._normalized_task_artifact_scope(prior))]
+    prior["artifact_conflict_guard"] = dict(
+        schema_version=1, program_id="suite", task_id=prior["id"], catalog_sha256="a" * 64,
+        artifact_scope=scope, allowed_overlap_task_ids=[],
+    )
+    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py"]})
+
+
 def test_catalog_veto_even_when_ordered(sandbox):
     guard = dict(schema_version=1, program_id="suite", task_id="other", catalog_sha256="a" * 64,
                  artifact_scope=[dict(repo="pantheon", path="src/lib")], allowed_overlap_task_ids=[])
@@ -516,8 +606,8 @@ def test_no_control_plane_expansion(sandbox, path):
     refused(sandbox(row("a")), {"artifacts": [path]})
 
 
-@pytest.mark.parametrize("resume", [False, True])
-def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path, resume):
+@pytest.mark.parametrize("resume,deny", [(False, None), (True, None), (True, "receipt"), (True, "queue")])
+def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path, resume, deny):
     directory = os.getenv("DEV_PLAN_BOARD_DIR")
     if not directory:
         pytest.skip("set DEV_PLAN_BOARD_DIR to exercise the installed plan adapter")
@@ -533,10 +623,15 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
                              waiting_for=source["waiting_for"], created_at=source["last_update"],
                              message=source["next"]))
     prior = awaiting_hosted()
+    runtime = {}
+    if deny == "receipt":
+        del prior["integration_receipt"]
+    if deny == "queue":
+        runtime = {"queue": {"events": {"e": {"intent": {"task_id": prior["id"]}, "status": "queued"}}}}
     held = dict(task_id=prior["id"], owner=prior["owner"], status="open",
                 waiting_for=prior["waiting_for"], message="collect external evidence")
     journal = sandbox(source, row("parent", artifacts=[], status="done" if resume else "todo"),
-                      prior, blockers=blockers + [held])
+                      prior, blockers=blockers + [held], runtime=runtime)
     cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
                live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
                scope="artifacts", work=str(api.STATUS_ROOT))
@@ -551,6 +646,13 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
         assert store.load_snapshot(journal) == before and not api.LOG_FILE.exists()
         proof = "added tests/test_filter.py to the engineering scope"
         plan["cleared"] = {"1-" + digest(blockers[0])[:12]: proof}
+    if deny:
+        files = (journal, store._head_path(journal), api.STATUS_FILE, api.ORCHESTRATOR_STATE_FILE)
+        initial = [p.read_bytes() for p in files]
+        with pytest.raises((ValueError, SystemExit)):
+            board.commit(cfg, {"source": base}, [plan])
+        assert [p.read_bytes() for p in files] == initial and not api.LOG_FILE.exists()
+        return
     result = board.commit(cfg, {"source": base}, [plan])
     state = store.load_snapshot(journal)["state"]
     saved = state["tasks"][0]
