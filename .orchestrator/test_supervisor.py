@@ -19271,6 +19271,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
 
             env.update({
                 "PANTHEON_STATUS_ROOT": str(central),
+                "PANTHEON_WORKER_TEMP_ROOT": str(temp_path / "runner-tmp"),
                 "PANTHEON_COMMAND_ROOT": str(cmd_root),
                 "PANTHEON_COMMAND_RUNTIME_SHA": cmd_sha,
                 "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
@@ -19656,6 +19657,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
 
             env.update({
                 "PANTHEON_STATUS_ROOT": str(central),
+                "PANTHEON_WORKER_TEMP_ROOT": str(temp_path / "runner-tmp"),
                 "PANTHEON_COMMAND_ROOT": str(cmd_root),
                 "PANTHEON_COMMAND_RUNTIME_SHA": cmd_sha,
                 "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
@@ -20091,6 +20093,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
 
             env.update({
                 "PANTHEON_STATUS_ROOT": str(central),
+                "PANTHEON_WORKER_TEMP_ROOT": str(temp_path / "runner-tmp"),
                 "PANTHEON_COMMAND_ROOT": str(cmd_root),
                 "PANTHEON_COMMAND_RUNTIME_SHA": cmd_sha,
                 "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
@@ -20280,6 +20283,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
                     return fetched.returncode == 0, fetched.stderr.strip() or None
 
                 with (
+                    mock.patch.dict(os.environ, PANTHEON_WORKER_TEMP_ROOT=str(temp_path / "runner-tmp")),
                     mock.patch.object(supervisor, "status_command_runtime_env", return_value=issued_env),
                     mock.patch.object(worker_workspace, "_fetch_worker_base_ref", side_effect=fetch_fixture_base),
                 ):
@@ -20378,6 +20382,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
                 # Exactly-one owner launch check: second call to process_queue must NOT launch another process
                 delivery_outcome2 = {}
                 with (
+                    mock.patch.dict(os.environ, PANTHEON_WORKER_TEMP_ROOT=str(temp_path / "runner-tmp")),
                     mock.patch.object(supervisor, "status_command_runtime_env", return_value=issued_env),
                     mock.patch.object(worker_workspace, "_fetch_worker_base_ref", side_effect=fetch_fixture_base),
                 ):
@@ -21822,6 +21827,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
 
             env.update({
                 "PANTHEON_STATUS_ROOT": str(central),
+                "PANTHEON_WORKER_TEMP_ROOT": str(temp_path / "runner-tmp"),
                 "PANTHEON_COMMAND_ROOT": str(cmd_root),
                 "PANTHEON_COMMAND_RUNTIME_SHA": cmd_sha,
                 "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
