@@ -6039,3 +6039,148 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
         rec_worker = _make_worker("run-rec", status="retry_queued", receipt_id="rcpt-1")
         self.assertFalse(common.record_dispatch_retry_lineage_requeue(rt, q_record, rec_worker))
         self.assertFalse(common.record_dispatch_retry_lineage_start(rt, q_record, rec_worker))
+
+    def test_mark_retry_lineage_requeued_from_started_unit(self) -> None:
+        # 1. Recovery retry lineage: hop 0 evicted, hop 1 evicted, present retry_queued, and fail-closed negatives
+        q_rec: dict[str, Any] = {
+            "event_id": "evt-r",
+            "status": "started",
+            "run_id": "run-r1",
+            "lease_owner": "run-r1",
+            "recovery_receipt_id": "rcpt-r",
+            "intent": {
+                "event_id": "evt-r",
+                "task_id": "TASK-1",
+                "task_generation": 1,
+                "reason": "owned_in_progress_dispatch",
+                "recovery_receipt_id": "rcpt-r",
+            },
+        }
+        w_r1 = {
+            "run_id": "run-r1",
+            "task_id": "TASK-1",
+            "task_generation": 1,
+            "queue_event_id": "evt-r",
+            "recovery_receipt_id": "rcpt-r",
+            "status": "running",
+            "request_snapshot": {
+                "task_id": "TASK-1",
+                "task_generation": 1,
+                "reason": "owned_in_progress_dispatch",
+                "metadata": {"task_id": "TASK-1", "task_generation": 1, "queue_event_id": "evt-r", "recovery_receipt_id": "rcpt-r"},
+            },
+        }
+        rt_r: dict[str, Any] = {"workers": {"run-r1": w_r1}, "queue": {"events": {"evt-r": q_rec}}}
+        self.assertTrue(common.record_recovery_retry_lineage_start(rt_r, q_rec, w_r1))
+
+        # Evicted hop 0: started -> retry_queued
+        rt_r_ev0 = copy.deepcopy(rt_r)
+        rt_r_ev0["workers"].pop("run-r1")
+        q_r_ev0 = rt_r_ev0["queue"]["events"]["evt-r"]
+        self.assertTrue(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev0, q_r_ev0, run_id="run-r1"))
+        self.assertEqual(q_r_ev0[common.RECOVERY_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
+        # Already retry_queued -> rejected
+        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev0, q_r_ev0, run_id="run-r1"))
+
+        # Present retry_queued hop 0 -> ok; tampered failed present -> rejected
+        rt_r_pres = copy.deepcopy(rt_r)
+        rt_r_pres["workers"]["run-r1"]["status"] = "retry_queued"
+        self.assertTrue(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_pres, rt_r_pres["queue"]["events"]["evt-r"], run_id="run-r1"))
+        rt_r_bad = copy.deepcopy(rt_r)
+        rt_r_bad["workers"]["run-r1"]["status"] = "failed"
+        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_bad, rt_r_bad["queue"]["events"]["evt-r"], run_id="run-r1"))
+
+        # Hop 1 evicted with root still present as retry_queued -> ok; run_id mismatch / missing lineage / cross-lineage -> rejected
+        w_r1["status"] = "retry_queued"
+        q_rec["retry_parent_run_id"] = "run-r1"
+        self.assertTrue(common.record_recovery_retry_lineage_requeue(rt_r, q_rec, w_r1))
+        w_r2 = {
+            **w_r1,
+            "run_id": "run-r2",
+            "status": "running",
+            "parent_run_id": "run-r1",
+        }
+        rt_r["workers"]["run-r2"] = w_r2
+        q_rec["run_id"] = "run-r2"
+        q_rec["lease_owner"] = "run-r2"
+        self.assertTrue(common.record_recovery_retry_lineage_start(rt_r, q_rec, w_r2))
+        rt_r_ev1 = copy.deepcopy(rt_r)
+        rt_r_ev1["workers"].pop("run-r2")
+        q_r_ev1 = rt_r_ev1["queue"]["events"]["evt-r"]
+        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev1, q_r_ev1, run_id="run-other"))
+        self.assertTrue(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev1, q_r_ev1, run_id="run-r2"))
+        self.assertEqual(q_r_ev1[common.RECOVERY_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
+        self.assertEqual(q_r_ev1[common.RECOVERY_RETRY_LINEAGE_KEY]["retry_hop_count"], 1)
+
+        # Missing lineage / conflicting dispatch_retry_lineage rejected
+        q_no_lin = copy.deepcopy(q_rec)
+        q_no_lin.pop(common.RECOVERY_RETRY_LINEAGE_KEY)
+        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev1, q_no_lin, run_id="run-r2"))
+        q_cross = copy.deepcopy(q_rec)
+        q_cross[common.DISPATCH_RETRY_LINEAGE_KEY] = {"schema_version": 1}
+        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev1, q_cross, run_id="run-r2"))
+
+        # 2. Dispatch retry lineage: hop 0 evicted, hop 1 evicted, present retry_queued, and fail-closed negatives
+        q_disp: dict[str, Any] = {
+            "event_id": "evt-d",
+            "status": "started",
+            "run_id": "run-d1",
+            "lease_owner": "run-d1",
+            "intent": {
+                "event_id": "evt-d",
+                "task_id": "TASK-1",
+                "task_generation": 3,
+                "reason": "review_ready_dispatch",
+            },
+        }
+        w_d1 = {
+            "run_id": "run-d1",
+            "task_id": "TASK-1",
+            "task_generation": 3,
+            "queue_event_id": "evt-d",
+            "status": "running",
+            "request_snapshot": {
+                "task_id": "TASK-1",
+                "task_generation": 3,
+                "reason": "review_ready_dispatch",
+                "metadata": {"task_id": "TASK-1", "task_generation": 3, "queue_event_id": "evt-d"},
+            },
+        }
+        rt_d: dict[str, Any] = {"workers": {"run-d1": w_d1}, "queue": {"events": {"evt-d": q_disp}}}
+        self.assertTrue(common.record_dispatch_retry_lineage_start(rt_d, q_disp, w_d1))
+
+        rt_d_ev0 = copy.deepcopy(rt_d)
+        rt_d_ev0["workers"].pop("run-d1")
+        q_d_ev0 = rt_d_ev0["queue"]["events"]["evt-d"]
+        self.assertTrue(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev0, q_d_ev0, run_id="run-d1"))
+        self.assertEqual(q_d_ev0[common.DISPATCH_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
+        self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev0, q_d_ev0, run_id="run-d1"))
+
+        rt_d_bad = copy.deepcopy(rt_d)
+        rt_d_bad["workers"]["run-d1"]["status"] = "failed"
+        self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_bad, rt_d_bad["queue"]["events"]["evt-d"], run_id="run-d1"))
+
+        w_d1["status"] = "retry_queued"
+        q_disp["retry_parent_run_id"] = "run-d1"
+        self.assertTrue(common.record_dispatch_retry_lineage_requeue(rt_d, q_disp, w_d1))
+        w_d2 = {
+            **w_d1,
+            "run_id": "run-d2",
+            "status": "running",
+            "parent_run_id": "run-d1",
+        }
+        rt_d["workers"]["run-d2"] = w_d2
+        q_disp["run_id"] = "run-d2"
+        q_disp["lease_owner"] = "run-d2"
+        self.assertTrue(common.record_dispatch_retry_lineage_start(rt_d, q_disp, w_d2))
+        rt_d_ev1 = copy.deepcopy(rt_d)
+        rt_d_ev1["workers"].pop("run-d2")
+        q_d_ev1 = rt_d_ev1["queue"]["events"]["evt-d"]
+        self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev1, q_d_ev1, run_id="run-wrong"))
+        self.assertTrue(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev1, q_d_ev1, run_id="run-d2"))
+        self.assertEqual(q_d_ev1[common.DISPATCH_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
+        self.assertEqual(q_d_ev1[common.DISPATCH_RETRY_LINEAGE_KEY]["retry_hop_count"], 1)
+
+        q_d_cross = copy.deepcopy(q_disp)
+        q_d_cross[common.RECOVERY_RETRY_LINEAGE_KEY] = {"schema_version": 1}
+        self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev1, q_d_cross, run_id="run-d2"))

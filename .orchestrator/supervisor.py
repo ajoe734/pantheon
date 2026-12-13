@@ -55,6 +55,11 @@ from common import (
     RECOVERY_RETRY_LINEAGE_KEY,
     _activity_source_payload,
     _recent_activity_sources_unlocked,
+    _trace_unrecorded_dispatch_chain_to_root,
+    _trace_unrecorded_recovery_chain_to_root,
+    _validated_recovery_worker_reason,
+    _worker_matches_non_recovery_retry_ancestor,
+    _worker_matches_retry_ancestor,
     activity_audit_lock_file,
     agent_config_for,
     bound_commit_subject,
@@ -67,6 +72,8 @@ from common import (
     load_config,
     load_json,
     load_status,
+    mark_dispatch_retry_lineage_requeued_from_started,
+    mark_recovery_retry_lineage_requeued_from_started,
     new_runtime_id,
     first_symlink_component,
     normalize_agent_id,
@@ -1738,12 +1745,17 @@ def queued_account_counts(
         counts[group_id] = counts.get(group_id, 0) + 1
     return counts
 
-def queue_event_sort_key(event: Mapping[str, Any]) -> tuple[str, str]:
+def queue_event_sort_key(event: Mapping[str, Any]) -> tuple[str, int, str]:
     if not isinstance(event, Mapping):
-        return ("", "")
+        return ("", 1, "")
     created_at = str(event.get("created_at") or event.get("queued_at") or "").strip()
+    meta = event.get("metadata")
+    has_receipt = bool(
+        str(event.get("recovery_receipt_id") or "").strip()
+        or (isinstance(meta, Mapping) and str(meta.get("recovery_receipt_id") or "").strip())
+    )
     event_id = str(event.get("event_id") or "").strip()
-    return (created_at, event_id)
+    return (created_at, 0 if has_receipt else 1, event_id)
 
 
 def active_execution_resource_counts(
@@ -10227,13 +10239,30 @@ def _run_reserved_runtime_phase(
                             if fresh_terminal is None and not worker_fence_proves_queue_completion(
                                 r_worker
                             ):
+                                failed_requeued_match = (
+                                    r_status == "failed"
+                                    and isinstance(s_worker, Mapping)
+                                    and str(s_worker.get("run_id") or "").strip()
+                                    == str(r_worker.get("run_id") or "").strip()
+                                    and str(s_worker.get("task_id") or "").strip()
+                                    == str(r_worker.get("task_id") or "").strip()
+                                    and s_worker.get("task_generation")
+                                    == r_worker.get("task_generation")
+                                    and str(s_worker.get("queue_event_id") or "").strip()
+                                    == str(r_worker.get("queue_event_id") or "").strip()
+                                    and s_worker.get("pid") == r_worker.get("pid")
+                                    and s_worker.get("pid_start_ticks")
+                                    == r_worker.get("pid_start_ticks")
+                                    and str(s_worker.get("process_generation") or "").strip()
+                                    == str(r_worker.get("process_generation") or "").strip()
+                                )
                                 stale_todo_retry_retired = (
                                     not transitioned_to_completed
                                     and queue_transitioned_to_completed
                                     and s_status == "retry_queued"
                                     and _stale_started_todo_retry_proves_queue_completion(
                                         config,
-                                        r_worker,
+                                        s_worker if failed_requeued_match else r_worker,
                                         scr_queue.get(q_ev_id),
                                         fresh_task,
                                     )
@@ -18506,6 +18535,424 @@ def _dispatch_retry_parent_from_stale_workers(
     return None
 
 
+def _validated_failed_retry_event_context(
+    event: Mapping[str, Any],
+    record: Mapping[str, Any],
+    related_worker_items: list[tuple[str, dict[str, Any]]],
+) -> tuple[str, str, int, str, str, str] | None:
+    """Validate common failed-worker requeue bindings and return (event_id, task_id, gen, expected_run_id, existing_parent, event_receipt_id)."""
+    if str(record.get("lost_lease_receipt_id") or "").strip():
+        return None
+    event_id = str(event.get("event_id") or "").strip()
+    raw_event_meta = event.get("metadata")
+    if raw_event_meta is not None and not isinstance(raw_event_meta, Mapping):
+        return None
+    event_meta = raw_event_meta if isinstance(raw_event_meta, Mapping) else {}
+    top_receipt = str(event.get("recovery_receipt_id") or "").strip()
+    meta_receipt = str(event_meta.get("recovery_receipt_id") or "").strip()
+    if top_receipt and meta_receipt and top_receipt != meta_receipt:
+        return None
+    event_receipt_id = top_receipt or meta_receipt
+    event_task_id = str(event.get("task_id") or "").strip()
+    event_task_gen = _strict_positive_int(event.get("task_generation"))
+    if not event_id or not event_task_id or event_task_gen is None:
+        return None
+    for raw_qid in (
+        event.get("queue_event_id"),
+        event_meta.get("event_id"),
+        event_meta.get("queue_event_id"),
+    ):
+        qid = str(raw_qid or "").strip()
+        if qid and qid != event_id:
+            return None
+    meta_task_id = str(event_meta.get("task_id") or "").strip()
+    if meta_task_id and meta_task_id != event_task_id:
+        return None
+    if (
+        event_meta.get("task_generation") is not None
+        and _strict_positive_int(event_meta.get("task_generation")) != event_task_gen
+    ):
+        return None
+    record_run_id = str(record.get("run_id") or "").strip()
+    record_lease_owner = str(record.get("lease_owner") or "").strip()
+    if record_run_id and record_lease_owner and record_run_id != record_lease_owner:
+        return None
+    expected_run_id = record_run_id or record_lease_owner
+    if not expected_run_id:
+        return None
+    if any(
+        str(w.get("status") or "").strip().lower() in {"recovery_pending", "superseded"}
+        for _, w in related_worker_items
+    ):
+        return None
+    retry_parent = str(record.get("retry_parent_run_id") or "").strip()
+    approval_parent = str(record.get("approval_parent_run_id") or "").strip()
+    if retry_parent and approval_parent and retry_parent != approval_parent:
+        return None
+    return (
+        event_id,
+        event_task_id,
+        event_task_gen,
+        expected_run_id,
+        retry_parent or approval_parent,
+        event_receipt_id,
+    )
+
+
+def _recovery_retry_parent_from_failed_workers(
+    event: Mapping[str, Any],
+    record: Mapping[str, Any],
+    related_worker_items: list[tuple[str, dict[str, Any]]],
+    state: Mapping[str, Any],
+) -> tuple[str, dict[str, Any] | None] | None:
+    """Return the proven failed recovery worker (or evicted run_id) to preserve across requeue."""
+    if record.get(DISPATCH_RETRY_LINEAGE_KEY) is not None:
+        return None
+    ctx = _validated_failed_retry_event_context(event, record, related_worker_items)
+    if ctx is None:
+        return None
+    (
+        event_id,
+        event_task_id,
+        event_task_gen,
+        expected_run_id,
+        existing_queue_parent,
+        event_receipt_id,
+    ) = ctx
+    if not event_receipt_id:
+        return None
+    record_receipt_id = str(record.get("recovery_receipt_id") or "").strip()
+    if record_receipt_id and record_receipt_id != event_receipt_id:
+        return None
+    if isinstance(record.get("intent"), Mapping):
+        intent_ok, intent_receipt = validated_queue_intent_binding(
+            record,
+            event_id=event_id,
+            task_id=event_task_id,
+            task_generation=event_task_gen,
+        )
+        if not intent_ok or intent_receipt != event_receipt_id:
+            return None
+
+    parsed_lineage: dict[str, Any] | None = None
+    raw_lineage = record.get(RECOVERY_RETRY_LINEAGE_KEY)
+    if raw_lineage is not None:
+        if not isinstance(raw_lineage, Mapping):
+            return None
+        lineage_root = str(raw_lineage.get("root_run_id") or "").strip()
+        lineage_ok, parsed_lineage = validated_recovery_retry_lineage(
+            record,
+            receipt_id=event_receipt_id,
+            task_id=event_task_id,
+            task_generation=event_task_gen,
+            queue_event_id=event_id,
+            replacement_run_id=lineage_root,
+        )
+        if not lineage_ok or parsed_lineage is None:
+            return None
+        if (
+            parsed_lineage["latest_status"] != "started"
+            or parsed_lineage["latest_run_id"] != expected_run_id
+            or existing_queue_parent != parsed_lineage["latest_parent_run_id"]
+        ):
+            return None
+
+    workers_map = state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
+    matches = [
+        (str(run_id or "").strip(), worker)
+        for run_id, worker in related_worker_items
+        if str(run_id or "").strip() == expected_run_id
+        and str(worker.get("run_id") or "").strip() == expected_run_id
+    ]
+    if len(matches) > 1:
+        return None
+
+    def _lineage_present_ancestors_ok(pl: Mapping[str, Any]) -> bool:
+        root_id = pl["root_run_id"]
+        if root_id != expected_run_id:
+            root_w = workers_map.get(root_id)
+            if root_w is not None and not _worker_matches_retry_ancestor(
+                root_w,
+                run_id=root_id,
+                receipt_id=event_receipt_id,
+                task_id=event_task_id,
+                task_generation=event_task_gen,
+                queue_event_id=event_id,
+                require_empty_parent=True,
+            ):
+                return False
+        latest_parent = pl["latest_parent_run_id"]
+        if latest_parent:
+            lp_w = workers_map.get(latest_parent)
+            if lp_w is not None and not _worker_matches_retry_ancestor(
+                lp_w,
+                run_id=latest_parent,
+                receipt_id=event_receipt_id,
+                task_id=event_task_id,
+                task_generation=event_task_gen,
+                queue_event_id=event_id,
+                require_empty_parent=(latest_parent == root_id),
+            ):
+                return False
+        return True
+
+    if len(matches) == 1:
+        _, worker = matches[0]
+        if str(worker.get("status") or "").strip().lower() != "failed":
+            return None
+        if (
+            str(worker.get("task_id") or "").strip() != event_task_id
+            or _strict_positive_int(worker.get("task_generation")) != event_task_gen
+            or str(worker.get("queue_event_id") or "").strip() != event_id
+            or str(worker.get("recovery_receipt_id") or "").strip() != event_receipt_id
+        ):
+            return None
+        nested_ok, nested_rcpt = validated_worker_nested_bindings(
+            worker,
+            event_id=event_id,
+            task_id=event_task_id,
+            task_generation=event_task_gen,
+        )
+        if not nested_ok or (nested_rcpt and nested_rcpt != event_receipt_id):
+            return None
+        worker_reason = _validated_recovery_worker_reason(record, worker)
+        if not worker_reason:
+            return None
+        worker_parent = str(worker.get("parent_run_id") or "").strip()
+        if parsed_lineage is not None:
+            if (
+                worker_parent != parsed_lineage["latest_parent_run_id"]
+                or worker_reason != parsed_lineage["root_reason"]
+                or not _lineage_present_ancestors_ok(parsed_lineage)
+            ):
+                return None
+        else:
+            if worker_parent != existing_queue_parent:
+                return None
+            if worker_parent and _trace_unrecorded_recovery_chain_to_root(
+                workers_map,
+                start_run_id=worker_parent,
+                receipt_id=event_receipt_id,
+                task_id=event_task_id,
+                task_generation=event_task_gen,
+                queue_event_id=event_id,
+                expected_reason=worker_reason,
+            ) is None:
+                return None
+        return (expected_run_id, worker)
+
+    if workers_map.get(expected_run_id) is not None or parsed_lineage is None:
+        return None
+    if not _lineage_present_ancestors_ok(parsed_lineage):
+        return None
+    return (expected_run_id, None)
+
+
+def _dispatch_retry_parent_from_failed_workers(
+    event: Mapping[str, Any],
+    record: Mapping[str, Any],
+    related_worker_items: list[tuple[str, dict[str, Any]]],
+    state: Mapping[str, Any],
+) -> tuple[str, dict[str, Any] | None] | None:
+    """Return the proven failed non-recovery worker (or evicted run_id) to preserve across requeue."""
+    if (
+        record.get(RECOVERY_RETRY_LINEAGE_KEY) is not None
+        or str(record.get("recovery_receipt_id") or "").strip()
+    ):
+        return None
+    ctx = _validated_failed_retry_event_context(event, record, related_worker_items)
+    if ctx is None:
+        return None
+    (
+        event_id,
+        event_task_id,
+        event_task_gen,
+        expected_run_id,
+        existing_queue_parent,
+        event_receipt_id,
+    ) = ctx
+    if event_receipt_id:
+        return None
+    if isinstance(record.get("intent"), Mapping):
+        intent_ok, intent_receipt = validated_queue_intent_binding(
+            record,
+            event_id=event_id,
+            task_id=event_task_id,
+            task_generation=event_task_gen,
+        )
+        if not intent_ok or intent_receipt != "":
+            return None
+
+    parsed_lineage: dict[str, Any] | None = None
+    if record.get(DISPATCH_RETRY_LINEAGE_KEY) is not None:
+        lineage_ok, parsed_lineage = validated_dispatch_retry_lineage(
+            record,
+            task_id=event_task_id,
+            task_generation=event_task_gen,
+            queue_event_id=event_id,
+        )
+        if not lineage_ok or parsed_lineage is None:
+            return None
+        if (
+            parsed_lineage["latest_status"] != "started"
+            or parsed_lineage["latest_run_id"] != expected_run_id
+            or existing_queue_parent != parsed_lineage["latest_parent_run_id"]
+        ):
+            return None
+
+    workers_map = state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
+    matches = [
+        (str(run_id or "").strip(), worker)
+        for run_id, worker in related_worker_items
+        if str(run_id or "").strip() == expected_run_id
+        and str(worker.get("run_id") or "").strip() == expected_run_id
+    ]
+    if len(matches) > 1:
+        return None
+
+    def _lineage_present_ancestors_ok(pl: Mapping[str, Any]) -> bool:
+        root_id = pl["root_run_id"]
+        if root_id != expected_run_id:
+            root_w = workers_map.get(root_id)
+            if root_w is not None and not _worker_matches_non_recovery_retry_ancestor(
+                root_w,
+                run_id=root_id,
+                task_id=event_task_id,
+                task_generation=event_task_gen,
+                queue_event_id=event_id,
+                expected_reason=pl["root_reason"],
+                require_empty_parent=True,
+            ):
+                return False
+        latest_parent = pl["latest_parent_run_id"]
+        if latest_parent:
+            lp_w = workers_map.get(latest_parent)
+            if lp_w is not None and not _worker_matches_non_recovery_retry_ancestor(
+                lp_w,
+                run_id=latest_parent,
+                task_id=event_task_id,
+                task_generation=event_task_gen,
+                queue_event_id=event_id,
+                expected_reason=pl["root_reason"],
+                require_empty_parent=(latest_parent == root_id),
+            ):
+                return False
+        return True
+
+    if len(matches) == 1:
+        _, worker = matches[0]
+        if str(worker.get("status") or "").strip().lower() != "failed":
+            return None
+        if (
+            str(worker.get("task_id") or "").strip() != event_task_id
+            or _strict_positive_int(worker.get("task_generation")) != event_task_gen
+            or str(worker.get("queue_event_id") or "").strip() != event_id
+            or str(worker.get("recovery_receipt_id") or "").strip() != ""
+        ):
+            return None
+        nested_ok, nested_rcpt = validated_worker_nested_bindings(
+            worker,
+            event_id=event_id,
+            task_id=event_task_id,
+            task_generation=event_task_gen,
+        )
+        if not nested_ok or nested_rcpt != "":
+            return None
+        worker_reason = _validated_recovery_worker_reason(record, worker)
+        if not worker_reason:
+            return None
+        worker_parent = str(worker.get("parent_run_id") or "").strip()
+        if parsed_lineage is not None:
+            if (
+                worker_parent != parsed_lineage["latest_parent_run_id"]
+                or worker_reason != parsed_lineage["root_reason"]
+                or not _lineage_present_ancestors_ok(parsed_lineage)
+            ):
+                return None
+        else:
+            if worker_parent != existing_queue_parent:
+                return None
+            if worker_parent and _trace_unrecorded_dispatch_chain_to_root(
+                workers_map,
+                start_run_id=worker_parent,
+                task_id=event_task_id,
+                task_generation=event_task_gen,
+                queue_event_id=event_id,
+                expected_reason=worker_reason,
+            ) is None:
+                return None
+        return (expected_run_id, worker)
+
+    if workers_map.get(expected_run_id) is not None or parsed_lineage is None:
+        return None
+    if not _lineage_present_ancestors_ok(parsed_lineage):
+        return None
+    return (expected_run_id, None)
+
+
+def _apply_failed_retry_requeue(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    event_id: str,
+    record: dict[str, Any],
+    parent_pair: tuple[str, dict[str, Any] | None],
+    *,
+    is_recovery: bool,
+) -> bool:
+    """Promote a proven failed worker into retry_queued and bind queue retry lineage."""
+    parent_run_id, worker = parent_pair
+    if worker is not None:
+        prev_status = worker.get("status")
+        worker["status"] = "retry_queued"
+        ok = (
+            record_recovery_retry_lineage_requeue(state, record, worker)
+            if is_recovery
+            else record_dispatch_retry_lineage_requeue(state, record, worker)
+        )
+        if not ok:
+            worker["status"] = prev_status
+            return False
+        worker["last_event_at"] = utc_now()
+        write_activity_log(
+            config,
+            {
+                "type": "worker_retry_queued",
+                "provider": worker.get("provider"),
+                "task_id": worker.get("task_id"),
+                "worker_run_id": worker.get("run_id"),
+                "queue_event_id": event_id,
+                "message": (
+                    "Returned failed recovery worker to the durable queue while preserving retry lineage."
+                    if is_recovery
+                    else "Returned failed dispatch worker to the durable queue while preserving retry lineage."
+                ),
+            },
+        )
+    else:
+        ok = (
+            mark_recovery_retry_lineage_requeued_from_started(
+                state, record, run_id=parent_run_id
+            )
+            if is_recovery
+            else mark_dispatch_retry_lineage_requeued_from_started(
+                state, record, run_id=parent_run_id
+            )
+        )
+        if not ok:
+            return False
+    record.pop("run_id", None)
+    record.pop("lease_owner", None)
+    record.pop("lease_acquired_at", None)
+    record.pop("lease_expires_at", None)
+    record.pop("approval_parent_run_id", None)
+    record["retry_parent_run_id"] = parent_run_id
+    if is_recovery and worker is not None and not str(record.get("recovery_receipt_id") or "").strip():
+        record["recovery_receipt_id"] = str(
+            worker.get("recovery_receipt_id") or ""
+        ).strip()
+    return True
+
+
 def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bool:
     """Reconcile leases against intents held in the same runtime snapshot.
 
@@ -18647,6 +19094,8 @@ def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bo
             continue
 
         skip_message = stale_dispatch_skip_message(config, event, task_map)
+        current_task = task_map.get(str(event.get("task_id") or ""))
+        current_status = str(current_task.get("status") or "").lower() if current_task else ""
 
         if (
             skip_message
@@ -18654,6 +19103,26 @@ def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bo
             and record_status not in {"completed", "done"}
         ):
             completed = queue_status(state, event_id)
+            if (
+                record_status == "failed"
+                and str(event.get("reason") or "").strip() == REASON_OWNED_READY
+                and current_status == "in_progress"
+                and isinstance(current_task, Mapping)
+                and _strict_positive_int(event.get("task_generation"))
+                == task_generation(dict(current_task))
+            ):
+                failed_recovery_parent = _recovery_retry_parent_from_failed_workers(
+                    event, completed, related_worker_items, state
+                )
+                if failed_recovery_parent is not None:
+                    _apply_failed_retry_requeue(
+                        config,
+                        state,
+                        event_id,
+                        completed,
+                        failed_recovery_parent,
+                        is_recovery=True,
+                    )
             completed["status"] = "completed"
             completed["processed_at"] = completed.get("processed_at") or utc_now()
             completed["skip_reason"] = "stale_dispatch_event"
@@ -18667,10 +19136,42 @@ def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bo
             changed = True
             continue
 
-        current_task = task_map.get(str(event.get("task_id") or ""))
-        current_status = str(current_task.get("status") or "").lower() if current_task else ""
-
-        if record_status == "failed" and not has_active_worker and current_status in redispatch_statuses:
+        if (
+            record_status == "failed"
+            and not has_active_worker
+            and current_status in redispatch_statuses
+            and not str(record.get("lost_lease_receipt_id") or "").strip()
+        ):
+            failed_recovery_parent = _recovery_retry_parent_from_failed_workers(
+                event, record, related_worker_items, state
+            )
+            failed_dispatch_parent: tuple[str, dict[str, Any] | None] | None = None
+            if failed_recovery_parent is None and (
+                DISPATCH_RETRY_LINEAGE_KEY in record
+                or str(record.get("retry_parent_run_id") or "").strip()
+                or str(record.get("approval_parent_run_id") or "").strip()
+            ):
+                failed_dispatch_parent = _dispatch_retry_parent_from_failed_workers(
+                    event, record, related_worker_items, state
+                )
+            if failed_recovery_parent is not None:
+                _apply_failed_retry_requeue(
+                    config,
+                    state,
+                    event_id,
+                    record,
+                    failed_recovery_parent,
+                    is_recovery=True,
+                )
+            elif failed_dispatch_parent is not None:
+                _apply_failed_retry_requeue(
+                    config,
+                    state,
+                    event_id,
+                    record,
+                    failed_dispatch_parent,
+                    is_recovery=False,
+                )
             record["status"] = "queued"
             record.pop("processed_at", None)
             record.pop("error", None)

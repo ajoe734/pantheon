@@ -6261,6 +6261,103 @@ def record_recovery_retry_lineage_requeue(
     return True
 
 
+def mark_recovery_retry_lineage_requeued_from_started(
+    runtime_state: Mapping[str, Any] | None,
+    queue_record: dict[str, Any],
+    *,
+    run_id: str,
+) -> bool:
+    """Advance recovery_retry_lineage from started to retry_queued when an evicted/present worker requeues."""
+    norm_run_id = str(run_id or "").strip()
+    if (
+        not isinstance(queue_record, dict)
+        or not norm_run_id
+        or queue_record.get(DISPATCH_RETRY_LINEAGE_KEY) is not None
+    ):
+        return False
+    raw = queue_record.get(RECOVERY_RETRY_LINEAGE_KEY)
+    if not isinstance(raw, Mapping):
+        return False
+    receipt_id = str(raw.get("receipt_id") or "").strip()
+    task_id = str(raw.get("task_id") or "").strip()
+    task_gen = _exact_positive_int(raw.get("task_generation"))
+    queue_event_id = str(raw.get("queue_event_id") or "").strip()
+    root_run_id = str(raw.get("root_run_id") or "").strip()
+    if not receipt_id or not task_id or task_gen is None or not queue_event_id or not root_run_id:
+        return False
+    ok, parsed = validated_recovery_retry_lineage(
+        queue_record,
+        receipt_id=receipt_id,
+        task_id=task_id,
+        task_generation=task_gen,
+        queue_event_id=queue_event_id,
+        replacement_run_id=root_run_id,
+    )
+    if not ok or parsed is None:
+        return False
+    if parsed["latest_status"] != "started" or parsed["latest_run_id"] != norm_run_id:
+        return False
+    latest_parent = parsed["latest_parent_run_id"]
+    workers = (
+        runtime_state.get("workers")
+        if isinstance(runtime_state, Mapping) and isinstance(runtime_state.get("workers"), Mapping)
+        else {}
+    )
+    cur_worker = workers.get(norm_run_id)
+    if cur_worker is not None:
+        if not _worker_matches_retry_ancestor(
+            cur_worker,
+            run_id=norm_run_id,
+            receipt_id=receipt_id,
+            task_id=task_id,
+            task_generation=task_gen,
+            queue_event_id=queue_event_id,
+            require_empty_parent=(norm_run_id == root_run_id),
+        ):
+            return False
+        if str(cur_worker.get("parent_run_id") or "").strip() != latest_parent:
+            return False
+    else:
+        if root_run_id != norm_run_id:
+            root_worker = workers.get(root_run_id)
+            if root_worker is not None and not _worker_matches_retry_ancestor(
+                root_worker,
+                run_id=root_run_id,
+                receipt_id=receipt_id,
+                task_id=task_id,
+                task_generation=task_gen,
+                queue_event_id=queue_event_id,
+                require_empty_parent=True,
+            ):
+                return False
+        if latest_parent:
+            lp_worker = workers.get(latest_parent)
+            if lp_worker is not None and not _worker_matches_retry_ancestor(
+                lp_worker,
+                run_id=latest_parent,
+                receipt_id=receipt_id,
+                task_id=task_id,
+                task_generation=task_gen,
+                queue_event_id=queue_event_id,
+                require_empty_parent=(latest_parent == root_run_id),
+            ):
+                return False
+    queue_record[RECOVERY_RETRY_LINEAGE_KEY] = {
+        "schema_version": 1,
+        "receipt_id": receipt_id,
+        "task_id": task_id,
+        "task_generation": task_gen,
+        "queue_event_id": queue_event_id,
+        "root_run_id": root_run_id,
+        "root_reason": parsed["root_reason"],
+        "latest_run_id": norm_run_id,
+        "latest_parent_run_id": latest_parent or None,
+        "latest_status": "retry_queued",
+        "retry_hop_count": parsed["retry_hop_count"],
+    }
+    return True
+
+
 def _worker_parent_chain_reaches_replacement(
     workers: Mapping[str, Any],
     *,
@@ -7069,6 +7166,101 @@ def record_dispatch_retry_lineage_requeue(
         "latest_parent_run_id": parent_run_id or None,
         "latest_status": "retry_queued",
         "retry_hop_count": max(0, chain_len - 1),
+    }
+    return True
+
+
+def mark_dispatch_retry_lineage_requeued_from_started(
+    runtime_state: Mapping[str, Any] | None,
+    queue_record: dict[str, Any],
+    *,
+    run_id: str,
+) -> bool:
+    """Advance dispatch_retry_lineage from started to retry_queued when an evicted/present worker requeues."""
+    norm_run_id = str(run_id or "").strip()
+    if (
+        not isinstance(queue_record, dict)
+        or not norm_run_id
+        or str(queue_record.get("recovery_receipt_id") or "").strip()
+        or queue_record.get(RECOVERY_RETRY_LINEAGE_KEY) is not None
+    ):
+        return False
+    raw = queue_record.get(DISPATCH_RETRY_LINEAGE_KEY)
+    if not isinstance(raw, Mapping):
+        return False
+    task_id = str(raw.get("task_id") or "").strip()
+    task_gen = _exact_positive_int(raw.get("task_generation"))
+    queue_event_id = str(raw.get("queue_event_id") or "").strip()
+    if not task_id or task_gen is None or not queue_event_id:
+        return False
+    ok, parsed = validated_dispatch_retry_lineage(
+        queue_record,
+        task_id=task_id,
+        task_generation=task_gen,
+        queue_event_id=queue_event_id,
+    )
+    if not ok or parsed is None:
+        return False
+    if parsed["latest_status"] != "started" or parsed["latest_run_id"] != norm_run_id:
+        return False
+    root_run_id = parsed["root_run_id"]
+    root_reason = parsed["root_reason"]
+    latest_parent = parsed["latest_parent_run_id"]
+    workers = (
+        runtime_state.get("workers")
+        if isinstance(runtime_state, Mapping) and isinstance(runtime_state.get("workers"), Mapping)
+        else {}
+    )
+    cur_worker = workers.get(norm_run_id)
+    if cur_worker is not None:
+        if not _worker_matches_non_recovery_retry_ancestor(
+            cur_worker,
+            run_id=norm_run_id,
+            task_id=task_id,
+            task_generation=task_gen,
+            queue_event_id=queue_event_id,
+            expected_reason=root_reason,
+            require_empty_parent=(norm_run_id == root_run_id),
+        ):
+            return False
+        if str(cur_worker.get("parent_run_id") or "").strip() != latest_parent:
+            return False
+    else:
+        if root_run_id != norm_run_id:
+            root_worker = workers.get(root_run_id)
+            if root_worker is not None and not _worker_matches_non_recovery_retry_ancestor(
+                root_worker,
+                run_id=root_run_id,
+                task_id=task_id,
+                task_generation=task_gen,
+                queue_event_id=queue_event_id,
+                expected_reason=root_reason,
+                require_empty_parent=True,
+            ):
+                return False
+        if latest_parent:
+            lp_worker = workers.get(latest_parent)
+            if lp_worker is not None and not _worker_matches_non_recovery_retry_ancestor(
+                lp_worker,
+                run_id=latest_parent,
+                task_id=task_id,
+                task_generation=task_gen,
+                queue_event_id=queue_event_id,
+                expected_reason=root_reason,
+                require_empty_parent=(latest_parent == root_run_id),
+            ):
+                return False
+    queue_record[DISPATCH_RETRY_LINEAGE_KEY] = {
+        "schema_version": 1,
+        "task_id": task_id,
+        "task_generation": task_gen,
+        "queue_event_id": queue_event_id,
+        "root_run_id": root_run_id,
+        "root_reason": root_reason,
+        "latest_run_id": norm_run_id,
+        "latest_parent_run_id": latest_parent or None,
+        "latest_status": "retry_queued",
+        "retry_hop_count": parsed["retry_hop_count"],
     }
     return True
 

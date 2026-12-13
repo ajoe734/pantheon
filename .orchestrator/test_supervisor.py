@@ -32292,6 +32292,547 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                     self.assertEqual(imm_neg["status"], "materialized")
                     self.assertEqual(imm_neg["replacement"]["worker_run_id"], "run-old")
 
+    def test_p1_failed_replacement_and_retried_successor_redispatch_after_disappeared_approval(self) -> None:
+        def _seed_g3_reassigned_case(
+            *,
+            task_status: str,
+            with_receipt: bool = True,
+        ) -> str | None:
+            self.setUp()
+            task = task_fixture("TASK-A", status=task_status, owner="Codex", reviewer="Codex2")
+            task["generation"] = 3
+            payload: dict[str, Any] = {"tasks": [task], "blockers": [], "handoffs": []}
+            receipt_id: str | None = None
+            if with_receipt:
+                g1_task = task_fixture("TASK-A", status=task_status, owner="Codex", reviewer="Codex2")
+                g1_task["generation"] = 1
+                lost_reason = (
+                    supervisor.REASON_OWNED_READY
+                    if task_status == "todo"
+                    else supervisor.REASON_OWNED_IN_PROGRESS
+                )
+                lost_worker = {
+                    "run_id": "run-lost-TASK-A",
+                    "queue_event_id": "evt-lost-TASK-A",
+                    "agent_id": "codex",
+                    "logical_agent_id": "codex",
+                    "provider": "codex",
+                    "lease_acquired_at": "2026-12-13T00:00:00Z",
+                    "lease_expires_at": "2026-12-13T00:05:00Z",
+                    "process_generation": "pg-lost-TASK-A",
+                    "request_snapshot": {"reason": lost_reason},
+                }
+                receipt = worker_recovery.build_lost_lease_receipt(
+                    self.config,
+                    lost_worker,
+                    g1_task,
+                    reason_kind="worker_process_missing",
+                    reason="simulated lost worker lease",
+                    detected_at="2026-12-13T00:06:00Z",
+                    status="pending",
+                )
+                receipt["status"] = "reassigned"
+                receipt["fence_generation"] = 2
+                receipt["replacement"] = {
+                    "role": "owner",
+                    "agent": "Codex",
+                    "owner": "Codex",
+                    "reviewer": "Codex2",
+                    "task_generation": 3,
+                    "queue_event_id": None,
+                    "worker_run_id": None,
+                }
+                self.assertTrue(worker_recovery.validate_lost_lease_receipt(receipt))
+                receipt_id = str(receipt["receipt_id"])
+                task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+                    "receipt_id": receipt_id,
+                    "status": "reassigned",
+                    "task_generation": 1,
+                    "fence_generation": 2,
+                    "replacement_generation": 3,
+                }
+                payload[supervisor.WORKER_RECOVERY_RECEIPTS_KEY] = {receipt_id: receipt}
+            self._seed_canonical(payload)
+            return receipt_id
+
+        def _seed_g3_owner_recovery_successor(
+            *,
+            task_status: str,
+        ) -> str:
+            self.setUp()
+            task = task_fixture("TASK-A", status=task_status, owner="Codex", reviewer="Codex2")
+            task["generation"] = 3
+            if task_status == "review":
+                contract = supervisor.rewrite_task_machine.delivery_contract_payload(task)
+                task["delivery_binding"] = {
+                    "kind": "artifact_contract",
+                    "task_id": contract["task_id"],
+                    "contract_sha256": supervisor.rewrite_task_machine._canonical_json_sha256(contract),
+                }
+            elif task_status == "review_approved":
+                head_sha = "e" * 40
+                task["delivery_binding"] = {
+                    "kind": "pull_request",
+                    "pr": 9003,
+                    "head_sha": head_sha,
+                    "head_branch": "task/TASK-A",
+                    "base": "dev",
+                    "base_sha": "f" * 40,
+                    "required_merge_method": "MERGE",
+                    "evidence_manifest": {
+                        "path": "docs/deployment/evidence/TASK-A/evidence.json",
+                        "blob_sha": "1" * 40,
+                    },
+                }
+                task["review_binding"] = {
+                    "pr": 9003,
+                    "head_sha": head_sha,
+                    "head_branch": "task/TASK-A",
+                    "base": "dev",
+                }
+                task["integration_receipt"] = {
+                    "version": 1,
+                    "result": "landed",
+                    "observation": "performed_merge",
+                    "task_generation": 3,
+                    "repository": "ajoe734/pantheon",
+                    "target_branch": "dev",
+                    "pr": 9003,
+                    "head_sha": head_sha,
+                    "merge_commit_sha": "2" * 40,
+                    "observed_at": "2026-12-13T00:05:00Z",
+                    "source": "canonical_auto_integrator",
+                }
+            g1_task = task_fixture("TASK-A", status="in_progress", owner="Codex", reviewer="Codex2")
+            g1_task["generation"] = 1
+            lost_worker = {
+                "run_id": "run-lost-TASK-A",
+                "queue_event_id": "evt-lost-TASK-A",
+                "agent_id": "codex",
+                "logical_agent_id": "codex",
+                "provider": "codex",
+                "lease_acquired_at": "2026-12-13T00:00:00Z",
+                "lease_expires_at": "2026-12-13T00:05:00Z",
+                "process_generation": "pg-lost-TASK-A",
+                "request_snapshot": {"reason": supervisor.REASON_OWNED_IN_PROGRESS},
+            }
+            receipt = worker_recovery.build_lost_lease_receipt(
+                self.config,
+                lost_worker,
+                g1_task,
+                reason_kind="worker_process_missing",
+                reason="simulated lost worker lease",
+                detected_at="2026-12-13T00:06:00Z",
+                status="pending",
+            )
+            receipt["status"] = "materialized"
+            receipt["fence_generation"] = 2
+            receipt["materialized_at"] = "2026-12-13T00:07:00Z"
+            receipt["replacement"] = {
+                "role": "owner",
+                "agent": "Codex",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "task_generation": 3,
+                "queue_event_id": "evt-old",
+                "worker_run_id": "run-old",
+            }
+            self.assertTrue(worker_recovery.validate_lost_lease_receipt(receipt))
+            receipt_id = str(receipt["receipt_id"])
+            task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": receipt_id,
+                "status": "materialized",
+                "task_generation": 1,
+                "fence_generation": 2,
+                "replacement_generation": 3,
+            }
+            self._seed_canonical({"tasks": [task], "blockers": [], "handoffs": [], supervisor.WORKER_RECOVERY_RECEIPTS_KEY: {receipt_id: receipt}})
+
+            rt = runtime_state.load_runtime_state(self.config)
+            rt["workers"]["run-old"] = {
+                "run_id": "run-old",
+                "task_id": "TASK-A",
+                "task_generation": 3,
+                "agent_id": "codex",
+                "logical_agent_id": "codex",
+                "queue_event_id": "evt-old",
+                "status": "completed",
+                "recovery_receipt_id": receipt_id,
+                "last_event_at": "2026-12-13T00:08:00Z",
+                "request_snapshot": {
+                    "task_id": "TASK-A",
+                    "task_generation": 3,
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "metadata": {
+                        "task_id": "TASK-A",
+                        "task_generation": 3,
+                        "queue_event_id": "evt-old",
+                        "recovery_receipt_id": receipt_id,
+                    },
+                },
+            }
+            pred_task = task_fixture("TASK-A", status="in_progress", owner="Codex", reviewer="Codex2")
+            pred_task["generation"] = 3
+            pred_ev = supervisor.build_dispatch_event(
+                pred_task,
+                "Codex",
+                supervisor.REASON_OWNED_IN_PROGRESS,
+                {"TASK-A": pred_task},
+                config=self.config,
+            )
+            runtime_state.store_queue_event(
+                rt,
+                {
+                    "event_id": "evt-old",
+                    "event_key": pred_ev["key"],
+                    "created_at": "2026-12-13T00:07:30Z",
+                    "task_id": "TASK-A",
+                    "task_generation": 3,
+                    "target_agent": "Codex",
+                    "delivery_endpoint_id": "codex",
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "recovery_receipt_id": receipt_id,
+                    "message": "materialized owner recovery",
+                    "metadata": {
+                        "task_generation": 3,
+                        "recovery_receipt_id": receipt_id,
+                        "task": dict(pred_task),
+                    },
+                },
+            )
+            rt["queue"]["events"]["evt-old"]["status"] = "completed"
+            rt["queue"]["events"]["evt-old"]["processed_at"] = "2026-12-13T00:08:00Z"
+            runtime_state.save_runtime_state(self.config, rt)
+            return receipt_id
+
+        def _run_spy(
+            run_ids: list[str],
+            *,
+            cycles: int,
+            approval_state_override: dict[str, Any] | None = None,
+        ) -> list[tuple[str, str, str]]:
+            delivered: list[tuple[str, str, str]] = []
+            idx = {"n": 0}
+
+            def _next_run(_req) -> str:
+                val = run_ids[min(idx["n"], len(run_ids) - 1)]
+                idx["n"] += 1
+                return val
+
+            for _ in range(cycles):
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=_next_run)
+                with stack, self._real_ai_status_bridge() as real_drain:
+                    fake_adapter = supervisor.build_adapter("codex", config=self.config)
+                    orig_deliver = fake_adapter.deliver
+
+                    def _spy_deliver(req, _orig=orig_deliver):
+                        res = _orig(req)
+                        delivered.append((str(req.task_id), str(req.agent_id), str(res.run_id)))
+                        return res
+
+                    if approval_state_override is not None:
+                        with (
+                            mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                            mock.patch.object(supervisor, "load_approval_state", return_value=copy.deepcopy(approval_state_override)),
+                        ):
+                            supervisor.run_once(self.config, quiet=True, once=True)
+                    else:
+                        with (
+                            mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                        ):
+                            supervisor.run_once(self.config, quiet=True, once=True)
+            return delivered
+
+        def _enter_waiting_approval_and_disappear(run_id: str) -> None:
+            pending_payload = {
+                "pending": [
+                    {
+                        "approval_id": f"apr-{run_id}",
+                        "worker_run_id": run_id,
+                        "created_at": "2026-12-13T00:08:30Z",
+                    }
+                ],
+                "history": [],
+            }
+            self.assertEqual(_run_spy(["unused"], cycles=1, approval_state_override=pending_payload), [])
+            rt_w = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(rt_w["workers"][run_id]["status"], "waiting_approval")
+            self._mark_worker_exited(rt_w["workers"][run_id])
+            runtime_state.save_runtime_state(self.config, rt_w)
+
+        # 1. Paired Codex repro: g3 in_progress & g3 todo with receipt vs no-receipt controls
+        for task_status, with_receipt in (
+            ("in_progress", True),
+            ("in_progress", False),
+            ("todo", True),
+            ("todo", False),
+        ):
+            with self.subTest(repro=f"{task_status}_receipt_{with_receipt}"):
+                rcpt = _seed_g3_reassigned_case(task_status=task_status, with_receipt=with_receipt)
+                self.assertEqual(_run_spy(["run-w1"], cycles=1), [("TASK-A", "codex", "run-w1")])
+                if with_receipt:
+                    st_m = supervisor.load_status(self.config)
+                    self.assertEqual(st_m[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt]["status"], "materialized")
+                    self.assertEqual(st_m[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt]["replacement"]["worker_run_id"], "run-w1")
+                _enter_waiting_approval_and_disappear("run-w1")
+
+                relaunch = _run_spy(["run-w2", "run-w3"], cycles=6, approval_state_override={"pending": [], "history": []})
+                self.assertEqual(relaunch, [("TASK-A", "codex", "run-w2")])
+                rt_end = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_end)
+                self.assertEqual(rt_end["workers"]["run-w2"]["status"], "running")
+                w2_qid = str(rt_end["workers"]["run-w2"]["queue_event_id"])
+                self.assertEqual(rt_end["queue"]["events"][w2_qid]["status"], "started")
+                self.assertNotEqual(
+                    rt_end["queue"]["events"][w2_qid].get("last_wait_reason"),
+                    "inconsistent_queue_intent_binding",
+                )
+                for qid, qrec in rt_end["queue"]["events"].items():
+                    if qrec.get("status") != "completed":
+                        self.assertNotEqual(qrec.get("last_wait_reason"), "inconsistent_queue_intent_binding", qid)
+                    if qid != w2_qid:
+                        self.assertEqual(qrec.get("status"), "completed", qid)
+                if with_receipt:
+                    st_end = supervisor.load_status(self.config)
+                    imm = st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt]
+                    self.assertEqual(imm["status"], "materialized")
+                    self.assertEqual(imm["replacement"]["worker_run_id"], "run-w1")
+                    rep_qid = str(imm["replacement"]["queue_event_id"])
+                    if task_status == "in_progress":
+                        self.assertEqual(w2_qid, rep_qid)
+                        self.assertEqual(rt_end["workers"]["run-w2"]["parent_run_id"], "run-w1")
+                        self.assertEqual(rt_end["queue"]["events"][rep_qid]["retry_parent_run_id"], "run-w1")
+                        self.assertEqual(rt_end["queue"]["events"][rep_qid][common.RECOVERY_RETRY_LINEAGE_KEY]["latest_status"], "started")
+                        self.assertEqual(rt_end["queue"]["events"][rep_qid][common.RECOVERY_RETRY_LINEAGE_KEY]["retry_hop_count"], 1)
+                        if "run-w1" in rt_end["workers"]:
+                            self.assertEqual(rt_end["workers"]["run-w1"]["status"], "retry_queued")
+                    else:
+                        self.assertNotEqual(w2_qid, rep_qid)
+                        self.assertIsNone(rt_end["workers"]["run-w2"].get("parent_run_id"))
+                        self.assertEqual(rt_end["queue"]["events"][rep_qid]["status"], "completed")
+                        self.assertEqual(rt_end["queue"]["events"][rep_qid]["skip_reason"], "stale_dispatch_event")
+                        self.assertEqual(rt_end["queue"]["events"][rep_qid]["retry_parent_run_id"], "run-w1")
+                        self.assertEqual(rt_end["queue"]["events"][rep_qid][common.RECOVERY_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
+                else:
+                    self.assertIsNone(rt_end["workers"]["run-w2"].get("parent_run_id"))
+                events_log = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual([e for e in events_log if e.get("type") == "runtime_phase_cas_conflict"], [])
+
+        # 1b. Deterministic same-second tie-breaker: Q_rep sorts before Q_new even when Q_new.event_id < Q_rep.event_id
+        rcpt_tie = _seed_g3_reassigned_case(task_status="in_progress", with_receipt=True)
+        self.assertEqual(_run_spy(["run-tie-1"], cycles=1), [("TASK-A", "codex", "run-tie-1")])
+        _enter_waiting_approval_and_disappear("run-tie-1")
+        rt_tie = runtime_state.load_runtime_state(self.config)
+        with mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}):
+            self.assertTrue(supervisor.poll_workers(self.config, rt_tie, activity_events=[], governance_activity_events=[]))
+        rep_tie_qid = str(supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_tie]["replacement"]["queue_event_id"])
+        self.assertTrue(supervisor.reconcile_queue_intents(self.config, rt_tie))
+        rep_tie_created = rt_tie["queue"]["events"][rep_tie_qid]["intent"]["created_at"]
+        task_tie = supervisor.load_status(self.config)["tasks"][0]
+        tie_ev = supervisor.build_dispatch_event(task_tie, "Codex", supervisor.REASON_OWNED_IN_PROGRESS, {"TASK-A": task_tie}, config=self.config)
+        tie_ev["event_id"] = "evt-00000000-tie"
+        tie_ev["created_at"] = rep_tie_created
+        runtime_state.store_queue_event(rt_tie, tie_ev)
+        rt_tie["queue"]["events"]["evt-00000000-tie"]["status"] = "pending"
+        rt_tie["queue"]["events"]["evt-00000000-tie"]["last_wait_reason"] = "inconsistent_queue_intent_binding"
+        runtime_state.save_runtime_state(self.config, rt_tie)
+        self.assertEqual(_run_spy(["run-tie-2", "run-tie-3"], cycles=3), [("TASK-A", "codex", "run-tie-2")])
+        rt_tie_end = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_tie_end)
+        self.assertEqual(rt_tie_end["queue"]["events"][rep_tie_qid]["status"], "started")
+        self.assertEqual(rt_tie_end["workers"]["run-tie-2"]["parent_run_id"], "run-tie-1")
+        self.assertEqual(rt_tie_end["queue"]["events"]["evt-00000000-tie"]["status"], "completed")
+        self.assertNotEqual(rt_tie_end["queue"]["events"][rep_tie_qid].get("skip_reason"), "task_pending")
+
+        # 2. Multi-hop recovery replacement failure after retry + worker history eviction
+        rcpt_mh = _seed_g3_reassigned_case(task_status="in_progress", with_receipt=True)
+        self.config.setdefault("supervisor", {})["max_worker_history"] = 200
+        self.assertEqual(_run_spy(["run-mh-1"], cycles=1), [("TASK-A", "codex", "run-mh-1")])
+        rt_mh1 = runtime_state.load_runtime_state(self.config)
+        supervisor.schedule_worker_retry(self.config, rt_mh1["workers"]["run-mh-1"], "transient exit")
+        self._mark_worker_exited(rt_mh1["workers"]["run-mh-1"])
+        self.assertTrue(supervisor.retry_due_workers(self.config, rt_mh1, datetime.now(timezone.utc) + timedelta(minutes=10)))
+        rt_mh1["workers"]["run-mh-1"]["last_event_at"] = "2026-12-13T00:08:00Z"
+        for idx in range(200):
+            fid = f"run-rec-filler-{idx:03d}"
+            rt_mh1["workers"][fid] = {
+                "run_id": fid,
+                "task_id": f"TASK-FILLER-{idx:03d}",
+                "task_generation": 1,
+                "queue_event_id": f"evt-rec-filler-{idx:03d}",
+                "status": "retry_queued",
+                "last_event_at": (datetime(2026, 12, 13, 0, 10, 0, tzinfo=timezone.utc) + timedelta(seconds=idx)).isoformat().replace("+00:00", "Z"),
+            }
+        runtime_state.save_runtime_state(self.config, rt_mh1)
+        with supervisor.runtime_state_lock(self.config, shared=False, nonblocking=False):
+            supervisor._finalize_runtime_cycle_locked(self.config, quiet=True)
+        self.assertNotIn("run-mh-1", runtime_state.load_runtime_state(self.config)["workers"])
+        self.assertEqual(_run_spy(["run-mh-2"], cycles=1), [("TASK-A", "codex", "run-mh-2")])
+        _enter_waiting_approval_and_disappear("run-mh-2")
+        self.assertEqual(_run_spy(["run-mh-3", "run-mh-4"], cycles=6, approval_state_override={"pending": [], "history": []}), [("TASK-A", "codex", "run-mh-3")])
+        rt_mh_end = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_mh_end)
+        self.assertEqual(rt_mh_end["workers"]["run-mh-3"]["status"], "running")
+        self.assertEqual(rt_mh_end["workers"]["run-mh-3"]["parent_run_id"], "run-mh-2")
+        mh_qid = str(rt_mh_end["workers"]["run-mh-3"]["queue_event_id"])
+        self.assertEqual(rt_mh_end["queue"]["events"][mh_qid]["retry_parent_run_id"], "run-mh-2")
+        self.assertEqual(rt_mh_end["queue"]["events"][mh_qid][common.RECOVERY_RETRY_LINEAGE_KEY]["retry_hop_count"], 2)
+        self.assertEqual(rt_mh_end["queue"]["events"][mh_qid][common.RECOVERY_RETRY_LINEAGE_KEY]["latest_run_id"], "run-mh-3")
+        self.assertEqual(rt_mh_end["queue"]["events"][mh_qid][common.RECOVERY_RETRY_LINEAGE_KEY]["latest_status"], "started")
+        self.assertEqual(supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_mh]["replacement"]["worker_run_id"], "run-mh-1")
+
+        # 3. Paired review and review_approved (finalize) successor failure after retry (untrimmed & evicted, direct reconcile + run_once)
+        for task_status, expected_agent in (
+            ("review", "codex2"),
+            ("review_approved", "codex"),
+        ):
+            for evict_first, direct_reconcile in (
+                (False, True),
+                (True, True),
+                (True, False),
+            ):
+                with self.subTest(successor=task_status, evict_first=evict_first, direct_reconcile=direct_reconcile):
+                    rcpt_s = _seed_g3_owner_recovery_successor(task_status=task_status)
+                    self.config.setdefault("supervisor", {})["max_worker_history"] = 200
+                    self.assertEqual(_run_spy(["run-s1"], cycles=1), [("TASK-A", expected_agent, "run-s1")])
+                    rt_s1 = runtime_state.load_runtime_state(self.config)
+                    succ_qid = str(rt_s1["workers"]["run-s1"]["queue_event_id"])
+                    supervisor.schedule_worker_retry(self.config, rt_s1["workers"]["run-s1"], "transient exit 1")
+                    self._mark_worker_exited(rt_s1["workers"]["run-s1"])
+                    self.assertTrue(supervisor.retry_due_workers(self.config, rt_s1, datetime.now(timezone.utc) + timedelta(minutes=10)))
+                    rt_s1["workers"]["run-s1"]["last_event_at"] = "2026-12-13T00:08:00Z"
+                    if evict_first:
+                        for idx in range(200):
+                            fid = f"run-s-filler-{idx:03d}"
+                            rt_s1["workers"][fid] = {
+                                "run_id": fid,
+                                "task_id": f"TASK-FILLER-{idx:03d}",
+                                "task_generation": 1,
+                                "queue_event_id": f"evt-s-filler-{idx:03d}",
+                                "status": "retry_queued",
+                                "last_event_at": (datetime(2026, 12, 13, 0, 10, 0, tzinfo=timezone.utc) + timedelta(seconds=idx)).isoformat().replace("+00:00", "Z"),
+                            }
+                    runtime_state.save_runtime_state(self.config, rt_s1)
+                    if evict_first:
+                        with supervisor.runtime_state_lock(self.config, shared=False, nonblocking=False):
+                            supervisor._finalize_runtime_cycle_locked(self.config, quiet=True)
+                        self.assertNotIn("run-s1", runtime_state.load_runtime_state(self.config)["workers"])
+
+                    self.assertEqual(_run_spy(["run-s2"], cycles=1), [("TASK-A", expected_agent, "run-s2")])
+                    _enter_waiting_approval_and_disappear("run-s2")
+                    if direct_reconcile:
+                        rt_rec = runtime_state.load_runtime_state(self.config)
+                        with mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}):
+                            self.assertTrue(supervisor.poll_workers(self.config, rt_rec, activity_events=[], governance_activity_events=[]))
+                        self.assertEqual(rt_rec["workers"]["run-s2"]["status"], "failed")
+                        self.assertEqual(rt_rec["queue"]["events"][succ_qid]["status"], "failed")
+                        self.assertTrue(supervisor.reconcile_queue_intents(self.config, rt_rec))
+                        self.assertEqual(rt_rec["workers"]["run-s2"]["status"], "retry_queued")
+                        self.assertEqual(rt_rec["queue"]["events"][succ_qid]["status"], "queued")
+                        self.assertEqual(rt_rec["queue"]["events"][succ_qid]["retry_parent_run_id"], "run-s2")
+                        self.assertEqual(rt_rec["queue"]["events"][succ_qid][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
+                        runtime_state.save_runtime_state(self.config, rt_rec)
+
+                    relaunch_s = _run_spy(["run-s3", "run-s4"], cycles=6, approval_state_override={"pending": [], "history": []})
+                    self.assertEqual(relaunch_s, [("TASK-A", expected_agent, "run-s3")])
+                    rt_s_end = runtime_state.load_runtime_state(self.config)
+                    self._assert_no_poll_errors(rt_s_end)
+                    self.assertEqual(rt_s_end["workers"]["run-s3"]["status"], "running")
+                    if direct_reconcile:
+                        self.assertEqual(rt_s_end["workers"]["run-s2"]["status"], "retry_queued")
+                        self.assertEqual(rt_s_end["workers"]["run-s3"]["parent_run_id"], "run-s2")
+                        self.assertEqual(rt_s_end["queue"]["events"][succ_qid][common.DISPATCH_RETRY_LINEAGE_KEY]["retry_hop_count"], 2)
+                        self.assertEqual(rt_s_end["queue"]["events"][succ_qid][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_status"], "started")
+                    for qid, qrec in rt_s_end["queue"]["events"].items():
+                        if qrec.get("status") != "completed":
+                            self.assertNotEqual(qrec.get("last_wait_reason"), "inconsistent_queue_intent_binding", qid)
+                    self.assertEqual(supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_s]["replacement"]["worker_run_id"], "run-old")
+
+        # 4. Fail-closed negatives
+        # 4a. Human hold placed after replacement failure blocks redispatch across 6 cycles
+        _seed_g3_reassigned_case(task_status="in_progress", with_receipt=True)
+        self.assertEqual(_run_spy(["run-hold-1"], cycles=1), [("TASK-A", "codex", "run-hold-1")])
+        _enter_waiting_approval_and_disappear("run-hold-1")
+        st_hold = supervisor.load_status(self.config)
+        st_hold["tasks"][0]["waiting_for"] = "Human/Ops"
+        st_hold["tasks"].append(task_fixture("TASK-B", status="todo", owner="Codex2", reviewer="Codex"))
+        self._seed_canonical(st_hold)
+        delivered_hold = _run_spy(["run-hold-2"], cycles=6, approval_state_override={"pending": [], "history": []})
+        self.assertNotIn("TASK-A", [tid for tid, _ag, _rid in delivered_hold])
+        self.assertIn("TASK-B", [tid for tid, _ag, _rid in delivered_hold])
+
+        # 4b. Lost-lease fenced queue record is never requeued or promoted by reconcile_queue_intents
+        self.setUp()
+        t_fence = task_fixture("TASK-A", status="in_progress", owner="Codex", reviewer="Codex2")
+        self._seed_canonical({"tasks": [t_fence], "blockers": [], "handoffs": []})
+        ev_fence = supervisor.build_dispatch_event(t_fence, "Codex", supervisor.REASON_OWNED_IN_PROGRESS, {"TASK-A": t_fence}, config=self.config)
+        rt_fence = runtime_state.load_runtime_state(self.config)
+        runtime_state.store_queue_event(rt_fence, {**ev_fence, "event_id": "evt-fence", "recovery_receipt_id": "rcpt-f", "metadata": {"task_generation": 1, "recovery_receipt_id": "rcpt-f", "task": dict(t_fence)}})
+        rt_fence["queue"]["events"]["evt-fence"].update({"status": "failed", "run_id": "run-f", "lease_owner": "run-f", "lost_lease_receipt_id": "rcpt-lost"})
+        rt_fence["workers"]["run-f"] = {"run_id": "run-f", "task_id": "TASK-A", "task_generation": 1, "queue_event_id": "evt-fence", "recovery_receipt_id": "rcpt-f", "status": "failed", "request_snapshot": {"reason": supervisor.REASON_OWNED_IN_PROGRESS}}
+        self.assertFalse(supervisor.reconcile_queue_intents(self.config, rt_fence))
+        self.assertEqual(rt_fence["queue"]["events"]["evt-fence"]["status"], "failed")
+        self.assertEqual(rt_fence["workers"]["run-f"]["status"], "failed")
+
+        # 4c. Tampered failed recovery lineage / generation / receipt mismatches fail closed across reconcile & multi-cycle run_once
+        for neg_label, run_reconcile_before_cycles, skip_cycles, mutator in (
+            ("tampered_lineage_latest_status_retry_queued", False, False, lambda rt_n, qid_n: rt_n["queue"]["events"][qid_n][common.RECOVERY_RETRY_LINEAGE_KEY].__setitem__("latest_status", "retry_queued")),
+            ("tampered_lineage_root_run_id", False, False, lambda rt_n, qid_n: rt_n["queue"]["events"][qid_n][common.RECOVERY_RETRY_LINEAGE_KEY].__setitem__("root_run_id", "run-forged")),
+            ("tampered_lineage_task_generation", False, False, lambda rt_n, qid_n: rt_n["queue"]["events"][qid_n][common.RECOVERY_RETRY_LINEAGE_KEY].__setitem__("task_generation", 9)),
+            ("tampered_record_receipt_mismatch", False, False, lambda rt_n, qid_n: rt_n["queue"]["events"][qid_n].__setitem__("recovery_receipt_id", "rcpt-OTHER")),
+            ("worker_receipt_mismatch", True, False, lambda rt_n, _qid_n: rt_n["workers"]["run-neg-1"].__setitem__("recovery_receipt_id", "rcpt-OTHER")),
+            ("worker_generation_mismatch", True, True, lambda rt_n, _qid_n: rt_n["workers"]["run-neg-1"].__setitem__("task_generation", 9)),
+        ):
+            with self.subTest(negative=neg_label):
+                rcpt_neg = _seed_g3_reassigned_case(task_status="in_progress", with_receipt=True)
+                self.assertEqual(_run_spy(["run-neg-1"], cycles=1), [("TASK-A", "codex", "run-neg-1")])
+                _enter_waiting_approval_and_disappear("run-neg-1")
+                rt_neg = runtime_state.load_runtime_state(self.config)
+                with mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}):
+                    self.assertTrue(supervisor.poll_workers(self.config, rt_neg, activity_events=[], governance_activity_events=[]))
+                neg_qid = str(rt_neg["workers"]["run-neg-1"]["queue_event_id"])
+                mutator(rt_neg, neg_qid)
+                self.assertIsNone(
+                    supervisor._recovery_retry_parent_from_failed_workers(
+                        rt_neg["queue"]["events"][neg_qid]["intent"],
+                        rt_neg["queue"]["events"][neg_qid],
+                        [("run-neg-1", rt_neg["workers"]["run-neg-1"])],
+                        rt_neg,
+                    )
+                )
+                if run_reconcile_before_cycles:
+                    self.assertTrue(supervisor.reconcile_queue_intents(self.config, rt_neg))
+                    self.assertEqual(rt_neg["workers"]["run-neg-1"]["status"], "failed")
+                    self.assertNotIn("retry_parent_run_id", rt_neg["queue"]["events"][neg_qid])
+                if skip_cycles:
+                    st_dir = supervisor.load_status(self.config)
+                    qrec_dir = rt_neg["queue"]["events"][neg_qid]
+                    self.assertEqual(
+                        supervisor._validate_queue_launch_binding(
+                            record=qrec_dir,
+                            event=qrec_dir["intent"],
+                            event_id=neg_qid,
+                            task_id="TASK-A",
+                            expected_task_generation=3,
+                            canonical_status=st_dir,
+                            task=st_dir["tasks"][0],
+                            runtime_state=rt_neg,
+                            config=self.config,
+                        ),
+                        (False, ""),
+                    )
+                    continue
+                runtime_state.save_runtime_state(self.config, rt_neg)
+                st_neg = supervisor.load_status(self.config)
+                st_neg["tasks"].append(task_fixture("TASK-B", status="todo", owner="Codex2", reviewer="Codex"))
+                self._seed_canonical(st_neg)
+                delivered_neg = _run_spy(["run-neg-2"], cycles=3, approval_state_override={"pending": [], "history": []})
+                self.assertNotIn("TASK-A", [tid for tid, _ag, _rid in delivered_neg])
+                self.assertIn("TASK-B", [tid for tid, _ag, _rid in delivered_neg])
+                self.assertEqual(supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_neg]["replacement"]["worker_run_id"], "run-neg-1")
+
 
 if __name__ == "__main__":
     unittest.main()
