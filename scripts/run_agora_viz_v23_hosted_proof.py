@@ -322,7 +322,8 @@ def check_plugin_fixture(ctx: Context, observed: Mapping[str, Any], build: Mappi
     if pins.get("plugin") != {k: v for k, v in plugin.items() if k != "config"}:
         raise ProofError("dependencyPins.plugin must match plugin")
     version, checksum = widget.get("registryVersion"), widget.get("registryChecksum")
-    for alias, value in (("registry_version", version), ("registry_checksum", checksum), ("dependency_pins", pins)):
+    for alias, value in (("registry_version", version), ("registry_checksum", checksum), ("render_mode", "plugin"),
+                         ("dependency_pins", pins), ("runtimePins", pins), ("runtime_pins", pins)):
         if widget.get(alias, value) != value:
             raise ProofError(f"conflicting {alias} alias")
     if version != expected_identity(ctx)["registry_release"] or pins.get("registry") != {
@@ -1292,14 +1293,15 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
         observed, problems = {}, [f"cannot observe deployment: {exc}"]
     ledger.record(("delivery_truth.checks.complete",), not problems,
                   "identity parity: " + ("exact FE/BFF/Registry/plugin identities match" if not problems else "; ".join(problems)))
-    if not problems and "plugin_widget_payload" in ctx.fixtures:
+    fixture_failure = None
+    if not problems and ("plugin_widget_payload" in ctx.fixtures or "vega_widget_payload" in ctx.fixtures):
         try:
             check_plugin_fixture(ctx, observed, first_read(f"{ctx.fe}/plugin-manifest.json"))
         except (ProofError, ImportError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            detail = f"fixtures.plugin_widget_payload FAILED: {exc}"
+            fixture_failure = f"fixtures.plugin_widget_payload FAILED: {exc}"
             ledger.record(("library_experience.journeys.journey_5", "plugin_runtime.cases.pinned_artifacts"),
-                          False, detail)
-            problems.append(detail)
+                          False, fixture_failure)
+            problems.append(fixture_failure)
     if not problems:
         try:
             for name, (cid, secret) in creds.items():
@@ -1341,6 +1343,8 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
                               manifest_path=manifest_path, head_sha=head_sha, expected=expected_pair(ctx))
     report = verifier.verify(evidence, observed, manifest_path=manifest_path, live=live, ancestry=ancestry) \
         if observed else {"overall_status": "failed", "problems": problems}
+    if fixture_failure:
+        report["problems"].insert(0, fixture_failure)
     return evidence, report
 
 
