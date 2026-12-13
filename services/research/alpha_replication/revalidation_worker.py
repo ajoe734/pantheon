@@ -24,7 +24,7 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Mapping
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from services.research.experiment_orchestrator.authority import (
     AuthoritativeRunReceipt,
@@ -1799,13 +1799,30 @@ class AlphaRevalidationWorker:
             artifact = raw.get("strategy_artifact")
             params = artifact.get("parameters") if isinstance(artifact, Mapping) else None
             symbols = params.get("symbols") if isinstance(params, Mapping) else None
+            logic = artifact.get("strategy_logic") if isinstance(artifact, Mapping) else None
+            strategy_inputs = logic.get("inputs") if isinstance(logic, Mapping) else None
+            resolver_binding = {
+                **dataset,
+                **({"symbols": list(symbols)} if symbols else {}),
+                **(
+                    {"strategy_inputs": [dict(i) for i in strategy_inputs if isinstance(i, Mapping)]}
+                    if isinstance(strategy_inputs, Sequence) and not isinstance(strategy_inputs, (str, bytes))
+                    else {}
+                ),
+            }
             try:
                 # the rule's own symbols tell the resolver which bars the gate needs
-                resolved = self._dataset_resolver({**dataset, **({"symbols": list(symbols)} if symbols else {})})
+                resolved = self._dataset_resolver(resolver_binding)
             except Exception as exc:  # noqa: BLE001 - named, never discarded
                 code = getattr(exc, "code", None)
                 if code in _BINDING_DATASET_CODES:
                     raise TerminalSpecRejection(f"card_dataset_binding_invalid:{exc}"[:500]) from exc
+                if code == "needs_data":
+                    text = str(exc)
+                    if text.startswith("needs_data: "):
+                        text = text.removeprefix("needs_data: ")
+                    reason = text if text.startswith("needs_data:") else f"needs_data:{text}"
+                    raise EvaluationDeferred(reason[:2048], market_scoped=True) from exc
                 raise EvaluationDeferred(
                     f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500], market_scoped=True) from exc
             if not isinstance(resolved, Mapping) or not resolved.get("records"):
@@ -1814,6 +1831,11 @@ class AlphaRevalidationWorker:
             bound = dataset.get("dataset_id")
             if resolved.get("dataset_id") != bound and resolved.get("compiled_dataset_ref") != bound:
                 raise TerminalSpecRejection("card_dataset_binding_invalid:resolved_dataset_does_not_answer_binding")
+            from services.research.alpha_replication.admission import card_fundamental_coverage_reason
+
+            cov_reason = card_fundamental_coverage_reason(raw, resolved.get("candidate_pool_market"))
+            if cov_reason:
+                raise EvaluationDeferred(cov_reason[:2048], market_scoped=True)
             raw["backtest_dataset"] = dict(resolved)
         return raw
 

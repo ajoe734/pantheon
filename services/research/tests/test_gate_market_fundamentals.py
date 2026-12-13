@@ -1,9 +1,47 @@
 """Offline fixtures for the fundamental observations shared by the pool and gate."""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
 import gzip
 import json
+from pathlib import Path
+from typing import Any
+from unittest import mock
 
 import pytest
 
+from services.registry import candidate_pool as cp
+from services.registry import factor_rule as fr
+from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
+from services.research import template_demand_search as tds
+from services.research.alpha_replication import replication_controller as rc
+from services.research.alpha_replication.admission import (
+    CardSpecAdmissionOwner,
+    ReplicationAdmissionStore,
+    card_fundamental_coverage_reason,
+)
+from services.research.alpha_replication.card_production_wiring import (
+    GOVERNED_MARKET_DATASET_ID,
+    build_gate_dataset_resolver,
+)
+from services.research.alpha_replication.controller_state import ControllerState, ControllerStateStore
+from services.research.alpha_replication.queue import AlphaReplicationQueue
+from services.research.alpha_replication.replication_controller import (
+    ReplicationControllerConfig,
+    run_controller_tick,
+)
+from services.research.alpha_replication.revalidation_worker import AlphaRevalidationWorker
+from services.research.alpha_replication.test_revalidation_worker import (
+    FakeAuthority,
+    FakeGateResponse,
+    _queue_payload,
+    _registry_entry,
+    _strategy_spec,
+)
+from services.research.vectorbt.adapter.vectorbt_adapter import (
+    _measure_pit_history,
+    run_replication_backtest_protocol,
+)
 from services.source_ingestion import candidate_pool_market_feed as feed
 
 
@@ -103,3 +141,811 @@ def test_pool_reads_stored_statements_and_revenue_without_changing_bars(tmp_path
         for name, value in (("sales", 200), ("earnings", 2))
     }
     assert {f"normalized/{MONTHLY}", f"normalized/{STATEMENTS}"} <= set(market["source_refs"])
+
+
+def _ctl(key: str, val: Any, lo: Any, hi: Any, step: Any) -> dict[str, Any]:
+    return {
+        "parameter_key": key,
+        "value_type": "integer" if type(val) is int else "number",
+        "current_value": val,
+        "allowed_range": {"min": lo, "max": hi},
+        "step": step,
+    }
+
+
+def _screened_card_artifact(
+    strategy_id: str,
+    *,
+    inputs: list[dict[str, Any]],
+    screen_steps: list[dict[str, Any]],
+    signal: dict[str, Any],
+    symbols: list[str] | None = None,
+    extra_params: dict[str, Any] | None = None,
+    extra_controls: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "w": 5,
+        "z": 0.0,
+        "h": 5,
+        "pool_min": 1,
+        "pool_history": 5,
+        "pool_window": 5,
+        "pool_liquidity": 1_000.0,
+        "pool_count": 60,
+        **(extra_params or {}),
+    }
+    controls = [
+        _ctl("w", 5, 2, 60, 1),
+        _ctl("z", 0.0, -2.0, 3.0, 0.1),
+        _ctl("h", 5, 1, 30, 1),
+        _ctl("pool_min", 1, 1, 50, 1),
+        _ctl("pool_history", 5, 1, 252, 1),
+        _ctl("pool_window", 5, 1, 60, 1),
+        _ctl("pool_liquidity", 1_000.0, 0.0, 100_000_000.0, 100.0),
+        _ctl("pool_count", 60, 1, 60, 1),
+        *(extra_controls or []),
+    ]
+    immutable = {
+        "market": "TW",
+        "symbols": symbols or ["2330.TW", "2317.TW"],
+        "bar_frequency": "1d",
+        "data_source": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "order_quantity": 10,
+        "quantity_type": "SHARES",
+    }
+    artifact: dict[str, Any] = {
+        "artifact_schema_version": "1.0",
+        "artifact_id": f"art-{strategy_id}",
+        "strategy_id": strategy_id,
+        "version": "1.0.0",
+        "algorithm_ref": {
+            "engine": "lean",
+            "repository": "ajoe734/pantheon",
+            "commit": "1cfaf933fbcc119605a455ebea483d54d2521ebb",
+            "path": "services/registry/strategy_artifact.py",
+            "entrypoint": "services.registry.strategy_artifact:evaluate_strategy_action",
+            "logic_interpreter": "services.registry.strategy_artifact:evaluate_strategy_action",
+            "signal_interface": "services.execution.lean_runtime.paper_signal_producer:Strategy",
+            "signal_schema_version": "1.0",
+        },
+        "strategy_logic": {
+            "kind": "factor_rule_v1",
+            "inputs": inputs,
+            "screen": {
+                "version": "candidate_screen.v1",
+                "min_size": {"const_param": "pool_min"},
+                "eligibility": {
+                    "min_history_bars": {"const_param": "pool_history"},
+                    "liquidity_window": {"const_param": "pool_window"},
+                    "min_median_traded_value": {"const_param": "pool_liquidity"},
+                },
+                "steps": screen_steps,
+            },
+            "signal": signal,
+            "entry": {"long_when": {"op": "gt", "args": [{"ref": "signal"}, {"const_param": "z"}]}, "short_when": None},
+            "exit": {"max_holding_bars": {"const_param": "h"}, "flat_when": None},
+            "strength": {"op": "clip01", "args": [{"op": "abs", "args": [{"ref": "signal"}]}]},
+        },
+        "parameters": {**params, **immutable},
+        "mutation_surface": {
+            "controls": controls,
+            "immutable_parameters": list(immutable.keys()),
+        },
+        "lineage": {
+            "source_strategy_spec_id": f"spec-{strategy_id}",
+            "source_run_ids": ["run-distill-1"],
+            "source_dataset_refs": ["daily_bars:gmd-2026-10-30-aaaaaaaaaaaa"],
+        },
+        "provenance_refs": ["distill:card-1"],
+    }
+    validate_strategy_artifact(artifact)
+    fr.assert_governed_feature_inputs(artifact["strategy_logic"])
+    return artifact
+
+
+def _revenue_card_artifact(strategy_id: str, *, symbols: list[str] | None = None) -> dict[str, Any]:
+    return _screened_card_artifact(
+        strategy_id,
+        symbols=symbols,
+        inputs=[
+            {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+            {"name": "rev_yoy", "dataset": MONTHLY, "field": "yoy", "availability_lag_days": 10},
+        ],
+        screen_steps=[
+            {"kind": "filter", "refresh": "monthly",
+             "expression": {"op": "gt", "args": [{"ref": "rev_yoy"}, {"const_param": "rev_min"}]}},
+        ],
+        signal={"op": "add", "args": [{"ref": "rev_yoy"}, {"op": "ts_mean", "args": [{"ref": "close"}, {"const_param": "w"}]}]},
+        extra_params={"rev_min": 0.0},
+        extra_controls=[_ctl("rev_min", 0.0, -10.0, 10.0, 0.1)],
+    )
+
+
+def _statements_card_artifact(strategy_id: str, *, symbols: list[str] | None = None) -> dict[str, Any]:
+    return _screened_card_artifact(
+        strategy_id,
+        symbols=symbols,
+        inputs=[
+            {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+            {"name": "eps_val", "dataset": QUARTERLY, "field": "eps", "availability_lag_days": 45},
+        ],
+        screen_steps=[
+            {"kind": "filter", "refresh": "quarterly",
+             "expression": {"op": "gt", "args": [{"ref": "eps_val"}, {"const_param": "eps_min"}]}},
+        ],
+        signal={"ref": "eps_val"},
+        extra_params={"eps_min": 0.0},
+        extra_controls=[_ctl("eps_min", 0.0, -10.0, 100.0, 0.5)],
+    )
+
+
+def _price_card_artifact(strategy_id: str, *, symbols: list[str] | None = None) -> dict[str, Any]:
+    return _screened_card_artifact(
+        strategy_id,
+        symbols=symbols,
+        inputs=[
+            {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+            {"name": "volume", "dataset": "tw_price_daily", "field": "volume", "availability_lag_days": 0},
+        ],
+        screen_steps=[
+            {"kind": "rank", "side": "top", "count": {"const_param": "pool_count"},
+             "refresh": "daily", "expression": {"ref": "volume"}},
+        ],
+        signal={"op": "ts_zscore", "args": [{"ref": "close"}, {"const_param": "w"}]},
+    )
+
+
+def _draft_card_entry(registry_id: str, artifact: dict[str, Any], *, tenant_id: str = "tenant-a") -> dict[str, Any]:
+    spec = _strategy_spec(strategy_id=artifact["strategy_id"])
+    spec["data_dependencies"] = [{"ref": "gmd-2026-10-30-aaaaaaaaaaaa", "kind": "dataset"}]
+    spec["metadata"] = {
+        "card_wiring": {"status": "gate_ready", "reason": "compiled_rule_bound"},
+        "strategy_artifact": artifact,
+        "strategy_artifact_checksum": strategy_artifact_checksum(artifact),
+        "backtest_dataset": {
+            "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "binding": "governed_reference",
+            "scope": "all_governed_tw",
+        },
+    }
+    return {
+        "registry_id": registry_id,
+        "strategy_id": artifact["strategy_id"],
+        "version": "1.0.0",
+        "artifact_type": "strategy_spec",
+        "artifact_state": "draft",
+        "checksum": f"sha256:{registry_id}",
+        "updated_at": "2026-12-10T00:00:00Z",
+        "metadata": {"tenant_id": tenant_id, "strategy_spec": spec},
+    }
+
+
+def _recording_registrar() -> tuple[Any, list[dict[str, Any]]]:
+    calls: list[dict[str, Any]] = []
+    approvals: dict[str, dict[str, Any]] = {}
+
+    class StubRegistrar:
+        proposer_id = "research-proposer"
+        gate_id = "paper-gate"
+        governance_url = "http://gov.test"
+        registry_url = "http://registry.test"
+
+        @staticmethod
+        def _proposer_token_var() -> str:
+            return "RESEARCH_GOVERNANCE_PROPOSER_TOKEN"
+
+        @staticmethod
+        def _gate_token_var() -> str:
+            return "RESEARCH_GOVERNANCE_GATE_TOKEN"
+
+        def _read_optional(self, **kw: Any) -> Any:
+            calls.append({"op": "_read_optional", **kw})
+            return approvals.get(kw["url"])
+
+        def owner_call(self, **kw: Any) -> dict[str, Any]:
+            import urllib.parse
+
+            calls.append({"op": "owner_call", **kw})
+            step = kw["step"]
+            if step == "advance_card_spec_candidate":
+                return {"entry": {
+                    "registry_id": kw["url"].split("/")[-2],
+                    "version": "1.0.0",
+                    "artifact_state": "candidate",
+                    "updated_at": "2026-12-10T00:01:00Z",
+                }}
+            if step == "propose_card_approval":
+                body = kw["body"]
+                apv = {
+                    "decision_id": body["decision_id"],
+                    "version": 1,
+                    "decision_state": "proposed",
+                    "expires_at": body["expires_at"],
+                }
+                approvals[f"{self.governance_url}/api/governance/approvals/{body['decision_id']}"] = apv
+                return dict(apv)
+            if step == "review_card_approval":
+                return {"version": 2, "decision_state": "under_review", "expires_at": "2026-12-13T00:00:00Z"}
+            if step == "decide_card_approval":
+                return {"version": 3, "decision_state": "decided", "decision": "approved",
+                        "expires_at": "2026-12-13T00:00:00Z"}
+            if step == "advance_card_spec_approved":
+                rid = urllib.parse.unquote(kw["url"].split("/")[-2])
+                return {"entry": {
+                    "registry_id": rid,
+                    "strategy_id": f"strat-{rid}",
+                    "version": "1.0.0",
+                    "checksum": f"sha256:{rid}",
+                    "artifact_state": "approved",
+                    "approval_decision_id": kw["body"]["approval_decision_id"],
+                    "approver": self.gate_id,
+                    "approved_at": "2026-12-10T00:02:00Z",
+                }}
+            raise AssertionError(f"unexpected step {step}")
+
+    return StubRegistrar(), calls
+
+
+def _trading_days(count: int, end_day: str) -> list[str]:
+    days: list[str] = []
+    cur = date.fromisoformat(end_day)
+    while len(days) < count:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    return sorted(days)
+
+
+def _daily_dataset(symbols: list[str], days: list[str], *, close: float = 100.0) -> dict[str, Any]:
+    records = [
+        {
+            "instrument": sym,
+            "date": day,
+            "open": close - 1.0,
+            "high": close + 2.0,
+            "low": close - 2.0,
+            "close": close + idx * 0.1,
+            "volume": 50_000.0,
+            "traded_value": 5_000_000.0,
+            "available_time": f"{day}T08:00:00Z",
+        }
+        for sym in symbols
+        for idx, day in enumerate(days)
+    ]
+    return {
+        "dataset_id": f"gmd-{days[-1]}-fixture000001",
+        "source_dataset_refs": [f"daily_bars:gmd-{days[-1]}-fixture000001"],
+        "data_frequency": "daily",
+        "records": records,
+    }
+
+
+def _attested_owner(sessions: list[str]) -> dict[str, Any]:
+    return {
+        "schema_version": "survivorship_attestation.v1",
+        "store": "daily_bars",
+        "evidence_digest": "sha256:fixture",
+        "includes_delisted": True,
+        "includes_suspended": True,
+        "window": {"first": sessions[0], "last": sessions[-1], "sessions": len(sessions)},
+        "delisted": {"attested": True, "reasons": [], "gaps": []},
+        "suspended": {"attested": True, "reasons": [], "gaps": [], "non_traded": {"sessions": {}, "status_unknown": {}}},
+    }
+
+
+def test_market_from_dataset_attaches_fundamentals_dedup_metadata_and_source_refs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    days = _trading_days(10, "2026-06-12")
+    symbols = ["2330.TW", "2317.TW", "2454.TW"]
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    # Duplicate run-day rows for 2330; 2317 covered after first session; 2454 uncovered; 9999 outside boundary.
+    _write(
+        tmp_path, MONTHLY, "2026-06-02",
+        _filing(MONTHLY, symbol="2330.TWSE", event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                ingest_time="2026-06-02T01:00:00Z", revenue=100, mom=1.0, yoy=10.0),
+        _filing(MONTHLY, symbol="2317.TWSE", event="2026-05-31", available_time="2026-06-10T10:00:00Z",
+                ingest_time="2026-06-10T11:00:00Z", revenue=50, mom=0.5, yoy=5.0),
+        _filing(MONTHLY, symbol="9999.TWSE", event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                ingest_time="2026-06-02T01:00:00Z", revenue=77, mom=0.7, yoy=7.0),
+    )
+    _write(
+        tmp_path, MONTHLY, "2026-06-03",
+        _filing(MONTHLY, symbol="2330.TWSE", event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                ingest_time="2026-06-03T01:00:00Z", revenue=120, mom=2.0, yoy=20.0),
+    )
+    _write(
+        tmp_path, STATEMENTS, "2026-05-20",
+        _filing(STATEMENTS, symbol="2330.TWSE", event="2026-03-31", available_time="2026-05-15T10:00:00Z",
+                ingest_time="2026-05-20T01:00:00Z", eps=5.0, gross_margin=0.5, operating_margin=0.4, roe=0.2),
+    )
+    _write(
+        tmp_path, STATEMENTS, "2026-05-21",
+        _filing(STATEMENTS, symbol="2330.TWSE", event="2026-03-31", available_time="2026-05-15T10:00:00Z",
+                ingest_time="2026-05-21T01:00:00Z", eps=6.5, gross_margin=0.55, operating_margin=0.42, roe=0.22),
+    )
+
+    market = tds.market_from_dataset(dataset, root=tmp_path)
+    assert f"normalized/{MONTHLY}" in market["source_refs"]
+    assert f"normalized/{STATEMENTS}" in market["source_refs"]
+
+    f2330 = market["symbols"]["2330.TW"]["features"]
+    assert f2330["tw_monthly_revenue.revenue"] == [
+        {"event_time": "2026-04-30", "available_time": "2026-05-10T10:00:00Z", "value": 120.0}
+    ]
+    assert f2330["tw_monthly_revenue.yoy"] == [
+        {"event_time": "2026-04-30", "available_time": "2026-05-10T10:00:00Z", "value": 20.0}
+    ]
+    assert f2330["tw_quarterly_statements.eps"] == [
+        {"event_time": "2026-03-31", "available_time": "2026-05-15T10:00:00Z", "value": 6.5}
+    ]
+    assert f2330["tw_quarterly_statements.roe"] == [
+        {"event_time": "2026-03-31", "available_time": "2026-05-15T10:00:00Z", "value": 0.22}
+    ]
+    # Uncovered boundary symbol is never imputed or forward-filled.
+    assert "features" not in market["symbols"]["2454.TW"]
+    assert "9999.TW" not in market["symbols"]
+
+    rev_meta = market["fundamentals"][MONTHLY]
+    assert rev_meta["covered_symbols"] == 2
+    assert rev_meta["in_sample_covered_symbols"] == 1  # 2317 available_time 2026-06-10 > cutoff before 2026-06-01
+    assert rev_meta["boundary_symbols"] == 3
+    assert rev_meta["first_available_time"] == "2026-05-10T10:00:00Z"
+    assert rev_meta["value_revision"] == REVISION
+    assert rev_meta["source_refs"] == [f"normalized/{MONTHLY}"]
+    assert rev_meta["fields"]["yoy"]["uncovered_symbols"] == ["2317.TW", "2454.TW"]
+
+    stmt_meta = market["fundamentals"][QUARTERLY]
+    assert stmt_meta["storage_dataset"] == STATEMENTS
+    assert stmt_meta["covered_symbols"] == 1
+    assert stmt_meta["boundary_symbols"] == 3
+    assert stmt_meta["first_available_time"] == "2026-05-15T10:00:00Z"
+    assert stmt_meta["source_refs"] == [f"normalized/{STATEMENTS}"]
+
+
+def test_fundamentals_point_in_time_visibility_before_at_and_after_available_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = _trading_days(12, "2026-05-20")
+    symbols = ["2330.TW", "2317.TW"]
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    # event_time is 2026-03-31, available_time is 2026-05-16T10:00:00Z, ingest_time is 2026-05-20T08:30:00Z.
+    _write(
+        tmp_path, STATEMENTS, "2026-05-20",
+        *[
+            _filing(STATEMENTS, symbol=sym, event="2026-03-31",
+                    available_time="2026-05-16T10:00:00Z", ingest_time="2026-05-20T08:30:00Z",
+                    eps=3.25, gross_margin=0.5, operating_margin=0.4, roe=0.2)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    market = tds.market_from_dataset(dataset, root=tmp_path)
+    daily_screen_stmt_art = _screened_card_artifact(
+        "strat-pit-stmt",
+        symbols=symbols,
+        inputs=[
+            {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+            {"name": "volume", "dataset": "tw_price_daily", "field": "volume", "availability_lag_days": 0},
+            {"name": "eps_val", "dataset": QUARTERLY, "field": "eps", "availability_lag_days": 45},
+        ],
+        screen_steps=[
+            {"kind": "rank", "side": "top", "count": {"const_param": "pool_count"},
+             "refresh": "daily", "expression": {"ref": "volume"}},
+        ],
+        signal={"ref": "eps_val"},
+    )
+
+    # Strictly 1 second before available_time (even though weeks after event_time): invisible!
+    before_dt = "2026-05-16T09:59:59Z"
+    features = {**market["symbols"]["2330.TW"]["features"], "volume": [1000.0]}
+    with pytest.raises(fr.FactorRuleValidationError, match="has no visible observations at decision_time="):
+        fr.resolve_point_in_time_inputs(
+            daily_screen_stmt_art["strategy_logic"], [100.0], features=features, decision_time=before_dt
+        )
+    # Screened replay 1s before available_time: entry input invisible -> hold_reason missing_entry_input.
+    views_before = cp.evaluate_screened_views(daily_screen_stmt_art, market, before_dt)
+    assert views_before["2330.TW"]["hold_reason"].startswith("missing_entry_input:")
+
+    # At exact available_time and 1 second after (both prior to ingest_time): visible with value 3.25!
+    member_art, _ = cp._member_artifact(daily_screen_stmt_art, "tw_price_daily", None)
+    for visible_dt in ("2026-05-16T10:00:00Z", "2026-05-16T10:00:01Z"):
+        resolved = fr.resolve_point_in_time_inputs(
+            member_art["strategy_logic"], [100.0], features=features, decision_time=visible_dt
+        )
+        assert resolved["eps_val"] == (3.25,)
+        view = fr.evaluate_factor_rule_view(
+            member_art, [100.0], features=features, decision_time=visible_dt
+        )
+        assert view["signal"] == pytest.approx(3.25) and view["action"] == "BUY"
+        views_at = cp.evaluate_screened_views(daily_screen_stmt_art, market, visible_dt)
+        assert views_at["2330.TW"]["signal"] == pytest.approx(3.25) and views_at["2330.TW"]["action"] == "BUY"
+
+
+def test_two_of_60_coverage_hold_before_proposal_and_trial_and_daily_card_unaffected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    _write(
+        tmp_path, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    _write(
+        tmp_path, STATEMENTS, "2026-06-01",
+        *[
+            _filing(STATEMENTS, symbol=sym, event="2026-03-31", available_time="2026-05-15T10:00:00Z",
+                    eps=2.5, gross_margin=0.4, operating_margin=0.3, roe=0.15)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    market = tds.market_from_dataset(dataset, root=tmp_path)
+    resolved_payload = {
+        **dataset,
+        "snapshot_id": dataset["dataset_id"],
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": market,
+    }
+
+    store = ReplicationAdmissionStore(tmp_path / "adm")
+    registrar, reg_calls = _recording_registrar()
+    state = ControllerState(
+        controller_id="c", controller_name="alpha-replication-controller",
+        environment="test", tenant_id="tenant-a", deployment={"git_sha": "sha"},
+    )
+    state_store = ControllerStateStore(tmp_path / "state.json")
+    state_store.save(state)
+    resolver_calls: list[dict[str, Any]] = []
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=tmp_path / "state.json", data_dir=tmp_path / "adm",
+        seed_store_path=tmp_path / "none.jsonl", authority=FakeAuthority(),
+        admission_store=store,
+        card_registrar=registrar,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: resolver_calls.append(dict(b)) or resolved_payload,
+    )
+    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+
+    rev_draft = _draft_card_entry("reg-rev-2of60", _revenue_card_artifact("strat-rev-2of60", symbols=symbols))
+    stmt_draft = _draft_card_entry("reg-stmt-2of60", _statements_card_artifact("strat-stmt-2of60", symbols=symbols))
+    px_draft = _draft_card_entry("reg-px-60", _price_card_artifact("strat-px-60", symbols=symbols))
+
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[rev_draft, stmt_draft, px_draft]), \
+         mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
+        result = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+
+    assert len(resolver_calls) == 1  # loaded once for the tick
+    assert [a["registry_id"] for a in result["reconcile"]["card_admissions"]] == ["reg-px-60"]
+    assert result["reconcile"]["card_admissions"][0]["status"] == "admitted"
+    assert store.get_admission("tenant-a", "reg-px-60") is not None
+    assert store.get_admission("tenant-a", "reg-rev-2of60") is None
+    assert store.get_admission("tenant-a", "reg-stmt-2of60") is None
+    # Zero Governance or Registry calls occurred for the two held cards (only the price-only card called registrar).
+    assert {c["body"]["target_id"] for c in reg_calls if isinstance(c.get("body"), dict) and "target_id" in c["body"]} == {"reg-px-60"}
+    assert result["reconcile"]["card_path"]["held_drafts"] == 2
+    assert result["reconcile"]["card_path"]["held_by_missing_dataset"] == {
+        MONTHLY: 1,
+        QUARTERLY: 1,
+    }
+    rev_reason = card_fundamental_coverage_reason(rev_draft, market)
+    assert rev_reason is not None and rev_reason.startswith(f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered=")
+    uncovered = rev_reason.split(":uncovered=", 1)[1].split(",")
+    assert len(uncovered) == 58 and "2330.TW" not in uncovered and "2317.TW" not in uncovered
+
+
+def test_already_admitted_2_of_60_fundamentals_card_deferred_before_gate_and_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+    _write(
+        tmp_path, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    market = tds.market_from_dataset(dataset, root=tmp_path)
+    resolved_payload = {
+        **dataset,
+        "snapshot_id": dataset["dataset_id"],
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": market,
+    }
+
+    authority = FakeAuthority()
+    queue = AlphaReplicationQueue(tmp_path / "q")
+    worker = AlphaRevalidationWorker(
+        queue, tmp_path / "q", authority=authority, registry_url="http://registry.test",
+        lease_seconds=300, dataset_resolver=lambda b: resolved_payload,
+        memory_probe=lambda: (100 * 1024 * 1024, 768 * 1024 * 1024),
+    )
+    worker._backtest_run_store = mock.Mock()
+    art = _revenue_card_artifact("strat-rev-adm", symbols=symbols)
+    payload = _queue_payload(tenant_id="tenant-a", strategy_spec_id="reg-rev-adm", strategy_id=art["strategy_id"])
+    payload["source_kind"] = "card"
+    spec = _strategy_spec(strategy_id=art["strategy_id"])
+    spec["data_dependencies"] = [{"ref": "gmd-2026-10-30-aaaaaaaaaaaa", "kind": "dataset"}]
+    spec["metadata"] = {
+        "card_wiring": {"status": "gate_ready", "reason": "compiled_rule_bound"},
+        "strategy_artifact": art,
+        "strategy_artifact_checksum": strategy_artifact_checksum(art),
+        "backtest_dataset": {
+            "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "binding": "governed_reference",
+            "scope": "all_governed_tw",
+        },
+    }
+    entry = _registry_entry(payload, spec)
+    queue.enqueue(payload)
+
+    gate_calls: list[Any] = []
+    with mock.patch.object(worker, "_fetch_strategy_spec_entry", return_value=entry), \
+         mock.patch("services.research.replication.gate.ReplicationGate.evaluate_candidate",
+                    side_effect=lambda *a, **k: gate_calls.append(a) or FakeGateResponse(passed=False)):
+        result = worker.run_once(tenant_id="tenant-a")
+
+    stored = queue.get_entry("tenant-a", "reg-rev-adm")
+    assert stored is not None and stored["status"] == "pending" and stored["attempt_count"] == 0
+    assert result["card_evaluations"] == 0 and gate_calls == []
+    assert authority.tasks == {} and authority.runs == {}
+    assert result["deferred"][0]["reason"].startswith(f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered=")
+
+
+def test_coverage_hold_when_observation_only_available_after_in_sample_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = _trading_days(8, "2026-06-12")
+    symbols = ["2317.TW", "2330.TW"]
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+    # First trading session is days[0]; cutoff is midnight Taipei - 1us before days[0].
+    # 2330 is available before days[0]; 2317 is only available on days[0] morning (after cutoff).
+    _write(
+        tmp_path, MONTHLY, "2026-06-05",
+        _filing(MONTHLY, symbol="2330.TWSE", event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                revenue=100, mom=1.0, yoy=10.0),
+        _filing(MONTHLY, symbol="2317.TWSE", event="2026-05-31", available_time=f"{days[0]}T01:00:00Z",
+                revenue=80, mom=0.5, yoy=5.0),
+    )
+    market = tds.market_from_dataset(dataset, root=tmp_path)
+    draft = _draft_card_entry("reg-late-avail", _revenue_card_artifact("strat-late-avail", symbols=symbols))
+    reason = card_fundamental_coverage_reason(draft, market)
+    assert reason == f"needs_data:{MONTHLY}.yoy:coverage=1/2:uncovered=2317.TW"
+
+
+def test_fully_covered_fundamentals_card_admitted_and_evaluated_through_vectorbt_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 530 weekday sessions span >=735 calendar days so the 2-year / 480-bar PIT floor passes.
+    days = _trading_days(530, "2026-11-06")
+    symbols = ["0050.TW", "2317.TW", "2330.TW"]
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    # Write monthly revenue observations covering all 3 symbols before days[0] and across the 2-year window.
+    rev_rows = []
+    for yr, mo in [(2024, m) for m in range(6, 13)] + [(2025, m) for m in range(1, 13)] + [(2026, m) for m in range(1, 11)]:
+        ev = f"{yr}-{mo:02d}-28"
+        ny, nm = (yr + 1, 1) if mo == 12 else (yr, mo + 1)
+        av = f"{ny}-{nm:02d}-10T10:00:00Z"
+        for sym in symbols:
+            rev_rows.append(_filing(MONTHLY, symbol=sym, event=ev, available_time=av, revenue=100 + mo, mom=1.0, yoy=10.0 + mo))
+    _write(tmp_path, MONTHLY, "2026-11-05", *rev_rows)
+
+    market = tds.market_from_dataset(dataset, root=tmp_path)
+    art = _revenue_card_artifact("strat-full-rev", symbols=symbols)
+    draft = _draft_card_entry("reg-full-rev", art)
+    assert card_fundamental_coverage_reason(draft, market) is None
+
+    # Direct build_gate_dataset_resolver check: 1/3 fails closed with needs_data, full coverage succeeds.
+    from services.research import governed_market_dataset as gmd
+
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        resolver = build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(tmp_path)})
+        resolved = resolver({
+            "dataset_id": GOVERNED_MARKET_DATASET_ID,
+            "scope": "all_governed_tw",
+            "strategy_inputs": art["strategy_logic"]["inputs"],
+        })
+        assert resolved["candidate_pool_market"]["fundamentals"][MONTHLY]["coverage"] == "3/3"
+
+        partial_root = tmp_path / "partial"
+        _write(
+            partial_root, MONTHLY, "2026-11-05",
+            _filing(MONTHLY, symbol="2330.TW", event="2024-09-30", available_time="2024-10-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=10.0),
+        )
+        partial_resolver = build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(partial_root)})
+        with pytest.raises(gmd.GovernedMarketDatasetError) as raised:
+            partial_resolver({
+                "dataset_id": GOVERNED_MARKET_DATASET_ID,
+                "scope": "all_governed_tw",
+                "strategy_inputs": art["strategy_logic"]["inputs"],
+            })
+        assert raised.value.code == "needs_data"
+        assert str(raised.value) == f"needs_data: needs_data:{MONTHLY}.yoy:coverage=1/3:uncovered=0050.TW,2317.TW"
+
+    resolved_payload = {
+        **dataset,
+        "strategy_id": art["strategy_id"],
+        "snapshot_id": dataset["dataset_id"],
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": market,
+    }
+    store = ReplicationAdmissionStore(tmp_path / "adm")
+    registrar, _ = _recording_registrar()
+    owner = CardSpecAdmissionOwner(
+        registrar=registrar,
+        store=store,
+        matcher=lambda e, d: True,
+        readiness=lambda e, d: card_fundamental_coverage_reason(e, market),
+    )
+    outcome = owner.admit(draft, [{"tenant_id": "tenant-a", "demand_id": "dem-1", "persona_id": "persona-1"}])
+    assert outcome["status"] == "admitted"
+
+    pit_days, pit_bars, details = _measure_pit_history(resolved_payload, art)
+    assert pit_days >= 700 and pit_bars >= 480, (pit_days, pit_bars, details)
+
+    bt = run_replication_backtest_protocol(resolved_payload, art, run_id="bt-full-rev")
+    assert bt["status"] == "completed", bt
+    assert bt["history_check"]["sufficient"] is True
+
+
+def test_non_daily_dataset_never_falls_back_to_bare_price_fields_in_lookup_or_pit_history() -> None:
+    bare_features = {
+        "open": [{"event_time": "2026-01-02", "available_time": "2026-01-02T08:00:00Z", "value": 99.0}],
+        "close": [{"event_time": "2026-01-02", "available_time": "2026-01-02T08:00:00Z", "value": 100.0}],
+        "volume": [{"event_time": "2026-01-02", "available_time": "2026-01-02T08:00:00Z", "value": 1000.0}],
+    }
+    assert fr._lookup_raw_feature(bare_features, name="close", dataset="tw_index_daily", field="close") is None
+    assert fr._lookup_raw_feature(bare_features, name="close", dataset=QUARTERLY, field="eps") is None
+    assert fr._lookup_raw_feature(bare_features, name="volume", dataset=MONTHLY, field="yoy") is None
+    assert fr._lookup_raw_feature(bare_features, name="close", dataset="tw_price_daily", field="close") is not None
+
+    idx_art = _screened_card_artifact(
+        "strat-idx-close",
+        inputs=[{"name": "close", "dataset": "tw_index_daily", "field": "close", "availability_lag_days": 0}],
+        screen_steps=[{"kind": "filter", "refresh": "daily",
+                       "expression": {"op": "gt", "args": [{"ref": "close"}, {"const_param": "idx_min"}]}}],
+        signal={"ref": "close"},
+        extra_params={"idx_min": 0.0},
+        extra_controls=[_ctl("idx_min", 0.0, -5.0, 5.0, 0.1)],
+    )
+    with pytest.raises(fr.FactorRuleValidationError, match="needs_data:tw_index_daily.close"):
+        fr.resolve_point_in_time_inputs(idx_art["strategy_logic"], [100.0], features=bare_features, decision_time="2026-01-02T10:00:00Z")
+
+    days = _trading_days(10, "2026-06-12")
+    ds = _daily_dataset(["2330.TW"], days)
+    ds["candidate_pool_market"] = {
+        "schema_version": "candidate_pool_market.v1",
+        "scope": "all_governed_tw",
+        "source_refs": ["daily_bars:fixture"],
+        "trading_sessions": days,
+        "calendar_coverage_through": days[-1],
+        "symbols": {"2330.TW": {"dataset": "tw_price_daily", "bars": []}},
+    }
+    pit_days, pit_bars, details = _measure_pit_history(ds, idx_art)
+    assert pit_days == 0 and pit_bars == 0
+    assert details["features"]["close"]["missing"] is True
+
+
+def test_daily_price_only_card_unchanged_when_fundamentals_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = _trading_days(10, "2026-06-12")
+    symbols = ["2317.TW", "2330.TW"]
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    market_plain = tds.market_from_dataset(dataset, root=tmp_path / "plain")
+    _write(
+        tmp_path / "with_fund", MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    market_fund = tds.market_from_dataset(dataset, root=tmp_path / "with_fund")
+    art = _price_card_artifact("strat-px-parity", symbols=symbols)
+    replay = cp.ScreenReplay(art, market_fund)
+    cutoff = cp._cutoff(date.fromisoformat(days[-1]))
+    fast_env = replay.step_env(
+        replay.parsed_market()[1]["2330.TW"],
+        art["strategy_logic"]["inputs"],
+        cutoff,
+    )
+    assert fast_env is not None  # daily-price-only card still takes the zero-allocation fast path
+    views_plain = cp.evaluate_screened_views(art, market_plain, days[-1])
+    views_fund = cp.evaluate_screened_views(art, market_fund, days[-1])
+    for sym in symbols:
+        assert views_plain[sym]["action"] == views_fund[sym]["action"]
+        assert views_plain[sym]["signal"] == views_fund[sym]["signal"]
+        assert views_plain[sym]["candidate_pool_snapshot"]["members"] == views_fund[sym]["candidate_pool_snapshot"]["members"]
+
+
+def test_probe_gate_market_fundamentals_read_only_verdicts_and_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import probe_gate_market_fundamentals as probe
+    from services.research import governed_market_dataset as gmd
+
+    days = _trading_days(10, "2026-06-12")
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    store_dir = tmp_path / "store"
+    _write(
+        store_dir, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    cards = [
+        _draft_card_entry("reg-rev", _revenue_card_artifact("strat-rev", symbols=symbols)),
+        _draft_card_entry("reg-px", _price_card_artifact("strat-px", symbols=symbols)),
+    ]
+    cards_file = tmp_path / "cards.json"
+    cards_file.write_text(json.dumps({"items": [{"entry": c} for c in cards]}), encoding="utf-8")
+
+    before_files = sorted(p.relative_to(store_dir).as_posix() for p in store_dir.rglob("*"))
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        rc_held, report_held = probe.run_probe(store_root=store_dir, cards_file=cards_file)
+    after_files = sorted(p.relative_to(store_dir).as_posix() for p in store_dir.rglob("*"))
+    assert before_files == after_files  # strictly read-only
+    assert rc_held == 0
+    assert report_held["datasets"][MONTHLY]["coverage"] == "2/60"
+    assert report_held["datasets"][MONTHLY]["first_available_time"] == "2026-05-10T10:00:00Z"
+    assert report_held["datasets"][MONTHLY]["value_revision"] == REVISION
+    assert len(report_held["cards"]) == 1  # daily-price-only card excluded from fundamentals list
+    assert report_held["cards"][0]["verdict"] == "held"
+    assert report_held["cards"][0]["reason"].startswith(f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered=")
+
+    # Now cover all 60 symbols -> same probe reports served and exits 0.
+    _write(
+        store_dir, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in symbols
+        ],
+    )
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        rc_served, report_served = probe.run_probe(store_root=store_dir, cards_file=cards_file)
+    assert rc_served == 0
+    assert report_served["datasets"][MONTHLY]["coverage"] == "60/60"
+    assert report_served["cards"][0] == {
+        "registry_id": "reg-rev",
+        "strategy_id": "strat-rev",
+        "fundamental_inputs": [{"name": "rev_yoy", "dataset": MONTHLY, "field": "yoy"}],
+        "other_unserved_datasets": [],
+        "verdict": "served",
+        "reason": None,
+    }
+
+    # Unattested survivorship -> probe exits non-zero.
+    unattested_owner = {**_attested_owner(days), "includes_delisted": False, "includes_suspended": False}
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: unattested_owner)
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        rc_bad, report_bad = probe.run_probe(store_root=store_dir, cards_file=cards_file)
+    assert rc_bad == 1 and "survivorship_unattested" in report_bad["errors"]

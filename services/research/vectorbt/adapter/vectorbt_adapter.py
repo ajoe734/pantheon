@@ -2489,6 +2489,8 @@ def _measure_pit_history(
     if logic.get("kind") == "factor_rule_v1":
         from services.registry.factor_rule import (
             BUILT_IN_PRICE_VOLUME_FIELDS,
+            PRICE_VOLUME_DATASETS,
+            _FIELD_OWNER,
             _lookup_raw_feature,
             get_feature_definition,
             collect_expression_refs_and_params,
@@ -2517,6 +2519,10 @@ def _measure_pit_history(
             if isinstance(item, Mapping)
         }
         price_fields = set(BUILT_IN_PRICE_VOLUME_FIELDS) | {"open", "high", "low", "close", "volume"}
+        bar_only_record_keys = price_fields | {
+            "TradeValue", "trade_value", "TradeVolume", "trade_volume", "traded_value",
+            "date", "instrument", "available_time", "event_time", "features",
+        }
         raw_features = dataset.get("features_by_instrument") or dataset.get("features") or {}
         if screened:
             raw_features = {s: p.get("features", {}) for s, p in market_symbols.items()}
@@ -2630,7 +2636,21 @@ def _measure_pit_history(
                 if not isinstance(rec, Mapping) or _norm_key(rec.get("instrument")) != code:
                     continue
                 feats = rec.get("features") if isinstance(rec.get("features"), Mapping) else {}
-                if any(_present(rec.get(k)) or _present(feats.get(k)) for k in {name, fld}):
+                if ds in PRICE_VOLUME_DATASETS or (ds == "TWSE_Normalized" and name == fld and fld in price_fields):
+                    has_val = any(_present(rec.get(k)) or _present(feats.get(k)) for k in {name, fld})
+                else:
+                    feats_val = _lookup_raw_feature(feats, name=name, dataset=ds, field=fld)
+                    has_val = (
+                        _present(feats_val)
+                        or _present(rec.get(f"{ds}.{fld}"))
+                        or _present(rec.get(f"{ds}:{fld}"))
+                        or (
+                            name not in bar_only_record_keys
+                            and _FIELD_OWNER.get(name, ds) == ds
+                            and _present(rec.get(name))
+                        )
+                    )
+                if has_val:
                     stamps_s.append(str(rec.get("date") or "").strip()[:10])
             if stamps_s:
                 dated = [t for t in stamps_s if len(t) == 10]
@@ -2647,7 +2667,7 @@ def _measure_pit_history(
                 min_bars = 0
                 continue
             name, ds, fld = str(item.get("name")), str(item.get("dataset")), str(item.get("field"))
-            if fld in price_fields:
+            if (ds in PRICE_VOLUME_DATASETS or (ds == "TWSE_Normalized" and name == fld)) and fld in price_fields:
                 continue
             lag_days = int(item.get("availability_lag_days") or 0)
             cat_def = get_feature_definition(ds, fld)
