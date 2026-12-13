@@ -485,7 +485,7 @@
       "Documented the executed-decision metadata binding contract and runtime budget delta in services/memory/MEMORY_LAYER_DESIGN_NOTE.md.",
       "Updated admitted services/evolution/tests/test_postmortem_evolution_decision_e2e.py (_run_bridge_with_decisions fake_urlopen) to clear host Capital override env vars, strictly serve Capital GET /api/bindings/pcb-opaque-outbox-001 from verified_binding_owner_env with tenant/auth/source verification, reject unexpected URLs/methods, and assert zero writes on missing Capital credentials and conflicting persona claims."
     ],
-    "contract_boundary": "Whenever persona_capital_binding_id is present at top-level or inside metadata, learning_feedback_bridge verifies Capital GET /api/bindings/{binding_id} against tenant_id, capital_pool_id, and any claimed persona_id. The direct legacy top-level persona_id path (0 Capital GETs) applies only when no persona_capital_binding_id is present anywhere. Raw control characters (<0x20/0x7f) are checked before strip(), whitespace in binding IDs is rejected, and non-object metadata.pool_member fails closed with zero writes. Admitted Evolution E2E test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only keeps the real serialized _decision_to_response payload and fake_urlopen interface while strictly mocking Capital GET /api/bindings/pcb-opaque-outbox-001 from verified_binding_owner_env.",
+    "contract_boundary": "Whenever persona_capital_binding_id is present at top-level or inside metadata, learning_feedback_bridge verifies Capital GET /api/bindings/{binding_id} against tenant_id, capital_pool_id, and any claimed persona_id. The direct legacy top-level persona_id path (0 Capital GETs) applies only when no persona_capital_binding_id is present anywhere. In all attribution paths and Capital binding responses (validated via _validate_capital_binding_row before comparison or caching), raw control characters (<0x20/0x7f) and leading/trailing whitespace on identifiers are rejected rather than trimmed, supplied and returned binding IDs reject any whitespace and explicit empty strings (\"\", distinct from absent/None legacy bindings), and non-object metadata.pool_member fails closed with zero writes. Admitted Evolution E2E test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only keeps the real serialized _decision_to_response payload and fake_urlopen interface while strictly mocking Capital GET /api/bindings/pcb-opaque-outbox-001 from verified_binding_owner_env.",
     "runtime_budget": {
       "cadence": "Unchanged --poll 30",
       "persisted_bytes_per_day": 0,
@@ -545,6 +545,35 @@
           "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/persona/test_tool_experience.py services/persona/test_pool_autonomy_cycle.py",
           "exit_status": 0,
           "result": "369 passed, 10 skipped, 99 warnings, 2 subtests passed in 95.30s",
+          "skip_reason": "External Hindsight container/URL (8) and PostgreSQL usefulness DSN (2) not set in worker host",
+          "scope": "Composed on origin/dev 82c035e38171602021251bd99c7b452cda9b28b4"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && docker compose --profile root config -q && git diff --check origin/dev...HEAD",
+          "exit_status": 0,
+          "result": "passed (compileall, ci_test_inventory ok, check_test_wall_clock ok, compose config ok, git diff --check ok)"
+        }
+      ]
+    },
+    "review_round_3_reopen": {
+      "reopened_head": "480e13fe0660cfc5195ad461d6676cf1fab6f649",
+      "composed_origin_dev": "82c035e38171602021251bd99c7b452cda9b28b4",
+      "findings_addressed": [
+        "P1: _clean_optional_str now rejects leading/trailing whitespace instead of stripping, and _validate_capital_binding_row strictly validates Capital binding_id, tenant_id, capital_pool_id, and persona_id before comparison and cache insertion.",
+        "P1: _clean_binding_id preserves None -> \"\" for legacy records without a binding while failing closed on explicit empty strings (\"\") and whitespace.",
+        "Added regressions in services/research/tests/test_memory_writeback_wiring.py covering whitespace-padded Capital/input identifiers, cache non-insertion, explicit empty binding_id variants, corrected same-source single-pair delivery, legacy absent/None compatibility, and #8875 409 preservation; updated services/memory/MEMORY_LAYER_DESIGN_NOTE.md §4.1.1."
+      ],
+      "validation": [
+        {
+          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/research/tests/test_memory_writeback_wiring.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/postmortems/test_main_routes.py",
+          "exit_status": 0,
+          "result": "110 passed, 17 warnings in 25.45s",
+          "scope": "Composed on origin/dev 82c035e38171602021251bd99c7b452cda9b28b4"
+        },
+        {
+          "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/persona/test_tool_experience.py services/persona/test_pool_autonomy_cycle.py",
+          "exit_status": 0,
+          "result": "369 passed, 10 skipped, 99 warnings, 2 subtests passed in 97.68s",
           "skip_reason": "External Hindsight container/URL (8) and PostgreSQL usefulness DSN (2) not set in worker host",
           "scope": "Composed on origin/dev 82c035e38171602021251bd99c7b452cda9b28b4"
         },

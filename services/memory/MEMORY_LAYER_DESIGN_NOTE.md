@@ -147,10 +147,13 @@ Capital `GET /api/bindings/{binding_id}` while enforcing non-empty same-tenant
 malformed, conflicting, cross-tenant, or metadata-only-owner payloads fail
 closed with retryable errors and never strip or guess from `pcb-`. The direct
 legacy top-level `persona_id` path (without a Capital GET) applies only when no
-`persona_capital_binding_id` is present anywhere. In all attribution paths, raw
-control characters (`< 0x20` or `0x7f`) are checked before trimming, any
-whitespace in binding IDs is rejected, and non-object `metadata.pool_member`
-values fail closed with retryable errors and zero writes.
+`persona_capital_binding_id` is present anywhere. In all attribution paths
+(including Capital binding responses before comparison and caching), raw control
+characters (`< 0x20` or `0x7f`) and leading/trailing whitespace on identifiers
+are rejected rather than trimmed, supplied and returned binding IDs reject any
+whitespace and explicit empty strings (`""`, distinct from absent/`None` legacy
+bindings), and non-object `metadata.pool_member` values fail closed with
+retryable errors and zero writes.
 
 **Runtime budget (`learning-feedback-bridge` Capital binding resolution).**
 The worker retains its existing 30 s poll cadence (`<= 2,880` ticks/day) with zero

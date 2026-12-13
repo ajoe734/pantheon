@@ -33,12 +33,22 @@ def _clean_optional_str(value: Any, field_name: str) -> str:
         raise BindingOwnerResolutionError(
             f"{field_name} contains invalid control characters"
         )
-    return value.strip()
+    if value != value.strip():
+        raise BindingOwnerResolutionError(
+            f"{field_name} must not have leading or trailing whitespace: {value!r}"
+        )
+    return value
 
 
 def _clean_binding_id(value: Any, field_name: str) -> str:
+    if value is None:
+        return ""
     cleaned = _clean_optional_str(value, field_name)
-    if isinstance(value, str) and any(ch.isspace() for ch in value):
+    if not cleaned:
+        raise BindingOwnerResolutionError(
+            f"{field_name} must not be empty"
+        )
+    if any(ch.isspace() for ch in cleaned):
         raise BindingOwnerResolutionError(
             f"{field_name} must not contain whitespace: {value!r}"
         )
@@ -98,6 +108,50 @@ def _capital_headers(*, tenant_id: str = "") -> Dict[str, str]:
     return headers
 
 
+def _validate_capital_binding_row(
+    row: Any,
+    *,
+    binding_key: str,
+    expected_tenant: str,
+) -> Dict[str, str]:
+    """Strictly validate a Capital binding response before comparison or caching."""
+    if not isinstance(row, Mapping):
+        raise BindingOwnerResolutionError(
+            f"Capital binding owner returned malformed payload for {binding_key!r}"
+        )
+    actual_binding_id = _clean_binding_id(row.get("binding_id"), "binding_id")
+    if actual_binding_id != binding_key:
+        raise BindingOwnerResolutionError(
+            f"Capital binding key mismatch: expected {binding_key!r}, got {actual_binding_id!r}"
+        )
+    actual_tenant_id = _clean_optional_str(row.get("tenant_id"), "tenant_id")
+    if not actual_tenant_id:
+        raise BindingOwnerResolutionError(
+            f"Capital binding {binding_key!r} has no non-empty tenant_id"
+        )
+    if expected_tenant and actual_tenant_id != expected_tenant:
+        raise BindingOwnerResolutionError(
+            f"Capital binding tenant mismatch for {binding_key!r}: "
+            f"expected {expected_tenant!r}, got {actual_tenant_id!r}"
+        )
+    actual_pool_id = _clean_optional_str(row.get("capital_pool_id"), "capital_pool_id")
+    if not actual_pool_id:
+        raise BindingOwnerResolutionError(
+            f"Capital binding {binding_key!r} has no non-empty capital_pool_id"
+        )
+    resolved_persona_id = _clean_optional_str(row.get("persona_id"), "persona_id")
+    if not resolved_persona_id:
+        raise BindingOwnerResolutionError(
+            f"Capital binding {binding_key!r} has no non-empty persona_id"
+        )
+    return {
+        "binding_id": actual_binding_id,
+        "persona_id": resolved_persona_id,
+        "tenant_id": actual_tenant_id,
+        "capital_pool_id": actual_pool_id,
+    }
+
+
 def resolve_persona_owner_for_binding(
     binding_id: str,
     *,
@@ -138,47 +192,22 @@ def resolve_persona_owner_for_binding(
             raise BindingOwnerResolutionError(
                 f"Capital binding owner lookup failed for {binding_key!r}: {exc}"
             ) from exc
-        if not isinstance(parsed, Mapping):
-            raise BindingOwnerResolutionError(
-                f"Capital binding owner returned malformed payload for {binding_key!r}"
-            )
-        actual_binding_id = _clean_optional_str(parsed.get("binding_id"), "binding_id")
-        if actual_binding_id != binding_key:
-            raise BindingOwnerResolutionError(
-                f"Capital binding key mismatch: expected {binding_key!r}, got {actual_binding_id!r}"
-            )
-        actual_tenant_id = _clean_optional_str(parsed.get("tenant_id"), "tenant_id")
-        if not actual_tenant_id:
-            raise BindingOwnerResolutionError(
-                f"Capital binding {binding_key!r} has no non-empty tenant_id"
-            )
-        if expected_tenant and actual_tenant_id != expected_tenant:
-            raise BindingOwnerResolutionError(
-                f"Capital binding tenant mismatch for {binding_key!r}: "
-                f"expected {expected_tenant!r}, got {actual_tenant_id!r}"
-            )
-        actual_pool_id = _clean_optional_str(parsed.get("capital_pool_id"), "capital_pool_id")
-        if not actual_pool_id:
-            raise BindingOwnerResolutionError(
-                f"Capital binding {binding_key!r} has no non-empty capital_pool_id"
-            )
-        resolved_persona_id = _clean_optional_str(parsed.get("persona_id"), "persona_id")
-        if not resolved_persona_id:
-            raise BindingOwnerResolutionError(
-                f"Capital binding {binding_key!r} has no non-empty persona_id"
-            )
-        row = parsed
-        if cache is not None:
-            cache[cache_key] = row
-
-    actual_binding_id = _clean_optional_str(row.get("binding_id"), "binding_id")
-    actual_tenant_id = _clean_optional_str(row.get("tenant_id"), "tenant_id")
-    actual_pool_id = _clean_optional_str(row.get("capital_pool_id"), "capital_pool_id")
-    resolved_persona_id = _clean_optional_str(row.get("persona_id"), "persona_id")
-    if not actual_pool_id:
-        raise BindingOwnerResolutionError(
-            f"Capital binding {binding_key!r} has no non-empty capital_pool_id"
+        validated = _validate_capital_binding_row(
+            parsed,
+            binding_key=binding_key,
+            expected_tenant=expected_tenant,
         )
+        if cache is not None:
+            cache[cache_key] = parsed
+    else:
+        validated = _validate_capital_binding_row(
+            row,
+            binding_key=binding_key,
+            expected_tenant=expected_tenant,
+        )
+
+    actual_pool_id = validated["capital_pool_id"]
+    resolved_persona_id = validated["persona_id"]
 
     if expected_pool and actual_pool_id != expected_pool:
         raise BindingOwnerResolutionError(
@@ -190,12 +219,7 @@ def resolve_persona_owner_for_binding(
             f"Capital binding persona mismatch for {binding_key!r}: "
             f"claimed {claimed_persona!r}, owner is {resolved_persona_id!r}"
         )
-    return {
-        "binding_id": actual_binding_id,
-        "persona_id": resolved_persona_id,
-        "tenant_id": actual_tenant_id,
-        "capital_pool_id": actual_pool_id,
-    }
+    return validated
 
 
 def _resolve_decision_attribution(
