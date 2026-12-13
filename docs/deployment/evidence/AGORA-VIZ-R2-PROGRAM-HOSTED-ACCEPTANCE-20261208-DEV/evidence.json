@@ -9,7 +9,8 @@
     "workflow": ".github/workflows/agora-viz-v23-hosted-proof.yml",
     "static_evidence": "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/static-evidence.json",
     "previous_sha256": "dc29497204e6ba36078ec9fd5b3190542aff63b813f90a9211dcd6f7e028c7ce",
-    "finding": "The workflow passes this file via --static-evidence. It lacked expected_identity, so check_identity rejected even a matching observation before login. The existing tests supplied an override."
+    "finding": "The workflow passes this file via --static-evidence. It lacked expected_identity, so check_identity rejected even a matching observation before login. The existing tests supplied an override.",
+    "rechecked_dev": "020fa3c94fb6322376a6d24e8aea44ff535bf44e (#8889). No changes to the workflow, static file, Registry, runner or verifier since the initial diagnosis."
   },
   "backend_sha": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
   "frontend_sha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
@@ -18,7 +19,9 @@
     "Pantheon #8884 (Codex) 278f553d8458730dda07ed3fa3eb9102e94d8a33 is the second parent of backend_sha.",
     "execute-plans #1237 (Claude2) 3a902512898cb71fade78503808c41202c1a36a3 is the second parent of frontend_sha.",
     "execute-plans #1202 (Antigravity) ab38c675e422a9f2f695695a45510a21e3252895. Both reviewed modules and the D1 catalog are byte-identical at frontend_sha.",
-    "execute-plans #1233 (Claude2) 456942531b97d33cbe51c2343d62ac31182c7d9c. AGORA-VIZ-R2-PLUGIN-ARTIFACT-FE-20261212/evidence.json records the same production manifest SHA-256. Its isolated 1.2.0 candidate is absent from the released inventory."
+    "execute-plans #1233 (Claude2) 456942531b97d33cbe51c2343d62ac31182c7d9c. AGORA-VIZ-R2-PLUGIN-ARTIFACT-FE-20261212/evidence.json records the same production manifest SHA-256. Its isolated 1.2.0 candidate is absent from the released inventory.",
+    "Pantheon #8679 (Claude2) 94019151aefce0fd9ea470a68892c078ccbfe5f4 and execute-plans #1213 (Antigravity2) d143962de3ad677fc5a71dc2c0abb8302caa1456 provide the WP7 canonical digest and build manifest.",
+    "Pantheon #8715 (Claude) 19a59f0cba91cb70c12f37e8002ba820d02ef023 and execute-plans #1222 (Claude) 4574d2c8d31693d8f0049fb0e4063cdf2ebe607f provide Registry v4 and its frontend mirror."
   ],
   "registry": {
     "authority": "WP2 #8642 and #1211, immutable v4 from Pantheon #8715 mirrored by execute-plans #1222. Use the highest active version as in core/app_factory.py::_active_registry_release.",
@@ -117,16 +120,33 @@
   },
   "parent_handoff": "Claude retains the 13 journeys and service health checks. WP7 release owner must supply independent D1 review binding the intended graph, ABI and loader to the immutable WP2 Registry successor and release-state evidence before claiming activation, reopen or revoke. Re-derive this inventory from the reviewed build if that changes the release. The runner takes exact FE/BFF SHAs from CLI. No ancestry substitution.",
   "reproduce": [
-    "From Pantheon with the pinned execute-plans checkout in $front, use a fresh $tmpdir and the provisioned Python interpreter.",
+    "Run in Pantheon with the pinned execute-plans checkout in $front, a fresh $tmpdir and the provisioned Python interpreter. Use set -e and export front tmpdir.",
     "gh api repos/ajoe734/execute-plans/actions/runs/49071965500/artifacts --jq ' .artifacts[] | select(.id==16659400131) | [.workflow_run.head_sha,.digest] '",
     "gh api repos/ajoe734/execute-plans/actions/artifacts/16659400131/zip > \"$tmpdir/candidate.zip\"",
     "echo \"3b01add014a4a66b09fc52af14357339e36923c78835067d1357bc412506db34  $tmpdir/candidate.zip\" | sha256sum -c - && python3 -m zipfile -e \"$tmpdir/candidate.zip\" \"$tmpdir/dist\"",
+    "node --input-type=module -e 'import fs from \"node:fs\"; const {digestReleaseDist}=await import(process.env.front+\"/scripts/release-candidate.mjs\"); const dir=process.env.tmpdir+\"/dist\"; const m=JSON.parse(fs.readFileSync(dir+\"/manifest.json\")); for (const [p,meta] of Object.entries(m.profiles)) console.log(p,digestReleaseDist({distDir:dir+\"/\"+p,expectedArtifactDigest:meta.artifactDigestSha256}).fileCount)'",
     "for p in read-only operator-live write-proof; do sha256sum \"$tmpdir/dist/$p/plugin-manifest.json\"; node \"$front/scripts/generate-plugin-manifest.mjs\" --check \"$tmpdir/dist/$p\" || exit 1; done",
+    "cmp \"$tmpdir/dist/read-only/plugin-manifest.json\" \"$tmpdir/dist/operator-live/plugin-manifest.json\" && cmp \"$tmpdir/dist/read-only/plugin-manifest.json\" \"$tmpdir/dist/write-proof/plugin-manifest.json\"",
     "git show f6182f5932bda6f02bed26ae637ac71e591fef1e:services/control-plane/specs/agora/widget_registry.release.json | sha256sum",
     "git -C \"$front\" show ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b:src/agora/widgets/registry.release.json | sha256sum",
+    "git show f6182f5932bda6f02bed26ae637ac71e591fef1e:services/control-plane/specs/agora/widget_registry.v4.json | sha256sum",
+    "git -C \"$front\" show ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b:src/agora/widgets/widget_registry.v4.json | sha256sum",
     "git -C \"$front\" diff --exit-code ab38c675e422a9f2f695695a45510a21e3252895 ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b -- docs/contracts/agora/widget-plugin-catalog.v1.json src/agora/plugins/reviewed",
     ".venv-pantheon/bin/python -c \"import json,sys; from scripts.verify_agora_viz_v22_hosted_acceptance import parse_plugin_manifest; print(parse_plugin_manifest(json.load(open(sys.argv[1]))))\" \"$tmpdir/dist/read-only/plugin-manifest.json\""
   ],
   "baseline_tests": "After #8884, 391 passed, 1 skipped (no frontend node_modules).",
-  "runtime_budget": "No new job, runtime writer or hosted storage growth."
+  "runtime_budget": "No new job, runtime writer or hosted storage growth.",
+  "validation": {
+    "targeted": "timeout 60 .venv-pantheon/bin/python -m pytest -q -p no:cacheprovider --tb=short -k committed_identity scripts/test_run_agora_viz_v23_hosted_proof.py",
+    "targeted_result": "12 passed. Exact inventory reaches the mock login, deliberately returning 401. Undeclared expectation, FE/BFF drift, wrong Registry, missing or extra version, version substitution, swapped file hashes and source or entry pins stop before login.",
+    "contract_setup": [
+      "git clone --quiet --shared --no-checkout \"$front\" \"$tmpdir/fe-check\"",
+      "git -C \"$tmpdir/fe-check\" checkout --quiet --detach ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+      "(cd \"$tmpdir/fe-check\" && timeout 90 env -i HOME=\"$HOME\" PATH=\"$PATH\" npm ci --offline --ignore-scripts --no-audit --no-fund --userconfig=/dev/null)",
+      "mkdir -p \"$tmpdir/test-tmp\""
+    ],
+    "contract_command": "timeout 480 env -i HOME=\"$HOME\" PATH=\"$PATH\" TMPDIR=\"$tmpdir/test-tmp\" AGORA_VIZ_FE_REPO=\"$tmpdir/fe-check\" npm_config_offline=true npm_config_userconfig=/dev/null .venv-pantheon/bin/python -m pytest -q -p no:cacheprovider --tb=short -rs scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+    "contract_result": "404 passed, 0 failed, 0 skipped. An earlier 403-pass run skipped the real checkout case until the isolated FE checkout was provisioned. The local Vite plugin manifest also matched the push artifact byte for byte.",
+    "boundary": "Contract tests use local doubles. No hosted identity, service health or journey was observed."
+  }
 }
