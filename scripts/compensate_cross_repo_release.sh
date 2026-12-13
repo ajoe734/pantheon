@@ -255,6 +255,7 @@ exec {token_fd}<<<"${lease_token}"
 env -i \
   PATH="${PATH}" HOME="${HOME}" LANG=C.UTF-8 \
   PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONSTARTUP= PYTHONINSPECT= \
+  GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
   python3 "${lease_cli}" heartbeat-loop \
     --repository ajoe734/execute-plans \
     --branch environment-coordination \
