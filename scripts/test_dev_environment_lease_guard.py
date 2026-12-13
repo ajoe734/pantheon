@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -677,12 +678,40 @@ def test_rate_limited_heartbeat_loss_preserves_rate_limit_failure_json_for_compe
         assert persisted["rateLimitResetAt"] == "2026-11-14T07:58:56Z"
 
 
-def _make_real_cli_proxy_fixture(root: Path, api_url: str) -> dict[str, Path]:
+class _HeartbeatClock:
+    """Pause inside the first poll after two renewals, until the owner is a zombie."""
+
+    def __init__(self, root: Path, interval: float):
+        self.root = root
+        self.pause_at = 2 * interval
+        self.elapsed = 0.0
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        if self.elapsed == self.pause_at:
+            (self.root / "poll-started").write_text(str(self.elapsed))
+            wait_for_file(self.root / "owner-exited")
+        self.elapsed += seconds
+        (self.root / "clock").write_text(str(self.elapsed))
+
+
+def _make_real_cli_proxy_fixture(
+    root: Path, api_url: str, *, controlled_interval: float | None = None
+) -> dict[str, Path]:
     guard_dir = root / "guard"
     guard_dir.mkdir()
     guard = guard_dir / GUARD_SCRIPT.name
     shutil.copy2(GUARD_SCRIPT, guard)
     adjacent_cli = guard_dir / "dev_environment_lease.py"
+    clock_setup = ""
+    if controlled_interval is not None:
+        clock_setup = (
+            "from pathlib import Path\n"
+            "from test_dev_environment_lease_guard import _HeartbeatClock\n"
+            f"lease.time = _HeartbeatClock(Path({str(root)!r}), {controlled_interval!r})\n"
+        )
     adjacent_cli.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
@@ -691,6 +720,7 @@ def _make_real_cli_proxy_fixture(root: Path, api_url: str) -> dict[str, Path]:
         "argv = list(sys.argv[1:])\n"
         "if argv and argv[0] in ('verify', 'heartbeat-loop', 'acquire', 'release'):\n"
         f"    argv.extend(['--api-url', {api_url!r}])\n"
+        f"{clock_setup}"
         "lease.__file__ = __file__\n"
         "sys.argv = [__file__, *argv]\n"
         "lease.main()\n",
@@ -710,7 +740,9 @@ def _make_real_cli_proxy_fixture(root: Path, api_url: str) -> dict[str, Path]:
 
 
 class _MockGitHubLeaseServer:
-    def __init__(self, initial_state: dict, content_sha: str) -> None:
+    def __init__(
+        self, initial_state: dict, content_sha: str, *, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         self.lock = threading.Lock()
         self.state = dict(initial_state)
         self.content_sha = content_sha
@@ -806,7 +838,7 @@ class _MockGitHubLeaseServer:
                     if request["sha"] != outer.content_sha or outer.deleted_at is not None:
                         self._send(409, {})
                         return
-                    outer.deleted_at = time.monotonic()
+                    outer.deleted_at = clock()
                 self._send(200, {})
 
             def do_PUT(self) -> None:
@@ -1173,29 +1205,33 @@ def test_manual_owner_renews_then_releases_before_next_interval_even_as_zombie(t
     now = datetime.now(timezone.utc)
     initial = _initial_lease_state(now, expires=now + timedelta(seconds=300))
     initial["mode"] = "qualification"
-    server = _MockGitHubLeaseServer(initial, "1" * 40)
+    server = _MockGitHubLeaseServer(
+        initial, "1" * 40, clock=lambda: float((tmp_path / "clock").read_text())
+    )
     server.start()
     owner = subprocess.Popen(["sleep", "20"])
     try:
-        paths = _make_real_cli_proxy_fixture(tmp_path, server.url)
-        paths["state"].write_text(json.dumps({**initial, "contentSha": "1" * 40}))
         interval = 1.5
+        paths = _make_real_cli_proxy_fixture(tmp_path, server.url, controlled_interval=interval)
+        paths["state"].write_text(json.dumps({**initial, "contentSha": "1" * 40}))
         heartbeat = _start_real_heartbeat(paths, interval_seconds=interval, owner_pid=owner.pid)
         try:
             identity = json.loads(paths["heartbeat_identity"].read_text())
             assert identity["ownerPid"] == owner.pid
             assert identity["ownerStartTicks"] > 0
-            deadline = time.monotonic() + 6
-            while server.put_count < 2 and time.monotonic() < deadline:
-                time.sleep(0.05)
+            wait_for_file(tmp_path / "poll-started", timeout=6)
+            exited = float((tmp_path / "poll-started").read_text())
+            assert exited == 2 * interval
             assert server.put_count == 2
             assert server.deleted_at is None
-            exited = time.monotonic()
             owner.terminate()  # Deliberately leave /proc/<pid>/stat present until after release.
+            assert_processes_terminated([owner.pid])
+            assert process_state(owner.pid) == "Z"
+            (tmp_path / "owner-exited").write_text("resume")
             assert heartbeat.wait(timeout=3) == 0, paths["heartbeat_log"].read_text()
-            assert Path(f"/proc/{owner.pid}/stat").read_text().split()[2] == "Z"
+            assert process_state(owner.pid) == "Z"
             assert server.put_count == 2
-            assert exited <= server.deleted_at < exited + interval
+            assert exited < server.deleted_at < exited + interval
             record = json.loads(paths["shutdown"].read_text())
             assert record["reason"] == "owner_exited"
             assert record["ownerStartTicks"] == identity["ownerStartTicks"]
