@@ -1,0 +1,378 @@
+{
+  "task_id": "PAPER-FACTS-WITHOUT-RECOMPUTE-R2-20261213",
+  "step": "RC4 WP4.4 3b-1 (continuation; AC3 uses the real emitter contract)",
+  "owner": "Antigravity",
+  "owner_reassigned_from": "Claude2",
+  "reviewer": "Codex",
+  "source_files": ["services/telemetry/runtime_summary.py"],
+  "emitter_contract_used": {
+    "reference": "paper_runtime._maybe_emit_heartbeat_locked and _maybe_emit_runtime_state_snapshot; test_heartbeat_is_liveness_only_and_state_snapshot_sent_on_change",
+    "heartbeat": "liveness only: never carries account_facts; counted only as a clock for the wait",
+    "runtime_state_snapshot": "carries account_facts (book, or refusal/unsaved facts) only on change",
+    "legacy": "a heartbeat that explicitly carries account_facts (older rows) means the same as a snapshot"
+  },
+  "acceptance": {
+    "AC1": {
+      "what": "with positions_source ledger_book, ledger_cash/ledger_cash_fill_count/ledger_cash_as_of are the book's cash, fill_count and first-seen time (_sync_ledger_cash_from_book, called last in project_event, in _load after JSON/delta replay before any reads, and after _rebuild_positions in _apply_staleness and backfill_open_position_costs).",
+      "tests": [
+        "BookCash.test_cash_and_fill_count_come_from_the_used_book_and_follow_cash_without_a_fill (futures settlement and corporate action cash, no fill)",
+        "BookCash.test_expression_inputs_keep_working_with_the_recovery_off",
+        "BookCash.test_without_a_book_todays_recompute_cash_is_kept",
+        "LoadedBookCashNormalization.*"
+      ],
+      "pre_switch_hosted_comparison": {
+        "receipt": "~/pantheon-acceptance-evidence/unblock-20261213/pre-switch-ledger.json",
+        "sha256": "c4add49362ef584f9c77d021e4a2485017a83ede4dfcaceab159c81db3a579d9",
+        "backend": "0f854c87ab69aa4f1ce59ff29dbb6ac5880ade8d",
+        "result": "GET-only, 4 accounts: cash_delta 0.0 and fill counts 6/8/8/1 equal ledger_book.account_facts; paper-ledger-published-positions exit 0 (3 flat, 1 holding)",
+        "difference_and_right_side": "none; the telemetry and book values were equal, so no side had to be chosen. The worker read the receipt only and had no hosted access.",
+        "known_telemetry_vs_book_semantics": "unrealized futures PnL is not settled into cash and margin is not deducted; book cash is initial cash plus realized PnL minus costs"
+      }
+    },
+    "AC2": {
+      "what": "binding replacement keeps quarter_equity_observations, order_execution_observations and ledger_book only when the incoming book binding_lineage contains every previous binding of the chain; otherwise resets; null lineage never reuses.",
+      "tests": [
+        "ForwardReplacement.test_lineage_containing_the_previous_binding_keeps_series_book_labels_and_counters",
+        "ForwardReplacement.test_lineage_without_the_previous_binding_resets_as_today",
+        "ForwardReplacement.test_null_lineage_never_reuses_the_old_series",
+        "ForwardReplacement.test_a_summary_without_a_book_keeps_todays_reset",
+        "PublishedPredecessorWithRecoveryConnected.* (recovery connected as in main.py: liveness heartbeat first, unsaved snapshot + heartbeats, null lineage first or later, stale unsaved)"
+      ],
+      "recovery_off": "every test patches _recover_paper_account_book to return nothing",
+      "recovery_kept": "code is not deleted: a replacement the recovery verified (and carries no published book) keeps today's behaviour; a published book's lineage always decides, including a null lineage",
+      "recovery_connected": "a published predecessor waits for its book regardless of the recovery (verified_forward no longer bypasses it); the recovery is not consulted while the wait lasts and its order facts of a binding whose book did not prove (_series_floor_binding: nothing older than the discard point) are never merged back by a later recovery or retry. Legacy summaries without a published book keep today's verified_forward behaviour."
+    },
+    "AC3": {
+      "what": "a replacement whose first event carries no published book while the summary holds one puts the old series, book, labels and counters aside in _binding_switch; nothing of them is shown (positions_source ledger_book_unavailable, positions_status unavailable, no ledger_cash, no series, no lineage). Reason ledger_book_awaiting_after_binding_switch until four distinct accepted heartbeats of the new binding (event id not seen before and created_at later than the last counted heartbeat; the first accepted event counts), then ledger_book_pending_after_binding_switch, with or without any snapshot. A proving book restores held + the new binding's own rows; a non-proving or null-lineage book drops the held rows. A refusal (any unavailable_reason that is not paper_ledger_book_unsaved, so all four paper_ledger_*_error codes) is the shown reason at once and never pending; paper_ledger_book_unsaved leaves the wait pending. Another replacement while waiting extends the chain and needs the whole chain in the lineage.",
+      "tests": [
+        "WaitingForTheNewBook.* (heartbeat first, resolve and merge, break, four vs three heartbeats, duplicate and stale heartbeats, unsaved snapshot, unsaved on a heartbeat, each refusal at once and after a heartbeat, another replacement, late old-binding snapshot)",
+        "StaleSnapshots.*",
+        "PublishedPredecessorWithRecoveryConnected.*",
+        "PublishedPredecessorWithRecoveryConnected.test_a_delayed_proving_book_never_hides_a_newer_refusal_and_a_fresh_one_resolves_it; StaleSnapshots.test_a_delayed_book_without_the_recovery_keeps_the_refusal_even_when_it_would_not_prove (stale book, then fresh book; with and without the recovery)"
+      ],
+      "new_reason_code": "ledger_book_awaiting_after_binding_switch (before the bound); readers see positions_status unavailable and fail closed",
+      "stale_facts": "a state fact (book, unsaved or refusal) older than the last unsaved/refusal fact applied (switch.facts_at) is ignored entirely while the wait lasts: it does not resolve the wait, is not stored and cannot clear or replace a newer refusal. The refusal stays shown and the series stay held until a current book (not older) resolves the wait."
+    },
+    "AC4": {
+      "what": "_currency_by_symbol, _broker_by_symbol, _decision_by_key (decision_id, reason_code) and _instrument_by_key are carried with the proof and held with the switch; bounded at 200 rows per map. _bound_label_maps runs once per event before rows are rebuilt: closed rows leave first, published book rows rank 2, and before any book lists positions counted pre-book open quantities (_pre_book_open_qty, ranked 2) track open symbols without recompute maps. Leaving rows are staged in _label_spill (<=200/map) when no book lists positions, the stored book lags _counted_fill_through, a fill gap exists (_counted_fill_ahead), or a rank-2 row leaves; legacy no-book position rows read _label_map_with_spill. The first usable caught-up book pops _pre_book_open_qty and _label_spill.",
+      "tests": [
+        "ForwardReplacement.test_lineage_containing_the_previous_binding_keeps_series_book_labels_and_counters (row currency, broker_id, decision_id, reason_code)",
+        "Labels.test_label_maps_are_bounded_at_200_rows_and_keep_open_positions",
+        "OpenRowLabelsSurviveEviction.* (200 labels, 2330.TW open, 199 round trips, proven rb -> rb2, merge after wait, chained switches)",
+        "OpenRowLabelsSurviveEviction.test_a_row_sold_between_snapshots_is_evicted_before_a_still_open_one",
+        "OpenRowLabelsSurviveEviction.test_fills_newer_than_the_held_book_count_while_a_replacement_waits",
+        "OpenRowLabelsSurviveEviction.test_the_fill_record_holds_only_fills_newer_than_the_book_and_no_book_keeps_none",
+        "OpenRowLabelsSurviveEviction.test_a_buy_delivered_before_the_sale_it_followed_keeps_every_open_rows_labels",
+        "OpenRowLabelsSurviveEviction.test_labels_staged_before_a_replacement_wait_survive_it (single and chained)",
+        "OpenRowLabelsSurviveEviction.test_the_staged_labels_are_bounded_while_a_fill_never_arrives",
+        "OpenRowLabelsSurviveEviction.test_a_book_over_the_row_limit_keeps_the_labels_until_a_book_names_the_open_rows",
+        "OpenRowLabelsSurviveEviction.test_an_expiry_settlement_before_the_next_book_keeps_every_open_rows_labels",
+        "OpenRowLabelsSurviveEviction.test_legacy_no_book_rows_and_first_book_keep_labels_after_201_buys_and_sale (recompute on/off + compare_account)",
+        "OpenRowLabelsSurviveEviction.test_round_trips_before_first_book_keep_held_row_labels_without_recompute_maps (200/450 pairs, recompute on/off + compare_account)"
+      ],
+      "known_limit": "Replaces the earlier 200-row arrival-order limit, now covered. A fill that never arrives leaves the gap open, so up to 200 staged rows per map stay until the binding changes without proof. If more than 200 rows that left a map are waiting on the same gap, the oldest staged rows that are not open are dropped first. A fill without ledger_fill_count shows no gap; the paper ledger runtime always sends it."
+    },
+    "AC5": {
+      "what": "row margin_reserved of a stock future is the latest valuation position_facts initial_margin_reserved (_valuation_margins, per binding, ordered by valuation_as_of, replaced by each valuation); a row without it falls back to the fill metadata margin.",
+      "tests": ["MarginFromTheValuation.*"],
+      "fallback_removed_by": "the 3b-2 release (deletes the recompute and its fill maps) removes the fill-metadata fallback; it must follow a hosted release in which every runtime sends position_facts margins (PAPER-RUNTIME-PRE-EX-MARK-ADJUST-20261212, 3b-0)"
+    },
+    "AC6": {
+      "what": "executed_trade_count, total_trades and last_fill are de-duplicated by fill identity: event ids (_counted_fill_ids, last 1000) and the ledger fill sequence as a watermark (_counted_fill_through) plus _counted_fill_ahead, an exact hex bitmap of counted numbers above the first gap (window 65536); never by cost state and never by marking a gap as seen. A number beyond the window is deduplicated by event id only. A summary without the state is seeded once from the applied fill sequence.",
+      "tests": [
+        "FillIdentity.*",
+        "FillSequenceCoverage.* (501 fills then a replay of fill 1 and 250 with the id window cut)",
+        "FillSequenceCoverage.test_a_run_above_a_gap_longer_than_the_id_window_is_still_covered_after_the_gap_closes (fills 2..1003, then 1, replay of 2); test_more_gaps_than_the_bound_never_count_a_replay_twice",
+        "FillSequenceCoverage.test_many_gaps_never_hide_an_unseen_fill_and_never_count_one_twice; test_the_state_is_bounded_and_a_number_beyond_the_window_marks_no_gap"
+      ]
+    },
+    "AC7": {
+      "what": "the same emitter-shaped stream per hosted account (fills with linked orders, per tick a liveness heartbeat and a runtime_state_snapshot carrying account_facts and performance_telemetry, a second snapshot with changed performance, then heartbeats h1/h2 of the new binding and its proving book snapshot) is replayed on both sides. Baseline: recovery connected (real CanonicalFillHistoryReader), recompute enabled. Candidate: for the whole run the recovery returns nothing, _fold_symbol_cost and _recompute_book_with_corporate_actions are no-ops and the recompute maps are removed after every event.",
+      "tests": [
+        "HostedShapedReplay.test_replacement_without_recovery_gives_what_todays_recovery_gives (asserts full-run counts: recovery 0, fold 0, corporate action recompute 0 for the candidate; recovery >0 and fold >= fills for the baseline)"
+      ],
+      "keys_that_differ_and_why": {
+        "candidate_vs_baseline_on_this_branch": "none among the allowed clocks: summary keys are equal except the recompute and recovery state not carried (the same list as above) plus projection_updated_at and ledger_cash_as_of; ledger_cash, positions, series, counters, labels, lineage and the lineage fill rate are equal (the test asserts this)",
+        "candidate_vs_base_commit_c4a92200_same_stream_recovery_on (one off probe, not a test)": {
+          "method": "one off probe, not a test: the current HostedShapedReplay.stream (fills with trade_decision long_cash, liveness heartbeats, snapshots, h1/h2, proving book, h3) replayed through the frozen base runtime_summary.py (c4a92200, recovery connected) and through the current candidate (recovery returns nothing, recompute folds and maps off)",
+          "differing_keys": {
+            "all_four_accounts": [
+              "_applied_corporate_action_ids",
+              "_book_fill_log",
+              "_book_fill_log_complete",
+              "_cost_applied_fill_count",
+              "_cost_by_symbol",
+              "_counted_fill_ahead",
+              "_counted_fill_ids",
+              "_counted_fill_through",
+              "_decision_by_key",
+              "_paper_account",
+              "_paper_account_fill_watermark",
+              "_paper_account_lineage",
+              "_paper_account_replayed_event_ids",
+              "_positions_by_symbol",
+              "initial_cash",
+              "ledger_book",
+              "ledger_cash_as_of",
+              "projection_updated_at"
+            ],
+            "holder_only_additionally": ["positions"]
+          },
+          "why": {
+            "recompute_and_recovery_state_not_carried_by_design": [
+              "_applied_corporate_action_ids",
+              "_book_fill_log",
+              "_book_fill_log_complete",
+              "_cost_applied_fill_count",
+              "_cost_by_symbol",
+              "_paper_account",
+              "_paper_account_fill_watermark",
+              "_paper_account_lineage",
+              "_paper_account_replayed_event_ids",
+              "_positions_by_symbol",
+              "initial_cash"
+            ],
+            "new_identity_state": ["_counted_fill_ahead", "_counted_fill_ids", "_counted_fill_through"],
+            "_decision_by_key": "differs on all four accounts: the base commit loses the reason_code long_cash (carried only by trade_decision.expression_decision) when the recovery rebuilds the maps from fills at h3; the candidate keeps it (AC4, _keep_proven_labels), so decision_id dec-<fills> now carries reason_code long_cash",
+            "positions": "differs on the holder rt-persona-paper-9a93b9d77c9fb6cbafb8 only: its open row gains reason_code long_cash for the same reason; the flat accounts have no rows. quantity, average_price, currency, broker_id and decision_id are equal",
+            "ledger_book": "only the paper_account field differs (the recovery supplied it at the base commit)",
+            "ledger_cash_as_of": "base commit keeps the recompute's last fill time (2026-12-01T10:06:00Z for rt-3252fa75); the candidate stamps the time the book cash was first seen (2026-12-02T10:02:00Z)",
+            "projection_updated_at": "event clock of the last projected event"
+          },
+          "preserved_reason_code": "long_cash is kept on both current paths; the base commit does not keep it",
+          "_paper_order_history_error": "no longer differs (equal on all paths)",
+          "equal": [
+            "ledger_cash (6/8/8/1 fills: 99411.2453125, 116455.28419624998, 101905.27712500001, 9978569.505)",
+            "ledger_cash_fill_count",
+            "quarter_equity_observations",
+            "order_execution_observations",
+            "executed_trade_count",
+            "total_trades",
+            "_currency_by_symbol",
+            "_broker_by_symbol",
+            "paper_account_lineage_binding_ids",
+            "positions on the three flat accounts",
+            "fill rate"
+          ],
+          "current_recovery_on_control_vs_base": {
+            "differing_keys": [
+              "_counted_fill_ahead",
+              "_counted_fill_ids",
+              "_counted_fill_through",
+              "_decision_by_key",
+              "ledger_book",
+              "projection_updated_at"
+            ],
+            "holder_only_additionally": ["positions"],
+            "note": "the control (current code, recovery connected) shows the differences are the intended label retention and new identity state, not the removed recompute"
+          },
+          "calls": {
+            "frozen_base_recovery_on": {
+              "rt-3252fa75": {"recovery": 2, "fold": 12},
+              "rt-3b65a843": {"recovery": 2, "fold": 16},
+              "rt-ad81501b": {"recovery": 2, "fold": 16},
+              "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"recovery": 2, "fold": 2}
+            },
+            "current_recovery_on_control_including_h3": {
+              "rt-3252fa75": {"recovery": 3, "fold": 18},
+              "rt-3b65a843": {"recovery": 3, "fold": 24},
+              "rt-ad81501b": {"recovery": 3, "fold": 24},
+              "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"recovery": 3, "fold": 3}
+            },
+            "candidate": "recovery 0, fold 0, corporate_action_recompute 0 for all four"
+          },
+          "fill_rate": "1.0 on all three paths (frozen base, current recovery-on control, candidate) for all four accounts"
+        }
+      },
+      "per_account": {
+        "rt-3252fa75": {"fills": 6, "candidate_calls": {"recovery": 0, "fold": 0, "corporate_action_recompute": 0}, "fill_rate_with_recovery": 1.0, "fill_rate_without_recovery": 1.0, "quarter_rows": 2, "order_facts": 12, "ledger_cash_with_recovery": 99411.2453125, "ledger_cash_without_recovery": 99411.2453125, "fill_rate_base_commit": 1.0},
+        "rt-3b65a843": {"fills": 8, "candidate_calls": {"recovery": 0, "fold": 0, "corporate_action_recompute": 0}, "fill_rate_with_recovery": 1.0, "fill_rate_without_recovery": 1.0, "quarter_rows": 2, "order_facts": 16, "ledger_cash_with_recovery": 116455.28419624998, "ledger_cash_without_recovery": 116455.28419624998, "fill_rate_base_commit": 1.0},
+        "rt-ad81501b": {"fills": 8, "candidate_calls": {"recovery": 0, "fold": 0, "corporate_action_recompute": 0}, "fill_rate_with_recovery": 1.0, "fill_rate_without_recovery": 1.0, "quarter_rows": 2, "order_facts": 16, "ledger_cash_with_recovery": 101905.27712500001, "ledger_cash_without_recovery": 101905.27712500001, "fill_rate_base_commit": 1.0},
+        "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"fills": 1, "candidate_calls": {"recovery": 0, "fold": 0, "corporate_action_recompute": 0}, "fill_rate_with_recovery": 1.0, "fill_rate_without_recovery": 1.0, "quarter_rows": 2, "order_facts": 2, "ledger_cash_with_recovery": 9978569.505, "ledger_cash_without_recovery": 9978569.505, "fill_rate_base_commit": 1.0}
+      },
+      "fill_rate_note": "fill rate is the lineage fill rate on the replay (1.0 on all three: baseline, base commit and candidate). Hosted numeric fill rates were not read (no hosted access); the operator acceptance task records them.",
+      "full_run_calls": {
+        "baseline": {
+          "rt-3252fa75": {"recovery": 2, "fold": 12},
+          "rt-3b65a843": {"recovery": 2, "fold": 16},
+          "rt-ad81501b": {"recovery": 2, "fold": 16},
+          "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"recovery": 2, "fold": 2}
+        },
+        "candidate": "recovery 0, fold 0, corporate_action_recompute 0 for all four accounts",
+        "baseline_note": "frozen base c4a92200 with recovery; the current recovery-on control (including h3) is 3 recoveries and folds 18/24/24/3",
+        "current_recovery_on_control": {
+          "rt-3252fa75": {"recovery": 3, "fold": 18},
+          "rt-3b65a843": {"recovery": 3, "fold": 24},
+          "rt-ad81501b": {"recovery": 3, "fold": 24},
+          "rt-persona-paper-9a93b9d77c9fb6cbafb8": {"recovery": 3, "fold": 3}
+        }
+      }
+    },
+    "AC8": {
+      "what": "no code deleted: recovery, recompute, cost backfill and the corporate-action mark adjustment are untouched; only additions and the replacement of the duplicate gate and the four label-map writes. A summary without a ledger_book keeps today's behaviour (legacy no-book position rows retain labels via _label_map_with_spill while maps stay bounded); the recovery's own series/labels are not touched.",
+      "not_carried_by_design": "_corporate_action_log and _applied_corporate_action_ids are not carried across a replacement without the recovery (they belong to the recompute and the mark adjustment; the runtime marks are adjusted by 3b-0)"
+    },
+    "AC9": {
+      "what": "acceptance/probes/paper-ledger-published-positions also judges summary_ledger_cash and summary_ledger_cash_fill_count against the ledger file cash and fill_count (1e-6) and summary_row_currency for every open row; no new probe id.",
+      "tests": ["acceptance/test_paper_ledger_published_positions.py::test_ledger_cash_and_row_currency_are_judged"]
+    },
+    "AC10": {
+      "budget": {
+        "new_job": false,
+        "new_writer": false,
+        "new_table": false,
+        "new_file": false,
+        "summary_writes_per_day": "unchanged: no new event triggers a write; an unchanged resend keeps ledger_cash_as_of and the counted-id list so the summary content is identical (test_sixty_resends_of_the_same_revision_change_nothing_but_the_heartbeat_keys passes unchanged except the existing book keys)",
+        "label_maps": "at most 200 rows each (4 maps) per summary",
+        "label_spill": "_label_spill: present only while no stored book lists positions (before the first usable book or positions=None over the row limit), while the stored book lags _counted_fill_through, while a ledger fill number is missing, or while a rank-2 row had to leave, and a map exceeds 200 rows; capped at 200 rows per map (at most 400 label rows per map during staging, dropped once a usable caught-up book lists open rows). No new writes.",
+        "pre_book_open_qty": "_pre_book_open_qty: net open quantity per key from counted fills before the first usable book, bounded at 400 entries (2 * _LABEL_MAP_LIMIT), deleted as soon as a usable book lists positions; no new writes.",
+        "counted_fill_ids": "at most 1000 short strings per summary plus a sequence bitmap of at most 8 KiB (16384 hex chars), zero in the normal contiguous case",
+        "binding_switch": "present only while a replacement waits for its book; holds the previous series, book and maps once, plus at most 4 heartbeat ids",
+        "valuation_margins": "one row per open future per summary",
+        "fills_since_book": "_fills_since_book: [ledger_fill_count, row key, quantity] of counted fills newer than the stored book, only for summaries with a book or a pending switch; pruned at the next fill after a newer book, at most 1000 entries. Not a label map; no new writes."
+      }
+    },
+    "AC11": {
+      "status": "not claimed: hosted acceptance (extended probe exit 0 on hosted dev, first hosted pool publish after the release) is a later operator task. This task is reported as source merged or deployed only."
+    },
+    "AC12": {
+      "changed_assertions": [
+        {
+          "file": "services/telemetry/test_runtime_summary_ledger_book.py",
+          "test": "OnlyBookSourcedKeysDependOnTheBook.test_every_other_summary_key_is_identical_with_and_without_the_new_fields",
+          "change": "ledger_cash/ledger_cash_fill_count/ledger_cash_as_of added; on recovery_error=True also executed_trade_count/total_trades/last_fill/_counted_fill_ids/_book_fill_log_complete with explicit decoupled/withheld-recompute assertions",
+          "why": "step 3b-1 makes cash book-sourced (AC1) and decouples accepted fill facts from non-validation recovery errors for a used published book while withholding recompute and keeping no-book gating (recovery_error=False unchanged)"
+        },
+        {
+          "file": "services/telemetry/test_runtime_summary_projection.py",
+          "test": "TestValuationFailureProjection.test_failure_scoped_to_missing_symbols",
+          "change": "the second fill event gets its own created_at",
+          "why": "the fixture derives event_id from created_at, so its two different fills had the same id; fills are now counted once per event id (AC6). The assertions are unchanged."
+        }
+      ],
+      "removed_or_weakened_tests": 0
+    }
+  },
+  "design_notes_for_review": [
+    "Heartbeats are only a clock; a heartbeat of the replaced binding is rejected by the existing rollover guard before it can count.",
+    "Cash is removed (not kept stale) only while a replacement waits; an ordinary refusal of a used book leaves the last book cash and today's refusal behaviour.",
+    "Proof order on a replacement: a published book's lineage decides; with no book, a recovery-verified forward keeps today's behaviour; with neither and a held book, the replacement waits; with no held book it resets as today.",
+    "ledger_book revisions keep the existing rule: a same-account lower revision never replaces a higher one, including after a resolved wait."
+  ],
+  "verification": {
+    "python": "/tmp/v12 venv (pytest 9.2.0)",
+    "commands": [
+      "pytest services/telemetry -> 829 passed, 3 skipped (exit 0)",
+      "pytest services/control-plane/bff/agora/performance/test_performance.py services/control-plane/bff/pm12/test_holdings_serving_binding.py services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/trade_journey/test_canonical_paper_lifecycle_integration.py services/execution/lean_runtime/test_expression_inputs.py services/control-plane/bff/tests/test_trading_performance_ledger_book.py services/control-plane/bff/tests/test_quarterly_rank_ledger_gaps.py acceptance/test_paper_ledger_published_positions.py -> 214 passed, 6 skipped (exit 0)",
+      "pytest services/execution/lean_runtime/test_paper_runtime.py -k heartbeat_is_liveness_only -> 1 passed (emitter contract)"
+    ],
+    "hosted_access": "none"
+  },
+  "review_round_2": "Addresses the four findings of review 6316843205: recovery no longer bypasses a published predecessor's wait; stale unsaved snapshot ordering; fill sequence watermark; open-row label protection; AC7 against a recovery-enabled baseline.",
+  "review_round_3": "Addresses review 6316962079: stale book gated by facts_at; open-row label protection across chained switches; fill sequence ranges; AC7 same stream on both sides with recompute and recovery disabled for the full candidate run.",
+  "review_round_4": {
+    "addresses": "PR #8876 review of c3e424e4 (3 findings)",
+    "finding_1_AC2": "_unproven_series_bindings (only the replaced chain) is replaced by _series_floor_binding: the binding at which a series was discarded, set in the immediate and the pending-resolution path (null lineage, lineage without the chain, or account conflict). The recovered order facts are cut to the bindings from the floor on in the recovered lineage (or the current binding alone when the floor is not in it), so the whole discarded history (old and new) stays out after recovery and after a retry. Test: PublishedPredecessorWithRecoveryConnected.test_discarded_predecessor_history_is_not_recovered_again_even_after_a_retry (real CanonicalFillHistoryReader, complete paper_account_snapshot with two linked fills and a successful paper_order_snapshot; old->new proven (4 order facts), third by heartbeat first or by snapshot first, null-lineage third book: 0, a transient read failure then a successful retry: still 0, no quarter series).",
+    "finding_2_AC6": "_counted_fill_ahead is now an exact bitmap (hex) of counted ledger fill numbers above the watermark; a gap is never closed by marking it seen, so 3, 5 and 1 after 2,4,...,514 count (260, recompute quantity 260) and replays do not. Window _COUNTED_FILL_WINDOW=65536 numbers (at most 8 KiB raw); a number beyond the window is identified by event id only and marks no gap. Tests: FillSequenceCoverage.test_many_gaps_never_hide_an_unseen_fill_and_never_count_one_twice, test_the_state_is_bounded_and_a_number_beyond_the_window_marks_no_gap (the two range-cap tests were replaced; they were added in this PR).",
+    "finding_3_AC4_AC7": "_keep_proven_labels: when the recovery rebuilds the label maps from fills and the summary holds a published book, a label the recovered fill data cannot supply (reason_code that only trade_decision.expression_decision carried, a row the fills do not cover) is kept; a decision with another decision_id never inherits it. Summaries without a book are unchanged. HostedShapedReplay now sends the real split (trade_decision.expression_decision reason_code long_cash, fills with decision_id only), a successful paper_order_snapshot, and a heartbeat h3 after the proving book where today's recovery runs again; candidate and baseline are equal and the rows keep long_cash (the base commit loses it at that heartbeat). _paper_order_history_error is no longer in the allowed-difference list.",
+    "verification": [
+      "pytest services/telemetry -> 831 passed, 3 skipped (exit 0)",
+      "pytest bff performance/holdings/portfolio book/trade_journey/expression_inputs/trading_performance/quarterly rank + acceptance probe test -> 220 passed (exit 0)",
+      "pytest test_paper_runtime.py -k 'heartbeat or PaperAccountCarry' -> 28 passed (exit 0)",
+      "the new tests fail on c3e424e4 (9 failures) and pass now"
+    ]
+  },
+  "review_round_5": {
+    "addresses": "PR #8876 review of 351325c5 (2 findings)",
+    "finding_1_AC4_AC9": "_open_label_keys now ranks keys (2 the published book's open rows, 1 rows only the recompute shows open); _trim_label_map evicts unprotected keys first, then recompute-only keys, then book rows, so a stale recompute-only phantom (2199.TW=-10 after a rollover) no longer evicts a still-open published row under the 200 cap. Test: OpenRowLabelsSurviveEviction.test_published_open_rows_outrank_a_stale_recompute_only_key_under_the_cap (fails on 351325c5).",
+    "finding_2_AC7": "evidence keys, equal list, calls and reason code re-derived by replaying the current stream against the frozen base and a recovery-on control",
+    "verification": ["pytest the four telemetry runtime_summary test files -> 238 passed (exit 0)"]
+  },
+  "review_round_6": {
+    "addresses": "Codex review of PR #8876 head 5176dd37a (AC4/AC9: a still-open row lost its labels when several fills fell between state snapshots)",
+    "fix": "_open_label_keys moves the published book's quantities by the fills newer than the book before ranking; a row closed by those fills is evicted first",
+    "verification": [
+      "the sold_between_snapshots (both binding proofs) and fill_record tests fail on 5176dd37a and pass now",
+      "pytest services/telemetry -> 835 passed, 3 skipped (exit 0)",
+      "pytest bff performance/holdings/portfolio book/trade_journey/expression_inputs/trading_performance/quarterly rank + acceptance probe test -> 214 passed, 6 skipped (exit 0)",
+      "pytest test_paper_runtime.py -k 'heartbeat or PaperAccountCarry' -> 28 passed (exit 0)"
+    ],
+    "AC7": "unaffected: every fill of the HostedShapedReplay stream precedes the first book, so _fills_since_book is never written there",
+    "hosted_access": "none"
+  },
+  "review_round_7": {
+    "addresses": "Codex review of PR #8876 head 594c564a5 (AC4/AC9: fills delivered out of sequence evicted a still-open row)",
+    "fix": "one label bound per event instead of one per fill put; rows leaving a map during a fill gap are staged and ranked again",
+    "verification": [
+      "the delivered_before_the_sale (buy-first cases), staged_before_a_wait and staged_bound tests fail on 594c564a5 and pass now",
+      "pytest services/telemetry -> 838 passed, 3 skipped (exit 0)",
+      "pytest bff performance/holdings/portfolio book/trade_journey/expression_inputs/trading_performance/quarterly rank + acceptance probe test -> 214 passed, 6 skipped (exit 0)",
+      "pytest test_paper_runtime.py -k 'heartbeat or PaperAccountCarry' -> 28 passed (exit 0)"
+    ],
+    "AC7": "the HostedShapedReplay test is in the telemetry run and passes; its accounts never exceed 200 rows, so nothing is staged",
+    "hosted_access": "none"
+  },
+  "review_round_8": {
+    "addresses": "Codex review of PR #8876 head 85f48e21e (AC4/AC9: an expiry settlement, a close without a fill, left the closed contract ranked open and a still-open row lost its labels for good)",
+    "fix": "_bound_label_maps also stages the leaving rows when one of them is ranked open on the published book; the next book ranks them again",
+    "verification": [
+      "the expiry_settlement test fails on 85f48e21e without the intermediate snapshot (recompute maps on and off) and passes now; the snapshot control passed before and after",
+      "after merging dev f5d523327: pytest services/telemetry -> 839 passed, 3 skipped (exit 0)",
+      "pytest bff agora performance/holdings/ranking/pm12/portfolio/quarterly rank/trading_performance + expression_inputs + acceptance probe test -> 292 passed (exit 0)",
+      "pytest test_paper_runtime.py -k 'heartbeat or PaperAccountCarry' -> 28 passed (exit 0)",
+      "diff_budget --base origin/dev (exit 0): net production +353, test +1106"
+    ],
+    "AC7": "the HostedShapedReplay test is in the telemetry run and passes; its accounts never exceed 200 rows, so nothing is staged",
+    "AC10": "no new map or writer; _label_spill keeps its bound of 200 rows per label map",
+    "hosted_access": "none"
+  },
+  "review_round_9": {
+    "addresses": "Codex review of PR #8876 head bd86c994b (positions=None over row limit discarded _label_spill)",
+    "fix": "_bound_label_maps stages leaving rows while stored book lists no rows; reranked on next usable book",
+    "verification": ["telemetry 840 passed 3 skipped; readers+probe 219 passed; emitter 28 passed"]
+  },
+  "review_round_10": {
+    "addresses": "Codex review of PR #8876 head 2bfe4004b (AC8/AC4/AC9/AC10: labels dropped before first usable book)",
+    "reproduction_on_2bfe4004b": "4 subtests failed before fix: 201 buys+sale (recompute=True/False) and 200/450 round-trips (recompute=False)",
+    "fix": "added _pre_book_open_qty (bounded <=400, popped when book lists positions), pre-book/behind-book _label_spill staging, and _label_map_with_spill read fallback for legacy no-book position rows without depending on recompute maps",
+    "verification": [
+      "telemetry facts/ledger_book/positions_from_ledger/projection + probe: 271 passed (54+65+152), plus recovery_retry 14, pool_risk 34, persist_cost 6 passed 1 skipped",
+      "downstream readers (8 files incl. probe): 220 passed; emitter contract: 28 passed",
+      "diff_budget --base origin/dev: exit 0"
+    ],
+    "AC7": "unchanged (HostedShapedReplay never exceeds 200 rows; recovery=0, fold=0, corporate_action_recompute=0)",
+    "AC10": "no new job/writer/table/file; label maps <=200, _label_spill <=200/map while pre-book/behind/gapped, _pre_book_open_qty <=400 until first usable book",
+    "residual_not_in_this_task": "WP4.4 stale same-revision refusal (_store_ledger_book) remains tracked separately",
+    "hosted_access": "none"
+  },
+  "review_round_11": {
+    "addresses": "Codex review of PR #8876 head 04b590795 (AC1 fails on upgrade before the next event for full JSON and JSON + delta journal)",
+    "reproduction_on_0f2519258": "settled stock future persisted full JSON and JSON + delta journal from base 0f2519258 now load with backfill_open_position_costs==0, serve 1003144.0752000001 at fill_count=1 from get/list, pass compare_account==[], and perform 0 writes on full JSON load",
+    "fix": "normalize ledger_cash/ledger_cash_fill_count/ledger_cash_as_of from the used book in _load() after JSON load and delta replay (and after _rebuild_positions in _apply_staleness/backfill_open_position_costs); track zero-write normalized keys in _load_normalized_cash_keys for crash-safe subsequent delta patches; preserve no-book, ordinary unavailable, and superseded-book behavior",
+    "verification": [
+      "telemetry runtime_summary 4 files: 252 passed (111 subtests); pool_risk+recovery_retry: 48 passed (25 subtests); persist_cost: 6 passed 1 skipped",
+      "downstream readers+probe (8 files): 220 passed (10 subtests); emitter contract: 28 passed (47 subtests); diff_budget --base origin/dev: exit 0"
+    ],
+    "AC7": "unchanged",
+    "AC10": "no new job/writer/table/file; full JSON load performs 0 disk writes; _load_normalized_cash_keys is in-memory only",
+    "residual_not_in_this_task": "WP4.4 stale same-revision refusal (_store_ledger_book) remains tracked separately",
+    "hosted_access": "none"
+  },
+  "review_round_12": {
+    "addresses": "Codex review of PR #8876 head 2c424d7bae744bad56d2f486158a73f8c5024836 (AC4/5/6/9: post-proof paper_account_futures_recovery_requires_settlement_history gated subsequent fill facts on a published book)",
+    "fix": "decoupled accepted fill facts (dedup, counters, last_fill, pre-book/since-book tracking, labels, fallback instrument descriptor/margin) from non-validation _paper_account_recovery_error on non-superseded published books while preserving _fill_paper_account_mismatch/sequence validation, withholding unsafe fill recompute (_positions_by_symbol, _cost_by_symbol, _book_fill_log, fill cash, CA recompute; _book_fill_log_complete=False), and keeping no-book/superseded-book gating",
+    "tests": [
+      "PublishedPredecessorWithRecoveryConnected.test_post_proof_futures_history_refusal_keeps_new_fill_facts_replay_and_probe",
+      "PublishedPredecessorWithRecoveryConnected.test_post_proof_future_fill_after_history_refusal_keeps_fallback_margin_labels_and_probe",
+      "PublishedPredecessorWithRecoveryConnected.test_published_book_preserves_account_validation_and_no_book_still_gates_fills"
+    ],
+    "verification": [
+      "facts_without_recompute: 61 passed (57 subtests); ledger_book+positions+projection: 194 passed (57 subtests); retry+pool_risk+persist_cost+probe: 77 passed, 1 skipped (25 subtests)",
+      "downstream readers+probe (8 files): 220 passed (10 subtests); emitter/carry: 19 passed (47 subtests); diff_budget --base origin/dev: exit 0"
+    ],
+    "AC7": "unchanged",
+    "AC10": "unchanged (no new job/writer/table/file)",
+    "residual_not_in_this_task": "WP4.4 stale same-revision refusal (_store_ledger_book) remains tracked separately",
+    "hosted_access": "none"
+  }
+}
