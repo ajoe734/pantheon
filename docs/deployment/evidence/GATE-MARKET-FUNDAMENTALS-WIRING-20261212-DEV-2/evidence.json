@@ -3,16 +3,47 @@
   "development_for": "GATE-MARKET-FUNDAMENTALS-WIRING-20261212",
   "owner": "Codex",
   "reviewer": "Antigravity",
-  "base_dev_sha": "e180af574962ebb4a7f8be6f80840a3a1d1f91ab",
-  "code_commit_sha": "82631e5fb9bb6ff6196f105fcedcce8133496368",
-  "rebase": {
-    "original_base": "82c035e38171602021251bd99c7b452cda9b28b4",
-    "validation_batches_at": "1dcd670db0a59067b7ef0b215ef99e8008ebf2d0",
-    "change": "PR #8891 added Agora evidence and a proof test only. git diff --exit-code 1dcd670db 82631e5fb -- services/registry services/research returned 0.",
-    "rerun": "timeout -k 10s 150s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/tests/test_strategy_artifact_bar_frequency.py services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_vectorbt_intraday.py::test_reused_replay_prefix_resolves_identical_pit_inputs_at_every_bar --tb=short --disable-warnings",
-    "exit": 0,
-    "result": "202 passed, 5 warnings in 24.88s"
+  "base_dev_sha": "a01956fe2dabc8bbcc35b6a6ed8798aac6e610ca",
+  "code_commit_sha": "7f768c60c44de9f3b4cd352d7a657ece0cca8cfe",
+  "candidate_sha": "3fdcca6ed41e8cb605b97e1c09e81ce657eab4fc",
+  "ci_return": {
+    "pr": 8899,
+    "previous_head": "7b9fbafcc056318e27626acd349f5a3dfdd99e80",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/49128812489/job/151144976251",
+    "result": "Research suite timed out at the 25-minute step limit. The last progress line showed 96% with no failing test identified. The cause is unconfirmed. The new head requires its own Research CI result.",
+    "change": "Index field ownership when registering definitions and reuse the validated minute series during resolution. Dynamic registrations that create name collisions disable the alias. No Research files or CI limits changed relative to dev.",
+    "runtime": "Process-local catalogue index with one entry per distinct field (66 for 144 seeded definitions). Registration only, no per-bar or daily growth. Lifetime and size bounded by the registered catalogue. No persistent writes, scheduled jobs or emitters.",
+    "benchmark": {
+      "command": "timeout 25s .venv-pantheon/bin/python3 -m timeit -r 5 -n 100000 -s \"from services.registry.factor_rule import _lookup_raw_feature; features={'rev_yoy': [1]}\" \"_lookup_raw_feature(features, name='rev_yoy', dataset='tw_monthly_revenue', field='yoy')\"",
+      "before": "f5c0259664d0ee325ddaba45ca696fa3d706291a, 6.76 us per lookup",
+      "after": "7f768c60c44de9f3b4cd352d7a657ece0cca8cfe, 846 ns per lookup",
+      "exit": 0,
+      "scope": "Best of five local alias lookup runs. Does not measure suite time."
+    }
   },
+  "validation": [
+    {
+      "command": "timeout -k 10s 300s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/test_candidate_pool.py services/registry/test_sector_features.py services/registry/tests/test_strategy_artifact_bar_frequency.py services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_vectorbt_intraday.py --tb=short --disable-warnings -rs --durations=5",
+      "at": "7f768c60c44de9f3b4cd352d7a657ece0cca8cfe",
+      "exit": 0,
+      "result": "322 passed, 5 warnings in 130.26s"
+    },
+    {
+      "command": "git diff --exit-code 7f768c60c4 HEAD -- services/registry services/research ':!services/research/tests/test_memory_writeback_wiring.py'",
+      "exit": 0,
+      "result": "After merging dev #8894 the only change in Registry or Research was the unrelated upstream memory writeback test."
+    },
+    {
+      "command": "timeout -k 10s 150s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/tests/test_strategy_artifact_bar_frequency.py services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_vectorbt_intraday.py::test_reused_replay_prefix_resolves_identical_pit_inputs_at_every_bar --tb=short --disable-warnings",
+      "exit": 0,
+      "result": "203 passed, 5 warnings in 21.88s after merging dev. Overlaps the 322 tests."
+    },
+    {
+      "command": "timeout 30s .venv-pantheon/bin/python3 - <<'PY'\nfrom services.registry import factor_rule as fr\nkeys = set(fr._FEATURE_CATALOGUE)\nnames = {f for _, f in keys} | {'rev_yoy', 'TradeValue', 'TradeVolume', 'trade_value', 'trade_volume'}\nchecked = 0\nfor ds, field in keys:\n    for name in names:\n        allowed = ds in fr.PRICE_VOLUME_DATASETS - fr.INTRADAY_PRICE_VOLUME_DATASETS or (\n            name not in {'TradeValue', 'TradeVolume', 'trade_value', 'trade_volume'}\n            and not any(name == f and other != ds for other, f in keys))\n        alias = [1]\n        actual = fr._lookup_raw_feature({name: alias}, name=name, dataset=ds, field=field)\n        assert actual is (alias if allowed else None), (ds, field, name)\n        checked += 1\nprint(len(keys), 'definitions', len(fr._FIELD_OWNER), 'field names', checked, 'checks')\nPY",
+      "exit": 0,
+      "result": "10224 checks passed comparing indexed alias resolution with the previous catalogue scan."
+    }
+  ],
   "review": "The canonical handoff binds the PR head containing this manifest and the tested Registry blobs. Antigravity reviews that head before integration.",
   "acceptance": {
     "lookup": "Daily symbol price inputs keep their name override, qualified lookup, bare field, close and derived VWAP paths. Other inputs cannot borrow a bare field. Reject aliases that match a field of another catalogued dataset or raw trade value/volume keys. Non-price inputs prefer dataset.field, dataset:field and nested series to an unambiguous alias. Dated minute overrides retain precedence.",
@@ -20,76 +51,88 @@
     "missing": "Registry validation and direct resolution identify missing series with needs_data:<dataset>.<field>. The candidate pool's existing dated-input check still raises missing_dated_input before evaluation. The parent owns the coverage hold.",
     "runtime": "No new job, cache, persistent writer or hosted change. The daily VWAP reference is local to the existing resolution call."
   },
-  "prior_validation": [
-    {
-      "command": "python3 scripts/dev/provision_python_distribution.py",
-      "exit": 0
-    },
-    {
-      "command": "timeout -k 10s 90s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py -k 'non_daily or qualified_fundamental or daily_price_aliases' --tb=line",
-      "exit": 1,
-      "at": "Base with first regression cases only",
-      "failed": 15,
-      "passed": 7
-    },
-    {
-      "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q services/registry services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py --tb=short --disable-warnings",
-      "at": "c3d2cda437e9af2db93455baee7e56276ddefbee",
-      "exit": 0,
-      "passed": 765,
-      "skipped": 62,
-      "seconds": 327.22
-    },
-    {
-      "command": "timeout -k 10s 90s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py --tb=line",
-      "at": "Anchor with additional regressions before the second fix",
-      "exit": 1,
-      "failed": 3,
-      "passed": 50,
-      "reason": "TradeValue collision, daily VWAP shadowing and minute override priority."
-    },
-    {
-      "command": "timeout -k 10s 90s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py --tb=line",
-      "at": "Final source before code commit",
-      "exit": 0,
-      "passed": 53
-    },
-    {
-      "command": "timeout -k 15s 720s .venv-pantheon/bin/python3 -m pytest -q -n 4 --dist=loadfile services/registry services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_vectorbt_intraday.py::test_reused_replay_prefix_resolves_identical_pit_inputs_at_every_bar --tb=short --disable-warnings -rs",
-      "exit": 4,
-      "reason": "pytest-xdist options unavailable. Replaced by the four disjoint foreground batches below."
-    }
-  ],
   "integration": "After the supervisor merges, use the merge SHA and these results in GATE-MARKET-FUNDAMENTALS-WIRING-20261212. Publish fundamentals under symbols[s].features[dataset.field] in market_from_dataset. The original task retains market coverage, revalidation, benchmark replay, full Research and source-ingestion suites and the hosted probe.",
   "residual_findings": [
     "Provider-latest revisions can embed restatements. Stored availability cannot establish the first published value.",
     "services/research/vectorbt/adapter/vectorbt_adapter.py::_measure_pit_history separately checks unqualified per-record names and fields after lookup. The parent should check that path during coverage and benchmark replay."
   ],
-  "validation": [
-    {
-      "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry/test_alpha_template.py services/registry/test_alpha_template_seed_postgres.py --tb=short --disable-warnings -rs",
+  "previous_run": {
+    "base_dev_sha": "e180af574962ebb4a7f8be6f80840a3a1d1f91ab",
+    "code_commit_sha": "82631e5fb9bb6ff6196f105fcedcce8133496368",
+    "rebase": {
+      "original_base": "82c035e38171602021251bd99c7b452cda9b28b4",
+      "validation_batches_at": "1dcd670db0a59067b7ef0b215ef99e8008ebf2d0",
+      "change": "PR #8891 added Agora evidence and a proof test only. git diff --exit-code 1dcd670db 82631e5fb -- services/registry services/research returned 0.",
+      "rerun": "timeout -k 10s 150s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/tests/test_strategy_artifact_bar_frequency.py services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_vectorbt_intraday.py::test_reused_replay_prefix_resolves_identical_pit_inputs_at_every_bar --tb=short --disable-warnings",
       "exit": 0,
-      "result": "16 passed, 2 skipped, 1 warning in 8.67s"
+      "result": "202 passed, 5 warnings in 24.88s"
     },
-    {
-      "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry/test_candidate_pool.py services/registry/test_sector_features.py services/registry/test_factor_rule.py services/registry/tests --tb=short --disable-warnings -rs",
-      "exit": 0,
-      "result": "288 passed, 3 warnings in 68.78s (0:01:08)"
-    },
-    {
-      "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry --ignore=services/registry/test_alpha_template.py --ignore=services/registry/test_alpha_template_seed_postgres.py --ignore=services/registry/test_candidate_pool.py --ignore=services/registry/test_sector_features.py --ignore=services/registry/test_factor_rule.py --ignore=services/registry/tests --tb=short --disable-warnings -rs",
-      "exit": 0,
-      "result": "449 passed, 60 skipped, 43 warnings, 7 subtests passed in 213.65s (0:03:33)"
-    },
-    {
-      "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_vectorbt_intraday.py::test_reused_replay_prefix_resolves_identical_pit_inputs_at_every_bar --tb=short --disable-warnings -rs",
-      "exit": 0,
-      "result": "21 passed, 4 warnings in 10.02s"
+    "prior_validation": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py",
+        "exit": 0
+      },
+      {
+        "command": "timeout -k 10s 90s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py -k 'non_daily or qualified_fundamental or daily_price_aliases' --tb=line",
+        "exit": 1,
+        "at": "Base with first regression cases only",
+        "failed": 15,
+        "passed": 7
+      },
+      {
+        "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q services/registry services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py --tb=short --disable-warnings",
+        "at": "c3d2cda437e9af2db93455baee7e56276ddefbee",
+        "exit": 0,
+        "passed": 765,
+        "skipped": 62,
+        "seconds": 327.22
+      },
+      {
+        "command": "timeout -k 10s 90s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py --tb=line",
+        "at": "Anchor with additional regressions before the second fix",
+        "exit": 1,
+        "failed": 3,
+        "passed": 50,
+        "reason": "TradeValue collision, daily VWAP shadowing and minute override priority."
+      },
+      {
+        "command": "timeout -k 10s 90s .venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py --tb=line",
+        "at": "Final source before code commit",
+        "exit": 0,
+        "passed": 53
+      },
+      {
+        "command": "timeout -k 15s 720s .venv-pantheon/bin/python3 -m pytest -q -n 4 --dist=loadfile services/registry services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_vectorbt_intraday.py::test_reused_replay_prefix_resolves_identical_pit_inputs_at_every_bar --tb=short --disable-warnings -rs",
+        "exit": 4,
+        "reason": "pytest-xdist options unavailable. Replaced by the four disjoint foreground batches below."
+      }
+    ],
+    "validation": [
+      {
+        "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry/test_alpha_template.py services/registry/test_alpha_template_seed_postgres.py --tb=short --disable-warnings -rs",
+        "exit": 0,
+        "result": "16 passed, 2 skipped, 1 warning in 8.67s"
+      },
+      {
+        "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry/test_candidate_pool.py services/registry/test_sector_features.py services/registry/test_factor_rule.py services/registry/tests --tb=short --disable-warnings -rs",
+        "exit": 0,
+        "result": "288 passed, 3 warnings in 68.78s (0:01:08)"
+      },
+      {
+        "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry --ignore=services/registry/test_alpha_template.py --ignore=services/registry/test_alpha_template_seed_postgres.py --ignore=services/registry/test_candidate_pool.py --ignore=services/registry/test_sector_features.py --ignore=services/registry/test_factor_rule.py --ignore=services/registry/tests --tb=short --disable-warnings -rs",
+        "exit": 0,
+        "result": "449 passed, 60 skipped, 43 warnings, 7 subtests passed in 213.65s (0:03:33)"
+      },
+      {
+        "command": "timeout -k 15s 600s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/tests/test_vectorbt_intraday.py::test_reused_replay_prefix_resolves_identical_pit_inputs_at_every_bar --tb=short --disable-warnings -rs",
+        "exit": 0,
+        "result": "21 passed, 4 warnings in 10.02s"
+      }
+    ],
+    "validation_summary": "774 passed, 62 skipped for missing TEST_DATABASE_URL or REGIME_TEST_POSTGRES_DSN, 0 failed. Batches cover Registry and selected existing Research regressions before rebase. The 202 rerun cases overlap these totals.",
+    "candidate_pool_check": {
+      "command": "timeout 30s .venv-pantheon/bin/python3 - <<'PY'\nfrom datetime import datetime, timezone\nfrom services.registry import candidate_pool as pool, factor_rule as fr\n\ncutoff = datetime(2026, 5, 16, 10, tzinfo=timezone.utc)\nspec = {\"dataset\": \"tw_quarterly_statements\", \"field\": \"eps\", \"name\": \"close\"}\nbars = [{\"event_time\": \"2026-05-15\", \"available_time\": \"2026-05-15\", \"close\": 101}]\nfeatures, closes = pool._features({}, cutoff, bars)\ntry:\n    pool._dated_input_features([spec], features, cutoff)\nexcept fr.FactorRuleValidationError as exc:\n    assert str(exc) == \"missing_dated_input:close\", exc\nelse:\n    raise AssertionError(\"borrowed daily close\")\nfeatures[\"tw_quarterly_statements.eps\"] = [{\"event_time\": \"2026-03-31\", \"available_time\": \"2026-05-16T10:00:00Z\", \"value\": 2}]\ndated = pool._dated_input_features([spec], features, cutoff)\nenv = fr.resolve_point_in_time_inputs({\"inputs\": [spec]}, closes, features=dated, decision_time=cutoff)\nassert env[\"close\"] == (2,) and closes == [101]\nprint(\"candidate pool rejected missing EPS and selected qualified EPS at availability\")\nPY",
+      "exit": 0
     }
-  ],
-  "validation_summary": "774 passed, 62 skipped for missing TEST_DATABASE_URL or REGIME_TEST_POSTGRES_DSN, 0 failed. Batches cover Registry and selected existing Research regressions before rebase. The 202 rerun cases overlap these totals.",
-  "candidate_pool_check": {
-    "command": "timeout 30s .venv-pantheon/bin/python3 - <<'PY'\nfrom datetime import datetime, timezone\nfrom services.registry import candidate_pool as pool, factor_rule as fr\n\ncutoff = datetime(2026, 5, 16, 10, tzinfo=timezone.utc)\nspec = {\"dataset\": \"tw_quarterly_statements\", \"field\": \"eps\", \"name\": \"close\"}\nbars = [{\"event_time\": \"2026-05-15\", \"available_time\": \"2026-05-15\", \"close\": 101}]\nfeatures, closes = pool._features({}, cutoff, bars)\ntry:\n    pool._dated_input_features([spec], features, cutoff)\nexcept fr.FactorRuleValidationError as exc:\n    assert str(exc) == \"missing_dated_input:close\", exc\nelse:\n    raise AssertionError(\"borrowed daily close\")\nfeatures[\"tw_quarterly_statements.eps\"] = [{\"event_time\": \"2026-03-31\", \"available_time\": \"2026-05-16T10:00:00Z\", \"value\": 2}]\ndated = pool._dated_input_features([spec], features, cutoff)\nenv = fr.resolve_point_in_time_inputs({\"inputs\": [spec]}, closes, features=dated, decision_time=cutoff)\nassert env[\"close\"] == (2,) and closes == [101]\nprint(\"candidate pool rejected missing EPS and selected qualified EPS at availability\")\nPY",
-    "exit": 0
   }
 }
