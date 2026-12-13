@@ -422,88 +422,324 @@ class FillIdentity(unittest.TestCase):
         self.assertEqual(feed.summary["executed_trade_count"], 1100)
 
 
-# The four current hosted accounts (2026-12-12 16:2xZ): book cash and fill count, rows on the account.
+# The four current hosted accounts (2026-12-12 16:2xZ): book cash and fill count; the last holds 2330.TW.
 HOSTED_ACCOUNTS = (
-    ("rt-3252fa75", 99_411.2453125, 6, ()), ("rt-3b65a843", 116_455.28419624998, 8, ()),
-    ("rt-ad81501b", 101_905.27712500001, 8, ()), ("rt-persona-paper-9a93b9d77c9fb6cbafb8", 9_978_569.505, 1,
-                                                  (ROW_2330,)))
-# Keys that name the binding generation itself, or are timestamps of the event that crossed it.
+    ("rt-3252fa75", 99_411.2453125, 6), ("rt-3b65a843", 116_455.28419624998, 8),
+    ("rt-ad81501b", 101_905.27712500001, 8), ("rt-persona-paper-9a93b9d77c9fb6cbafb8", 9_978_569.505, 1),
+)
+# Keys that name the binding generation itself, health/heartbeat clocks, or the timestamps of the event that
+# crossed the replacement: they differ by design (the candidate sees one more snapshot, a baseline none).
 BINDING_SCOPED_KEYS = {
     "binding_id", "runtime_binding_id", "_retired_binding_ids", "_binding_effective_at", "_binding_effective_source",
     "_binding_first_event_at", "_binding_latest_event_at", "_binding_boundary_at", "_binding_boundary_source",
     "last_event_id", "last_event_type", "last_event_at", "collected_at", "projection_updated_at", "trace_id",
     "last_lifecycle_identity", "recent_lifecycle_event_ids", "ledger_book", "last_heartbeat_at",
     "last_heartbeat_event_id", "health_summary", "state", "connectivity_status", "broker_status",
-    "fill_rate", "fill_rate_at", "fill_rate_binding_id", "fill_rate_event_id", "fill_rate_details",
-    "ledger_cash_as_of", "last_fill", "member_virtual_books", "quarter_equity_observations",
-    "order_execution_observations", "_pool_risk_account_facts", "_pool_risk_policy_facts", "pnl", "pnl_at",
+    "ledger_cash_as_of", "last_fill", "member_virtual_books", "_pool_risk_account_facts", "_pool_risk_policy_facts",
+    "positions_source", "reported_health_summary", "_pool_risk_snapshot_rows", "_pool_risk_snapshot_last_write",
 }
-# Not carried across the replacement, by design: the recompute's own state (3b-2 deletes it) and the
-# lineage, which is the book's (["rb", "rb2"]) and not the recompute's.
+# What the baseline's recovery rebuilds from history and the candidate does not carry (3b-2 deletes it).
 RECOMPUTE_ONLY_KEYS = {
     "_book_fill_log", "_book_fill_log_complete", "_cost_by_symbol", "_cost_applied_fill_count",
-    "_positions_by_symbol", "paper_account_lineage_binding_ids",
+    "_positions_by_symbol", "_paper_account", "_paper_account_lineage", "_paper_account_replayed_event_ids",
+    "_paper_account_fill_watermark", "_paper_account_pending_fill_counts", "_applied_corporate_action_ids",
+    "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead", "ledger_cash_fill_count",
+    "_instrument_by_key", "initial_cash", "_paper_order_history_error",
 }
-
-
-def replay(feed, runtime_id, cash, fills, rows, lineage, binding):
-    feed.n = 0
-    for i in range(fills):
-        feed.send({**feed.event("order_submitted", binding=binding, metrics={"order_quantity": 1.0}),
-                   "runtime_id": runtime_id})
-        feed.send({**feed.event("paper_fill_simulated", binding=binding, event_id=f"{runtime_id}-f{i}", metadata={
-            "symbol": "2330.TW", "sim_fill_flag": True, "currency": "TWD", "broker": "paper-broker",
-            "ledger_fill_count": i + 1, "decision_id": f"dec-{i}", "reason_code": "alpha_entry"},
-            metrics={"fill_quantity": 1.0, "fill_price": 100.0, "order_quantity": 1.0}), "runtime_id": runtime_id})
-    feed.send({**feed.event("runtime_state_snapshot", binding="rb", metrics={"state_snapshot": 1}, metadata={
-        "account_facts": facts(8, cash=cash, fill_count=fills, lineage=("rb",), rows=rows)}), "runtime_id": runtime_id})
-    book = {**facts(9, cash=cash, fill_count=fills, lineage=lineage, rows=rows)}
-    return {**feed.event("runtime_state_snapshot", binding=binding, parent="rb" if binding == "rb2" else None,
-                         metadata={"account_facts": book}, metrics={"state_snapshot": 1}), "runtime_id": runtime_id}
 
 
 class HostedShapedReplay(unittest.TestCase):
-    def run_account(self, runtime_id, cash, fills, rows, *, replaced):
-        feed = Feed()
-        feed.store = RuntimeSummaryProjectionStore(None)
-        with patch.object(RuntimeSummaryProjectionStore, "_recover_paper_account_book", return_value=None):
-            snap = replay(feed, runtime_id, cash, fills, rows, ("rb", "rb2") if replaced else ("rb",), "rb")
-            if replaced:  # the same account after a pool publish: binding rb -> rb2, book on a snapshot
-                feed.send({**feed.event("heartbeat", binding="rb2", parent="rb",
-                                        metadata={"runtime_heartbeat": {"connectivity_status": "connected"}}),
-                           "runtime_id": runtime_id})
-                snap = {**snap, "binding_id": "rb2", "rollback_parent": "rb"}
-            feed.send(snap)
-        return next(iter(feed.store._summaries.values()))
+    """The same hosted-shaped sequence through today's recovery-enabled path (baseline) and through the
+    candidate (no history source: the recovery and the recompute fill maps are not used for the replacement)."""
 
-    def test_replacement_gives_the_same_cash_rows_counters_labels_and_lineage_fill_rate_as_today(self):
-        for runtime_id, cash, fills, rows in HOSTED_ACCOUNTS:
+    @classmethod
+    def sequence(cls, runtime_id, cash, fills):
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest as F
+        flat = runtime_id != HOSTED_ACCOUNTS[3][0]
+        price, quantity = (100.0, 1.0) if flat else (2140.0, 10.0)
+        rows = []
+        for n in range(1, fills + 1):
+            qty = quantity if (n % 2 == 1) else -quantity  # flat accounts end flat: buy, sell, buy, sell ...
+            row = F.fill(f"{runtime_id}-f{n}", "old", n, qty, price, n)
+            row["metadata"].update(order_id=f"{runtime_id}-o{n}", decision_id=f"dec-{n}", reason_code="alpha_entry",
+                                   currency="TWD", broker="paper-broker", sim_fill_flag=True,
+                                   instrument_id="eq:2330", kind="cash_share", multiplier=1.0)
+            row["metrics"].update(order_quantity=abs(qty))
+            rows.append(row)
+        rows[0]["metadata"]["ledger_initial_cash"] = cash + (0.0 if flat else quantity * price)
+        return rows, ("2330.TW", quantity, price) if not flat else None
+
+    @staticmethod
+    def liveness(row, binding, event_id, at, perf=None, facts=None):
+        meta = {"runtime_heartbeat": {"connectivity_status": "connected", "broker_status": "not_applicable"}}
+        if perf:
+            meta["performance_telemetry"] = {"status": perf, "attempted_at": at}
+        if facts is not None:
+            meta["account_facts"] = facts
+        base = {k: row[k] for k in ("tenant_id", "runtime_id", "capital_pool_id", "deployment_stage")}
+        return {**base, "event_id": event_id, "event_type": "heartbeat", "binding_id": binding, "created_at": at,
+                "metrics": {"heartbeat": 1}, "metadata": meta, **({"rollback_parent": "old"} if binding == "new" else {})}
+
+    @staticmethod
+    def snapshot(row, binding, event_id, at, account_facts):
+        base = {k: row[k] for k in ("tenant_id", "runtime_id", "capital_pool_id", "deployment_stage")}
+        return {**base, "event_id": event_id, "event_type": "runtime_state_snapshot", "binding_id": binding,
+                "created_at": at, "metrics": {"state_snapshot": 1},
+                **({"rollback_parent": "old"} if binding == "new" else {}),
+                "metadata": {"state_digest": event_id, "account_facts": account_facts, "member_virtual_books": []}}
+
+    def run_account(self, runtime_id, cash, fills, *, recovery):
+        from unittest.mock import Mock
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest as F
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+        rows, held = self.sequence(runtime_id, cash, fills)
+        store = RuntimeSummaryProjectionStore(None)
+        calls = {"recovery": 0, "fold": 0}
+        if recovery:
+            owner = Mock()
+            bindings = F.bindings()
+            owner.get_binding.side_effect = lambda bid: next(b for b in bindings if b["binding_id"] == bid)
+            owner.list_by_pool.side_effect = lambda _pool: bindings
+            source = Mock()
+            source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": rows}
+            store.set_paper_account_history_source(owner, CanonicalFillHistoryReader(None, source))
+        real_read, real_fold = store._read_paper_account_book, rs._fold_symbol_cost
+
+        def read(*a, **k):
+            calls["recovery"] += 1
+            return real_read(*a, **k)
+        store._read_paper_account_book = read
+        for n, row in enumerate(rows):
+            store.project_event(row)
+        base = rows[0]
+        store.project_event(self.liveness(base, "old", "q1", "2026-12-01T11:00:00Z", perf="marks_unavailable"))
+        store.project_event(self.liveness(base, "old", "q2", "2026-12-01T11:05:00Z", perf="invalid_ledger"))
+        book = lambda revision, lineage: facts(  # noqa: E731
+            revision, cash=cash, fill_count=fills, lineage=lineage,
+            rows=() if held is None else (dict(ROW_2330, quantity=held[1], average_entry_price=held[2],
+                                              costs=0.0),))
+        if not recovery:
+            store.project_event(self.snapshot(base, "old", "book-old", "2026-12-01T11:10:00Z", book(8, ("old",))))
+        summary_before = _clone(next(iter(store._summaries.values())))
+        # the replacement: the first event of the new binding is a liveness heartbeat
+        fold_before = [0]
+
+        def fold(*a, **k):
+            fold_before[0] += 1
+            return real_fold(*a, **k)
+        with patch.object(rs, "_fold_symbol_cost", fold):
+            out = store.project_event(self.liveness(base, "new", "h1", "2026-12-02T10:00:00Z"))
+            if not recovery:
+                store.project_event(self.liveness(base, "new", "h2", "2026-12-02T10:01:00Z"))
+                out = store.project_event(self.snapshot(base, "new", "book-new", "2026-12-02T10:02:00Z",
+                                                        book(9, ("old", "new"))))
+        calls["fold"] = fold_before[0]
+        return _clone(out), summary_before, calls
+
+    @staticmethod
+    def lineage_fill_rate(runtime_id, summary):
+        lineage = summary.get("paper_account_lineage_binding_ids") or []
+        ok = all(f["binding_id"] in lineage for f in summary.get("order_execution_observations", []))
+        record = {k: v for k, v in summary.items() if not (ok and k == "binding_id")}
+        return rs.period_fill_rate([summary["runtime_id"]], [record])
+
+    def compare(self, runtime_id, cash, fills):
+        today, before_today, _ = self.run_account(runtime_id, cash, fills, recovery=True)
+        cand, before_cand, calls = self.run_account(runtime_id, cash, fills, recovery=False)
+        return today, cand, before_cand, calls
+
+    def test_replacement_without_recovery_gives_what_todays_recovery_gives(self):
+        for runtime_id, cash, fills in HOSTED_ACCOUNTS:
             with self.subTest(runtime_id):
-                today = self.run_account(runtime_id, cash, fills, rows, replaced=False)
-                after = self.run_account(runtime_id, cash, fills, rows, replaced=True)
-                self.assertAlmostEqual(after["ledger_cash"], cash, places=6)
-                self.assertEqual((after["ledger_cash"], after["ledger_cash_fill_count"]),
-                                 (today["ledger_cash"], today["ledger_cash_fill_count"]))
-                self.assertEqual(after["positions"], today["positions"])
-                self.assertEqual(after["quarter_equity_observations"] if "quarter_equity_observations" in after else None,
-                                 today.get("quarter_equity_observations"))
-                self.assertEqual(
-                    sorted((r["kind"], r["order_id"]) for r in after["order_execution_observations"]),
-                    sorted((r["kind"], r["order_id"]) for r in today["order_execution_observations"]))
-                for key in ("executed_trade_count", "total_trades", "_currency_by_symbol", "_broker_by_symbol",
-                            "_decision_by_key", "paper_account_lineage_binding_ids" if not rows else "positions_source"):
-                    if key == "paper_account_lineage_binding_ids":
-                        continue
-                    self.assertEqual(after.get(key), today.get(key), key)
-                def lineage_record(summary):  # what the BFF persona reader does with the published lineage
-                    lineage = summary.get("paper_account_lineage_binding_ids") or []
-                    ok = all(f["binding_id"] in lineage for f in summary["order_execution_observations"])
-                    return {k: v for k, v in summary.items() if not (ok and k == "binding_id")}
-                fill_rate_after = rs.period_fill_rate([runtime_id], [lineage_record(after)])
-                self.assertEqual(fill_rate_after["fill_rate_details"]["status"], "known")
-                self.assertEqual(fill_rate_after, rs.period_fill_rate([runtime_id], [lineage_record(today)]))
-                differing = {k for k in set(today) | set(after) if today.get(k) != after.get(k)}
+                today, cand, before, calls = self.compare(runtime_id, cash, fills)
+                # nothing of the recovery or of the recompute fill maps runs for the replacement
+                self.assertEqual(calls, {"recovery": 0, "fold": 0})
+                self.assertNotIn("_paper_account", cand)
+                self.assertNotIn("_positions_by_symbol", cand)
+                self.assertEqual(cand["positions_source"], "ledger_book")
+                # a non empty series and linked orders are exercised
+                self.assertEqual(len(cand["quarter_equity_observations"]), 2)
+                kinds = {r["kind"] for r in cand["order_execution_observations"]}
+                self.assertEqual(kinds, {"submission", "fill"})
+                self.assertEqual(len(cand["order_execution_observations"]), 2 * fills)
+                self.assertAlmostEqual(cand["ledger_cash"], today["ledger_cash"], places=6)
+                self.assertAlmostEqual(cand["ledger_cash"], cash, places=6)
+                self.assertEqual(cand["ledger_cash_fill_count"], fills)
+                self.assertEqual(cand["positions"], today["positions"])
+                for key in ("quarter_equity_observations", "order_execution_observations", "executed_trade_count",
+                            "total_trades", "_currency_by_symbol", "_broker_by_symbol", "_decision_by_key",
+                            "paper_account_lineage_binding_ids"):
+                    self.assertEqual(cand.get(key), today.get(key), key)
+                self.assertEqual(self.lineage_fill_rate(runtime_id, cand), self.lineage_fill_rate(runtime_id, today))
+                self.assertEqual(self.lineage_fill_rate(runtime_id, cand)["fill_rate_details"]["status"], "known")
+                differing = {k for k in set(today) | set(cand) if today.get(k) != cand.get(k)}
                 self.assertLessEqual(differing - BINDING_SCOPED_KEYS, RECOMPUTE_ONLY_KEYS, sorted(differing))
+
+
+class PublishedPredecessorWithRecoveryConnected(unittest.TestCase):
+    """The history recovery is connected as in main.py; a published predecessor still waits for its book."""
+
+    def setUp(self):
+        from unittest.mock import Mock
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest as F
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+        self.rows = [F.fill("old-f1", "old", 1, 6, 100, 1)]
+        self.rows[0]["metadata"].update(ledger_initial_cash=100000, fee=1, tax=0, order_id="o1")
+        self.rows[0]["metrics"].update(order_quantity=6)
+        bindings = F.bindings()
+        owner, source = Mock(), Mock()
+        owner.get_binding.side_effect = lambda bid: next(b for b in bindings if b["binding_id"] == bid)
+        owner.list_by_pool.side_effect = lambda _pool: bindings
+        source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": self.rows}
+        self.reader = CanonicalFillHistoryReader(None, source)
+        self.store = RuntimeSummaryProjectionStore(None)
+        self.store.set_paper_account_history_source(owner, self.reader)
+        self.base = self.rows[0]
+        self.hb = HostedShapedReplay.liveness
+        self.snap = HostedShapedReplay.snapshot
+        self.n = 0
+        self.store.project_event(self.rows[0])
+        self.send(self.hb(self.base, "old", "q1", "2026-12-02T08:00:00Z", perf="marks_unavailable"))
+        self.send(self.snap(self.base, "old", "book-old", "2026-12-02T08:05:00Z",
+                            facts(5, cash=99_399.0, lineage=("old",))))
+
+    def send(self, event):
+        return self.store.project_event(event)
+
+    def heartbeat(self, minute):
+        self.n += 1
+        return self.send(self.hb(self.base, "new", f"h{self.n}", f"2026-12-02T10:{minute:02d}:00Z"))
+
+    def snapshot(self, account_facts, minute):
+        self.n += 1
+        return self.send(self.snap(self.base, "new", f"s{self.n}", f"2026-12-02T10:{minute:02d}:00Z",
+                                   account_facts))
+
+    def test_a_liveness_heartbeat_does_not_bring_back_the_old_book_even_when_the_recovery_verifies_it(self):
+        out = self.heartbeat(0)
+        self.assertEqual(out["binding_id"], "new")
+        self.assertEqual((out["positions_source"], out["positions_status"]),
+                         ("ledger_book_unavailable", "unavailable"))
+        self.assertEqual(out["positions_unavailable_reason"], "ledger_book_awaiting_after_binding_switch")
+        for key in ("ledger_book", "ledger_cash", "quarter_equity_observations", "order_execution_observations",
+                    "paper_account_lineage_binding_ids", "_paper_account", "executed_trade_count"):
+            self.assertNotIn(key, out)
+        for minute in (1, 2):
+            out = self.heartbeat(minute)  # the recovery is not consulted while the wait lasts
+        self.assertNotIn("_paper_account", out)
+        out = self.snapshot(facts(6, cash=99_399.0, lineage=("old", "new")), 3)  # a proving book resolves
+        self.assertEqual(out["positions_source"], "ledger_book")
+        self.assertEqual(out["paper_account_lineage_binding_ids"], ["old", "new"])
+        self.assertEqual([r["binding_id"] for r in out["quarter_equity_observations"]], ["old"])
+        self.assertTrue(out["order_execution_observations"])
+
+    def test_an_unsaved_snapshot_and_four_heartbeats_show_the_bound(self):
+        self.heartbeat(0)
+        self.snapshot(refusal("paper_ledger_book_unsaved"), 1)
+        for minute in (2, 3, 4):
+            out = self.heartbeat(minute)
+        self.assertEqual(out["positions_unavailable_reason"], "ledger_book_pending_after_binding_switch")
+
+    def test_a_null_lineage_book_never_reuses_the_old_series_or_the_recovered_order_facts(self):
+        self.heartbeat(0)
+        out = self.snapshot(facts(6, lineage=None), 1)
+        self.assertEqual(out["positions_source"], "ledger_book")
+        self.assertNotIn("quarter_equity_observations", out)
+        self.assertFalse([r for r in out.get("order_execution_observations", []) if r["binding_id"] == "old"])
+        out = self.heartbeat(2)  # the recovery runs again after the wait and still does not bring them back
+        self.assertFalse([r for r in out.get("order_execution_observations", []) if r["binding_id"] == "old"])
+        self.assertNotIn("quarter_equity_observations", out)
+
+    def test_the_first_event_of_the_new_binding_being_a_null_lineage_book_does_not_reuse_either(self):
+        out = self.snapshot(facts(6, lineage=None), 0)
+        self.assertNotIn("quarter_equity_observations", out)
+        self.assertFalse([r for r in out.get("order_execution_observations", []) if r["binding_id"] == "old"])
+
+    def test_a_stale_unsaved_snapshot_never_clears_a_newer_refusal(self):
+        self.heartbeat(0)
+        self.snapshot(refusal("paper_ledger_load_error"), 2)  # 10:02
+        stale = self.snap(self.base, "new", "stale-unsaved", "2026-12-02T10:01:00Z", refusal("paper_ledger_book_unsaved"))
+        self.send(stale)
+        for minute in (3, 4, 5, 6):
+            out = self.heartbeat(minute)
+        self.assertEqual(out["positions_unavailable_reason"], "paper_ledger_load_error")
+
+
+class StaleSnapshots(unittest.TestCase):
+    def test_a_stale_unsaved_snapshot_never_clears_a_newer_refusal_without_the_recovery(self):
+        feed = Feed()
+        held_account(feed)
+        feed.heartbeat("rb2", parent="rb")
+        feed.snapshot(refusal("paper_ledger_load_error"), binding="rb2", at="2026-12-04T09:02:00Z")
+        feed.snapshot(refusal("paper_ledger_book_unsaved"), binding="rb2", at="2026-12-04T09:01:00Z")
+        for minute in (3, 4, 5, 6):
+            feed.heartbeat("rb2", at=f"2026-12-04T09:0{minute}:00Z")
+        self.assertEqual(feed.summary["positions_unavailable_reason"], "paper_ledger_load_error")
+        # a newer unsaved snapshot does clear it: the runtime is saving again
+        feed.snapshot(refusal("paper_ledger_book_unsaved"), binding="rb2", at="2026-12-04T09:07:00Z")
+        self.assertEqual(feed.summary["positions_unavailable_reason"], "ledger_book_pending_after_binding_switch")
+
+
+class FillSequenceCoverage(unittest.TestCase):
+    def test_a_replay_past_the_event_id_window_is_still_counted_once(self):
+        feed = Feed()
+        for n in range(1, 502):
+            feed.fill(n, 1.0, 10.0, event_id=f"fill-{n}")
+        feed.snapshot(facts(5, fill_count=501, cash=1.0))
+        with patch.object(rs, "_COUNTED_FILL_IDS_LIMIT", 100):  # the id window no longer holds the oldest ids
+            feed.fill(502, 1.0, 10.0, event_id="fill-502")
+        feed.summary["_counted_fill_ids"] = feed.summary["_counted_fill_ids"][-10:]
+        for replay_id, number in (("fill-1", 1), ("replay-of-1", 1), ("fill-250", 250)):
+            out = feed.fill(number, 1.0, 10.0, event_id=replay_id)
+        self.assertEqual((out["executed_trade_count"], out["total_trades"]), (502, 502))
+        self.assertEqual(out["_positions_by_symbol"], {"2330.TW": 502.0})
+        self.assertEqual(out["_counted_fill_through"], 502)
+
+    def test_the_sequence_list_stays_bounded_when_a_fill_is_missing(self):
+        feed = Feed()
+        for n in range(2, 600):  # fill 1 never arrives
+            feed.fill(n, 1.0, 10.0, event_id=f"f{n}")
+        self.assertLessEqual(len(feed.summary["_counted_fill_ahead"]), rs._COUNTED_FILL_AHEAD_LIMIT)
+
+
+class OpenRowLabelsSurviveEviction(unittest.TestCase):
+    def test_a_still_open_row_keeps_its_labels_through_a_proven_replacement_and_a_new_symbol(self):
+        feed = Feed()
+        feed.fill(1, 10.0, 2140.0)  # 2330.TW stays open
+        n = 1
+        for i in range(199):  # 199 other symbols are opened and closed again
+            n += 2
+            feed.fill(n - 1, 1.0, 10.0, symbol=f"{3000 + i}.TW")
+            feed.fill(n, -1.0, 10.0, symbol=f"{3000 + i}.TW")
+        feed.snapshot(facts(5, fill_count=n, lineage=("rb",)))
+        self.assertEqual(len(feed.summary["_currency_by_symbol"]), 200)
+        feed.snapshot(facts(6, fill_count=n, lineage=("rb", "rb2")), binding="rb2", parent="rb")
+        out = feed.fill(n + 1, 1.0, 50.0, binding="rb2", symbol="9999.TW")
+        row = next(r for r in out["positions"] if r["symbol"] == "2330.TW")
+        self.assertEqual((row["currency"], row["broker_id"], row["decision_id"], row["reason_code"]),
+                         ("TWD", "paper-broker", "dec-1", "alpha_entry"))
+        for key in ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key"):
+            self.assertLessEqual(len(out[key]), 200)
+            self.assertIn("2330.TW", out[key])
+
+    def test_the_merge_after_a_wait_protects_the_open_rows_of_the_book_that_resolves_it(self):
+        feed = Feed()
+        feed.fill(1, 10.0, 2140.0)
+        for i in range(199):
+            feed.fill(2 + i, 1.0, 10.0, symbol=f"{3000 + i}.TW")
+        feed.snapshot(facts(5, fill_count=200, lineage=("rb",)))
+        feed.heartbeat("rb2", parent="rb")  # wait: the old maps are held
+        for i in range(5):  # the new binding labels more symbols while it waits
+            feed.fill(201 + i, 1.0, 10.0, binding="rb2", symbol=f"{4000 + i}.TW")
+        out = feed.snapshot(facts(6, fill_count=205, lineage=("rb", "rb2")), binding="rb2")
+        self.assertIn("2330.TW", out["_currency_by_symbol"])
+        self.assertLessEqual(len(out["_currency_by_symbol"]), 200)
+        self.assertEqual(out["positions"][0]["currency"], "TWD")
+
+
+def _clone(value):
+    import copy
+    return copy.deepcopy(value)
 
 
 if __name__ == "__main__":

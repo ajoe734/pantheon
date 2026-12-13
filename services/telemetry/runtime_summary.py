@@ -95,7 +95,8 @@ _LEDGER_BOOK_KEYS = (
 
 # --- RC4 WP4.4 step 3b-1: facts that no longer need the telemetry recompute ---------------------
 _LABEL_MAP_LIMIT = 200  # rows kept per label map, the same bound as the published book rows
-_COUNTED_FILL_IDS_LIMIT = 1000
+_COUNTED_FILL_IDS_LIMIT = 1000  # event ids kept; the ledger sequence is covered by a watermark instead
+_COUNTED_FILL_AHEAD_LIMIT = 256
 _BINDING_SWITCH_KEY = "_binding_switch"
 _BINDING_SWITCH_HEARTBEATS = 4  # distinct accepted heartbeats of the new binding before the wait is shown
 _BOOK_UNSAVED_CODE = "paper_ledger_book_unsaved"
@@ -106,7 +107,7 @@ _LABEL_MAP_KEYS = ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key
 _ACCOUNT_CARRY_KEYS = (
     *_PAPER_ACCOUNT_SERIES_KEYS, "ledger_book", *_LABEL_MAP_KEYS,
     "executed_trade_count", "total_trades", "ledger_fill_count", "last_fill", "initial_cash",
-    "_counted_fill_ids",
+    "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead",
 )
 
 
@@ -123,20 +124,45 @@ def _facts_kind(facts: Any) -> str:
     return "unsaved" if code == _BOOK_UNSAVED_CODE else "refusal"
 
 
+def _trim_label_map(mapping: dict[str, Any], keep: Any, newest: Any = None) -> dict[str, Any]:
+    """At most _LABEL_MAP_LIMIT rows: the oldest rows that are not open go first, open rows last."""
+    if len(mapping) > _LABEL_MAP_LIMIT:
+        victims = [k for k in mapping if k not in keep and k != newest] + [
+            k for k in mapping if k in keep and k != newest]
+        for victim in victims[: len(mapping) - _LABEL_MAP_LIMIT]:
+            mapping.pop(victim)
+    return mapping
+
+
+def _open_label_keys(current: dict[str, Any]) -> set[str]:
+    """Keys of the rows that are open now: the recompute's quantities and the published book's rows."""
+    keys = {k for k, qty in (current.get("_positions_by_symbol") or {}).items() if qty}
+    stored = current.get("ledger_book")
+    rows = ((stored or {}).get("account_facts") or {}).get("positions") if isinstance(stored, dict) else None
+    keys |= _book_row_keys(rows)
+    return keys
+
+
+def _book_row_keys(rows: Any) -> set[str]:
+    keys: set[str] = set()
+    for row in rows if isinstance(rows, list) else ():
+        if isinstance(row, dict) and row.get("quantity"):
+            key = row.get("instrument_id") if row.get("kind") == "stock_future" and row.get("instrument_id") \
+                else row.get("symbol")
+            if key:
+                keys.add(key)
+    return keys
+
+
 def _bounded_put(mapping: Any, key: Any, value: Any, keep: Any = ()) -> dict[str, Any]:
     """Copy of a label map with ``key`` newest and at most _LABEL_MAP_LIMIT rows (open rows are dropped last)."""
     out = dict(mapping) if isinstance(mapping, dict) else {}
     out.pop(key, None)
     out[key] = value
-    if len(out) > _LABEL_MAP_LIMIT:
-        for victim in [k for k in out if k not in keep and k != key] + [k for k in out if k in keep and k != key]:
-            if len(out) <= _LABEL_MAP_LIMIT:
-                break
-            out.pop(victim)
-    return out
+    return _trim_label_map(out, keep, key)
 
 
-def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any]) -> dict[str, Any]:
+def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any], keep: Any = ()) -> dict[str, Any]:
     """``older`` (held across a pending switch) plus ``newer`` (the new binding's own): never double counted."""
     merged = dict(older)
     for key in _PAPER_ACCOUNT_SERIES_KEYS:
@@ -146,11 +172,14 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any]) -> dict[s
             merged[key] = rows
     for key in _LABEL_MAP_KEYS:
         if isinstance(older.get(key), dict) or isinstance(newer.get(key), dict):
-            merged[key] = {**(older.get(key) or {}), **(newer.get(key) or {})}
-            for extra in list(merged[key])[: max(0, len(merged[key]) - _LABEL_MAP_LIMIT)]:
-                merged[key].pop(extra)
+            merged[key] = _trim_label_map({**(older.get(key) or {}), **(newer.get(key) or {})}, keep)
     old_ids, new_ids = list(older.get("_counted_fill_ids") or []), list(newer.get("_counted_fill_ids") or [])
     overlap = len(set(old_ids) & set(new_ids))
+    through = max(int(older.get("_counted_fill_through") or 0), int(newer.get("_counted_fill_through") or 0))
+    ahead = {*(older.get("_counted_fill_ahead") or ()), *(newer.get("_counted_fill_ahead") or ())}
+    through, ahead = _advance_fill_sequence(through, ahead)
+    if through or ahead:
+        merged["_counted_fill_through"], merged["_counted_fill_ahead"] = through, ahead
     if "executed_trade_count" in older or "executed_trade_count" in newer:
         merged["executed_trade_count"] = max(
             int(older.get("executed_trade_count") or 0) + int(newer.get("executed_trade_count") or 0) - overlap, 0)
@@ -165,6 +194,20 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any]) -> dict[s
     if newer.get("initial_cash") is not None:
         merged["initial_cash"] = newer["initial_cash"]
     return merged
+
+
+def _open_held_keys(held: dict[str, Any]) -> set[str]:
+    return _open_label_keys({k: held.get(k) for k in ("_positions_by_symbol", "ledger_book")})
+
+
+def _advance_fill_sequence(through: int, ahead: Any) -> tuple[int, list[int]]:
+    """Ledger fill sequence coverage: every number up to ``through`` is counted, plus the sparse ``ahead``."""
+    pending = {int(n) for n in ahead if isinstance(n, int) and not isinstance(n, bool) and n > through}
+    while through + 1 in pending:
+        through += 1
+        pending.discard(through)
+    kept = sorted(pending)
+    return through, kept[-_COUNTED_FILL_AHEAD_LIMIT:]
 
 
 def _sync_ledger_cash_from_book(current: dict[str, Any]) -> None:
@@ -258,7 +301,7 @@ _PAPER_ACCOUNT_BOOK_KEYS = (
     "_paper_account", "_paper_account_lineage", "_paper_account_replayed_event_ids",
     "_paper_account_fill_watermark", "_paper_account_pending_fill_counts",
     "_paper_account_recovery_error", "_paper_account_recovery_error_class",
-    "_applied_corporate_action_ids", "_counted_fill_ids",
+    "_applied_corporate_action_ids", "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead",
     "_book_fill_log", "_book_fill_log_complete", "_corporate_action_log",
     "_futures_settlement_log", "_corporate_action_order_error",
 )
@@ -2165,7 +2208,11 @@ class RuntimeSummaryProjectionStore:
             existing_binding = str(
                 current.get("binding_id") or current.get("runtime_binding_id") or ""
             ).strip()
-            recovered_book = self._recover_paper_account_book(summary_key, current, event)
+            # While a replacement waits for its book the recovery is not consulted: it could only
+            # extend the held series with the previous binding's facts. It runs again once resolved.
+            recovered_book = (
+                None if isinstance(current.get(_BINDING_SWITCH_KEY), dict) and binding_id == existing_binding
+                else self._recover_paper_account_book(summary_key, current, event))
             if existing_binding and not binding_id:
                 return self._reject_binding_reclaim(
                     summary_key,
@@ -2209,7 +2256,7 @@ class RuntimeSummaryProjectionStore:
                 prior_switch = prior_switch if isinstance(prior_switch, dict) else None
                 held = {key: current.pop(key) for key in _ACCOUNT_CARRY_KEYS if key in current}
                 if prior_switch is not None:
-                    held = _merge_account_facts(prior_switch.get("held") or {}, held)
+                    held = _merge_account_facts(prior_switch.get("held") or {}, held, _open_held_keys(held))
                 chain = list(prior_switch.get("chain") or []) if prior_switch else []
                 chain.append(existing_binding)
                 current.pop(_BINDING_SWITCH_KEY, None)
@@ -2262,11 +2309,21 @@ class RuntimeSummaryProjectionStore:
                         and isinstance(incoming_lineage, (list, tuple))
                         and all(binding in incoming_lineage for binding in chain)
                     )
+                elif isinstance(held.get("ledger_book"), dict) and not conflict:
+                    # A published predecessor stays pending, whatever the recovery says, until the new
+                    # book proves continuity. The recovery is consulted again once that is decided.
+                    series_proven = book_proven = False
+                    recovered_book = None
+                    self._paper_account_attempts.pop(summary_key, None)
                 else:
                     series_proven = verified_forward and not conflict
                     book_proven = not conflict and (
                         verified_forward or bool(kept_account and new_account and kept_account == new_account)
                     )
+                if kind == "book" and not series_proven and isinstance(held.get("ledger_book"), dict):
+                    # The predecessor's order facts are never merged back by a later recovery either.
+                    current["_unproven_series_bindings"] = sorted(
+                        {*current.get("_unproven_series_bindings", []), *chain})
                 if series_proven or book_proven:
                     for key, value in held.items():
                         if key == "ledger_book" and not book_proven:
@@ -2331,6 +2388,10 @@ class RuntimeSummaryProjectionStore:
                 if "_paper_account" in recovered_book:
                     current["paper_account_lineage_binding_ids"] = list(recovered_book["_paper_account_lineage"])
                     if recovered_orders is not None and "_paper_account" in recovered_book:
+                        unproven = set(current.get("_unproven_series_bindings") or ())
+                        if unproven and isinstance(recovered_orders.get("facts"), list):
+                            recovered_orders = {**recovered_orders, "facts": [
+                                f for f in recovered_orders["facts"] if f.get("binding_id") not in unproven]}
                         self._merge_order_facts(current, recovered_orders)
                         _bound_account_series(current, event_at=event_boundary_at)
                 elif verified_lineage:
@@ -2666,22 +2727,27 @@ class RuntimeSummaryProjectionStore:
                 # has one), whatever the cost state is. A summary that predates the identity list is
                 # seeded once from the fills its cost state already applied.
                 counted_list = current.get("_counted_fill_ids")
-                if not isinstance(counted_list, list):
-                    counted_list = [
-                        *(f"l:{n}" for n in range(max(1, applied_lfc - _COUNTED_FILL_IDS_LIMIT + 1), applied_lfc + 1)),
-                        *(f"l:{k}" for k in pending_fills),
-                        *(f"e:{i['event_id']}" for i in (current.get("_book_fill_log") or [])
-                          if isinstance(i, dict) and i.get("event_id")),
-                    ]
+                through = current.get("_counted_fill_through")
+                if not isinstance(counted_list, list) or not isinstance(through, int):
+                    counted_list = [*(counted_list if isinstance(counted_list, list) else []),
+                                    *(i["event_id"] for i in (current.get("_book_fill_log") or [])
+                                      if isinstance(i, dict) and i.get("event_id"))]
+                    through = applied_lfc
+                    ahead_seq = {int(k) for k in pending_fills if str(k).isdigit()}
+                else:
+                    ahead_seq = set(current.get("_counted_fill_ahead") or ())
                 fill_event_id = str(event.get("event_id") or "").strip()
-                fill_keys = ([f"e:{fill_event_id}"] if fill_event_id else []) + (
-                    [f"l:{raw_lfc}"] if usable_lfc else [])
-                counted_set = set(counted_list)
-                is_duplicate_lfc = any(key in counted_set for key in fill_keys)
-                max_counted_lfc = max(
-                    (int(k[2:]) for k in counted_set if k.startswith("l:") and k[2:].isdigit()), default=0)
+                is_duplicate_lfc = (fill_event_id in set(counted_list) if fill_event_id else False) or (
+                    usable_lfc and (raw_lfc <= through or raw_lfc in ahead_seq))
+                max_counted_lfc = max([through, *ahead_seq])
                 if not is_duplicate_lfc:
-                    current["_counted_fill_ids"] = [*counted_list, *fill_keys][-_COUNTED_FILL_IDS_LIMIT:]
+                    if usable_lfc:
+                        ahead_seq.add(raw_lfc)
+                    through, ahead_list = _advance_fill_sequence(through, ahead_seq)
+                    current["_counted_fill_ids"] = (
+                        [*counted_list, fill_event_id] if fill_event_id else counted_list)[-_COUNTED_FILL_IDS_LIMIT:]
+                    current["_counted_fill_through"] = through
+                    current["_counted_fill_ahead"] = ahead_list
                     if "_book_fill_log" not in current:
                         current["_book_fill_log_complete"] = int(
                             current.get("executed_trade_count") or 0
@@ -2780,23 +2846,23 @@ class RuntimeSummaryProjectionStore:
                             if isinstance(raw_currency, str) and raw_currency.strip():
                                 current["_currency_by_symbol"] = _bounded_put(
                                     current.get("_currency_by_symbol"), pos_key, raw_currency.strip(),
-                                    keep=current.get("_positions_by_symbol") or ())
+                                    keep=_open_label_keys(current))
                             raw_broker = metadata.get("broker")
                             if isinstance(raw_broker, str) and raw_broker.strip():
                                 current["_broker_by_symbol"] = _bounded_put(
                                     current.get("_broker_by_symbol"), pos_key, raw_broker.strip(),
-                                    keep=current.get("_positions_by_symbol") or ())
+                                    keep=_open_label_keys(current))
                             fill_identity = self._fill_decision_identity(
                                 current, metadata, fill_descriptor, symbol
                             )
                             if fill_identity:
                                 current["_decision_by_key"] = _bounded_put(
                                     current.get("_decision_by_key"), pos_key, fill_identity,
-                                    keep=current.get("_positions_by_symbol") or ())
+                                    keep=_open_label_keys(current))
                             if fill_descriptor.get("instrument_id"):
                                 current["_instrument_by_key"] = _bounded_put(
                                     current.get("_instrument_by_key"), pos_key, dict(fill_descriptor),
-                                    keep=current.get("_positions_by_symbol") or ())
+                                    keep=_open_label_keys(current))
                         positions = current.get("_positions_by_symbol")
                         positions = (
                             dict(positions)
@@ -3053,10 +3119,12 @@ class RuntimeSummaryProjectionStore:
                     ):
                         switch["heartbeat_ids"] = [*heartbeat_ids, heartbeat_id][-_BINDING_SWITCH_HEARTBEATS:]
                         switch["heartbeat_at"] = event_time
-                if facts_kind == "refusal":
-                    switch["refusal"] = carried["unavailable_reason"]  # shown at once, never pending
-                elif facts_kind == "unsaved":
-                    switch["refusal"] = None  # nothing saved yet: the wait goes on
+                if facts_kind in ("refusal", "unsaved") and (
+                        switch.get("facts_at") is None or not _later_than(switch["facts_at"], event_time)):
+                    # Only a not older state fact moves the wait: a stale unsaved snapshot never clears a
+                    # newer refusal.
+                    switch["facts_at"] = event_time
+                    switch["refusal"] = carried["unavailable_reason"] if facts_kind == "refusal" else None
                 if facts_kind == "book":
                     lineage = carried.get("binding_lineage")
                     proven = isinstance(lineage, (list, tuple)) and all(
@@ -3065,7 +3133,11 @@ class RuntimeSummaryProjectionStore:
                     current.pop(_BINDING_SWITCH_KEY, None)
                     if proven:
                         own = {key: current.pop(key) for key in _ACCOUNT_CARRY_KEYS if key in current}
-                        current.update(_merge_account_facts(switch.get("held") or {}, own))
+                        current.update(_merge_account_facts(
+                            switch.get("held") or {}, own, _book_row_keys(carried.get("positions"))))
+                    else:
+                        current["_unproven_series_bindings"] = sorted(
+                            {*current.get("_unproven_series_bindings", []), *(switch.get("chain") or [])})
                 else:
                     current[_BINDING_SWITCH_KEY] = switch
                 rebuild_positions_needed = True
