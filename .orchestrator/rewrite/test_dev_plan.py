@@ -371,3 +371,129 @@ def test_log_failure_leaves_original_untouched(sandbox, monkeypatch):
 
     monkeypatch.setattr(api, "append_log", unavailable)
     refused(journal, {"brief": "extra"})
+
+
+def admitted_task(monkeypatch, *, work="functional", persist=True):
+    """Exercise the native signed intake and its durable admission with test-only keys."""
+    from development_bridge import dev_bridge_dispatcher as dispatcher
+    from development_bridge import dev_bridge_signer as signer
+    from development_bridge.dev_bridge_models import DevTaskPacket, TaskDispatchRecord
+
+    packet = DevTaskPacket(
+        packetId="fixture-ingress", emittedAt=api.iso_now(), workClass=work, mode="dev",
+        actor={"id": "fixture-source", "capabilities": ["assistant.dev.dispatch"]},
+        sourceConversationId="isolated", sourceTurnIds=["source"],
+        documents=[{"path": "docs/design.md", "sourceRefs": ["design"]}],
+        tasks=[dict(id="source", owner="Codex", reviewer="Antigravity", title="Add search filter",
+                    targetRepo="pantheon", artifacts=["services/search/filter.py"],
+                    acceptance=["preserve defaults"], summary="Filter", phase="Development")],
+        tool_capability_intake={"request_id": "sample"},
+    )
+    keys = {"fixture": os.urandom(32)}
+    signed = signer.sign_packet(packet, key_id="fixture", key_store=keys)
+    signer.verify_packet(signed, key_store=keys)
+    monkeypatch.setenv(signer.PUBLIC_KEYS_ENV, signer.public_key_environment(keys))
+    state = api.default_state() | {"tasks": [], "blockers": [], "handoffs": []}
+    batch = dispatcher._materialization_batch_payload(signed)
+    api.verify_signed_dev_bridge_packet(batch, state=state)
+    api.validate_dev_bridge_batch_dependency_closure(state, batch)
+    with api.buffer_activity_events():
+        api.run_dev_bridge_materialize_batch(state, batch, commands={"assign": api.command_assign})
+    api.read_dev_bridge_materialized_batch(state, batch)
+    if persist:
+        provenance = dispatcher._admission_provenance(signed)
+        # V1 admission stores provenance and spec hashes, without work_class.
+        del provenance["work_class"], provenance["operator_authorization_required"]
+        records = [TaskDispatchRecord(taskId=t.id, owner=t.owner, reviewer=t.reviewer)
+                   .model_dump(mode="json", by_alias=True) for t in signed.tasks]
+        dispatcher.persist_admission_record(
+            repo_root=str(api.STATUS_ROOT), packet_id=signed.packet_id,
+            packet_digest=signer.packet_digest(signed), admitted_at=api.iso_now(),
+            dispatch_records=records, **provenance,
+        )
+    return state["tasks"][0]
+
+
+def test_admitted_bridge_plan_and_followup(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch)
+    original = deepcopy(task["dev_bridge"])
+    task.update(status="blocked", waiting_for="Human/Ops", owner="Claude")
+    journal = sandbox(task, row("parent", artifacts=[]))
+    for changes in [
+        {"artifacts": task["artifacts"] + ["tests/test_filter.py"], "depends_on": ["parent"]},
+        {"brief": "add regression coverage", "next": "check default behavior"},
+    ]:
+        with transaction() as (state, events):
+            revise(state, changes)
+            api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]["tasks"][0]
+    assert saved["dev_bridge"] == original and saved["owner"] == "Claude"
+    assert saved["generation"] == 3 and saved["status"] == "blocked"
+    assert saved["artifacts"][-1] == "tests/test_filter.py" and saved["depends_on"] == ["parent"]
+    assert saved["brief"].endswith("add regression coverage")
+    assert saved["acceptance"] == original["task_spec"]["acceptance"]
+
+
+@pytest.mark.parametrize("work", ["paper", "hosted", "live", "security"])
+def test_sensitive_bridge(sandbox, monkeypatch, work):
+    task = admitted_task(monkeypatch, work=work)
+    refused(sandbox(task), {"next": "edit"})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("operator_authorization_required", True), ("work_class", "ci"), ("task_spec_hash", "0" * 64),
+    ("packet_id", "another"), ("packet_digest", "0" * 64), ("actor", {"id": "other"}),
+    ("tool_capability_intake", {"request_id": "different"}),
+])
+def test_misbound_bridge(sandbox, monkeypatch, field, value):
+    task = admitted_task(monkeypatch)
+    task["dev_bridge"][field] = value
+    refused(sandbox(task), {"brief": "supplement"})
+
+
+@pytest.mark.parametrize("fields", [
+    {"target_repo": "execute-plans"}, {"acceptance": ["changed"]}, {"execution_resources": ["new"]},
+    {"execution_authorization_policy": {"kind": "reserved"}}, {"id": "another"},
+])
+def test_wrong_admitted_obligation(sandbox, monkeypatch, fields):
+    task = admitted_task(monkeypatch)
+    refused(sandbox(task | fields), {"next": "edit"})
+
+
+def test_missing_admission(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch, persist=False)
+    refused(sandbox(task), {"brief": "supplement"})
+
+
+@pytest.mark.parametrize("path", [
+    "scripts/ai_status.py", "scripts/human-ops-status.sh", "scripts/git/worker_commit.py",
+    ".github/workflows/deploy.yml", ".orchestrator/rewrite/task_state_store.py", "deploy/run.sh",
+    "config/storage-manifest.json", "AGENTS.md", ".githooks/commit-msg", "services/capital/writer.py",
+    "services/runtime_auth.py", "scripts/promote_supervisor_runtime.py",
+])
+def test_no_control_plane_expansion(sandbox, path):
+    refused(sandbox(row("a")), {"artifacts": [path]})
+
+
+def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path):
+    directory = os.getenv("DEV_PLAN_BOARD_DIR")
+    if not directory:
+        pytest.skip("set DEV_PLAN_BOARD_DIR to exercise the installed plan adapter")
+    monkeypatch.syspath_prepend(directory)
+    import board
+    from plan import revision
+
+    source = admitted_task(monkeypatch)
+    journal = sandbox(source, row("parent", artifacts=[]))
+    cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
+               live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
+               scope="artifacts", work=str(api.STATUS_ROOT))
+    base = revision(api.load_state(), "source")
+    result = board.commit(cfg, {"source": base}, [
+        dict(id="source", next="verify", reason="add coverage", brief="test the filter",
+             include=["tests/test_filter.py"], depends_on=["parent"])
+    ])
+    saved = store.load_snapshot(journal)["state"]["tasks"][0]
+    assert result["source"] == saved and saved["dev_bridge"] == source["dev_bridge"]
+    assert saved["generation"] == 2 and saved["artifacts"][-1] == "tests/test_filter.py"
+    assert saved["brief"].endswith("test the filter") and saved["depends_on"] == ["parent"]

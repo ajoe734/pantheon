@@ -1,6 +1,7 @@
 """Pantheon Dev plan revisions inside the shared supervisor's board transaction."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -8,17 +9,19 @@ from copy import deepcopy
 from pathlib import Path
 
 import common
+from development_bridge import canonical_packet_bytes
+from development_bridge.dev_bridge_admission import load_admission_record
 from runtime_state import runtime_admission_lock_path
 from rewrite.runtime_authority import validate_supervisor_launch_authority
 from rewrite.task_state_store import SnapshotTransaction, TERMINAL_TASK_STATUSES
 
 _PLAN_FIELDS = {"artifacts", "depends_on", "brief", "next"}
 _RESERVED = {
-    "execution_authorization", "execution_authorization_policy", "dev_bridge",
+    "execution_authorization", "execution_authorization_policy", "operator_authorization_required",
     "catalog_task_contract_sha256", "artifact_conflict_guard", "proof_ownership",
     "archive_collision_disposition", "operator_acceptance", "operator_hold",
     "human_gate", "requires_human_approval", "dispatch_hold_reason", "non_dispatchable",
-    "operator_pause", "manual_hold", "credential_gate", "production_gate",
+    "operator_pause", "manual_hold", "paused", "credential_gate", "production_gate",
     "review_decision_intent", "review_decision_intent_recovery", "review_decision_resume",
     "review_requeue_intent", "review_binding", "delivery_binding", "review_file",
     "review_evidence", "github_review_bridge", "integration_receipt", "finalize_intent",
@@ -36,7 +39,7 @@ def _authority(api, state):
     _require(api is sys.modules.get("ai_status") and api.ROOT == root
              and Path(api.__file__).resolve() == root / "scripts/ai_status.py",
              "expected the installed ai_status module")
-    markers = (*api.AUTO_WORKER_ENV_MARKERS, "ORCH_TASK_ID", "ORCH_AGENT_ID",
+    markers = (*api.AUTO_WORKER_ENV_MARKERS, "ORCH_TASK_ID", "ORCH_AGENT_ID", "ORCH_PROVIDER", "ORCH_SESSION_ID",
                "ORCH_HEARTBEAT_PATH", "ORCH_RUNNER_STATUS_PATH", "PANTHEON_WORKER_AGENT")
     _require(os.getenv("AI_NAME") == api.current_actor() == "Orchestrator"
              and not any(os.getenv(key) for key in markers)
@@ -82,6 +85,64 @@ def _authority(api, state):
     return live, runtime
 
 
+def _verify_bridge(api, task):
+    """Bind the original signed assignment, independent of later role routing."""
+    bridge = task["dev_bridge"]
+    _require(isinstance(bridge, dict) and bridge.get("operator_authorization_required") is False,
+             "missing ordinary bridge authority or extra authorization required")
+    work = bridge.get("work_class")
+    _require(work in api.DEV_BRIDGE_FUNCTIONAL_WORK_CLASSES and work != "paper",
+             "bridge work class outside ordinary Dev")
+    _require(not any(bridge.get(k) for k in (
+        "operator_id", "operator_capability", "operator_authorized_at", "control_activation_id",
+        "execution_authorization", "execution_authorization_policy", "operator_authorization",
+    )), "cannot revise an operator-authorized bridge contract")
+    spec = bridge["task_spec"]
+    normalized = api._bridge_assignment_from_metadata(
+        {"dev_bridge": deepcopy(bridge)}, task_id=task["id"], title=task["title"],
+        owner=spec["owner"], reviewer=spec["reviewer"],
+    )
+    _require(normalized == bridge, "noncanonical bridge provenance")
+    record = load_admission_record(repo_root=str(api.STATUS_ROOT), packet_id=bridge["packet_id"],
+                                   packet_digest=bridge["packet_digest"])
+    _require(record, "missing durable bridge dispatch admission")
+    _require(any(item["task_id"] == task["id"] and item["task_spec"] == spec
+                 and item["task_spec_hash"] == bridge["task_spec_hash"] for item in record["tasks"]),
+             "task is not bound to admitted packet")
+    for field in ("actor", "mode", "intent", "conversation_id", "source_turn_ids", "documents",
+                  "audit_conversation_href", "emitted_at"):
+        _require(record[field] == bridge[field], f"bridge admission mismatch: {field}")
+    constraints = record["constraints"]
+    _require(spec["target_repo"] == task["target_repo"] == "pantheon"
+             and "pantheon" in constraints["allowedRepos"]
+             and constraints["requiresBranchPrMerge"] is True
+             and constraints["noDirectShellFromWeb"] is True, "wrong bridge repository or delivery constraints")
+    # The durable dispatch record predates work_class. Recover the signed wire
+    # form and bind that class to the digest verified at intake. No keys, new
+    # signatures, replay ledger consumption or model dependencies at plan time.
+    packet = {
+        "version": record["packet_version"], "packet_id": record["packet_id"],
+        "intent": record["intent"], "emitted_at": record["emitted_at"], "actor": record["actor"],
+        "mode": record["mode"], "operator_authorization": None, "work_class": work,
+        "source_conversation_id": record["conversation_id"], "source_turn_ids": record["source_turn_ids"],
+        "documents": [{("source_refs" if k == "sourceRefs" else k): v for k, v in doc.items()}
+                      for doc in record["documents"]],
+        "tasks": [item["task_spec"] for item in record["tasks"]],
+        "constraints": {"allowed_repos": constraints["allowedRepos"], "requires_branch_pr_merge": True,
+                        "no_direct_shell_from_web": True},
+        "audit_conversation_href": record["audit_conversation_href"],
+    }
+    if "tool_capability_intake" in bridge:
+        packet["tool_capability_intake"] = bridge["tool_capability_intake"]
+    _require(hashlib.sha256(canonical_packet_bytes(packet)).hexdigest() == record["packet_digest"],
+             "cannot verify original bridge work class and packet content")
+    for field, expected in {
+        "title": spec["title"], "acceptance": spec["acceptance"], "summary_zh": spec["summary"],
+        "phase": spec["phase"] or "Unassigned", "execution_resources": spec.get("execution_resources", []),
+    }.items():
+        _require(task.get(field) == expected, f"admitted bridge obligation changed: {field}")
+
+
 def _editable(api, live, task):
     _require(task["status"] in {"todo", "blocked"}, "plan requires pre-dispatch task")
     _require(api.validate_task_repository_scope(live, task) == "pantheon"
@@ -89,9 +150,11 @@ def _editable(api, live, task):
              and task.get("environment", "dev") == "dev"
              and task.get("target_branch", "dev") == "dev", "outside Pantheon Dev")
     _require(task["owner"] != "Human/Ops"
-             and task.get("task_class") not in {"release", "external", "human_gate", "security", "live", "production"}
-             and task.get("work_class") not in {"security", "live", "production"}
+             and task.get("task_class") not in {"release", "external", "human_gate", "security", "live", "production", "paper", "hosted"}
+             and task.get("work_class") not in {"security", "live", "production", "paper", "hosted"}
              and not any(task.get(key) for key in _RESERVED), "reserved task or delivery authority")
+    if "dev_bridge" in task:
+        _verify_bridge(api, task)
     api._dependency_contract_validate_worker_recovery(task["id"], task)
 
 
@@ -101,6 +164,29 @@ def _strings(value, label):
         for item in value
     ) and len(set(value)) == len(value), f"invalid or duplicate {label}")
     return list(value)
+
+
+def _check_new_file(path):
+    # A plan must not grant control of the machinery that admits, runs,
+    # stores or deploys it. Existing grants are not widened by retaining them.
+    parts = path.parts
+    _require(parts[0] not in {"bin", "config", "deploy", "env", "ops", "dependencies", "docs-site"}
+             and not any(part.startswith(".") for part in parts)
+             and path.name not in {"AGENTS.md", "AI_COLLABORATION_GUIDE.md", "CODEOWNERS",
+                                   "conftest.py", "pyproject.toml", "pytest.ini", "requirements.txt",
+                                   "cloudbuild.yaml", "ai-status.py", "workflows.py"}
+             and not path.name.startswith(("Dockerfile", "docker-compose")),
+             "cannot expand repository or deployment controls")
+    if parts[0] == "scripts":
+        _require((len(parts) == 2 or parts[1] == "tests") and path.match("test_*.py"),
+                 "cannot expand operational scripts or dispatch controls")
+    _require(parts[:2] not in {
+        ("services", name) for name in (
+            "broker", "capital", "execution", "deployment", "dev-paper-principal-issuer",
+            "control-plane", "control_plane", "runtime_manager", "runtime-manager",
+            "runtime_auth.py", "runtime_auth_inbound.py", "service_token_file.py",
+        )
+    }, "cannot expand sensitive service controls")
 
 
 def _artifacts(api, live, task, value):
@@ -115,8 +201,8 @@ def _artifacts(api, live, task, value):
                  and not raw.startswith(("-", "~", "!")) and not any(c in raw for c in ":*?[]|;&$`<>"),
                  "expected a literal repository path")
         path = Path(raw)
-        _require(not {".git", ".ssh", ".codex", ".orchestrator", "ai-task-archive"}.intersection(path.parts)
-                 and not any(part == ".env" or part.startswith(".env.") for part in path.parts)
+        _check_new_file(path)
+        _require("ai-task-archive" not in path.parts
                  and path.suffix.lower() not in {".pem", ".key", ".p12", ".pfx"}
                  and raw not in {"ai-status.json", "ai-activity-log.jsonl", "current-work.md"},
                  "protected path")
