@@ -17,7 +17,7 @@ apply_dev_plan(
 
 1. `board.connect` 綁定安裝、工作目錄、狀態根目錄和外部 V2 journal。共用層先驗證自己的計畫版本及暫停狀態。全程依序持有 runtime admission 共享鎖與 canonical task state 排他鎖，進入 `authoritative_task_state_transaction`，讀取並依既有流程復原 outbox，再進入 `buffer_activity_events`。
 2. 將原生函式作為第一個變更，傳入原始 `state` 和同一安裝的 `ai_status` 模組。每筆交易修訂一張卡。函式核對本機 Orchestrator、worker 標記及租約、提升的 supervisor 路徑、Dev 設定、TaskStore 身分、鎖、快照及整列 CAS。這是受信任程序內介面。身分來自既有本機安裝和程序執行邊界，不能讓模型提供模組、路徑、身分、環境或任意 Python。
-3. 成功後傳入的原卡原地更新，保留原物件，`generation` 為原世代加一，缺省原世代為一。若交易組合角色變更，使用交易起始世代及同一新世代建立既有 assignment 事件。不得再加一或以舊副本覆寫工程調整。本次測試的共用 board.commit 要求分開提交角色與工程修訂，亦禁止順帶恢復 bridge 卡。共用層獨立驗證角色及 resume。任何工程修訂都不構成解除等待或核准執行。
+3. 成功後傳入的原卡原地更新，保留原物件，`generation` 為原世代加一，缺省原世代為一。若交易組合角色變更，使用交易起始世代及同一新世代建立既有 assignment 事件。不得再加一或以舊副本覆寫工程調整。本次測試的共用 `board.commit` 要求分開提交角色與工程修訂。工程修訂本身不會解除等待或核准執行。共用層另行驗證 resume，才可在同一筆交易恢復受阻工作。
 4. 外層只呼叫一次 `api.sync_all(state, refresh_views=False)`。既有 V2 outbox 可另寫入清除紀錄。鎖外依既有流程更新投影。收到 `ValueError`、`SystemExit` 或後續操作失敗時，離開整筆交易並丟棄暫存狀態和事件，不得捕捉後繼續同步。
 
 ## 欄位契約
@@ -58,6 +58,6 @@ DEV_PLAN_BOARD_DIR="$HOME/.local/share/development-supervisor/active" \
   .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py
 ```
 
-外部測試從指定位置載入既有 board.py，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。沒有指定目錄時略過這兩項安裝整合測試。CI、獨審與原生安裝仍須分別確認。
+外部測試從指定位置載入既有 board.py，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。新增的受阻案例以簽署來源卡和現有 owner 的 blocker 為例。未附對應 blocker 的處理證據時，交易失敗且 journal 和活動紀錄不變。補上證據後，共用層處理恢復，原生與共用層分別記錄工程修訂和狀態轉移，世代只增加一次。未指定目錄時略過這三項安裝整合測試。CI、獨審與原生安裝仍須分別確認。
 
 無定時執行，無產品主機寫入。開發端每次成功操作新增一筆既有活動事件，事件內容上限 1 MiB，另有既有封裝與 V2 差異紀錄。每日 N 次即 N 筆，內容最多 N MiB，零次為零。沒有新增檔案類型或保留副本。既有活動日誌預設 5 MiB 觸發輪替、保留最近 1000 行，歸檔和 V2 journal 仍由既有保留流程管理，沒有新增自動刪除或總量硬上限。隔離資料由測試暫存目錄管理。
