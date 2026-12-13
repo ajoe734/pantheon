@@ -829,3 +829,122 @@ def test_memory_retained_by_a_gate_whose_receipt_failed_still_replaces_the_image
     for payload, attempts in ((large, 2), (small, 1)):
         stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
         assert stored["status"] == "rejected" and stored["attempt_count"] == attempts  # one retry, no DLQ
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_market_flags():
+    from services.research.alpha_replication.revalidation_worker import MARKET_READ_REFUSED
+
+    yield
+    MARKET_READ_REFUSED.clear()
+    replication_controller.MARKET_WORK_DONE.clear()
+
+
+# --- a refusal that comes after the full load (CARD read retained, nothing spent) ------------------------------
+
+
+def _late_refusal_image(tmp_path, monkeypatch):
+    """The real gate resolver over a stored market; ``attested`` turns the owner's survivorship check, which runs
+    after the load and projection, on and off. Every read, refused or not, leaves 700 MiB until the image is replaced."""
+    from services.research.alpha_replication.revalidation_worker import MARKET_READ_REFUSED
+
+    root = tmp_path / "store"
+    _market_store(root)
+    state = {"attested": False, "rss": 100 * MIB, "replaced": 0, "clock": 0.0, "reads": 0}
+    monkeypatch.setattr("services.registry.candidate_pool.market_survivorship_attested",
+                        lambda market: state["attested"])
+    real = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
+
+    def resolver(binding):
+        state["reads"] += 1
+        try:
+            return real(binding)
+        finally:
+            state["rss"] = 700 * MIB
+
+    marker = replication_controller._REPLACED_FOR_REFUSED_READ_ENV
+    monkeypatch.setenv(marker, "")  # registers the variable for restore
+    monkeypatch.delenv(marker)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: state["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+    events = (replication_controller.MARKET_WORK_DONE, MARKET_READ_REFUSED)
+    for event in events:
+        event.clear()
+
+    def exec_again(*_args: Any) -> None:
+        state.update(rss=100 * MIB, replaced=state["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", state["clock"])
+        for event in events:
+            event.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+    return state, resolver, lambda: (state["rss"], 768 * MIB)
+
+
+def _replace_after(result: dict[str, Any], admissions: tuple[str, ...] = ()) -> None:
+    replication_controller.replace_process_image_for_card({"reconcile": {
+        "deferred": result.get("deferred", []), "card_evaluations": result.get("card_evaluations", 0),
+        "card_admissions": [{"status": "deferred", "reason": r} for r in admissions]}})
+
+
+def test_unattested_late_refusal_of_a_queued_card_recovers_to_evaluation(tmp_path, monkeypatch):
+    state, resolver, probe_memory = _late_refusal_image(tmp_path, monkeypatch)
+    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=probe_memory)
+    large, large_entry = _card(tmp_path, "large")
+    small, small_entry = _card(tmp_path, "small")
+    for payload in (large, small):
+        queue.enqueue(payload)
+    pr = Probe(tmp_path, {large["strategy_spec_id"]: large_entry, small["strategy_spec_id"]: small_entry})
+    first = pr.run(worker)
+    assert "survivorship_unattested" in first["deferred"][0]["reason"] and first["card_evaluations"] == 0
+    assert pr.family_total() == 0 and not pr.gate_requests
+    assert all(queue.get_entry("tenant-a", p["strategy_spec_id"])["attempt_count"] == 0 for p in (large, small))
+    _replace_after(first)
+    state["attested"] = True  # the owner evidence is back
+    for _ in range(4):
+        state["clock"] += 60
+        _replace_after(pr.run(worker))
+    assert state["replaced"] == 2  # for the refused read, then for the finished first evaluation
+    assert len(pr.gate_requests) == 2
+    for payload in (large, small):
+        stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+        assert stored["status"] == "rejected" and stored["attempt_count"] == 1
+
+
+def test_unattested_late_refusal_at_admission_readiness_recovers_to_evaluation(tmp_path, monkeypatch):
+    state, resolver, probe_memory = _late_refusal_image(tmp_path, monkeypatch)
+    readiness = replication_controller.card_evaluation_readiness(
+        SimpleNamespace(memory_probe=probe_memory, dataset_resolver=resolver))
+    reason = readiness({}, {})
+    assert "survivorship_unattested" in reason
+    _replace_after({}, (reason,))
+    assert state["replaced"] == 0  # a data refusal is not a memory deferral
+    state["attested"] = True
+    reason = readiness({}, {})
+    assert reason.startswith("market_evaluation_over_memory:")
+    _replace_after({}, (reason,))
+    assert state["replaced"] == 1 and readiness({}, {}) is None
+    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=probe_memory)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    pr = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    for _ in range(2):
+        _replace_after(pr.run(worker))
+    assert state["replaced"] == 2 and len(pr.gate_requests) == 1
+    assert queue.get_entry("tenant-a", payload["strategy_spec_id"])["attempt_count"] == 1
+
+
+def test_unattested_persistent_late_refusal_replaces_at_a_bounded_rate_and_spends_nothing(tmp_path, monkeypatch):
+    state, resolver, probe_memory = _late_refusal_image(tmp_path, monkeypatch)
+    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=probe_memory)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    pr = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    for _ in range(40):  # one hour of 90 s ticks
+        _replace_after(pr.run(worker))
+        state["clock"] += 90
+    window = replication_controller.REFUSED_READ_REPLACE_SECONDS
+    assert 2 <= state["replaced"] <= 1 + 3600 // window and state["reads"] <= state["replaced"] + 1
+    assert not pr.gate_requests and pr.family_total() == 0
+    stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+    assert stored["status"] == "pending" and stored["attempt_count"] == 0

@@ -274,6 +274,12 @@ def _list_card_admission_drafts(config: "ReplicationControllerConfig", tenant_id
 # for a memory shortfall of its own, and every replacement follows finished work (cards and template batches are finite).
 MARKET_WORK_DONE = threading.Event()
 
+# A refused or failed read is not finished work and may recur for ever, so replacements for refused reads alone are
+# spaced: the first is immediate, the next waits until the new image is this old. The env marker survives execv.
+REFUSED_READ_REPLACE_SECONDS = 900
+_REPLACED_FOR_REFUSED_READ_ENV = "ALPHA_REPLICATION_REPLACED_FOR_REFUSED_READ"
+_IMAGE_STARTED = time.monotonic()
+
 
 def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
     """``readiness(entry, demand)`` for the admission owner: None when a card can be evaluated now, else the reason.
@@ -289,6 +295,7 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
         MARKET_EVALUATION_LOCK,
         TEMPLATE_BATCH_RUNNING_REASON,
         memory_refusal,
+        note_refused_market_read,
     )
 
     def readiness(entry: Mapping[str, Any], demand: Mapping[str, Any]) -> str | None:
@@ -296,17 +303,19 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
             return TEMPLATE_BATCH_RUNNING_REASON
         try:
-            reason = check_and_load()
+            over = memory_refusal(config.memory_probe)
+            if over:
+                return over
+            reason = load()
             if reason is None:
                 MARKET_WORK_DONE.set()  # the dataset was loaded: its heap stays behind
+            else:
+                note_refused_market_read(config.memory_probe)
             return reason
         finally:
             MARKET_EVALUATION_LOCK.release()
 
-    def check_and_load() -> str | None:
-        over = memory_refusal(config.memory_probe)
-        if over:
-            return over
+    def load() -> str | None:
         if config.dataset_resolver is None:
             return "evaluation_data_unavailable:dataset_resolver_not_wired"
         try:
@@ -810,7 +819,10 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
     Same thread and ``ALPHA_TEMPLATE_EVAL_ENABLED`` switch as ``alpha_templates.schedule.start_background``.
     A failure to start is reported and never stops the controller."""
     try:
-        from services.research.alpha_replication.revalidation_worker import MARKET_EVALUATION_LOCK
+        from services.research.alpha_replication.revalidation_worker import (
+            MARKET_EVALUATION_LOCK,
+            note_refused_market_read,
+        )
         from services.research.alpha_templates.schedule import build_production_scheduler
 
         if os.getenv("ALPHA_TEMPLATE_EVAL_ENABLED", "1").strip().lower() in ("0", "false", "no"):
@@ -820,7 +832,11 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
         def exclusive(unit: Any, *, batch: bool) -> Any:
             def locked_unit(*args: Any, **kwargs: Any) -> Any:
                 with MARKET_EVALUATION_LOCK:
-                    result = unit(*args, **kwargs)
+                    try:
+                        result = unit(*args, **kwargs)
+                    except BaseException:
+                        note_refused_market_read(config.memory_probe)  # a failed read may have left its heap
+                        raise
                     if batch:
                         MARKET_WORK_DONE.set()  # a finished batch leaves its heap behind (see card_blocked_by_...)
                     return result
@@ -849,13 +865,15 @@ def card_blocked_by_retained_memory(tick: Mapping[str, Any]) -> bool:
     store; 700 MiB measured with the real backend) and a template batch or dataset load leaves its allocator arenas,
     all above the guard's 243 MiB start line at the 768 MiB cap. Nothing in the process can give that back, so
     without a new process image no later card could ever start (measured: deferred on every tick, indefinitely)."""
+    from services.research.alpha_replication.revalidation_worker import MARKET_READ_REFUSED
+
     reconcile = tick.get("reconcile") or {}
     admissions = reconcile.get("card_admissions") or []
     if reconcile.get("card_evaluations"):
         MARKET_WORK_DONE.set()
     over_memory = any(str(row.get("reason") or "").startswith("market_evaluation_over_memory")
                       for row in [*(reconcile.get("deferred") or []), *admissions])
-    return over_memory and MARKET_WORK_DONE.is_set()
+    return over_memory and (MARKET_WORK_DONE.is_set() or MARKET_READ_REFUSED.is_set())
 
 
 def replace_process_image_for_card(tick: Mapping[str, Any]) -> None:
@@ -871,6 +889,13 @@ def replace_process_image_for_card(tick: Mapping[str, Any]) -> None:
     if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
         return  # a template step is running: a later tick replaces the process
     try:
+        if MARKET_WORK_DONE.is_set():
+            os.environ.pop(_REPLACED_FOR_REFUSED_READ_ENV, None)
+        elif (os.environ.get(_REPLACED_FOR_REFUSED_READ_ENV)
+              and time.monotonic() - _IMAGE_STARTED < REFUSED_READ_REPLACE_SECONDS):
+            return
+        else:
+            os.environ[_REPLACED_FOR_REFUSED_READ_ENV] = "1"
         print("alpha_replication_process_replaced reason=card_memory_deferred_after_market_work", flush=True)
         sys.stderr.flush()
         os.execv(sys.executable, sys.orig_argv)

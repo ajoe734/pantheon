@@ -31,6 +31,7 @@ from services.research.alpha_replication.replication_controller import (
     run_controller_tick,
 )
 from services.research.alpha_replication.revalidation_worker import (
+    MARKET_READ_REFUSED,
     MARKET_EVALUATION_LOCK,
     TEMPLATE_BATCH_RUNNING_REASON,
 )
@@ -765,7 +766,7 @@ def test_tick_fails_closed_on_malformed_seed_store(tmp_path) -> None:
 # holds MARKET_EVALUATION_LOCK (card gate evaluations already did).
 
 
-def _wrapped_scheduler(tmp_path, monkeypatch, boundary_builder):
+def _wrapped_scheduler(tmp_path, monkeypatch, boundary_builder, probe=lambda: (100 * 1024**2, 768 * 1024**2)):
     """The real template scheduler as ``start_template_evaluation`` wraps it, without its background thread."""
     from services.research.alpha_templates import schedule
 
@@ -775,7 +776,7 @@ def _wrapped_scheduler(tmp_path, monkeypatch, boundary_builder):
     scheduler.run_forever = lambda stop, log: None
     monkeypatch.setattr(schedule, "build_production_scheduler", lambda data_dir: scheduler)
     monkeypatch.delenv("ALPHA_TEMPLATE_EVAL_ENABLED", raising=False)
-    assert replication_controller.start_template_evaluation(mock.Mock(data_dir=tmp_path)) is not None
+    assert replication_controller.start_template_evaluation(mock.Mock(data_dir=tmp_path, memory_probe=probe)) is not None
     return scheduler
 
 
@@ -876,9 +877,14 @@ _OVER_MEMORY = "market_evaluation_over_memory:709439488+469762048:805306368"
 
 @pytest.fixture
 def fresh_image():
-    replication_controller.MARKET_WORK_DONE.clear()
+    def reset():
+        replication_controller.MARKET_WORK_DONE.clear()
+        MARKET_READ_REFUSED.clear()
+        os.environ.pop(replication_controller._REPLACED_FOR_REFUSED_READ_ENV, None)
+
+    reset()
     yield replication_controller.MARKET_WORK_DONE
-    replication_controller.MARKET_WORK_DONE.clear()
+    reset()
 
 
 def _tick(*, deferred=(), admissions=(), card_evaluations=0):
@@ -942,14 +948,35 @@ def test_a_refused_or_failed_dataset_load_is_not_market_work(fresh_image):
     assert _readiness(down)({}, {}).startswith("evaluation_data_unavailable:")
     config = mock.Mock(memory_probe=lambda: (700 * 1024**2, 768 * 1024**2), dataset_resolver=lambda b: {"records": [1]})
     assert replication_controller.card_evaluation_readiness(config)({}, {}).startswith("market_evaluation_over_memory:")
-    assert not fresh_image.is_set()
+    assert not fresh_image.is_set() and not MARKET_READ_REFUSED.is_set()  # nothing loaded left heap behind
+
+
+@pytest.mark.parametrize("retains", [True, False])
+def test_a_template_batch_that_fails_after_its_read_is_remembered_only_if_the_guard_closed(
+        tmp_path, monkeypatch, fresh_image, retains):
+    image = {"rss": 100 * 1024**2}
+
+    def batch(*_args):
+        image["rss"] = (700 if retains else 100) * 1024**2
+        raise RuntimeError("batch failed after the read")
+
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: None,
+                                   probe=lambda: (image["rss"], 768 * 1024**2))
+    scheduler._run_batch = batch
+    replication_controller.start_template_evaluation(
+        mock.Mock(data_dir=tmp_path, memory_probe=lambda: (image["rss"], 768 * 1024**2)))  # wraps the mock batch
+    with pytest.raises(RuntimeError):
+        scheduler._run_batch(None, None, None)
+    assert MARKET_READ_REFUSED.is_set() is retains
+    assert not fresh_image.is_set() and not MARKET_EVALUATION_LOCK.locked()
 
 
 def test_a_finished_template_batch_is_market_work_and_a_due_check_is_not(tmp_path, monkeypatch, fresh_image):
+    probe = lambda: (100 * 1024**2, 768 * 1024**2)  # noqa: E731
     scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: None)
     scheduler._due = mock.Mock(wraps=lambda *a, **k: (False, "not_due", None))
     scheduler._run_batch = mock.Mock(return_value={"action": "batch_evaluated"})
-    replication_controller.start_template_evaluation(mock.Mock(data_dir=tmp_path))  # wraps the two mocks
+    replication_controller.start_template_evaluation(mock.Mock(data_dir=tmp_path, memory_probe=probe))  # wraps the two mocks
     scheduler._due(None, None)
     assert not fresh_image.is_set()
     scheduler._run_batch(None, None, None)

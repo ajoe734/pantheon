@@ -179,6 +179,9 @@ MAX_CARD_EVALUATIONS_PER_TICK = 1
 # never waits: it is deferred, with a named reason and nothing spent, while a batch runs.
 MARKET_EVALUATION_LOCK = threading.Lock()
 TEMPLATE_BATCH_RUNNING_REASON = "template_evaluation_batch_running"
+# A whole-market read that started with the memory guard open and ended refused or failed can leave the guard closed:
+# late refusals (survivorship) come after the full load. Set by ``note_refused_market_read``, read by the controller.
+MARKET_READ_REFUSED = threading.Event()
 
 
 def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = None,
@@ -195,6 +198,15 @@ def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = N
         release_free_memory()
         reason = _memory_refusal_now(probe, increment_bytes)
     return reason
+
+
+def note_refused_market_read(probe: Callable[[], tuple[int | None, int | None]] | None = None,
+                             increment_bytes: int | None = None) -> None:
+    """After a refused or failed read that began with the guard open: remember it if its heap now closes the guard.
+
+    Measured, not inferred from the error: a refusal that loaded nothing leaves the guard open and marks nothing."""
+    if memory_refusal(probe, increment_bytes):
+        MARKET_READ_REFUSED.set()
 
 
 def release_free_memory() -> None:
@@ -800,6 +812,8 @@ class AlphaRevalidationWorker:
                 # Counted here, not on success: a failed receipt, lease or gate has loaded the market all the same.
                 if not deferred:
                     self._card_evaluations += 1
+                else:  # nothing spent, but the dataset may have been loaded before it was refused
+                    note_refused_market_read(self._memory_probe, self._memory_increment_bytes)
                 MARKET_EVALUATION_LOCK.release()
         lineage_errors = validate_experiment_run_against_task(
             run_receipt.run,
