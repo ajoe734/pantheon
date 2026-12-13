@@ -51,6 +51,13 @@ class Fixture:
     def publish(self, *, positions=True):
         base = {k: v for k, v in self.identity.items() if k != "deployment_mode"}
         facts = self.algo.published_ledger_book()
+        if facts["positions"]:
+            # the real fill event of the held row: its currency is a label only a fill carries
+            self.store.project_event({
+                "event_id": "fill-1", "event_type": "paper_fill_simulated", "created_at": "2026-12-03T05:00:00Z",
+                **base, "binding_id": "new", "deployment_stage": "paper", "environment": "paper",
+                "metrics": {"fill_quantity": 10.0, "fill_price": 2140.0},
+                "metadata": {"symbol": SYM, "sim_fill_flag": True, "currency": "TWD", "ledger_fill_count": 1}})
         self.store.project_event({
             "event_id": "hb-1", "event_type": "runtime_state_snapshot", "created_at": "2026-12-04T01:00:00Z",
             **base, "binding_id": "new", "deployment_stage": "paper", "environment": "paper",
@@ -85,6 +92,21 @@ def test_equal_book_and_rows_with_an_open_position_pass_and_name_the_holder(fx):
     assert "realized_pnl_reported_not_judged" not in out["accounts"][0]
     row = fx.publish()["positions"][0]  # built by the real store from the published book
     assert (row["gross_realized_pnl"], row["realized_pnl"], row["costs"]) == (0.0, -30.495, 30.495)
+
+
+def test_ledger_cash_and_row_currency_are_judged(fx):
+    assert fx.publish()["positions"][0]["currency"] == "TWD"
+    for mutate, code in ((lambda s: s.update(ledger_cash=1.0), "summary_ledger_cash"),
+                         (lambda s: s.pop("ledger_cash"), "summary_ledger_cash"),
+                         (lambda s: s.update(ledger_cash_fill_count=0), "summary_ledger_cash_fill_count"),
+                         (lambda s: s["positions"][0].pop("currency"), "summary_row_currency")):
+        summary = fx.publish()
+        mutate(summary)
+        status, out = run(fx.args(summary))
+        assert status == 1 and code in out["accounts"][0]["differences"], (code, out)
+    summary = fx.publish()
+    summary["ledger_cash"] += 5e-7
+    assert run(fx.args(summary))[0] == 0
 
 
 def test_realized_pnl_is_judged_per_row_against_the_book(fx):

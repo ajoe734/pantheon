@@ -11,6 +11,8 @@ RC4 WP4.4 steps 1 and 2. For each current paper account (the one active or pause
   - summary positions_status is not "unavailable" while the book is not refused, and
     paper_account_lineage_binding_ids equals the book binding_lineage;
   - summary positions_source is "ledger_book";
+  - summary ledger_cash and ledger_cash_fill_count equal the ledger file cash and fill_count (1e-6), and every
+    open summary row has a currency (3b-1);
   - the realized PnL the BFF read model (this image's copy of the BFF code) returns for that summary equals
     the ledger file realized_pnl minus total_costs.
 A difference is re-read for up to 60 seconds (the next heartbeat tick publishes a changed book) before it
@@ -129,6 +131,11 @@ def compare_account(saved, summary, binding):
         diffs.append("summary_positions_status")
     if summary.get("paper_account_lineage_binding_ids") != book.get("binding_lineage"):
         diffs.append("summary_lineage")
+    # RC4 WP4.4 step 3b-1: the summary cash is the book cash, and every open row says its currency.
+    if not close(summary.get("ledger_cash"), expected["cash"]):
+        diffs.append("summary_ledger_cash")
+    if summary.get("ledger_cash_fill_count") != expected["fill_count"]:
+        diffs.append("summary_ledger_cash_fill_count")
     if erows is not None:
         if not isinstance(positions, list):
             diffs.append("summary_positions_unavailable")
@@ -140,6 +147,8 @@ def compare_account(saved, summary, binding):
                 if other is None:
                     diffs.append("summary_position_missing")
                     continue
+                if not (isinstance(other.get("currency"), str) and other["currency"].strip()):
+                    diffs.append("summary_row_currency")
                 for ours, theirs, code in (("quantity", "quantity", "summary_quantity"),
                                            ("average_entry_price", "average_price", "summary_average_price"),
                                            ("costs", "costs", "summary_costs")):
