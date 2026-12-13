@@ -60,6 +60,7 @@ from .routes.common import (
     _load_pinned_widget_registry,
     _resolve_widget_registry_version,
     _widget_declared_registry_values,
+    _widget_runtime_value,
     _widget_dependency_pins,
     _touch_workspace,
     _validate_view,
@@ -69,7 +70,11 @@ from .routes.common import (
 from .workspace_revision_port import WorkspaceRevisionPort
 
 PACKAGE_SCHEMA = "agora.library.package.v1"
-WIDGET_SCHEMA_ID = "https://pantheon/agora/widget_spec/v2"
+WIDGET_SCHEMA_IDS = {
+    "2.0": "https://pantheon/agora/widget_spec/v2",
+    "2.1": "https://pantheon/agora/widget_spec/v2_1",
+    "2.2": "https://pantheon/agora/widget_spec/v2_2",
+}
 TEMPLATE_SCHEMA_ID = "https://pantheon/agora/dashboard_recipe/v2"
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 PERM_RANK = {"view": 1, "install": 2, "export": 3}
@@ -103,6 +108,17 @@ class _OpResult:
     ref: Dict[str, Any] = field(default_factory=dict)
     audit: Dict[str, Any] = field(default_factory=dict)
     outcome: str = "succeeded"
+
+
+def _canonical_schema_id(kind: str, payload: Dict[str, Any]) -> str:
+    if kind == "workspace_template":
+        return TEMPLATE_SCHEMA_ID
+    version = _widget_runtime_value(payload, "spec_version")
+    if version is None:
+        return WIDGET_SCHEMA_IDS["2.0"]
+    if not isinstance(version, str) or version not in WIDGET_SCHEMA_IDS:
+        raise validation("library_schema_or_registry_incompatible", "Unsupported WidgetSpec version")
+    return WIDGET_SCHEMA_IDS[version]
 
 
 def _iso_after(now: str, seconds: int) -> str:
@@ -492,7 +508,10 @@ class LibraryService:
 
     def _resolve_version(self, widgets: List[Dict[str, Any]]) -> str:
         """One registry release for the whole asset: explicit pins (which must agree), else inferred."""
-        declared = {v for w in widgets for v in _widget_declared_registry_values(w, "version")}
+        values = [v for w in widgets for v in _widget_declared_registry_values(w, "version")]
+        if any(not isinstance(v, str) for v in values):
+            raise validation("library_schema_or_registry_incompatible", "registry_version must be a string")
+        declared = set(values)
         if len(declared) > 1:
             raise validation("library_schema_or_registry_incompatible",
                              "Widgets declare conflicting registry versions", versions=sorted(map(str, declared)))
@@ -537,7 +556,10 @@ class LibraryService:
         else:
             for index, view in enumerate(views):
                 errors.extend(_validate_view(view, now=now, path=f"payload.views[{index}]", registry_version=version))
-        self._vega_runtime(widgets)  # exact vega pins, with the dedicated unpinned-dependency code
+        # Exact and mutually consistent pins, refused before any write with the dedicated unpinned-dependency code.
+        self._vega_runtime(widgets)
+        self._factor_rule_pins(widgets)
+        self._plugin_pins(widgets, entries)
         for widget in widgets:
             if json_bytes(widget) > B.LIBRARY_MAX_WIDGET_CONFIG_BYTES:
                 raise LibraryError(413, "REQUEST_TOO_LARGE", "library_package_too_large",
@@ -565,12 +587,15 @@ class LibraryService:
                 {
                     "widget_type": w.get("widgetType"),
                     "renderer_mode": (entries.get(str(w.get("widgetType"))) or {}).get("renderer", "chart_spec"),
-                    "chart_spec_version": str((w.get("chartSpec") or {}).get("version") or "1.0"),
+                    # A chartless successor widget pins no chart version.
+                    **({"chart_spec_version": str(self._pick(w.get("chartSpec"), "spec_version", "version") or "1.0")}
+                       if "chartSpec" in w else {}),
+                    "widget_spec_version": str(_widget_runtime_value(w, "spec_version") or "2.0"),
                 }
                 for w in widgets
             ],
             "content": {
-                "canonical_schema_id": WIDGET_SCHEMA_ID if kind == "widget" else TEMPLATE_SCHEMA_ID,
+                "canonical_schema_id": _canonical_schema_id(kind, payload),
                 "revision_id": revision_id,
                 "content_sha256": content_sha,
             },
@@ -590,6 +615,43 @@ class LibraryService:
         }
         self._assert_pinned(lock)
         return lock
+
+    @staticmethod
+    def _assert_lock_matches(package: Dict[str, Any], expected: Dict[str, Any]) -> None:
+        """An imported lock's registry, versions and pins must be the ones its payload would lock.
+
+        Historical locks stay readable: absent definitions/pins are accepted, as is the constant chart
+        version "1.0" written by locks that predate ``widget_spec_version``.
+        """
+        supplied = package["dependency_lock"]
+        content = supplied.get("content")
+        schema_id = expected["content"]["canonical_schema_id"]
+        # V1 requires the content identity. Older packages may omit the duplicate
+        # envelope ID, lock version or digest, but supplied values must agree.
+        lock_version = expected["lock_schema_version"]
+        if (not isinstance(content, dict) or content.get("canonical_schema_id") != schema_id
+                or package.get("canonical_schema_id", schema_id) != schema_id
+                or supplied.get("lock_schema_version", lock_version) != lock_version):
+            raise validation("library_schema_or_registry_incompatible", "Package schema or lock version mismatch")
+        if "content_sha256" in content and content["content_sha256"] != expected["content"]["content_sha256"]:
+            raise validation("library_import_digest_mismatch", "Lock digest does not match the package payload")
+        ok = supplied["registry"].get("registry_version") == expected["registry"]["registry_version"]
+        definitions = supplied.get("widget_definitions")
+        if definitions not in (None, []):
+            ok = ok and isinstance(definitions, list) and len(definitions) == len(expected["widget_definitions"]) and all(
+                isinstance(got, dict) and all(
+                    value == want.get(key)
+                    or (key == "chart_spec_version" and value == "1.0" and "widget_spec_version" not in got)
+                    for key, value in got.items())
+                for got, want in zip(definitions, expected["widget_definitions"]))
+        for key in ("plugins", "factor_rules"):
+            pins = supplied.get(key)
+            if pins is not None:
+                ok = ok and isinstance(pins, list) and all(pin in expected[key] for pin in pins)
+        ok = ok and supplied.get("vega_runtime") in (None, expected["vega_runtime"])
+        if not ok:
+            raise validation("library_schema_or_registry_incompatible",
+                             "dependency_lock does not match the package payload")
 
     @staticmethod
     def _pick(node: Any, *names: str) -> Any:
@@ -614,7 +676,8 @@ class LibraryService:
                    ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")}}
             if not all(pin[k] for k in ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")):
                 raise validation("library_unpinned_dependency_rejected", "Plugin pin is incomplete")
-            pins[(wtype, pin["plugin_id"])] = pin
+            if pins.setdefault((wtype, pin["plugin_id"]), pin) != pin:
+                raise validation("library_unpinned_dependency_rejected", "Widgets pin conflicting plugin releases")
         return [pins[k] for k in sorted(pins)]
 
     def _vega_runtime(self, widgets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -651,13 +714,15 @@ class LibraryService:
             digest = str(self._pick(q, "rule_digest") or "")
             if not re.fullmatch(r"[a-f0-9]{64}", digest):
                 raise validation("library_unpinned_dependency_rejected", "Factor rule requires a 64-hex rule_digest")
-            rules[str(ref)] = {
+            pin = {
                 "rule_ref": str(ref),
                 "rule_version": str(self._pick(q, "rule_version") or digest),
                 "rule_digest": digest,
                 "evaluator_semantics_version": str(self._pick(q, "evaluator_semantics_version") or "factor_rule_eval.v2"),
                 "parameter_schema_digest": sha256_hex(self._pick(q, "parameters") or {}),
             }
+            if rules.setdefault(str(ref), pin) != pin:
+                raise validation("library_unpinned_dependency_rejected", "Widgets pin conflicting factor rules")
         return [rules[k] for k in sorted(rules)]
 
     @staticmethod
@@ -814,7 +879,7 @@ class LibraryService:
         row = {
             "revision_id": rev_id, "asset_id": asset["asset_id"], "tenant_id": caller["tenant_id"],
             "owner_user_id": caller["user_id"], "revision_number": number, "revision_kind": revision_kind,
-            "canonical_schema_id": WIDGET_SCHEMA_ID if kind == "widget" else TEMPLATE_SCHEMA_ID,
+            "canonical_schema_id": _canonical_schema_id(kind, payload),
             "canonical_payload": copy.deepcopy(payload), "content_sha256": content_sha, "dependency_lock": {},
             "parameter_slots": copy.deepcopy(slots), "required_sources": [], "sensitivity": sensitivity,
             "can_export": can_export, "payload_bytes": payload_bytes, "created_at": now, "prunable_after": None,
@@ -1579,15 +1644,17 @@ class LibraryService:
         redacted = list(redacted) + [f"$.metadata{h[1:]}" for h in meta_hits]
         slots_clean, slot_red = redact(copy.deepcopy(rev["parameter_slots"]), "$.parameter_slots")
         redacted += slot_red
+        content_sha = sha256_hex(payload)
         if not lock:
             _m, _s, widgets = self._validate_payload(asset["asset_kind"], payload)
-            lock = self._build_lock(asset["asset_kind"], payload, widgets, revision_id="export", content_sha=sha256_hex(payload))
-        content_sha = sha256_hex(payload)
-        lock.setdefault("content", {})["content_sha256"] = content_sha
+            lock = self._build_lock(asset["asset_kind"], payload, widgets, revision_id="export", content_sha=content_sha)
+        # Export binds the redacted payload on a copy. Stored historical releases stay immutable.
+        schema_id = _canonical_schema_id(asset["asset_kind"], payload)
+        lock.setdefault("content", {}).update(canonical_schema_id=schema_id, content_sha256=content_sha)
         envelope = {
             "package_schema": PACKAGE_SCHEMA, "asset_kind": asset["asset_kind"], "title": title, "description": desc,
             "categories": meta_clean["categories"], "tags": meta_clean["tags"],
-            "canonical_schema_id": rev["canonical_schema_id"], "payload": payload, "content_sha256": content_sha,
+            "canonical_schema_id": schema_id, "payload": payload, "content_sha256": content_sha,
             "dependency_lock": lock, "parameter_slots": slots_clean,
             "sensitivity": sensitivity, "can_export": True, "origin_release_id": origin,
         }
@@ -1638,21 +1705,30 @@ class LibraryService:
             {k: pkg.get(k) for k in ("title", "description", "categories", "tags")})
         if hits:
             raise validation("library_import_forbidden_content", "Package contains forbidden content", paths=hits[:20])
-        if not isinstance(pkg["dependency_lock"], dict):
+        lock = pkg["dependency_lock"]
+        if not isinstance(lock, dict):
             raise validation("library_import_schema_invalid", "dependency_lock must be an object")
-        self._assert_pinned(pkg["dependency_lock"])
+        lock_registry = lock.get("registry")
+        if not isinstance(lock_registry, dict):
+            raise validation("library_import_schema_invalid", "dependency_lock.registry must be an object")
+        if lock.get("vega_runtime") is not None and not isinstance(lock["vega_runtime"], dict):
+            raise validation("library_import_schema_invalid", "dependency_lock.vega_runtime must be an object")
+        for key in ("plugins", "factor_rules"):
+            pins = lock.get(key)
+            if pins is not None and (not isinstance(pins, list) or not all(isinstance(pin, dict) for pin in pins)):
+                raise validation("library_import_schema_invalid", f"dependency_lock.{key} must be an array of objects")
+        self._assert_pinned(lock)
         _minimum, slotinfo, widgets = self._validate_payload(pkg["asset_kind"], pkg["payload"], declared_sensitivity=pkg["sensitivity"])
         meta = self._metadata({"title": pkg["title"], "description": pkg.get("description", ""),
                                "categories": pkg.get("categories"), "tags": pkg.get("tags")})
-        lock_registry = pkg["dependency_lock"].get("registry") or {}
-        if not isinstance(lock_registry, dict):
-            raise validation("library_import_schema_invalid", "dependency_lock.registry must be an object")
         try:
             _e, checksum, _v = self._registry(str(lock_registry.get("registry_version") or ""))
         except KeyError:
             raise validation("library_schema_or_registry_incompatible", "Unknown registry release")
         if lock_registry.get("registry_checksum") != checksum:
             raise validation("library_schema_or_registry_incompatible", "Registry checksum drift")
+        self._assert_lock_matches(pkg, self._build_lock(
+            pkg["asset_kind"], pkg["payload"], widgets, revision_id="import", content_sha=pkg["content_sha256"]))
         idem = self._idem(idempotency_key, op="library.import", resource=caller["user_id"], method="POST",
                           path="/bff/agora/library/import", if_match=None, body={"package_sha256": pkg["package_sha256"]})
 
@@ -1809,7 +1885,10 @@ class LibraryService:
                 target = id_map.get(str(slot.get("widget_id")))
                 for widget in widgets_in:
                     if widget["id"] == target:
+                        locked = self._factor_rule_pins([widget])
                         self._set_path(widget, str(slot["path"]), bindings[sid])
+                        if self._factor_rule_pins([widget]) != locked:
+                            raise validation("library_slot_invalid", f"slot {sid} cannot change a locked factor rule")
         if views_in is None:
             views = ws.get("views") or []
             if not views:

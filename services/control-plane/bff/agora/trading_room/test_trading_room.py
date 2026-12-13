@@ -11,6 +11,7 @@ Covers:
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
@@ -1848,6 +1849,72 @@ def test_widget_revision_keep_original_adds_copy_and_rollback_creates_new_versio
     print("✅ widget revision: keep-original-copy and rollback are append-only versioned")
 
 
+def test_workspace_widget_spec_22_round_trips_through_add_reload_and_rollback():
+    from .test_library_entitlement import _widget22
+
+    client = _client(make_trading_room_store())
+    workspace, etag = _accept_workspace(client, _create_proposal(client))
+    workspace_id = workspace["id"]
+    view_id = workspace["views"][0]["id"]
+    headers = {"Authorization": "Bearer test"}
+    widget = {**_widget22(), "id": "spec22_widget", "dataAvailability": "full"}
+
+    added = client.post(
+        f"/bff/agora/trading-room/workspaces/{workspace_id}/widgets",
+        headers={**headers, "If-Match": etag, "Idempotency-Key": "idem-spec22-add"},
+        json={"viewId": view_id, "widgetSpec": widget},
+    )
+    assert added.status_code == 201, added.text
+
+    def saved(body):
+        return next(w for v in body["views"] for w in v["widgets"] if w["id"] == "spec22_widget")
+
+    def assert_preserved(body):
+        got = saved(body)
+        assert got["specVersion"] == "2.2" and got["spec_version"] == "2.2"
+        assert got["registryVersion"] == widget["registryVersion"] and got["registryChecksum"] == widget["registryChecksum"]
+        assert got["chartSpec"]["spec_version"] == "2.1" and got["query"] == widget["query"]
+        assert got["dependency_pins"] == widget["dependency_pins"]
+
+    assert_preserved(added.json()["data"])
+    reloaded = client.get(f"/bff/agora/trading-room/workspaces/{workspace_id}", headers=headers)
+    assert reloaded.status_code == 200, reloaded.text
+    assert_preserved(reloaded.json()["data"])
+
+    # a later append-only version (a legacy widget with no declared spec_version) and rollback to the 2.2 version
+    legacy = next(w for v in workspace["views"] for w in v["widgets"])
+    legacy_copy = {**copy.deepcopy(legacy), "id": "legacy_copy"}
+    second = client.post(
+        f"/bff/agora/trading-room/workspaces/{workspace_id}/widgets",
+        headers={**headers, "If-Match": added.headers["etag"], "Idempotency-Key": "idem-spec22-legacy"},
+        json={"viewId": view_id, "widgetSpec": legacy_copy},
+    )
+    assert second.status_code == 201, second.text
+    assert "specVersion" not in saved_legacy(second.json()["data"], "legacy_copy")
+    versions = client.get(f"/bff/agora/trading-room/workspaces/{workspace_id}/versions", headers=headers).json()["data"]
+    with_spec22 = versions[-2]["id"]
+    rollback = client.post(
+        f"/bff/agora/trading-room/workspaces/{workspace_id}/versions/{with_spec22}/rollback",
+        headers={**headers, "If-Match": second.headers["etag"], "Idempotency-Key": "idem-spec22-rollback"},
+        json={"reason": "restore WidgetSpec 2.2"},
+    )
+    assert rollback.status_code == 200, rollback.text
+    assert_preserved(rollback.json()["data"]["workspace"])
+
+    # refused: contradictory aliases and an unknown spec version never reach the store
+    for override in ({"spec_version": "2.1"}, {"specVersion": "2.5", "spec_version": "2.5"}, {"id": "bad_a", "registryVersion": "latest", "registry_version": "latest"}):
+        bad = client.post(
+            f"/bff/agora/trading-room/workspaces/{workspace_id}/widgets",
+            headers={**headers, "If-Match": rollback.headers["etag"], "Idempotency-Key": f"idem-bad-{len(override)}-{sorted(override)[0]}"},
+            json={"viewId": view_id, "widgetSpec": {**widget, "id": override.get("id", "bad_widget"), **override}},
+        )
+        assert bad.status_code in (400, 422), (override, bad.text)
+
+
+def saved_legacy(body, widget_id):
+    return next(w for v in body["views"] for w in v["widgets"] if w["id"] == widget_id)
+
+
 def test_workspace_version_rollback_normalizes_legacy_availability():
     """AG-UIPOL-003 review round-3 item 3: rolling back to a dashboard
     version recorded before the full/partial/missing rename must not 422 on
@@ -3088,3 +3155,39 @@ def test_workspace_proposal_forwards_lens_template_and_bindings(monkeypatch):
     assert captured["strategy_lens"] == "risk"
     assert captured["installed_template"] == {"template_id": "tpl-1"}
     assert captured["recipient_bindings"] == {"slot": "x"}
+
+
+def test_workspace_add_refuses_conflicting_or_malformed_chart_version_and_adapter():
+    from .test_library_entitlement import _conflicting_chart_payloads
+
+    client = _client(make_trading_room_store())
+    workspace, etag = _accept_workspace(client, _create_proposal(client))
+    view_id = workspace["views"][0]["id"]
+    for i, (patch, payload) in enumerate(_conflicting_chart_payloads()):
+        if patch is None:
+            continue
+        added = client.post(
+            f"/bff/agora/trading-room/workspaces/{workspace['id']}/widgets",
+            headers={"Authorization": "Bearer test", "If-Match": etag, "Idempotency-Key": f"idem-conflict-{i}"},
+            json={"viewId": view_id, "widgetSpec": {**payload, "id": f"conflict_{i}", "dataAvailability": "full"}},
+        )
+        assert added.status_code == 422, (patch, added.text)
+
+
+def test_workspace_add_refuses_malformed_widget22_containers_without_write():
+    from .test_library_entitlement import _BAD_CONTAINERS22, _widget22
+
+    client = _client(make_trading_room_store())
+    workspace, etag = _accept_workspace(client, _create_proposal(client))
+    url = f"/bff/agora/trading-room/workspaces/{workspace['id']}"
+    auth = {"Authorization": "Bearer test"}
+    before = client.get(url, headers=auth).json()["data"]
+    for i, (field, value) in enumerate(_BAD_CONTAINERS22):
+        added = client.post(
+            f"{url}/widgets",
+            headers={**auth, "If-Match": etag, "Idempotency-Key": f"idem-container-{i}"},
+            json={"viewId": workspace["views"][0]["id"], "widgetSpec": {
+                **_widget22(**{field: value}), "id": f"container_{i}", "dataAvailability": "full"}},
+        )
+        assert added.status_code == 422, (field, value, added.text)
+    assert client.get(url, headers=auth).json()["data"] == before

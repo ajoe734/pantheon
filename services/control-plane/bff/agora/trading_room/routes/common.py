@@ -987,9 +987,27 @@ def _validate_widget_runtime_fields(
     widget: Dict[str, Any], entry: Dict[str, Any], *, checksum: str, path: str
 ) -> List[str]:
     """Fail closed on pin conflicts, unapproved plugins and unpinned Vega runtimes."""
-    if not (_WIDGET_RUNTIME_FIELDS & set(widget)) and not _is_vega_widget(widget):
-        return []
+    chart = widget.get("chartSpec")
+    # Checked before the legacy early return: explicit chart version/adapter reach the dependency lock.
     errors: List[str] = []
+    declared: List[Any] = []
+    adapters = [widget[a] for a in _WIDGET_RUNTIME_FIELD_ALIASES["renderer_adapter"] if widget.get(a) is not None]
+    if isinstance(chart, dict):
+        if chart.get("adapter") is not None:
+            adapters.append(chart["adapter"])
+        declared = [chart[k] for k in ("spec_version", "version") if chart.get(k) is not None]
+        if any(not isinstance(v, str) or v not in ("1.0", "2.0", "2.1") for v in declared):
+            errors.append(f"{path}.chartSpec.spec_version is unsupported")
+        elif len(set(declared)) > 1:
+            errors.append(f"{path}.chartSpec.spec_version aliases disagree")
+        chart_adapter = chart.get("adapter")
+        known = entry.get("allowed_renderer_adapters") or ["echarts", "vega_lite", "plugin"]
+        if chart_adapter is not None and (not isinstance(chart_adapter, str) or chart_adapter not in known):
+            errors.append(f"{path}.chartSpec.adapter {chart_adapter!r} is not allowed")
+    if any(value != adapters[0] for value in adapters[1:]):
+        errors.append(f"{path}: renderer adapter declarations disagree")
+    if not (_WIDGET_RUNTIME_FIELDS & set(widget)) and not _is_vega_widget(widget):
+        return errors
     for name, aliases in _WIDGET_RUNTIME_FIELD_ALIASES.items():
         present = [widget[a] for a in aliases if widget.get(a) is not None]
         if any(value != present[0] for value in present[1:]):
@@ -1037,11 +1055,10 @@ def _validate_widget_runtime_fields(
         ):
             errors.append(f"{path}: vega_lite widget requires exact vega pins")
 
-    chart = widget.get("chartSpec")
-    if isinstance(chart, dict) and chart.get("spec_version") in ("2.0", "2.1"):
+    if any(v in ("2.0", "2.1") for v in declared):  # either spelling; a version-only 2.x chart fails the schema
         errors.extend(
             f"{path}.chartSpec: {e['message']}"
-            for e in _validate_chart_spec_v2(chart, entry, version=chart["spec_version"])
+            for e in _validate_chart_spec_v2(chart, entry, version=next(v for v in declared if v in ("2.0", "2.1")))
         )
     return errors
 
@@ -1053,18 +1070,29 @@ def _to_registry_widget_spec(
         name: _widget_runtime_value(widget, name)
         for name in ("registry_checksum", "dependency_pins", "render_mode", "renderer_adapter", "plugin")
     }
+    declared_spec = _widget_runtime_value(widget, "spec_version")
+    successor = declared_spec in ("2.1", "2.2")
+    # Successor specs are validated exactly as submitted (a chartless builtin/plugin gets no dummy chart);
+    # only legacy 2.0 projections default empty containers.
+    containers = {
+        target: widget.get(source) if successor else widget.get(source) or empty()
+        for target, source, empty in (
+            ("query", "query", dict), ("chart_spec", "chartSpec", dict), ("interactions", "interactions", list)
+        )
+        if not (successor and source == "chartSpec" and source not in widget)
+    }
     return {
         **{name: value for name, value in runtime.items() if value is not None},
-        "spec_version": "2.0",
+        # Preserve an explicitly declared WidgetSpec version (2.1 / 2.2); undeclared legacy
+        # items stay 2.0 and are never silently relabelled.
+        "spec_version": declared_spec if successor else "2.0",
         "widget_id": widget.get("id"),
         "widget_type": widget.get("widgetType"),
         "title": widget.get("title"),
         "description": widget.get("purpose"),
         "why_this_widget": widget.get("whyIncluded"),
         "data_source_id": widget.get("dataSource"),
-        "query": widget.get("query") or {},
-        "chart_spec": widget.get("chartSpec") or {},
-        "interactions": widget.get("interactions") or [],
+        **containers,
         "sensitivity": widget.get("sensitivity"),
         "can_export": False,
         "registry_version": registry_version,
@@ -1143,6 +1171,9 @@ def _validate_widget(
         )
         if key not in widget
     ]
+    # 2.1/2.2 require a chart only in chart_spec render mode, which the versioned validator enforces.
+    if "chartSpec" in missing and _widget_runtime_value(widget, "spec_version") in ("2.1", "2.2"):
+        missing.remove("chartSpec")
     if require_data_availability and "dataAvailability" not in widget:
         missing.append("dataAvailability")
     if missing:
@@ -1158,7 +1189,8 @@ def _validate_widget(
     errors.extend(_validate_size_object(widget.get("minSize"), path=f"{path}.minSize"))
     errors.extend(_validate_size_object(widget.get("maxSize"), path=f"{path}.maxSize"))
 
-    for interaction in widget.get("interactions") or []:
+    interactions = widget.get("interactions")
+    for interaction in interactions if isinstance(interactions, list) else []:
         kind = interaction.get("kind") if isinstance(interaction, dict) else None
         if kind in _FORBIDDEN_INTERACTIONS:
             errors.append(f"{path}.interactions contains forbidden interaction {kind!r}")
