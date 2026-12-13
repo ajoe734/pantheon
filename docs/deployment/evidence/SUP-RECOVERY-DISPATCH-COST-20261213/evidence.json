@@ -5,20 +5,20 @@
   "reviewer": "Codex",
   "root_cause_class": "RC4 WP4.3 supervisor recovery (#8878 follow-up)",
   "scope_note": "P1 ONLY per operator 2026-12-13T07:16:53Z amendment withdrawing all P2 idle/maintenance/cadence/pruning/scheduler/delivery-health changes (AC3 and idle parts of AC1/AC5). Also fixed undefined verified_parents/log_parent_abs kwargs in common._validated_activity_rotation_resolution_row.",
-  "source_base": "0f2519258a286f10994cacf20ae06ffa26e61391",
+  "source_base": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
   "tested_source_blobs": {
-    ".orchestrator/supervisor.py": "e71e707e81e68b1f051901b311514072d7610863",
-    ".orchestrator/test_supervisor.py": "6008886dc500d62ef1f41464c71943420b4357ae",
-    "scripts/ai_status.py": "15babe001201d7955520bdf61cc0c0c11ec2c727",
-    "scripts/test_ai_status.py": "71a9bca60d58179c525d53fb98ccbcd4425151d6",
+    ".orchestrator/supervisor.py": "5da9335cac41a9d69a5b35561d4dbbe29980aceb",
+    ".orchestrator/test_supervisor.py": "2ea6756697bca104d0e707f650c2f5204129da41",
+    "scripts/ai_status.py": "063cc53569274f96f31887de0682b789a5239ab3",
+    "scripts/test_ai_status.py": "c0950677efe00d95c33e44508fc90fe26101bbd3",
     ".orchestrator/common.py": "63fab1aaa3101c788b1b36dd5bc58f42d828076f",
     ".orchestrator/test_common.py": "274346d0a06a88ae25754092b4043b9afa6a1aa0"
   },
   "incident": "Dispatch brief observed supervisor-worker-recovery-materialized to activity outbox clear at 45/46/50 s and launch to lease at 50/51/55 s (03:40:54Z-03:43:13Z, seq 111291..96), plus 07:00:49Z poll 63 s and process_queue_reserved 78 s for two replacement dispatches.",
   "findings": [
     "Each recovery dispatch in run_once previously triggered per-launch sync_status_pipeline (and per-dispatch sync_dispatched_task_status_batch for todo dispatches). At 3 launches, each sync replayed outbox recovery -> archive lineage verification -> recent activity archive scan -> derived views -> write_status, multiplying task_state, runtime_admission, and activity_audit lock occupancy and delaying subsequent worker lease acquisition (launch_to_lease_max_s 6.29-6.44 s).",
-    "run_once scopes ContextVars around the delivery launch loop and flushes once in _flush_delivery_batch_post_launch_syncs. prepare_dispatched_task_status_mutation and scripts/ai_status.py supervisor-dispatch-batch bind and revalidate exact queue_event_id, run_id, lease_owner, lease expiry, task_generation, ambiguous active queue leases, and canonical worker_recovery_receipts under lock and on per-item fallback. On restart after crash before flush, reconcile_pending_dispatched_task_starts replays missing todo->in_progress starts from exact authority (bounded per cycle by _CYCLE_ATTEMPTED_DISPATCH_EVENT_IDS).",
-    "reconcile_pending_worker_recoveries resolves backfill candidates via exact current queue/run authority (started/waiting_approval queue.run_id/lease_owner -> active worker, or unique active worker on unstarted queued records without run_id/lease_owner) so failed or stale older workers listed earlier never win over the active retry. _commit_worker_recovery_materializations validates every receipt independently (including strict int replacement.task_generation) before staging into one canonical write_status + post-unlock sync_status_pipeline.",
+    "run_once scopes ContextVars around the delivery launch loop and flushes once in _flush_delivery_batch_post_launch_syncs. build_dispatch_event carries recovery_receipt_id/pointer only for current-generation recovery (omitting historical materialized/held context); prepare_dispatched_task_status_mutation, _collect_pending_dispatched_task_starts, and scripts/ai_status.py supervisor-dispatch-batch distinguish historical materialized/held receipts from current replacement authority while preserving exact queue_event_id, run_id, lease, generation, and receipt checks.",
+    "Reserved phases (_run_reserved_runtime_phase and _run_with_deferred_dispatch_status_syncs) defer backfill materializations via _DEFERRED_WORKER_RECOVERY_MATERIALIZATIONS until CAS/lock commit wins, and _commit_worker_recovery_materializations(..., revalidate_runtime=True) revalidates current queue.run_id/lease_owner -> active worker under runtime_state_lock -> canonical_task_state_lock_file before staging one canonical write_status + post-unlock sync_status_pipeline.",
     "scripts/ai_status.py recover snapshots committed_state inside locks and runs refresh_derived_status_views_if_current after lock release. .orchestrator/common.py compiles archive regex and lineage key sets once, caches verified archive parent dirs while keeping leaf lstat(), scans recent archives with os.scandir(), and drops undefined kwargs in _validated_activity_rotation_resolution_row."
   ],
   "fixture": {
@@ -358,23 +358,23 @@
     }
   },
   "regression_coverage": [
-    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 13 P1 tests, probe_demanded_delivery_health=[]): 3-worker in_progress/todo coalescing & fallback; real-CAS 2-worker rejection; crash-before-flush restart + both _real_ai_status_bridge race tests (raced queue reset & receipt worker_run_id change starting only B once); 12 stale/ambiguous lease subtests; 1-of-3 launch failure; in_progress idempotency; backfill CAS + 2-thread barrier + malformed task_generation='invalid' isolation (both orders) + stale failed/running older worker before active retry; 0-restored no-op.",
-    "scripts/test_ai_status.py (SupervisorDispatchBatchTests + recover): recover outbox replay & unlocked view refresh; optional authority-binding schema checks and 6 batch authority race rejections (queued reset, expired lease, receipt run/queue mismatch, generation mismatch, dual started leases).",
+    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 15 P1 tests, probe_demanded_delivery_health=[]): 3-worker in_progress/todo coalescing & fallback; real-CAS 2-worker rejection; crash-before-flush restart + _real_ai_status_bridge race tests (raced queue reset, receipt worker_run_id change, gen-4 todo with historical rep_gen=3 materialized receipt normal/crash replay + negative guard); reserved poll_workers backfill CAS-loss & post-CAS runtime race (stale A never publishes, retry-A & B materialize once); 12 stale/ambiguous lease subtests; 1-of-3 launch failure; in_progress idempotency; backfill CAS + 2-thread barrier + malformed task_generation='invalid' isolation + stale worker before active retry; 0-restored no-op.",
+    "scripts/test_ai_status.py (SupervisorDispatchBatchTests + recover): recover outbox replay & unlocked view refresh; optional authority-binding schema checks, 6 batch authority race rejections, and historical materialized/held receipt distinction vs forged receipt_id rejections.",
     ".orchestrator/test_common.py (4 tests): symlinked archive parent and leaf rejection in lineage and recent activity scans; fail-closed missing registered archive; unregistered legacy timestamped archive + multi-archive digest scan; _validated_activity_rotation_resolution_row validating cleanly without NameError."
   ],
   "validation": [
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py",
       "exit_code": 0,
-      "result": "495 passed, 231 subtests passed in 109.35s (0:01:49)"
+      "result": "497 passed, 233 subtests passed in 139.38s (0:02:19)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py",
       "exit_code": 0,
-      "result": "720 passed, 517 subtests passed in 101.92s (0:01:41)"
+      "result": "720 passed, 517 subtests passed in 86.09s (0:01:26)"
     },
     {
-      "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check",
+      "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit_code": 0
     }
   ],
