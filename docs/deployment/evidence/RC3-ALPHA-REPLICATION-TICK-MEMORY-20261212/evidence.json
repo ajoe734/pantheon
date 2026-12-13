@@ -4,7 +4,7 @@
  "reviewer": "Codex",
  "stage_status": {
   "source": "done: template/card market lock, card non-traded projection, card deferral no longer blocks plain specs, retained-heap release, and (round 8) replace_process_image_for_card: between ticks the worker re-execs itself (same PID/container/state files) when a card was deferred on memory after this image did whole-market work",
-  "tested": "source b84add76b (only evidence differs after it): 124 passed (governed dataset + card gate + revalidation worker) and 81 passed (wiring + controller + integration) in disposable --network none containers, 17 of them new this round; harness test_preflight.py 22/22. Real-backtest container runs on synthetic P5398/P200 stores: queued and template_then_small now evaluate the small card in a replaced image, after_large_load too (base: small card deferred every tick). NOT run on Dev.",
+  "tested": "source b84add76b, re-run unchanged after merging origin/dev (4cf812ec1, 22 ahead / 0 behind): 124 + 81 passed again: 124 passed (governed dataset + card gate + revalidation worker) and 81 passed (wiring + controller + integration) in disposable --network none containers, 17 of them new this round; harness test_preflight.py 22/22. Real-backtest container runs on synthetic P5398/P200 stores: queued and template_then_small now evaluate the small card in a replaced image, after_large_load too (base: small card deferred every tick). NOT run on Dev.",
   "merged": "no (PR #8824 open)",
   "deployed": "no",
   "accepted": "no: AC1 actual-store attribution, AC3 card liveness, AC6 hosted sampling and AC7 review are open"
@@ -66,7 +66,7 @@
   "bundle": "write harness.<name>.content for all 8 names into one empty directory (nothing else in it, or its listing hash differs): python3 -I -c 'import json,sys,pathlib; [pathlib.Path(sys.argv[2],n).write_text(v[\"content\"]) for n,v in json.load(open(sys.argv[1]))[\"harness\"].items()]' <evidence.json> <empty-dir>",
   "trees": {
    "base": "git archive 7e9e1850dfa10c797810737828a7ea5d20a5f5b3 | tar -x -C <empty dir>",
-   "fixed": "git archive b84add76b36e8f2e6adf62594019c1f23bed4ace | tar -x -C <empty dir>"
+   "fixed": "git archive <the PR head handed off> | tar -x -C <empty dir>  (source files equal b84add76b36e8f2e6adf62594019c1f23bed4ace merged with origin/dev at 4cf812ec1; only docs/ evidence differs, and docs/ is skipped in the listing; recompute the fixed-tree listing hash on the handed-off head, the value below is for b84add76b alone)"
   },
   "image": "IMAGE must be an immutable sha256 id present on that host; build harness_image_recipe over the repo research image. Worker-host dry-run id sha256:abf093047558a8311f7d176dd748f732f09d71c7fec305a53c87cfd129d51265",
   "command": "IMAGE=<sha256 image id> sh dev_readonly_ac1.sh <base-tree> <fixed-tree> <Dev GOVERNED_MARKET_STORE_ROOT dir> <new out dir> [ticks=3]",
