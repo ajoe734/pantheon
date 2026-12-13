@@ -1,11 +1,11 @@
 {
   "task_id": "MEMORY-WRITEBACK-WIRING-20261112",
-  "owner": "Claude2",
+  "owner": "Antigravity",
   "reviewer": "Codex",
   "recorded_at": "2026-12-13",
   "source_status": "residual_implemented_pending_independent_review",
   "hosted_status": "external_wait",
-  "integration_base": "c4a92200e94a999d5b741ea06291c2b37dd48770",
+  "integration_base": "020fa3c94fb6322376a6d24e8aea44ff535bf44e",
   "review_decision": "pending_assigned_reviewer",
   "prior_pr_7262_functional_receipt": {
     "owner": "Codex",
@@ -36,6 +36,15 @@
     "head_sha": "2f6f25d6a2c1921a1712b3a3b6d755df6cb0d063",
     "integration_base": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
     "reason": "P2 missing AGENTS.md Runtime Budget / WP4.1 acceptance evidence for changed recurring job learning-feedback-bridge (no product logic defect found); resolved by adding runtime_budget_acceptance below and in services/memory/MEMORY_LAYER_DESIGN_NOTE.md."
+  },
+  "prior_pr_8875_merge_receipt": {
+    "owner": "Claude2",
+    "reviewer": "Codex",
+    "recorded_at": "2026-12-13T02:40:46Z",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8875",
+    "head_sha": "5ce20212f039cb3fbb75875c5e826990771f0515",
+    "merge_commit": "44f824d7d047387f22e5768f0e8e30f6d4acca08",
+    "integration_base": "c4a92200e94a999d5b741ea06291c2b37dd48770"
   },
   "residual_20261212_postmortem_binding_owner": {
     "scope": "Published postmortem learning_feedback_bridge must resolve the real Persona owner of persona_capital_binding_id via Capital GET /api/bindings/{binding_id}, never derive a persona ID by stripping pcb-.",
@@ -439,5 +448,85 @@
         "result": "432 passed, 10 skipped, 2 subtests passed in 94.86s"
       }
     }
+  },
+  "residual_20261213_evolution_metadata_binding": {
+    "scope": "RC2 AC2/AC5 residual on Dev f6182f593: Evolution._decision_to_response serializes persona_capital_binding_id inside metadata rather than at top level, causing executed freeze decisions without top-level persona_id to fail every learning-feedback-bridge tick with 'has no persona_id or persona_capital_binding_id'.",
+    "coordinator_evidence": {
+      "directory": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/six-hosted-20261213/",
+      "files": {
+        "memory-5ed0ea87a6.json": {
+          "sha256": "5ed0ea87a64be4517a04e43c738afb9afa72c42f036fffcf977f0bf1c02e047f",
+          "observation": "Dev f6182f593 runtime hashes match; 511 decisions/tick for tenant, 48 polls observed."
+        },
+        "memory-attribution-afd65127f9.json": {
+          "sha256": "afd65127f95293a683f54b9f56079b09a283cbfce9bf552189d7b14283d28588",
+          "observation": "Both executed freeze decisions lack top-level persona_id and persona_capital_binding_id, and carry metadata.persona_capital_binding_id, capital_pool_id, and incident."
+        },
+        "memory-scope-a892c9d925.json": {
+          "sha256": "a892c9d9257c28c0166c6742502e0610d2305fdb06fd266cddf77eb70b9a06ec",
+          "observation": "Tenant 7c51172bedb7 holds 511 decisions including 2 terminal executed candidates with outcome."
+        },
+        "memory-evolution-26a2ab4b49.json": {
+          "sha256": "26a2ab4b49963f954e7d27f2d7a48864e7bd582023252fa9a1c46ef2f47dd9ff",
+          "observation": "716 total rows in evolution/decisions.json (2 executed with terminal outcome)."
+        },
+        "memory-log-2bdc2f9269.json": {
+          "sha256": "2bdc2f92697e984872c46cec5ad9f2d80a705f8e9ef96ff9e597b79508f630df",
+          "observation": "95 consecutive polls reported 190 no-attribution skips (95 per executed freeze decision), 0 delivered."
+        }
+      },
+      "read_and_hash_verified_by_owner": true
+    },
+    "changes": [
+      "Added _clean_optional_str, _merge_consistent_field, and fail-closed _resolve_decision_attribution in services/persona/learning_feedback_bridge.py; hardened resolve_persona_owner_for_binding to reject non-string/control-char/whitespace binding IDs and require non-empty capital_pool_id.",
+      "Resolved metadata.persona_capital_binding_id via Capital GET /api/bindings/{binding_id} when top-level persona_id is absent (or top-level persona_capital_binding_id is present), enforcing same-tenant tenant_id, consistent capital_pool_id, and any claimed persona_id while refusing metadata-only persona claims, malformed fields, cross-field conflicts, and cross-tenant rows with retryable errors.",
+      "Guarded non-mapping execution_result and non-string tenant_id in held_conflicts source pruning; preserved #8875 409 learn_feedback_attribution_conflict hold and top-level persona_capital_binding_id compatibility.",
+      "Added real _decision_to_response serialization positive/idempotency/retrieval, negative fail-closed/retryable-503/missing-cred, and 409 conflict-preservation regressions in services/research/tests/test_memory_writeback_wiring.py.",
+      "Documented the executed-decision metadata binding contract and runtime budget delta in services/memory/MEMORY_LAYER_DESIGN_NOTE.md."
+    ],
+    "contract_boundary": "Decisions already carrying Evolution's authoritative top-level persona_id (without top-level persona_capital_binding_id) still validate metadata types and cross-field consistency without issuing a redundant Capital GET, preserving Evolution's EVOLUTION-MEMORY-OWNER-ATTRIBUTION-20261204 test_postmortem_evolution_decision_e2e.py contract. Metadata-only persona_id claims without a Capital binding always fail closed.",
+    "runtime_budget": {
+      "cadence": "Unchanged --poll 30",
+      "persisted_bytes_per_day": 0,
+      "capital_binding_reads": "Shared per-tick binding_cache across decisions and postmortems (<= D * 2,880 GETs/day, already within WP4.1 budget)",
+      "memory_writes": "1 persona + 1 institutional entry written once per newly unblocked valid executed decision; 0 bytes/day on replay",
+      "diagnostic_logs": "Bridge warnings drop from 2/tick to 0/tick for the two valid hosted executed freeze decisions"
+    },
+    "validation": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/research/tests/test_memory_writeback_wiring.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/postmortems/test_main_routes.py",
+        "exit_status": 0,
+        "result": "106 passed, 17 warnings in 20.75s"
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/persona/test_tool_experience.py services/persona/test_pool_autonomy_cycle.py",
+        "exit_status": 0,
+        "result": "369 passed, 10 skipped, 99 warnings, 2 subtests passed in 91.08s",
+        "skip_reason": "External Hindsight container/URL (8) and PostgreSQL usefulness DSN (2) not set in worker host"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && git diff --check",
+        "exit_status": 0,
+        "result": "test inventory ok; test wall-clock check: ok"
+      },
+      {
+        "command": "docker compose --profile root config -q",
+        "exit_status": 0,
+        "result": "compose config ok"
+      }
+    ],
+    "residual_findings": [
+      {
+        "register_class": "RC2 WP2.3",
+        "area": "tests/e2e/test_evoloop_011_learning_feedback.py",
+        "detail": "Pre-existing outside task artifact contract and listed in docs/operations/ci-test-inventory.json; still imports removed parse_persona_id_from_pcb."
+      },
+      {
+        "register_class": "RC2 WP2.3",
+        "area": "services/control-plane/bff/tests/test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
+        "detail": "Pre-existing outside task artifact contract and listed in docs/operations/ci-test-inventory.json; calls run_learning_feedback_bridge without a Capital binding owner or live Evolution API."
+      }
+    ],
+    "hosted": "external_wait; offline fix and tests only — hosted acceptance awaits merge, existing deploy flow, and natural-tick verification by the original evidence collector"
   }
 }
