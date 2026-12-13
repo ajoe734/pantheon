@@ -52,7 +52,7 @@
       "stale_facts": "a state fact (book, unsaved or refusal) older than the last unsaved/refusal fact applied (switch.facts_at) is ignored entirely while the wait lasts: it does not resolve the wait, is not stored and cannot clear or replace a newer refusal. The refusal stays shown and the series stay held until a current book (not older) resolves the wait."
     },
     "AC4": {
-      "what": "_currency_by_symbol, _broker_by_symbol, _decision_by_key (decision_id, reason_code) and _instrument_by_key are carried with the proof and held with the switch; bounded at 200 rows per map. Eviction protects the rows that are open in the recompute map and in the published book; the merge after a wait protects the resolving book's open rows. A chained replacement protects the open rows of the previous held book and of the replaced binding's own recompute/book (not only the newest binding's keys), so an open row keeps currency, broker_id, decision_id and reason_code through rb -> rb2 -> rb3 -> rb4. A state snapshot can coalesce several fills, so openness is the published book's quantities moved by the counted fills newer than its fill_count (_fills_since_book): a row sold since the book is evictable, a row bought since is protected, without the recompute or an intermediate snapshot (same rule while a replacement waits and across chained replacements).",
+      "what": "_currency_by_symbol, _broker_by_symbol, _decision_by_key (decision_id, reason_code) and _instrument_by_key are carried with the proof and held with the switch; bounded at 200 rows per map. The bound is applied once per event, after the event's book and fills (_bound_label_maps), and before rows are rebuilt: rows that are not open leave first, the published book's open rows outrank recompute-only keys, and openness is the book's quantities moved by the counted fills newer than its fill_count (_fills_since_book). While a ledger fill number is missing (_counted_fill_ahead non-zero) which rows are open is not known, so the rows that leave a map are staged in _label_spill (at most 200 per map) and ranked again with the map on every event; once the sequence is complete the stage is dropped. A wait and a chain of replacements carry the stage with the maps.",
       "tests": [
         "ForwardReplacement.test_lineage_containing_the_previous_binding_keeps_series_book_labels_and_counters (row currency, broker_id, decision_id, reason_code)",
         "Labels.test_label_maps_are_bounded_at_200_rows_and_keep_open_positions",
@@ -60,9 +60,12 @@
         "OpenRowLabelsSurviveEviction.test_chained_replacements_while_waiting_keep_the_labels_of_the_held_books_open_rows (2330.TW open, 199 round trips, chained switches, new symbols while waiting)",
         "OpenRowLabelsSurviveEviction.test_a_row_sold_between_snapshots_is_evicted_before_a_still_open_one (200 open rows, proven rb -> rb2 by rollback_parent and by runtime_binding_effective_at, sell 2199.TW and buy 2200.TW with no snapshot in between)",
         "OpenRowLabelsSurviveEviction.test_fills_newer_than_the_held_book_count_while_a_replacement_waits (single and chained; coverage only, also passes without the fix)",
-        "OpenRowLabelsSurviveEviction.test_the_fill_record_holds_only_fills_newer_than_the_book_and_no_book_keeps_none"
+        "OpenRowLabelsSurviveEviction.test_the_fill_record_holds_only_fills_newer_than_the_book_and_no_book_keeps_none",
+        "OpenRowLabelsSurviveEviction.test_a_buy_delivered_before_the_sale_it_followed_keeps_every_open_rows_labels (200 open rows; both delivery orders, both binding proofs, with and without a state snapshot between the two fills; all open rows labelled, maps at most 200)",
+        "OpenRowLabelsSurviveEviction.test_labels_staged_before_a_replacement_wait_survive_it (single and chained)",
+        "OpenRowLabelsSurviveEviction.test_the_staged_labels_are_bounded_while_a_fill_never_arrives"
       ],
-      "known_limit": "With 200 open rows, if the fill that opens a new row arrives BEFORE the fill that closes another and no snapshot lies between, 201 rows are open at that moment and the 200-row bound of AC10 drops the oldest one (reproduced: 2000.TW loses its labels). The ledger itself refuses a book above 200 rows. Keeping it would need a map above 200 between snapshots, which AC10 does not allow; this is left for the reviewer and coordinator to decide."
+      "known_limit": "Replaces the earlier 200-row arrival-order limit, now covered. A fill that never arrives leaves the gap open, so up to 200 staged rows per map stay until the binding changes without proof. If more than 200 rows that left a map are waiting on the same gap, the oldest staged rows that are not open are dropped first. A fill without ledger_fill_count shows no gap; the paper ledger runtime always sends it."
     },
     "AC5": {
       "what": "row margin_reserved of a stock future is the latest valuation position_facts initial_margin_reserved (_valuation_margins, per binding, ordered by valuation_as_of, replaced by each valuation); a row without it falls back to the fill metadata margin.",
@@ -256,6 +259,7 @@
         "new_file": false,
         "summary_writes_per_day": "unchanged: no new event triggers a write; an unchanged resend keeps ledger_cash_as_of and the counted-id list so the summary content is identical (test_sixty_resends_of_the_same_revision_change_nothing_but_the_heartbeat_keys passes unchanged except the existing book keys)",
         "label_maps": "at most 200 rows each (4 maps) per summary",
+        "label_spill": "_label_spill: present only while a ledger fill number is missing and a map is over 200 rows; at most 200 further rows per map (4 maps), so at most 400 label rows per map in total during a gap and 200 otherwise. A summary whose sequence starts above 1 (a new account history after an unproven replacement) counts as a gap and may keep the stage. No new writes.",
         "counted_fill_ids": "at most 1000 short strings per summary plus a sequence bitmap of at most 8 KiB (16384 hex chars), zero in the normal contiguous case",
         "binding_switch": "present only while a replacement waits for its book; holds the previous series, book and maps once, plus at most 4 heartbeat ids",
         "valuation_margins": "one row per open future per summary",
@@ -328,6 +332,18 @@
       "pytest test_paper_runtime.py -k 'heartbeat or PaperAccountCarry' -> 28 passed (exit 0)"
     ],
     "AC7": "unaffected: every fill of the HostedShapedReplay stream precedes the first book, so _fills_since_book is never written there",
+    "hosted_access": "none"
+  },
+  "review_round_7": {
+    "addresses": "Codex review of PR #8876 head 594c564a5 (AC4/AC9: fills delivered out of sequence evicted a still-open row)",
+    "fix": "one label bound per event instead of one per fill put; rows leaving a map during a fill gap are staged and ranked again",
+    "verification": [
+      "the delivered_before_the_sale (buy-first cases), staged_before_a_wait and staged_bound tests fail on 594c564a5 and pass now",
+      "pytest services/telemetry -> 838 passed, 3 skipped (exit 0)",
+      "pytest bff performance/holdings/portfolio book/trade_journey/expression_inputs/trading_performance/quarterly rank + acceptance probe test -> 214 passed, 6 skipped (exit 0)",
+      "pytest test_paper_runtime.py -k 'heartbeat or PaperAccountCarry' -> 28 passed (exit 0)"
+    ],
+    "AC7": "the HostedShapedReplay test is in the telemetry run and passes; its accounts never exceed 200 rows, so nothing is staged",
     "hosted_access": "none"
   }
 }
