@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-QUOTA-PENDING-ROUTE-20261213",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "root_cause_class": "RC4 WP4.3 supervisor recovery",
+  "source_base": "aaa87b710e8364342c3db51e9df81f6b157b9959",
+  "tested_source": "a42c2cddeb4a39f2e9944517aeea8e4340762deb",
+  "scope": [
+    ".orchestrator/config.json",
+    ".orchestrator/test_shared_quota_config.py",
+    "docs/deployment/evidence/SUP-QUOTA-PENDING-ROUTE-20261213/evidence.json"
+  ],
+  "functional_evidence": [
+    "Appended Antigravity then Antigravity2 after Claude and Claude2 in worker_reassignment.reviewer_fallbacks for Codex and Codex2 in .orchestrator/config.json with no other config changes.",
+    "Tested against the unmodified real source configuration in disposable fixtures and an isolated authoritative TaskStore + temporary Git repository.",
+    "Reproduced both pending and reassigned Codex/Codex2 reviewer recovery for Claude2-authored review tasks when codex1 is terminal and Claude is exhausted: prior fallback list yielded None, updated real config uniquely selects (Claude2, Antigravity) without self-review or authority mutation.",
+    "Verified existing order wins first for cross-family owners (Claude -> Claude2 -> Antigravity -> Antigravity2), while cross-family Antigravity takes priority over same-family Claude for Claude2-authored tasks and Antigravity is tried before Antigravity2.",
+    "Verified exhausted, zero-capacity, and saturated AGY accounts remain excluded, review_approved pairs stay frozen when the original owner is unavailable, and quotas, model routing, permissions, owner_fallbacks, and exact delivery_binding remain intact.",
+    "Replayed reconcile_pending_worker_recoveries twice on both a pending reviewer receipt (RC3-ALPHA-REPLICATION-TICK-MEMORY-20261212 shape) and an unmaterialized reassigned reviewer receipt with queued intent (PAPER-FACTS-WITHOUT-RECOMPUTE-R2-20261213 shape): old Codex2 intent was superseded cleanly, exactly one active Antigravity recovery intent was reserved, and exact delivery_binding was preserved."
+  ],
+  "existing_assertions_changed": false,
+  "test_fixture_change": "Pinned both Codex and Codex2 reviewer_fallbacks to [Claude, Claude2] in the isolated mocks of test_lost_owner_capacity_and_ready_pair_priority and test_reopened_owner_prior_author_cannot_review because bounded_fallback_candidates walks transitive edges (Codex -> Claude2 -> Codex2 -> Antigravity). All prior assertions remain intact, and test_reopened_owner_prior_author_cannot_review additionally verifies the real config selects non-author Antigravity.",
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "growth_bytes_per_day": 0,
+    "storage": "Configuration fallback list update only; uses existing supervisor recovery receipts and runtime queue state."
+  },
+  "activation": "Source-only configuration and test delivery targeting dev. Live runtime config/data were not touched and runtime activation was not run; Ops owns runtime promotion/sync.",
+  "validation": [
+    {
+      "command": "TMPDIR=/var/tmp timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_shared_quota_config.py --tb=short",
+      "result": "28 passed, 50 subtests passed in 15.13s",
+      "exit_code": 0
+    },
+    {
+      "command": "TMPDIR=/var/tmp timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"ShippedReviewerFallbackPolicyTests or test_repo_config_uses_one_capacity_and_account_schema or test_repo_codex_slots_inherit_logical_lane_capacity or test_repo_antigravity_dispatch_uses_separate_account_caps or test_repo_claude_dispatch_uses_separate_account_caps\" --tb=short",
+      "result": "8 passed, 474 deselected, 52 subtests passed in 2.41s",
+      "exit_code": 0
+    },
+    {
+      "command": "TMPDIR=/var/tmp timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_supervisor.py scripts/test_check_config_drift.py scripts/test_provision_live_supervisor_config.py --tb=short",
+      "result": "129 passed in 32.81s",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": []
+}

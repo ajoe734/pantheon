@@ -38,6 +38,7 @@ from .library_pg import (
     parse_ts,
     purge_expired_receipts,
     qtable,
+    receipt_storage_plan,
     row_from_record,
     save_receipt,
     tenant_receipt_bytes,
@@ -98,13 +99,25 @@ class LibraryRepository(Protocol):
     ) -> None: ...
 
     # ---- quota / cleanup ----
+    def lock_quota_rows(
+        self, tenant_id: str, user_id: str, *, now: str
+    ) -> None: ...
+
     def admit_mutation(
         self, tenant_id: str, user_id: str, *, now: str, payload_write: bool, metadata_bytes: int
+    ) -> None: ...
+
+    def admit_payload_write(
+        self, tenant_id: str, user_id: str, *, now: str
     ) -> None: ...
 
     def admit_payload_bytes(
         self, tenant_id: str, user_id: str, add_bytes: int, *, now: str, replacing_bytes: int = 0
     ) -> None: ...
+
+    def receipt_storage_plan(
+        self, tenant_id: str, user_id: str, body: Dict[str, Any], *, now: str
+    ) -> Tuple[int, bool]: ...
 
     def quota_snapshot(self, tenant_id: str, user_id: str, now: str) -> Dict[str, Any]: ...
 
@@ -236,6 +249,12 @@ class PostgresLibraryRepository:
         with self._conn(write=True) as conn:
             save_receipt(conn, self.schema, tenant_id, user_id, ctx, status=status, etag=etag, body=body, now=now)
 
+    def receipt_storage_plan(
+        self, tenant_id: str, user_id: str, body: Dict[str, Any], *, now: str
+    ) -> Tuple[int, bool]:
+        with self._conn() as conn:
+            return receipt_storage_plan(conn, self.schema, tenant_id, user_id, body, now=now)
+
     # ---- quota / cleanup ----
 
     def _lock_quota_row(
@@ -253,6 +272,13 @@ class PostgresLibraryRepository:
             (scope_key,),
         ).fetchone()
         return str(row[0]), int(row[1]), int(row[2])
+
+    def lock_quota_rows(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        """Lock tenant then user quota rows in SD §1.1 step 2 order before Workspace FOR UPDATE."""
+        day = norm_ts(now)[:10]
+        with self._conn(write=True) as conn:
+            self._lock_quota_row(conn, f"tenant:{tenant_id}", tenant_id, None, day)
+            self._lock_quota_row(conn, f"user:{tenant_id}:{user_id}", tenant_id, user_id, day)
 
     def admit_mutation(
         self, tenant_id: str, user_id: str, *, now: str, payload_write: bool, metadata_bytes: int
@@ -336,6 +362,23 @@ class PostgresLibraryRepository:
         )
         return total + tenant_receipt_bytes(conn, self.schema, tenant_id)
 
+    def admit_payload_write(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        """Consume one daily payload-write slot inside the already-locked UoW quota row."""
+        now_iso = norm_ts(now)
+        day = now_iso[:10]
+        tbl = self._t("library_quota_usage")
+        with self._conn(write=True) as conn:
+            u_day, _muts, pwrites = self._lock_quota_row(conn, f"user:{tenant_id}:{user_id}", tenant_id, user_id, day)
+            if u_day != day:
+                pwrites = 0
+            if pwrites >= B.LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER:
+                raise quota_error("library_daily_quota_exceeded", "Daily Library payload-write quota reached")
+            conn.execute(
+                f"UPDATE {tbl} SET utc_day = %s, daily_payload_writes_count = %s, "
+                "updated_at = now() WHERE scope_key = %s",
+                (day, pwrites + 1, f"user:{tenant_id}:{user_id}"),
+            )
+
     def admit_payload_bytes(
         self, tenant_id: str, user_id: str, add_bytes: int, *, now: str, replacing_bytes: int = 0
     ) -> None:
@@ -355,7 +398,9 @@ class PostgresLibraryRepository:
                 ):
                     raise quota_error("library_quota_reached", "Library payload quota (32 MiB per user) reached")
             if self._tenant_retained_bytes_conn(conn, tenant_id) + add_bytes > B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES:
-                raise quota_error("library_quota_reached", "Library tenant aggregate storage cap reached")
+                self._prune_conn(conn, now_iso, tenant_id=tenant_id)
+                if self._tenant_retained_bytes_conn(conn, tenant_id) + add_bytes > B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES:
+                    raise quota_error("library_quota_reached", "Library tenant aggregate storage cap reached")
 
     def quota_snapshot(self, tenant_id: str, user_id: str, now: str) -> Dict[str, Any]:
         day = norm_ts(now)[:10]
@@ -870,7 +915,15 @@ class MemoryLibraryRepository:
             tenant_id, user_id, ctx, status=status, etag=etag, body=body, ref=ref, now=norm_ts(now)
         )
 
+    def receipt_storage_plan(
+        self, tenant_id: str, user_id: str, body: Dict[str, Any], *, now: str
+    ) -> Tuple[int, bool]:
+        return self.state.receipt_storage_plan(tenant_id, user_id, body, now=norm_ts(now))
+
     # ---- quota / cleanup ----
+
+    def lock_quota_rows(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        self.state.lock_receipt_quota(tenant_id, user_id, now=norm_ts(now))
 
     def admit_mutation(
         self, tenant_id: str, user_id: str, *, now: str, payload_write: bool, metadata_bytes: int
@@ -878,6 +931,9 @@ class MemoryLibraryRepository:
         self.state._admit_mutation(
             tenant_id, user_id, now=norm_ts(now), payload_write=payload_write, metadata_bytes=metadata_bytes
         )
+
+    def admit_payload_write(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        self.state._admit_payload_write(tenant_id, user_id, now=norm_ts(now))
 
     def admit_payload_bytes(
         self, tenant_id: str, user_id: str, add_bytes: int, *, now: str, replacing_bytes: int = 0
