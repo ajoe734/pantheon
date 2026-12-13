@@ -12,10 +12,10 @@
     ]
   },
   "changes": {
-    "library_pg.py": "Added disjoint '^ng1' sentinel + '~' 3-char tail-gram helpers (search_vector_grams, _escape_tsquery_lexeme, search_query_tsquery capped at 8 grams/token and 32 total), idempotent backfill_search_vector_ngrams (called at end of run_migrations), and updated upsert_row('library_search_index') to preserve to_tsvector('simple', search_text) lexemes alongside n-gram lexemes.",
+    "library_pg.py": "Added disjoint '^ng1' sentinel + '~' 3-char tail-gram helpers (search_vector_grams, _escape_tsquery_lexeme, search_query_tsquery capped at 8 grams/token and 32 total), shared _search_vector_sql_expr() using the exact 29-code-point Python str.isspace() Unicode whitespace class (_SQL_UNICODE_WS_REGEX), idempotent ensure_search_vector_ngram_trigger (BEFORE INSERT OR UPDATE trigger trg_lib_search_vector_ngrams / agora_library_search_vector_ngrams_trigger with SET search_path = pg_catalog, installed before backfill_search_vector_ngrams inside run_migrations()), and updated upsert_row('library_search_index') to preserve to_tsvector('simple', search_text) lexemes alongside n-gram lexemes.",
     "library_repository.py": "Updated PostgresLibraryRepository._where() to prefilter with s.search_vector @@ (%(tsq)s)::tsquery via existing GIN idx_lib_search_tsv while keeping exact strpos(coalesce(s.extra->>'search_text', ''), ...) post-filters, and simplified scope-specific ACL clauses (all/shared/tenant/collection/mine) to eliminate dead _asset_readable nested subplans.",
-    "test_library_normalized_pg.py": "Added PG16 260,000-row/52-match EXPLAIN + cursor walk test, PG-vs-Memory ACL/revoked-grant/multilingual/punctuation/tie-cursor parity test, upgrade backfill test without modifying 001_agora_library_and_idempotency.sql, and isolated pg_dump -Fc -> CREATE DATABASE -> pg_restore verification.",
-    "test_library_persistence.py": "Added unit tests for search_vector_grams / search_query_tsquery escaping/bounds and memory-mode search parity for partial/multilingual/revoked-grant/tie-cursor queries."
+    "test_library_normalized_pg.py": "Added PG16 260,000-row/52-match EXPLAIN + cursor walk test, PG-vs-Memory ACL/revoked-grant/multilingual/punctuation/tie-cursor parity test, upgrade backfill + 29-code-point Unicode whitespace exact lexeme-set parity test without modifying 001_agora_library_and_idempotency.sql, blue/green mixed-version old-writer insert/update test (no reboot), and isolated pg_dump -Fc -> CREATE DATABASE -> pg_restore verification (including restored trigger verification).",
+    "test_library_persistence.py": "Added unit tests for search_vector_grams / search_query_tsquery escaping/bounds, Unicode non-ASCII whitespace splitting, max 3,330 non-space CJK gram count bound (3,331), and memory-mode search parity for partial/multilingual/revoked-grant/tie-cursor queries."
   },
   "search_plan_before_after": {
     "dataset": "260,000 thin rows in library_search_index (250,000 in t1 with 52 selective matches: 40 ASCII 'rareneedle momentum alpha widget <g>' + 12 multilingual/punctuation 'rareneedle 台積電均線策略 btc-usd_v2.1 widget <g>'; 10,000 in t2 including 20 decoy 'rareneedle' rows) + ANALYZE, normal planner settings (enable_seqscan=on, enable_bitmapscan=on, enable_indexscan=on).",
@@ -26,11 +26,11 @@
       "idx_lib_search_tsv_bytes": 18726912
     },
     "relation_bytes_after": {
-      "heap_bytes": 236666880,
-      "indexes_bytes": 81281024,
-      "total_relation_bytes": 318038016,
-      "idx_lib_search_tsv_bytes": 34578432,
-      "delta_total_bytes_for_260k_rows": 75038720
+      "heap_bytes": 235757568,
+      "indexes_bytes": 81264640,
+      "total_relation_bytes": 317112320,
+      "idx_lib_search_tsv_bytes": 34562048,
+      "delta_total_bytes_for_260k_rows": 74113024
     },
     "before_rareneedle_q": {
       "count": {
@@ -59,9 +59,9 @@
         "rows_returned": 52,
         "rows_removed_by_filter": 20,
         "heap_blocks_exact": 9,
-        "buffers": "shared hit=321",
+        "buffers": "shared hit=315 read=6 (321 total)",
         "jit": "not triggered (below jit_above_cost)",
-        "execution_time_ms": 4.246
+        "execution_time_ms": 6.541
       },
       "page_limit_20": {
         "plan": "Limit -> Sort (top-N heapsort) -> Bitmap Heap Scan -> Bitmap Index Scan on idx_lib_search_tsv",
@@ -69,9 +69,9 @@
         "rows_returned": 21,
         "rows_removed_by_filter": 20,
         "heap_blocks_exact": 9,
-        "buffers": "shared hit=327",
+        "buffers": "shared hit=321",
         "jit": "not triggered (below jit_above_cost)",
-        "execution_time_ms": 4.502
+        "execution_time_ms": 6.777
       }
     },
     "after_additional_queries_260k": [
@@ -80,36 +80,36 @@
         "matches": 52,
         "index_used": "idx_lib_search_tsv",
         "count_buffers_hit": 306,
-        "count_ms": 2.413,
+        "count_ms": 2.988,
         "page_buffers_hit": 306,
-        "page_ms": 3.249
+        "page_ms": 2.442
       },
       {
         "q": "均線",
         "matches": 12,
         "index_used": "idx_lib_search_tsv",
         "count_buffers_hit": 293,
-        "count_ms": 1.714,
+        "count_ms": 2.013,
         "page_buffers_hit": 293,
-        "page_ms": 1.811
+        "page_ms": 2.790
       },
       {
         "q": "usd_v2",
         "matches": 12,
         "index_used": "idx_lib_search_tsv",
         "count_buffers_hit": 302,
-        "count_ms": 2.703,
+        "count_ms": 2.567,
         "page_buffers_hit": 302,
-        "page_ms": 2.693
+        "page_ms": 2.838
       },
       {
         "q": "eedle momen",
         "matches": 40,
         "index_used": "idx_lib_search_tsv",
-        "count_buffers_hit": 311,
-        "count_ms": 3.415,
-        "page_buffers_hit": 311,
-        "page_ms": 4.405
+        "count_buffers_hit": 310,
+        "count_ms": 3.407,
+        "page_buffers_hit": 310,
+        "page_ms": 3.782
       }
     ]
   },
@@ -124,8 +124,9 @@
   "upgrade_compatibility": {
     "applied_migration_001_sha256": "249ba6eeb39fc3d122ff505f6ac3e61a403ee96d82041bdc2416cd64d052e9f2",
     "applied_migration_001_modified": false,
-    "mechanism": "run_migrations() runs idempotent backfill_search_vector_ngrams(conn, schema) for rows missing '^ng1' using pure SQL matching Python search_vector_grams(). Existing to_tsvector('simple', search_text) lexemes and extra->>'search_text' remain preserved for compatibility.",
-    "recheck_idempotency": "Second backfill_search_vector_ngrams() call updated 0 rows; plainto_tsquery('simple', 'widget') continues matching; trading_room_schema_migrations ledger remains exact match with migration_files()."
+    "mechanism": "run_migrations() holds pg_advisory_xact_lock and installs an idempotent BEFORE INSERT OR UPDATE trigger (trg_lib_search_vector_ngrams -> agora_library_search_vector_ngrams_trigger, SET search_path = pg_catalog) BEFORE running backfill_search_vector_ngrams(conn, schema). Any row inserted or updated without '^ng1' (including old blue/green writers inserting or ON CONFLICT DO UPDATE re-upserting un-enriched search_vector during cutover/rollback) is automatically enriched from extra->>'search_text' while preserving to_tsvector('simple', search_text) lexemes.",
+    "mixed_version_and_whitespace_parity": "Mixed-version PG16 test verified old-shape INSERT and ON CONFLICT DO UPDATE after backfill with no reboot remain immediately searchable via q and plainto_tsquery('simple', ...). Both trigger and backfill SQL split on the exact 29-code-point Python str.isspace() Unicode whitespace class (replacing PG [[:space:]], which previously missed NBSP/U+2007/U+202F/U+1680/U+001C-1F etc.) and achieved exact lexeme-set equality with Python search_vector_grams() across all 29 whitespace code points on PG16 (Python also strips NUL \\x00, which PG TEXT rejects).",
+    "recheck_idempotency": "Second backfill_search_vector_ngrams() call updated 0 rows; pg_trigger check skips CREATE TRIGGER when already installed; plainto_tsquery('simple', 'widget') continues matching; trading_room_schema_migrations ledger remains exact match with migration_files()."
   },
   "backup_restore_verification": {
     "method": "Isolated local PostgreSQL 16 (postgres:16-alpine via scripts/disposable_container.py) pg_dump -n <schema> -Fc -> CREATE DATABASE <empty_restore_db> -> pg_restore --clean --if-exists --no-owner.",
@@ -136,6 +137,7 @@
     },
     "verified_after_restore": [
       "All 12 schema tables (9 library_*, trading_room_idempotency, trading_room_idempotency_payloads, trading_room_store_state) plus trading_room_schema_migrations matched pre-backup row counts exactly; run_migrations() returned [] with exact ledger digests.",
+      "Restored DB preserved trg_lib_search_vector_ngrams and agora_library_search_vector_ngrams_trigger (SET search_path = pg_catalog); an old-shape INSERT without '^ng1' on the restored DB was automatically enriched by the trigger and immediately searchable.",
       "Workspace layout/versions, active & upgraded Library installation pins (dependencyLock, pinnedReleaseVersion=1.0.1), and read-time revoked_blocked status on revoked release tombstone preserved.",
       "Active/revoked grants and authorized CJK search verified after restore (u2=2, revoked u3=0, cross-tenant t2=0).",
       "Clock-advanced (+3h15m) replay of inline POST /assets, >4 KiB export, >4 KiB install-apply, and >4 KiB Workspace PATCH /layout receipts returned Idempotency-Replayed: true with exact original ETag, body, and meta.snapshot_at.",
@@ -145,8 +147,8 @@
   },
   "untested_hosted_scale": "Hosted/production-scale Library readback, live pg_total_relation_size calibration, and same-pair FE/BFF acceptance remain untested locally and stay with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208.",
   "runtime_budget": {
-    "new_writers_tables_indexes_extensions": "None. Reuses existing library_search_index.search_vector and existing GIN index idx_lib_search_tsv; no new extension, table, job, queue, or dependency.",
-    "measured_bound_and_growth": "At 260,000 thin rows, adding '^ng1' + '~' 3-char grams added 75,038,720 bytes (~288.6 B/row average; idx_lib_search_tsv grew 18,726,912 -> 34,578,432 B). Worst-case bounded 3,729-char search_text produces 1,051 unique grams (~4,082 B, <0.4% of PG's 1 MiB tsvector limit). Query tsquery is capped at 8 grams/token and 32 grams total.",
+    "new_writers_tables_indexes_extensions": "No new persistent writer, table, extension, job, queue, or dependency. Reuses existing library_search_index.search_vector and GIN index idx_lib_search_tsv, guarded by an idempotent BEFORE INSERT OR UPDATE trigger (trg_lib_search_vector_ngrams) installed in run_migrations() without modifying 001_agora_library_and_idempotency.sql.",
+    "measured_bound_and_growth": "At 260,000 thin rows, adding '^ng1' + '~' 3-char grams added 74,113,024 bytes (~285.1 B/row average; idx_lib_search_tsv grew 18,726,912 -> 34,562,048 B). Search_text is bounded by component caps (title <= 160, summary <= 2,000, <= 8 categories * 48, <= 16 tags * 48, asset_kind <= 18 = max 3,330 non-space chars -> <= 3,331 unique grams including '^ng1') plus json_bytes caps (LIBRARY_MAX_ASSET_METADATA_BYTES = 4,096, LIBRARY_MAX_RELEASE_LISTING_BYTES = 8,192). Measured PG16 pg_column_size(search_vector) vs PG's 1,048,575 B tsvector limit: 3,330 distinct ASCII non-space chars = 3,331 grams / 33,847 B (3.228%); 2,690 distinct 3-byte CJK chars (8,070 UTF-8 B, inside 8 KiB listing cap) = 2,691 grams / 37,667 B (3.592%); 3,330 distinct 3-byte CJK chars (9,990 UTF-8 B, unconstrained table-CHECK upper bound) = 3,331 grams / 46,627 B (4.447%); 2,000 distinct 4-byte supplementary Unicode chars (8,000 UTF-8 B, inside 8 KiB listing cap) = 2,001 grams / 34,004 B (3.243%). Query tsquery is capped at 8 grams/token and 32 grams total.",
     "cadence_and_cleanup": "Unchanged existing synchronous write cadence and Library retention/pruning limits (<=200 mutations/day, <=20 payload writes/day, 7-day receipts, 30-day superseded/retired/audit/revoked-grant/uninstalled-row prune)."
   },
   "legacy_cleanup": {
@@ -169,27 +171,31 @@
   "tests_and_verification": [
     {
       "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-search-restore-pg16\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/trading_room/\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
-      "result": "308 passed, 0 failed, 0 skipped, 5 warnings in 463.18s (exit 0)"
+      "result": "309 passed, 0 failed, 0 skipped, 5 warnings in 480.59s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_library_persistence.py services/control-plane/bff/agora/trading_room/test_postgres_store.py",
-      "result": "49 passed, 0 failed, 8 skipped (PG-only tests without TEST_DATABASE_URL), 3 warnings in 54.90s (exit 0)"
+      "result": "49 passed, 0 failed, 8 skipped (PG-only tests without TEST_DATABASE_URL), 3 warnings in 53.63s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_bff_test_architecture.py tests/agora_write_owner/",
-      "result": "101 passed, 0 failed, 0 skipped, 3 warnings in 156.83s (exit 0)"
+      "result": "101 passed, 0 failed, 0 skipped, 3 warnings in 159.16s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py",
-      "result": "58 passed, 0 failed, 0 skipped, 2 warnings in 5.12s (exit 0)"
+      "result": "58 passed, 0 failed, 0 skipped, 2 warnings in 5.29s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_tenant_fallback_audit.py",
-      "result": "140 passed, 0 failed, 1 skipped, 3 warnings in 66.49s (exit 0)"
+      "result": "140 passed, 0 failed, 1 skipped, 3 warnings in 64.49s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_shadow_mode.py",
-      "result": "16 passed, 0 failed, 0 skipped, 3 warnings in 9.81s (exit 0)"
+      "result": "16 passed, 0 failed, 0 skipped, 3 warnings in 10.04s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/test_widget_runtime_status.py",
+      "result": "11 passed, 0 failed, 1 skipped (PG-only test without TEST_DATABASE_URL), 3 warnings in 6.64s (exit 0)"
     },
     {
       "cmd": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",

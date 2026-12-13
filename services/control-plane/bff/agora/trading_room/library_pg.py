@@ -36,8 +36,14 @@ RECEIPT_SHAPE_ID = "inline.v1"
 RECEIPT_SERIALIZER = "json.v1"
 SEARCH_VECTOR_NGRAM_SENTINEL = "^ng1"
 SEARCH_VECTOR_NGRAM_PREFIX = "~"
+SEARCH_VECTOR_NGRAM_TRIGGER_FN = "agora_library_search_vector_ngrams_trigger"
+SEARCH_VECTOR_NGRAM_TRIGGER_NAME = "trg_lib_search_vector_ngrams"
 MAX_QUERY_GRAMS_PER_TOKEN = 8
 MAX_QUERY_GRAMS_TOTAL = 32
+# Exact 29-code-point Python str.isspace() Unicode whitespace set so SQL grams match Python str.split().
+_SQL_UNICODE_WS_REGEX = (
+    r"E'[\x09-\x0d\x1c-\x20\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+'"
+)
 _SCHEMA_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TS_FMT = 'YYYY-MM-DD"T"HH24:MI:SS"Z"'
 
@@ -136,19 +142,66 @@ def search_query_tsquery(
     return " & ".join(parts) if parts else None
 
 
+def _search_vector_sql_expr(text_expr: str) -> str:
+    return (
+        f"to_tsvector('simple', {text_expr}) || array_to_tsvector("
+        f"ARRAY['{SEARCH_VECTOR_NGRAM_SENTINEL}'] || COALESCE(("
+        "SELECT array_agg(DISTINCT '~' || substr(w, i, 3)) "
+        f"FROM unnest(regexp_split_to_array({text_expr}, {_SQL_UNICODE_WS_REGEX})) AS w "
+        "CROSS JOIN LATERAL generate_series(1, char_length(w)) AS i "
+        "WHERE char_length(w) > 0"
+        "), ARRAY[]::text[]))"
+    )
+
+
+def ensure_search_vector_ngram_trigger(conn: Any, schema: str) -> None:
+    """Install idempotent BEFORE INSERT OR UPDATE trigger keeping search_vector ^ng1 grams populated for all writers."""
+    validate_schema(schema)
+    sv_expr = _search_vector_sql_expr("stext")
+    conn.execute(
+        f'CREATE OR REPLACE FUNCTION "{schema}"."{SEARCH_VECTOR_NGRAM_TRIGGER_FN}"() '
+        "RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$\n"
+        "DECLARE\n"
+        "    stext TEXT;\n"
+        "BEGIN\n"
+        "    IF NEW.search_vector IS NOT NULL\n"
+        f"       AND (NEW.search_vector @@ '''{SEARCH_VECTOR_NGRAM_SENTINEL}'''::tsquery)\n"
+        "       AND (\n"
+        "           TG_OP = 'INSERT'\n"
+        "           OR (NEW.extra->>'search_text') IS NOT DISTINCT FROM (OLD.extra->>'search_text')\n"
+        "           OR NEW.search_vector IS DISTINCT FROM OLD.search_vector\n"
+        "       ) THEN\n"
+        "        RETURN NEW;\n"
+        "    END IF;\n"
+        "    stext := coalesce(NEW.extra->>'search_text', '');\n"
+        f"    NEW.search_vector := {sv_expr};\n"
+        "    RETURN NEW;\n"
+        "END;\n"
+        "$$"
+    )
+    exists = conn.execute(
+        "SELECT 1 FROM pg_trigger t "
+        "JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = %s AND c.relname = 'library_search_index' "
+        "AND t.tgname = %s AND NOT t.tgisinternal",
+        (schema, SEARCH_VECTOR_NGRAM_TRIGGER_NAME),
+    ).fetchone()
+    if exists is None:
+        conn.execute(
+            f'CREATE TRIGGER "{SEARCH_VECTOR_NGRAM_TRIGGER_NAME}" '
+            f'BEFORE INSERT OR UPDATE ON "{schema}"."library_search_index" '
+            f'FOR EACH ROW EXECUTE FUNCTION "{schema}"."{SEARCH_VECTOR_NGRAM_TRIGGER_FN}"()'
+        )
+
+
 def backfill_search_vector_ngrams(conn: Any, schema: str) -> int:
     """Idempotently enrich legacy library_search_index rows missing the ^ng1 n-gram marker."""
     validate_schema(schema)
     tbl = qtable(schema, "library_search_index")
+    sv_expr = _search_vector_sql_expr("coalesce(extra->>'search_text', '')")
     cur = conn.execute(
-        f"UPDATE {tbl} SET search_vector = "
-        "to_tsvector('simple', coalesce(extra->>'search_text', '')) || array_to_tsvector("
-        f"ARRAY['{SEARCH_VECTOR_NGRAM_SENTINEL}'] || COALESCE(("
-        "SELECT array_agg(DISTINCT '~' || substr(w, i, 3)) "
-        "FROM unnest(regexp_split_to_array(coalesce(extra->>'search_text', ''), '[[:space:]]+')) AS w "
-        "CROSS JOIN LATERAL generate_series(1, char_length(w)) AS i "
-        "WHERE char_length(w) > 0"
-        "), ARRAY[]::text[])) "
+        f"UPDATE {tbl} SET search_vector = {sv_expr} "
         f"WHERE NOT (search_vector @@ '''{SEARCH_VECTOR_NGRAM_SENTINEL}'''::tsquery)"
     )
     return int(cur.rowcount or 0)
@@ -181,6 +234,7 @@ def run_migrations(conn: Any, schema: str) -> List[str]:
             (path.name, digest),
         )
         applied.append(path.name)
+    ensure_search_vector_ngram_trigger(conn, schema)
     backfill_search_vector_ngrams(conn, schema)
     return applied
 

@@ -2553,14 +2553,7 @@ def test_pg16_selective_260k_search_uses_gin_for_count_and_page_and_preserves_su
                     ARRAY['quant']::text[],
                     ARRAY['general']::text[],
                     'compatible',
-                    to_tsvector('simple', stext) || array_to_tsvector(
-                        ARRAY['^ng1'] || COALESCE((
-                            SELECT array_agg(DISTINCT '~' || substr(w, i, 3))
-                            FROM unnest(regexp_split_to_array(stext, '[[:space:]]+')) AS w
-                            CROSS JOIN LATERAL generate_series(1, char_length(w)) AS i
-                            WHERE char_length(w) > 0
-                        ), ARRAY[]::text[])
-                    ),
+                    {library_pg._search_vector_sql_expr("stext")},
                     jsonb_build_object(
                         'assetId', 'libast_' || lpad(g::text, 12, '0'),
                         'releaseId', 'librel_' || lpad(g::text, 12, '0'),
@@ -2758,8 +2751,9 @@ def test_pg16_search_vector_upgrade_compatibility_without_rewriting_001():
         ledger_001 = _q(schema, "SELECT sha256 FROM {s}.trading_room_schema_migrations WHERE version='001_agora_library_and_idempotency.sql'")[0][0].strip()
         assert ledger_001 == expected_001
 
-        # Simulate pre-upgrade legacy search_vector containing only to_tsvector('simple', search_text)
+        # Drop trigger before simulating pre-upgrade legacy search_vector (otherwise trigger re-enriches immediately)
         with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP TRIGGER IF EXISTS "{library_pg.SEARCH_VECTOR_NGRAM_TRIGGER_NAME}" ON "{schema}"."library_search_index"')
             conn.execute(
                 f"UPDATE \"{schema}\".library_search_index SET search_vector = to_tsvector('simple', coalesce(extra->>'search_text', ''))"
             )
@@ -2768,8 +2762,15 @@ def test_pg16_search_vector_upgrade_compatibility_without_rewriting_001():
                 f"SELECT count(*) FROM \"{schema}\".library_search_index WHERE search_vector @@ '''^ng1'''::tsquery"
             ).fetchone()[0] == 0
 
-        # Rebooting store triggers run_migrations -> backfill_search_vector_ngrams without MigrationDigestMismatch
+        # Rebooting store triggers run_migrations -> trigger install + backfill without MigrationDigestMismatch
         upgraded = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), Clock())
+        assert _q(
+            schema,
+            "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = 'library_search_index' AND t.tgname = %s AND NOT t.tgisinternal",
+            (schema, library_pg.SEARCH_VECTOR_NGRAM_TRIGGER_NAME),
+        )[0][0] == 1
         assert _q(schema, "SELECT count(*) FROM {s}.library_search_index WHERE NOT (search_vector @@ '''^ng1'''::tsquery)")[0][0] == 0
         # Existing simple tsvector queries still work
         assert _q(schema, "SELECT count(*) FROM {s}.library_search_index WHERE search_vector @@ plainto_tsquery('simple', 'widget')")[0][0] >= 1
@@ -2780,6 +2781,138 @@ def test_pg16_search_vector_upgrade_compatibility_without_rewriting_001():
         for q_val in ("eedle", "均線", "usd_v2"):
             r = upgraded.get(f"{A}/search", headers=h(), params={"q": q_val, "scope": "tenant"})
             assert r.status_code == 200 and r.json()["data"]["total"] == 1
+
+        # Exact lexeme-set parity between Python search_vector_grams() and PG16 trigger/backfill across all 29 Python whitespace code points
+        all_ws_chars = [chr(i) for i in range(0x110000) if chr(i).isspace()]
+        assert len(all_ws_chars) == 29
+        ws_sample = (
+            "".join(f"t{idx}{ch}" for idx, ch in enumerate(all_ws_chars))
+            + "tend a\x0eb\x1bc\x21d\u200be 台積電\u00a0均線\u2007策略\u202falpha\u1680beta\u001cgamma"
+        )
+        expected_grams = set(library_pg.search_vector_grams(ws_sample))
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'ws_parity_row', 't_ws', 'shared_release', NULL, 'ast_ws', 'rel_ws',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u_ws',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', %s),
+                    '{{}}'::jsonb, now(), jsonb_build_object('search_text', %s::text)
+                )
+                """,
+                (ws_sample, ws_sample),
+            )
+            pg_grams = {
+                r[0]
+                for r in conn.execute(
+                    f"""
+                    SELECT lex FROM "{schema}"."library_search_index",
+                    LATERAL unnest(tsvector_to_array(search_vector)) AS lex
+                    WHERE search_row_id = 'ws_parity_row' AND (lex = '^ng1' OR lex LIKE '~%%')
+                    """
+                ).fetchall()
+            }
+            assert pg_grams == expected_grams
+    finally:
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_pg16_mixed_version_old_writer_insert_and_update_after_backfill_no_reboot():
+    """Blue/green mixed-version cutover: old-shape INSERT and ON CONFLICT UPDATE after backfill stay searchable without reboot."""
+    import psycopg
+
+    schema = _schema()
+    try:
+        # 1. Seed pre-upgrade row without trigger or ^ng1 (exact aaa87b710 writer shape)
+        store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP TRIGGER IF EXISTS "{library_pg.SEARCH_VECTOR_NGRAM_TRIGGER_NAME}" ON "{schema}"."library_search_index"')
+            pre_text = "precutoverneedle alpha widget"
+            conn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'rel:librel_pre', 't1', 'shared_release', NULL, 'libast_pre', 'librel_pre',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u1',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', %s),
+                    '{{"assetId":"libast_pre","releaseId":"librel_pre","title":"PreCutoverNeedle"}}'::jsonb,
+                    TIMESTAMPTZ '2026-06-22T10:00:00Z', jsonb_build_object('search_text', %s::text)
+                )
+                """,
+                (pre_text, pre_text),
+            )
+            conn.commit()
+
+        # 2. Boot new color (installs BEFORE INSERT OR UPDATE trigger + runs one-time backfill)
+        new_store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        new_client = make_app(new_store, Clock())
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "precutover"}).json()["data"]["total"] == 1
+
+        # 3. Old writer (no ^ng1) inserts DuringCutoverNeedle AFTER backfill, with NO reboot
+        during_text = "duringcutoverneedle beta widget"
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'rel:librel_during', 't1', 'shared_release', NULL, 'libast_during', 'librel_during',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u1',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', %s),
+                    '{{"assetId":"libast_during","releaseId":"librel_during","title":"DuringCutoverNeedle"}}'::jsonb,
+                    TIMESTAMPTZ '2026-06-22T10:01:00Z', jsonb_build_object('search_text', %s::text)
+                )
+                """,
+                (during_text, during_text),
+            )
+            conn.commit()
+
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "duringcutover"}).json()["data"]["total"] == 1
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "needle"}).json()["data"]["total"] == 2
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1")).json()["data"]["total"] == 2
+
+        # 4. Old writer re-upserts existing row without grams (publish/update during blue/green), NO reboot
+        updated_text = "updatedcutoverlabel 台積電均線 widget"
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'rel:librel_pre', 't1', 'shared_release', NULL, 'libast_pre', 'librel_pre',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u1',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', %s),
+                    '{{"assetId":"libast_pre","releaseId":"librel_pre","title":"UpdatedCutoverLabel"}}'::jsonb,
+                    TIMESTAMPTZ '2026-06-22T10:02:00Z', jsonb_build_object('search_text', %s::text)
+                )
+                ON CONFLICT (search_row_id) DO UPDATE SET
+                    search_vector = EXCLUDED.search_vector,
+                    projection_json = EXCLUDED.projection_json,
+                    updated_at = EXCLUDED.updated_at,
+                    extra = EXCLUDED.extra
+                """,
+                (updated_text, updated_text),
+            )
+            conn.commit()
+
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "updatedcutover"}).json()["data"]["total"] == 1
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "均線"}).json()["data"]["total"] == 1
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "precutover"}).json()["data"]["total"] == 0
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "duringcutover"}).json()["data"]["total"] == 1
+        assert _q(schema, "SELECT count(*) FROM {s}.library_search_index WHERE NOT (search_vector @@ '''^ng1'''::tsquery)")[0][0] == 0
+        assert _q(schema, "SELECT count(*) FROM {s}.library_search_index WHERE search_vector @@ plainto_tsquery('simple', 'widget')")[0][0] == 2
     finally:
         with psycopg.connect(_dsn()) as conn:
             conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
@@ -2907,13 +3040,41 @@ def test_pg16_real_backup_restore_into_empty_db_verifies_pins_receipts_grants_cl
         restored_store = store_module.PostgresTradingRoomStore(dsn=restore_dsn, schema=schema)
         with psycopg.connect(restore_dsn) as rconn:
             assert library_pg.run_migrations(rconn, schema) == []
+            assert rconn.execute(
+                "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relname = 'library_search_index' AND t.tgname = %s AND NOT t.tgisinternal",
+                (schema, library_pg.SEARCH_VECTOR_NGRAM_TRIGGER_NAME),
+            ).fetchone()[0] == 1
             post_counts = {t: rconn.execute(f'SELECT count(*) FROM "{schema}".{t}').fetchone()[0] for t in all_tables}
             assert post_counts == pre_counts
             ledger = rconn.execute(f'SELECT version, sha256 FROM "{schema}".trading_room_schema_migrations ORDER BY version').fetchall()
             assert [(v, s.strip()) for v, s in ledger] == [(p.name, library_pg.migration_digest(p)) for p in library_pg.migration_files()]
 
-        # 3. Verify pins, grants, authorized search, and clock-advance replay on restored DB
+        # 3. Verify pins, grants, authorized search, restored trigger, and clock-advance replay on restored DB
         restored_client = make_app(restored_store, Clock("2026-06-22T13:15:00Z"))
+        # Restored trigger enriches an old-shape insert without ^ng1 immediately
+        with psycopg.connect(restore_dsn) as rconn:
+            rconn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'rel:restore_probe', 't1', 'shared_release', NULL, 'ast_restore_probe', 'rel_restore_probe',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u1',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', 'restoredtriggerneedle'),
+                    '{{"assetId":"ast_restore_probe","releaseId":"rel_restore_probe","title":"RestoredTriggerNeedle"}}'::jsonb,
+                    now(), jsonb_build_object('search_text', 'restoredtriggerneedle')
+                )
+                """
+            )
+            rconn.commit()
+        assert restored_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "triggerneedle"}).json()["data"]["total"] == 1
+        with psycopg.connect(restore_dsn) as rconn:
+            rconn.execute(f'DELETE FROM "{schema}"."library_search_index" WHERE search_row_id = %s', ("rel:restore_probe",))
+            rconn.commit()
         got_ins2 = restored_client.get(f"{A}/installations/{ins2['installationId']}", headers=h("u2", "t1")).json()["data"]["installation"]
         assert got_ins2["pinnedReleaseVersion"] == "1.0.1"
         assert got_ins2["dependencyLock"] == ins2["dependencyLock"]

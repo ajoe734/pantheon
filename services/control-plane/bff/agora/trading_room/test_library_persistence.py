@@ -1270,6 +1270,12 @@ def test_search_vector_ngrams_and_tsquery_helper_contract():
     # Adversarial long query is bounded
     long_tsq = search_query_tsquery(["abcdefghijklmnop", "qrstuvwxyz123456", "0123456789abcdef", "zzzzzzzzzz999"])
     assert long_tsq is not None and len(long_tsq.split(" & ")) <= MAX_QUERY_GRAMS_TOTAL
+    # Unicode non-ASCII whitespace splits identically to Python str.split(), and max 3,330 non-space CJK chars is <= 3,331 grams
+    ws_grams = search_vector_grams("alpha\u00a0beta\u2007gamma\u202fdelta\u1680epsilon\u001c\u001fzeta\u3000eta")
+    assert "~alp" in ws_grams and "~bet" in ws_grams and "~gam" in ws_grams
+    assert not any("\u00a0" in g or "\u2007" in g or "\u202f" in g or "\u1680" in g or "\u001c" in g for g in ws_grams)
+    cjk_max = "".join(chr(0x4E00 + i) for i in range(3330))
+    assert len(search_vector_grams(cjk_max)) == 3331
 
 
 def test_memory_search_partial_multilingual_revoked_grants_and_tie_cursor(env):
