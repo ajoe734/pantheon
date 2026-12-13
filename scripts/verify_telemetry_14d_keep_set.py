@@ -222,7 +222,8 @@ async def verify(
         bounds = {}
         if prove_excluded_tail:
             bounds = {
-                "checkpoint_seq": checkpoint, "snapshot_min_seq": first or 0,
+                "checkpoint_seq": checkpoint, "anchor_min_source_seq": lower,
+                "snapshot_min_seq": first or 0,
                 "snapshot_max_seq": last, "tail_limit": MAX_TAIL_ROWS,
             }
         if ((first is None and (lower != 0 or checkpoint != 0))
@@ -251,10 +252,11 @@ async def verify(
         counts = {
             **bounds, "anchor_rows": count, "stored_ids": len(stored),
             "sync_errors": int(recorded != (count, lo, hi)),
-            "coverage_errors": outside + int(lagging),
+            "coverage_errors": 1 if lagging else outside,
         }
         tail = None
         if lagging:
+            counts["anchor_range_errors"] = outside
             if counts["sync_errors"] or outside:
                 return counts
             tail = await excluded_tail(conn, checkpoint, last, batch_size)

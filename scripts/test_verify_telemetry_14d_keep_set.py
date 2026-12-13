@@ -249,7 +249,8 @@ async def _append_tail(conn, checkpoint, size):
         INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload, ingested_seq)
         SELECT 'private-tail-' || i,
                (ARRAY['heartbeat', 'infrastructure_health', 'runtime_state_snapshot'])[1 + i % 3],
-               now(), '{"tenant_id":"tenant-capacity"}', $1::bigint + i * 3
+               now(), CASE WHEN i % 2 = 0 THEN '{"tenant_id":"tenant-capacity"}'::jsonb
+                           ELSE '{}'::jsonb END, $1::bigint + i * 3
         FROM generate_series(1, $2::int) i
     """, checkpoint, size)
 
@@ -276,7 +277,8 @@ def test_excluded_tail_full_legacy_walk_and_equal_size_substitution(database):
             await _append_tail(conn, cp, 7)
             assert _cli(database, 2) == {"coverage_errors": 1}
             counts = _tail_cli(database, 0)
-            assert counts["checkpoint_seq"] == cp
+            assert counts["checkpoint_seq"] == cp and counts["anchor_min_source_seq"] == 3
+            assert counts["anchor_range_errors"] == 0
             assert (counts["snapshot_min_seq"], counts["snapshot_max_seq"]) == (3, cp + 21)
             assert counts["coverage_errors"] == 1 and counts["strict_exit_code"] == 2
             assert counts["tail_rows"] == 7 and counts["source_rows"] == total + 7
@@ -346,7 +348,8 @@ def test_tail_requires_checkpoint_lower_bound_and_intact_anchors(database):
             # A real earlier checkpoint with valid digest but anchors beyond it.
             await conn.execute(f"UPDATE {state} SET anchor_checkpoint_seq = $1", cp - 3)
             outside = _tail_cli(database, 2)
-            assert outside["coverage_errors"] > 1 and outside["sync_errors"] == 0
+            assert outside["coverage_errors"] == 1 and outside["sync_errors"] == 0
+            assert outside["anchor_range_errors"] > 0
             await conn.execute(f"DELETE FROM {state}")
             assert _tail_cli(database, 2)["sync_errors"] == 1
         finally:
