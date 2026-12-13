@@ -192,13 +192,12 @@ unchanged. Compensating only those three left the other ~50 containers on the
 rejected candidate while `deployment.json` still showed the old pair accepted.
 
 * **Baseline.** The outer manifest is now `pantheon.dev-release-artifact-baseline.v2`,
-  which adds exactly one field, `stack_baseline` (`pantheon.dev-stack-image-baseline.v1`):
+  which adds exactly one field, `stack_baseline` (`pantheon.dev-stack-image-baseline.v2`):
   for every running Compose service (and every one-shot that exited 0, e.g.
   `minio-init`, `source-ingest-controller-migrate`) the image id, whether it has a
-  healthcheck, and the recorded `PANTHEON_TENANT_ID` / `GIT_SHA` from its
-  `Config.Env` (only those two names are read; the filter runs in Docker's
-  formatter). v1 manifests are still accepted for `verify` but
-  cannot be used for whole-stack scope.
+  healthcheck and one `env_sha256` of its whole `Config.Env` (see "Whole container
+  env" below; no name list, no value). v1 manifests are still accepted for `verify`
+  but cannot be used for whole-stack scope.
 * **No new archives.** Other services add no tar (hosted: 54 images, 7.8 GB
   with shared layers, disk 111/193 GB, release-artifacts 3.1 GB; see
   DEV-RELEASE-ARTIFACT-RETENTION-20261103). Capture tags each recorded image
@@ -239,6 +238,55 @@ rejected candidate while `deployment.json` still showed the old pair accepted.
   only); the deploy shell turns it into an `::error::` line and a job-summary
   section: "the stack is mixed" for mismatches or "compensation NOT proven" for
   missing images. The run fails; database migrations are not rolled back.
+
+## Whole container env (DEV-RESTORE-WHOLE-CONTAINER-ENV-20261212)
+
+Root 110 (proposer id empty) and Root 113 (2026-12-11 11:43Z, id token and token file empty) restored
+`operator-bff` from a baseline that recorded only a few env names, so every value set at deploy time fell back
+to its Compose default and the 12-11 paper risk renewals stopped. The restore now keeps each container's whole
+`Config.Env` and applies it back; there is one env path.
+
+* **Capture** reads `{{json .Config.Env}}` of every running container into memory only. The baseline keeps one
+  `env_sha256` per service (sha256 of the sorted name/value pairs); the values go to ONE host file,
+  `release-artifacts/restore-env.json`, created through a private temporary file with mode 0600, fsynced and
+  renamed over the fixed path (a previous run's file is replaced whole). It is never uploaded, printed or put
+  in evidence; capture also removes override stages and temporary files a dead runner left.
+* **Restore** (whole-stack scope only; `restore-final` and the roundtrip drill keep the three-image scope)
+  loads the file (regular, owner-owned, no group/other access, at most 512 KiB, at most 20 h old) and refuses to
+  start unless every service's captured env hashes to its baseline `env_sha256` (so another run's file is never
+  applied). It then recreates a service when its image differs, or when its whole-env hash or restart policy
+  differs; an unchanged image is skipped only when the env hash also equals the baseline. Every recreated
+  service gets its whole captured env as the Compose `environment` override: a dollar sign is written as `$$`
+  (Compose interpolates the file), values are otherwise exact. A key Compose still renders for the service that
+  the baseline container lacked is reset with `!reset null`, so a Compose-set default cannot reappear.
+* **Readback** compares the env hash of every service with its baseline hash. A mismatch fails as "stack is
+  mixed" naming the service and, from the captured file, only the differing key NAMES (`env_keys` in the failure
+  record); never a value.
+* **Cleanup.** Compose reads the 0600 override at `release-artifacts/images/.restore-*/images.json`.
+  The driver unlinks it in a `finally` after success, failure or timeout. If the process dies, the matching
+  switch cleanup or the next capture sweeps the stage and any `release-artifacts/.restoreenv-tmp-*` partials.
+  The workflow keeps the capture for compensation until the switch ends. The `restore_env_cleanup` step
+  runs at the end of `deploy-dev` if no switch job follows, otherwise in `coordinate-dev-release` even if
+  verification and compensation were skipped. The writer and both sweeps take an exclusive lock on the
+  private artifact directory. Switch cleanup holds it from the identity check through unlink, so a new
+  capture cannot replace the file in between. A different run, attempt or candidate returns `foreign` and
+  leaves both the capture and its stages intact. A cleanup error is reported and leaves the release outcome
+  unchanged. The next capture replaces any surviving file.
+* **Removed.** `STACK_ENV_KEYS`, the `CONTROL_POSTURE` env name lists (scheduler, source-ingest API, paper
+  producer, dev paper principal issuer) and the interim `prepare_dev_restore_runtime_env` /
+  `issue_dev_paper_principals.py --output-runtime-env` broker env reload. The restart policy of those four
+  services is not env, so it stays recorded as `restart`.
+* **Token lifetime.** The 20 h limit measures elapsed time since capture. A JWT in the environment
+  can already be expired when captured. The dev issuer signs JWTs for 24 h and refreshes mounted copies
+  hourly. For enrollment, `operator-bff` reads the configured proposer token file first and fails closed
+  if it is unavailable. With no file configured it uses the inline value, which restore preserves exactly.
+  The issuer passes through `EVOLUTION_AUTH_TOKEN`, `CONSULTATION_SERVICE_TOKEN` and `CONSULTATION_API_TOKEN`.
+  Their shared-secret checks have no JWT lifetime. Rotation can invalidate them. The evidence lists the
+  environment readers and file-aware paths. Hash equality establishes configuration fidelity only.
+* **Budget.** One file, about 104 KB raw / about 125 KB as the file on hosted dev, cap 512 KiB, no growth per
+  day (`storage-manifest.json` `runtime_budgets`, `release-artifacts/restore-env.json`).
+* **Acceptance** is hosted and separate: at the next natural restore every restored service env hash equals its
+  baseline hash and `PANTHEON_PERSONA_ENROLLMENT_PROPOSER_ID` is present on `operator-bff`.
 
 ## Remote cancellation and limitations
 
