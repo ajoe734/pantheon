@@ -1243,3 +1243,82 @@ def test_memory_inline_receipt_bytes_reserved_exact_threshold_and_rollback(env, 
     assert rep.json() == edge_ok.json()
     assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_after)
 
+
+def test_search_vector_ngrams_and_tsquery_helper_contract():
+    from .library_pg import (
+        MAX_QUERY_GRAMS_TOTAL,
+        SEARCH_VECTOR_NGRAM_SENTINEL,
+        search_query_tsquery,
+        search_vector_grams,
+    )
+
+    grams = search_vector_grams("alpha 台積電均線策略 btc-usd_v2.1 café")
+    assert grams[0] == SEARCH_VECTOR_NGRAM_SENTINEL
+    assert "~alp" in grams and "~lph" in grams and "~a" in grams
+    assert "~台積電" in grams and "~均線策" in grams and "~策略" in grams and "~略" in grams
+    assert "~usd" in grams and "~sd_" in grams and "~_v2" in grams
+    assert "~caf" in grams and "~afé" in grams
+
+    assert search_query_tsquery([]) is None
+    assert search_query_tsquery(["x\x00y"]) is None
+    assert search_query_tsquery(["a"]) == "'~a':*"
+    assert search_query_tsquery(["均線"]) == "'~均線':*"
+    assert search_query_tsquery(["eedle"]) == "'~eed' & '~edl' & '~dle'"
+    # Special tsquery metacharacters are safely quoted and escaped
+    q_special = search_query_tsquery(["a'b\\c", ":*&|!()"])
+    assert q_special and "''" in q_special and "\\\\" in q_special
+    # Adversarial long query is bounded
+    long_tsq = search_query_tsquery(["abcdefghijklmnop", "qrstuvwxyz123456", "0123456789abcdef", "zzzzzzzzzz999"])
+    assert long_tsq is not None and len(long_tsq.split(" & ")) <= MAX_QUERY_GRAMS_TOTAL
+
+
+def test_memory_search_partial_multilingual_revoked_grants_and_tie_cursor(env):
+    client, store, _clock, ws = env
+    # Same Clock -> identical updated_at across rows, exercising search_row_id tie-breaker cursor continuity
+    a1, e1 = create_widget(client, ws, title="Alpha Needle Momentum", tags=["quant-v2.1"])
+    r1 = publish(client, a1, e1, "shared").json()["data"]["release"]
+    e1_cur = client.get(f"{A}/assets/{a1['assetId']}", headers=h()).headers["etag"]
+    g1 = client.put(
+        f"{A}/assets/{a1['assetId']}/grants",
+        headers=h(**{**K(), "If-Match": e1_cur}),
+        json={"principalType": "user", "principalId": "u2", "permission": "view"},
+    ).json()["data"]["grant"]
+
+    a2, e2 = create_widget(client, ws, title="台積電均線策略 Panel", tags=["btc-usd_v2.1"])
+    publish(client, a2, e2, "tenant_published")
+    a3, e3 = create_widget(client, ws, title="Café Naïve Résumé 日本語テスト")
+    publish(client, a3, e3, "tenant_published")
+
+    # u2 bookmarks a1 before grant revocation
+    assert client.post(
+        f"{A}/collections",
+        headers=h("u2", **K()),
+        json={"assetId": a1["assetId"], "releaseId": r1["releaseId"]},
+    ).status_code == 201
+
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "eedle", "scope": "shared"}).json()["data"]["total"] == 1
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "均線", "scope": "tenant"}).json()["data"]["total"] == 1
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "usd_v2", "scope": "tenant"}).json()["data"]["total"] == 1
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "naïv 日本語", "scope": "tenant"}).json()["data"]["total"] == 1
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "eedle", "scope": "collection"}).json()["data"]["total"] == 1
+
+    # Walk all 3 visible rows with page_size=1 under identical timestamps
+    seen, cursor = [], None
+    while True:
+        params = {"scope": "all", "page_size": 1}
+        if cursor:
+            params["cursor"] = cursor
+        page = client.get(f"{A}/search", headers=h("u2"), params=params).json()["data"]
+        assert page["total"] == 3
+        seen.extend(i["assetId"] for i in page["items"])
+        cursor = page["nextCursor"]
+        if not cursor:
+            break
+    assert len(seen) == 3 and len(set(seen)) == 3
+
+    # Revoke u2 grant -> immediately disappears from shared and collection search
+    assert client.delete(f"{A}/assets/{a1['assetId']}/grants/{g1['grantId']}", headers=h(**K())).status_code == 200
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "eedle", "scope": "shared"}).json()["data"]["total"] == 0
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "eedle", "scope": "collection"}).json()["data"]["total"] == 0
+    assert client.get(f"{A}/search", headers=h("u2"), params={"scope": "all"}).json()["data"]["total"] == 2
+

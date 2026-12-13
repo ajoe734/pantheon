@@ -1,0 +1,202 @@
+{
+  "task_id": "AGORA-VIZ-R2-LIB-SEARCH-RESTORE-BE-20261212",
+  "delivery_state": "Local verification ready for independent Claude2 PR review. No hosted actions, deployments, or hosted scale claims.",
+  "base": {
+    "target_dev": "origin/dev aaa87b710e8364342c3db51e9df81f6b157b9959",
+    "verified_dev_baselines": {
+      "pantheon": "9d37dcf7db26d77805a6a84e4ca71864379087e8",
+      "execute_plans": "53a0df641a175eee5bae795a2d539153d8aff79a"
+    },
+    "prerequisites_merged": [
+      "AGORA-VIZ-R2-LIB-INSTALL-REPLAY-BE-20261212 (PR #8874, aaa87b710e8364342c3db51e9df81f6b157b9959)"
+    ]
+  },
+  "changes": {
+    "library_pg.py": "Added disjoint '^ng1' sentinel + '~' 3-char tail-gram helpers (search_vector_grams, _escape_tsquery_lexeme, search_query_tsquery capped at 8 grams/token and 32 total), idempotent backfill_search_vector_ngrams (called at end of run_migrations), and updated upsert_row('library_search_index') to preserve to_tsvector('simple', search_text) lexemes alongside n-gram lexemes.",
+    "library_repository.py": "Updated PostgresLibraryRepository._where() to prefilter with s.search_vector @@ (%(tsq)s)::tsquery via existing GIN idx_lib_search_tsv while keeping exact strpos(coalesce(s.extra->>'search_text', ''), ...) post-filters, and simplified scope-specific ACL clauses (all/shared/tenant/collection/mine) to eliminate dead _asset_readable nested subplans.",
+    "test_library_normalized_pg.py": "Added PG16 260,000-row/52-match EXPLAIN + cursor walk test, PG-vs-Memory ACL/revoked-grant/multilingual/punctuation/tie-cursor parity test, upgrade backfill test without modifying 001_agora_library_and_idempotency.sql, and isolated pg_dump -Fc -> CREATE DATABASE -> pg_restore verification.",
+    "test_library_persistence.py": "Added unit tests for search_vector_grams / search_query_tsquery escaping/bounds and memory-mode search parity for partial/multilingual/revoked-grant/tie-cursor queries."
+  },
+  "search_plan_before_after": {
+    "dataset": "260,000 thin rows in library_search_index (250,000 in t1 with 52 selective matches: 40 ASCII 'rareneedle momentum alpha widget <g>' + 12 multilingual/punctuation 'rareneedle 台積電均線策略 btc-usd_v2.1 widget <g>'; 10,000 in t2 including 20 decoy 'rareneedle' rows) + ANALYZE, normal planner settings (enable_seqscan=on, enable_bitmapscan=on, enable_indexscan=on).",
+    "relation_bytes_before": {
+      "heap_bytes": 177496064,
+      "indexes_bytes": 65429504,
+      "total_relation_bytes": 242999296,
+      "idx_lib_search_tsv_bytes": 18726912
+    },
+    "relation_bytes_after": {
+      "heap_bytes": 236666880,
+      "indexes_bytes": 81281024,
+      "total_relation_bytes": 318038016,
+      "idx_lib_search_tsv_bytes": 34578432,
+      "delta_total_bytes_for_260k_rows": 75038720
+    },
+    "before_rareneedle_q": {
+      "count": {
+        "plan": "Aggregate -> Index Scan using idx_lib_search_scope on library_search_index s",
+        "cost": "8243755.82..8243755.83",
+        "rows_returned": 52,
+        "rows_removed_by_filter": 249948,
+        "buffers": "shared hit=5258 read=19744 (25002 total)",
+        "jit_total_ms": 970.123,
+        "execution_time_ms": 1154.411
+      },
+      "page_limit_20": {
+        "plan": "Limit -> Sort (top-N heapsort) -> Index Scan using idx_lib_search_scope on library_search_index s",
+        "cost": "8246212.47..8246212.53",
+        "rows_returned": 21,
+        "rows_removed_by_filter": 249948,
+        "buffers": "shared hit=5 read=25003 (25002 in Index Scan)",
+        "jit_total_ms": 1040.241,
+        "execution_time_ms": 1217.528
+      }
+    },
+    "after_rareneedle_q": {
+      "count": {
+        "plan": "Aggregate -> Bitmap Heap Scan -> Bitmap Index Scan on idx_lib_search_tsv",
+        "cost": "1339.85..1339.86",
+        "rows_returned": 52,
+        "rows_removed_by_filter": 20,
+        "heap_blocks_exact": 9,
+        "buffers": "shared hit=321",
+        "jit": "not triggered (below jit_above_cost)",
+        "execution_time_ms": 4.246
+      },
+      "page_limit_20": {
+        "plan": "Limit -> Sort (top-N heapsort) -> Bitmap Heap Scan -> Bitmap Index Scan on idx_lib_search_tsv",
+        "cost": "1339.86..1339.86",
+        "rows_returned": 21,
+        "rows_removed_by_filter": 20,
+        "heap_blocks_exact": 9,
+        "buffers": "shared hit=327",
+        "jit": "not triggered (below jit_above_cost)",
+        "execution_time_ms": 4.502
+      }
+    },
+    "after_additional_queries_260k": [
+      {
+        "q": "eedle",
+        "matches": 52,
+        "index_used": "idx_lib_search_tsv",
+        "count_buffers_hit": 306,
+        "count_ms": 2.413,
+        "page_buffers_hit": 306,
+        "page_ms": 3.249
+      },
+      {
+        "q": "均線",
+        "matches": 12,
+        "index_used": "idx_lib_search_tsv",
+        "count_buffers_hit": 293,
+        "count_ms": 1.714,
+        "page_buffers_hit": 293,
+        "page_ms": 1.811
+      },
+      {
+        "q": "usd_v2",
+        "matches": 12,
+        "index_used": "idx_lib_search_tsv",
+        "count_buffers_hit": 302,
+        "count_ms": 2.703,
+        "page_buffers_hit": 302,
+        "page_ms": 2.693
+      },
+      {
+        "q": "eedle momen",
+        "matches": 40,
+        "index_used": "idx_lib_search_tsv",
+        "count_buffers_hit": 311,
+        "count_ms": 3.415,
+        "page_buffers_hit": 311,
+        "page_ms": 4.405
+      }
+    ]
+  },
+  "acl_cursor_and_multilingual_parity": {
+    "verified_dimensions": [
+      "Multiple tenants (t1, t2) with decoy matching rows excluded at SQL level.",
+      "User, role, and group grants plus immediate revocation removal across both shared and collection scopes.",
+      "Partial/infix tokens ('eedle', 'usd_v2'), multi-token ('eedle momen'), CJK ('均線'), Japanese ('日本語'), accented ('café', 'naïv'), and tsquery metacharacters (\"a'b\\c:*&\").",
+      "Identical-timestamp (Clock frozen) keyset cursor continuity (search_row_id tie-breaker) across 52-row 3-page walks (20+20+12) and limit=2 full MemoryLibraryRepository parity across all 5 scopes (all/mine/collection/shared/tenant)."
+    ]
+  },
+  "upgrade_compatibility": {
+    "applied_migration_001_sha256": "249ba6eeb39fc3d122ff505f6ac3e61a403ee96d82041bdc2416cd64d052e9f2",
+    "applied_migration_001_modified": false,
+    "mechanism": "run_migrations() runs idempotent backfill_search_vector_ngrams(conn, schema) for rows missing '^ng1' using pure SQL matching Python search_vector_grams(). Existing to_tsvector('simple', search_text) lexemes and extra->>'search_text' remain preserved for compatibility.",
+    "recheck_idempotency": "Second backfill_search_vector_ngrams() call updated 0 rows; plainto_tsquery('simple', 'widget') continues matching; trading_room_schema_migrations ledger remains exact match with migration_files()."
+  },
+  "backup_restore_verification": {
+    "method": "Isolated local PostgreSQL 16 (postgres:16-alpine via scripts/disposable_container.py) pg_dump -n <schema> -Fc -> CREATE DATABASE <empty_restore_db> -> pg_restore --clean --if-exists --no-owner.",
+    "measured_archive": {
+      "dump_bytes": 121589,
+      "dump_sha256": "4e0a683daacacd5abeb32314b102cb139f5b229fb6f25144de2a4abf03e129c1",
+      "restored_total_relation_bytes": 1105920
+    },
+    "verified_after_restore": [
+      "All 12 schema tables (9 library_*, trading_room_idempotency, trading_room_idempotency_payloads, trading_room_store_state) plus trading_room_schema_migrations matched pre-backup row counts exactly; run_migrations() returned [] with exact ledger digests.",
+      "Workspace layout/versions, active & upgraded Library installation pins (dependencyLock, pinnedReleaseVersion=1.0.1), and read-time revoked_blocked status on revoked release tombstone preserved.",
+      "Active/revoked grants and authorized CJK search verified after restore (u2=2, revoked u3=0, cross-tenant t2=0).",
+      "Clock-advanced (+3h15m) replay of inline POST /assets, >4 KiB export, >4 KiB install-apply, and >4 KiB Workspace PATCH /layout receipts returned Idempotency-Replayed: true with exact original ETag, body, and meta.snapshot_at.",
+      "Retention/cleanup (repo.prune('2026-08-01T00:00:00Z')) purged expired superseded revision, expired revoked grant, expired uninstalled installation, expired audit rows, and all expired receipts + unreferenced trading_room_idempotency_payloads while preserving rollback-target ins1, active ins2, active grants, and revoked tombstone.",
+      "Fixture cleanup: temporary dump deleted, restore DB dropped with DROP DATABASE ... WITH (FORCE), source schema dropped, and all task disposable containers removed."
+    ]
+  },
+  "untested_hosted_scale": "Hosted/production-scale Library readback, live pg_total_relation_size calibration, and same-pair FE/BFF acceptance remain untested locally and stay with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208.",
+  "runtime_budget": {
+    "new_writers_tables_indexes_extensions": "None. Reuses existing library_search_index.search_vector and existing GIN index idx_lib_search_tsv; no new extension, table, job, queue, or dependency.",
+    "measured_bound_and_growth": "At 260,000 thin rows, adding '^ng1' + '~' 3-char grams added 75,038,720 bytes (~288.6 B/row average; idx_lib_search_tsv grew 18,726,912 -> 34,578,432 B). Worst-case bounded 3,729-char search_text produces 1,051 unique grams (~4,082 B, <0.4% of PG's 1 MiB tsvector limit). Query tsquery is capped at 8 grams/token and 32 grams total.",
+    "cadence_and_cleanup": "Unchanged existing synchronous write cadence and Library retention/pruning limits (<=200 mutations/day, <=20 payload writes/day, 7-day receipts, 30-day superseded/retired/audit/revoked-grant/uninstalled-row prune)."
+  },
+  "legacy_cleanup": {
+    "removed": [
+      "Unindexed strpos-only search filter without GIN prefilter in PostgresLibraryRepository._where().",
+      "Monolithic _where() ACL expression that emitted 3-level nested _asset_readable subplans on scopes (all/shared/tenant) where collection entries cannot match."
+    ],
+    "retained_and_justified": [
+      "extra.search_text exact strpos post-filter retained after GIN Bitmap Heap Scan to preserve 100% exact case-normalized substring semantics (0 false positives).",
+      "to_tsvector('simple', search_text) lexemes retained in search_vector so existing plainto_tsquery('simple', ...) readers remain backward-compatible."
+    ]
+  },
+  "negative_controls": [
+    "Invalid search cursor returns HTTP 422 library_cursor_invalid.",
+    "Cross-tenant and post-grant-revocation search return 0 results and 0 leaks across shared and collection scopes.",
+    "Reused Idempotency-Key with altered payload on restored DB returns HTTP 409 idempotency_payload_mismatch.",
+    "Tampering trading_room_schema_migrations.sha256 on restored DB fails closed with MigrationDigestMismatch.",
+    "check_storage_manifest.py passed=true, entries=394, failures=[]."
+  ],
+  "tests_and_verification": [
+    {
+      "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-search-restore-pg16\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/trading_room/\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
+      "result": "308 passed, 0 failed, 0 skipped, 5 warnings in 463.18s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_library_persistence.py services/control-plane/bff/agora/trading_room/test_postgres_store.py",
+      "result": "49 passed, 0 failed, 8 skipped (PG-only tests without TEST_DATABASE_URL), 3 warnings in 54.90s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_bff_test_architecture.py tests/agora_write_owner/",
+      "result": "101 passed, 0 failed, 0 skipped, 3 warnings in 156.83s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py",
+      "result": "58 passed, 0 failed, 0 skipped, 2 warnings in 5.12s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "result": "140 passed, 0 failed, 1 skipped, 3 warnings in 66.49s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_shadow_mode.py",
+      "result": "16 passed, 0 failed, 0 skipped, 3 warnings in 9.81s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "result": "passed=true, entries=394, failures=[] (exit 0)"
+    }
+  ],
+  "residual_findings": [
+    "Same-pair hosted Library search, scale, and backup/restore operator evidence stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208."
+  ]
+}
