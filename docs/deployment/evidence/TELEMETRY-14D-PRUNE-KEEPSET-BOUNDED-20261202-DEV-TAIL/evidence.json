@@ -1,0 +1,61 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202-DEV-TAIL",
+  "development_for": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202",
+  "register_class": "RC3",
+  "work_package": "WP3.2",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "independent_review": {
+    "status": "pending"
+  },
+  "base_commit": "020fa3c94fb6322376a6d24e8aea44ff535bf44e",
+  "scope": [
+    "scripts/verify_telemetry_14d_keep_set.py",
+    "scripts/test_verify_telemetry_14d_keep_set.py"
+  ],
+  "offline": {
+    "environment": "Isolated PostgreSQL 16 via scripts.disposable_container and pg_cluster with repository migrations. Production sync seeds stored anchors. The original five tests are unchanged.",
+    "setup": "python3 scripts/dev/provision_python_distribution.py",
+    "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q -rs --tb=short scripts/test_verify_telemetry_14d_keep_set.py services/telemetry/test_heartbeat_retention.py::test_14d_keep_set_matches_reference_query_on_hosted_row_shapes_and_rebuilds_safely",
+    "exit_code": 0,
+    "passed": 12,
+    "skipped": 0,
+    "positive_case": {
+      "batch_size": 3,
+      "checkpoint_seq": 81,
+      "anchor_min_source_seq": 3,
+      "snapshot_min_seq": 3,
+      "snapshot_max_seq": 102,
+      "tail_rows": 7,
+      "source_rows": 34,
+      "legacy_ids": 16,
+      "stored_ids": 16,
+      "missing": 0,
+      "extra": 0,
+      "sync_errors": 0,
+      "anchor_range_errors": 0,
+      "coverage_errors": 1,
+      "strict_exit_code": 2,
+      "tail_exit_code": 0,
+      "exit_code": 0
+    },
+    "checks": [
+      "Strict mode alone returned coverage_errors=1 and exit 2 on the same fixture. With a synchronized checkpoint the opt-in invocation still returned strict_exit_code=0.",
+      "Bounded index pages over (checkpoint, snapshot_max] inspect every event type without filtering. Only heartbeat, infrastructure_health and runtime_state_snapshot qualify. Sparse sequences were matched again from the checkpoint through snapshot_max during the full legacy walk. EXPLAIN ANALYZE used idx_telemetry_events_ingested_seq and read seven rows for a seven-row page.",
+      "5000 retained tail rows passed at batch size 5000. 5001 failed at batch size 4999. Sizes 0 and 5001 failed. A missing final page or an omitted intermediate row in either walk prevented proof.",
+      "Relevant, unknown and NULL event types failed. Missing state, unready anchors, checkpoint gaps, invalid bounds, NULL count or digest, altered digest and anchors past the checkpoint failed. An equal-size ID substitution with valid state returned missing=1 and extra=1, exit 1. CLI results contain integer aggregates only.",
+      "A separate writer changed a legacy winner, changed a later tail event and appended sequence 1000 after the first tail page. The read-only repeatable-read transaction saw the original maximum of 96 and all 32 original rows. A fresh snapshot saw 1000 and rejected the tail."
+    ]
+  },
+  "original_task_handoff": {
+    "location": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC10",
+    "hosted_evidence_collected": false,
+    "command": "python3 -B scripts/verify_telemetry_14d_keep_set.py --batch-size 5000 --prove-excluded-tail",
+    "instructions": "After independent review and merge, the authorized parent collector supplies TELEMETRY_VERIFY_PG_DSN via the environment with asyncpg installed. Record one invocation's aggregate JSON, exit code and release identity without pausing ingestion or retrying for a pass.",
+    "interpretation": "strict_exit_code preserves the original decision. On lag the strict result remains 2. Only a fully validated excluded tail and a full legacy comparison can yield a separate tail_exit_code. Exit 0 requires zero missing and extra IDs. Exit 1 means different sets. Exit 2 means incomplete or invalid proof. Preserve any failure.",
+    "remaining": "The original task retains hosted AC10 verification, zero prunable backlog outside the keep set and 24 hours without a 14-day statement timeout. This local evidence makes no hosted acceptance claim."
+  },
+  "runtime_budget": "One read-only invocation on demand. At the provided scale of 418030 source rows and 54123 distinct IDs, a 5000-row batch requires 84 source pages plus anchor pages and at most one tail page. Each page is capped at 5000 rows, the extra list at 5001 sequence numbers including the checkpoint. Existing group and ID sets live in process memory. No recurring job or persistent writer, zero new stored rows or bytes per day. Transaction closes on return or error and memory is released on exit.",
+  "residual_findings": []
+}
