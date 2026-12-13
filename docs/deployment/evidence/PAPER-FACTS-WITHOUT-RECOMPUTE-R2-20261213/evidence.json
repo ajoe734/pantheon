@@ -54,13 +54,17 @@
       "stale_facts": "a state fact (book, unsaved or refusal) older than the last unsaved/refusal fact applied (switch.facts_at) is ignored entirely while the wait lasts: it does not resolve the wait, is not stored and cannot clear or replace a newer refusal. The refusal stays shown and the series stay held until a current book (not older) resolves the wait."
     },
     "AC4": {
-      "what": "_currency_by_symbol, _broker_by_symbol, _decision_by_key (decision_id, reason_code) and _instrument_by_key are carried with the proof and held with the switch; bounded at 200 rows per map. Eviction protects the rows that are open in the recompute map and in the published book; the merge after a wait protects the resolving book's open rows. A chained replacement protects the open rows of the previous held book and of the replaced binding's own recompute/book (not only the newest binding's keys), so an open row keeps currency, broker_id, decision_id and reason_code through rb -> rb2 -> rb3 -> rb4.",
+      "what": "_currency_by_symbol, _broker_by_symbol, _decision_by_key (decision_id, reason_code) and _instrument_by_key are carried with the proof and held with the switch; bounded at 200 rows per map. Eviction protects the rows that are open in the recompute map and in the published book; the merge after a wait protects the resolving book's open rows. A chained replacement protects the open rows of the previous held book and of the replaced binding's own recompute/book (not only the newest binding's keys), so an open row keeps currency, broker_id, decision_id and reason_code through rb -> rb2 -> rb3 -> rb4. A state snapshot can coalesce several fills, so openness is the published book's quantities moved by the counted fills newer than its fill_count (_fills_since_book): a row sold since the book is evictable, a row bought since is protected, without the recompute or an intermediate snapshot (same rule while a replacement waits and across chained replacements).",
       "tests": [
         "ForwardReplacement.test_lineage_containing_the_previous_binding_keeps_series_book_labels_and_counters (row currency, broker_id, decision_id, reason_code)",
         "Labels.test_label_maps_are_bounded_at_200_rows_and_keep_open_positions",
         "OpenRowLabelsSurviveEviction.* (200 labels, 2330.TW open, 199 round trips, proven rb -> rb2, new symbol; merge after a wait)",
-        "OpenRowLabelsSurviveEviction.test_chained_replacements_while_waiting_keep_the_labels_of_the_held_books_open_rows (2330.TW open, 199 round trips, chained switches, new symbols while waiting)"
-      ]
+        "OpenRowLabelsSurviveEviction.test_chained_replacements_while_waiting_keep_the_labels_of_the_held_books_open_rows (2330.TW open, 199 round trips, chained switches, new symbols while waiting)",
+        "OpenRowLabelsSurviveEviction.test_a_row_sold_between_snapshots_is_evicted_before_a_still_open_one (200 open rows, proven rb -> rb2 by rollback_parent and by runtime_binding_effective_at, sell 2199.TW and buy 2200.TW with no snapshot in between)",
+        "OpenRowLabelsSurviveEviction.test_fills_newer_than_the_held_book_count_while_a_replacement_waits (single and chained; coverage only, also passes without the fix)",
+        "OpenRowLabelsSurviveEviction.test_the_fill_record_holds_only_fills_newer_than_the_book_and_no_book_keeps_none"
+      ],
+      "known_limit": "With 200 open rows, if the fill that opens a new row arrives BEFORE the fill that closes another and no snapshot lies between, 201 rows are open at that moment and the 200-row bound of AC10 drops the oldest one (reproduced: 2000.TW loses its labels). The ledger itself refuses a book above 200 rows. Keeping it would need a map above 200 between snapshots, which AC10 does not allow; this is left for the reviewer and coordinator to decide."
     },
     "AC5": {
       "what": "row margin_reserved of a stock future is the latest valuation position_facts initial_margin_reserved (_valuation_margins, per binding, ordered by valuation_as_of, replaced by each valuation); a row without it falls back to the fill metadata margin.",
@@ -332,7 +336,8 @@
         "label_maps": "at most 200 rows each (4 maps) per summary",
         "counted_fill_ids": "at most 1000 short strings per summary plus a sequence bitmap of at most 8 KiB (16384 hex chars), zero in the normal contiguous case",
         "binding_switch": "present only while a replacement waits for its book; holds the previous series, book and maps once, plus at most 4 heartbeat ids",
-        "valuation_margins": "one row per open future per summary"
+        "valuation_margins": "one row per open future per summary",
+        "fills_since_book": "_fills_since_book: [ledger_fill_count, row key, quantity] of counted fills newer than the stored book, only for summaries with a book or a pending switch; pruned at the next fill after a newer book, at most 1000 entries. Not a label map; no new writes."
       }
     },
     "AC11": {
@@ -392,5 +397,17 @@
     "verification": [
       "pytest the four telemetry runtime_summary test files -> 238 passed (exit 0)"
     ]
+  },
+  "review_round_6": {
+    "addresses": "Codex review of PR #8876 head 5176dd37a (AC4/AC9: a still-open row lost its labels when several fills fell between state snapshots)",
+    "fix": "_open_label_keys moves the published book's quantities by the fills newer than the book before ranking; a row closed by those fills is evicted first",
+    "verification": [
+      "the sold_between_snapshots (both binding proofs) and fill_record tests fail on 5176dd37a and pass now",
+      "pytest services/telemetry -> 835 passed, 3 skipped (exit 0)",
+      "pytest bff performance/holdings/portfolio book/trade_journey/expression_inputs/trading_performance/quarterly rank + acceptance probe test -> 214 passed, 6 skipped (exit 0)",
+      "pytest test_paper_runtime.py -k 'heartbeat or PaperAccountCarry' -> 28 passed (exit 0)"
+    ],
+    "AC7": "unaffected: every fill of the HostedShapedReplay stream precedes the first book, so _fills_since_book is never written there",
+    "hosted_access": "none"
   }
 }

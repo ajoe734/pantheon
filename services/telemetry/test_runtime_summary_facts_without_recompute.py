@@ -909,6 +909,67 @@ class OpenRowLabelsSurviveEviction(unittest.TestCase):
         self.assertEqual((first["currency"], first["broker_id"], first["decision_id"], first["reason_code"]),
                          ("TWD", "paper-broker", "dec-1", "alpha_entry"))
 
+    def assert_first_row_keeps_its_labels(self, out):
+        self.assertEqual(len(out["positions"]), 200)
+        for key in ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key"):
+            self.assertLessEqual(len(out[key]), 200)
+            self.assertIn("2000.TW", out[key])
+        first = next(r for r in out["positions"] if r["symbol"] == "2000.TW")
+        self.assertEqual((first["currency"], first["broker_id"], first["decision_id"], first["reason_code"]),
+                         ("TWD", "paper-broker", "dec-1", "alpha_entry"))
+
+    def full_book_after_replacement(self, effective_at=False):
+        def row(sym):
+            return {**ROW_2330, "instrument_id": f"eq:{sym[:4]}", "symbol": sym, "quantity": 10.0}
+        syms = [f"{2000 + i}.TW" for i in range(200)]
+        rows = [row(s) for s in syms]
+        after = [*rows[:199], row("2200.TW")]
+        feed = Feed()
+        for i, sym in enumerate(syms):
+            feed.fill(i + 1, 10.0, 100.0, symbol=sym)
+        feed.snapshot(facts(5, fill_count=200, lineage=("rb",), rows=rows))
+        if effective_at:
+            meta = {"runtime_binding_effective_at": "2026-12-04T01:04:00Z"}
+            feed.send(feed.event("heartbeat", binding="rb2", metadata=meta, at="2026-12-04T01:04:00Z"))
+        else:
+            feed.heartbeat("rb2", parent="rb")
+        feed.snapshot(facts(6, fill_count=200, lineage=("rb", "rb2"), rows=rows), binding="rb2")
+        return feed, rows, after
+
+    def test_a_row_sold_between_snapshots_is_evicted_before_a_still_open_one(self):
+        for effective_at in (False, True):
+            with self.subTest(effective_at=effective_at):
+                feed, _, after = self.full_book_after_replacement(effective_at)
+                feed.fill(201, -10.0, 100.0, binding="rb2", symbol="2199.TW")
+                feed.fill(202, 10.0, 100.0, binding="rb2", symbol="2200.TW")  # no snapshot in between
+                feed.heartbeat("rb2")
+                out = feed.snapshot(facts(8, fill_count=202, lineage=("rb", "rb2"), rows=after), binding="rb2")
+                self.assertEqual(out["binding_id"], "rb2")
+                self.assertNotIn("2199.TW", out["_currency_by_symbol"])
+                self.assert_first_row_keeps_its_labels(out)
+
+    def test_fills_newer_than_the_held_book_count_while_a_replacement_waits(self):
+        for chained in (False, True):
+            with self.subTest(chained=chained):
+                feed, _, after = self.full_book_after_replacement()
+                feed.fill(201, -10.0, 100.0, binding="rb2", symbol="2199.TW")  # no snapshot of this sale
+                feed.heartbeat("rb3", parent="rb2")
+                binding, lineage = "rb3", ("rb", "rb2", "rb3")
+                feed.fill(202, 10.0, 100.0, binding="rb3", symbol="2200.TW")
+                if chained:
+                    feed.heartbeat("rb4", parent="rb3")
+                    binding, lineage = "rb4", (*lineage, "rb4")
+                out = feed.snapshot(facts(8, fill_count=202, lineage=lineage, rows=after), binding=binding)
+                self.assert_first_row_keeps_its_labels(out)
+
+    def test_the_fill_record_holds_only_fills_newer_than_the_book_and_no_book_keeps_none(self):
+        feed = Feed()
+        self.assertNotIn("_fills_since_book", feed.fill(1, 10.0, 2140.0))
+        feed.snapshot(facts(5))
+        self.assertEqual(feed.fill(2, 1.0, 2140.0)["_fills_since_book"], [[2, "2330.TW", 1.0]])
+        feed.snapshot(facts(6, fill_count=2))
+        self.assertEqual(feed.fill(3, 1.0, 2140.0)["_fills_since_book"], [[3, "2330.TW", 1.0]])
+
 
 class RecoveredLabels(unittest.TestCase):
     def test_only_the_same_decision_keeps_the_reason_code(self):

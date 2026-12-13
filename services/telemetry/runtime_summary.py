@@ -107,7 +107,7 @@ _LABEL_MAP_KEYS = ("_currency_by_symbol", "_broker_by_symbol", "_decision_by_key
 _ACCOUNT_CARRY_KEYS = (
     *_PAPER_ACCOUNT_SERIES_KEYS, "ledger_book", *_LABEL_MAP_KEYS,
     "executed_trade_count", "total_trades", "ledger_fill_count", "last_fill", "initial_cash",
-    "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead",
+    "_counted_fill_ids", "_counted_fill_through", "_counted_fill_ahead", "_fills_since_book",
 )
 
 
@@ -137,11 +137,26 @@ def _trim_label_map(mapping: dict[str, Any], keep: Any, newest: Any = None) -> d
 
 
 def _open_label_keys(current: dict[str, Any]) -> dict[str, int]:
-    """Keys of the rows that are open now, ranked: 2 the published book's rows, 1 only the recompute's."""
+    """Keys of the rows that are open now, ranked: 2 open on the published book, 1 only on the recompute.
+
+    A snapshot can coalesce several fills, so the book's quantities are first moved by the fills newer
+    than it (``_fills_since_book``): a row sold since is closed, a row bought since is open.
+    """
     keys = {k: 1 for k, qty in (current.get("_positions_by_symbol") or {}).items() if qty}
     stored = current.get("ledger_book")
-    rows = ((stored or {}).get("account_facts") or {}).get("positions") if isinstance(stored, dict) else None
-    keys.update({k: 2 for k in _book_row_keys(rows)})
+    facts = (stored or {}).get("account_facts") or {} if isinstance(stored, dict) else {}
+    rows = facts.get("positions")
+    if not isinstance(rows, list):
+        return keys
+    open_qty = _book_row_quantities(rows)
+    for count, key, quantity in current.get("_fills_since_book") or []:
+        if count > int(facts.get("fill_count") or 0):
+            open_qty[key] = open_qty.get(key, 0.0) + quantity
+    for key, quantity in open_qty.items():
+        if abs(quantity) > 1e-9:
+            keys[key] = 2
+        else:
+            keys.pop(key, None)
     return keys
 
 
@@ -153,15 +168,15 @@ def _union_label_keys(*sets: dict[str, int]) -> dict[str, int]:
     return out
 
 
-def _book_row_keys(rows: Any) -> set[str]:
-    keys: set[str] = set()
+def _book_row_quantities(rows: Any) -> dict[str, float]:
+    out: dict[str, float] = {}
     for row in rows if isinstance(rows, list) else ():
         if isinstance(row, dict) and row.get("quantity"):
             key = row.get("instrument_id") if row.get("kind") == "stock_future" and row.get("instrument_id") \
                 else row.get("symbol")
             if key:
-                keys.add(key)
-    return keys
+                out[key] = out.get(key, 0.0) + float(row["quantity"])
+    return out
 
 
 def _bounded_put(mapping: Any, key: Any, value: Any, keep: Any = ()) -> dict[str, Any]:
@@ -183,6 +198,10 @@ def _merge_account_facts(older: dict[str, Any], newer: dict[str, Any], keep: Any
     for key in _LABEL_MAP_KEYS:
         if isinstance(older.get(key), dict) or isinstance(newer.get(key), dict):
             merged[key] = _trim_label_map({**(older.get(key) or {}), **(newer.get(key) or {})}, keep)
+    since = [*(older.get("_fills_since_book") or [])]
+    since.extend(row for row in (newer.get("_fills_since_book") or []) if row not in since)
+    if since:
+        merged["_fills_since_book"] = since[-_COUNTED_FILL_IDS_LIMIT:]
     old_ids, new_ids = list(older.get("_counted_fill_ids") or []), list(newer.get("_counted_fill_ids") or [])
     overlap = len(set(old_ids) & set(new_ids))
     through = max(int(older.get("_counted_fill_through") or 0), int(newer.get("_counted_fill_through") or 0))
@@ -2284,7 +2303,9 @@ class RuntimeSummaryProjectionStore:
                 held = {key: current.pop(key) for key in _ACCOUNT_CARRY_KEYS if key in current}
                 if prior_switch is not None:
                     prior_held = prior_switch.get("held") or {}
-                    held = _merge_account_facts(prior_held, held, _union_label_keys(open_now, _open_label_keys(prior_held)))
+                    since = [*(prior_held.get("_fills_since_book") or []), *(held.get("_fills_since_book") or [])]
+                    open_held = _open_label_keys({**prior_held, "_fills_since_book": since})
+                    held = _merge_account_facts(prior_held, held, _union_label_keys(open_now, open_held))
                 chain = list(prior_switch.get("chain") or []) if prior_switch else []
                 chain.append(existing_binding)
                 current.pop(_BINDING_SWITCH_KEY, None)
@@ -2881,6 +2902,16 @@ class RuntimeSummaryProjectionStore:
                                 "at": event_time,
                             }
                         if usable_symbol:
+                            book = current.get("ledger_book")
+                            if usable_lfc and usable_qty and (
+                                isinstance(book, dict) or isinstance(current.get(_BINDING_SWITCH_KEY), dict)
+                            ):
+                                # Recorded before the label puts below, so eviction sees this fill.
+                                seen = int(((book or {}).get("account_facts") or {}).get("fill_count") or 0)
+                                since = [f for f in current.get("_fills_since_book") or [] if f[0] > seen]
+                                if raw_lfc > seen:
+                                    since.append([raw_lfc, pos_key, float(fill_qty)])
+                                current["_fills_since_book"] = since[-_COUNTED_FILL_IDS_LIMIT:]
                             raw_currency = metadata.get("currency")
                             if isinstance(raw_currency, str) and raw_currency.strip():
                                 current["_currency_by_symbol"] = _bounded_put(
@@ -3173,8 +3204,11 @@ class RuntimeSummaryProjectionStore:
                     current.pop(_BINDING_SWITCH_KEY, None)
                     if proven:
                         own = {key: current.pop(key) for key in _ACCOUNT_CARRY_KEYS if key in current}
-                        current.update(_merge_account_facts(
-                            switch.get("held") or {}, own, _book_row_keys(carried.get("positions"))))
+                        held_facts = switch.get("held") or {}
+                        since = [*(held_facts.get("_fills_since_book") or []), *(own.get("_fills_since_book") or [])]
+                        open_rows = _open_label_keys(
+                            {"ledger_book": {"account_facts": carried}, "_fills_since_book": since})
+                        current.update(_merge_account_facts(held_facts, own, open_rows))
                     else:
                         current["_series_floor_binding"] = binding_id
                 else:
