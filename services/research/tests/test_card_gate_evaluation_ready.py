@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -1470,3 +1471,186 @@ def test_entry_specific_data_refusal_does_not_starve_valid_card_queued_behind_it
     for p in (s1_p, s2_p):
         row = queue2.get_entry("tenant-a", p["strategy_spec_id"])
         assert row["status"] == "pending" and row["attempt_count"] == 0
+
+
+def test_failed_tick_after_terminal_card_keeps_market_work_done_and_recovers_small_card(tmp_path, monkeypatch):
+    """A tick that finishes one card evaluation and then fails before returning (e.g. ``os.replace`` on
+    ``alpha_revalidation_metrics.json``) must keep ``MARKET_WORK_DONE`` so the next memory-deferred card triggers
+    image replacement and both cards evaluate exactly once without triggering refusal throttling."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "controller_state.json"
+    store = ControllerStateStore(state_path)
+    state = ControllerState(
+        controller_id="c", controller_name="alpha-replication-controller",
+        tenant_id="tenant-a", environment="dev", deployment={"git_sha": "test"},
+    )
+    store.save(state)
+    queue = AlphaReplicationQueue(data_dir)
+    large_p, large_e = _card(tmp_path, "large")
+    small_p, small_e = _card(tmp_path, "small")
+    for payload in (large_p, small_p):
+        queue.enqueue(payload)
+    entries = {large_p["strategy_spec_id"]: large_e, small_p["strategy_spec_id"]: small_e}
+
+    sim = {"rss": 100 * MIB, "replaced": 0, "replace_fail_armed": True, "clock": 0.0}
+    protocol_calls: list[str] = []
+    gate_calls: list[str] = []
+    marker = replication_controller._REPLACED_FOR_REFUSED_READ_ENV
+    monkeypatch.setenv(marker, "")
+    monkeypatch.delenv(marker)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: sim["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        sim.update(rss=100 * MIB, replaced=sim["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", sim["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        revalidation_worker.MARKET_READ_REFUSED.clear()
+        revalidation_worker.CARD_MARKET_READ.clear()
+
+    real_replace = os.replace
+
+    def flaky_metrics_replace(src: Any, dst: Any) -> None:
+        if sim["replace_fail_armed"] and str(dst).endswith("alpha_revalidation_metrics.json"):
+            sim["replace_fail_armed"] = False
+            raise OSError("simulated metrics replace failure")
+        real_replace(src, dst)
+
+    def protocol(**kw: Any) -> dict[str, Any]:
+        protocol_calls.append(kw["strategy_artifact"]["strategy_id"])
+        sim["rss"] = 700 * MIB
+        return {"backtest_run_id": kw["run_id"], "status": "completed", "in_sample": {}, "out_of_sample": {}}
+
+    def evaluate(gate: Any, request: Any) -> FakeGateResponse:
+        gate_calls.append(request.metadata["strategy_spec_id"])
+        gate._trial_counter_store.increment("card-family")
+        return FakeGateResponse(passed=False, summary="rejected: oos sharpe")
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+    monkeypatch.setattr(os, "replace", flaky_metrics_replace)
+    monkeypatch.setattr(AlphaRevalidationWorker, "_fetch_strategy_spec_entry",
+                        lambda _self, spec_id: entries[spec_id])
+    monkeypatch.setattr("services.research.vectorbt.adapter.vectorbt_adapter.run_replication_backtest_protocol",
+                        protocol)
+    monkeypatch.setattr("services.research.replication.gate.ReplicationGate.evaluate_candidate", evaluate)
+
+    config = ReplicationControllerConfig(
+        database_url="", registry_url="http://registry.test", interval_seconds=0, max_ticks=0,
+        data_dir=data_dir, state_path=state_path, seed_store_path=tmp_path / "seeds.jsonl",
+        authority=FakeAuthority(), admission_store=ReplicationAdmissionStore(data_dir),
+        dataset_resolver=_current_dataset,
+    )
+    config.memory_probe = lambda: (sim["rss"], 768 * MIB)
+
+    # Tick 1: large card reaches terminal rejected, then os.replace on metrics fails before run_once returns.
+    with pytest.raises(OSError, match="simulated metrics replace failure"):
+        run_controller_tick(config=config, state=state, store=store, writer=None)
+    assert queue.get_entry("tenant-a", large_p["strategy_spec_id"])["status"] == "rejected"
+    assert queue.get_entry("tenant-a", large_p["strategy_spec_id"])["attempt_count"] == 1
+    assert queue.get_entry("tenant-a", small_p["strategy_spec_id"])["status"] == "pending"
+    assert queue.get_entry("tenant-a", small_p["strategy_spec_id"])["attempt_count"] == 0
+    assert revalidation_worker.CARD_MARKET_READ.is_set()
+    assert replication_controller.MARKET_WORK_DONE.is_set()
+    assert not revalidation_worker.MARKET_READ_REFUSED.is_set()
+    replication_controller.replace_process_image_for_card({})
+    assert sim["replaced"] == 0
+
+    # Tick 2: small card is deferred at 734003200+469762048:805306368, attempt 0; exec replaces the image.
+    tick2 = run_controller_tick(config=config, state=state, store=store, writer=None)
+    assert tick2["reconcile"]["deferred"] == [{
+        "tenant_id": "tenant-a",
+        "strategy_spec_id": small_p["strategy_spec_id"],
+        "reason": f"market_evaluation_over_memory:{700 * MIB}+{448 * MIB}:{768 * MIB}",
+    }]
+    assert queue.get_entry("tenant-a", small_p["strategy_spec_id"])["attempt_count"] == 0
+    replication_controller.replace_process_image_for_card(tick2)
+    assert sim["replaced"] == 1
+    assert marker not in os.environ
+
+    # Tick 3: fresh image evaluates the small card cleanly.
+    tick3 = run_controller_tick(config=config, state=state, store=store, writer=None)
+    assert tick3["reconcile"]["card_evaluations"] == 1
+    assert queue.get_entry("tenant-a", small_p["strategy_spec_id"])["status"] == "rejected"
+    assert queue.get_entry("tenant-a", small_p["strategy_spec_id"])["attempt_count"] == 1
+    assert protocol_calls == [large_p["strategy_id"], small_p["strategy_id"]]
+    assert gate_calls == [large_p["strategy_spec_id"], small_p["strategy_spec_id"]]
+    assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
+    assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+
+
+def test_failed_tick_after_late_refusal_preserves_refusal_throttling(tmp_path, monkeypatch):
+    """A late dataset refusal followed by a metrics persistence failure marks ``MARKET_READ_REFUSED`` (not
+    ``MARKET_WORK_DONE``), so replacement stays bounded by the 900 s refused-read spacing."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "controller_state.json"
+    store = ControllerStateStore(state_path)
+    state = ControllerState(
+        controller_id="c", controller_name="alpha-replication-controller",
+        tenant_id="tenant-a", environment="dev", deployment={"git_sha": "test"},
+    )
+    store.save(state)
+    queue = AlphaReplicationQueue(data_dir)
+    card_p, card_e = _card(tmp_path, "refused")
+    queue.enqueue(card_p)
+
+    sim = {"rss": 100 * MIB, "replaced": 0, "fail_next_replace": True, "clock": 0.0}
+    marker = replication_controller._REPLACED_FOR_REFUSED_READ_ENV
+    monkeypatch.setenv(marker, "")
+    monkeypatch.delenv(marker)
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: sim["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        sim.update(rss=100 * MIB, replaced=sim["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", sim["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        revalidation_worker.MARKET_READ_REFUSED.clear()
+        revalidation_worker.CARD_MARKET_READ.clear()
+
+    real_replace = os.replace
+
+    def flaky_replace(src: Any, dst: Any) -> None:
+        if sim["fail_next_replace"] and str(dst).endswith("alpha_revalidation_metrics.json"):
+            sim["fail_next_replace"] = False
+            raise OSError("metrics replace failed on refused tick")
+        real_replace(src, dst)
+
+    def late_refusal_resolver(binding: dict[str, Any]) -> dict[str, Any]:
+        sim["rss"] = 700 * MIB
+        raise gmd.GovernedMarketDatasetError("survivorship_unattested", "after the load")
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    monkeypatch.setattr(AlphaRevalidationWorker, "_fetch_strategy_spec_entry",
+                        lambda _self, _spec_id: card_e)
+
+    config = ReplicationControllerConfig(
+        database_url="", registry_url="http://registry.test", interval_seconds=0, max_ticks=0,
+        data_dir=data_dir, state_path=state_path, seed_store_path=tmp_path / "seeds.jsonl",
+        authority=FakeAuthority(), admission_store=ReplicationAdmissionStore(data_dir),
+        dataset_resolver=late_refusal_resolver,
+    )
+    config.memory_probe = lambda: (sim["rss"], 768 * MIB)
+
+    with pytest.raises(OSError, match="metrics replace failed on refused tick"):
+        run_controller_tick(config=config, state=state, store=store, writer=None)
+    assert not replication_controller.MARKET_WORK_DONE.is_set()
+    assert revalidation_worker.MARKET_READ_REFUSED.is_set()
+
+    # Next tick defers on retained memory and gets 1 immediate replacement, setting the refused-read marker.
+    tick2 = run_controller_tick(config=config, state=state, store=store, writer=None)
+    assert tick2["reconcile"]["deferred"][0]["reason"].startswith("market_evaluation_over_memory:")
+    replication_controller.replace_process_image_for_card(tick2)
+    assert sim["replaced"] == 1 and os.environ.get(marker) == "1"
+
+    # A second late refusal within 900 s does NOT trigger a second replacement right away.
+    sim["clock"] += 60.0
+    tick3 = run_controller_tick(config=config, state=state, store=store, writer=None)
+    assert "survivorship_unattested" in tick3["reconcile"]["deferred"][0]["reason"]
+    tick4 = run_controller_tick(config=config, state=state, store=store, writer=None)
+    assert tick4["reconcile"]["deferred"][0]["reason"].startswith("market_evaluation_over_memory:")
+    replication_controller.replace_process_image_for_card(tick4)
+    assert sim["replaced"] == 1
+    assert queue.get_entry("tenant-a", card_p["strategy_spec_id"])["attempt_count"] == 0

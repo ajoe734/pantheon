@@ -185,6 +185,11 @@ TEMPLATE_BATCH_RUNNING_REASON = "template_evaluation_batch_running"
 # late refusals (survivorship) come after the full load, and a template due check keeps what its boundary read built.
 # Set by ``note_refused_market_read``, read by the controller.
 MARKET_READ_REFUSED = threading.Event()
+# Set once this process image has read the whole market for completed work (a card/market evaluation, readiness load,
+# or finished template batch): heap a fresh image would not carry. Never set by a refused or deferred step, so a
+# fresh image cannot ask to be replaced for a memory shortfall of its own, and every replacement follows finished
+# work (cards and template batches are finite).
+MARKET_WORK_DONE = threading.Event()
 # Set once a card gate has read the market in this process image. A template step must not add its own read on top of
 # what a card left behind; what a template step itself retains does not hold back the rest of its cycle.
 CARD_MARKET_READ = threading.Event()
@@ -921,6 +926,7 @@ class AlphaRevalidationWorker:
                 # Counted here, not on success: a failed receipt, lease or gate has loaded the market all the same.
                 if not deferred:
                     self._market_evaluations += 1
+                    MARKET_WORK_DONE.set()
                     if is_card:
                         self._card_evaluations += 1
                 else:  # nothing spent, but the dataset may have been loaded before it was refused

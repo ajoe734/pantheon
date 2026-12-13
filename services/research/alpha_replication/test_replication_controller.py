@@ -1059,6 +1059,7 @@ def test_a_due_check_that_keeps_its_read_and_finds_nothing_to_do_lets_the_next_c
                                    probe=lambda: (image["rss"], 768 * _MIB))
     _completed_cycle(scheduler, days_ago=30)
     assert scheduler.step()["reason"].startswith("no_new_trading_day") and reads == [True]
+    assert MARKET_READ_REFUSED.is_set()
     reason = replication_controller.card_evaluation_readiness(_card_image(image))({}, {})
     assert reason.startswith("market_evaluation_over_memory:")
     with mock.patch.object(replication_controller.os, "execv") as execv:
@@ -1078,7 +1079,52 @@ def test_a_weekly_limit_check_reads_nothing_and_asks_for_no_replacement(tmp_path
             CARD_MARKET_READ.set()
         assert scheduler.step()["reason"].startswith("weekly_limit:")
         assert reads == [] and not replication_controller.TEMPLATE_WAITING.is_set()
-        assert card_ran or not MARKET_READ_REFUSED.is_set()
+        assert not MARKET_READ_REFUSED.is_set()
+
+
+@pytest.mark.parametrize("probe_result", [
+    (244 * _MIB, 768 * _MIB),
+    (None, 768 * _MIB),
+    (100 * _MIB, None),
+    (None, None),
+])
+def test_weekly_limit_no_read_on_high_or_unreadable_rss_never_marks_refused_or_replaces(
+        tmp_path, monkeypatch, probe_result):
+    """A ``weekly_limit`` check reads no boundary; even on high (244 MiB) or unreadable RSS/limit it must never
+    mark ``MARKET_READ_REFUSED`` or trigger ``replace_process_image_for_card`` (including after 900 s)."""
+    reads: list[bool] = []
+    resolver_calls = 0
+    clock = {"now": 0.0}
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def counting_resolver(_binding: Any) -> dict[str, Any]:
+        nonlocal resolver_calls
+        resolver_calls += 1
+        return {"records": [1]}
+
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains({"rss": 0}, 350, reads),
+                                   probe=lambda: probe_result)
+    _completed_cycle(scheduler, days_ago=1)
+    config = mock.Mock(memory_probe=lambda: probe_result, dataset_resolver=counting_resolver)
+
+    with mock.patch.object(replication_controller.os, "execv") as execv:
+        for step in range(2):
+            if step == 1:
+                clock["now"] += replication_controller.REFUSED_READ_REPLACE_SECONDS + 100.0
+            reason = replication_controller.card_evaluation_readiness(config)({}, {})
+            assert reason.startswith("market_evaluation_over_memory:")
+            outcome = scheduler.step()
+            assert outcome["action"] == "not_due" and outcome["reason"].startswith("weekly_limit:")
+            assert reads == [] and resolver_calls == 0
+            assert not MARKET_READ_REFUSED.is_set()
+            assert not replication_controller.MARKET_WORK_DONE.is_set()
+            assert not CARD_MARKET_READ.is_set()
+            assert not replication_controller.TEMPLATE_WAITING.is_set()
+            replication_controller.replace_process_image_for_card(_tick(admissions=[reason]))
+            replication_controller.replace_process_image_for_card(_tick(deferred=[reason]))
+        execv.assert_not_called()
+    assert not MARKET_EVALUATION_LOCK.locked()
 
 
 @pytest.mark.parametrize("cycle", [None, {

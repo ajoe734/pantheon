@@ -26,6 +26,7 @@ from services.research.alpha_replication.controller_state import ControllerState
 from services.research.alpha_replication.queue import AlphaReplicationQueue
 from services.research.alpha_replication.revalidation_worker import (
     CARD_EVALUATION_MAX_SECONDS,
+    MARKET_WORK_DONE,
     AlphaRevalidationWorker,
 )
 from services.research.experiment_orchestrator.authority import ExperimentAuthority
@@ -269,10 +270,9 @@ def _list_card_admission_drafts(config: "ReplicationControllerConfig", tenant_id
     return entries
 
 
-# Set once this process image has read the whole market for a card (readiness load or evaluation) or a template
-# batch: heap a fresh image would not carry. Never set by a refused or deferred step, so a fresh image cannot ask to be replaced
-# for a memory shortfall of its own, and every replacement follows finished work (cards and template batches are finite).
-MARKET_WORK_DONE = threading.Event()
+# ``MARKET_WORK_DONE`` is imported from ``revalidation_worker`` so both modules share the single Event instance:
+# set once this process image has read the whole market for a card/market evaluation, readiness load, or template
+# batch (never by a refused or deferred step), so every replacement follows finished work.
 
 # A refused or failed read is not finished work and may recur for ever, so replacements for refused reads alone are
 # spaced: the first is immediate, the next waits until the new image is this old. The env marker survives execv.
@@ -850,19 +850,23 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
                 TEMPLATE_WAITING.set()
                 raise GovernedMarketDatasetError(*reason.split(":", 1))
 
+        boundary_read = [False]
+
         def exclusive(unit: Any, *, batch: bool) -> Any:
             def locked_unit(*args: Any, **kwargs: Any) -> Any:
                 with MARKET_EVALUATION_LOCK:
+                    if batch:
+                        refuse_on_card_memory()  # evaluates a cached universe without a boundary read
+                    boundary_read[0] = False
                     try:
-                        if batch:
-                            refuse_on_card_memory()  # evaluates a cached universe without a boundary read
                         result = unit(*args, **kwargs)
                     except BaseException:
-                        note_refused_market_read(config.memory_probe)  # a failed read may have left its heap
+                        if batch or boundary_read[0]:
+                            note_refused_market_read(config.memory_probe)  # a failed read may have left its heap
                         raise
                     if batch:
                         MARKET_WORK_DONE.set()  # a finished batch leaves its heap behind (see card_blocked_by_...)
-                    else:
+                    elif boundary_read[0]:
                         # A due check keeps its boundary read too, also when it finds nothing to do.
                         note_refused_market_read(config.memory_probe)
                     return result
@@ -879,6 +883,7 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
         if read_boundary is not None:
             def guarded_boundary(*args: Any, **kwargs: Any) -> Any:
                 refuse_on_card_memory()
+                boundary_read[0] = True
                 return read_boundary(*args, **kwargs)
 
             scheduler._boundary = guarded_boundary

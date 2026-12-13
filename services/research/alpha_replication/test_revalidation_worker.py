@@ -17,9 +17,10 @@ from services.research.experiment_orchestrator.authority import (
 from services.research.experiments.models import ExperimentRun, ExperimentTask
 
 from .queue import AlphaReplicationQueue
-from .revalidation_worker import (
+from services.research.alpha_replication.revalidation_worker import (
     CARD_MARKET_READ,
     MARKET_READ_REFUSED,
+    MARKET_WORK_DONE,
     AlphaRevalidationWorker,
     EvaluationDeferred,
     RevalidationAttemptError,
@@ -30,9 +31,13 @@ from .revalidation_worker import (
 
 @pytest.fixture(autouse=True)
 def _no_leaked_market_flags():
+    CARD_MARKET_READ.clear()
+    MARKET_READ_REFUSED.clear()
+    MARKET_WORK_DONE.clear()
     yield
     CARD_MARKET_READ.clear()
     MARKET_READ_REFUSED.clear()
+    MARKET_WORK_DONE.clear()
 
 
 def _default_memory_probe() -> tuple[int, int]:
