@@ -1,11 +1,11 @@
 {
   "task_id": "MEMORY-WRITEBACK-WIRING-20261112",
-  "owner": "Antigravity2",
+  "owner": "Claude2",
   "reviewer": "Codex",
-  "recorded_at": "2026-12-12",
+  "recorded_at": "2026-12-13",
   "source_status": "residual_implemented_pending_independent_review",
   "hosted_status": "external_wait",
-  "integration_base": "76d5e430c6b5613e0ca465913d7bfb64fdd6ef06",
+  "integration_base": "c4a92200e94a999d5b741ea06291c2b37dd48770",
   "review_decision": "pending_assigned_reviewer",
   "prior_pr_7262_functional_receipt": {
     "owner": "Codex",
@@ -392,5 +392,52 @@
     "No hosted PASS or terminal task completion is claimed",
     "Pool/harness/panel business triggers remain with their downstream owner tasks",
     "Source review and merge do not satisfy hosted acceptance"
-  ]
+  ],
+  "residual_20261213_historical_attribution_conflict": {
+    "scope": "AC2/AC5 residual on served 0f854c87a: receipts written under the pre-#8819 pcb-stripped persona make every natural retry of the same published postmortem fail 422.",
+    "coordinator_evidence": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/unblock-20261213/memory-replay-diagnosis.txt",
+      "sha256": "6f231ff3d39da49d963821954bbc4f2c261a41aaa7cae18298ef76de6d462921",
+      "read_and_hash_verified_by_owner": true,
+      "observation": "118/118 natural retries in 1h returned 422 on bridge and memory; one persona and one institutional receipt carry legacy attribution hash 8775b2903885, current Capital owner hashes to 23edc0cbe0e3."
+    },
+    "changes": [
+      "Memory answers 409 learn_feedback_attribution_conflict for immutable attribution mismatch; a lone persona or institutional half now pins attribution too (a surviving persona-only legacy row no longer lets a replay create a second owner).",
+      "Bridge daemon holds the conflict in process memory and re-sends only on payload change, after 3600 s, or after restart; pending_conflicts/errors stay populated every tick; other failures retry as before.",
+      "plan_attribution_reconciliation: read-only dry run; preconditions and rollback in services/memory/MEMORY_LAYER_DESIGN_NOTE.md. No data repair, migration, credential, queue, writer, service or compose change."
+    ],
+    "runtime_budget": {
+      "cadence": "unchanged --poll 30",
+      "persisted_bytes_per_day": 0,
+      "memory_posts_per_conflicted_record_per_day": "24 (was 2880), plus one per payload change or restart",
+      "bridge_warning_lines_per_conflicted_record_per_day": 24,
+      "hold_map": "one entry (~0.5 KiB measured 427 B of key/value objects) per record refused within the last 3600 s; dropped earlier when its own source stops listing it; no separate numeric cap"
+    },
+    "validation": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/persona/test_tool_experience.py services/persona/test_pool_autonomy_cycle.py services/research/tests/test_memory_writeback_wiring.py",
+        "exit_status": 0,
+        "result": "426 passed, 10 skipped, 2 subtests passed in 92.91s"
+      },
+      {
+        "command": "same batch including tests/e2e/test_evoloop_011_learning_feedback.py",
+        "exit_status": 2,
+        "result": "collection error: that test imports parse_persona_id_from_pcb, removed by merged PR #8819 (298ca5d11). Pre-existing, outside this task's artifact contract, not changed."
+      }
+    ],
+    "hosted": "external_wait; no VM, hosted call, deployment or data write by this worker. The original postmortem stays pending until a separately authorized reconciliation.",
+    "review_round_2": {
+      "reviewed_head": "15e2eac5df37ea1625ea6d88c42fc162fd72c1fa",
+      "findings_addressed": [
+        "Stored sponsor and contributor identities from either half are compared before any write; changed attribution answers 409 without mutation, same-attribution partial recovery still succeeds. Regressions cover incident-svc and evolution-svc, each surviving half.",
+        "Dry run requires an explicit tenant_id and refuses without receipt details if any receipt is in another tenant; roles are compared with the write-path predicate; only single-owner conflicts are repair candidates.",
+        "Bridge prunes holds per successfully listed source and tenant, and drops holds older than the recheck interval even while a source is down."
+      ],
+      "validation": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/persona/test_tool_experience.py services/persona/test_pool_autonomy_cycle.py services/research/tests/test_memory_writeback_wiring.py",
+        "exit_status": 0,
+        "result": "432 passed, 10 skipped, 2 subtests passed in 94.86s"
+      }
+    }
+  }
 }
