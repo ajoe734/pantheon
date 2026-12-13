@@ -5746,3 +5746,296 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 parent_run_id="run-old",
             )
         )
+
+    def test_dispatch_retry_lineage_eviction_and_fail_closed(self) -> None:
+        def _make_worker(
+            run_id: str,
+            *,
+            status: str,
+            parent_run_id: str | None = None,
+            reason: str = "review_ready_dispatch",
+            receipt_id: str = "",
+            queue_event_id: str = "evt-succ",
+        ) -> dict[str, Any]:
+            meta: dict[str, Any] = {
+                "task_id": "TASK-1",
+                "task_generation": 3,
+                "queue_event_id": queue_event_id,
+            }
+            if receipt_id:
+                meta["recovery_receipt_id"] = receipt_id
+            w: dict[str, Any] = {
+                "run_id": run_id,
+                "task_id": "TASK-1",
+                "task_generation": 3,
+                "queue_event_id": queue_event_id,
+                "status": status,
+                "parent_run_id": parent_run_id,
+                "request_snapshot": {
+                    "task_id": "TASK-1",
+                    "task_generation": 3,
+                    "reason": reason,
+                    "metadata": meta,
+                },
+            }
+            if receipt_id:
+                w["recovery_receipt_id"] = receipt_id
+            return w
+
+        q_record: dict[str, Any] = {
+            "event_id": "evt-succ",
+            "status": "started",
+            "run_id": "run-s1",
+            "lease_owner": "run-s1",
+            "intent": {
+                "event_id": "evt-succ",
+                "task_id": "TASK-1",
+                "task_generation": 3,
+                "reason": "review_ready_dispatch",
+            },
+        }
+        w_s1 = _make_worker("run-s1", status="running")
+        rt: dict[str, Any] = {
+            "workers": {"run-s1": w_s1},
+            "queue": {"events": {"evt-succ": q_record}},
+        }
+
+        # Hop 0 requeue -> evict run-s1 -> validated
+        w_s1["status"] = "retry_queued"
+        q_record["status"] = "queued"
+        q_record["retry_parent_run_id"] = "run-s1"
+        self.assertTrue(common.record_dispatch_retry_lineage_requeue(rt, q_record, w_s1))
+        self.assertTrue(common.record_dispatch_retry_lineage_requeue(rt, q_record, w_s1))
+        ok0, parsed0 = common.validated_dispatch_retry_lineage(
+            q_record,
+            task_id="TASK-1",
+            task_generation=3,
+            queue_event_id="evt-succ",
+            expected_reason="review_ready_dispatch",
+        )
+        self.assertTrue(ok0)
+        self.assertEqual(parsed0["retry_hop_count"], 0)
+        self.assertEqual(parsed0["latest_status"], "retry_queued")
+
+        rt_evicted_1 = copy.deepcopy(rt)
+        rt_evicted_1["workers"].pop("run-s1")
+        self.assertTrue(
+            common.worker_retry_parent_matches_dispatch_lineage(
+                rt_evicted_1,
+                queue_record=q_record,
+                task_id="TASK-1",
+                task_generation=3,
+                queue_event_id="evt-succ",
+                parent_run_id="run-s1",
+                expected_reason="review_ready_dispatch",
+                forbidden_run_id="run-old",
+                forbidden_queue_event_id="evt-old",
+                forbidden_receipt_id="rcpt-1",
+            )
+        )
+
+        # Hop 1 start -> requeue -> evict run-s2 -> Hop 2 start -> validated
+        w_s2 = _make_worker("run-s2", status="running", parent_run_id="run-s1")
+        q_ev1 = rt_evicted_1["queue"]["events"]["evt-succ"]
+        rt_evicted_1["workers"]["run-s2"] = w_s2
+        q_ev1["status"] = "started"
+        q_ev1["run_id"] = "run-s2"
+        q_ev1["lease_owner"] = "run-s2"
+        self.assertTrue(common.record_dispatch_retry_lineage_start(rt_evicted_1, q_ev1, w_s2))
+        self.assertTrue(common.record_dispatch_retry_lineage_start(rt_evicted_1, q_ev1, w_s2))
+        self.assertEqual(q_ev1[common.DISPATCH_RETRY_LINEAGE_KEY]["retry_hop_count"], 1)
+
+        w_s2["status"] = "retry_queued"
+        q_ev1["status"] = "queued"
+        q_ev1["retry_parent_run_id"] = "run-s2"
+        self.assertTrue(common.record_dispatch_retry_lineage_requeue(rt_evicted_1, q_ev1, w_s2))
+        rt_evicted_2 = copy.deepcopy(rt_evicted_1)
+        rt_evicted_2["workers"].pop("run-s2")
+        self.assertTrue(
+            common.worker_retry_parent_matches_dispatch_lineage(
+                rt_evicted_2,
+                queue_record=q_ev1,
+                task_id="TASK-1",
+                task_generation=3,
+                queue_event_id="evt-succ",
+                parent_run_id="run-s2",
+                expected_reason="review_ready_dispatch",
+                forbidden_run_id="run-old",
+            )
+        )
+
+        # Approval requeue (approval_parent_run_id) also validated
+        rt_appr = copy.deepcopy(rt_evicted_2)
+        q_appr = rt_appr["queue"]["events"]["evt-succ"]
+        q_appr.pop("retry_parent_run_id", None)
+        q_appr["approval_parent_run_id"] = "run-s2"
+        self.assertTrue(
+            common.worker_retry_parent_matches_dispatch_lineage(
+                rt_appr,
+                queue_record=q_appr,
+                task_id="TASK-1",
+                task_generation=3,
+                queue_event_id="evt-succ",
+                parent_run_id="run-s2",
+                expected_reason="review_ready_dispatch",
+            )
+        )
+
+        # Pre-upgrade present chain without dispatch_retry_lineage validates when intact, fails when evicted
+        rt_pre = {
+            "workers": {
+                "run-p1": _make_worker("run-p1", status="retry_queued"),
+                "run-p2": _make_worker("run-p2", status="retry_queued", parent_run_id="run-p1"),
+            },
+            "queue": {
+                "events": {
+                    "evt-succ": {
+                        "event_id": "evt-succ",
+                        "status": "queued",
+                        "retry_parent_run_id": "run-p2",
+                        "intent": {
+                            "event_id": "evt-succ",
+                            "task_id": "TASK-1",
+                            "task_generation": 3,
+                            "reason": "review_ready_dispatch",
+                        },
+                    }
+                }
+            },
+        }
+        self.assertTrue(
+            common.worker_retry_parent_matches_dispatch_lineage(
+                rt_pre,
+                queue_record=rt_pre["queue"]["events"]["evt-succ"],
+                task_id="TASK-1",
+                task_generation=3,
+                queue_event_id="evt-succ",
+                parent_run_id="run-p2",
+                expected_reason="review_ready_dispatch",
+            )
+        )
+        rt_pre_evicted_parent = copy.deepcopy(rt_pre)
+        rt_pre_evicted_parent["workers"].pop("run-p2")
+        self.assertFalse(
+            common.worker_retry_parent_matches_dispatch_lineage(
+                rt_pre_evicted_parent,
+                queue_record=rt_pre_evicted_parent["queue"]["events"]["evt-succ"],
+                task_id="TASK-1",
+                task_generation=3,
+                queue_event_id="evt-succ",
+                parent_run_id="run-p2",
+                expected_reason="review_ready_dispatch",
+            )
+        )
+        rt_pre_evicted_gp = copy.deepcopy(rt_pre)
+        rt_pre_evicted_gp["workers"].pop("run-p1")
+        self.assertFalse(
+            common.worker_retry_parent_matches_dispatch_lineage(
+                rt_pre_evicted_gp,
+                queue_record=rt_pre_evicted_gp["queue"]["events"]["evt-succ"],
+                task_id="TASK-1",
+                task_generation=3,
+                queue_event_id="evt-succ",
+                parent_run_id="run-p2",
+                expected_reason="review_ready_dispatch",
+            )
+        )
+
+        # Fail-closed negatives
+        neg_cases: list[tuple[str, Any]] = []
+
+        def _mut_latest_run(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_run_id"] = "run-other"
+
+        def _mut_latest_status(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_status"] = "started"
+
+        def _mut_forbidden_root(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["root_run_id"] = "run-old"
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_parent_run_id"] = "run-old"
+
+        def _mut_forbidden_parent(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_parent_run_id"] = "run-old"
+
+        def _mut_wrong_task(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["task_id"] = "TASK-2"
+
+        def _mut_wrong_gen(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["task_generation"] = 4
+
+        def _mut_wrong_queue(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["queue_event_id"] = "evt-other"
+
+        def _mut_wrong_reason(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["root_reason"] = "owned_finalize_dispatch"
+
+        def _mut_bad_hops(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["retry_hop_count"] = 0
+
+        def _mut_injected_receipt(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["receipt_id"] = "rcpt-1"
+
+        def _mut_conflicting_recovery_lineage(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"][common.RECOVERY_RETRY_LINEAGE_KEY] = {"schema_version": 1}
+
+        def _mut_intent_receipt(d: dict[str, Any]) -> None:
+            d["queue"]["events"]["evt-succ"]["intent"]["recovery_receipt_id"] = "rcpt-1"
+
+        neg_cases = [
+            ("tampered_latest_run_id", _mut_latest_run),
+            ("tampered_latest_status", _mut_latest_status),
+            ("forbidden_root_run_id", _mut_forbidden_root),
+            ("forbidden_latest_parent_run_id", _mut_forbidden_parent),
+            ("wrong_task_id", _mut_wrong_task),
+            ("wrong_task_generation", _mut_wrong_gen),
+            ("wrong_queue_event_id", _mut_wrong_queue),
+            ("wrong_root_reason", _mut_wrong_reason),
+            ("hop_count_mismatch", _mut_bad_hops),
+            ("injected_receipt_id_key", _mut_injected_receipt),
+            ("conflicting_recovery_retry_lineage", _mut_conflicting_recovery_lineage),
+            ("recovery_receipt_on_intent", _mut_intent_receipt),
+        ]
+        for label, mutator in neg_cases:
+            with self.subTest(dispatch_negative=label):
+                bad_rt = copy.deepcopy(rt_evicted_2)
+                mutator(bad_rt)
+                self.assertFalse(
+                    common.worker_retry_parent_matches_dispatch_lineage(
+                        bad_rt,
+                        queue_record=bad_rt["queue"]["events"]["evt-succ"],
+                        task_id="TASK-1",
+                        task_generation=3,
+                        queue_event_id="evt-succ",
+                        parent_run_id="run-s2",
+                        expected_reason="review_ready_dispatch",
+                        forbidden_run_id="run-old",
+                        forbidden_queue_event_id="evt-old",
+                        forbidden_receipt_id="rcpt-1",
+                    )
+                )
+
+        # Present worker tampered to failed or wrong parent_run_id rejected despite valid lineage
+        for label, mutator in (
+            ("present_worker_failed", lambda d: d["workers"]["run-s1"].__setitem__("status", "failed")),
+            ("present_worker_wrong_parent", lambda d: d["workers"]["run-s1"].__setitem__("parent_run_id", "run-forged")),
+            ("present_worker_carrying_receipt", lambda d: d["workers"]["run-s1"].__setitem__("recovery_receipt_id", "rcpt-1")),
+        ):
+            with self.subTest(present_negative=label):
+                bad_rt = copy.deepcopy(rt)
+                mutator(bad_rt)
+                self.assertFalse(
+                    common.worker_retry_parent_matches_dispatch_lineage(
+                        bad_rt,
+                        queue_record=bad_rt["queue"]["events"]["evt-succ"],
+                        task_id="TASK-1",
+                        task_generation=3,
+                        queue_event_id="evt-succ",
+                        parent_run_id="run-s1",
+                        expected_reason="review_ready_dispatch",
+                    )
+                )
+
+        # Record functions reject recovery workers or records
+        rec_worker = _make_worker("run-rec", status="retry_queued", receipt_id="rcpt-1")
+        self.assertFalse(common.record_dispatch_retry_lineage_requeue(rt, q_record, rec_worker))
+        self.assertFalse(common.record_dispatch_retry_lineage_start(rt, q_record, rec_worker))
