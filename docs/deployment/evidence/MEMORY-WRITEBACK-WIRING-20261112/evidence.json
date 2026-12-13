@@ -484,7 +484,7 @@
       "Added real _decision_to_response serialization positive/idempotency/retrieval, negative fail-closed/retryable-503/missing-cred, and 409 conflict-preservation regressions in services/research/tests/test_memory_writeback_wiring.py.",
       "Documented the executed-decision metadata binding contract and runtime budget delta in services/memory/MEMORY_LAYER_DESIGN_NOTE.md."
     ],
-    "contract_boundary": "Decisions already carrying Evolution's authoritative top-level persona_id (without top-level persona_capital_binding_id) still validate metadata types and cross-field consistency without issuing a redundant Capital GET, preserving Evolution's EVOLUTION-MEMORY-OWNER-ATTRIBUTION-20261204 test_postmortem_evolution_decision_e2e.py contract. Metadata-only persona_id claims without a Capital binding always fail closed.",
+    "contract_boundary": "Whenever persona_capital_binding_id is present at top-level or inside metadata, learning_feedback_bridge verifies Capital GET /api/bindings/{binding_id} against tenant_id, capital_pool_id, and any claimed persona_id. The direct legacy top-level persona_id path (0 Capital GETs) applies only when no persona_capital_binding_id is present anywhere. Raw control characters (<0x20/0x7f) are checked before strip(), whitespace in binding IDs is rejected, and non-object metadata.pool_member fails closed with zero writes. Out-of-scope Evolution E2E test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only carries both top-level persona_id and metadata.persona_capital_binding_id, and its fake_urlopen (line 1066) lacks a GET /api/bindings/{binding_id} handler.",
     "runtime_budget": {
       "cadence": "Unchanged --poll 30",
       "persisted_bytes_per_day": 0,
@@ -515,6 +515,36 @@
         "result": "compose config ok"
       }
     ],
+    "review_round_2_reopen": {
+      "reopened_head": "8b574b1ccab0ff059571fdb3e0022f1972bac4e5",
+      "findings_addressed": [
+        "P1: _resolve_decision_attribution now verifies Capital whenever persona_capital_binding_id is present at top-level or in metadata; direct top-level persona_id path runs only when no binding exists anywhere.",
+        "P2: _clean_optional_str checks raw control chars before strip(), _clean_binding_id rejects whitespace on raw input, non-object metadata.pool_member raises BindingOwnerResolutionError, and postmortem attribution fields run under the fail-closed try/except.",
+        "Added mixed-field P1 repro/negatives/corrected-retry/409-preservation and P2 malformed-input tests in services/research/tests/test_memory_writeback_wiring.py; updated services/memory/MEMORY_LAYER_DESIGN_NOTE.md §4.1.1."
+      ],
+      "validation": [
+        {
+          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/research/tests/test_memory_writeback_wiring.py services/postmortems/test_main_routes.py",
+          "exit_status": 0,
+          "result": "74 passed, 17 warnings in 14.09s"
+        },
+        {
+          "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/memory services/research/tests/test_reviewed_memory_writeback.py services/postmortems services/persona/test_tool_experience.py services/persona/test_pool_autonomy_cycle.py",
+          "exit_status": 0,
+          "result": "369 passed, 10 skipped, 99 warnings, 2 subtests passed in 91.66s"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m compileall -q services/persona/learning_feedback_bridge.py services/research/tests/test_memory_writeback_wiring.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && docker compose --profile root config -q && git diff --check",
+          "exit_status": 0,
+          "result": "passed"
+        },
+        {
+          "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider --disable-warnings services/evolution",
+          "exit_status": 1,
+          "result": "4 failed, 726 passed, 3 skipped, 316 warnings, 18 subtests passed in 133.65s; all 4 failures are the parametrized cases of test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only raising Unexpected bridge HTTP call: http://capital.test/api/bindings/pcb-opaque-outbox-001 at fake_urlopen (outside task artifact contract)"
+        }
+      ]
+    },
     "residual_findings": [
       {
         "register_class": "RC2 WP2.3",
@@ -525,6 +555,11 @@
         "register_class": "RC2 WP2.3",
         "area": "services/control-plane/bff/tests/test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
         "detail": "Pre-existing outside task artifact contract and listed in docs/operations/ci-test-inventory.json; calls run_learning_feedback_bridge without a Capital binding owner or live Evolution API."
+      },
+      {
+        "register_class": "RC2 WP2.3",
+        "area": "services/evolution/tests/test_postmortem_evolution_decision_e2e.py::test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only",
+        "detail": "Outside task artifact contract; line 1066 fake_urlopen rejects GET /api/bindings/pcb-opaque-outbox-001 even though verified_binding_owner_env['bindings'] already seeds it. Requires Human/Ops artifact-contract admission or Evolution owner update before PR #8894 handoff/CI."
       }
     ],
     "hosted": "external_wait; offline fix and tests only — hosted acceptance awaits merge, existing deploy flow, and natural-tick verification by the original evidence collector"

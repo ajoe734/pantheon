@@ -139,16 +139,18 @@ the deployed worker reads owner APIs and does not sync OpenClaw workspaces.
 
 Executed `EvolutionDecision` (`DecisionResponse`) payloads serialize
 `persona_capital_binding_id` inside `metadata` rather than at the top level.
-When top-level `persona_id` is absent (or top-level
-`persona_capital_binding_id` is present), `learning-feedback-bridge` resolves
-`persona_capital_binding_id` through Capital `GET /api/bindings/{binding_id}`
-while enforcing non-empty same-tenant `tenant_id`, consistent `capital_pool_id`,
-and any claimed `persona_id`; malformed, conflicting, cross-tenant, or
-metadata-only-owner payloads fail closed with retryable errors and never strip
-or guess from `pcb-`. Decisions already carrying Evolution's authoritative
-top-level `persona_id` (without top-level `persona_capital_binding_id`) still
-validate metadata format and cross-field consistency before writing without a
-redundant Capital GET.
+Whenever `persona_capital_binding_id` is present in either top-level or
+`metadata`, `learning-feedback-bridge` resolves and verifies it through
+Capital `GET /api/bindings/{binding_id}` while enforcing non-empty same-tenant
+`tenant_id`, consistent `capital_pool_id`, and any claimed `persona_id`
+(top-level, `metadata.persona_id`, or `metadata.pool_member.persona_id`);
+malformed, conflicting, cross-tenant, or metadata-only-owner payloads fail
+closed with retryable errors and never strip or guess from `pcb-`. The direct
+legacy top-level `persona_id` path (without a Capital GET) applies only when no
+`persona_capital_binding_id` is present anywhere. In all attribution paths, raw
+control characters (`< 0x20` or `0x7f`) are checked before trimming, any
+whitespace in binding IDs is rejected, and non-object `metadata.pool_member`
+values fail closed with retryable errors and zero writes.
 
 **Runtime budget (`learning-feedback-bridge` Capital binding resolution).**
 The worker retains its existing 30 s poll cadence (`<= 2,880` ticks/day) with zero
