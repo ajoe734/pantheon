@@ -332,3 +332,118 @@ def test_memory_large_receipt_is_exact_not_truncated_and_oversize_fails_pre_comm
 def json_dump(value: Any) -> str:
     import json
     return json.dumps(value, default=str)
+
+
+def test_memory_clock_advance_workspace_proposals_and_mutations_preserve_meta_headers_and_snapshots():
+    """Clock-advance replay on workspace proposals, widget revisions, triggers, and rollback preserves meta + headers."""
+    store = TradingRoomStore()
+    clock = Clock("2026-06-22T10:00:00Z")
+    client = make_app(store, clock)
+
+    k_prop = idem()
+    prop1 = client.post("/bff/agora/strategies/strat-mem/trading-room/proposals",
+                        headers=h(**{"Idempotency-Key": k_prop}), json={"strategyVersion": "V4"})
+    assert prop1.status_code == 201 and "Idempotency-Replayed" not in prop1.headers
+    pid = prop1.json()["data"]["proposalId"]
+
+    k_acc = idem()
+    acc1 = client.post(f"/bff/agora/strategies/strat-mem/trading-room/proposals/{pid}/accept",
+                       headers=h(**{"Idempotency-Key": k_acc, "If-Match": NONE_ETAG}),
+                       json={"expectedStatus": "preview"})
+    assert acc1.status_code == 200 and "Idempotency-Replayed" not in acc1.headers
+    ws = acc1.json()["data"]["workspace"]
+    wid = ws["id"]
+
+    # Reject a second proposal
+    prop2 = client.post("/bff/agora/strategies/strat-mem/trading-room/proposals",
+                        headers=h(**{"Idempotency-Key": idem()}), json={"strategyVersion": "V5"})
+    pid2 = prop2.json()["data"]["proposalId"]
+    k_rej = idem()
+    rej1 = client.post(f"/bff/agora/strategies/strat-mem/trading-room/proposals/{pid2}/reject",
+                       headers=h(**{"Idempotency-Key": k_rej}), json={"reason": "skip"})
+    assert rej1.status_code == 200 and "Idempotency-Replayed" not in rej1.headers
+
+    # Widget revision create + accept + rollback
+    target_w = ws["views"][0]["widgets"][0]
+    k_wrev = idem()
+    wrev_body = {
+        "instruction": "rename",
+        "proposedSpec": {**target_w, "title": "mem-revised"},
+        "rationale": "clearer widget title",
+        "warnings": [],
+        "dataAvailability": "full",
+    }
+    wrev1 = client.post(f"{WS}/{wid}/widgets/{target_w['id']}/revision-proposals",
+                        headers=h(**{"Idempotency-Key": k_wrev}), json=wrev_body)
+    assert wrev1.status_code == 201, wrev1.text
+    wrp_id = wrev1.json()["data"]["id"]
+
+    k_wacc = idem()
+    wacc1 = client.post(f"/bff/agora/trading-room/widget-revision-proposals/{wrp_id}/accept",
+                        headers=h(**{"Idempotency-Key": k_wacc, "If-Match": acc1.headers["etag"]}),
+                        json={"acceptanceAction": "apply"})
+    assert wacc1.status_code == 200
+
+    k_rb = idem()
+    rb1 = client.post(f"{WS}/{wid}/versions/trdv_{wid}_v1/rollback",
+                      headers=h(**{"Idempotency-Key": k_rb, "If-Match": wacc1.headers["etag"]}),
+                      json={"reason": "undo"})
+    assert rb1.status_code == 200
+
+    k_trig = idem()
+    trig_body = {"trigger": "strategy_version_selected", "strategyVersion": "V6"}
+    trig1 = client.post(f"{WS}/{wid}/revision-proposals/triggers",
+                        headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)
+    assert trig1.status_code == 200 and "Idempotency-Replayed" not in trig1.headers, trig1.text
+
+    # Mutate stored proposal & version status afterwards, then advance clock
+    store._workspace_versions[wid][0]["status"] = "mutated_after_rollback"
+    store._widget_revision_proposals[wrp_id]["proposal"]["status"] = "mutated_after_accept"
+    clock.iso = "2026-06-22T17:45:00Z"
+
+    pairs = [
+        (prop1, client.post("/bff/agora/strategies/strat-mem/trading-room/proposals",
+                            headers=h(**{"Idempotency-Key": k_prop}), json={"strategyVersion": "V4"})),
+        (acc1, client.post(f"/bff/agora/strategies/strat-mem/trading-room/proposals/{pid}/accept",
+                           headers=h(**{"Idempotency-Key": k_acc, "If-Match": NONE_ETAG}),
+                           json={"expectedStatus": "preview"})),
+        (rej1, client.post(f"/bff/agora/strategies/strat-mem/trading-room/proposals/{pid2}/reject",
+                           headers=h(**{"Idempotency-Key": k_rej}), json={"reason": "skip"})),
+        (wrev1, client.post(f"{WS}/{wid}/widgets/{target_w['id']}/revision-proposals",
+                            headers=h(**{"Idempotency-Key": k_wrev}), json=wrev_body)),
+        (wacc1, client.post(f"/bff/agora/trading-room/widget-revision-proposals/{wrp_id}/accept",
+                            headers=h(**{"Idempotency-Key": k_wacc, "If-Match": acc1.headers["etag"]}),
+                            json={"acceptanceAction": "apply"})),
+        (rb1, client.post(f"{WS}/{wid}/versions/trdv_{wid}_v1/rollback",
+                          headers=h(**{"Idempotency-Key": k_rb, "If-Match": wacc1.headers["etag"]}),
+                          json={"reason": "undo"})),
+        (trig1, client.post(f"{WS}/{wid}/revision-proposals/triggers",
+                            headers=h(**{"Idempotency-Key": k_trig}), json=trig_body)),
+    ]
+    for orig, rep in pairs:
+        assert rep.status_code == orig.status_code
+        assert rep.headers.get("Idempotency-Replayed") == "true"
+        assert rep.headers.get("etag") == orig.headers.get("etag")
+        assert rep.json() == orig.json()
+        assert rep.json()["meta"]["snapshot_at"] == "2026-06-22T10:00:00Z"
+
+    # Follow-up non-idempotent proposal create does NOT inherit stale replay state
+    fresh_no_key = client.post("/bff/agora/strategies/strat-nokey/trading-room/proposals",
+                               headers=h(), json={"strategyVersion": "V4"})
+    assert fresh_no_key.status_code == 201
+    assert "Idempotency-Replayed" not in fresh_no_key.headers
+    assert fresh_no_key.json()["meta"]["snapshot_at"] == "2026-06-22T17:45:00Z"
+
+    # Legacy _truncated stub fails closed with 409 library_replay_snapshot_missing
+    from .library_models import IdempotencyContext, request_sha256
+    k_trunc = idem()
+    rsha = request_sha256(method="POST", path="/bff/agora/strategies/strat-tr/trading-room/proposals",
+                          if_match=None, body={"strategyVersion": "V4"})
+    store.record_idempotency_receipt(
+        "t1", "u1", IdempotencyContext("trading_room.workspace_proposal.create", "strat-tr", k_trunc, rsha),
+        status=201, etag='"tr-proposal:old"', body={"_truncated": True, "_ref": {"proposalId": "old"}},
+        ref={"proposalId": "old"}, now=clock.iso,
+    )
+    bad = client.post("/bff/agora/strategies/strat-tr/trading-room/proposals",
+                      headers=h(**{"Idempotency-Key": k_trunc}), json={"strategyVersion": "V4"})
+    assert bad.status_code == 409 and bad.json()["detail"]["reason"] == "library_replay_snapshot_missing"

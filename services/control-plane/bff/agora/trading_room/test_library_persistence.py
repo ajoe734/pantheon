@@ -1089,3 +1089,88 @@ def test_memory_large_export_replay_rechecks_caller_permissions_after_grant_chan
     assert masked.status_code == 404 and masked.json()["detail"]["reason"] == "library_resource_not_found"
     assert len(store.list_library_audit("t1")) == audits_after_revoke and audits_before >= 1
 
+
+def test_memory_install_upgrade_rollback_quota_and_desel_single_payload_write(env, monkeypatch):
+    """Memory parity: _apply_ws enforces user/tenant/daily payload-write caps, rolls back cleanly, and charges once."""
+    client, store, clock, ws = env
+    asset, rel1, e1 = published(client, ws, title="mem-quota")
+    pv1 = install(client, rel1["releaseId"], ws).json()["data"]
+    before_bytes = store.user_retained_payload_bytes("t1", "u1")
+    before_snap = store.library_quota_snapshot("t1", "u1", clock.iso)
+    key = idem()
+
+    # Tiny user byte cap -> 429 & zero writes
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", before_bytes + 1)
+    r_user = apply(client, pv1["previewId"], ws["etag"], key=key)
+    assert r_user.status_code == 429 and r_user.json()["detail"]["reason"] == "library_quota_reached"
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    assert store.library_quota_snapshot("t1", "u1", clock.iso) == before_snap
+    assert not store.installations
+
+    # Daily payload-write limit reached -> 429 & zero writes
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", before_snap["dailyPayloadWrites"])
+    r_day = apply(client, pv1["previewId"], ws["etag"], key=key)
+    assert r_day.status_code == 429 and r_day.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+    assert store.library_quota_snapshot("t1", "u1", clock.iso) == before_snap
+
+    # Succeed with same key -> +1 daily payload write; clock-advance replay -> exact JSON + 0 extra charge
+    ok = apply(client, pv1["previewId"], ws["etag"], key=key)
+    assert ok.status_code == 200 and "Idempotency-Replayed" not in ok.headers
+    after_snap = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert after_snap["dailyPayloadWrites"] == before_snap["dailyPayloadWrites"] + 1
+    clock.iso = "2026-06-22T15:30:00Z"
+    rep = apply(client, pv1["previewId"], ws["etag"], key=key)
+    assert rep.status_code == 200 and rep.headers["Idempotency-Replayed"] == "true"
+    assert rep.headers["etag"] == ok.headers["etag"]
+    assert rep.json() == ok.json()
+    assert rep.json()["meta"]["snapshot_at"] == "2026-06-22T10:00:00Z"
+    assert store.library_quota_snapshot("t1", "u1", "2026-06-22T10:00:00Z") == after_snap
+
+    # Partial-selection copied draft (desel) charges exactly 1 daily payload write (not 2)
+    clock.iso = "2026-06-22T10:00:00Z"
+    view, tpl_rel = _template(client, ws)
+    drop = view["widgets"][0]["id"]
+    ws2 = make_workspace(client, "u2", strategy="strat-desel-q")
+    pv_desel = client.post(f"{A}/installations/preview", headers=h("u2", **K()),
+                           json={"releaseId": tpl_rel["releaseId"], "workspaceId": ws2["workspace"]["id"],
+                                 "deselectedOptionalWidgetIds": [drop]}).json()["data"]
+    u2_before = store.library_quota_snapshot("t1", "u2", clock.iso)
+    copied = apply(client, pv_desel["previewId"], ws2["etag"], user="u2")
+    assert copied.status_code == 200 and copied.json()["data"]["mode"] == "copied"
+    u2_after = store.library_quota_snapshot("t1", "u2", clock.iso)
+    assert u2_after["dailyPayloadWrites"] == u2_before["dailyPayloadWrites"] + 1
+
+
+def test_memory_large_export_deduplicates_payload_bytes_and_preserves_replay_meta(env):
+    """Unique >4 KiB replay payload bytes are counted once per user and clock-advanced replay keeps original meta."""
+    client, store, clock, ws = env
+    big = {**sample_widget(ws["workspace"]), "purpose": "dedup " + ("z" * 4500)}
+    asset, etag = create_widget(client, ws, canExport=True, payload=big, title="dedup-exp")
+    rel = publish(client, asset, etag, "tenant_published").json()["data"]["release"]
+
+    u2_before = store.library_quota_snapshot("t1", "u2", clock.iso)
+    k1 = idem()
+    r1 = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": k1}))
+    assert r1.status_code == 200
+    u2_after_1 = store.library_quota_snapshot("t1", "u2", clock.iso)
+    assert u2_after_1["dailyPayloadWrites"] == u2_before["dailyPayloadWrites"] + 1
+    delta1 = u2_after_1["retainedPayloadBytes"] - u2_before["retainedPayloadBytes"]
+    assert delta1 > 4500
+
+    # Second export with a NEW key of identical bytes -> only descriptor receipt bytes added, 0 extra dailyPayloadWrites
+    k2 = idem()
+    r2 = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": k2}))
+    assert r2.status_code == 200 and "Idempotency-Replayed" not in r2.headers
+    u2_after_2 = store.library_quota_snapshot("t1", "u2", clock.iso)
+    assert u2_after_2["dailyPayloadWrites"] == u2_after_1["dailyPayloadWrites"]
+    delta2 = u2_after_2["retainedPayloadBytes"] - u2_after_1["retainedPayloadBytes"]
+    assert 0 < delta2 <= 4096
+
+    # Clock advance + replay of k1 preserves original meta.snapshot_at and full body
+    clock.iso = "2026-06-22T18:00:00Z"
+    rep = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": k1}))
+    assert rep.status_code == 200 and rep.headers["Idempotency-Replayed"] == "true"
+    assert rep.json() == r1.json()
+    assert rep.json()["meta"]["snapshot_at"] == "2026-06-22T10:00:00Z"
+

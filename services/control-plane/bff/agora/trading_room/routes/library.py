@@ -57,7 +57,15 @@ def build_library_router(ctx: TradingRoomRouteContext) -> APIRouter:
             response.headers["ETag"] = result.etag
         response.status_code = result.status_code if status is None else status
         data = guard(lambda: library.render_result(result, identity))
-        return {"data": data, "meta": ctx._meta(capability="agora.library.v1", etag=result.etag, **(meta or {}))}
+        return {
+            "data": data,
+            "meta": ctx._meta(
+                capability="agora.library.v1",
+                snapshot_at=result.created_at,
+                etag=result.etag,
+                **(meta or {}),
+            ),
+        }
 
     def finish_workspace(result: AtomicCommitResult, response: Response, identity: Any) -> Dict[str, Any]:
         if result.replayed:
@@ -70,9 +78,15 @@ def build_library_router(ctx: TradingRoomRouteContext) -> APIRouter:
         extra = {k: body[k] for k in ("mode", "draftAssetId") if body.get(k)}
         etag = result.etag or _workspace_etag(workspace)
         response.headers["ETag"] = etag
+        response.status_code = result.status_code
         return {"data": {"installation": installation, "installationId": body.get("installationId"), "workspace": workspace,
                          "version": version, **extra},
-                "meta": ctx._meta(capability="agora.library.v1", etag=etag, workspace_id=workspace["id"])}
+                "meta": ctx._meta(
+                    capability="agora.library.v1",
+                    snapshot_at=result.created_at,
+                    etag=etag,
+                    workspace_id=workspace["id"],
+                )}
 
     # ---- search / assets -------------------------------------------------
 

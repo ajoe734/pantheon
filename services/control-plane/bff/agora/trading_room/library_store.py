@@ -13,6 +13,7 @@ Atomicity model (SD_FREEZE_LIBRARY_PERSISTENCE v2.3 §1.1 / §1.5):
 from __future__ import annotations
 
 import copy
+import hashlib
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -26,10 +27,12 @@ from .library_models import (
     IdempotencyPayloadMismatchError,
     LibraryError,
     WorkspaceCasConflictError,
+    canonical_json,
     json_bytes,
     quota_error,
     validation,
 )
+from .library_pg import INLINE_RECEIPT_BODY_BYTES, replay_descriptor
 
 PREVIEW_SOURCE_KIND = "library_install"
 _PREVIEW_STATUS = {"preview": "preview", "applied": "accepted", "consumed": "accepted", "expired": "cancelled"}
@@ -505,7 +508,35 @@ class LibraryStoreMixin:
             status_code=int(row["response_status"]),
             etag=row.get("response_etag"),
             response_body=copy.deepcopy(row["response_body"]),
+            created_at=row.get("created_at"),
         )
+
+    def receipt_storage_plan(
+        self, tenant_id: str, user_id: str, body: Dict[str, Any], *, now: str
+    ) -> Tuple[int, bool]:
+        """Parity with ``library_pg.receipt_storage_plan``: exact added bytes and whether a new >4 KiB payload is written."""
+        now_iso = _norm(now)
+        raw = canonical_json(body).encode("utf-8")
+        if len(raw) > B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES:
+            raise LibraryError(
+                413, "REQUEST_TOO_LARGE", "idempotency_response_too_large",
+                f"Response exceeds the {B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES}-byte immutable replay payload cap",
+            )
+        if len(raw) <= INLINE_RECEIPT_BODY_BYTES:
+            return min(4096, len(raw) + 256), False
+        body_sha = hashlib.sha256(raw).hexdigest()
+        desc = replay_descriptor(body_sha, len(raw))
+        receipt_bytes = min(4096, len(canonical_json(desc).encode("utf-8")) + 256)
+        prefix = f"{tenant_id}|{user_id}|"
+        exists = any(
+            k.startswith(prefix)
+            and r.get("payload_sha256") == body_sha
+            and str(r.get("expires_at") or "") > now_iso
+            for k, r in self._idempotency_receipts.items()
+        )
+        if exists:
+            return receipt_bytes, False
+        return receipt_bytes + len(raw), True
 
     def _record_receipt(
         self,
@@ -525,17 +556,29 @@ class LibraryStoreMixin:
         retained = sum(1 for key in self._idempotency_receipts if key.startswith(f"{tenant_id}|{user_id}|"))
         if retained >= B.IDEMPOTENCY_MAX_RETAINED_PER_USER:
             raise quota_error("library_quota_reached", "Idempotency receipt quota reached")
-        if json_bytes(body) > B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES:
+        raw = canonical_json(body).encode("utf-8")
+        if len(raw) > B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES:
             raise LibraryError(
                 413, "REQUEST_TOO_LARGE", "idempotency_response_too_large",
                 f"Response exceeds the {B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES}-byte immutable replay payload cap",
             )
+        inline = len(raw) <= INLINE_RECEIPT_BODY_BYTES
+        body_sha = hashlib.sha256(raw).hexdigest()
+        receipt_bytes = (
+            min(4096, len(raw) + 256)
+            if inline
+            else min(4096, len(canonical_json(replay_descriptor(body_sha, len(raw))).encode("utf-8")) + 256)
+        )
         self._idempotency_receipts[self._receipt_key(tenant_id, user_id, ctx)] = {
             "request_sha256": ctx.request_sha256,
             "state": "completed",
             "response_status": status,
             "response_etag": etag,
+            "response_mode": "inline" if inline else "immutable_refs",
             "response_body": copy.deepcopy(body),
+            "receipt_bytes": receipt_bytes,
+            "payload_sha256": None if inline else body_sha,
+            "payload_bytes": 0 if inline else len(raw),
             "created_at": now,
             "expires_at": _iso(_parse(now) + timedelta(seconds=B.IDEMPOTENCY_TTL_SECONDS)),
         }
@@ -592,6 +635,27 @@ class LibraryStoreMixin:
     def _receipt_bytes(r: Dict[str, Any]) -> int:
         return json_bytes(r)
 
+    def _receipts_retained_bytes(self, *, tenant_id: str, user_id: Optional[str] = None) -> int:
+        prefix = f"{tenant_id}|{user_id}|" if user_id is not None else f"{tenant_id}|"
+        total = 0
+        seen_payloads: Set[Tuple[str, str, str]] = set()
+        for key, row in self._idempotency_receipts.items():
+            if not key.startswith(prefix):
+                continue
+            if "receipt_bytes" not in row:
+                total += self._receipt_bytes(row)
+                continue
+            total += int(row["receipt_bytes"])
+            sha = row.get("payload_sha256")
+            pbytes = int(row.get("payload_bytes") or 0)
+            if sha and pbytes > 0:
+                parts = key.split("|", 2)
+                pkey = (parts[0], parts[1], str(sha))
+                if pkey not in seen_payloads:
+                    seen_payloads.add(pkey)
+                    total += pbytes
+        return total
+
     def user_retained_payload_bytes(self, tenant_id: str, user_id: str) -> int:
         """Revision payloads plus the user's idempotency receipts/replay payloads (32 MiB/user cap)."""
         total = sum(
@@ -599,8 +663,7 @@ class LibraryStoreMixin:
             for r in self._lib_revisions.values()
             if r["tenant_id"] == tenant_id and r["owner_user_id"] == user_id
         )
-        prefix = f"{tenant_id}|{user_id}|"
-        return total + sum(self._receipt_bytes(r) for k, r in self._idempotency_receipts.items() if k.startswith(prefix))
+        return total + self._receipts_retained_bytes(tenant_id=tenant_id, user_id=user_id)
 
     def tenant_retained_bytes(self, tenant_id: str) -> int:
         total = sum(int(r["payload_bytes"]) for r in self._lib_revisions.values() if r["tenant_id"] == tenant_id)
@@ -616,8 +679,7 @@ class LibraryStoreMixin:
         total += sum(json_bytes(r) for r in self.previews.values() if r.get("tenant_id") == tenant_id)
         total += sum(json_bytes(r) for r in self._lib_grants.values() if r.get("tenant_id") == tenant_id)
         total += sum(json_bytes(r) for r in self._lib_audit if r.get("tenant_id") == tenant_id)
-        prefix = f"{tenant_id}|"
-        total += sum(self._receipt_bytes(r) for k, r in self._idempotency_receipts.items() if k.startswith(prefix))
+        total += self._receipts_retained_bytes(tenant_id=tenant_id)
         return total
 
     def tenant_release_count(self, tenant_id: str) -> int:
@@ -641,7 +703,16 @@ class LibraryStoreMixin:
             ):
                 raise quota_error("library_quota_reached", "Library payload quota (32 MiB per user) reached")
         if self.tenant_retained_bytes(tenant_id) + add_bytes > self.effective_tenant_cap_bytes():
-            raise quota_error("library_quota_reached", "Library tenant aggregate storage cap reached")
+            self._prune(now, tenant_id=tenant_id)
+            if self.tenant_retained_bytes(tenant_id) + add_bytes > self.effective_tenant_cap_bytes():
+                raise quota_error("library_quota_reached", "Library tenant aggregate storage cap reached")
+
+    def _admit_payload_write(self, tenant_id: str, user_id: str, *, now: str) -> None:
+        day = now[:10]
+        user_row = self._quota_row(f"user:{tenant_id}:{user_id}", tenant_id, user_id, day)
+        if user_row["daily_payload_writes_count"] >= B.LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER:
+            raise quota_error("library_daily_quota_exceeded", "Daily Library payload-write quota reached")
+        user_row["daily_payload_writes_count"] += 1
 
     def _admit_mutation(
         self,
@@ -903,6 +974,7 @@ class LibraryStoreMixin:
         decision_entry: Optional[Dict[str, Any]] = None,
         idempotency: Optional[IdempotencyContext] = None,
         receipt_extra: Optional[Dict[str, Any]] = None,
+        status_code: int = 200,
         now: str,
     ) -> AtomicCommitResult:
         """CAS + workspace + version + proposal + decision + receipt in ONE commit."""
@@ -940,16 +1012,17 @@ class LibraryStoreMixin:
             }
             self._record_receipt(
                 tenant_id, user_id, idempotency,
-                status=200, etag=etag, body=body,
+                status=status_code, etag=etag, body=body,
                 ref={"workspaceId": workspace["id"], "versionId": version["id"]}, now=now,
             )
             return AtomicCommitResult(
                 replayed=False,
-                status_code=200,
+                status_code=status_code,
                 etag=etag,
                 response_body=body,
                 workspace=copy.deepcopy(workspace),
                 version=copy.deepcopy(version),
+                created_at=now,
             )
 
     def commit_library_workspace_operation(
@@ -1025,4 +1098,5 @@ class LibraryStoreMixin:
                 replayed=False, status_code=200, etag=etag, response_body=body,
                 workspace=copy.deepcopy(workspace), version=copy.deepcopy(version),
                 installation=copy.deepcopy(built.get("installation")),
+                created_at=now,
             )

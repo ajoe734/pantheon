@@ -36,7 +36,13 @@ def _test_entitlement(fn: Any) -> Any:
     return wrapped
 
 
-def make_app(store: TradingRoomStore, clock: Optional[Clock] = None, *, entitlement_fn: Any = None) -> TestClient:
+def make_app(
+    store: TradingRoomStore,
+    clock: Optional[Clock] = None,
+    *,
+    entitlement_fn: Any = None,
+    require_write_role: Any = None,
+) -> TestClient:
     clock = clock or Clock()
 
     def _bff_error(status_code: int, code: object, message: str, reason: str, **kw: Any) -> HTTPException:
@@ -54,7 +60,8 @@ def make_app(store: TradingRoomStore, clock: Optional[Clock] = None, *, entitlem
 
     app = FastAPI()
     app.include_router(create_trading_room_router(
-        extract_identity=_extract, require_read_role=lambda _i: None, require_write_role=lambda _i: None,
+        extract_identity=_extract, require_read_role=lambda _i: None,
+        require_write_role=require_write_role or (lambda _i: None),
         bff_error=_bff_error, utc_now=clock, trading_room_store=store, library_entitlement_fn=_test_entitlement(entitlement_fn),
     ))
     client = TestClient(app)

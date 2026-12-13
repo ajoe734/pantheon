@@ -1,0 +1,97 @@
+{
+  "task_id": "AGORA-VIZ-R2-LIB-INSTALL-REPLAY-BE-20261212",
+  "delivery_state": "Local verification ready for independent Codex PR review. No hosted actions, deployments, or hosted claims.",
+  "base": {
+    "target_dev": "origin/dev c4a92200e94a999d5b741ea06291c2b37dd48770",
+    "verified_dev_baselines": {
+      "pantheon": "9d37dcf7db26d77805a6a84e4ca71864379087e8",
+      "execute_plans": "53a0df641a175eee5bae795a2d539153d8aff79a"
+    },
+    "prerequisites_merged": [
+      "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208",
+      "AGORA-VIZ-R2-SPEC-CONSUMER-BE-20261212 (PR #8850, 092901ab083fd81731c1dda43a86fbceedfef986)"
+    ]
+  },
+  "pre_fix_reproduction": {
+    "env": "Unmodified origin/dev c4a92200e94a999d5b741ea06291c2b37dd48770 against isolated PostgreSQL 16 via scripts/disposable_container.py",
+    "findings": [
+      "installations/apply under LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER=baseline+1 and LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER=baseline returned HTTP 200 instead of 429; user retained bytes jumped 127245 -> 206695 while dailyPayloadWrites stayed 2 -> 2.",
+      "Advancing clock 10:00:00Z -> 12:34:56Z and replaying installations/apply drifted meta.snapshot_at from 10:00:00Z to 12:34:56Z.",
+      "Advancing clock 10:00:00Z -> 14:00:00Z and replaying POST /bff/agora/strategies/{id}/trading-room/proposals omitted Idempotency-Replayed header (None) and drifted meta.snapshot_at to 14:00:00Z."
+    ]
+  },
+  "changes": {
+    "library_models.py": "Added created_at: Optional[str] = None to AtomicCommitResult to carry original commit timestamp on fresh and replayed responses.",
+    "library_pg.py": "Added replay_descriptor and receipt_storage_plan (enforces 256 KiB IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES cap -> 413, counts unique >3500 B replay payloads once checking unexpired referencing receipts, uses exact UTF-8 byte lengths). Updated get_receipt to select created_at and populate AtomicCommitResult.created_at.",
+    "library_store.py": "Added receipt_storage_plan, _receipts_retained_bytes (deduplicating >3500 B payloads with exact PG parity), _admit_payload_write, and tenant-cap prune-before-reject in admit_payload_bytes (preserving exact storage-manifest.json bound_proof line). Propagated created_at and status_code in commit_workspace_mutation and commit_library_workspace_operation.",
+    "library_repository.py": "Added admit_payload_write and receipt_storage_plan to LibraryRepository protocol, PostgresLibraryRepository, and MemoryLibraryRepository; added tenant-cap prune-before-reject in PostgresLibraryRepository.admit_payload_bytes.",
+    "library_service.py": "Added _admit_receipt_quota inside the existing UoW transaction. _commit runs it after append_audit before record_receipt (admitting >3500 B replay payloads and charging daily_payload_writes_count once; inline create_widget receipts unchanged). _apply_ws passes metadata_bytes=json_bytes(body) to admit_mutation, charges 1 admit_payload_write on copied partial-selection drafts, runs _admit_receipt_quota (never double-charging dailyPayloadWrites), and re-checks copied draft ownership on replay.",
+    "routes/common.py": "Extended TradingRoomRouteContext._meta to accept optional snapshot_at so replayed routes preserve original committed snapshot_at.",
+    "routes/library.py": "Updated finish and finish_workspace to pass snapshot_at=result.created_at and set response.status_code=result.status_code.",
+    "service.py": "Extended _MutationState with committed_etag, committed_at, response_status; added response_etag_or and response_snapshot_at. Reset _MUTATION before idempotency-key short-circuit so non-idempotent follow-ups cannot inherit stale replay state. Preserved proposalSnapshot and rollbackOfVersionSnapshot in workspace receipts; re-checked proposal ownership on create_workspace_proposal replay; removed dead _truncated live-state reconstruction decoders (_latest_rejection, _dec_widget_proposal, _dec_ws_proposal_reject, _dec_widget_reject) and added _assert_immutable_replay_body failing closed with 409 library_replay_snapshot_missing.",
+    "routes/workspaces.py": "Added _mark_replay(ctx, response) to all 5 previously missing routes (create_workspace_proposal, reject_workspace_proposal, create_widget_revision_proposal, reject_widget_revision_proposal, evaluate_workspace_revision_triggers), passed snapshot_at=ctx.service.response_snapshot_at() on all 13 mutating routes, and preserved committed ETag via response_etag/response_etag_or."
+  },
+  "legacy_cleanup": {
+    "removed": [
+      "Dead _truncated live-state reconstruction branches and helper decoders (_latest_rejection, _dec_widget_proposal, _dec_ws_proposal_reject, _dec_widget_reject) in service.py; any legacy _truncated receipt stub now fails closed with HTTP 409 library_replay_snapshot_missing."
+    ],
+    "retained_and_justified": [
+      "service.py::_shape_replay retains fallback lookup by proposalId/rollbackOfVersionId only when a pre-existing DB receipt lacks proposalSnapshot or rollbackOfVersionSnapshot (zero rewrite of historical receipts; new receipts always embed immutable snapshots).",
+      "library_store.py::_receipts_retained_bytes retains _receipt_bytes fallback when legacy in-memory test dicts omit receipt_bytes."
+    ]
+  },
+  "runtime_budget": {
+    "writers": "No new persistent writer, table, counter, shadow receipt, job, queue, cache, or dependency. Uses existing storage-manifest.json writers: library_quota_usage, trading_room_idempotency, trading_room_idempotency_payloads.",
+    "cadence": "User HTTP mutations only; existing caps <= 200 mutations/user/UTC day and <= 20 payload writes/user/UTC day now also enforced on _apply_ws and >3500 B replay payload commits. Replays perform 0 writes and 0 quota increments.",
+    "size_and_count": "Inline receipt <= 3500 B (4 KiB logical receipt row); >3500 B exact immutable replay payload stored once per (tenant_id, user_id, payload_sha256, shape, serializer) up to IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES (262144 B, 413 pre-commit); <= 1400 receipts/user. Workspace accept/rollback receipts add immutable proposalSnapshot / rollbackOfVersionSnapshot inside the same <= 262144 B payload budget (0 extra rows).",
+    "growth_per_day": "Bounded at existing manifest scale (1000 users): <= 20000 payload writes/day (<= 4.88 GiB/day gross before deduplication and cleanup); tightening _apply_ws closes the prior unbounded bypass.",
+    "caps": "Unchanged: 32 MiB/user retained payload bytes, 64 GiB/tenant aggregate bytes, 20 payload writes/user/day, 200 mutations/user/day, 16 KiB per-op metadata, 256 KiB replay payload, 1400 receipts/user.",
+    "cleanup": "Unchanged LibraryStoreMixin._prune (daily + quota-pressure in commit path, including tenant-cap pressure): receipts expire after 7 days and unreferenced replay payloads are deleted in the same transaction; superseded revisions/retired releases/audit prune after 30 days; revoked tombstones stay permanent."
+  },
+  "tests_and_verification": [
+    {
+      "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; ... pytest -q services/control-plane/bff/agora/trading_room/' (real isolated PostgreSQL 16)",
+      "result": "283 passed, 0 failed, 0 skipped, 4 warnings in 328.29s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py tests/agora_write_owner/",
+      "result": "120 passed, 0 failed, 0 skipped, 3 warnings in 81.07s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q tests/contracts/test_agora_registry_v3_bundle.py services/control-plane/bff/agora/trading_data/test_p0_wiring.py",
+      "result": "45 passed, 0 failed, 0 skipped, 3 warnings in 21.00s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/test_widget_runtime_status.py",
+      "result": "11 passed, 0 failed, 1 skipped (TEST_DATABASE_URL unset in standalone invocation), 3 warnings in 5.71s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "result": "passed=true, entries=394, failures=[] (exit 0)"
+    },
+    {
+      "cmd": "git diff --check && python3 scripts/git/diff_budget.py --base origin/dev",
+      "result": "clean; evidence file under 400-line cap (exit 0)"
+    }
+  ],
+  "new_tests": {
+    "test_library_normalized_pg.py": [
+      "test_pg16_install_upgrade_rollback_quota_limits_thresholds_and_atomic_rollback (real HTTP + PG16 install/upgrade/rollback under user byte cap including exact N-1 vs N threshold edge, tenant cap, daily payload-write limit, injected mid-TX fault full rollback, single-charge replay)",
+      "test_pg16_clock_advance_replay_preserves_metadata_body_etag_and_4kib_rule (clock advance +3h15m + PG16 store restart across workspace proposal create/accept/reject, inline library create, >4 KiB export/install/layout/widget-revision/rollback, 4 KiB DB split assertion, >256 KiB 413 pre-commit rollback)",
+      "test_pg16_replay_negative_controls_stale_conflict_revoked_pins_and_concurrent_cas (WidgetSpec 2.2 + ChartSpec 2.1 exact pin preservation across install/upgrade, concurrent CAS [200, 412] with +1 dailyPayloadWrites, 409 key/body/If-Match conflicts, per-request write-role 403, revoked share grant 404, revoked workspace access 404, legacy _truncated stub 409 fail-closed)",
+      "test_migration_creates_ten_library_tables_and_is_idempotent (updated stale single-file migration ledger assertion to verify all migrations in library_pg.migration_files(), including 002_agora_plugin_runtime_records.sql)"
+    ],
+    "test_library_persistence.py": [
+      "test_memory_install_upgrade_rollback_quota_and_desel_single_payload_write (memory parity for _apply_ws user/daily caps, atomic rollback, clock-advance replay, and partial-selection copied draft charging exactly 1 dailyPayloadWrite)",
+      "test_memory_large_export_deduplicates_payload_bytes_and_preserves_replay_meta (unique >4 KiB replay payload deduplication across keys + clock-advance meta preservation)"
+    ],
+    "test_workspace_atomic_cas.py": [
+      "test_memory_clock_advance_workspace_proposals_and_mutations_preserve_meta_headers_and_snapshots (clock-advance replay across proposal create/accept/reject, widget revision create/accept, rollback, triggers, post-mutation snapshot immutability, non-idempotent follow-up isolation, legacy _truncated 409 fail-closed)"
+    ]
+  },
+  "residual_findings": [
+    "Out-of-scope routes/decisions.py (record_trader_decision) and routes/intents.py (submit_intent_handoff, withdraw_trading_intent) use @idempotent_receipt_call in service.py (which now stores created_at and marks _mstate().replayed) but those two route files are outside this task's scoped artifacts and do not yet emit Idempotency-Replayed: true or pass snapshot_at=ctx.service.response_snapshot_at() to ctx._meta(...). Follow-up needed under RC4.",
+    "Pre-existing dev defect under real PG16 in test_library_normalized_pg.py::test_migration_creates_ten_library_tables_and_is_idempotent (hardcoded 001 migration list missed 002_agora_plugin_runtime_records.sql) was fixed within this scoped test file.",
+    "Hosted same-pair quota, replay, and installation readback stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208."
+  ]
+}

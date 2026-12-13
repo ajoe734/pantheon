@@ -2004,8 +2004,14 @@ class TradingRoomRouteContext:
         if self.require_write_role is not None:
             self.require_write_role(identity)
 
-    def _meta(self, capability: str = "agora.trading.v1", **extra: Any) -> Dict[str, Any]:
-        meta = {"snapshot_at": self.utc_now(), "capability": capability}
+    def _meta(
+        self,
+        capability: str = "agora.trading.v1",
+        *,
+        snapshot_at: Optional[str] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        meta = {"snapshot_at": snapshot_at or self.utc_now(), "capability": capability}
         meta.update({key: value for key, value in extra.items() if value is not None})
         return meta
 

@@ -309,6 +309,30 @@ class LibraryService:
             "expires_at": _iso_after(now, B.AUDIT_RETENTION_SECONDS),
         }
 
+    def _admit_receipt_quota(
+        self,
+        caller: Dict[str, Any],
+        idem: Optional[IdempotencyContext],
+        body: Dict[str, Any],
+        *,
+        now: str,
+        payload_write_charged: bool,
+        include_inline_bytes: bool,
+    ) -> bool:
+        """Apply existing byte and daily payload-write caps to the receipt about to be persisted."""
+        if idem is None:
+            return payload_write_charged
+        add_bytes, writes_new_payload = self.repo.receipt_storage_plan(
+            caller["tenant_id"], caller["user_id"], body, now=now,
+        )
+        large_receipt = writes_new_payload or json_bytes(body) > INLINE_RECEIPT_BODY_BYTES
+        if large_receipt or include_inline_bytes:
+            self.repo.admit_payload_bytes(caller["tenant_id"], caller["user_id"], add_bytes, now=now)
+        if writes_new_payload and not payload_write_charged:
+            self.repo.admit_payload_write(caller["tenant_id"], caller["user_id"], now=now)
+            return True
+        return payload_write_charged
+
     def _commit(
         self,
         caller: Dict[str, Any],
@@ -342,9 +366,6 @@ class LibraryService:
                     now=now, payload_write=payload_write, metadata_bytes=metadata_bytes,
                 )
                 result = fn()
-                body_bytes = json_bytes(result.body)
-                if idem is not None and body_bytes > INLINE_RECEIPT_BODY_BYTES:
-                    self.repo.admit_payload_bytes(caller["tenant_id"], caller["user_id"], body_bytes, now=now)
                 self.repo.append_audit(
                     self._build_audit_row(
                         tenant_id=caller["tenant_id"], actor=caller["user_id"], operation_id=op,
@@ -352,13 +373,17 @@ class LibraryService:
                         fields=result.audit,
                     )
                 )
+                self._admit_receipt_quota(
+                    caller, idem, result.body, now=now,
+                    payload_write_charged=payload_write, include_inline_bytes=False,
+                )
                 self.repo.record_receipt(
                     caller["tenant_id"], caller["user_id"], idem,
                     status=result.status, etag=result.etag, body=result.body, ref=result.ref, now=now,
                 )
                 return AtomicCommitResult(
                     replayed=False, status_code=result.status, etag=result.etag,
-                    response_body=copy.deepcopy(result.body),
+                    response_body=copy.deepcopy(result.body), created_at=now,
                 )
         except IdempotencyPayloadMismatchError as exc:
             raise LibraryError(
@@ -2081,9 +2106,12 @@ class LibraryService:
                         wid = str(replay.response_body.get("workspaceId") or "")
                         if wid:
                             self._load_workspace(wid, identity)
+                        if replay.response_body.get("mode") == "copied" and replay.response_body.get("draftAssetId"):
+                            self._load_asset(str(replay.response_body["draftAssetId"]), caller, owner_only=True)
                         return replay
                 self.repo.admit_mutation(
-                    caller["tenant_id"], caller["user_id"], now=now, payload_write=False, metadata_bytes=0
+                    caller["tenant_id"], caller["user_id"],
+                    now=now, payload_write=False, metadata_bytes=json_bytes(body),
                 )
                 prev = self.preview_port.get_preview(preview_id)
                 if prev is None or prev["tenant_id"] != caller["tenant_id"] or prev["user_id"] != caller["user_id"]:
@@ -2095,6 +2123,7 @@ class LibraryService:
                     built = build(ws_tx, current_ws)
                     captured["audit"] = built.get("audit") or {}
                     captured["ref"] = built.get("ref") or {}
+                    captured["payload_written"] = bool((built.get("body") or {}).get("mode") == "copied")
                     return built
 
                 result = self.workspace_port.commit_library_workspace_operation(
@@ -2102,6 +2131,10 @@ class LibraryService:
                     now=now, correlation_id=corr, idempotency=None, workspace_id=workspace_id,
                     expected_etag=if_match, etag_of=self._etag_of, build_fn=wrapped_build,
                 )
+                payload_write_charged = False
+                if captured.get("payload_written"):
+                    self.repo.admit_payload_write(caller["tenant_id"], caller["user_id"], now=now)
+                    payload_write_charged = True
                 ws_id = result.workspace["id"] if result.workspace else workspace_id
                 ver_id = result.version["id"] if result.version else None
                 audit_fields = {**captured.get("audit", {}), "workspace_id": ws_id, "workspace_version_id": ver_id}
@@ -2111,6 +2144,10 @@ class LibraryService:
                         operation_type=op_type, correlation_id=corr, now=now, outcome="succeeded",
                         fields=audit_fields,
                     )
+                )
+                self._admit_receipt_quota(
+                    caller, idem, result.response_body, now=now,
+                    payload_write_charged=payload_write_charged, include_inline_bytes=True,
                 )
                 self.repo.record_receipt(
                     caller["tenant_id"], caller["user_id"], idem,

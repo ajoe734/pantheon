@@ -347,6 +347,53 @@ def load_receipt_payload(
     return json.loads(raw.decode("utf-8"))
 
 
+def replay_descriptor(body_sha: str, body_bytes: int) -> Dict[str, Any]:
+    return {
+        "descriptor_version": "agora.idempotency-replay.v1",
+        "response_shape_id": RECEIPT_SHAPE_ID,
+        "serializer_version": RECEIPT_SERIALIZER,
+        "body_sha256": body_sha,
+        "body_bytes": body_bytes,
+        "refs": [{"kind": "receipt_payload", "sha256": body_sha, "payload_bytes": body_bytes}],
+    }
+
+
+def receipt_storage_plan(
+    conn: Any,
+    schema: str,
+    tenant_id: str,
+    user_id: str,
+    body: Dict[str, Any],
+    *,
+    now: str,
+) -> Tuple[int, bool]:
+    """Return ``(added_bytes, writes_new_replay_payload)`` for persisting ``body`` as a receipt."""
+    raw = canon_json(body).encode("utf-8")
+    if len(raw) > B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES:
+        raise LibraryError(
+            413, "REQUEST_TOO_LARGE", "idempotency_response_too_large",
+            f"Response exceeds the {B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES}-byte immutable replay payload cap",
+        )
+    if len(raw) <= INLINE_RECEIPT_BODY_BYTES:
+        return min(4096, len(raw) + 256), False
+    body_sha = hashlib.sha256(raw).hexdigest()
+    descriptor = replay_descriptor(body_sha, len(raw))
+    receipt_bytes = min(4096, len(canon_json(descriptor).encode("utf-8")) + 256)
+    tbl = qtable(schema, "trading_room_idempotency")
+    ptbl = qtable(schema, "trading_room_idempotency_payloads")
+    exists = conn.execute(
+        f"SELECT 1 FROM {ptbl} p WHERE p.tenant_id=%s AND p.user_id=%s AND p.payload_sha256=%s "
+        "AND p.response_shape_id=%s AND p.serializer_version=%s AND EXISTS ("
+        f"SELECT 1 FROM {tbl} r WHERE r.tenant_id=p.tenant_id AND r.user_id=p.user_id "
+        "AND r.replay_payload_sha256=p.payload_sha256 AND r.replay_payload_shape_id=p.response_shape_id "
+        "AND r.replay_payload_serializer_version=p.serializer_version AND r.expires_at > %s)",
+        (tenant_id, user_id, body_sha, RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, parse_ts(norm_ts(now))),
+    ).fetchone()
+    if exists is not None:
+        return receipt_bytes, False
+    return receipt_bytes + len(raw), True
+
+
 def get_receipt(
     conn: Any,
     schema: str,
@@ -362,6 +409,7 @@ def get_receipt(
     tbl = qtable(schema, "trading_room_idempotency")
     row = conn.execute(
         "SELECT request_sha256, state, response_status, response_etag, response_mode, response_body, "
+        f"to_char(created_at AT TIME ZONE 'UTC', '{_TS_FMT}'), "
         f"to_char(expires_at AT TIME ZONE 'UTC', '{_TS_FMT}') "
         f"FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
         "AND resource_scope_id=%s AND idempotency_key=%s",
@@ -369,7 +417,7 @@ def get_receipt(
     ).fetchone()
     if row is None:
         return None
-    req_sha, state, status, etag, mode, body, expires_at = row
+    req_sha, state, status, etag, mode, body, created_at, expires_at = row
     if state == "completed" and str(expires_at or "") <= now_iso:
         conn.execute(
             f"DELETE FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
@@ -393,6 +441,7 @@ def get_receipt(
         status_code=int(status),
         etag=etag,
         response_body=body,
+        created_at=str(created_at) if created_at else None,
     )
 
 
@@ -459,14 +508,7 @@ def save_receipt(
             "ON CONFLICT DO NOTHING",
             (tenant_id, user_id, body_sha, RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, raw, len(raw)),
         )
-        descriptor = {
-            "descriptor_version": "agora.idempotency-replay.v1",
-            "response_shape_id": RECEIPT_SHAPE_ID,
-            "serializer_version": RECEIPT_SERIALIZER,
-            "body_sha256": body_sha,
-            "body_bytes": len(raw),
-            "refs": [{"kind": "receipt_payload", "sha256": body_sha, "payload_bytes": len(raw)}],
-        }
+        descriptor = replay_descriptor(body_sha, len(raw))
         conn.execute(
             f"INSERT INTO {tbl} (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, "
             "request_sha256, state, response_status, response_etag, response_mode, replay_descriptor, "
@@ -475,7 +517,8 @@ def save_receipt(
             "receipt_bytes, created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,"
             "'immutable_refs',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (*common, Jsonb(descriptor), body_sha, len(raw), RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, body_sha,
-             RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, min(4096, len(canon_json(descriptor)) + 256), c_at, e_at),
+             RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER,
+             min(4096, len(canon_json(descriptor).encode("utf-8")) + 256), c_at, e_at),
         )
 
 
