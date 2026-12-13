@@ -11944,6 +11944,7 @@ def main(argv: list[str]) -> int:
     if command == "recover":
         if args:
             raise SystemExit("Usage: recover")
+        committed_state: dict[str, Any] | None = None
         try:
             config = load_config()
             with runtime_state_lock(config, shared=True):
@@ -11962,7 +11963,7 @@ def main(argv: list[str]) -> int:
                             archive_recovered = recover_status_archive_outbox(state)
                             activity_recovered = recover_status_activity_outbox(state)
                             if archive_recovered or activity_recovered:
-                                refresh_derived_status_views(state)
+                                committed_state = deepcopy(state)
                         except ActivityAuditInvariantError:
                             raise
                         except RuntimeError as exc:
@@ -11990,6 +11991,12 @@ def main(argv: list[str]) -> int:
         except ActivityAuditInvariantError as exc:
             _emit_fail_closed(exc)
             return 2
+        if committed_state is not None:
+            try:
+                refresh_derived_status_views_if_current(committed_state)
+            except ActivityAuditInvariantError as exc:
+                _emit_fail_closed(exc)
+                return 2
         print(
             json.dumps(
                 {

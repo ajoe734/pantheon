@@ -2847,16 +2847,43 @@ def _normalize_activity_boundary_predecessor_path(
     return predecessor
 
 
-def _normalize_activity_lineage_archive_path(log_path: Path, value: Any) -> Path:
+def _normalize_activity_lineage_archive_path(
+    log_path: Path,
+    value: Any,
+    *,
+    verified_parents: set[Path] | None = None,
+    log_parent_abs: Path | None = None,
+) -> Path:
     relative = Path(str(value or ""))
     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
         raise RuntimeError("activity lineage archive path is invalid")
-    archive_path = _assert_no_symlink_components(
-        log_path.parent / relative,
-        source="activity lineage archive",
-    )
+    if verified_parents is not None:
+        parent_root = log_parent_abs if log_parent_abs is not None else log_path.parent.absolute()
+        candidate = parent_root / relative
+        if candidate.parent not in verified_parents:
+            _assert_no_symlink_components(
+                candidate.parent,
+                source="activity lineage archive",
+            )
+            verified_parents.add(candidate.parent)
+        try:
+            leaf_stat = candidate.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(leaf_stat.st_mode):
+                raise RuntimeError(
+                    f"activity lineage archive cannot include a symlink component: {candidate}"
+                )
+        archive_path = candidate
+    else:
+        parent_root = log_path.parent.absolute()
+        archive_path = _assert_no_symlink_components(
+            log_path.parent / relative,
+            source="activity lineage archive",
+        )
     try:
-        archive_path.relative_to(log_path.parent.absolute())
+        archive_path.relative_to(parent_root)
     except ValueError as exc:
         raise RuntimeError("activity lineage archive escapes status root") from exc
     if classify_source(archive_path) != "content_addressed":
@@ -2864,27 +2891,10 @@ def _normalize_activity_lineage_archive_path(log_path: Path, value: Any) -> Path
     return archive_path
 
 
-def _assert_content_addressed_archive_identity(
-    archive_path: Path,
-    payload_sha256: Any,
-) -> None:
-    match = re.fullmatch(r".+\.jsonl-([a-f0-9]{64})\.gz", archive_path.name)
-    if match is None or match.group(1) != payload_sha256:
-        raise RuntimeError(
-            "activity content-addressed archive basename digest mismatch"
-        )
+_CONTENT_ADDRESSED_ARCHIVE_RE = re.compile(r".+\.jsonl-([a-f0-9]{64})\.gz")
 
-
-def _validate_activity_rotation_lineage_row(
-    log_path: Path,
-    row: Any,
-    *,
-    expected_sequence: int,
-    previous_row: dict[str, Any] | None,
-    previous_lineage_sha256: str,
-    validate_archive: bool,
-) -> Path:
-    required = {
+_LINEAGE_REQUIRED_KEYS = frozenset(
+    {
         "record_type",
         "schema_version",
         "log_name",
@@ -2907,7 +2917,51 @@ def _validate_activity_rotation_lineage_row(
         "previous_lineage_sha256",
         "boundary_normalization",
     }
-    if not isinstance(row, dict) or set(row) != required:
+)
+
+_LINEAGE_DIGEST_KEYS = (
+    "archive_payload_sha256",
+    "archive_gzip_sha256",
+    "source_sha256",
+    "source_payload_sha256",
+    "tail_sha256",
+    "previous_lineage_sha256",
+)
+
+_LINEAGE_COUNT_KEYS = (
+    "archive_byte_count",
+    "archive_line_count",
+    "source_byte_count",
+    "source_line_count",
+    "tail_byte_count",
+    "tail_line_count",
+    "previous_sequence",
+)
+
+
+def _assert_content_addressed_archive_identity(
+    archive_path: Path,
+    payload_sha256: Any,
+) -> None:
+    match = _CONTENT_ADDRESSED_ARCHIVE_RE.fullmatch(archive_path.name)
+    if match is None or match.group(1) != payload_sha256:
+        raise RuntimeError(
+            "activity content-addressed archive basename digest mismatch"
+        )
+
+
+def _validate_activity_rotation_lineage_row(
+    log_path: Path,
+    row: Any,
+    *,
+    expected_sequence: int,
+    previous_row: dict[str, Any] | None,
+    previous_lineage_sha256: str,
+    validate_archive: bool,
+    verified_parents: set[Path] | None = None,
+    log_parent_abs: Path | None = None,
+) -> Path:
+    if not isinstance(row, dict) or set(row) != _LINEAGE_REQUIRED_KEYS:
         raise RuntimeError("activity lineage row schema is not exact")
     if (
         row.get("record_type") != ACTIVITY_ROTATION_LINEAGE_RECORD_TYPE
@@ -2916,25 +2970,10 @@ def _validate_activity_rotation_lineage_row(
         or row.get("sequence") != expected_sequence
     ):
         raise RuntimeError("activity lineage row identity is invalid")
-    for key in (
-        "archive_payload_sha256",
-        "archive_gzip_sha256",
-        "source_sha256",
-        "source_payload_sha256",
-        "tail_sha256",
-        "previous_lineage_sha256",
-    ):
+    for key in _LINEAGE_DIGEST_KEYS:
         if not isinstance(row.get(key), str) or len(str(row[key])) != 64:
             raise RuntimeError("activity lineage digest is invalid")
-    for key in (
-        "archive_byte_count",
-        "archive_line_count",
-        "source_byte_count",
-        "source_line_count",
-        "tail_byte_count",
-        "tail_line_count",
-        "previous_sequence",
-    ):
+    for key in _LINEAGE_COUNT_KEYS:
         if not isinstance(row.get(key), int) or int(row[key]) < 0:
             raise RuntimeError("activity lineage count is invalid")
     if row.get("previous_lineage_sha256") != previous_lineage_sha256:
@@ -3037,6 +3076,8 @@ def _validate_activity_rotation_lineage_row(
     archive_path = _normalize_activity_lineage_archive_path(
         log_path,
         row.get("archive_relative_path"),
+        verified_parents=verified_parents,
+        log_parent_abs=log_parent_abs,
     )
     _assert_content_addressed_archive_identity(
         archive_path,
@@ -3083,6 +3124,8 @@ def _load_activity_rotation_lineage_unlocked(
     seen_transactions: set[str] = set()
     seen_archives: set[Path] = set()
     boundary_count = 0
+    verified_parents: set[Path] = set()
+    log_parent_abs = log_path.parent.absolute()
     for expected_sequence, raw_line in enumerate(
         lineage_bytes.splitlines(keepends=True),
         start=1,
@@ -3104,6 +3147,8 @@ def _load_activity_rotation_lineage_unlocked(
             previous_row=previous_row,
             previous_lineage_sha256=prefix_hash.hexdigest(),
             validate_archive=validate_archives,
+            verified_parents=verified_parents,
+            log_parent_abs=log_parent_abs,
         )
         sequence = int(row["sequence"])
         transaction_id = str(row["transaction_id"])
@@ -3351,6 +3396,8 @@ def _validated_activity_rotation_resolution_row(
     archive_path = _normalize_activity_lineage_archive_path(
         log_path,
         row.get("archive_relative_path"),
+        verified_parents=verified_parents,
+        log_parent_abs=log_parent_abs,
     )
     _assert_content_addressed_archive_identity(
         archive_path,
@@ -4928,19 +4975,45 @@ def _recent_activity_sources_unlocked(
     )
     # Unregistered archives predate the lineage (timestamped legacy names sort
     # chronologically); they are still read so a duplicate cannot hide there.
-    registered_set = {path.resolve() for path in registered}
+    log_parent_resolved = log_path.parent.resolve()
+    parent_is_resolved = log_path.parent.absolute() == log_parent_resolved
+    registered_set = (
+        set(registered)
+        if parent_is_resolved
+        else {path.resolve() for path in registered}
+    )
     archive_dir = log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR
-    unregistered = [
-        path
-        for path in sorted(archive_dir.glob(f"{log_path.name}-*.gz"))
-        if path.resolve() not in registered_set
-    ]
+    archive_prefix = f"{log_path.name}-"
+    scandir_mtimes: dict[Path, float] = {}
+    unregistered: list[Path] = []
+    if archive_dir.is_dir():
+        with os.scandir(archive_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.startswith(archive_prefix) and name.endswith(".gz")):
+                    continue
+                entry_path = Path(entry.path)
+                is_symlink = entry.is_symlink()
+                if not is_symlink:
+                    scandir_mtimes[entry_path] = entry.stat(
+                        follow_symlinks=False
+                    ).st_mtime
+                candidate_key = (
+                    entry_path
+                    if (parent_is_resolved and not is_symlink)
+                    else entry_path.resolve()
+                )
+                if candidate_key not in registered_set:
+                    unregistered.append(entry_path)
+        unregistered.sort()
     sources: list[tuple[Path, bytes]] = []
     for path in [*unregistered, *registered]:
-        try:
-            modified = path.lstat().st_mtime
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"activity lineage archive is missing: {path}") from exc
+        modified = scandir_mtimes.get(path)
+        if modified is None:
+            try:
+                modified = path.lstat().st_mtime
+            except FileNotFoundError as exc:
+                raise RuntimeError(f"activity lineage archive is missing: {path}") from exc
         if modified < not_before:
             continue
         payload = _activity_archive_payload(path)[1]
