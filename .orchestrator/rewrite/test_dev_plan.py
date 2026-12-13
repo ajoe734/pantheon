@@ -282,6 +282,47 @@ def test_queued_overlapping_writer(sandbox):
     refused(journal, {"artifacts": ["src/lib/file.py"], "depends_on": ["other"]})
 
 
+def awaiting_hosted(key="prior"):
+    """Synthetic native handoff, peer approval, landed receipt and hosted hold."""
+    binding = dict(pr=37, head_sha="a" * 40, head_branch=f"task/{key}", base="dev")
+    manifest = api._default_evidence_manifest_artifact(key)
+    receipt = api.integration_receipt.IntegrationReceipt(
+        observation="performed_merge", task_generation=4, repository="ajoe734/pantheon",
+        target_branch="dev", pr=binding["pr"], head_sha=binding["head_sha"],
+        merge_commit_sha="b" * 40, observed_at=api.iso_now(),
+    )
+    return row(
+        key, status="blocked", waiting_for="Human/Ops", generation=4,
+        artifacts=["tests/", "tests/test_previous.py", manifest], review_file=manifest,
+        delivery_binding=dict(binding, kind="pull_request", base_sha="c" * 40,
+                              required_merge_method="MERGE",
+                              evidence_manifest=dict(path=manifest, blob_sha="d" * 40)),
+        review_binding=binding,
+        github_review_bridge=dict(binding, actor="Antigravity", repository=receipt.repository,
+                                  mode="pull_request_review", decision="approve", github_review_id=51,
+                                  review_proof_ref=f"refs/tags/pantheon-review/approve/{binding['head_sha']}"),
+        integration_receipt=receipt.as_dict(),
+        completion_tracks=dict(functional=dict(status="done", evidence=[manifest]),
+                               hosted=dict(status="external_wait")),
+    )
+
+
+def test_directory_handoff_keeps_real_hosted_dependency(sandbox):
+    prior = awaiting_hosted("upstream")
+    task = row("consumer", depends_on=["upstream"], dependency_tracks={"upstream": "hosted"})
+    journal = sandbox(task, prior)
+    changes = {"artifacts": ["tests/test_new.py"]}
+    refused(journal, changes | {"depends_on": []})
+    with transaction() as (state, events):
+        revise(state, changes)
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    saved, unchanged = store.load_snapshot(journal)["state"]["tasks"]
+    assert unchanged == prior
+    assert saved["depends_on"] == ["upstream"] and saved["dependency_tracks"] == {"upstream": "hosted"}
+    assert saved["artifacts"] == changes["artifacts"]
+
+
 def test_catalog_veto_even_when_ordered(sandbox):
     guard = dict(schema_version=1, program_id="suite", task_id="other", catalog_sha256="a" * 64,
                  artifact_scope=[dict(repo="pantheon", path="src/lib")], allowed_overlap_task_ids=[])
@@ -491,14 +532,18 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
         blockers.append(dict(task_id=source["id"], owner=source["owner"], status="open",
                              waiting_for=source["waiting_for"], created_at=source["last_update"],
                              message=source["next"]))
+    prior = awaiting_hosted()
+    held = dict(task_id=prior["id"], owner=prior["owner"], status="open",
+                waiting_for=prior["waiting_for"], message="collect external evidence")
     journal = sandbox(source, row("parent", artifacts=[], status="done" if resume else "todo"),
-                      blockers=blockers)
+                      prior, blockers=blockers + [held])
     cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
                live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
                scope="artifacts", work=str(api.STATUS_ROOT))
     base = revision(api.load_state(), "source")
     plan = dict(id="source", next="verify", reason="add coverage", brief="test the filter",
-                include=["tests/test_filter.py"], depends_on=["parent"], resume=resume)
+                include=["src/query.py", "src/index.py", "tests/test_filter.py"],
+                depends_on=["parent"], resume=resume)
     if resume:
         before = store.load_snapshot(journal)
         with pytest.raises(ValueError):
@@ -510,11 +555,12 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
     state = store.load_snapshot(journal)["state"]
     saved = state["tasks"][0]
     assert result["source"] == saved and saved["dev_bridge"] == source["dev_bridge"]
-    assert saved["generation"] == 2 and saved["artifacts"][-1] == "tests/test_filter.py"
+    assert state["tasks"][-1] == prior and state["blockers"][-1] == held
+    assert saved["generation"] == 2 and saved["artifacts"][-3:] == plan["include"]
     assert saved["brief"].endswith("test the filter") and saved["depends_on"] == ["parent"]
     if resume:
         assert saved["status"] == "in_progress" and "waiting_for" not in saved
-        blocker, = state["blockers"]
+        blocker = state["blockers"][0]
         assert blocker["status"] == "resolved" and blocker["resolution"] == proof
         native, shared = api.load_logs()
         assert native["type"] == "dev_plan_revised" and "status" not in native["changes"]

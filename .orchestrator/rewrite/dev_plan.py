@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -260,6 +261,71 @@ def _overlaps(api, left, right):
                for repo, path in left for r, p in right)
 
 
+def _validate_hosted_handoff(api, live, state, task):
+    """Prove a blocked peer has finished source work without closing its hosted track."""
+    key = task["id"]
+    generation = api.task_assignment_generation(task)
+    tracks = task["completion_tracks"]
+    _require(task["status"] == "blocked" and task.get("waiting_for")
+             and not api.has_terminal_fact(state, key)
+             and set(tracks) == api.task_archive_module.COMPLETION_TRACKS
+             and tracks["functional"]["status"] == "done"
+             and tracks["hosted"]["status"] == "external_wait",
+             f"conflicting writer: {key}")
+    evidence = tracks["functional"]["evidence"]
+    _require(isinstance(evidence, list) and evidence
+             and all(isinstance(ref, str) and ref.strip() for ref in evidence),
+             "missing functional evidence")
+    _require(not any(task.get(k) for k in (
+        "terminal_outcome", "delivery", "operator_acceptance", "review_decision_intent",
+        "review_decision_intent_recovery", "review_decision_resume", "review_requeue_intent",
+        "finalize_intent", "acceptance_review_request",
+    )), "unsettled or contradictory delivery")
+    _require(all(h["status"] == "done" for h in state.get("handoffs", []) if h["task_id"] == key),
+             "outstanding handoff")
+    for blocker in state.get("blockers", []):
+        if blocker["task_id"] != key or blocker["status"] == "resolved":
+            continue
+        _require(blocker["status"] == "open" and blocker["owner"] == task["owner"]
+                 and blocker["waiting_for"] == task["waiting_for"]
+                 and blocker.get("task_generation", generation) == generation
+                 and blocker.get("blocker_kind", "external") == "external"
+                 and not blocker.get("dependency_id"), "contradictory blocker")
+
+    api._dependency_contract_validate_worker_recovery(key, task)
+    api.validate_reassignment_runtime_admission(key)
+    delivery = api.require_current_pr_delivery_binding(task, action="share directory scope")
+    review = task["review_binding"]
+    api.validate_delivery_binding_for_approval(task, review)
+    prefix = live["branch_workflow"].get("task_branch_prefix", "task/")
+    _require(api.validate_task_repository_scope(live, task) == "pantheon"
+             and task.get("project", "pantheon") == "pantheon"
+             and task.get("environment", "dev") == "dev"
+             and task.get("target_branch", "dev") == delivery["base"] == "dev"
+             and re.fullmatch(re.escape(prefix + key) + r"(?:-v[0-9]+)?", delivery["head_branch"]),
+             "foreign delivery")
+    api.validate_review_manifest_contract_path(task, live, repository_id="pantheon",
+                                               review_file=task["review_file"])
+    _require(api.canonical_agent_name(task["owner"]) != api.canonical_agent_name(task["reviewer"])
+             and api.exact_head_acceptance_available(task, live), "missing independent review")
+    if api.GITHUB_REVIEW_BRIDGE_KEY in task:
+        api._github_review_bridge_module().validate_result_evidence(
+            task[api.GITHUB_REVIEW_BRIDGE_KEY], repository=api.repository_slug(live, "pantheon"),
+            actor=task["reviewer"], decision="approve", binding=review,
+        )
+
+    # The integrator may consume historical receipts across reassignment.
+    # Releasing a source conflict requires proof for this assignment itself.
+    receipt = api.integration_receipt.parse_integration_receipt(task["integration_receipt"])
+    _require(receipt and receipt["task_generation"] == generation
+             and api.integration_receipt.integration_receipt_consumes_candidate(task, config=live)
+             and task.get("merge_sha", receipt["merge_commit_sha"]) == receipt["merge_commit_sha"]
+             and all(record.get(field, generation) == generation
+                     for record in (delivery, review, *tracks.values())
+                     for field in ("generation", "task_generation")),
+             "missing or stale landed receipt")
+
+
 def _validate_writers(api, live, state, tasks, candidate, runtime):
     key = candidate["id"]
     api.enforce_artifact_conflict_admission(state, candidate)
@@ -290,8 +356,19 @@ def _validate_writers(api, live, state, tasks, candidate, runtime):
         if other == key or not _overlaps(api, added, scope):
             continue
         ordered = other in after[key] or key in after[other]
-        _require(ordered and tasks[other]["status"] in {"todo", "blocked"},
-                 f"conflicting writer: {other}")
+        peer = tasks[other]
+        guard = peer.get("artifact_conflict_guard")
+        # Normalization can expose a slash alias the native catalog check missed.
+        _require(guard is None or key in guard["allowed_overlap_task_ids"], "catalog veto")
+        _require(peer["status"] in {"todo", "blocked"}, f"conflicting writer: {other}")
+        if not ordered:
+            # Only inherited directory coverage. An explicit file, wildcard
+            # intersection or reverse overlap still needs writer ordering.
+            _require(all(Path(parent) in Path(path).parents
+                         for repo, path in added for r, parent in scope
+                         if repo == r and api._artifact_paths_overlap(path, parent)),
+                     f"conflicting writer: {other}")
+            _validate_hosted_handoff(api, live, state, peer)
         affected.add(other)
     api._dependency_contract_runtime_fence(runtime, affected, tasks)
 
