@@ -30807,6 +30807,476 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             carry_receipt_on_event=True,
         )
 
+    def test_p1_materialized_todo_post_start_retry_progresses_and_rejects_unproven_bypasses(self) -> None:
+        def _seed_g3_reassigned_case(
+            *,
+            task_status: str,
+            with_receipt: bool = True,
+            previous_status: str | None = None,
+            extra_tasks: list[dict[str, Any]] | None = None,
+        ) -> str | None:
+            self.setUp()
+            prev_st = previous_status if previous_status is not None else task_status
+            task = task_fixture("TASK-A", status=task_status, owner="Codex", reviewer="Codex2")
+            task["generation"] = 3
+            payload: dict[str, Any] = {"tasks": [task], "blockers": [], "handoffs": []}
+            receipt_id: str | None = None
+            if with_receipt:
+                g1_task = task_fixture("TASK-A", status=prev_st, owner="Codex", reviewer="Codex2")
+                g1_task["generation"] = 1
+                lost_reason = (
+                    supervisor.REASON_OWNED_READY
+                    if prev_st == "todo"
+                    else supervisor.REASON_OWNED_IN_PROGRESS
+                )
+                lost_worker = {
+                    "run_id": "run-lost-TASK-A",
+                    "queue_event_id": "evt-lost-TASK-A",
+                    "agent_id": "codex",
+                    "logical_agent_id": "codex",
+                    "provider": "codex",
+                    "lease_acquired_at": "2026-12-13T00:00:00Z",
+                    "lease_expires_at": "2026-12-13T00:05:00Z",
+                    "process_generation": "pg-lost-TASK-A",
+                    "request_snapshot": {"reason": lost_reason},
+                }
+                receipt = worker_recovery.build_lost_lease_receipt(
+                    self.config,
+                    lost_worker,
+                    g1_task,
+                    reason_kind="worker_process_missing",
+                    reason="simulated lost worker lease",
+                    detected_at="2026-12-13T00:06:00Z",
+                    status="pending",
+                )
+                self.assertTrue(worker_recovery.validate_lost_lease_receipt(receipt))
+                receipt["status"] = "reassigned"
+                receipt["fence_generation"] = 2
+                receipt["replacement"] = {
+                    "role": "owner",
+                    "agent": "Codex",
+                    "owner": "Codex",
+                    "reviewer": "Codex2",
+                    "task_generation": 3,
+                    "queue_event_id": None,
+                    "worker_run_id": None,
+                }
+                self.assertTrue(worker_recovery.validate_lost_lease_receipt(receipt))
+                receipt_id = str(receipt["receipt_id"])
+                task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+                    "receipt_id": receipt_id,
+                    "status": "reassigned",
+                    "task_generation": 1,
+                    "fence_generation": 2,
+                    "replacement_generation": 3,
+                }
+                payload[supervisor.WORKER_RECOVERY_RECEIPTS_KEY] = {receipt_id: receipt}
+            if extra_tasks:
+                payload["tasks"].extend(extra_tasks)
+            self._seed_canonical(payload)
+            return receipt_id
+
+        def _run_cycles_with_adapter_spy(
+            run_ids: list[str],
+            *,
+            cycles: int,
+            crash_before_flush_first: bool = False,
+        ) -> list[tuple[str, str, str]]:
+            delivered: list[tuple[str, str, str]] = []
+            idx = {"n": 0}
+
+            def _next_run(_req) -> str:
+                val = run_ids[min(idx["n"], len(run_ids) - 1)]
+                idx["n"] += 1
+                return val
+
+            for cycle_idx in range(cycles):
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=_next_run)
+                with stack, self._real_ai_status_bridge() as real_drain:
+                    fake_adapter = supervisor.build_adapter("codex", config=self.config)
+                    orig_deliver = fake_adapter.deliver
+
+                    def _spy_deliver(req, _orig=orig_deliver):
+                        res = _orig(req)
+                        delivered.append((str(req.task_id), str(req.agent_id), str(res.run_id)))
+                        return res
+
+                    if crash_before_flush_first and cycle_idx == 0:
+                        with (
+                            mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                            mock.patch.object(
+                                supervisor,
+                                "_flush_delivery_batch_post_launch_syncs",
+                                side_effect=RuntimeError("simulated crash before flush"),
+                            ),
+                        ):
+                            with self.assertRaisesRegex(RuntimeError, "simulated crash before flush"):
+                                supervisor.run_once(self.config, quiet=True, once=True)
+                    else:
+                        with (
+                            mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                        ):
+                            supervisor.run_once(self.config, quiet=True, once=True)
+            return delivered
+
+        def _retry_worker_and_save(run_id: str, reason: str = "simulated transient exit") -> None:
+            rt = runtime_state.load_runtime_state(self.config)
+            worker = rt["workers"][run_id]
+            supervisor.schedule_worker_retry(self.config, worker, reason)
+            self._mark_worker_exited(worker)
+            future_now = datetime.now(timezone.utc) + timedelta(minutes=10)
+            self.assertTrue(supervisor.retry_due_workers(self.config, rt, future_now))
+            self.assertEqual(worker["status"], "retry_queued")
+            runtime_state.save_runtime_state(self.config, rt)
+
+        # 1. Paired post-start retry with 5 cycles:
+        #    (a) recovered g3 todo, (b) control recovered g3 in_progress, (c) control ordinary todo.
+        receipt_todo = _seed_g3_reassigned_case(task_status="todo", with_receipt=True)
+        first_todo = _run_cycles_with_adapter_spy(["run-todo-1"], cycles=1)
+        self.assertEqual(first_todo, [("TASK-A", "codex", "run-todo-1")])
+        st_todo_1 = supervisor.load_status(self.config)
+        self.assertEqual(st_todo_1["tasks"][0]["status"], "in_progress")
+        rcpt_todo_1 = st_todo_1[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_todo]
+        self.assertEqual(rcpt_todo_1["status"], "materialized")
+        evt1_id = str(rcpt_todo_1["replacement"]["queue_event_id"])
+        self.assertEqual(rcpt_todo_1["replacement"]["worker_run_id"], "run-todo-1")
+        self.assertEqual(rcpt_todo_1["replacement"]["task_generation"], 3)
+
+        _retry_worker_and_save("run-todo-1")
+        post_retry_todo = _run_cycles_with_adapter_spy(["run-todo-2"], cycles=5)
+        self.assertEqual(post_retry_todo, [("TASK-A", "codex", "run-todo-2")])
+
+        rt_todo_2 = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_todo_2)
+        evt1_rec = rt_todo_2["queue"]["events"][evt1_id]
+        self.assertEqual(evt1_rec["status"], "completed")
+        self.assertEqual(evt1_rec.get("skip_reason"), "stale_dispatch_event")
+        self.assertEqual(evt1_rec.get("retry_parent_run_id"), "run-todo-1")
+        self.assertEqual(rt_todo_2["workers"]["run-todo-1"]["status"], "retry_queued")
+
+        evt2_items = [
+            (qid, qrec)
+            for qid, qrec in (rt_todo_2.get("queue", {}).get("events") or {}).items()
+            if qid != evt1_id
+        ]
+        self.assertEqual(len(evt2_items), 1)
+        evt2_id, evt2_rec = evt2_items[0]
+        self.assertEqual(evt2_rec["status"], "started")
+        self.assertEqual(evt2_rec["run_id"], "run-todo-2")
+        self.assertEqual(evt2_rec["intent"]["reason"], supervisor.REASON_OWNED_IN_PROGRESS)
+        self.assertEqual(evt2_rec["intent"]["task_generation"], 3)
+        self.assertNotIn("recovery_receipt_id", evt2_rec["intent"])
+        self.assertNotEqual(evt2_rec.get("last_wait_reason"), "inconsistent_queue_intent_binding")
+        self.assertEqual(rt_todo_2["workers"]["run-todo-2"]["status"], "running")
+        self.assertIsNone(rt_todo_2["workers"]["run-todo-2"].get("recovery_receipt_id"))
+
+        st_todo_2 = supervisor.load_status(self.config)
+        rcpt_todo_2 = st_todo_2[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_todo]
+        self.assertEqual(rcpt_todo_2, rcpt_todo_1)
+        events_todo = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([e for e in events_todo if e.get("type") == "runtime_phase_cas_conflict"], [])
+        self.assertEqual(len([e for e in events_todo if e.get("type") == "worker_lost_lease_recovery_materialized"]), 1)
+        self.assertEqual([e.get("task_id") for e in events_todo if e.get("type") == "start"], ["TASK-A"])
+
+        # Follow-on retry of run-todo-2 on evt2 continues normally and preserves receipt.
+        _retry_worker_and_save("run-todo-2", "simulated second transient exit")
+        follow_retry_todo = _run_cycles_with_adapter_spy(["run-todo-3"], cycles=3)
+        self.assertEqual(follow_retry_todo, [("TASK-A", "codex", "run-todo-3")])
+        rt_todo_3 = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_todo_3)
+        self.assertEqual(rt_todo_3["queue"]["events"][evt2_id]["status"], "started")
+        self.assertEqual(rt_todo_3["queue"]["events"][evt2_id]["run_id"], "run-todo-3")
+        self.assertEqual(rt_todo_3["workers"]["run-todo-3"]["status"], "running")
+        self.assertEqual(rt_todo_3["workers"]["run-todo-3"]["parent_run_id"], "run-todo-2")
+        self.assertEqual(
+            supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_todo],
+            rcpt_todo_1,
+        )
+        events_todo_3 = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len([e for e in events_todo_3 if e.get("type") == "worker_lost_lease_recovery_materialized"]), 1)
+        self.assertEqual([e.get("task_id") for e in events_todo_3 if e.get("type") == "start"], ["TASK-A"])
+
+        # Control 1: recovered g3 in_progress
+        receipt_ip = _seed_g3_reassigned_case(task_status="in_progress", with_receipt=True)
+        first_ip = _run_cycles_with_adapter_spy(["run-ip-1"], cycles=1)
+        self.assertEqual(first_ip, [("TASK-A", "codex", "run-ip-1")])
+        st_ip_1 = supervisor.load_status(self.config)
+        rcpt_ip_1 = st_ip_1[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_ip]
+        self.assertEqual(rcpt_ip_1["status"], "materialized")
+        ip_qid = str(rcpt_ip_1["replacement"]["queue_event_id"])
+        _retry_worker_and_save("run-ip-1")
+        post_retry_ip = _run_cycles_with_adapter_spy(["run-ip-2"], cycles=5)
+        self.assertEqual(post_retry_ip, [("TASK-A", "codex", "run-ip-2")])
+        rt_ip_2 = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_ip_2)
+        self.assertEqual(rt_ip_2["queue"]["events"][ip_qid]["status"], "started")
+        self.assertEqual(rt_ip_2["queue"]["events"][ip_qid]["run_id"], "run-ip-2")
+        self.assertEqual(rt_ip_2["workers"]["run-ip-2"]["status"], "running")
+        self.assertEqual(rt_ip_2["workers"]["run-ip-2"]["parent_run_id"], "run-ip-1")
+        self.assertEqual(
+            supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_ip],
+            rcpt_ip_1,
+        )
+        events_ip = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len([e for e in events_ip if e.get("type") == "worker_lost_lease_recovery_materialized"]), 1)
+
+        # Control 2: ordinary todo (no recovery receipt)
+        _seed_g3_reassigned_case(task_status="todo", with_receipt=False)
+        first_ord = _run_cycles_with_adapter_spy(["run-ord-1"], cycles=1)
+        self.assertEqual(first_ord, [("TASK-A", "codex", "run-ord-1")])
+        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["status"], "in_progress")
+        _retry_worker_and_save("run-ord-1")
+        post_retry_ord = _run_cycles_with_adapter_spy(["run-ord-2"], cycles=5)
+        self.assertEqual(post_retry_ord, [("TASK-A", "codex", "run-ord-2")])
+        rt_ord_2 = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_ord_2)
+        self.assertEqual(rt_ord_2["workers"]["run-ord-2"]["status"], "running")
+        events_ord = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([e for e in events_ord if e.get("type") == "runtime_phase_cas_conflict"], [])
+        self.assertEqual([e.get("task_id") for e in events_ord if e.get("type") == "start"], ["TASK-A"])
+
+        # 2. 2-hop retry chain: pre-start retry -> flush start -> post-start retry -> continuation
+        receipt_2hop = _seed_g3_reassigned_case(task_status="todo", with_receipt=True)
+        _run_cycles_with_adapter_spy(["run-2h-1"], cycles=1, crash_before_flush_first=True)
+        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["status"], "todo")
+        _retry_worker_and_save("run-2h-1", "pre-start crash retry")
+        flushed_2hop = _run_cycles_with_adapter_spy(["run-2h-1b"], cycles=1)
+        self.assertEqual(flushed_2hop, [("TASK-A", "codex", "run-2h-1b")])
+        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["status"], "in_progress")
+        _retry_worker_and_save("run-2h-1b", "post-start transient exit")
+        cont_2hop = _run_cycles_with_adapter_spy(["run-2h-2"], cycles=3)
+        self.assertEqual(cont_2hop, [("TASK-A", "codex", "run-2h-2")])
+        rt_2hop = runtime_state.load_runtime_state(self.config)
+        self._assert_no_poll_errors(rt_2hop)
+        self.assertEqual(rt_2hop["workers"]["run-2h-2"]["status"], "running")
+        rcpt_2hop_after = supervisor.load_status(self.config)[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_2hop]
+        self.assertEqual(rcpt_2hop_after["status"], "materialized")
+        self.assertEqual(rcpt_2hop_after["replacement"]["worker_run_id"], "run-2h-1")
+        rep_2hop_qid = str(rcpt_2hop_after["replacement"]["queue_event_id"])
+        self.assertEqual(rt_2hop["queue"]["events"][rep_2hop_qid]["status"], "completed")
+        self.assertEqual(rt_2hop["queue"]["events"][rep_2hop_qid].get("skip_reason"), "stale_dispatch_event")
+        self.assertEqual(rt_2hop["queue"]["events"][rep_2hop_qid].get("retry_parent_run_id"), "run-2h-1b")
+        events_2hop = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len([e for e in events_2hop if e.get("type") == "worker_lost_lease_recovery_materialized"]), 1)
+        self.assertEqual([e.get("task_id") for e in events_2hop if e.get("type") == "start"], ["TASK-A"])
+
+        # 3. Negative fail-closed rejections: both direct validation and multi-cycle run_once
+        #    with independent TASK-B advancing.
+        def _seed_post_start_retry_fixture(
+            *,
+            previous_status: str = "todo",
+            rep_skip_reason: str | None = "stale_dispatch_event",
+            rep_retry_parent: str | None = "run-todo-1",
+            rep_worker_status: str = "retry_queued",
+            rep_worker_reason: str = supervisor.REASON_OWNED_READY,
+            with_task_b: bool = False,
+            evt2_id: str | None = None,
+            evt2_retry_parent: str | None = None,
+            evt2_carry_receipt: bool = False,
+            extra_workers: dict[str, dict[str, Any]] | None = None,
+        ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], str]:
+            rcpt_id = _seed_g3_reassigned_case(
+                task_status="todo",
+                with_receipt=True,
+                previous_status=previous_status,
+            )
+            self.assertIsNotNone(rcpt_id)
+            if previous_status != "todo":
+                # Keep initial cycle working on todo by fixing previous.status only after materialization.
+                st_tmp = supervisor.load_status(self.config)
+                st_tmp[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_id]["previous"]["status"] = "todo"
+                self._seed_canonical(st_tmp)
+            _run_cycles_with_adapter_spy(["run-todo-1"], cycles=1)
+            st_cur = supervisor.load_status(self.config)
+            if with_task_b:
+                st_cur["tasks"].append(
+                    task_fixture("TASK-B", status="todo", owner="Codex2", reviewer="Codex")
+                )
+            if previous_status != "todo":
+                st_cur[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_id]["previous"]["status"] = previous_status
+            if with_task_b or previous_status != "todo":
+                self._seed_canonical(st_cur)
+                st_cur = supervisor.load_status(self.config)
+            rt_cur = runtime_state.load_runtime_state(self.config)
+            rep_qid_local = str(st_cur[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][rcpt_id]["replacement"]["queue_event_id"])
+            rep_rec_local = rt_cur["queue"]["events"][rep_qid_local]
+            rep_rec_local["status"] = "completed"
+            rep_rec_local["processed_at"] = "2026-12-13T00:10:00Z"
+            if rep_skip_reason is None:
+                rep_rec_local.pop("skip_reason", None)
+            else:
+                rep_rec_local["skip_reason"] = rep_skip_reason
+            if rep_retry_parent is None:
+                rep_rec_local.pop("retry_parent_run_id", None)
+            else:
+                rep_rec_local["retry_parent_run_id"] = rep_retry_parent
+            rep_w = rt_cur["workers"]["run-todo-1"]
+            self._mark_worker_exited(rep_w)
+            rep_w["status"] = rep_worker_status
+            if isinstance(rep_w.get("request_snapshot"), dict):
+                rep_w["request_snapshot"]["reason"] = rep_worker_reason
+            task_a = next(t for t in st_cur["tasks"] if t["id"] == "TASK-A")
+            ev2 = supervisor.build_dispatch_event(
+                task_a,
+                "Codex",
+                supervisor.REASON_OWNED_IN_PROGRESS,
+                {t["id"]: t for t in st_cur["tasks"]},
+                config=self.config,
+            )
+            if extra_workers:
+                for wid, wval in extra_workers.items():
+                    w_qid = str(wval.get("queue_event_id") or "").strip()
+                    if w_qid and w_qid not in rt_cur["queue"]["events"]:
+                        runtime_state.store_queue_event(
+                            rt_cur,
+                            {
+                                "event_id": w_qid,
+                                "event_key": ev2["key"],
+                                "created_at": "2026-12-13T00:10:30Z",
+                                "task_id": "TASK-A",
+                                "task_generation": 3,
+                                "target_agent": "Codex",
+                                "delivery_endpoint_id": "codex",
+                                "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                                "message": "other queue worker",
+                                "metadata": {"task_generation": 3, "task": dict(task_a)},
+                            },
+                        )
+                        rt_cur["queue"]["events"][w_qid]["status"] = "completed"
+                        rt_cur["queue"]["events"][w_qid]["processed_at"] = "2026-12-13T00:10:35Z"
+                        rt_cur["queue"]["events"][w_qid]["skip_reason"] = "stale_dispatch_event"
+                    rt_cur["workers"][wid] = copy.deepcopy(wval)
+            if evt2_id is not None:
+                ev2_payload = {
+                    "event_id": evt2_id,
+                    "event_key": ev2["key"],
+                    "created_at": "2026-12-13T00:11:00Z",
+                    "task_id": "TASK-A",
+                    "task_generation": 3,
+                    "target_agent": "Codex",
+                    "delivery_endpoint_id": "codex",
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "message": ev2.get("message") or "wake TASK-A",
+                    "metadata": {"task_generation": 3, "task": dict(task_a)},
+                }
+                if evt2_carry_receipt:
+                    ev2_payload["recovery_receipt_id"] = rcpt_id
+                    ev2_payload["metadata"]["recovery_receipt_id"] = rcpt_id
+                runtime_state.store_queue_event(rt_cur, ev2_payload)
+                if evt2_retry_parent is not None:
+                    rt_cur["queue"]["events"][evt2_id]["retry_parent_run_id"] = evt2_retry_parent
+            runtime_state.save_runtime_state(self.config, rt_cur)
+            return st_cur, rt_cur, task_a, ev2, str(rcpt_id)
+
+        direct_negatives = (
+            ("stale_skip_without_retry_parent", {"rep_skip_reason": "stale_dispatch_event", "rep_retry_parent": None}),
+            ("non_stale_skip_human_hold", {"rep_skip_reason": "human_hold", "rep_retry_parent": "run-todo-1"}),
+            ("non_stale_skip_task_already_active", {"rep_skip_reason": "task_already_active", "rep_retry_parent": "run-todo-1"}),
+            ("forged_nonexistent_retry_parent", {"rep_skip_reason": "stale_dispatch_event", "rep_retry_parent": "run-forged"}),
+            ("rep_worker_failed_status", {"rep_skip_reason": "stale_dispatch_event", "rep_retry_parent": "run-todo-1", "rep_worker_status": "failed"}),
+            ("rep_worker_completed_status", {"rep_skip_reason": "stale_dispatch_event", "rep_retry_parent": "run-todo-1", "rep_worker_status": "completed"}),
+            ("rep_worker_wrong_reason_in_progress", {"rep_skip_reason": "stale_dispatch_event", "rep_retry_parent": "run-todo-1", "rep_worker_reason": supervisor.REASON_OWNED_IN_PROGRESS}),
+            ("previous_status_in_progress_mismatch", {"previous_status": "in_progress", "rep_skip_reason": "stale_dispatch_event", "rep_retry_parent": "run-todo-1"}),
+        )
+        for label, kwargs in direct_negatives:
+            with self.subTest(direct_negative=label):
+                st_d, rt_d, task_d, ev2_d, _rcpt_d = _seed_post_start_retry_fixture(**kwargs)
+                rec_d = {"event_id": "evt-succ-neg", "intent": {**ev2_d, "event_id": "evt-succ-neg"}}
+                self.assertEqual(
+                    supervisor._validate_queue_launch_binding(
+                        record=rec_d,
+                        event=ev2_d,
+                        event_id="evt-succ-neg",
+                        task_id="TASK-A",
+                        expected_task_generation=3,
+                        canonical_status=st_d,
+                        task=task_d,
+                        runtime_state=rt_d,
+                        config=self.config,
+                    ),
+                    (False, ""),
+                )
+
+        run_negatives = (
+            (
+                "multi_cycle_stale_skip_without_retry_parent",
+                {
+                    "rep_skip_reason": "stale_dispatch_event",
+                    "rep_retry_parent": None,
+                    "evt2_id": "evt-succ-no-parent",
+                },
+            ),
+            (
+                "multi_cycle_non_stale_skip_human_hold",
+                {
+                    "rep_skip_reason": "human_hold",
+                    "rep_retry_parent": "run-todo-1",
+                    "evt2_id": "evt-succ-hold",
+                },
+            ),
+            (
+                "multi_cycle_renamed_retry_with_rep_parent",
+                {
+                    "rep_skip_reason": "stale_dispatch_event",
+                    "rep_retry_parent": "run-todo-1",
+                    "evt2_id": "evt-succ-renamed",
+                    "evt2_retry_parent": "run-todo-1",
+                },
+            ),
+            (
+                "multi_cycle_renamed_retry_with_bogus_parent",
+                {
+                    "rep_skip_reason": "stale_dispatch_event",
+                    "rep_retry_parent": "run-todo-1",
+                    "evt2_id": "evt-succ-bogus-parent",
+                    "evt2_retry_parent": "run-bogus",
+                },
+            ),
+            (
+                "multi_cycle_renamed_retry_with_other_queue_worker",
+                {
+                    "rep_skip_reason": "stale_dispatch_event",
+                    "rep_retry_parent": "run-todo-1",
+                    "evt2_id": "evt-succ-other-queue",
+                    "evt2_retry_parent": "run-other-q",
+                    "extra_workers": {
+                        "run-other-q": {
+                            "run_id": "run-other-q",
+                            "task_id": "TASK-A",
+                            "task_generation": 3,
+                            "queue_event_id": "evt-other-queue",
+                            "status": "retry_queued",
+                        }
+                    },
+                },
+            ),
+            (
+                "multi_cycle_successor_carrying_receipt",
+                {
+                    "rep_skip_reason": "stale_dispatch_event",
+                    "rep_retry_parent": "run-todo-1",
+                    "evt2_id": "evt-succ-with-rcpt",
+                    "evt2_carry_receipt": True,
+                },
+            ),
+        )
+        for label, kwargs in run_negatives:
+            with self.subTest(run_negative=label):
+                _st_r, _rt_r, _task_r, _ev2_r, _rcpt_r = _seed_post_start_retry_fixture(
+                    with_task_b=True,
+                    **kwargs,
+                )
+                delivered = _run_cycles_with_adapter_spy(["run-neg-1", "run-neg-2"], cycles=3)
+                self.assertNotIn("TASK-A", [tid for tid, _ag, _rid in delivered])
+                self.assertIn("TASK-B", [tid for tid, _ag, _rid in delivered])
+                rt_after = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_after)
+                neg_rec = rt_after["queue"]["events"][kwargs["evt2_id"]]
+                self.assertNotEqual(neg_rec.get("status"), "started")
+                self.assertEqual(neg_rec.get("last_wait_reason"), "inconsistent_queue_intent_binding")
+
 
 if __name__ == "__main__":
     unittest.main()
