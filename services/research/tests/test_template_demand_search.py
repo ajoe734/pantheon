@@ -38,6 +38,19 @@ def isolated_search_memory(monkeypatch):
 
 
 @pytest.fixture
+def fixed_survivorship_day(monkeypatch):
+    """Keep the source's daily evidence digest stable across reads of the same window."""
+    from services.source_ingestion import survivorship_attestation as source
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 12)
+
+    monkeypatch.setattr(source, 'date', FixedDate)
+
+
+@pytest.fixture
 def configured_owners(monkeypatch, template_search_memory):
     # Local transport fixtures only; never sent to hosted services.
     for name in ('RESEARCH_PERSONA_SERVICE_TOKEN', 'RESEARCH_REGISTRY_SERVICE_TOKEN'):
@@ -202,6 +215,7 @@ def test_attested_owner_read_is_shared_by_multiple_template_gate_attempts(tmp_pa
     assert result['survivorship']['evidence_digest'] == 'evidence-one'
 
 
+@pytest.mark.usefixtures('fixed_survivorship_day')
 def test_second_demand_reuses_source_memo_with_one_owner_call_per_search(tmp_path, window_store, monkeypatch):
     import pyarrow.parquet as pq
     import services.research.template_demand_search as module
@@ -2053,6 +2067,7 @@ def test_market_from_dataset_carries_split_adjusted_records_and_adjustment_block
     assert market["price_adjustment"] == dataset["price_adjustment"]
 
 
+@pytest.mark.usefixtures('fixed_survivorship_day')
 def test_real_source_projection_matches_full_status_on_the_exact_market(window_store, monkeypatch):
     from services.source_ingestion import survivorship_attestation as source
     from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation

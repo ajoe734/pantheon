@@ -1,0 +1,134 @@
+{
+  "task_id": "CI-SURVIVORSHIP-DIGEST-MIDNIGHT-FIXTURE-20261213",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "problem_register": "docs/operations/problem-register.md — Same class, wall-clock fixtures on the required path",
+  "incident": "https://github.com/ajoe734/pantheon/actions/runs/49041825988/job/150851515318",
+  "digest_owner": "cb4f6795",
+  "cause": "services/source_ingestion/survivorship_attestation.py includes date.today().isoformat() in the evidence signature for daily invalidation. The same window can therefore have different digests across midnight UTC.",
+  "scope": "Only the two tests in services/research/tests/test_template_demand_search.py request fixed_survivorship_day. It patches the source module's date for the duration of each test. The real reader, memo, digest and all assertions remain intact.",
+  "scan": {
+    "command": "rg -n 'attest_daily_bars_window|survivorship_attestation|market_from_dataset|evidence_digest' services/research/tests",
+    "separate_read_comparisons": {
+      "test_real_source_projection_matches_full_status_on_the_exact_market": "Compares the full source attestation to a fresh market read after checking the projected market.",
+      "test_second_demand_reuses_source_memo_with_one_owner_call_per_search": "Compares cold and warm search evidence digests from two real owner calls."
+    },
+    "other_matches": "No further cross-read comparisons of real attestations or whole markets. Other cases use one read, a copy of the same market, synthetic responses or checks on individual fields such as symbols or coverage."
+  },
+  "midnight_probe": {
+    "method": "Save the plugin lines as midnight.py in a temporary directory D. Before fixtures run, replace the source date and wrap both reader references. Advance the clock after the first read of the three-session window. The source column records the day seen by the real reader.",
+    "command": "PYTHONPATH=\"$D\" python3 -m pytest -q -s -p midnight --tb=short --disable-warnings services/research/tests/test_template_demand_search.py::test_real_source_projection_matches_full_status_on_the_exact_market services/research/tests/test_template_demand_search.py::test_second_demand_reuses_source_memo_with_one_owner_call_per_search",
+    "plugin_lines": [
+      "from datetime import date",
+      "import pytest",
+      "",
+      "@pytest.hookimpl(tryfirst=True, hookwrapper=True)",
+      "def pytest_runtest_protocol(item):",
+      "    from services.source_ingestion import survivorship_attestation as source",
+      "    from services.research import template_demand_search as search",
+      "",
+      "    class Clock(date):",
+      "        day = date(2026, 12, 12)",
+      "",
+      "        @classmethod",
+      "        def today(cls):",
+      "            return cls.day",
+      "",
+      "    read = source.attest_daily_bars_window",
+      "    def crossing(root, sessions, **kwargs):",
+      "        if list(sessions) != ['2026-10-12', '2026-10-13', '2026-10-14']:",
+      "            return read(root, sessions, **kwargs)",
+      "        print(f\"clock={Clock.today()} source={source.date.today()}\")",
+      "        result = read(root, sessions, **kwargs)",
+      "        Clock.day = date(2026, 12, 13)",
+      "        return result",
+      "",
+      "    patch = pytest.MonkeyPatch()",
+      "    patch.setattr(source, 'date', Clock)",
+      "    patch.setattr(source, 'attest_daily_bars_window', crossing)",
+      "    patch.setattr(search, 'attest_daily_bars_window', crossing)",
+      "    yield",
+      "    patch.undo()"
+    ],
+    "before": {
+      "head_sha": "726597529c9367b1865ed925dde1f1fd44c9f549",
+      "exit_code": 1,
+      "output": [
+        "clock=2026-12-12 source=2026-12-12",
+        "clock=2026-12-13 source=2026-12-13",
+        "clock=2026-12-13 source=2026-12-13",
+        "Fclock=2026-12-12 source=2026-12-12",
+        "clock=2026-12-13 source=2026-12-13",
+        "F",
+        "=================================== FAILURES ===================================",
+        "_____ test_real_source_projection_matches_full_status_on_the_exact_market ______",
+        "services/research/tests/test_template_demand_search.py:2088: in test_real_source_projection_matches_full_status_on_the_exact_market",
+        "    assert market_full['survivorship_attestation'] == full",
+        "E   AssertionError: assert {'schema_vers...ons': 3}, ...} == {'schema_vers...ons': 3}, ...}",
+        "E     ",
+        "E     Omitting 7 identical items, use -vv to show",
+        "E     Differing items:",
+        "E     {'evidence_digest': '763c2cc04e9525eae2959fc4f512c6bc2486758854f3d1c79f138b613b8a2608'} != {'evidence_digest': 'bab15022edb2ffee28d350cf50544f4deec2de18646070450063f358797d2b06'}",
+        "E     Use -v to get more diff",
+        "_____ test_second_demand_reuses_source_memo_with_one_owner_call_per_search _____",
+        "services/research/tests/test_template_demand_search.py:232: in test_second_demand_reuses_source_memo_with_one_owner_call_per_search",
+        "    assert cold['survivorship']['evidence_digest'] == warm['survivorship']['evidence_digest']",
+        "E   AssertionError: assert '09601995e39d...c46183c301867' == '4147e0156631...5e91dc5f55f31'",
+        "E     ",
+        "E     - 4147e0156631e4c427ea550f5b394cb0072dc6453439b5de2085e91dc5f55f31",
+        "E     + 09601995e39d8e0a6e45b65332dd666ab7d3191ea7fdabfecd5c46183c301867",
+        "=========================== short test summary info ============================",
+        "FAILED services/research/tests/test_template_demand_search.py::test_real_source_projection_matches_full_status_on_the_exact_market",
+        "FAILED services/research/tests/test_template_demand_search.py::test_second_demand_reuses_source_memo_with_one_owner_call_per_search",
+        "2 failed, 18 warnings in 17.99s"
+      ]
+    },
+    "after": {
+      "head_sha": "602a61c931016f64bf00e4bc85b1dba3d2edcd1a",
+      "exit_code": 0,
+      "output": [
+        "clock=2026-12-12 source=2026-12-12",
+        "clock=2026-12-13 source=2026-12-12",
+        "clock=2026-12-13 source=2026-12-12",
+        ".clock=2026-12-12 source=2026-12-12",
+        "clock=2026-12-13 source=2026-12-12",
+        ".",
+        "2 passed, 18 warnings in 5.06s"
+      ]
+    },
+    "after_rebase": {
+      "head_sha": "a9f8847de7751ee389c23bebd0ca56b3bcb7056b",
+      "base_sha": "326badd3f7407b97d03324e3f80c1ef557c8668c",
+      "services_tree": "22d59423f24cebf6825adb21ac67d1f5d8a3eb59",
+      "change": "Only docs/operations/problem-register.md changed from the full suite head.",
+      "exit_code": 0,
+      "output": [
+        "clock=2026-12-12 source=2026-12-12",
+        "clock=2026-12-13 source=2026-12-12",
+        "clock=2026-12-13 source=2026-12-12",
+        ".clock=2026-12-12 source=2026-12-12",
+        "clock=2026-12-13 source=2026-12-12",
+        ".",
+        "2 passed, 18 warnings in 6.37s"
+      ]
+    }
+  },
+  "initial_suite": {
+    "head_sha": "733da6bb68587f856246646e038780a43d6c3a30",
+    "exit_code": 1,
+    "output": "1 failed, 1588 passed, 117 skipped, 5842 warnings, 10 subtests passed in 994.01s (0:16:34)",
+    "resolution": "The local environment lacked flask_wtf. Installed Flask-WTF and WTForms from the MLflow pins in the checkout venv. pip check and the isolated MLflow test passed before the full rerun."
+  },
+  "research_suite": {
+    "workflow": ".github/workflows/branch-ci.yml (research-suite)",
+    "command": "python3 -m pytest -q -n 4 --dist=loadfile services/research",
+    "environment": "Python 3.12.3, checkout-scoped interpreter with worker dependencies plus pytest-xdist 3.6.1, MLflow 3.16.1, Flask-WTF 1.3.0 and WTForms 3.2.2",
+    "head_sha": "602a61c931016f64bf00e4bc85b1dba3d2edcd1a",
+    "exit_code": 0,
+    "failures": 0,
+    "output": "1589 passed, 117 skipped, 5844 warnings, 10 subtests passed in 1010.71s (0:16:50)",
+    "services_tree": "22d59423f24cebf6825adb21ac67d1f5d8a3eb59"
+  },
+  "runtime_budget": "No hosted writer, job or runtime file. Zero additional runs, objects and bytes per day. No retention or cleanup needed.",
+  "acceptance": "Local simulation only. Verify the projection test on a dev push Research run spanning 00:00 UTC after merge."
+}
