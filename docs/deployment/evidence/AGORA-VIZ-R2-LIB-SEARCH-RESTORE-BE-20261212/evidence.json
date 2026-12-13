@@ -1,0 +1,198 @@
+{
+  "task_id": "AGORA-VIZ-R2-LIB-SEARCH-RESTORE-BE-20261212",
+  "delivery_state": "Local verification ready for independent Codex PR review. No hosted actions, deployments, or hosted scale claims.",
+  "base": {
+    "target_dev": "origin/dev 0f2519258a286f10994cacf20ae06ffa26e61391",
+    "verified_dev_baselines": {
+      "pantheon": "9d37dcf7db26d77805a6a84e4ca71864379087e8",
+      "execute_plans": "53a0df641a175eee5bae795a2d539153d8aff79a"
+    },
+    "prerequisites_merged": [
+      "AGORA-VIZ-R2-LIB-INSTALL-REPLAY-BE-20261212 (PR #8874, aaa87b710e8364342c3db51e9df81f6b157b9959)"
+    ]
+  },
+  "changes": {
+    "library_pg.py": "Added disjoint '^ng1' sentinel + '~' 3-char tail-gram helpers (search_vector_grams, _escape_tsquery_lexeme, search_query_tsquery capped at 8 grams/token and 32 total), shared _search_vector_sql_expr() using the exact 29-code-point Python str.isspace() Unicode whitespace class (_SQL_UNICODE_WS_REGEX), idempotent ensure_search_vector_ngram_trigger (BEFORE INSERT OR UPDATE trigger trg_lib_search_vector_ngrams / agora_library_search_vector_ngrams_trigger with SET search_path = pg_catalog, installed before backfill_search_vector_ngrams inside run_migrations()), and updated upsert_row('library_search_index') to preserve to_tsvector('simple', search_text) lexemes alongside n-gram lexemes.",
+    "library_repository.py": "Updated PostgresLibraryRepository._where() to prefilter with s.search_vector @@ (%(tsq)s)::tsquery via existing GIN idx_lib_search_tsv while keeping exact strpos(coalesce(s.extra->>'search_text', ''), ...) post-filters, and simplified scope-specific ACL clauses (all/shared/tenant/collection/mine) to eliminate dead _asset_readable nested subplans.",
+    "test_library_normalized_pg.py": "Added PG16 260,000-row/52-match EXPLAIN + cursor walk test, PG-vs-Memory ACL/revoked-grant/multilingual/punctuation/tie-cursor parity test, upgrade backfill + 29-code-point Unicode whitespace exact lexeme-set parity test without modifying 001_agora_library_and_idempotency.sql, blue/green mixed-version old-writer insert/update test (no reboot), isolated pg_dump -Fc -> CREATE DATABASE -> pg_restore verification (including restored trigger verification), and U+0130 post-lowercase expansion + compound hword regression test verifying untruncated search and projection-only quota accounting.",
+    "test_library_persistence.py": "Added unit tests for search_vector_grams / search_query_tsquery escaping/bounds, Unicode non-ASCII whitespace splitting, exhaustive Unicode str.lower() expansion ceiling (2x char / 1.5x byte), Codex 4,686-char/4,687-gram reproducer, 6,642-char/6,643-gram conservative post-lowercase ceiling alongside 3,330-char no-expansion sample, and memory-mode search parity."
+  },
+  "search_plan_before_after": {
+    "dataset": "260,000 thin rows in library_search_index (250,000 in t1 with 52 selective matches: 40 ASCII 'rareneedle momentum alpha widget <g>' + 12 multilingual/punctuation 'rareneedle 台積電均線策略 btc-usd_v2.1 widget <g>'; 10,000 in t2 including 20 decoy 'rareneedle' rows) + ANALYZE, normal planner settings (enable_seqscan=on, enable_bitmapscan=on, enable_indexscan=on).",
+    "relation_bytes_before": {
+      "heap_bytes": 177496064,
+      "indexes_bytes": 65429504,
+      "total_relation_bytes": 242999296,
+      "idx_lib_search_tsv_bytes": 18726912
+    },
+    "relation_bytes_after": {
+      "heap_bytes": 235757568,
+      "indexes_bytes": 81264640,
+      "total_relation_bytes": 317112320,
+      "idx_lib_search_tsv_bytes": 34562048,
+      "delta_total_bytes_for_260k_rows": 74113024
+    },
+    "before_rareneedle_q": {
+      "count": {
+        "plan": "Aggregate -> Index Scan using idx_lib_search_scope on library_search_index s",
+        "cost": "8243755.82..8243755.83",
+        "rows_returned": 52,
+        "rows_removed_by_filter": 249948,
+        "buffers": "shared hit=5258 read=19744 (25002 total)",
+        "jit_total_ms": 970.123,
+        "execution_time_ms": 1154.411
+      },
+      "page_limit_20": {
+        "plan": "Limit -> Sort (top-N heapsort) -> Index Scan using idx_lib_search_scope on library_search_index s",
+        "cost": "8246212.47..8246212.53",
+        "rows_returned": 21,
+        "rows_removed_by_filter": 249948,
+        "buffers": "shared hit=5 read=25003 (25002 in Index Scan)",
+        "jit_total_ms": 1040.241,
+        "execution_time_ms": 1217.528
+      }
+    },
+    "after_rareneedle_q": {
+      "count": {
+        "plan": "Aggregate -> Bitmap Heap Scan -> Bitmap Index Scan on idx_lib_search_tsv",
+        "cost": "1339.85..1339.86",
+        "rows_returned": 52,
+        "rows_removed_by_filter": 20,
+        "heap_blocks_exact": 9,
+        "buffers": "shared hit=315 read=6 (321 total)",
+        "jit": "not triggered (below jit_above_cost)",
+        "execution_time_ms": 6.541
+      },
+      "page_limit_20": {
+        "plan": "Limit -> Sort (top-N heapsort) -> Bitmap Heap Scan -> Bitmap Index Scan on idx_lib_search_tsv",
+        "cost": "1339.86..1339.86",
+        "rows_returned": 21,
+        "rows_removed_by_filter": 20,
+        "heap_blocks_exact": 9,
+        "buffers": "shared hit=321",
+        "jit": "not triggered (below jit_above_cost)",
+        "execution_time_ms": 6.777
+      }
+    },
+    "after_additional_queries_260k": [
+      {"q": "eedle", "matches": 52, "index_used": "idx_lib_search_tsv", "count_buffers_hit": 306, "count_ms": 2.988, "page_buffers_hit": 306, "page_ms": 2.442},
+      {"q": "均線", "matches": 12, "index_used": "idx_lib_search_tsv", "count_buffers_hit": 293, "count_ms": 2.013, "page_buffers_hit": 293, "page_ms": 2.790},
+      {"q": "usd_v2", "matches": 12, "index_used": "idx_lib_search_tsv", "count_buffers_hit": 302, "count_ms": 2.567, "page_buffers_hit": 302, "page_ms": 2.838},
+      {"q": "eedle momen", "matches": 40, "index_used": "idx_lib_search_tsv", "count_buffers_hit": 310, "count_ms": 3.407, "page_buffers_hit": 310, "page_ms": 3.782}
+    ]
+  },
+  "acl_cursor_and_multilingual_parity": {
+    "verified_dimensions": [
+      "Multiple tenants (t1, t2) with decoy matching rows excluded at SQL level.",
+      "User, role, and group grants plus immediate revocation removal across both shared and collection scopes.",
+      "Partial/infix tokens ('eedle', 'usd_v2'), multi-token ('eedle momen'), CJK ('均線'), Japanese ('日本語'), accented ('café', 'naïv'), decomposed U+0130 ('i\\u0307'), and tsquery metacharacters (\"a'b\\c:*&\").",
+      "Distinct-timestamp keyset cursor continuity across the 260,000-row / 52-match 3-page walk (20+20+12, unique IDs, t2 decoys excluded) in test_pg16_selective_260k_search_uses_gin_for_count_and_page_and_preserves_substring_semantics (test_library_normalized_pg.py:2564,2604-2616).",
+      "Identical-timestamp (frozen Clock '2026-06-22T10:00:00Z') keyset cursor continuity (search_row_id DESC tie-breaker) at limit=2 with full MemoryLibraryRepository parity across all 5 scopes (all/mine/collection/shared/tenant) in test_pg16_search_acl_revoked_grants_partial_multilingual_and_cursor_parity (test_library_normalized_pg.py:2626-2728)."
+    ]
+  },
+  "upgrade_compatibility": {
+    "applied_migration_001_sha256": "249ba6eeb39fc3d122ff505f6ac3e61a403ee96d82041bdc2416cd64d052e9f2",
+    "applied_migration_001_modified": false,
+    "mechanism": "run_migrations() holds pg_advisory_xact_lock and installs an idempotent BEFORE INSERT OR UPDATE trigger (trg_lib_search_vector_ngrams -> agora_library_search_vector_ngrams_trigger, SET search_path = pg_catalog) BEFORE running backfill_search_vector_ngrams(conn, schema). Any row inserted or updated without '^ng1' (including old blue/green writers inserting or ON CONFLICT DO UPDATE re-upserting un-enriched search_vector during cutover/rollback) is automatically enriched from extra->>'search_text' while preserving to_tsvector('simple', search_text) lexemes.",
+    "mixed_version_and_whitespace_parity": "Mixed-version PG16 test verified old-shape INSERT and ON CONFLICT DO UPDATE after backfill with no reboot remain immediately searchable via q and plainto_tsquery('simple', ...). Both trigger and backfill SQL split on the exact 29-code-point Python str.isspace() Unicode whitespace class and achieved exact lexeme-set equality with Python search_vector_grams() across all 29 whitespace code points on PG16 (Python also strips NUL \\x00, which PG TEXT rejects).",
+    "recheck_idempotency": "Second backfill_search_vector_ngrams() call updated 0 rows; pg_trigger check skips CREATE TRIGGER when already installed; plainto_tsquery('simple', 'widget') continues matching; trading_room_schema_migrations ledger remains exact match with migration_files()."
+  },
+  "backup_restore_verification": {
+    "method": "Isolated local PostgreSQL 16 (postgres:16-alpine via scripts/disposable_container.py) pg_dump -n <schema> -Fc -> CREATE DATABASE <empty_restore_db> -> pg_restore --clean --if-exists --no-owner.",
+    "measured_archive": {
+      "dump_bytes": 121589,
+      "dump_sha256": "4e0a683daacacd5abeb32314b102cb139f5b229fb6f25144de2a4abf03e129c1",
+      "restored_total_relation_bytes": 1105920
+    },
+    "verified_after_restore": [
+      "All 12 schema tables (9 library_*, trading_room_idempotency, trading_room_idempotency_payloads, trading_room_store_state) plus trading_room_schema_migrations matched pre-backup row counts exactly; run_migrations() returned [] with exact ledger digests.",
+      "Restored DB preserved trg_lib_search_vector_ngrams and agora_library_search_vector_ngrams_trigger (SET search_path = pg_catalog); an old-shape INSERT without '^ng1' on the restored DB was automatically enriched by the trigger and immediately searchable.",
+      "Workspace layout/versions, active & upgraded Library installation pins (dependencyLock, pinnedReleaseVersion=1.0.1), and read-time revoked_blocked status on revoked release tombstone preserved.",
+      "Active/revoked grants and authorized CJK search verified after restore (u2=2, revoked u3=0, cross-tenant t2=0).",
+      "Clock-advanced (+3h15m) replay of inline POST /assets, >4 KiB export, >4 KiB install-apply, and >4 KiB Workspace PATCH /layout receipts returned Idempotency-Replayed: true with exact original ETag, body, and meta.snapshot_at.",
+      "Retention/cleanup (repo.prune('2026-08-01T00:00:00Z')) purged expired superseded revision, expired revoked grant, expired uninstalled installation, expired audit rows, and all expired receipts + unreferenced trading_room_idempotency_payloads while preserving rollback-target ins1, active ins2, active grants, and revoked tombstone.",
+      "Fixture cleanup: temporary dump deleted, restore DB dropped with DROP DATABASE ... WITH (FORCE), source schema dropped, and all task disposable containers removed."
+    ]
+  },
+  "untested_hosted_scale": "Hosted/production-scale Library readback, live pg_total_relation_size calibration, and same-pair FE/BFF acceptance remain untested locally and stay with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208.",
+  "runtime_budget": {
+    "new_writers_tables_indexes_extensions": "No new persistent writer, table, extension, job, queue, or dependency. Reuses existing library_search_index.search_vector and GIN index idx_lib_search_tsv, guarded by an idempotent BEFORE INSERT OR UPDATE trigger (trg_lib_search_vector_ngrams) installed in run_migrations() without modifying 001_agora_library_and_idempotency.sql.",
+    "analytical_conservative_bounds": {
+      "pre_lowercase_caps": "library_service.py validates fields before .lower() at line 822: title 1..160, summary 0..2000, <=8 categories*48 (<=384), <=16 tags*48 (<=768) => <=3,312 user chars + asset_kind <=18 ASCII chars ('workspace_template') + <=26 join spaces. JSON caps: LIBRARY_MAX_ASSET_METADATA_BYTES=4,096 B (private) and LIBRARY_MAX_RELEASE_LISTING_BYTES=8,192 B (shared_release: <=8,164 UTF-8 user bytes after 28 B JSON framing).",
+      "unicode_lowercase_expansion": "Exhaustive scan of all 1,112,064 non-surrogate Unicode scalars: max str.lower() char expansion = 2x (sole code point U+0130 'İ' -> 'i\\u0307', 2 B -> 3 B); max UTF-8 byte expansion = 1.5x (U+0130, U+023A, U+023E, all 2 B -> 3 B). Post-lowercase ceilings: C_nonspace <= 2*3,312 + 18 = 6,642 chars; B'_nonspace <= 1.5*8,164 + 18 = 12,264 UTF-8 B under 8 KiB listing cap (13,266 B unconstrained 4-byte field-cap-only ceiling).",
+      "ngram_tsvector_bound": "G <= 1 + C_nonspace = 6,643 grams ('^ng1' + '~' 3-char tail-grams; individual lexeme <= 1 + 3*4 = 13 B << 2,046 B MAXSTRLEN; haspos=0). WordEntry = 4*6,643 <= 26,572 B; strspace <= 4 + C_nonspace + 3*B'_nonspace <= 43,438 B (46,444 B unconstrained); decoupled subtotal <= 70,010 B (coupled per-char bound 8 + 3,312*19 + 18*8 = 63,080 B).",
+      "simple_tsvector_bound": "to_tsvector('simple', search_text) compound hword + hword_part emits <=1 token/char (<=6,642 lexemes) and <=2x span bytes (<=24,528 B; 26,532 B unconstrained). Worst-case distinct tokens + 2 B npos + 2 B pos + <=1 B SHORTALIGN: WordEntry <= 26,568 B, strspace+align+pos <= 57,738 B (59,742 B unconstrained), subtotal <= 84,306 B (86,310 B unconstrained).",
+      "full_tsvector_bound": "Combined distinct lexemes <= 13,285; total strspace <= 101,176 B = 9.65% of PG 1,048,575 B MAXSTRPOS (106,186 B = 10.13% unconstrained); detoasted pg_column_size(search_vector) <= 154,324 B = 150.71 KiB (159,334 B unconstrained). Query tsquery capped at 8 grams/token and 32 grams total."
+    },
+    "measured_pg16_samples": {
+      "note": "Empirical PG16 measurements on specific inputs (NOT upper bounds).",
+      "codex_u0130_cjk_widget_201": "1,560 x ('İ'+CJK) listing = 7,887 B (<=8,192 B) -> HTTP 201; search_text = 4,686 non-space chars, 4,687 grams, 22 simple lexemes (3,550 B), pg_column_size(search_vector) = 54,991 B stored / 54,995 B detoasted (5.24% of MAXSTRPOS), projection_json = 1,145 B canonical (summary truncated in projection only; search_text retains all 1,560 pairs).",
+      "hyphenated_u0130_cjk_hword_201": "212 hyphenated 5-token 'İ'+CJK groups = 6,433 B -> HTTP 201; 4,034 non-space chars, 3,188 grams, 1,273 simple lexemes, 4,461 total lexemes, pg_column_size(search_vector) = 41,704 B stored (TOAST-compressed) / 57,112 B detoasted (5.45% of MAXSTRPOS).",
+      "no_expansion_and_utf8_samples": "3,330 distinct 3-byte CJK chars = 3,331 grams / 46,627 B (4.45% of MAXSTRPOS); 2,690 CJK inside 8 KiB = 2,691 grams / 37,667 B; 2,000 4-byte supplementary = 2,001 grams / 34,004 B; 3,330 ASCII = 3,331 grams / 33,847 B.",
+      "scale_260k_thin_rows": "Adding '^ng1' + '~' grams across 260,000 thin rows added 74,113,024 B total relation size (~285.1 B/row avg; idx_lib_search_tsv 18,726,912 -> 34,562,048 B)."
+    },
+    "projection_budget_vs_vector_index_overhead": "library_repository.py:358 (_tenant_retained_bytes_conn) counts ONLY octet_length(projection_json::text) (<=2 KiB canonical / <=3,072 B CHECK; verified delta == proj_b in PG16 regression). It intentionally excludes physical search_vector (TOASTed tsvector up to 154,324 B detoasted), extra.search_text (up to 13,266 UTF-8 B), heap/TOAST framing, and GIN idx_lib_search_tsv index pages; live pg_total_relation_size calibration stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208.",
+    "search_writer_frozen_target_vs_actual": {
+      "frozen_target_sd_and_manifest": "SD_FREEZE_LIBRARY_PERSISTENCE.md §4.2 and docs/operations/storage-manifest.json:7952 declare synchronous in-TX writes with <=8 search row changes/op (<=16 KiB logical projection_json at <=2 KiB/row), <=200 mutations/user/day, 0 per-recipient duplication, <=1.6M upserts/day and <=3.05 GiB/day logical churn at N=1,000, and <=260,000 steady-state retained rows (507.82 MiB logical projection_json).",
+      "actual_code_write_amplification": "Pre-existing library_service.py:768-789 (_reindex_asset) reindexes priv:<asset_id> plus every published/deprecated rel:<release_id> with fresh updated_at=now on asset PATCH (:1003), publish (:1208), release lifecycle (:1369), and grant put/revoke (:1433,:1462). library_pg.py:394-409 unconditionally ON CONFLICT (search_row_id) DO UPDATEs every row, rewriting xmin, updated_at, heap tuple, TOASTed search_vector, and GIN idx_lib_search_tsv entries even for unchanged releases. No explicit <=8 writes/op or per-asset release cap exists (LIBRARY_MAX_METADATA_BYTES_PER_OP=16,384 B checks request metadata only; LIBRARY_MAX_TENANT_RELEASES=10,000 is tenant-wide). Through LibraryService, the only incidental cap is LIBRARY_MAX_REVISIONS_PER_ASSET=20 (library_service.py:884-896: 1 required current_draft_revision_id + <=19 release revisions), bounding _reindex_asset() to <=20 upserts/op (1 priv + <=19 rel, 2.5x frozen <=8/op; _reindex_asset itself has no loop cap).",
+      "pg16_reproduction": "Disposable PG16 (make_workspace + create_widget(title='testbudget')): 9 publishes (tenant_published, releaseVersion 1.0.1..1.0.9, listingTitle='中'*150, listingSummary='文'*400, carrying ETags) all returned 201; publish 8 wrote 9 rows and publish 9 wrote 10 rows. Next-day 3 title-only PATCHes (testbudget1..3, fresh keys, current If-Match) all returned 200 and each mutated xmin and updated_at on all 10/10 rows in 1 TX: 17,402 B canonical projection_json (17,612 B SQL projection_json::text, >16 KiB before vector overhead), 1,802 B stored / 16,436 B detoasted search_vector, 14,941 B extra.search_text. Continuing publishes 1.0.10..1.0.19 (all 201) reached 20 rows; publish 1.0.20 returned 429 library_quota_reached ('Revision limit (20 per asset) reached'). Title-only PATCH at 20 rows (testbudget20) returned 200 and mutated xmin and updated_at on all 20/20 rows: 36,483 B canonical projection_json, 36,903 B SQL text, 3,630 B stored / 34,524 B detoasted search_vector, 31,522 B extra.search_text.",
+      "defensible_actual_churn_bounds_at_N1000": {
+        "steady_state_retained_cap": "Unchanged at <=260,000 rows (50,000 private_asset + 200,000 collection_entry + 10,000 shared_release; <=507.82 MiB logical projection_json; tenant writes fail closed at 64 GiB 429 library_quota_reached); net retained row growth is 0/day at cap because PK ON CONFLICT DO UPDATE updates in place.",
+        "logical_projection_churn_per_op_and_day": "Under LibraryService's incidental <=20 rows/op (1 priv + <=19 rel) * 200 ops/user/day * 1,000 users: <=4,000,000 upserts/day (2.5x frozen 1.6M/day), <=40 KiB/op canonical projection_json (<=60 KiB/op at 3,072 B SQL text CHECK), and <=7.63 GiB/day canonical logical projection churn (<=11.44 GiB/day SQL text CHECK; 2.5x frozen 3.05 GiB/day).",
+        "unresolved_physical_write_amplification_bound": "UNRESOLVED under current pre-existing library_service.py + storage-manifest.json: LIBRARY_MAX_METADATA_BYTES_PER_OP and _tenant_retained_bytes_conn exclude search_vector (<=154,324 B detoasted worst-case/row), extra.search_text (<=12,264 B UTF-8 under 8 KiB listing cap), and GIN idx_lib_search_tsv tuple/pending-list churn. At <=20 upserts/op, worst-case detoasted search_vector rewrite volume reaches <=3,086,480 B (~2.94 MiB/op) and <=574.90 GiB/day detoasted at 4M upserts/day before TOAST compression and GIN/WAL overhead. Closing this bound requires an out-of-scope RC4 service/manifest follow-up (skip unchanged release rows in _reindex_asset and/or enforce a per-op search-write bound, plus hosted pg_total_relation_size/WAL calibration).",
+        "cleanup": "Deterministic synchronous DELETE in source TX on asset hard-delete/tombstone (priv:<id>), release unlist/revoke (rel:<id>), and collection remove (col:<tenant>:<user>:<asset>); in-place upsert on metadata/state updates; PG autovacuum + GIN fastupdate/pending-list cleanup reclaim dead heap/TOAST/GIN tuples with 0 new schedulers."
+      }
+    }
+  },
+  "legacy_cleanup": {
+    "removed": [
+      "Unindexed strpos-only search filter without GIN prefilter in PostgresLibraryRepository._where().",
+      "Monolithic _where() ACL expression that emitted 3-level nested _asset_readable subplans on scopes (all/shared/tenant) where collection entries cannot match."
+    ],
+    "retained_and_justified": [
+      "extra.search_text exact strpos post-filter retained after GIN Bitmap Heap Scan to preserve 100% exact case-normalized substring semantics (0 false positives).",
+      "to_tsvector('simple', search_text) lexemes retained in search_vector so existing plainto_tsquery('simple', ...) readers remain backward-compatible."
+    ]
+  },
+  "negative_controls": [
+    "Invalid search cursor returns HTTP 422 library_cursor_invalid.",
+    "Cross-tenant and post-grant-revocation search return 0 results and 0 leaks across shared and collection scopes.",
+    "Reused Idempotency-Key with altered payload on restored DB returns HTTP 409 idempotency_payload_mismatch.",
+    "Tampering trading_room_schema_migrations.sha256 on restored DB fails closed with MigrationDigestMismatch.",
+    "check_storage_manifest.py passed=true, entries=394, failures=[]."
+  ],
+  "tests_and_verification": [
+    {
+      "cmd": ".venv-pantheon/bin/python3 -c '<disposable PG16 agora-viz-r2-budget-repro: 9 publishes 1.0.1..1.0.9 + 3 next-day PATCHes + publishes 1.0.10..1.0.20 + 20-row PATCH>'",
+      "result": "publish 1..9 -> 201 (publish 8=9 rows, publish 9=10 rows); PATCH 1..3 -> 200 (10/10 xmin & updated_at changed, 17,402 B canonical / 17,612 B SQL projection, 1,802 B stored / 16,436 B detoasted vector, 14,941 B search_text); publish 19 -> 20 rows (201); publish 20 -> 429 library_quota_reached; 20-row PATCH -> 200 (20/20 changed, 36,483 B canonical / 36,903 B SQL, 3,630 B stored / 34,524 B detoasted, 31,522 B search_text) (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -c 'import os, subprocess, sys, psycopg; from scripts.disposable_container import postgres_container; exec(\"with postgres_container(\\\"agora-viz-r2-search-restore-pg16\\\", lambda dsn: psycopg.connect(dsn).close()) as dsn:\\n    sys.exit(subprocess.run([sys.executable, \\\"-m\\\", \\\"pytest\\\", \\\"-q\\\", \\\"services/control-plane/bff/agora/trading_room/\\\"], env={**os.environ, \\\"TEST_DATABASE_URL\\\": dsn}).returncode)\")'",
+      "result": "310 passed, 0 failed, 0 skipped, 4 warnings in 519.32s (exit 0, at unchanged code head 856f0cf24; no .py/.sql modified after)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_library_persistence.py services/control-plane/bff/agora/trading_room/test_postgres_store.py",
+      "result": "49 passed, 0 failed, 8 skipped (PG-only tests without TEST_DATABASE_URL), 3 warnings in 54.91s (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_bff_test_architecture.py tests/agora_write_owner/ services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/tests/test_agora_shadow_mode.py services/control-plane/bff/agora/test_widget_runtime_status.py",
+      "result": "186 passed, 0 failed, 1 skipped (PG-only test without TEST_DATABASE_URL), 3 warnings in 185.57s (exit 0, at unchanged code head 856f0cf24; no .py/.sql modified after)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "result": "140 passed, 0 failed, 1 skipped, 3 warnings in 63.89s (exit 0, at unchanged code head 856f0cf24; no .py/.sql modified after)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "result": "passed=true, entries=394, failures=[] (exit 0)"
+    },
+    {
+      "cmd": ".venv-pantheon/bin/python3 -m unittest scripts/git/test_diff_budget.py",
+      "result": "Ran 13 tests in 2.800s, OK (exit 0)"
+    }
+  ],
+  "residual_findings": [
+    "Same-pair hosted Library search, scale, and backup/restore operator evidence stays with AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208.",
+    "RC4 residual (pre-existing service/manifest mismatch, out of scope for this task; coordinator to attach to RC4 in docs/operations/problem-register.md): docs/operations/storage-manifest.json:7952 and SD_FREEZE_LIBRARY_PERSISTENCE.md §4.2 declare <=8 search row changes (<=16 KiB logical projection)/op and <=3.05 GiB/day, whereas library_service.py:768-789,1003,1208,1369,1433,1462 (_reindex_asset) + library_pg.py:394-409 unconditionally rewrite priv:<asset_id> plus all published/deprecated rel:<release_id> rows with fresh updated_at on every asset PATCH/publish/lifecycle/grant op, bounded only incidentally at <=20 rows/op (1 priv + <=19 rel, 2.5x target) by LIBRARY_MAX_REVISIONS_PER_ASSET=20 (PG16 verified: 9 publishes -> 10 rows, title-only PATCH rewrote all 10 rows / 17,402 B canonical / 17,612 B SQL projection + 1,802 B stored / 16,436 B detoasted vector; 19 publishes -> 20 rows, 20th -> 429 library_quota_reached, 20-row PATCH rewrote all 20 rows / 36,483 B canonical projection). Physical heap/TOAST/GIN/WAL rewrite bound remains unresolved until an RC4 owning follow-up narrows _reindex_asset to mutated rows / enforces a per-op search-write bound and reconciles storage-manifest.json without relaxing caps."
+  ]
+}
