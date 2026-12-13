@@ -220,6 +220,8 @@ from common import (
     canonical_task_state_identity_from_environment,
     validate_status_command_runtime,
     validated_activity_event_digests_unlocked,
+    validated_queue_intent_binding,
+    validated_worker_nested_bindings,
     worker_process_generation_id,
     worker_run_matches_recovery_replacement,
 )
@@ -11643,6 +11645,7 @@ def _validate_supervisor_dispatch_batch_authority(
 
     intent_receipt_id = ""
     worker_receipt_id = ""
+    nested_worker_receipt_id = ""
     record_receipt_id = ""
     queue_event_id = mutation_queue_event_id
 
@@ -11694,6 +11697,16 @@ def _validate_supervisor_dispatch_batch_authority(
                 f"Supervisor dispatch batch worker generation mismatch for {task_id}: "
                 f"{w_gen!r} != {current_generation}"
             )
+        nested_ok, nested_worker_receipt_id = validated_worker_nested_bindings(
+            worker,
+            event_id=queue_event_id,
+            task_id=task_id,
+            task_generation=current_generation,
+        )
+        if not nested_ok:
+            raise RuntimeError(
+                f"Supervisor dispatch batch worker nested binding conflict for {task_id}"
+            )
 
         queue_obj = runtime_snapshot.get("queue")
         queue_events_map = (
@@ -11727,20 +11740,15 @@ def _validate_supervisor_dispatch_batch_authority(
             raise RuntimeError(
                 f"Supervisor dispatch batch missing queue intent {queue_event_id} for {task_id}"
             )
-        intent_event_id = str(intent.get("event_id") or "").strip()
-        if intent_event_id and intent_event_id != queue_event_id:
+        intent_ok, intent_receipt_id = validated_queue_intent_binding(
+            queue_record,
+            event_id=queue_event_id,
+            task_id=task_id,
+            task_generation=current_generation,
+        )
+        if not intent_ok:
             raise RuntimeError(
-                f"Supervisor dispatch batch intent event_id mismatch for {task_id}"
-            )
-        if str(intent.get("task_id") or "").strip() != task_id:
-            raise RuntimeError(
-                f"Supervisor dispatch batch intent task mismatch for {task_id}"
-            )
-        i_gen = intent.get("task_generation")
-        if isinstance(i_gen, bool) or not isinstance(i_gen, int) or i_gen != current_generation:
-            raise RuntimeError(
-                f"Supervisor dispatch batch intent generation mismatch for {task_id}: "
-                f"{i_gen!r} != {current_generation}"
+                f"Supervisor dispatch batch intent binding conflict for {task_id}"
             )
         intent_target = str(
             intent.get("target_display_name") or intent.get("target_agent") or ""
@@ -11756,15 +11764,20 @@ def _validate_supervisor_dispatch_batch_authority(
             if str(other_record.get("status") or "").strip() not in {"started", "waiting_approval"}:
                 continue
             other_intent = other_record.get("intent")
-            if isinstance(other_intent, Mapping) and str(other_intent.get("task_id") or "").strip() == task_id:
-                raise RuntimeError(
-                    f"Supervisor dispatch batch found ambiguous active queue lease {other_id} for {task_id}"
+            if isinstance(other_intent, Mapping):
+                other_meta = (
+                    other_intent.get("metadata")
+                    if isinstance(other_intent.get("metadata"), Mapping)
+                    else {}
                 )
+                if (
+                    str(other_intent.get("task_id") or "").strip() == task_id
+                    or str(other_meta.get("task_id") or "").strip() == task_id
+                ):
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch found ambiguous active queue lease {other_id} for {task_id}"
+                    )
 
-        intent_meta = intent.get("metadata") if isinstance(intent.get("metadata"), Mapping) else {}
-        intent_receipt_id = str(
-            intent.get("recovery_receipt_id") or intent_meta.get("recovery_receipt_id") or ""
-        ).strip()
         worker_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
         record_receipt_id = str(queue_record.get("recovery_receipt_id") or "").strip()
 
@@ -11774,7 +11787,13 @@ def _validate_supervisor_dispatch_batch_authority(
             f"Supervisor dispatch batch canonical recovery pointer mismatch for {task_id}"
         )
     any_runtime_receipt = any(
-        (mutation_receipt_id, intent_receipt_id, worker_receipt_id, record_receipt_id)
+        (
+            mutation_receipt_id,
+            intent_receipt_id,
+            worker_receipt_id,
+            nested_worker_receipt_id,
+            record_receipt_id,
+        )
     )
     if any_runtime_receipt or canonical_receipt is not None:
         if not isinstance(canonical_receipt, Mapping):
@@ -11829,6 +11848,10 @@ def _validate_supervisor_dispatch_batch_authority(
                     if intent_receipt_id != receipt_id or worker_receipt_id != receipt_id:
                         raise RuntimeError(
                             f"Supervisor dispatch batch runtime receipt mismatch for {task_id}"
+                        )
+                    if nested_worker_receipt_id and nested_worker_receipt_id != receipt_id:
+                        raise RuntimeError(
+                            f"Supervisor dispatch batch worker nested receipt mismatch for {task_id}"
                         )
                     if record_receipt_id and record_receipt_id != receipt_id:
                         raise RuntimeError(

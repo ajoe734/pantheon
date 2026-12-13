@@ -5650,6 +5650,122 @@ def _exact_positive_int(value: Any) -> int | None:
     return value if value >= 1 else None
 
 
+def validated_queue_intent_binding(
+    queue_record: Mapping[str, Any],
+    *,
+    event_id: str,
+    task_id: str,
+    task_generation: int,
+) -> tuple[bool, str]:
+    """Validate cross-copy queue intent/metadata bindings and return (ok, receipt_id)."""
+    if not isinstance(queue_record, Mapping):
+        return False, ""
+    norm_event_id = str(event_id or "").strip()
+    norm_task_id = str(task_id or "").strip()
+    norm_gen = _exact_positive_int(task_generation)
+    if not norm_event_id or not norm_task_id or norm_gen is None:
+        return False, ""
+
+    intent = queue_record.get("intent")
+    if not isinstance(intent, Mapping):
+        return False, ""
+    raw_meta = intent.get("metadata")
+    if raw_meta is not None and not isinstance(raw_meta, Mapping):
+        return False, ""
+    intent_meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+
+    for raw_qid in (
+        queue_record.get("event_id"),
+        queue_record.get("queue_event_id"),
+        intent.get("event_id"),
+        intent.get("queue_event_id"),
+        intent_meta.get("event_id"),
+        intent_meta.get("queue_event_id"),
+    ):
+        qid = str(raw_qid or "").strip()
+        if qid and qid != norm_event_id:
+            return False, ""
+
+    if str(intent.get("task_id") or "").strip() != norm_task_id:
+        return False, ""
+    meta_task_id = str(intent_meta.get("task_id") or "").strip()
+    if meta_task_id and meta_task_id != norm_task_id:
+        return False, ""
+
+    if _exact_positive_int(intent.get("task_generation")) != norm_gen:
+        return False, ""
+    if (
+        intent_meta.get("task_generation") is not None
+        and _exact_positive_int(intent_meta.get("task_generation")) != norm_gen
+    ):
+        return False, ""
+
+    top_receipt = str(intent.get("recovery_receipt_id") or "").strip()
+    meta_receipt = str(intent_meta.get("recovery_receipt_id") or "").strip()
+    if top_receipt and meta_receipt and top_receipt != meta_receipt:
+        return False, ""
+    intent_receipt = top_receipt or meta_receipt
+    record_receipt = str(queue_record.get("recovery_receipt_id") or "").strip()
+    if record_receipt and intent_receipt and record_receipt != intent_receipt:
+        return False, ""
+    return True, intent_receipt
+
+
+def validated_worker_nested_bindings(
+    worker: Mapping[str, Any],
+    *,
+    event_id: str,
+    task_id: str,
+    task_generation: int,
+) -> tuple[bool, str]:
+    """Validate nested worker request_snapshot/metadata bindings and return (ok, receipt_id)."""
+    if not isinstance(worker, Mapping):
+        return False, ""
+    norm_event_id = str(event_id or "").strip()
+    norm_task_id = str(task_id or "").strip()
+    norm_gen = _exact_positive_int(task_generation)
+    if not norm_event_id or not norm_task_id or norm_gen is None:
+        return False, ""
+
+    raw_snap = worker.get("request_snapshot")
+    if raw_snap is not None and not isinstance(raw_snap, Mapping):
+        return False, ""
+    req_snap = raw_snap if isinstance(raw_snap, Mapping) else {}
+    raw_req_meta = req_snap.get("metadata")
+    if raw_req_meta is not None and not isinstance(raw_req_meta, Mapping):
+        return False, ""
+    req_meta = raw_req_meta if isinstance(raw_req_meta, Mapping) else {}
+    raw_worker_meta = worker.get("metadata")
+    if raw_worker_meta is not None and not isinstance(raw_worker_meta, Mapping):
+        return False, ""
+    worker_meta = raw_worker_meta if isinstance(raw_worker_meta, Mapping) else {}
+
+    nested_receipts: set[str] = set()
+    for m in (req_snap, req_meta, worker_meta):
+        nested_task = str(m.get("task_id") or "").strip()
+        if nested_task and nested_task != norm_task_id:
+            return False, ""
+        if (
+            m.get("task_generation") is not None
+            and _exact_positive_int(m.get("task_generation")) != norm_gen
+        ):
+            return False, ""
+        nested_qid = str(m.get("queue_event_id") or "").strip()
+        if nested_qid and nested_qid != norm_event_id:
+            return False, ""
+        nested_rcpt = str(m.get("recovery_receipt_id") or "").strip()
+        if nested_rcpt:
+            nested_receipts.add(nested_rcpt)
+
+    if len(nested_receipts) > 1:
+        return False, ""
+    nested_receipt = next(iter(nested_receipts), "")
+    worker_receipt = str(worker.get("recovery_receipt_id") or "").strip()
+    if worker_receipt and nested_receipt and worker_receipt != nested_receipt:
+        return False, ""
+    return True, nested_receipt
+
+
 def worker_run_matches_recovery_replacement(
     runtime_state: Mapping[str, Any] | None,
     *,
@@ -5698,22 +5814,13 @@ def worker_run_matches_recovery_replacement(
     if record_receipt and record_receipt != norm_receipt:
         return False
 
-    intent = queue_record.get("intent")
-    if not isinstance(intent, Mapping):
-        return False
-    intent_ev = str(intent.get("event_id") or "").strip()
-    if intent_ev and intent_ev != norm_queue:
-        return False
-    if (
-        str(intent.get("task_id") or "").strip() != norm_task
-        or _exact_positive_int(intent.get("task_generation")) != task_generation
-    ):
-        return False
-    intent_meta = intent.get("metadata") if isinstance(intent.get("metadata"), Mapping) else {}
-    intent_receipt = str(
-        intent.get("recovery_receipt_id") or intent_meta.get("recovery_receipt_id") or ""
-    ).strip()
-    if intent_receipt != norm_receipt:
+    intent_ok, intent_receipt = validated_queue_intent_binding(
+        queue_record,
+        event_id=norm_queue,
+        task_id=norm_task,
+        task_generation=task_generation,
+    )
+    if not intent_ok or intent_receipt != norm_receipt:
         return False
 
     candidate = workers.get(norm_candidate)
@@ -5727,6 +5834,14 @@ def worker_run_matches_recovery_replacement(
         or str(candidate.get("recovery_receipt_id") or "").strip() != norm_receipt
         or str(candidate.get("status") or "").strip() not in {"running", "waiting_approval"}
     ):
+        return False
+    candidate_nested_ok, _ = validated_worker_nested_bindings(
+        candidate,
+        event_id=norm_queue,
+        task_id=norm_task,
+        task_generation=task_generation,
+    )
+    if not candidate_nested_ok:
         return False
 
     retry_parent = str(queue_record.get("retry_parent_run_id") or "").strip()
@@ -5757,6 +5872,14 @@ def worker_run_matches_recovery_replacement(
             or str(parent_worker.get("recovery_receipt_id") or "").strip() != norm_receipt
             or str(parent_worker.get("status") or "").strip() != "retry_queued"
         ):
+            return False
+        parent_nested_ok, _ = validated_worker_nested_bindings(
+            parent_worker,
+            event_id=norm_queue,
+            task_id=norm_task,
+            task_generation=task_generation,
+        )
+        if not parent_nested_ok:
             return False
         if parent_id == norm_replacement:
             return True

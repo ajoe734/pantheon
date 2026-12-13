@@ -3178,6 +3178,152 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                         st, [mutation], commands=commands, runtime_snapshot=rt, config={}
                     )
 
+    def test_batch_authority_rejects_cross_copy_intent_and_worker_metadata_conflicts(self) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        def _base_fixture():
+            st = deepcopy(self.state)
+            st["tasks"][0]["generation"] = 1
+            st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": "rcpt-one",
+                "status": "materialized",
+                "task_generation": 1,
+                "fence_generation": 1,
+                "replacement_generation": 1,
+            }
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY] = {
+                "rcpt-one": {
+                    "receipt_id": "rcpt-one",
+                    "task_id": "BATCH-ONE",
+                    "task_generation": 1,
+                    "status": "materialized",
+                    "replacement": {
+                        "task_generation": 1,
+                        "agent": "Codex",
+                        "owner": "Codex",
+                        "reviewer": "Human/Ops",
+                        "queue_event_id": "evt-one",
+                        "worker_run_id": "run-one",
+                    },
+                }
+            }
+            mutation = {
+                **self.mutations[0],
+                "queue_event_id": "evt-one",
+                "task_generation": 1,
+                "recovery_receipt_id": "rcpt-one",
+            }
+            runtime = {
+                "workers": {
+                    "run-one": {
+                        "run_id": "run-one",
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-one",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "recovery_receipt_id": "rcpt-one",
+                        "request_snapshot": {
+                            "task_id": "BATCH-ONE",
+                            "task_generation": 1,
+                            "metadata": {
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 1,
+                                "queue_event_id": "evt-one",
+                                "recovery_receipt_id": "rcpt-one",
+                            },
+                        },
+                    }
+                },
+                "queue": {
+                    "events": {
+                        "evt-one": {
+                            "status": "started",
+                            "run_id": "run-one",
+                            "lease_owner": "run-one",
+                            "lease_expires_at": future_iso,
+                            "recovery_receipt_id": "rcpt-one",
+                            "intent": {
+                                "event_id": "evt-one",
+                                "queue_event_id": "evt-one",
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 1,
+                                "target_agent": "Codex",
+                                "target_display_name": "Codex",
+                                "recovery_receipt_id": "rcpt-one",
+                                "metadata": {
+                                    "task_id": "BATCH-ONE",
+                                    "task_generation": 1,
+                                    "queue_event_id": "evt-one",
+                                    "recovery_receipt_id": "rcpt-one",
+                                },
+                            },
+                        }
+                    }
+                },
+            }
+            return st, mutation, runtime
+
+        commands = {"start": ai_status.command_start}
+
+        def _mut_intent_meta_gen(rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["metadata"]["task_generation"] = 2
+
+        def _mut_intent_meta_task(rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["metadata"]["task_id"] = "BATCH-OTHER"
+
+        def _mut_intent_meta_queue(rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["metadata"]["queue_event_id"] = "evt-other"
+
+        def _mut_intent_meta_receipt(rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["metadata"]["recovery_receipt_id"] = "rcpt-other"
+
+        def _mut_intent_queue_event_id(rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["queue_event_id"] = "evt-other"
+
+        def _mut_worker_snap_meta_gen(rt):
+            rt["workers"]["run-one"]["request_snapshot"]["metadata"]["task_generation"] = 2
+
+        def _mut_worker_snap_meta_receipt(rt):
+            rt["workers"]["run-one"]["request_snapshot"]["metadata"]["recovery_receipt_id"] = "rcpt-other"
+
+        for label, mutator in (
+            ("intent_meta_task_generation", _mut_intent_meta_gen),
+            ("intent_meta_task_id", _mut_intent_meta_task),
+            ("intent_meta_queue_event_id", _mut_intent_meta_queue),
+            ("intent_meta_recovery_receipt_id", _mut_intent_meta_receipt),
+            ("intent_queue_event_id", _mut_intent_queue_event_id),
+            ("worker_snapshot_meta_generation", _mut_worker_snap_meta_gen),
+            ("worker_snapshot_meta_receipt", _mut_worker_snap_meta_receipt),
+        ):
+            with self.subTest(conflict=label):
+                st, mutation, rt = _base_fixture()
+                mutator(rt)
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaises(RuntimeError),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st, [mutation], commands=commands, runtime_snapshot=rt, config={}
+                    )
+
+        # Valid metadata-only intent recovery receipt is accepted.
+        st_ok, mutation_ok, rt_ok = _base_fixture()
+        rt_ok["queue"]["events"]["evt-one"]["intent"].pop("recovery_receipt_id", None)
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_ok, [mutation_ok], commands=commands, runtime_snapshot=rt_ok, config={}
+            )
+        self.assertEqual(ai_status.get_task(st_ok, "BATCH-ONE")["status"], "in_progress")
+
 
 class TerminalFactRepairTests(unittest.TestCase):
     def test_local_human_ops_records_missing_historical_terminal_dependency(self) -> None:

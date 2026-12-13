@@ -78,6 +78,8 @@ from common import (
     task_state_store_runtime_env,
     summarize_failure_reason,
     utc_now,
+    validated_queue_intent_binding,
+    validated_worker_nested_bindings,
     WORKER_PROCESS_GENERATION_SCHEMA_VERSION,
     worker_process_generation_id,
     worker_run_matches_recovery_replacement,
@@ -15928,6 +15930,7 @@ def _queue_record_allows_initial_queued_crash_adoption(
         "retry_parent_run_id",
         "approval_parent_run_id",
         "lease_released_at",
+        "lease_expires_at",
         "last_attempt_at",
         "processed_at",
     ):
@@ -15970,6 +15973,7 @@ def _match_worker_recovery_backfill_candidate(
     )
     started_matches: list[tuple[str, str]] = []
     queued_active_matches: list[tuple[str, str]] = []
+    now = datetime.now(timezone.utc)
     if isinstance(workers_map, Mapping) and isinstance(queue_events_map, Mapping):
         for raw_event_id, queue_record in queue_events_map.items():
             event_id = str(raw_event_id or "").strip()
@@ -15980,40 +15984,51 @@ def _match_worker_recovery_backfill_candidate(
             ).strip()
             if record_receipt_id and record_receipt_id != receipt_id:
                 continue
-            queue_intent = queue_record.get("intent")
-            if not isinstance(queue_intent, Mapping):
+            intent_ok, intent_receipt_id = validated_queue_intent_binding(
+                queue_record,
+                event_id=event_id,
+                task_id=task_id,
+                task_generation=generation,
+            )
+            if not intent_ok or intent_receipt_id != receipt_id:
                 continue
-            intent_event_id = str(queue_intent.get("event_id") or "").strip()
-            if intent_event_id and intent_event_id != event_id:
-                continue
-            if (
-                str(queue_intent.get("recovery_receipt_id") or "").strip()
-                != receipt_id
-                or str(queue_intent.get("task_id") or "").strip() != task_id
-                or _strict_positive_int(queue_intent.get("task_generation"))
-                != generation
-            ):
-                continue
+
+            def _worker_matches(expected_run_id: str, candidate: Mapping[str, Any]) -> bool:
+                if (
+                    str(candidate.get("run_id") or "").strip() != expected_run_id
+                    or str(candidate.get("queue_event_id") or "").strip() != event_id
+                    or str(candidate.get("status") or "").strip() not in active_statuses
+                    or str(candidate.get("recovery_receipt_id") or "").strip() != receipt_id
+                    or str(candidate.get("task_id") or "").strip() != task_id
+                    or _strict_positive_int(candidate.get("task_generation")) != generation
+                ):
+                    return False
+                w_exp = _parse_iso_utc(str(candidate.get("lease_expires_at") or ""))
+                if (
+                    w_exp is None
+                    or now > w_exp
+                    or worker_lease_is_expired(config, dict(candidate), now)
+                ):
+                    return False
+                nested_ok, _ = validated_worker_nested_bindings(
+                    candidate,
+                    event_id=event_id,
+                    task_id=task_id,
+                    task_generation=generation,
+                )
+                return nested_ok
+
             queue_status = str(queue_record.get("status") or "").strip()
             queue_run_id = str(queue_record.get("run_id") or "").strip()
             lease_owner = str(queue_record.get("lease_owner") or "").strip()
             if queue_status in {"started", "waiting_approval"}:
                 if not queue_run_id or lease_owner != queue_run_id:
                     continue
-                worker = workers_map.get(queue_run_id)
-                if not isinstance(worker, Mapping):
+                q_exp = _parse_iso_utc(str(queue_record.get("lease_expires_at") or ""))
+                if q_exp is None or now > q_exp:
                     continue
-                if (
-                    str(worker.get("run_id") or "").strip() != queue_run_id
-                    or str(worker.get("queue_event_id") or "").strip() != event_id
-                    or str(worker.get("status") or "").strip()
-                    not in active_statuses
-                    or str(worker.get("recovery_receipt_id") or "").strip()
-                    != receipt_id
-                    or str(worker.get("task_id") or "").strip() != task_id
-                    or _strict_positive_int(worker.get("task_generation"))
-                    != generation
-                ):
+                worker = workers_map.get(queue_run_id)
+                if not isinstance(worker, Mapping) or not _worker_matches(queue_run_id, worker):
                     continue
                 started_matches.append((event_id, queue_run_id))
             elif (
@@ -16029,20 +16044,9 @@ def _match_worker_recovery_backfill_candidate(
                 if len(event_workers) != 1:
                     continue
                 raw_run_id, worker = event_workers[0]
-                w_run_id = str(worker.get("run_id") or "").strip()
-                if (
-                    not w_run_id
-                    or w_run_id != raw_run_id
-                    or str(worker.get("status") or "").strip()
-                    not in active_statuses
-                    or str(worker.get("recovery_receipt_id") or "").strip()
-                    != receipt_id
-                    or str(worker.get("task_id") or "").strip() != task_id
-                    or _strict_positive_int(worker.get("task_generation"))
-                    != generation
-                ):
+                if not raw_run_id or not _worker_matches(raw_run_id, worker):
                     continue
-                queued_active_matches.append((event_id, w_run_id))
+                queued_active_matches.append((event_id, raw_run_id))
     if started_matches:
         if len(started_matches) == 1:
             return started_matches[0], False, True
@@ -16158,21 +16162,17 @@ def reconcile_pending_worker_recoveries(
             for raw_event_id, raw_record in (
                 (state.get("queue") or {}).get("events") or {}
             ).items():
-                if not isinstance(raw_record, dict):
+                norm_raw_event_id = str(raw_event_id or "").strip()
+                if not norm_raw_event_id or not isinstance(raw_record, dict):
                     continue
-                intent = raw_record.get("intent")
-                if not isinstance(intent, Mapping):
-                    continue
-                try:
-                    intent_generation = int(intent.get("task_generation") or 0)
-                except (TypeError, ValueError):
-                    continue
-                if (
-                    str(intent.get("recovery_receipt_id") or "") == receipt_id
-                    and str(intent.get("task_id") or "") == task_id
-                    and intent_generation == generation
-                ):
-                    replacement_records.append((str(raw_event_id), raw_record))
+                intent_ok, intent_receipt = validated_queue_intent_binding(
+                    raw_record,
+                    event_id=norm_raw_event_id,
+                    task_id=task_id,
+                    task_generation=generation,
+                )
+                if intent_ok and intent_receipt == receipt_id:
+                    replacement_records.append((norm_raw_event_id, raw_record))
 
             # Do not count this receipt's own reservation against the lane
             # whose health/capacity we are re-evaluating.
@@ -16369,30 +16369,12 @@ def _collect_pending_dispatched_task_starts(
         intent = record.get("intent")
         if not isinstance(intent, Mapping):
             continue
-        intent_meta = (
-            intent.get("metadata")
-            if isinstance(intent.get("metadata"), Mapping)
-            else {}
-        )
-        intent_queue_ids = {
-            str(raw).strip()
-            for raw in (
-                intent.get("event_id"),
-                intent.get("queue_event_id"),
-                intent_meta.get("event_id"),
-                intent_meta.get("queue_event_id"),
-            )
-            if str(raw or "").strip()
-        }
-        if any(qid != event_id for qid in intent_queue_ids):
-            continue
         reason = str(intent.get("reason") or "").strip()
         action = DISPATCH_STATUS_ACTIONS.get(reason)
         if action is None:
             continue
         task_id = str(intent.get("task_id") or "").strip()
-        meta_task_id = str(intent_meta.get("task_id") or "").strip()
-        if not task_id or (meta_task_id and meta_task_id != task_id):
+        if not task_id:
             continue
 
         task = tasks.get(task_id)
@@ -16407,13 +16389,13 @@ def _collect_pending_dispatched_task_starts(
         expected_owner = str(task.get("owner") or "").strip()
         if not expected_owner:
             continue
-        intent_generation = _strict_positive_int(intent.get("task_generation"))
-        if intent_generation != current_generation:
-            continue
-        if (
-            intent_meta.get("task_generation") is not None
-            and _strict_positive_int(intent_meta.get("task_generation")) != current_generation
-        ):
+        intent_ok, intent_receipt_id = validated_queue_intent_binding(
+            record,
+            event_id=event_id,
+            task_id=task_id,
+            task_generation=current_generation,
+        )
+        if not intent_ok:
             continue
         intent_target = str(
             intent.get("target_display_name")
@@ -16456,25 +16438,17 @@ def _collect_pending_dispatched_task_starts(
         ).strip()
         if worker_actor != expected_owner:
             continue
+        nested_ok, nested_worker_receipt_id = validated_worker_nested_bindings(
+            worker,
+            event_id=event_id,
+            task_id=task_id,
+            task_generation=current_generation,
+        )
+        if not nested_ok:
+            continue
         req_snap = worker.get("request_snapshot")
         req_snap_map = req_snap if isinstance(req_snap, Mapping) else {}
         req_meta = req_snap_map.get("metadata") if isinstance(req_snap_map.get("metadata"), Mapping) else {}
-        worker_meta = worker.get("metadata") if isinstance(worker.get("metadata"), Mapping) else {}
-        if any(
-            (
-                (str(m.get("task_id") or "").strip() and str(m.get("task_id") or "").strip() != task_id)
-                or (
-                    m.get("task_generation") is not None
-                    and _strict_positive_int(m.get("task_generation")) != current_generation
-                )
-                or (
-                    str(m.get("queue_event_id") or "").strip()
-                    and str(m.get("queue_event_id") or "").strip() != event_id
-                )
-            )
-            for m in (req_snap_map, req_meta, worker_meta)
-        ):
-            continue
         workspace_path = str(
             worker.get("workspace_path")
             or req_meta.get("workspace_path")
@@ -16483,15 +16457,10 @@ def _collect_pending_dispatched_task_starts(
         if not workspace_path:
             continue
 
-        top_intent_receipt = str(intent.get("recovery_receipt_id") or "").strip()
-        meta_intent_receipt = str(intent_meta.get("recovery_receipt_id") or "").strip()
-        if top_intent_receipt and meta_intent_receipt and top_intent_receipt != meta_intent_receipt:
-            continue
-        intent_receipt_id = top_intent_receipt or meta_intent_receipt
         worker_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
         record_receipt_id = str(record.get("recovery_receipt_id") or "").strip()
         any_runtime_receipt = any(
-            (intent_receipt_id, worker_receipt_id, record_receipt_id)
+            (intent_receipt_id, worker_receipt_id, nested_worker_receipt_id, record_receipt_id)
         )
         canonical_receipt = _canonical_worker_recovery_receipt(status, task)
         if task.get(WORKER_RECOVERY_TASK_KEY) not in (None, {}, []) and canonical_receipt is None:
@@ -16531,6 +16500,8 @@ def _collect_pending_dispatched_task_starts(
                         continue
                 else:
                     if intent_receipt_id != receipt_id or worker_receipt_id != receipt_id:
+                        continue
+                    if nested_worker_receipt_id and nested_worker_receipt_id != receipt_id:
                         continue
                     if record_receipt_id and record_receipt_id != receipt_id:
                         continue
@@ -17103,10 +17074,15 @@ def _recovery_retry_parent_from_stale_workers(
 ) -> tuple[str, dict[str, Any]] | None:
     """Return the unique recovery retry-parent worker to preserve across stale retry requeue."""
     event_id = str(event.get("event_id") or "").strip()
-    event_meta = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
-    event_receipt_id = str(
-        event.get("recovery_receipt_id") or event_meta.get("recovery_receipt_id") or ""
-    ).strip()
+    raw_event_meta = event.get("metadata")
+    if raw_event_meta is not None and not isinstance(raw_event_meta, Mapping):
+        return None
+    event_meta = raw_event_meta if isinstance(raw_event_meta, Mapping) else {}
+    top_receipt = str(event.get("recovery_receipt_id") or "").strip()
+    meta_receipt = str(event_meta.get("recovery_receipt_id") or "").strip()
+    if top_receipt and meta_receipt and top_receipt != meta_receipt:
+        return None
+    event_receipt_id = top_receipt or meta_receipt
     if not event_id or not event_receipt_id:
         return None
     record_receipt_id = str(record.get("recovery_receipt_id") or "").strip()
@@ -17116,6 +17092,31 @@ def _recovery_retry_parent_from_stale_workers(
     event_task_gen = _strict_positive_int(event.get("task_generation"))
     if not event_task_id or event_task_gen is None:
         return None
+    for raw_qid in (
+        event.get("queue_event_id"),
+        event_meta.get("event_id"),
+        event_meta.get("queue_event_id"),
+    ):
+        qid = str(raw_qid or "").strip()
+        if qid and qid != event_id:
+            return None
+    meta_task_id = str(event_meta.get("task_id") or "").strip()
+    if meta_task_id and meta_task_id != event_task_id:
+        return None
+    if (
+        event_meta.get("task_generation") is not None
+        and _strict_positive_int(event_meta.get("task_generation")) != event_task_gen
+    ):
+        return None
+    if isinstance(record.get("intent"), Mapping):
+        intent_ok, intent_receipt = validated_queue_intent_binding(
+            record,
+            event_id=event_id,
+            task_id=event_task_id,
+            task_generation=event_task_gen,
+        )
+        if not intent_ok or intent_receipt != event_receipt_id:
+            return None
     record_run_id = str(record.get("run_id") or "").strip()
     record_lease_owner = str(record.get("lease_owner") or "").strip()
     if record_run_id and record_lease_owner and record_run_id != record_lease_owner:
@@ -17134,6 +17135,14 @@ def _recovery_retry_parent_from_stale_workers(
             or str(worker.get("queue_event_id") or "").strip() != event_id
             or str(worker.get("recovery_receipt_id") or "").strip() != event_receipt_id
         ):
+            continue
+        nested_ok, _ = validated_worker_nested_bindings(
+            worker,
+            event_id=event_id,
+            task_id=event_task_id,
+            task_generation=event_task_gen,
+        )
+        if not nested_ok:
             continue
         matches.append((norm_run_id, worker))
     if len(matches) == 1:

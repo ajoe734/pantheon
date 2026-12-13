@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import json
@@ -5327,3 +5328,87 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                         candidate_run_id="run-retry-2",
                     )
                 )
+
+    def test_cross_copy_queue_and_worker_binding_validators(self) -> None:
+        base_record = {
+            "status": "started",
+            "run_id": "run-retry-2",
+            "lease_owner": "run-retry-2",
+            "recovery_receipt_id": "rcpt-1",
+            "intent": {
+                "event_id": "evt-1",
+                "task_id": "TASK-1",
+                "task_generation": 1,
+                "metadata": {
+                    "task_id": "TASK-1",
+                    "task_generation": 1,
+                    "queue_event_id": "evt-1",
+                    "recovery_receipt_id": "rcpt-1",
+                },
+            },
+        }
+        self.assertEqual(
+            common.validated_queue_intent_binding(
+                base_record, event_id="evt-1", task_id="TASK-1", task_generation=1
+            ),
+            (True, "rcpt-1"),
+        )
+        # Conflicting metadata fields must fail closed.
+        for key, bad_val in (
+            ("task_generation", 2),
+            ("task_id", "TASK-OTHER"),
+            ("queue_event_id", "evt-other"),
+            ("recovery_receipt_id", "rcpt-other"),
+        ):
+            with self.subTest(queue_meta_conflict=key):
+                bad = copy.deepcopy(base_record)
+                bad["intent"]["metadata"][key] = bad_val
+                self.assertEqual(
+                    common.validated_queue_intent_binding(
+                        bad, event_id="evt-1", task_id="TASK-1", task_generation=1
+                    ),
+                    (False, ""),
+                )
+
+        # Metadata-only receipt on queue intent is valid for both validator and lineage check.
+        rt_meta_only = self._base_runtime()
+        rt_meta_only["queue"]["events"]["evt-1"]["intent"].pop("recovery_receipt_id", None)
+        rt_meta_only["queue"]["events"]["evt-1"]["intent"]["metadata"] = {
+            "recovery_receipt_id": "rcpt-1"
+        }
+        self.assertTrue(
+            common.worker_run_matches_recovery_replacement(
+                rt_meta_only,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                candidate_run_id="run-retry-2",
+            )
+        )
+        rt_meta_bad = copy.deepcopy(rt_meta_only)
+        rt_meta_bad["workers"]["run-retry-2"]["request_snapshot"] = {
+            "task_generation": 2,
+            "metadata": {"queue_event_id": "evt-1"},
+        }
+        self.assertFalse(
+            common.worker_run_matches_recovery_replacement(
+                rt_meta_bad,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                candidate_run_id="run-retry-2",
+            )
+        )
+        self.assertEqual(
+            common.validated_worker_nested_bindings(
+                rt_meta_bad["workers"]["run-retry-2"],
+                event_id="evt-1",
+                task_id="TASK-1",
+                task_generation=1,
+            ),
+            (False, ""),
+        )
