@@ -5,6 +5,12 @@
 - Original audit baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`; current correction pins appear in the revision 2.3 section
 - Status: documentation and implementation plan; source baselines do not prove feature implementation or hosted acceptance
 
+## Implementation progress — 2026-12-13
+
+Read the [system-wide progress audit, evidence and execution plan](../PANTHEON_SYSTEM_WIDE_PROGRESS_AND_PLAN_2026-12-13.md) for the dated implementation and hosted-acceptance findings. It records the Data/Factor and Widget fixes, Library quota/replay deployment, remaining Plugin release/identity work, and full hosted lifecycle acceptance. It distinguishes the 18:39 detailed audit from the 21:19 delivery refresh, including merged-but-not-served work.
+
+This progress record does not change the design pack's contract authority or create a second task-status source.
+
 ## Documents
 
 | Document | Purpose |

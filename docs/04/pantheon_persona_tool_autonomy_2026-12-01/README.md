@@ -2,6 +2,12 @@
 
 版本 2.0 · 2026-12-02 · 本文件組修訂基線：Pantheon dev `69c00cf5eae7564b4875210ba7c7ae0daf7e10a2`。
 
+## 2026-12-13 實作與驗收更新
+
+最新狀態見[全專案進度複核與後續規劃](../PANTHEON_SYSTEM_WIDE_PROGRESS_AND_PLAN_2026-12-13.md)。Research Worker Gateway 已實作 `POST /mcp`；P0-B 限定範圍的 hosted 正向驗收、native tool／child correlation 與工具使用計數已有後續證據。完整自然循環、各 OSS worker activation 與跨日學習仍須分項核對。
+
+本 README 的 12/2 現況段落保留為歷史基線，不應用來判定目前功能缺失。原有 SA／SD、Owner、授權及啟用治理仍適用；進度報告提供有日期的證據。
+
 ## 核心修正
 
 Pantheon 已經整合多種 OSS 及研究 Adapter。本案**不是重新開發行情、統計、回測、定價或 ML/RL 引擎**，而是讓 Persona 能透過 OpenClaw 發現、理解及呼叫 Pantheon 已有、且已通過啟用治理的能力。
@@ -12,12 +18,12 @@ Pantheon 已經整合多種 OSS 及研究 Adapter。本案**不是重新開發�
 
 MCP 是 Agent 可發現、可呼叫的介面，不是底層演算法或資料系統。優先擴充既有 Research Worker Gateway、既有 Adapter 與既有 MCP registry；不得另建第二套 Research Engine、Tool Catalog、Dispatcher、Orchestrator 或 Scheduler。
 
-## 重要現況：不要把登錄誤認成可呼叫
+## 2026-12-02 歷史現況：登錄與可呼叫的差異
 
 - `services/persona/oss_runtime.py` 已有 Persona-scoped OSS request/result 組合入口，涵蓋 Qlib、vectorbt、statsmodels、QuantLib、FinRL、RLlib、Ray Tune、DSPy、TRL、MLflow/W&B 等。但它不是 OpenClaw MCP server；需逐個追蹤其實際 backend、fixture、offline backend、worker 與 owner readback，不能因矩陣函式存在就宣稱所有元件都可在 hosted 真實執行。
-- `services/research-worker-gateway/main.py` 是 FastAPI REST service，提供 capabilities/jobs/status/cancel；目前不是 MCP protocol endpoint。production workers 預設 deferred / fail-closed；一般安全 dispatch 是 stub、handoff_only、manual。即使 worker 有 entrypoint，也不等於 production worker 已啟用。
+- 在 12/2 基線，`services/research-worker-gateway/main.py` 是 FastAPI REST service，提供 capabilities/jobs/status/cancel，當時尚無 MCP protocol endpoint；截至 12/13 已有 `POST /mcp`。12/2 的 production workers 預設 deferred / fail-closed，一般安全 dispatch 是 stub、handoff_only、manual。各 worker 現在是否啟用仍需獨立 activation 證據，不能由 MCP endpoint 或 entrypoint 存在推定。
 - `services/control-plane/bff/data/mcp_servers.json` 與 `mcp_tools.json` 是 BFF 的 server/tool 登錄與匯入 metadata，不證明 OpenClaw 已連上 MCP server，更不證明 Persona 可呼叫。
-- P0-A 的 managed-dev probe 已確認普通 Persona 目前有效工具仍以 read 與三個 brokered Persona tools 為主；Tool Search 未配置、Persona subagent 未開通；Research Worker Gateway MCP 未配置。P0-B 的 production positive path 因 pinned Gateway runtime 缺 per-tool schema digest / plugin version 而 fail-closed。Consultation deny-all 已驗證。詳見本文件基線章及原始 evidence。
+- 12/2 的 P0-A managed-dev probe 記錄普通 Persona 有效工具以 read 與三個 brokered Persona tools 為主，Tool Search、Persona subagent 與 Research Worker Gateway MCP 當時未配置。當時 P0-B production positive path 因 pinned Gateway runtime 缺 per-tool schema digest / plugin version 而 fail-closed，Consultation deny-all 已驗證。12/7 以後的限定正向驗收及後續接線見 12/13 報告，不延用此歷史狀態判定當前缺口。
 - 因此先做 read-only inventory 與 adapter/worker activation mapping，再定義薄 MCP façade；不得假設所有 OSS 都 ready。
 
 ## 文件

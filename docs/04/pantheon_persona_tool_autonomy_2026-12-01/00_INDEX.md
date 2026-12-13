@@ -2,6 +2,12 @@
 
 版本 2.0 · 2026-12-02 · 本文件組基線 `69c00cf5eae7564b4875210ba7c7ae0daf7e10a2`。
 
+## 2026-12-13 進度複核
+
+[全專案進度、證據與後續規劃](../PANTHEON_SYSTEM_WIDE_PROGRESS_AND_PLAN_2026-12-13.md) 更新 Persona／OpenClaw、Research、Memory、Paper、Agora 與前端的實作及驗收狀態，並分列 18:39 詳細稽核與 21:19 發布刷新。Research Worker Gateway 已有 MCP endpoint，P0-B 也已有限定範圍的 hosted 正向驗收；這些不表示全部 OSS worker 或自然循環都已驗收。
+
+下方文件保留原 SA／SD 分工；進度報告不取代 TaskStore 或各領域正式契約。
+
 **核心修正：Pantheon 已有 OSS 與研究 Adapter；本案只補 Agent-facing 的薄 MCP 整合，不重做行情、統計、回測、定價或 ML/RL 引擎。** 詳見 [README](README.md)。
 
 | 文件 | 用途 |
@@ -26,10 +32,12 @@
 | [TOOL-DEV-B](tasks/TOOL_DELIVERY_AND_RESEARCH_ACCEPTANCE.md) | 可重用 wrapper/adapter 交付與原 Persona 驗收 |
 | [OSS-A](tasks/OSS_UPGRADE_COMPATIBILITY.md) | OSS 版本與相容性週期檢查 |
 
-## 關鍵狀態
+## 2026-12-02 歷史基線狀態
+
+以下記錄原規格修訂時的觀察，不作為目前部署或驗收狀態；最新查核見上方 2026-12-13 報告。
 
 - P0-A/B 有 evidence，但普通 Persona Tool Search/subagent 與 P0-B positive path 尚未全部 accepted。
-- Research Worker Gateway 是 REST service，不是現成 OpenClaw MCP server；BFF MCP registry 是 metadata，不是 runtime connection。
+- 當時 Research Worker Gateway 是 REST service，尚無 MCP protocol endpoint；BFF MCP registry 是 metadata，不是 runtime connection。MCP endpoint 的後續實作見 2026-12-13 報告。
 - Qlib/vectorbt/statsmodels/QuantLib 等有 adapter/worker，但多個 worker 在 Gateway registry 為 deferred；不得當成已啟用。
 - P2 的首要任務是薄 wrapper / facade 映射既有 owner APIs，逐項遵守 OSS activation gate。
 - TOOL-DEV-A/B 僅在缺 reusable facade/adapter/OSS capability 時啟動，不取代既有 OSS integration。
