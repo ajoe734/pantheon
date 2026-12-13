@@ -373,7 +373,7 @@ def test_log_failure_leaves_original_untouched(sandbox, monkeypatch):
     refused(journal, {"brief": "extra"})
 
 
-def admitted_task(monkeypatch, *, work="functional", persist=True):
+def admitted_task(monkeypatch, *, work="functional", persist=True, tool=False):
     """Exercise the native signed intake and its durable admission with test-only keys."""
     from development_bridge import dev_bridge_dispatcher as dispatcher
     from development_bridge import dev_bridge_signer as signer
@@ -387,7 +387,7 @@ def admitted_task(monkeypatch, *, work="functional", persist=True):
         tasks=[dict(id="source", owner="Codex", reviewer="Antigravity", title="Add search filter",
                     targetRepo="pantheon", artifacts=["services/search/filter.py"],
                     acceptance=["preserve defaults"], summary="Filter", phase="Development")],
-        tool_capability_intake={"request_id": "sample"},
+        **({"tool_capability_intake": {"request_id": "sample"}} if tool else {}),
     )
     keys = {"fixture": os.urandom(32)}
     signed = signer.sign_packet(packet, key_id="fixture", key_store=keys)
@@ -468,7 +468,7 @@ def test_missing_admission(sandbox, monkeypatch):
 @pytest.mark.parametrize("path", [
     "scripts/ai_status.py", "scripts/human-ops-status.sh", "scripts/git/worker_commit.py",
     ".github/workflows/deploy.yml", ".orchestrator/rewrite/task_state_store.py", "deploy/run.sh",
-    "config/storage-manifest.json", "AGENTS.md", ".githooks/commit-msg", "services/capital/writer.py",
+    "docs/operations/storage-manifest.json", "pantheon/scripts/ai_status.py", "AGENTS.md", ".githooks/commit-msg", "services/capital/writer.py",
     "services/runtime_auth.py", "scripts/promote_supervisor_runtime.py",
 ])
 def test_no_control_plane_expansion(sandbox, path):
@@ -497,3 +497,29 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
     assert result["source"] == saved and saved["dev_bridge"] == source["dev_bridge"]
     assert saved["generation"] == 2 and saved["artifacts"][-1] == "tests/test_filter.py"
     assert saved["brief"].endswith("test the filter") and saved["depends_on"] == ["parent"]
+
+
+def test_signed_tool_scope_cannot_be_widened(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch, tool=True)
+    journal = sandbox(task)
+    refused(journal, {"artifacts": task["artifacts"] + ["tests/outside_grant.py"]})
+    with transaction() as (state, events):
+        revise(state, {"brief": "clarify existing implementation"})
+        assert len(events) == 1
+
+
+def test_original_materialization_readback_is_still_strict(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch)
+    sandbox(task)
+    batch = {"tasks": [{"task_id": task["id"], "title": task["title"], "owner": task["owner"],
+                        "reviewer": task["reviewer"], "task_metadata": {"dev_bridge": task["dev_bridge"]}}]}
+    with transaction() as (state, events):
+        api.read_dev_bridge_materialized_batch(state, batch)
+        revise(state, {"artifacts": task["artifacts"] + ["services/search/test_filter.py"]})
+        with pytest.raises(SystemExit, match="immutable task-spec mismatch"):
+            api.read_dev_bridge_materialized_batch(state, batch)
+
+
+def test_registered_slash_alias_still_conflicts(sandbox):
+    journal = sandbox(row("a"), row("other", artifacts=["pantheon/src/other.py"]))
+    refused(journal, {"artifacts": ["src/other.py"]})

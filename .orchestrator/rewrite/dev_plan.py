@@ -11,11 +11,18 @@ from pathlib import Path
 import common
 from development_bridge import canonical_packet_bytes
 from development_bridge.dev_bridge_admission import load_admission_record
+from multi_repo_registry import repository_artifact_prefixes
 from runtime_state import runtime_admission_lock_path
 from rewrite.runtime_authority import validate_supervisor_launch_authority
 from rewrite.task_state_store import SnapshotTransaction, TERMINAL_TASK_STATUSES
 
 _PLAN_FIELDS = {"artifacts", "depends_on", "brief", "next"}
+_SENSITIVE_WORK = {"security", "live", "production", "prod", "paper", "hosted", "external", "capital"}
+_SERVICE_CONTROLS = {
+    "broker", "capital", "execution", "deployment", "dev-paper-principal-issuer", "governance",
+    "control-plane", "control_plane", "runtime_manager", "runtime-manager", "runtime_auth.py",
+    "runtime_auth_inbound.py", "service_token_file.py", "paper_fleet_reconciler",
+}
 _RESERVED = {
     "execution_authorization", "execution_authorization_policy", "operator_authorization_required",
     "catalog_task_contract_sha256", "artifact_conflict_guard", "proof_ownership",
@@ -91,7 +98,8 @@ def _verify_bridge(api, task):
     _require(isinstance(bridge, dict) and bridge.get("operator_authorization_required") is False,
              "missing ordinary bridge authority or extra authorization required")
     work = bridge.get("work_class")
-    _require(work in api.DEV_BRIDGE_FUNCTIONAL_WORK_CLASSES and work != "paper",
+    _require(work in api.DEV_BRIDGE_FUNCTIONAL_WORK_CLASSES and work not in _SENSITIVE_WORK
+             and bridge.get("mode") not in _SENSITIVE_WORK,
              "bridge work class outside ordinary Dev")
     _require(not any(bridge.get(k) for k in (
         "operator_id", "operator_capability", "operator_authorized_at", "control_activation_id",
@@ -149,10 +157,11 @@ def _editable(api, live, task):
              and task.get("project", "pantheon") == "pantheon"
              and task.get("environment", "dev") == "dev"
              and task.get("target_branch", "dev") == "dev", "outside Pantheon Dev")
-    _require(task["owner"] != "Human/Ops"
-             and task.get("task_class") not in {"release", "external", "human_gate", "security", "live", "production", "paper", "hosted"}
-             and task.get("work_class") not in {"security", "live", "production", "paper", "hosted"}
-             and not any(task.get(key) for key in _RESERVED), "reserved task or delivery authority")
+    _require(task["owner"] != "Human/Ops" and task.get("task_class") not in {"release", "human_gate"}
+             and not any(task.get(key) in _SENSITIVE_WORK for key in ("task_class", "work_class")),
+             "reserved owner or work class")
+    for key in _RESERVED:
+        _require(not task.get(key), f"reserved authority or delivery binding: {key}")
     if "dev_bridge" in task:
         _verify_bridge(api, task)
     api._dependency_contract_validate_worker_recovery(task["id"], task)
@@ -170,23 +179,19 @@ def _check_new_file(path):
     # A plan must not grant control of the machinery that admits, runs,
     # stores or deploys it. Existing grants are not widened by retaining them.
     parts = path.parts
-    _require(parts[0] not in {"bin", "config", "deploy", "env", "ops", "dependencies", "docs-site"}
+    _require(parts[0] not in {"bin", "config", "deploy", "env", "ops", "dependencies", "docs-site", "tools"}
              and not any(part.startswith(".") for part in parts)
              and path.name not in {"AGENTS.md", "AI_COLLABORATION_GUIDE.md", "CODEOWNERS",
                                    "conftest.py", "pyproject.toml", "pytest.ini", "requirements.txt",
-                                   "cloudbuild.yaml", "ai-status.py", "workflows.py"}
+                                   "cloudbuild.yaml", "ai-status.py", "workflows.py", "storage-manifest.json",
+                                   "loop-catalog.registry.json", "ci-test-inventory.json"}
              and not path.name.startswith(("Dockerfile", "docker-compose")),
              "cannot expand repository or deployment controls")
     if parts[0] == "scripts":
         _require((len(parts) == 2 or parts[1] == "tests") and path.match("test_*.py"),
                  "cannot expand operational scripts or dispatch controls")
-    _require(parts[:2] not in {
-        ("services", name) for name in (
-            "broker", "capital", "execution", "deployment", "dev-paper-principal-issuer",
-            "control-plane", "control_plane", "runtime_manager", "runtime-manager",
-            "runtime_auth.py", "runtime_auth_inbound.py", "service_token_file.py",
-        )
-    }, "cannot expand sensitive service controls")
+    _require(not (parts[0] == "services" and len(parts) > 1 and parts[1] in _SERVICE_CONTROLS),
+             "cannot expand sensitive service controls")
 
 
 def _artifacts(api, live, task, value):
@@ -196,12 +201,21 @@ def _artifacts(api, live, task, value):
     required.update(p for p in previous if p.removeprefix("pantheon:").startswith("docs/deployment/evidence/"))
     _require(paths and required.issubset(paths), "retain required artifacts and evidence")
     roots = {api.STATUS_ROOT, api.ROOT, api.repository_local_path(live, "pantheon")}
+    bridge = task.get("dev_bridge", {})
     for raw in set(paths) - previous:
         _require(api._normalize_contract_artifact(raw) == raw and raw != "."
                  and not raw.startswith(("-", "~", "!")) and not any(c in raw for c in ":*?[]|;&$`<>"),
                  "expected a literal repository path")
         path = Path(raw)
+        _require(api.repository_relative_artifact_path(live, raw, "pantheon") == path,
+                 "use a literal path without a repository alias")
         _check_new_file(path)
+        if "tool_capability_intake" in bridge:
+            # A governance-scoped tool grant is narrower than ordinary Dev.
+            # The admission proves the signed paths, never a larger grant.
+            _require(any(raw == bound or (bound.endswith("/") and raw.startswith(bound))
+                         for bound in bridge["task_spec"]["artifacts"]),
+                     "outside signed tool engineering scope")
         _require("ai-task-archive" not in path.parts
                  and path.suffix.lower() not in {".pem", ".key", ".p12", ".pfx"}
                  and raw not in {"ai-status.json", "ai-activity-log.jsonl", "current-work.md"},
@@ -246,13 +260,22 @@ def _overlaps(api, left, right):
                for repo, path in left for r, p in right)
 
 
-def _validate_writers(api, state, tasks, candidate, runtime):
+def _validate_writers(api, live, state, tasks, candidate, runtime):
     key = candidate["id"]
     api.enforce_artifact_conflict_admission(state, candidate)
     prospective = {**tasks, key: candidate}
     api._dependency_contract_reachability(prospective, terminal_only=False)
     after = api._dependency_contract_reachability(prospective, terminal_only=True)
-    scopes = {k: set(api._normalized_task_artifact_scope(row))
+    prefixes = tuple(repository_artifact_prefixes(live, "pantheon"))
+
+    def normalized_scope(row):
+        # Native legacy scope parsing covers colon markers. Resolve slash
+        # aliases as the review/commit path does, too.
+        return {(repo, api.repository_relative_artifact_path(live, path, repo).as_posix()
+                 if repo == "pantheon" and path.startswith(prefixes) else path)
+                for repo, path in api._normalized_task_artifact_scope(row)}
+
+    scopes = {k: normalized_scope(row)
               for k, row in prospective.items() if row["status"] not in TERMINAL_TASK_STATUSES}
     # Only satisfied dependencies can be removed. Check that no transitive
     # ordering between still-active writers is lost through such a removal.
@@ -261,7 +284,7 @@ def _validate_writers(api, state, tasks, candidate, runtime):
         for writer in scopes:
             for parent in (before[writer] - after[writer]) & scopes.keys():
                 _require(not _overlaps(api, scopes[writer], scopes[parent]), "lost writer ordering")
-    added = scopes[key].difference(api._normalized_task_artifact_scope(tasks[key]))
+    added = scopes[key] - normalized_scope(tasks[key])
     affected = {key}
     for other, scope in scopes.items():
         if other == key or not _overlaps(api, added, scope):
@@ -305,7 +328,7 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
             _require(step == task.get("next"), "preserve operator hold instructions")
         candidate["next"] = step
     _require(candidate != task, "no plan change")
-    _validate_writers(api, state, tasks, candidate, runtime)
+    _validate_writers(api, live, state, tasks, candidate, runtime)
     candidate.update(generation=api.task_assignment_generation(task) + 1, last_update=api.iso_now())
     prospective = deepcopy(state)
     api.get_task(prospective, task_id).update(candidate)

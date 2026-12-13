@@ -6,26 +6,32 @@
   "root_cause_class": "RC4 WP4.3",
   "source_base": "e180af574962ebb4a7f8be6f80840a3a1d1f91ab",
   "tested_source_blobs": {
-    ".orchestrator/rewrite/dev_plan.py": "78c67dc5bddab6ff1a2b2d4ace9ebdd9b6c84295",
-    ".orchestrator/rewrite/test_dev_plan.py": "f90501c338f846493895b8f1ea3f4f15881b54a8"
+    ".orchestrator/rewrite/dev_plan.py": "8d13e616a23124d7e7063218a471d98d1b8af765",
+    ".orchestrator/rewrite/test_dev_plan.py": "d2981e14928c3b96c4da5e205b3aa9f9c89704d1"
   },
   "verification": {
-    "command": "DEV_PLAN_BOARD_DIR=$HOME/.local/share/development-supervisor/active AI_NAME=Codex timeout 90 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py --tb=short .orchestrator/rewrite/test_task_contract.py .orchestrator/rewrite/test_task_state_store.py scripts/test_ai_status.py::DependencyContractBatchTests",
+    "command": "DEV_PLAN_BOARD_DIR=$HOME/.local/share/development-supervisor/active AI_NAME=Codex timeout 90 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py --tb=short .orchestrator/rewrite/test_task_contract.py .orchestrator/rewrite/test_task_state_store.py scripts/test_ai_status.py::DependencyContractBatchTests .orchestrator/development_bridge/tests/test_dev_bridge_materialize.py",
     "exit_code": 0,
-    "passed": 182,
+    "passed": 223,
     "subtests_passed": 93,
     "skipped": 0,
-    "board_py_sha256": "75714ff64b231a08ddc53247784ef23fe442d0734f811cc7ebcfa18ecd3ac20e",
+    "board_py_sha256": "270c9a10933461db99c567ec767c4c0fadb614825339c6ee1fe6032a882bfb6a",
     "isolation": "Temporary Git root, synthetic tasks, isolated V2 journal and dispatch runtime, real ai_status locks, activity outbox, sync and readback. External board.transaction loaded from the shared install with temporary config pointing at this source.",
     "coverage": [
       "Full plan change retains the original brief, acceptance, hosted and open blocker records. Revisions are independent of task names and blocker wording.",
       "Readback from V2 and projection agrees with audit. The assignment composition test advances a single generation.",
       "Denials compare in-memory state, buffered events, journal, head, projection and activity bytes. Outer abort and stale replay are covered.",
-      "Actor, worker, live config, lock, CAS, catalog, review, lease, graph, active writer and transitive ordering guards."
-    ]
+      "Actor, worker, live config, lock, CAS, catalog, review, lease, graph, active writer and transitive ordering guards.",
+      "Reopened scope uses test-only Ed25519 keys, native signature verification, materialization, readback, persisted admission and the installed board.commit with a synthetic Pantheon Dev task. Original task_spec and dev_bridge remain identical after scope, dependency and brief revisions.",
+      "Rejects missing or mismatched provenance, invalid work class, altered obligations, expanded tool grants, cross-project scope and protected paths including repository aliases. The source has no new model dependency.",
+      "The shared adapter currently separates role reassignment from plan edits. Combined generation handling was also tested directly within the native transaction."
+    ],
+    "plan_py_sha256": "e23f605c28fab6064d13a7a6527c0fabe0ccd2a7db0a8b98540bd29040b0963c"
   },
   "runtime_budget": "On demand only. Zero hosted product writes. One existing buffered audit event per successful plan, at most 1 MiB before envelope, N MiB maximum payload for N daily revisions. Existing V2 outbox and journal retention, default activity rotation at 5 MiB with 1000 lines retained. No new store or cleanup job.",
   "runbook": "docs/operations/supervisor-dev-plan.md",
-  "delivery_boundary": "Independent review, CI, shared coordinator wiring and governed installation remain separate. No live plan changes or deployment.",
-  "residual_findings": []
+  "delivery_boundary": "Independent review, CI and governed installation remain separate. No live plan edits, shared installation changes or deployment.",
+  "residual_findings": [
+    "RC4 WP4.3 cross-component compatibility. After a top-level artifact or dependency revision, read_dev_bridge_materialized_batch still compares these fields against the signed original on replay. Confirmed by test_original_materialization_readback_is_still_strict. Coordinator should track revision-aware replay separately. No change to intake, replay or signature enforcement."
+  ]
 }

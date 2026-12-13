@@ -17,7 +17,7 @@ apply_dev_plan(
 
 1. `board.connect` 綁定安裝、工作目錄、狀態根目錄和外部 V2 journal。共用層先驗證自己的計畫版本及暫停狀態。全程依序持有 runtime admission 共享鎖與 canonical task state 排他鎖，進入 `authoritative_task_state_transaction`，讀取並依既有流程復原 outbox，再進入 `buffer_activity_events`。
 2. 將原生函式作為第一個變更，傳入原始 `state` 和同一安裝的 `ai_status` 模組。每筆交易修訂一張卡。函式核對本機 Orchestrator、worker 標記及租約、提升的 supervisor 路徑、Dev 設定、TaskStore 身分、鎖、快照及整列 CAS。這是受信任程序內介面。身分來自既有本機安裝和程序執行邊界，不能讓模型提供模組、路徑、身分、環境或任意 Python。
-3. 成功後傳入的原卡原地更新，保留原物件，`generation` 為原世代加一，缺省原世代為一。若同筆另作角色變更，使用交易起始世代及同一新世代建立既有 assignment 事件。不得再加一或以舊副本覆寫工程調整。共用層獨立驗證角色及 resume。任何工程修訂都不構成解除等待或核准執行。
+3. 成功後傳入的原卡原地更新，保留原物件，`generation` 為原世代加一，缺省原世代為一。若交易組合角色變更，使用交易起始世代及同一新世代建立既有 assignment 事件。不得再加一或以舊副本覆寫工程調整。本次測試的共用 board.commit 要求分開提交角色與工程修訂，亦禁止順帶恢復 bridge 卡。共用層獨立驗證角色及 resume。任何工程修訂都不構成解除等待或核准執行。
 4. 外層只呼叫一次 `api.sync_all(state, refresh_views=False)`。既有 V2 outbox 可另寫入清除紀錄。鎖外依既有流程更新投影。收到 `ValueError`、`SystemExit` 或後續操作失敗時，離開整筆交易並丟棄暫存狀態和事件，不得捕捉後繼續同步。
 
 ## 欄位契約
@@ -31,9 +31,19 @@ apply_dev_plan(
 | `brief` | 新增工程補述，完整保留原文與歷次補述，合計最多 16 KiB UTF-8。 |
 | `next` | 下一個工程步驟，最多 6000 字元，沿用原生文字大小限制。保留人工暫停的 todo 指示。 |
 
-限 `todo` 和 `blocked`。不依賴任務名稱、錯誤訊息或預存雜湊。不能變更 owner、reviewer、status、waiting_for、blocker、驗收、簽章、執行授權、權限或交付證據。保留人工決定及既有外部等待。舊式 blocker 的原始紀錄保持不變，不能從文字推斷解除。具權限、簽署封包、目錄契約、審查或交付綁定的受保護卡不由此入口修改。
+限 `todo` 和 `blocked`。不依賴任務名稱、錯誤訊息或預存雜湊。不能變更 owner、reviewer、status、waiting_for、blocker、驗收、簽章、執行授權、權限或交付證據。保留人工決定及既有外部等待。舊式 blocker 的原始紀錄保持不變，不能從文字推斷解除。具額外權限、目錄契約、審查或交付綁定的受保護卡不由此入口修改。
 
 沿用原生 runtime fence、衝突契約與圖驗證。拒絕在途執行、排隊、有效租約、未結算的復原或啟動保留、循環、新增無序重疊寫入、與在途卡新增重疊，及既有寫入順序的間接喪失。只有 terminal 路徑可證明寫入先後。既有未改動的重疊不會因文字修訂獲得新授權。
+
+## 已派送的原卡
+
+本機 dev_bridge 在派送時驗證 Ed25519 簽章、實體化任務並回讀，再於狀態根目錄的 `ai-task-archive/tasks/assistant-dev-bridge-admissions` 保存 admission。計畫交易只信任已綁定的 V2 原卡與同一根目錄的耐久派送紀錄。使用原生驗證器比對 dispatch_records、封包識別、原始任務規格及雜湊。V1 admission 不單獨保存 work_class，因此依原始欄位還原簽署內容並比對完整 packet_digest。無法還原、錯綁、缺紀錄或要求額外授權時拒絕。不接觸簽署金鑰，也不重簽或消耗 replay ledger。
+
+一般 Dev 來源保留 dev_bridge 全部欄位、原始路由、目標、驗收與執行資源。已治理的角色調整不會改寫原始簽署身分。允許修訂頂層工程範圍及相依。受治理的工具授權不允許超出已簽署路徑。paper、live、資金、外部及敏感類別不得透過本介面變更。原生 worker 仍按現有身分、等待與執行規則派工。
+
+新增檔案不能取得倉庫管理、工作流、派工、儲存、部署及敏感服務控制權。scripts 下只開放直屬或 tests 下的一般 Python 測試。禁止以倉庫別名繞過路徑檢查。路徑檢查無法判斷任意程式內容或文字的實際作用，仍須經範圍檢查、獨審及 CI。
+
+原始封包的 `read_dev_bridge_materialized_batch` 會逐項比對頂層 artifacts 和 depends_on。工程修訂後重播原封包可能報 immutable task-spec mismatch。這項原生驗證保持嚴格，回讀計畫須使用 V2 和修訂稽核，不得藉重播覆寫原卡。此相容性問題交由協調端追蹤。
 
 ## 稽核、回讀與回滾
 
@@ -48,6 +58,6 @@ DEV_PLAN_BOARD_DIR="$HOME/.local/share/development-supervisor/active" \
   .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py
 ```
 
-外部測試從指定位置載入既有 board.py，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback。沒有指定目錄時只略過這項安裝整合測試。這個測試驗證呼叫相容性。共用層接線、CI、獨審及既有安裝流程仍須分別確認。
+外部測試從指定位置載入既有 board.py，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。沒有指定目錄時略過這兩項安裝整合測試。CI、獨審與原生安裝仍須分別確認。
 
 無定時執行，無產品主機寫入。開發端每次成功操作新增一筆既有活動事件，事件內容上限 1 MiB，另有既有封裝與 V2 差異紀錄。每日 N 次即 N 筆，內容最多 N MiB，零次為零。沒有新增檔案類型或保留副本。既有活動日誌預設 5 MiB 觸發輪替、保留最近 1000 行，歸檔和 V2 journal 仍由既有保留流程管理，沒有新增自動刪除或總量硬上限。隔離資料由測試暫存目錄管理。
