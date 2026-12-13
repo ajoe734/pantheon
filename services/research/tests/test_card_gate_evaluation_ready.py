@@ -1161,3 +1161,312 @@ def test_non_card_market_dataset_retention_accounts_for_memory_and_recovers_via_
     assert state["replaced"] == 3
     t6 = pr.run(worker)
     assert t6["market_evaluations"] == 1 and queue.get_entry("tenant-a", p3["strategy_spec_id"])["status"] == "rejected"
+
+
+def _inline_protocol_entry(spec_id: str, strategy_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    from services.research.alpha_replication.test_revalidation_worker import _attach_real_inputs
+
+    spec = _strategy_spec(strategy_id=strategy_id)
+    spec["market_scope"] = {
+        "symbols": ["2330", "2317"],
+        "asset_classes": ["equity"],
+        "frequency": "1d",
+        "venues": ["TWSE"],
+    }
+    _attach_real_inputs(spec, symbols=["2330", "2317"])
+    spec["metadata"] = {
+        "strategy_artifact": spec.pop("strategy_artifact"),
+        "backtest_dataset": spec.pop("backtest_dataset"),
+    }
+    payload = _queue_payload(strategy_spec_id=spec_id, strategy_id=strategy_id)
+    entry = _registry_entry(payload, spec)
+    return payload, entry
+
+
+@pytest.mark.parametrize("mode", ["template_lock_100mib", "over_memory_700mib"])
+def test_inline_protocol_specs_are_protected_by_lock_memory_guard_and_keep_lightweight_progress(tmp_path, mode):
+    """Non-card specs carrying inline ``metadata.backtest_dataset.records`` and ``metadata.strategy_artifact``
+    must pass through ``_begin_card_evaluation`` (lock + memory guard) before running the backtest protocol,
+    while genuinely lightweight plain specs queued behind them still make progress."""
+    card_payload, card_entry = _card(tmp_path, "card")
+    inline_payload, inline_entry = _inline_protocol_entry("reg-inline-1.0.0", "strat-inline")
+    plain_spec = _strategy_spec(strategy_id="strat-plain-light")
+    plain_payload = _queue_payload(strategy_spec_id="reg-plain-light-1.0.0", strategy_id="strat-plain-light")
+    plain_entry = _registry_entry(plain_payload, plain_spec)
+
+    entries = {
+        card_payload["strategy_spec_id"]: card_entry,
+        inline_payload["strategy_spec_id"]: inline_entry,
+        plain_payload["strategy_spec_id"]: plain_entry,
+    }
+    authority = FakeAuthority()
+    probe_mem = (lambda: (100 * MIB, 768 * MIB)) if mode == "template_lock_100mib" else (lambda: (700 * MIB, 768 * MIB))
+    queue, worker = _worker(tmp_path, authority, resolver=None, probe=probe_mem)
+    for e in (card_entry, inline_entry, plain_entry):
+        queue.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+
+    pr = Probe(tmp_path, entries)
+    if mode == "template_lock_100mib":
+        with MARKET_EVALUATION_LOCK:
+            result = pr.run(worker)
+        expected_prefix = TEMPLATE_BATCH_RUNNING_REASON
+    else:
+        result = pr.run(worker)
+        expected_prefix = "market_evaluation_over_memory:"
+
+    assert pr.protocol_datasets == []
+    assert result["card_evaluations"] == 0 and result["market_evaluations"] == 0
+    assert [(d["strategy_spec_id"], d["reason"].startswith(expected_prefix)) for d in result["deferred"]] == [
+        (card_payload["strategy_spec_id"], True),
+        (inline_payload["strategy_spec_id"], True),
+    ]
+    for spec_id in (card_payload["strategy_spec_id"], inline_payload["strategy_spec_id"]):
+        stored = queue.get_entry("tenant-a", spec_id)
+        assert stored["status"] == "pending" and stored["attempt_count"] == 0 and stored["deferral_count"] == 1
+    assert [r.metadata["strategy_spec_id"] for r in pr.gate_requests] == [plain_payload["strategy_spec_id"]]
+    light_stored = queue.get_entry("tenant-a", plain_payload["strategy_spec_id"])
+    assert light_stored["status"] == "rejected" and light_stored["attempt_count"] == 1
+    assert not revalidation_worker.CARD_MARKET_READ.is_set()
+    assert not MARKET_EVALUATION_LOCK.locked()
+
+
+def test_inline_protocol_specs_respect_per_tick_limit_and_retention_replacement(tmp_path, monkeypatch):
+    """Inline protocol-capable specs share the per-tick market-work limit and retention accounting
+    (``CARD_MARKET_READ``, ``market_evaluations``, ``MARKET_WORK_DONE``, and image replacement) without
+    breaking the unchanged 90%/448 MiB memory guard."""
+    # Part 1: 3 inline protocol specs + 1 lightweight plain spec -> 1 protocol call in tick 1, lightweight evaluated.
+    dir1 = tmp_path / "part1"
+    dir1.mkdir()
+    inline_pairs = [
+        _inline_protocol_entry(f"reg-inline-{i}-1.0.0", f"strat-inline-{i}")
+        for i in range(1, 4)
+    ]
+    plain_spec = _strategy_spec(strategy_id="strat-plain-light")
+    plain_payload = _queue_payload(strategy_spec_id="reg-plain-light-1.0.0", strategy_id="strat-plain-light")
+    plain_entry = _registry_entry(plain_payload, plain_spec)
+
+    entries1 = {p["strategy_spec_id"]: e for p, e in inline_pairs}
+    entries1[plain_payload["strategy_spec_id"]] = plain_entry
+    queue1, worker1 = _worker(dir1, FakeAuthority(), resolver=None, probe=lambda: (100 * MIB, 768 * MIB))
+    for _, e in [*inline_pairs, (plain_payload, plain_entry)]:
+        queue1.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+
+    pr1 = Probe(dir1, entries1)
+    t1 = pr1.run(worker1)
+    assert len(pr1.protocol_datasets) == 1
+    assert t1["market_evaluations"] == 1 and t1["card_evaluations"] == 0
+    assert revalidation_worker.CARD_MARKET_READ.is_set()
+    assert [d["strategy_spec_id"] for d in t1["deferred"]] == [
+        inline_pairs[1][0]["strategy_spec_id"],
+        inline_pairs[2][0]["strategy_spec_id"],
+    ]
+    assert all(d["reason"] == "market_evaluation_tick_limit_reached" for d in t1["deferred"])
+    for p, _ in inline_pairs[1:]:
+        assert queue1.get_entry("tenant-a", p["strategy_spec_id"])["attempt_count"] == 0
+    assert queue1.get_entry("tenant-a", plain_payload["strategy_spec_id"])["status"] == "rejected"
+
+    # Part 2: inline protocol spec (100->700 MiB) followed by a current card -> card defers, exec replaces image, card runs.
+    revalidation_worker.CARD_MARKET_READ.clear()
+    revalidation_worker.MARKET_READ_REFUSED.clear()
+    replication_controller.MARKET_WORK_DONE.clear()
+    dir2 = tmp_path / "part2"
+    dir2.mkdir()
+    state = {"rss": 100 * MIB, "replaced": 0, "clock": 0.0}
+    monkeypatch.setattr(replication_controller.time, "monotonic", lambda: state["clock"])
+    monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", 0.0)
+
+    def exec_again(*_args: Any) -> None:
+        state.update(rss=100 * MIB, replaced=state["replaced"] + 1)
+        monkeypatch.setattr(replication_controller, "_IMAGE_STARTED", state["clock"])
+        replication_controller.MARKET_WORK_DONE.clear()
+        revalidation_worker.MARKET_READ_REFUSED.clear()
+        revalidation_worker.CARD_MARKET_READ.clear()
+
+    monkeypatch.setattr(replication_controller.os, "execv", exec_again)
+
+    inline_p, inline_e = _inline_protocol_entry("reg-inline-first-1.0.0", "strat-inline-first")
+    card_p, card_e = _card(dir2, "after-inline")
+    queue2, worker2 = _worker(dir2, FakeAuthority(), probe=lambda: (state["rss"], 768 * MIB))
+    for e in (inline_e, card_e):
+        queue2.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+
+    class RetentionProbe(Probe):
+        def run(self, worker: AlphaRevalidationWorker, tenant: str = "tenant-a") -> dict[str, Any]:
+            def protocol(**kw: Any) -> dict[str, Any]:
+                self.protocol_datasets.append(kw["dataset"]["dataset_id"])
+                state["rss"] = 700 * MIB
+                return {"backtest_run_id": kw["run_id"], "status": "completed", "in_sample": {}, "out_of_sample": {}}
+
+            def evaluate(gate: Any, request: Any) -> FakeGateResponse:
+                self.gate_requests.append(request)
+                for _ in range(self.trials):
+                    gate._trial_counter_store.increment("card-family")
+                return FakeGateResponse(passed=self.passed, summary="rejected: oos sharpe")
+
+            with mock.patch.object(worker, "_fetch_strategy_spec_entry",
+                                   side_effect=lambda spec_id: self.entries[spec_id]), \
+                 mock.patch("services.research.vectorbt.adapter.vectorbt_adapter.run_replication_backtest_protocol", protocol), \
+                 mock.patch("services.research.replication.gate.ReplicationGate.evaluate_candidate", evaluate):
+                return worker.run_once(tenant_id=tenant)
+
+    pr2 = RetentionProbe(dir2, {inline_p["strategy_spec_id"]: inline_e, card_p["strategy_spec_id"]: card_e})
+    r1 = pr2.run(worker2)
+    assert r1["market_evaluations"] == 1 and r1["card_evaluations"] == 0
+    assert revalidation_worker.CARD_MARKET_READ.is_set()
+    assert replication_controller.card_blocked_by_retained_memory(
+        {"reconcile": {"deferred": [{"reason": "market_evaluation_over_memory:test"}],
+                       "card_evaluations": r1["card_evaluations"],
+                       "market_evaluations": r1["market_evaluations"]}})
+    assert replication_controller.MARKET_WORK_DONE.is_set()
+
+    r2 = pr2.run(worker2)
+    assert r2["deferred"][0]["strategy_spec_id"] == card_p["strategy_spec_id"]
+    assert r2["deferred"][0]["reason"].startswith("market_evaluation_over_memory:")
+    replication_controller.replace_process_image_for_card(
+        {"reconcile": {"deferred": r2["deferred"], "card_evaluations": r2["card_evaluations"],
+                       "market_evaluations": r2["market_evaluations"], "card_admissions": []}})
+    assert state["replaced"] == 1
+
+    r3 = pr2.run(worker2)
+    assert r3["card_evaluations"] == 1 and r3["market_evaluations"] == 1
+    assert queue2.get_entry("tenant-a", card_p["strategy_spec_id"])["status"] == "rejected"
+    assert queue2.get_entry("tenant-a", card_p["strategy_spec_id"])["attempt_count"] == 1
+    assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
+    assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+
+
+def _stale_pin_non_card_entry(spec_id: str, strategy_id: str, pin_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    spec = _strategy_spec(strategy_id=strategy_id)
+    spec["data_dependencies"] = [{"ref": pin_id, "kind": "dataset"}]
+    spec["metadata"] = {"backtest_dataset": {"dataset_id": pin_id}}
+    payload = _queue_payload(strategy_spec_id=spec_id, strategy_id=strategy_id)
+    return payload, _registry_entry(payload, spec)
+
+
+def test_stale_pinned_non_card_reads_are_bounded_per_tick_without_spending_trials(tmp_path, monkeypatch):
+    """4 non-card specs with stale pinned ``metadata.backtest_dataset`` (causing ``snapshot_not_reproducible``)
+    must perform at most 1 boundary read in a tick without spending attempts/trials, while a lightweight plain
+    spec behind them still progresses."""
+    root = tmp_path / "store"
+    _market_store(root)
+    boundary_calls = 0
+    real_boundary = gmd.build_market_boundary
+
+    def counting_boundary(*args: Any, **kwargs: Any) -> Any:
+        nonlocal boundary_calls
+        boundary_calls += 1
+        return real_boundary(*args, **kwargs)
+
+    monkeypatch.setattr(gmd, "build_market_boundary", counting_boundary)
+    resolver = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
+
+    stale_pairs = [
+        _stale_pin_non_card_entry(
+            f"reg-stale-{i}-1.0.0", f"strat-stale-{i}", f"gmd-2026-12-09-00000000000{i}",
+        )
+        for i in range(1, 5)
+    ]
+    plain_spec = _strategy_spec(strategy_id="strat-plain-light")
+    plain_payload = _queue_payload(strategy_spec_id="reg-plain-light-1.0.0", strategy_id="strat-plain-light")
+    plain_entry = _registry_entry(plain_payload, plain_spec)
+
+    entries = {p["strategy_spec_id"]: e for p, e in stale_pairs}
+    entries[plain_payload["strategy_spec_id"]] = plain_entry
+    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 768 * MIB))
+    for _, e in [*stale_pairs, (plain_payload, plain_entry)]:
+        queue.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+
+    pr = Probe(tmp_path, entries)
+    result = pr.run(worker)
+
+    assert boundary_calls == 1
+    assert result["market_evaluations"] == 0 and result["card_evaluations"] == 0
+    assert len(result["deferred"]) == 4
+    assert "snapshot_not_reproducible" in result["deferred"][0]["reason"]
+    assert result["deferred"][0]["strategy_spec_id"] == stale_pairs[0][0]["strategy_spec_id"]
+    for idx, d in enumerate(result["deferred"][1:], start=1):
+        assert d["strategy_spec_id"] == stale_pairs[idx][0]["strategy_spec_id"]
+        assert d["reason"] == "market_evaluation_tick_limit_reached"
+    for p, _ in stale_pairs:
+        stored = queue.get_entry("tenant-a", p["strategy_spec_id"])
+        assert stored["status"] == "pending" and stored["attempt_count"] == 0
+    assert [r.metadata["strategy_spec_id"] for r in pr.gate_requests] == [plain_payload["strategy_spec_id"]]
+    assert pr.family_total() == 1
+    assert queue.get_entry("tenant-a", plain_payload["strategy_spec_id"])["status"] == "rejected"
+    assert queue.get_entry("tenant-a", plain_payload["strategy_spec_id"])["attempt_count"] == 1
+
+
+def test_entry_specific_data_refusal_does_not_starve_valid_card_queued_behind_it(tmp_path, monkeypatch):
+    """An entry-specific ``evaluation_data_unavailable:`` refusal ahead of a valid whole-market card must not
+    monopolize the single per-tick market-work slot across ticks or ping-pong with another stale entry."""
+    root = tmp_path / "store"
+    _market_store(root)
+    boundary_calls = 0
+    real_boundary = gmd.build_market_boundary
+
+    def counting_boundary(*args: Any, **kwargs: Any) -> Any:
+        nonlocal boundary_calls
+        boundary_calls += 1
+        return real_boundary(*args, **kwargs)
+
+    monkeypatch.setattr(gmd, "build_market_boundary", counting_boundary)
+    resolver = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
+
+    # Case 1: 1 stale-pinned non-card before 1 current whole-market card over 3 ticks.
+    dir1 = tmp_path / "case1"
+    dir1.mkdir()
+    stale1_p, stale1_e = _stale_pin_non_card_entry(
+        "reg-stale-one-1.0.0", "strat-stale-one", "gmd-2026-12-09-000000000001")
+    card1_p, card1_e = _card(dir1, "current-one")
+    queue1, worker1 = _worker(dir1, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 768 * MIB))
+    for e in (stale1_e, card1_e):
+        queue1.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+    pr1 = Probe(dir1, {stale1_p["strategy_spec_id"]: stale1_e, card1_p["strategy_spec_id"]: card1_e})
+
+    boundary_calls = 0
+    t1 = pr1.run(worker1)
+    assert boundary_calls == 1 and t1["card_evaluations"] == 0 and t1["market_evaluations"] == 0
+    assert "snapshot_not_reproducible" in queue1.get_entry("tenant-a", stale1_p["strategy_spec_id"])["deferred_reason"]
+    card_row = queue1.get_entry("tenant-a", card1_p["strategy_spec_id"])
+    assert card_row["claim_generation"] == 0 and card_row["attempt_count"] == 0
+
+    boundary_calls = 0
+    t2 = pr1.run(worker1)
+    assert boundary_calls == 1 and t2["card_evaluations"] == 1 and t2["market_evaluations"] == 1
+    card_row = queue1.get_entry("tenant-a", card1_p["strategy_spec_id"])
+    assert card_row["status"] == "rejected" and card_row["attempt_count"] == 1 and card_row["claim_generation"] == 1
+    # Stale entry was not re-claimed on tick 2, so its original data refusal reason stays intact.
+    assert "snapshot_not_reproducible" in queue1.get_entry("tenant-a", stale1_p["strategy_spec_id"])["deferred_reason"]
+
+    boundary_calls = 0
+    t3 = pr1.run(worker1)
+    assert boundary_calls == 1 and t3["card_evaluations"] == 0 and t3["market_evaluations"] == 0
+    stale_row = queue1.get_entry("tenant-a", stale1_p["strategy_spec_id"])
+    assert stale_row["status"] == "pending" and stale_row["attempt_count"] == 0 and stale_row["deferral_count"] == 2
+    assert pr1.family_total() == 1
+
+    # Case 2: 2 stale-pinned non-card specs before 1 current whole-market card over 3 ticks (no ping-pong starvation).
+    dir2 = tmp_path / "case2"
+    dir2.mkdir()
+    s1_p, s1_e = _stale_pin_non_card_entry("reg-s1-1.0.0", "strat-s1", "gmd-2026-12-09-000000000001")
+    s2_p, s2_e = _stale_pin_non_card_entry("reg-s2-1.0.0", "strat-s2", "gmd-2026-12-09-000000000002")
+    card2_p, card2_e = _card(dir2, "current-two")
+    queue2, worker2 = _worker(dir2, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 768 * MIB))
+    for e in (s1_e, s2_e, card2_e):
+        queue2.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
+    pr2 = Probe(dir2, {
+        s1_p["strategy_spec_id"]: s1_e,
+        s2_p["strategy_spec_id"]: s2_e,
+        card2_p["strategy_spec_id"]: card2_e,
+    })
+
+    for tick in range(1, 4):
+        boundary_calls = 0
+        pr2.run(worker2)
+        assert boundary_calls <= 1, f"tick {tick} exceeded boundary read cap"
+
+    card2_row = queue2.get_entry("tenant-a", card2_p["strategy_spec_id"])
+    assert card2_row["status"] == "rejected" and card2_row["attempt_count"] == 1 and card2_row["claim_generation"] == 1
+    for p in (s1_p, s2_p):
+        row = queue2.get_entry("tenant-a", p["strategy_spec_id"])
+        assert row["status"] == "pending" and row["attempt_count"] == 0

@@ -247,14 +247,54 @@ def _is_card_spec(spec: Mapping[str, Any]) -> bool:
     return isinstance(meta, Mapping) and isinstance(meta.get("card_wiring"), Mapping)
 
 
+def _lifted_value(spec: Mapping[str, Any], key: str) -> Any:
+    """Return top-level ``spec[key]`` if present, else ``spec['metadata'][key]``."""
+    if key in spec:
+        return spec.get(key)
+    meta = spec.get("metadata")
+    return meta.get(key) if isinstance(meta, Mapping) else None
+
+
 def _needs_dataset_resolution(spec: Mapping[str, Any]) -> bool:
     """True when ``_lift_card_inputs`` would call ``_dataset_resolver`` (a dataset mapping without inline records)."""
-    if "backtest_dataset" in spec:
-        dataset = spec.get("backtest_dataset")
-    else:
-        meta = spec.get("metadata")
-        dataset = meta.get("backtest_dataset") if isinstance(meta, Mapping) else None
+    dataset = _lifted_value(spec, "backtest_dataset")
     return isinstance(dataset, Mapping) and not dataset.get("records")
+
+
+def _has_protocol_capable_inputs(spec: Mapping[str, Any]) -> bool:
+    """True when an inline ``backtest_dataset`` with records can execute the backtest protocol."""
+    dataset = _lifted_value(spec, "backtest_dataset")
+    if not (isinstance(dataset, Mapping) and bool(dataset.get("records"))):
+        return False
+    artifact = _lifted_value(spec, "strategy_artifact")
+    if (
+        isinstance(artifact, Mapping)
+        and isinstance(artifact.get("strategy_logic"), Mapping)
+        and "screen" in artifact["strategy_logic"]
+    ):
+        return True
+    predictions = _lifted_value(spec, "hypothesis_predictions")
+    if predictions is None:
+        card = _lifted_value(spec, "hypothesis_card")
+        if isinstance(card, Mapping):
+            predictions = card.get("predictions")
+    if isinstance(predictions, list) and predictions:
+        return True
+    if (
+        spec.get("skip_backtest") is True
+        or spec.get("backtest_evaluation") is False
+        or isinstance(spec.get("backtest_evaluation"), Mapping)
+    ):
+        return False
+    return isinstance(artifact, Mapping)
+
+
+def _data_deferral_rank(entry: Mapping[str, Any]) -> int:
+    """Rank entry-specific data refusals behind fresh or worker-wide deferred entries."""
+    reason = str(entry.get("deferred_reason") or "")
+    if reason.startswith("evaluation_data_unavailable:"):
+        return max(1, int(entry.get("deferral_count") or 1))
+    return 0
 
 
 def _gate_result_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
@@ -309,6 +349,7 @@ class AlphaRevalidationWorker:
         self._max_card_evaluations_per_tick = int(max_card_evaluations_per_tick)
         self._card_evaluations = 0  # of the current run_once: cards whose market work happened, succeeded or not
         self._market_evaluations = 0  # of the current run_once: card or market-dataset spec evaluations
+        self._market_work_attempts = 0  # of the current run_once: market/protocol work units that held the lock (incl. refused reads)
         self._queue = queue
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
@@ -404,20 +445,59 @@ class AlphaRevalidationWorker:
         with self._lock:
             self._card_evaluations = 0
             self._market_evaluations = 0
+            self._market_work_attempts = 0
             for tenant in tenants:
                 while True:
+                    market_exhausted = (
+                        market_deferred
+                        or self._market_work_attempts >= self._max_card_evaluations_per_tick
+                    )
+                    # at most max_card_evaluations_per_tick market evaluations/reads a tick: later cards wait
+                    # pending, and after one market-scoped deferral or work unit no other card is tried this tick
+                    exclude_kinds = {"card"} if market_exhausted else None
+                    pending = [
+                        item
+                        for item in self._queue.list_pending(tenant)
+                        if (tenant, str(item["strategy_spec_id"])) not in attempted
+                        and (
+                            not exclude_kinds
+                            or str(item.get("source_kind") or "spec") not in exclude_kinds
+                        )
+                    ]
+                    claim_ignore = set(attempted)
+                    if market_exhausted:
+                        for item in pending:
+                            if _data_deferral_rank(item) > 0:
+                                claim_ignore.add((tenant, str(item["strategy_spec_id"])))
+                    eligible = [
+                        item
+                        for item in pending
+                        if (tenant, str(item["strategy_spec_id"])) not in claim_ignore
+                    ]
+                    if eligible:
+                        min_rank = min(_data_deferral_rank(item) for item in eligible)
+                        for item in eligible:
+                            if _data_deferral_rank(item) > min_rank:
+                                claim_ignore.add((tenant, str(item["strategy_spec_id"])))
                     entry = self._queue.claim_next_pending(
                         tenant,
                         claimant=self._worker_id,
                         lease_seconds=self._lease_seconds,
-                        ignore_keys=attempted,
-                        # at most max_card_evaluations_per_tick market evaluations a tick: later cards wait pending,
-                        # and after one market-scoped deferral no other card is tried this tick
-                        exclude_source_kinds=(
-                            {"card"} if market_deferred or self._market_evaluations >= self._max_card_evaluations_per_tick
-                            else None
-                        ),
+                        ignore_keys=claim_ignore,
+                        exclude_source_kinds=exclude_kinds,
                     )
+                    if (
+                        entry is None
+                        and not market_exhausted
+                        and len(claim_ignore) > len(attempted)
+                    ):
+                        entry = self._queue.claim_next_pending(
+                            tenant,
+                            claimant=self._worker_id,
+                            lease_seconds=self._lease_seconds,
+                            ignore_keys=attempted,
+                            exclude_source_kinds=exclude_kinds,
+                        )
                     if entry is None:
                         break
                     is_card_entry = str(entry.get("source_kind") or "spec") == "card"
@@ -755,7 +835,11 @@ class AlphaRevalidationWorker:
         )
         spec = self._validate_registry_binding(entry, registry_entry)
         is_card = _is_card_spec(spec)
-        uses_market_dataset = is_card or (self._dataset_resolver is not None and _needs_dataset_resolution(spec))
+        uses_market_dataset = (
+            is_card
+            or (self._dataset_resolver is not None and _needs_dataset_resolution(spec))
+            or _has_protocol_capable_inputs(spec)
+        )
         holds_market_lock = False
         deferred = False
         try:
@@ -768,7 +852,7 @@ class AlphaRevalidationWorker:
                 if missing_datasets:
                     raise TerminalSpecRejection("needs_data:" + ",".join(missing_datasets))
             if uses_market_dataset:
-                if self._market_evaluations >= self._max_card_evaluations_per_tick:
+                if self._market_work_attempts >= self._max_card_evaluations_per_tick:
                     raise EvaluationDeferred("market_evaluation_tick_limit_reached", market_scoped=True)
                 # Before any governed read, task or Governance-visible effect: the evaluation may not start yet.
                 self._begin_card_evaluation(entry)
@@ -833,6 +917,7 @@ class AlphaRevalidationWorker:
         finally:
             if holds_market_lock:
                 CARD_MARKET_READ.set()
+                self._market_work_attempts += 1
                 # Counted here, not on success: a failed receipt, lease or gate has loaded the market all the same.
                 if not deferred:
                     self._market_evaluations += 1
