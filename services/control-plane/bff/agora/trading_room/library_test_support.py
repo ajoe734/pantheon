@@ -22,6 +22,21 @@ class Clock:
         return self.iso
 
 
+class TickingClock:
+    """Clock that advances by ``step_seconds`` on every read (catches intra-request timestamp drift)."""
+
+    def __init__(self, iso: str = "2026-06-22T10:00:00Z", *, step_seconds: int = 1) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        self._dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+        self._step = timedelta(seconds=step_seconds)
+
+    def __call__(self) -> str:
+        out = self._dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._dt += self._step
+        return out
+
+
 class _AllowAllSources(set):
     """TEST-ONLY allowlist that contains every source (production service is fail-closed)."""
 
@@ -36,7 +51,13 @@ def _test_entitlement(fn: Any) -> Any:
     return wrapped
 
 
-def make_app(store: TradingRoomStore, clock: Optional[Clock] = None, *, entitlement_fn: Any = None) -> TestClient:
+def make_app(
+    store: TradingRoomStore,
+    clock: Optional[Clock] = None,
+    *,
+    entitlement_fn: Any = None,
+    require_write_role: Any = None,
+) -> TestClient:
     clock = clock or Clock()
 
     def _bff_error(status_code: int, code: object, message: str, reason: str, **kw: Any) -> HTTPException:
@@ -54,7 +75,8 @@ def make_app(store: TradingRoomStore, clock: Optional[Clock] = None, *, entitlem
 
     app = FastAPI()
     app.include_router(create_trading_room_router(
-        extract_identity=_extract, require_read_role=lambda _i: None, require_write_role=lambda _i: None,
+        extract_identity=_extract, require_read_role=lambda _i: None,
+        require_write_role=require_write_role or (lambda _i: None),
         bff_error=_bff_error, utc_now=clock, trading_room_store=store, library_entitlement_fn=_test_entitlement(entitlement_fn),
     ))
     client = TestClient(app)

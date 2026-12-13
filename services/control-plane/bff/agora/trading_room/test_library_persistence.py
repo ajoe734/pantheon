@@ -546,11 +546,22 @@ def test_daily_payload_write_budget(env):
 
 
 def test_user_payload_cap_tenant_cap_release_cap_and_asset_cap(env, monkeypatch):
-    client, store, _c, ws = env
+    client, store, clock, ws = env
     one = len(json.dumps(sample_widget(ws["workspace"]), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
     baseline_user_bytes = store.user_retained_payload_bytes("t1", "u1")
+    baseline_snap = store.library_quota_snapshot("t1", "u1", clock.iso)
+    # Counted inline receipt bytes are reserved pre-commit: baseline + widget + 10 cannot fit widget + inline receipt.
     monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline_user_bytes + one + 10)
+    too_tight = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "My widget", "payload": sample_widget(ws["workspace"])})
+    assert too_tight.status_code == 429 and too_tight.json()["detail"]["reason"] == "library_quota_reached"
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline_user_bytes
+    assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyMutations"] == baseline_snap["dailyMutations"]
+    assert store.library_quota_snapshot("t1", "u1", clock.iso)["dailyPayloadWrites"] == baseline_snap["dailyPayloadWrites"]
+    assert not store.assets and not store.revisions
+    # Allow room for one widget revision plus its bounded (<= 4 KiB) inline receipt, still rejecting a second widget.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline_user_bytes + one + 2048)
     create_widget(client, ws)
+    assert store.user_retained_payload_bytes("t1", "u1") <= baseline_user_bytes + one + 2048
     r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
     assert r.status_code == 429 and r.json()["detail"]["reason"] == "library_quota_reached"
     monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
@@ -1088,4 +1099,147 @@ def test_memory_large_export_replay_rechecks_caller_permissions_after_grant_chan
     masked = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": key}))
     assert masked.status_code == 404 and masked.json()["detail"]["reason"] == "library_resource_not_found"
     assert len(store.list_library_audit("t1")) == audits_after_revoke and audits_before >= 1
+
+
+def test_memory_install_upgrade_rollback_quota_and_desel_single_payload_write(env, monkeypatch):
+    """Memory parity: _apply_ws enforces user/tenant/daily payload-write caps, rolls back cleanly, and charges once."""
+    client, store, clock, ws = env
+    asset, rel1, e1 = published(client, ws, title="mem-quota")
+    pv1 = install(client, rel1["releaseId"], ws).json()["data"]
+    before_bytes = store.user_retained_payload_bytes("t1", "u1")
+    before_snap = store.library_quota_snapshot("t1", "u1", clock.iso)
+    key = idem()
+
+    # Tiny user byte cap -> 429 & zero writes
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", before_bytes + 1)
+    r_user = apply(client, pv1["previewId"], ws["etag"], key=key)
+    assert r_user.status_code == 429 and r_user.json()["detail"]["reason"] == "library_quota_reached"
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    assert store.library_quota_snapshot("t1", "u1", clock.iso) == before_snap
+    assert not store.installations
+
+    # Daily payload-write limit reached -> 429 & zero writes
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", before_snap["dailyPayloadWrites"])
+    r_day = apply(client, pv1["previewId"], ws["etag"], key=key)
+    assert r_day.status_code == 429 and r_day.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    monkeypatch.setattr(B, "LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER", 20)
+    assert store.library_quota_snapshot("t1", "u1", clock.iso) == before_snap
+
+    # Succeed with same key -> +1 daily payload write; clock-advance replay -> exact JSON + 0 extra charge
+    ok = apply(client, pv1["previewId"], ws["etag"], key=key)
+    assert ok.status_code == 200 and "Idempotency-Replayed" not in ok.headers
+    after_snap = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert after_snap["dailyPayloadWrites"] == before_snap["dailyPayloadWrites"] + 1
+    clock.iso = "2026-06-22T15:30:00Z"
+    rep = apply(client, pv1["previewId"], ws["etag"], key=key)
+    assert rep.status_code == 200 and rep.headers["Idempotency-Replayed"] == "true"
+    assert rep.headers["etag"] == ok.headers["etag"]
+    assert rep.json() == ok.json()
+    assert rep.json()["meta"]["snapshot_at"] == "2026-06-22T10:00:00Z"
+    assert store.library_quota_snapshot("t1", "u1", "2026-06-22T10:00:00Z") == after_snap
+
+    # Partial-selection copied draft (desel) charges exactly 1 daily payload write (not 2)
+    clock.iso = "2026-06-22T10:00:00Z"
+    view, tpl_rel = _template(client, ws)
+    drop = view["widgets"][0]["id"]
+    ws2 = make_workspace(client, "u2", strategy="strat-desel-q")
+    pv_desel = client.post(f"{A}/installations/preview", headers=h("u2", **K()),
+                           json={"releaseId": tpl_rel["releaseId"], "workspaceId": ws2["workspace"]["id"],
+                                 "deselectedOptionalWidgetIds": [drop]}).json()["data"]
+    u2_before = store.library_quota_snapshot("t1", "u2", clock.iso)
+    copied = apply(client, pv_desel["previewId"], ws2["etag"], user="u2")
+    assert copied.status_code == 200 and copied.json()["data"]["mode"] == "copied"
+    u2_after = store.library_quota_snapshot("t1", "u2", clock.iso)
+    assert u2_after["dailyPayloadWrites"] == u2_before["dailyPayloadWrites"] + 1
+
+
+def test_memory_large_export_deduplicates_payload_bytes_and_preserves_replay_meta(env):
+    """Unique >4 KiB replay payload bytes are counted once per user and clock-advanced replay keeps original meta."""
+    client, store, clock, ws = env
+    big = {**sample_widget(ws["workspace"]), "purpose": "dedup " + ("z" * 4500)}
+    asset, etag = create_widget(client, ws, canExport=True, payload=big, title="dedup-exp")
+    rel = publish(client, asset, etag, "tenant_published").json()["data"]["release"]
+
+    u2_before = store.library_quota_snapshot("t1", "u2", clock.iso)
+    k1 = idem()
+    r1 = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": k1}))
+    assert r1.status_code == 200
+    u2_after_1 = store.library_quota_snapshot("t1", "u2", clock.iso)
+    assert u2_after_1["dailyPayloadWrites"] == u2_before["dailyPayloadWrites"] + 1
+    delta1 = u2_after_1["retainedPayloadBytes"] - u2_before["retainedPayloadBytes"]
+    assert delta1 > 4500
+
+    # Second export with a NEW key of identical bytes -> only descriptor receipt bytes added, 0 extra dailyPayloadWrites
+    k2 = idem()
+    r2 = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": k2}))
+    assert r2.status_code == 200 and "Idempotency-Replayed" not in r2.headers
+    u2_after_2 = store.library_quota_snapshot("t1", "u2", clock.iso)
+    assert u2_after_2["dailyPayloadWrites"] == u2_after_1["dailyPayloadWrites"]
+    delta2 = u2_after_2["retainedPayloadBytes"] - u2_after_1["retainedPayloadBytes"]
+    assert 0 < delta2 <= 4096
+
+    # Clock advance + replay of k1 preserves original meta.snapshot_at and full body
+    clock.iso = "2026-06-22T18:00:00Z"
+    rep = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": k1}))
+    assert rep.status_code == 200 and rep.headers["Idempotency-Replayed"] == "true"
+    assert rep.json() == r1.json()
+    assert rep.json()["meta"]["snapshot_at"] == "2026-06-22T10:00:00Z"
+
+
+def test_memory_inline_receipt_bytes_reserved_exact_threshold_and_rollback(env, monkeypatch):
+    """Memory parity: POST /assets reserves counted inline receipt bytes pre-commit with exact N-1/N edge and rollback."""
+    from .library_models import json_bytes
+
+    client, store, clock, ws = env
+    widget = sample_widget(ws["workspace"])
+    body = {"assetKind": "widget", "title": "inline-edge", "payload": widget}
+    baseline = store.user_retained_payload_bytes("t1", "u1")
+    snap_before = store.library_quota_snapshot("t1", "u1", clock.iso)
+    receipts_before = store.idempotency_receipt_count("t1", "u1")
+    key = idem()
+
+    def _usage(s):
+        return {k: s[k] for k in ("dailyMutations", "dailyPayloadWrites", "retainedPayloadBytes", "tenantRetainedBytes")}
+
+    # Cap baseline + json_bytes(widget) + 10 rejects because inline receipt bytes are counted in retained payload bytes.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline + json_bytes(widget) + 10)
+    refused = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": key}), json=body)
+    assert refused.status_code == 429 and refused.json()["detail"]["reason"] == "library_quota_reached"
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_before)
+    assert store.idempotency_receipt_count("t1", "u1") == receipts_before
+    assert not store.assets and not store.revisions and not store.list_library_audit("t1")
+
+    # Measure exact delta (revision payload_bytes + inline receipt_bytes) on a twin store.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    twin_store = TradingRoomStore()
+    twin_client = make_app(twin_store, Clock(clock.iso))
+    twin_ws = make_workspace(twin_client)
+    twin_base = twin_store.user_retained_payload_bytes("t1", "u1")
+    twin_ok = twin_client.post(f"{A}/assets", headers=h(**K()),
+                               json={"assetKind": "widget", "title": "inline-edge", "payload": sample_widget(twin_ws["workspace"])})
+    assert twin_ok.status_code == 201, twin_ok.text
+    exact_delta = twin_store.user_retained_payload_bytes("t1", "u1") - twin_base
+    assert exact_delta > json_bytes(widget)
+
+    # Exact N - 1 refuses and rolls back cleanly; key is never poisoned.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline + exact_delta - 1)
+    edge_no = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": key}), json=body)
+    assert edge_no.status_code == 429 and edge_no.json()["detail"]["reason"] == "library_quota_reached"
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_before)
+    assert not store.assets and not store.revisions
+
+    # Exact N succeeds and stays <= cap; replay charges 0.
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline + exact_delta)
+    edge_ok = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": key}), json=body)
+    assert edge_ok.status_code == 201 and "Idempotency-Replayed" not in edge_ok.headers
+    assert store.user_retained_payload_bytes("t1", "u1") == baseline + exact_delta
+    snap_after = store.library_quota_snapshot("t1", "u1", clock.iso)
+    assert snap_after["dailyMutations"] == snap_before["dailyMutations"] + 1
+    assert snap_after["dailyPayloadWrites"] == snap_before["dailyPayloadWrites"] + 1
+    rep = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": key}), json=body)
+    assert rep.status_code == 201 and rep.headers["Idempotency-Replayed"] == "true"
+    assert rep.json() == edge_ok.json()
+    assert _usage(store.library_quota_snapshot("t1", "u1", clock.iso)) == _usage(snap_after)
 

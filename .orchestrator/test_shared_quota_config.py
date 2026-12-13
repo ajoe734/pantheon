@@ -298,6 +298,10 @@ class SharedQuotaConfigTests(unittest.TestCase):
         # A later ready pair must beat the first owner's deferred pair.
         policy = self.config["worker_reassignment"]
         policy["owner_fallbacks"] = {"Claude2": ["Codex", "Antigravity"]}
+        # Isolate the deferred-vs-ready comparison by keeping Antigravity out
+        # of Codex/Codex2 reviewer fallback chains here (transitive walk).
+        policy["reviewer_fallbacks"]["Codex"] = ["Claude", "Claude2"]
+        policy["reviewer_fallbacks"]["Codex2"] = ["Claude", "Claude2"]
         self.assertEqual(pair(state), ("Codex", "Claude"))
         fresh = self.healthy(("antigravity",))["delivery_health"]
         for bucket in ("accounts", "endpoints"):
@@ -590,9 +594,19 @@ class SharedQuotaConfigTests(unittest.TestCase):
 
     def test_reopened_owner_prior_author_cannot_review(self):
         state, status, _, _, _, audit = self._reopened_owner_replay(previous="Claude")
-        self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
-        self.assertEqual(audit, [])
-        self.assertEqual(supervisor.load_status(self.config), status)
+        with mock.patch.dict(
+            self.config["worker_reassignment"]["reviewer_fallbacks"],
+            Codex=["Claude", "Claude2"],
+            Codex2=["Claude", "Claude2"],
+        ):
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+            self.assertEqual(audit, [])
+            self.assertEqual(supervisor.load_status(self.config), status)
+        # With the real config, both prior authors (Claude, Claude2) remain
+        # excluded while non-author Antigravity is chosen as deferred reviewer.
+        self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        task = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Antigravity"))
 
     def test_reopened_owner_same_cycle_capacity_and_retry(self):
         state, status, _, _, _, audit = self._reopened_owner_replay()
@@ -810,6 +824,294 @@ class SharedQuotaConfigTests(unittest.TestCase):
             self.assertEqual(events[0]["target_agent"], FALLBACK_LANE)
             self.assertEqual(worker["status"], "superseded")
             self.assertEqual(len(state["workers"]), 1, "Recovery must leave launch to the existing planner")
+
+    def test_codex_reviewer_recovery_reaches_agy_after_existing_fallbacks(self):
+        # RC4 WP4.3, 2026-12-13: Claude2 authored; codex1 terminal and Claude
+        # exhausted. Test unmodified repo config (no provider/account edits).
+        self.config = self.source_config
+        supervisor.validate_provider_accounts(self.config)
+        policy = self.config["worker_reassignment"]
+        fallbacks = policy["reviewer_fallbacks"]
+        for name in ("Codex", "Codex2"):
+            self.assertEqual(fallbacks[name], ["Claude", "Claude2", "Antigravity", "Antigravity2"])
+        # Existing quotas, routing, permissions, and owner fallbacks remain intact.
+        self.assertEqual(
+            supervisor.agent_account_id(self.config, "codex"),
+            supervisor.agent_account_id(self.config, "codex2"),
+        )
+        self.assertNotEqual(
+            supervisor.agent_account_id(self.config, "antigravity"),
+            supervisor.agent_account_id(self.config, "antigravity2"),
+        )
+        self.assertTrue(self.config["review_gate"]["github_review_bridge_required"])
+        self.assertEqual(
+            policy["owner_fallbacks"]["Codex"],
+            ["Codex2", "Claude", "Claude2", "Antigravity", "Antigravity2", "PiAstra"],
+        )
+        self.assertEqual(
+            policy["owner_fallbacks"]["Codex2"],
+            ["Codex", "Claude", "Claude2", "Antigravity", "Antigravity2", "PiAstra"],
+        )
+        roster = ("codex", "codex2", "claude", "claude2", "antigravity", "antigravity2")
+
+        def state_without(*exhausted):
+            state = self.healthy(roster)
+            # Mark all endpoints of codex/codex2 (covers codex1 and lupinchen)
+            # plus exhausted candidates as quota_terminal in runtime health only.
+            for name in ("codex", "codex2", *exhausted):
+                for endpoint in supervisor.delivery_lane_for_agent(self.config, name).endpoints:
+                    state["delivery_health"] = health.apply_failure(
+                        state["delivery_health"],
+                        endpoint_id=endpoint.endpoint_id,
+                        account_id=endpoint.account_id,
+                        failure_kind="quota_terminal",
+                    )
+            return state
+
+        for incumbent in ("Codex", "Codex2"):
+            for receipt_status in ("pending", "reassigned"):
+                with self.subTest(incumbent=incumbent, receipt=receipt_status):
+                    task = fixtures.task_fixture(owner="Claude2", reviewer=incumbent, status="review")
+                    task["delivery_binding"] = fixtures.review_admission_binding()
+                    receipt = {
+                        "status": receipt_status,
+                        "recovery_role": "reviewer",
+                        "reason_kind": "worker_process_missing",
+                        "worker": {"agent": incumbent},
+                    }
+
+                    def pair(state, config=self.config, role="reviewer", **changes):
+                        candidate = {**task, **changes}
+                        rec = {**receipt, "recovery_role": role}
+                        return supervisor.worker_recovery_assignment_pair(
+                            config, state, {"tasks": [candidate]}, candidate, rec
+                        )
+
+                    state = state_without("claude")
+                    before = copy.deepcopy((task, state))
+                    self.assertEqual(pair(state), ("Claude2", "Antigravity"))
+                    self.assertTrue((task, state) == before, "Selection must not mutate authority")
+                    # Before the fix, Claude (quota) + Claude2 (author) had no eligible pair.
+                    previous = copy.deepcopy(self.config)
+                    previous["worker_reassignment"]["reviewer_fallbacks"].update(
+                        Codex=["Claude", "Claude2"], Codex2=["Claude", "Claude2"]
+                    )
+                    self.assertIsNone(pair(state, previous))
+                    # Prior order wins first for cross-family owners; AGY lanes
+                    # are tried in order only after Claude then Claude2.
+                    self.assertEqual(pair(state_without(), owner="Antigravity"), ("Antigravity", "Claude"))
+                    self.assertEqual(pair(state_without("claude"), owner="Antigravity"), ("Antigravity", "Claude2"))
+                    self.assertEqual(
+                        pair(state_without("claude", "claude2"), owner="Antigravity"),
+                        ("Antigravity", "Antigravity2"),
+                    )
+                    # For a Claude2-authored task, cross-family AGY beats same-family Claude.
+                    self.assertEqual(pair(state_without()), ("Claude2", "Antigravity"))
+                    self.assertEqual(pair(state_without("claude", "antigravity")), ("Claude2", "Antigravity2"))
+                    self.assertEqual(pair(state_without("antigravity", "antigravity2")), ("Claude2", "Claude"))
+                    # Exhausted candidates stay excluded; Claude2 never self-reviews.
+                    self.assertIsNone(pair(state_without("claude", "antigravity", "antigravity2")))
+                    # Zero-capacity or saturated AGY accounts stay excluded.
+                    limits = self.config["ready_dispatcher"]["max_concurrent_per_account"]
+                    closed = {
+                        supervisor.agent_account_id(self.config, name): 0
+                        for name in ("antigravity", "antigravity2")
+                    }
+                    with mock.patch.dict(limits, closed):
+                        self.assertIsNone(pair(state))
+                    busy_agy1 = copy.deepcopy(state)
+                    agy1_lane = supervisor.delivery_lane_for_agent(self.config, "antigravity")
+                    agy1_cap = limits[agy1_lane.endpoints[0].account_id]
+                    for i in range(agy1_cap):
+                        busy_agy1["workers"][f"agy1-{i}"] = {
+                            "provider": agy1_lane.endpoints[0].provider_id,
+                            "agent_id": "antigravity",
+                            "task_id": f"BUSY-AGY1-{i}",
+                            "status": "running",
+                        }
+                    self.assertEqual(pair(busy_agy1), ("Claude2", "Antigravity2"))
+                    busy_both = copy.deepcopy(busy_agy1)
+                    agy2_lane = supervisor.delivery_lane_for_agent(self.config, "antigravity2")
+                    agy2_cap = limits[agy2_lane.endpoints[0].account_id]
+                    for i in range(agy2_cap):
+                        busy_both["workers"][f"agy2-{i}"] = {
+                            "provider": agy2_lane.endpoints[0].provider_id,
+                            "agent_id": "antigravity2",
+                            "task_id": f"BUSY-AGY2-{i}",
+                            "status": "running",
+                        }
+                    self.assertIsNone(pair(busy_both))
+                    # An approved pair stays frozen when the original owner is unavailable.
+                    for role in ("reviewer", "owner"):
+                        self.assertIsNone(
+                            pair(
+                                state,
+                                role=role,
+                                owner=incumbent,
+                                reviewer="Claude2",
+                                status="review_approved",
+                            )
+                        )
+
+    def test_codex_reviewer_pending_and_reassigned_receipt_replay_preserves_binding(self):
+        harness, state, task = self._lost_owner_replay()
+        state["workers"].clear()
+        binding = self.push("Claude2", "Codex")
+        drain = harness._drain_status_outbox
+
+        def exhaust_lanes(snapshot, *names):
+            for name in names:
+                for endpoint in supervisor.delivery_lane_for_agent(self.config, name).endpoints:
+                    snapshot["delivery_health"] = health.apply_failure(
+                        snapshot["delivery_health"],
+                        endpoint_id=endpoint.endpoint_id,
+                        account_id=endpoint.account_id,
+                        failure_kind="quota_terminal",
+                    )
+
+        # Subtest A: pending reviewer receipt (mirrors RC3-ALPHA-REPLICATION-TICK-MEMORY-20261212).
+        with self.subTest(case="pending_reviewer_receipt"):
+            pending_task = copy.deepcopy(task)
+            pending_task.update(
+                owner="Claude2",
+                reviewer="Codex",
+                status="review",
+                generation=1,
+                delivery_binding=binding,
+            )
+            supervisor.write_status(
+                self.config, {"tasks": [pending_task], "blockers": [], "handoffs": []},
+                source="test-pending-reviewer-seed",
+            )
+            pending_state = self.healthy(("codex", "codex2", "claude", "claude2", "antigravity", "antigravity2"))
+            worker = harness._worker(agent_id="codex", generation=1, task_id="TASK-1")
+            worker["request_snapshot"]["reason"] = supervisor.REASON_REVIEW_READY
+            harness._store_started(pending_state, worker)
+            exhaust_lanes(pending_state, "codex", "codex2", "claude", "antigravity", "antigravity2")
+            with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain):
+                self.assertTrue(
+                    supervisor.recover_lost_worker_lease(
+                        self.config,
+                        pending_state,
+                        worker,
+                        reason_kind="worker_process_missing",
+                        reason="synthetic codex1 terminal quota",
+                    )
+                )
+                held = supervisor.load_status(self.config)
+                held_task = held["tasks"][0]
+                self.assertEqual(held_task["reviewer"], "Codex")
+                receipts = held[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]
+                (receipt_id,) = receipts
+                self.assertEqual(receipts[receipt_id]["status"], "pending")
+                self.assertEqual(receipts[receipt_id]["recovery_role"], "reviewer")
+
+                # Restore live health on Antigravity only and replay twice for idempotency.
+                refreshed = self.healthy(("antigravity",))["delivery_health"]
+                for bucket in ("accounts", "endpoints"):
+                    pending_state["delivery_health"][bucket].update(refreshed[bucket])
+                for _ in range(2):
+                    supervisor.reconcile_pending_worker_recoveries(self.config, pending_state)
+
+                latest = supervisor.load_status(self.config)
+                latest_task = latest["tasks"][0]
+                self.assertEqual((latest_task["owner"], latest_task["reviewer"]), ("Claude2", "Antigravity"))
+                self.assertEqual(latest_task["status"], "review")
+                self.assertEqual(latest_task["delivery_binding"], binding)
+                self.assertEqual(latest[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt_id]["status"], "reassigned")
+                events = [
+                    e for e in supervisor.queue_events(pending_state)
+                    if e.get("recovery_receipt_id") == receipt_id
+                ]
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["target_agent"], "antigravity")
+
+        # Subtest B: reassigned reviewer receipt with pending unmaterialized intent
+        # (mirrors PAPER-FACTS-WITHOUT-RECOMPUTE-R2-20261213).
+        with self.subTest(case="reassigned_reviewer_pending_intent"):
+            receipt_id = "lost-lease-reassigned-codex2"
+            reassigned_task = copy.deepcopy(task)
+            reassigned_task.update(
+                owner="Claude2",
+                reviewer="Codex2",
+                status="review",
+                generation=2,
+                delivery_binding=binding,
+                worker_recovery={
+                    "receipt_id": receipt_id,
+                    "status": "reassigned",
+                    "recovery_role": "reviewer",
+                    "task_generation": 1,
+                    "fence_generation": 1,
+                    "replacement_generation": 2,
+                },
+            )
+            receipt = {
+                "receipt_id": receipt_id,
+                "task_id": "TASK-1",
+                "task_generation": 1,
+                "fence_generation": 1,
+                "recovery_role": "reviewer",
+                "reason_kind": "worker_process_missing",
+                "reason": "synthetic codex1 terminal quota",
+                "status": "reassigned",
+                "worker": {"agent": "Codex", "run_id": "run-lost-codex"},
+                "previous": {"owner": "Claude2", "reviewer": "Codex"},
+                "replacement": {
+                    "owner": "Claude2",
+                    "reviewer": "Codex2",
+                    "agent": "Codex2",
+                    "task_generation": 2,
+                },
+                "detected_at": self.now.isoformat().replace("+00:00", "Z"),
+            }
+            seeded = {
+                "tasks": [reassigned_task],
+                "blockers": [],
+                "handoffs": [],
+                supervisor.WORKER_RECOVERY_RECEIPTS_KEY: {receipt_id: receipt},
+            }
+            supervisor.write_status(self.config, seeded, source="test-reassigned-reviewer-seed")
+            reassigned_state = self.healthy(("codex", "codex2", "claude", "claude2", "antigravity", "antigravity2"))
+            with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain):
+                self.assertTrue(
+                    supervisor.reserve_worker_recovery_replacement(
+                        self.config, reassigned_state, seeded, reassigned_task, receipt
+                    )
+                )
+                old_events = [
+                    (eid, rec) for eid, rec in reassigned_state["queue"]["events"].items()
+                    if (rec.get("intent") or {}).get("recovery_receipt_id") == receipt_id
+                ]
+                self.assertEqual(len(old_events), 1)
+                old_eid, old_rec = old_events[0]
+                self.assertEqual(old_rec["status"], "queued")
+
+                # Codex and Codex2 (codex1 + lupinchen) and Claude hit terminal quota; Antigravity stays healthy.
+                exhaust_lanes(reassigned_state, "codex", "codex2", "claude")
+                for _ in range(2):
+                    supervisor.reconcile_pending_worker_recoveries(self.config, reassigned_state)
+
+                latest = supervisor.load_status(self.config)
+                latest_task = latest["tasks"][0]
+                self.assertEqual((latest_task["owner"], latest_task["reviewer"]), ("Claude2", "Antigravity"))
+                self.assertEqual(latest_task["generation"], 3)
+                self.assertEqual(latest_task["status"], "review")
+                self.assertEqual(latest_task["delivery_binding"], binding)
+                self.assertEqual(reassigned_state["queue"]["events"][old_eid]["status"], "completed")
+                self.assertEqual(
+                    reassigned_state["queue"]["events"][old_eid]["skip_reason"],
+                    "worker_recovery_replacement_superseded",
+                )
+                active_events = [
+                    e for e in supervisor.queue_events(reassigned_state)
+                    if e.get("recovery_receipt_id") == receipt_id
+                    and reassigned_state["queue"]["events"][e["event_id"]]["status"] != "completed"
+                ]
+                self.assertEqual(
+                    [(e["target_agent"], e["task_generation"]) for e in active_events],
+                    [("antigravity", 3)],
+                )
 
 
 if __name__ == "__main__":

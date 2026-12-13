@@ -245,11 +245,15 @@
       ],
       "Codex": [
         "Claude",
-        "Claude2"
+        "Claude2",
+        "Antigravity",
+        "Antigravity2"
       ],
       "Codex2": [
         "Claude",
-        "Claude2"
+        "Claude2",
+        "Antigravity",
+        "Antigravity2"
       ],
       "PiAstra": [
         "Claude",
