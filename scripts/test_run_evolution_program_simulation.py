@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-import pytest
 
+import pytest
+from fastapi.testclient import TestClient
+
+from scripts import run_evolution_program_simulation as simulation
 from scripts.run_evolution_program_simulation import (
     REPO_ROOT,
     SHARED_POLICY_PATH,
@@ -52,6 +55,33 @@ def test_simulation_refusal_guards_fail_closed(
         validate_simulation_config(config)
     with pytest.raises(SimulationRefusalError, match=expected_code):
         run_simulation(config)
+
+
+def test_capital_reader_only_serves_the_bound_tenant_and_binding() -> None:
+    app = simulation._build_capital_owner_app(
+        token="test", tenant_id="tenant-sim", pcb_id="pcb-sim",
+        pool_id="pool-sim", persona_id="persona-sim",
+    )
+    headers = {"Authorization": "Bearer test", "X-Tenant-Id": "tenant-sim"}
+    with TestClient(app) as client:
+        path = "/api/bindings/pcb-sim"
+        assert client.get(path, headers=headers).json()["persona_id"] == "persona-sim"
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers={**headers, "X-Tenant-Id": "other"}).status_code == 403
+        assert client.get("/api/bindings/other", headers=headers).status_code == 404
+        assert client.post(path, headers=headers).status_code == 405
+
+
+def test_missing_binding_stops_before_qualification(tmp_path, monkeypatch) -> None:
+    build = simulation._build_capital_owner_app
+
+    def missing_binding(**kwargs):
+        return build(**{**kwargs, "pcb_id": "other-synthetic-binding"})
+
+    monkeypatch.setattr(simulation, "_build_capital_owner_app", missing_binding)
+    with pytest.raises(RuntimeError, match="Expected one qualification decision, got 0.*skipped_incidents"):
+        run_simulation(SimulationConfig(work_dir=tmp_path))
+    assert not list(tmp_path.iterdir())
 
 
 def test_run_evolution_program_simulation_candidate_created_end_to_end(
@@ -138,8 +168,17 @@ def test_run_evolution_program_simulation_candidate_created_end_to_end(
     assert res["run_status"] == "completed"
     assert res["executor"] == "services.research.main._execute_retrain"
     assert res["adapter"] == "training_session_evaluation"
-    assert res["outcome"] == "candidate_created"
+    assert res["outcome"] == "candidate_created", res
+    assert res["candidate_source_strategy_spec_id"] == simulation.SPEC_ID
+    search = res["search"]
+    assert search["window"] == "in_sample"
+    assert search["best"]["score"] > search["baseline_score"]
+    gate = res["out_of_sample_gate"]
+    assert gate["window"] == "out_of_sample" and gate["passed"] is True
+    assert gate["trial_count_after"] > gate["trial_count_before"] == search["trials_counted"]
+    assert gate["out_of_sample_sharpe_ratio"] > gate["deflated_sharpe_threshold"]
     assert res["candidate_artifact_id"] is not None
+    assert res["registered_child_ids"] == [res["candidate_artifact_id"]]
     assert res["candidate_artifact_version"] == "1.1.0"
     assert res["candidate_artifact_state"] == "candidate"
     assert res["runtime_binding_changed"] is False
@@ -183,7 +222,13 @@ def test_run_evolution_program_simulation_no_candidate_variant(
     assert res["task_status"] == "completed"
     assert res["run_status"] == "completed"
     assert res["outcome"] == "no_candidate"
+    assert res["outcome_reason"] == "search_found_no_in_sample_improvement"
+    assert res["search"]["trials_counted"] > 0
+    assert res["search"]["best"] is None
+    assert res["out_of_sample_gate"] is None
+    assert report["idempotency"]["total_research_runs"] == 1
     assert res["candidate_artifact_id"] is None
+    assert res["registered_child_ids"] == []
     assert res["decision_readback"]["decision_state"] == "executed"
     assert res["outbox_readback"]["status"] == "published"
     assert report["cleanup"]["cleaned"] is True

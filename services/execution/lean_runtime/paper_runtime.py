@@ -9278,6 +9278,9 @@ class RuntimeTelemetryEmitter:
         }
         if metric_as_of is not None:
             payload[f"{'pnl' if event_type == 'pnl_snapshot' else 'drawdown'}_as_of"] = metric_as_of
+        if event_type == "paper_order_simulated" and "quantity" in event_metrics:
+            # Preserve OrderEvent.quantity at the schema's order-level field.
+            payload["quantity"] = event_metrics.pop("quantity")
         lineage_ref = os.getenv("PANTHEON_LINEAGE_REF", "").strip()
         if lineage_ref:
             payload["target"]["lineage_ref"] = lineage_ref
@@ -11423,6 +11426,7 @@ class PaperRuntimeService:
         elif event.event_type == "paper_order_simulated":
             metrics = {
                 "noop_count": 1,
+                "quantity": event.quantity,
                 "fill_quantity": 0.0,
                 "action": event.action,
                 "submitted_to_broker": event.submitted_to_broker,

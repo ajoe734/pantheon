@@ -1,0 +1,170 @@
+{
+  "accepted_release": {
+    "bff": "36c0597d1f59a2414845d54f683ceb2aba2d3293",
+    "frontend": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+    "root_url": "https://github.com/ajoe734/pantheon/actions/runs/49156094829",
+    "root_workflow": 49156094829
+  },
+  "authorization": "Operator authorized this single pair on 2026-12-14. No other historical data or execution authority included.",
+  "checks": {
+    "candidate": true,
+    "fields": [
+      [
+        "content",
+        "memory_id",
+        "persona_id"
+      ],
+      [
+        "content",
+        "contributing_persona_ids"
+      ]
+    ],
+    "idempotent_copy": true,
+    "old_refs": [
+      0,
+      0
+    ],
+    "old_use": [
+      0,
+      12
+    ],
+    "preserved_age_reuse_ttl": true,
+    "unchanged_institutional_index": true
+  },
+  "index": {
+    "after": [
+      0,
+      1,
+      1
+    ],
+    "after_natural_retries": [
+      0,
+      1,
+      1
+    ],
+    "before": [
+      1,
+      0,
+      1
+    ],
+    "metadata_confirmed": true,
+    "order": [
+      "previous persona",
+      "correct persona",
+      "institutional"
+    ]
+  },
+  "observation_sha256": {
+    "memory-historical-plan-eb8cf30fe2.json": "eb8cf30fe25dbac2e6cdb18c7df1e5fba5984ab26004134fe76f335816680b66",
+    "memory-pair-operation-6822ff13fe.json": "6822ff13fe4f16902f4f71bff70380b87827f717766361b464d219fd5f872f30",
+    "memory-pair-verified-4fcde9f356.json": "4fcde9f3566eb2a817cc9619a818aa216fc952c022bbd865692af3f696a83c28",
+    "memory-postmortem-natural-3a0e8e3977.json": "3a0e8e3977220a4d9b47323bc31029f30bf3514cdc1c0fbbcbe83832b43db8bf",
+    "memory-postretry-verified-2d265a9a8a.json": "2d265a9a8a292ef92c61da5d4590ee6713cb6ec66837a5b1bf5a0fb8caa8373c"
+  },
+  "operation": {
+    "after": [
+      "f026d4116d3007c45556a8a4c047493b52e96d73e3bd822b9f1fcc98ba74af7a",
+      "79dc72ece14de6a9204e9257b12dfc2c6684cf736abc2f50d293ed72f621c233"
+    ],
+    "applied": true,
+    "backup_at": "2026-12-14T01:21:19.322571+00:00",
+    "before": [
+      "aa1f1c5517acfe39cf0150ec8959241bd2b744afa58d938ba3b1ba3d2a970d50",
+      "1a6b7d4f4809d53c91d263efb22dfba78eb011b51e0dfbebaf80601e8643116a"
+    ],
+    "checked_at": "2026-12-14T01:21:19.140263+00:00",
+    "committed_at": "2026-12-14T01:21:19.455848+00:00",
+    "corrected_row_sha256": [
+      "8c3291ba20cea86c6d5f8fe9fcf59ef777efb0ca9fce6769d21d7d250779756f",
+      "7fd4fc2d7730ed8e22fead5458d895eeb1d1f75978904aeef308c0a1a13f6fcf"
+    ],
+    "old_usage_preserved": true,
+    "original_row_sha256": [
+      "f56ff36f6b8b04b7045fc499bc7fe8633a4b9c6017f956e00fe77f29b1de22d4",
+      "5503e6a43358ce2f47160eab9ff7429827d6aa0e2e3e44f8909ddecdb6877819"
+    ],
+    "pause_upper_bound_ms": 429,
+    "resumed_at": "2026-12-14T01:21:19.629179+00:00",
+    "rollback_tested_in_memory": true,
+    "unchanged_sha256": [
+      "725a7d262219d266555e01b31ee5e265bda0129658c388c3c8efb0eada6693c3",
+      "80687afefb0e8f135ef5408b54ea60a4bc9ed0cd19a254246bdfca33b2602eaa"
+    ],
+    "untouched_records": [
+      56,
+      32
+    ],
+    "verified_while_paused": true,
+    "writer_count": 1,
+    "writer_resumed": true,
+    "writes_stopped": true
+  },
+  "procedure": "services/memory/MEMORY_LAYER_DESIGN_NOTE.md, historical attribution. One registered Human/Ops operation using existing write_learn_feedback on isolated copies. New receipts from the published source, current Capital and tenant checked repeatedly. Replaced only the two matching rows from staged copies under a writer pause. No in-place owner edits, source creation, replay, change to retention or service restart.",
+  "reviewed_plan": {
+    "at": "2026-12-14T00:43:25.566561+00:00",
+    "blockers": [],
+    "conflict": true,
+    "matched_original_receipt_ids_and_sha256": true,
+    "one_each": true,
+    "source_fingerprint": "4f74f0153122"
+  },
+  "rollback": "Keep both full backups and each exact archived row in the restricted Dev operations archive keyed by task ID. Pause Memory writes, compare the active hashes and restore both exact backups only if unchanged since repair. Otherwise replace only the corrected pair with the archived rows after validating current identities and preserving later work. Verify hashes, restore the previous persona index entry, invalidate only the replacement document and recheck both stores and service health.",
+  "schema_version": 1,
+  "scope": "Pantheon Dev only. Reconcile one authorized historical incident-svc postmortem_published receipt pair. Parent MEMORY-WRITEBACK-WIRING-20261112 AC2 retains all other obligations.",
+  "task_id": "RC2-MEMORY-POSTMORTEM-PAIR-DEV-20261214",
+  "validation": {
+    "archived": 2,
+    "backups": 2,
+    "conflict_absent": true,
+    "existing_bridge": "running",
+    "health_at_resume": "Transient unhealthy indication on unpause. Docker health probe succeeded at 01:21:29Z and on subsequent samples.",
+    "http_writeback_status_since_resume": {
+      "200": 12
+    },
+    "natural_bridge_retries": {
+      "after": 2,
+      "before": 0,
+      "last": "2026-12-14T01:23:49"
+    },
+    "owner_matches": true,
+    "probe_history_utc": [
+      [
+        "2026-12-14T01:23:03",
+        0
+      ],
+      [
+        "2026-12-14T01:23:13",
+        0
+      ],
+      [
+        "2026-12-14T01:23:23",
+        0
+      ],
+      [
+        "2026-12-14T01:23:34",
+        0
+      ],
+      [
+        "2026-12-14T01:23:44",
+        0
+      ]
+    ],
+    "restart_count": 0,
+    "row_counts": [
+      57,
+      33
+    ],
+    "service_after_retries": "healthy",
+    "source_conflicts": {
+      "after": 0,
+      "before": 5,
+      "last": "2026-12-14T00:23:08"
+    },
+    "unchanged_other_rows": 88,
+    "usage_counts": [
+      0,
+      12
+    ],
+    "verified_at": "2026-12-14T01:24:05.077251+00:00"
+  }
+}
