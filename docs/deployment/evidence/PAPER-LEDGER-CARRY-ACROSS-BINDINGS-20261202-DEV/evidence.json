@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "a04caafc8a6ae6bb15001315322aa0b78b3bb3b4",
-  "validated_source": "012b4050625481df7cfabb6154dd458952005fdb",
+  "validated_source": "dff639f120c1f5dc3cfdc1775c9b6b3a7085bd85",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -38,7 +38,8 @@
       "1d78f84d904e0b169d5791fa14c3206d1698f150",
       "100d3308326b4b2227f8b2ba3bed1d775a262f7b",
       "248056e848b81734734c1e475f8933ae34712abd",
-      "c3a0fc8ee9d8f8a048d5c39711a518cafb115b64"
+      "c3a0fc8ee9d8f8a048d5c39711a518cafb115b64",
+      "09fbd6daaaf99d33d5cbfd4b75d28d31c87b61ad"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -77,12 +78,16 @@
       "34_r11_pm12_source_row_count_without_item_field: _verify_holdings_coverage reconciles summary/source_coverage source_row_count against exact per-runtime sum(k*k) and empty-book 0 per pm12/service.py:2867-2889,2949 even when item.source_row_count is omitted (exit 1 on contradiction, exit 77 only when target-compatible unattributed items omit source_row_count).",
       "35_r11_tp_last_updated_at_independent_verification: _collect_tp_last_updated_source_timestamps and _verify_tp_last_updated_at validate trading_pulse runtime_rows[*].last_updated_at and rankings[*].last_updated_at independently against the 12 source timestamps in management_read_models/service.py:1513-1536, cand_last_ts, and snapshot alignment rather than only row==ranking equality.",
       "36_r11_unfunded_history_conflict: _verify_history_attribution and single-point audit() reject unfunded=true when lineage length != 1 or any events, initial_cash, pnl_snapshots, corporate_actions, or fills exist (exit 1 history_unfunded_conflict).",
-      "37_r11_last_fill_submitted_to_broker_parity: _verify_event_attribution, _verify_bff_last_fill_obj, _check_tp_candidate, and _verify_trading_pulse_rankings enforce submitted_to_broker parity between fill events and BFF last_fill objects while preserving valid paper sandbox fills."
+      "37_r11_last_fill_submitted_to_broker_parity: _verify_event_attribution, _verify_bff_last_fill_obj, _check_tp_candidate, and _verify_trading_pulse_rankings enforce submitted_to_broker parity between fill events and BFF last_fill objects while preserving valid paper sandbox fills.",
+      "38_r12_catalog_id_reuse_and_active_tip_parent: _verify_replacement_lineage rejects reusing any before-catalog binding_id as a successor in after.bindings, and _verify_lineage_inverse_pointers checks full before/after catalogs so no external binding can claim an active/paused lineage tip as replacement_parent_binding_id or rollback_parent (exit 1) while preserving omitted inverse pointers.",
+      "39_r12_tp_heartbeat_source_alignment_and_age_staleness: _collect_tp_last_updated_source_timestamps, _verify_tp_last_updated_at, and _check_tp_candidate enforce telemetry/monitoring last_heartbeat_at and source-timestamp alignment with snapshot_at even when last_updated_at is null (exit 77 unaligned vs exit 1 contradiction), and _inspect_bff_staleness enforces staleness age_seconds > threshold_seconds across trading_pulse and portfolio_book per trading_performance.py:490 (exit 77 stale vs exit 1 internal contradiction).",
+      "40_r12_tp_positions_attribution_conflicts: _parse_tp_positions validates optional tenant_id, runtime_id, capital_pool_id, persona_id, runtime_binding_id/binding_id/persona_binding_id, deployment_stage/mode/execution_mode, paper_account, metadata, and capital_scope on trading_pulse row/telemetry_summary/rankings positions (exit 1 on explicit attribution conflict) without requiring omitted fields.",
+      "41_r12_pm12_holdings_filter_upper_bound: _verify_holdings_coverage enforces portfolio_book_holdings meta.filters.runtime_id upper bound on summary/source_coverage runtime_count and telemetry_runtime_count as well as per-item filter membership (exit 1 when counts exceed explicit CSV runtime_id filter, preserving unfiltered queries)."
     ]
   },
   "counterexample_reproduction": {
     "test": "scripts/test_dev_acceptance_stage.py::test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample",
-    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity_subset'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Additional three-account CLI regression tests across 46 replacement continuity test functions reproduce and reject round-1 through round-10 PR #8916 review counterexamples via the 3-account CLI."
+    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity_subset'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Additional three-account CLI regression tests across 50 replacement continuity test functions reproduce and reject round-1 through round-11 PR #8916 review counterexamples via the 3-account CLI."
   },
   "runtime_budget": {
     "cadence": "On-demand read-only CLI only; no new recurring job or deploy gate.",
@@ -93,14 +98,14 @@
   },
   "validation": [
     {
-      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "175 passed, 1 warning in 228.25s (includes 46 replacement continuity test functions including the 4 new round-11 tests covering explicit inverse replacement pointers across catalogs/histories/single-point audit, exact pm12 k*k source_row_count reconciliation without item.source_row_count, independent trading_pulse last_updated_at vs 12 source fields/fills/snapshot, and unfunded=true conflicts + last_fill.submitted_to_broker parity preserving valid paper sandbox fills, plus all prior counterexample, attribution, corporate_actions, timeline, BFF parity, and exit 77 vs 1 contracts)."
+      "result": "179 passed, 1 warning in 233.89s (includes 50 replacement continuity test functions including the 4 new round-12 tests covering full-catalog binding ID uniqueness and active-tip parent claims, trading_pulse last_heartbeat_at alignment with null last_updated_at and staleness age_seconds>threshold_seconds, trading_pulse positions/telemetry_summary.positions attribution conflicts, and portfolio_book_holdings runtime_id filter upper bound, plus all prior counterexample, attribution, corporate_actions, timeline, BFF parity, and exit 77 vs 1 contracts)."
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
       "exit_code": 0,
-      "result": "20 passed, 184 deselected, 47 subtests passed in 3.71s."
+      "result": "20 passed, 184 deselected, 47 subtests passed in 4.10s."
     },
     {
       "command": "timeout 60 python3 scripts/check_storage_manifest.py",
@@ -130,7 +135,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head continuity audit round-11 remediation (round-10 findings 1-4), strict separation of single-point vs subset vs 3-account continuity scopes, exit 77 vs 1 boundaries, CLI regression tests, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head continuity audit round-12 remediation (round-11 findings 1-4), strict separation of single-point vs subset vs 3-account continuity scopes, exit 77 vs 1 boundaries, CLI regression tests, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
