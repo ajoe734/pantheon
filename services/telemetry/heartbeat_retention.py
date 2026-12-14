@@ -52,6 +52,7 @@ log = logging.getLogger(__name__)
 
 CANONICAL_TELEMETRY_TABLE = "public.telemetry_events"
 HEARTBEAT_SUMMARY_TABLE = "public.telemetry_heartbeat_hourly_summaries"
+RETENTION_14D_ANCHORS_TABLE = "public.telemetry_retention_14d_anchors"
 RETENTION_14D_STATE_TABLE = "public.telemetry_retention_14d_state"
 HEARTBEAT_EVENT_TYPE = "heartbeat"
 INFRA_HEALTH_EVENT_TYPE = "infrastructure_health"
@@ -977,10 +978,10 @@ async def _has_anchor_buckets(conn: Any) -> bool:
     return bool(await conn.fetchval("""
         SELECT EXISTS (
             SELECT FROM pg_attribute
-            WHERE attrelid = to_regclass('public.telemetry_retention_14d_anchors')
+            WHERE attrelid = to_regclass($1)
               AND attname = 'key_hash' AND attgenerated = 's' AND NOT attisdropped
         )
-    """))
+    """, RETENTION_14D_ANCHORS_TABLE))
 
 
 async def ensure_retention_14d_schema(conn: Any) -> None:
@@ -1020,7 +1021,9 @@ async def ensure_retention_14d_schema(conn: Any) -> None:
         )
         return
     async with conn.transaction():
-        await conn.execute("SET LOCAL statement_timeout = '15s'")
+        await conn.execute(
+            "SELECT set_config('statement_timeout', $1, true)", f"{DEFAULT_STATEMENT_TIMEOUT_MS}ms"
+        )
         await conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext('pantheon_telemetry_retention_14d_schema'))"
         )
@@ -1049,6 +1052,8 @@ async def ensure_retention_14d_schema(conn: Any) -> None:
         # lock order (state before cache). Keep grants and the event_id index.
         # An interrupted DDL transaction restores both legacy rows and state.
         if not await _has_anchor_buckets(conn):
+            # A NULL count forces the existing checkpoint reset path to clear
+            # prune cursors and pending rechecks before consuming any source.
             await conn.execute("""
                 UPDATE public.telemetry_retention_14d_state
                 SET anchor_ready = FALSE, anchor_checkpoint_seq = 0,
