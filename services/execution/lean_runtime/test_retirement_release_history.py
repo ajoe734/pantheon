@@ -10,6 +10,9 @@ import pytest
 from services.execution.lean_runtime import paper_signal_producer as psp
 from services.execution.lean_runtime.test_intraday_settlement import _retained_order, _retirement_inputs
 from services.trade_journey.hosted_lifecycle_probe import AsyncpgTelemetrySource
+from services.trade_journey.test_hosted_lifecycle_probe import (  # noqa: F401 - fixtures
+    _insert_signal_rows, signal_db, signal_pg_dsn,
+)
 
 DID = "dec-retired-sell-2330"
 SID = "sig-retired-sell-2330"
@@ -27,7 +30,7 @@ def _case():
 
     def report():
         return psp.retirement_acceptance_report(
-            bindings, stores.__getitem__, worker, history=lambda: {SID: [event]},
+            bindings, stores.__getitem__, worker, history=lambda _: {SID: [event]},
             now=psp.parse_ts("2026-12-14T00:00:00Z"), since=psp.parse_ts(SINCE),
         )
 
@@ -220,8 +223,11 @@ def test_cli_five_superseded_four_settled_with_only_the_latest_worker(monkeypatc
         def now(cls, tz):
             return cls(2026, 12, 14, tzinfo=tz)
 
-    async def snapshot(self):
-        return rows[-1]["ingested_seq"], rows
+    scopes = []
+
+    async def snapshot_signals(self, signal_ids):
+        scopes.append(list(signal_ids))
+        return rows
 
     monkeypatch.setenv("ACCEPTANCE_RETIREMENTS_SINCE", SINCE)
     monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_URL", "http://manager")
@@ -231,11 +237,12 @@ def test_cli_five_superseded_four_settled_with_only_the_latest_worker(monkeypatc
     monkeypatch.setattr(psp, "datetime", Clock)
     monkeypatch.setattr(psp, "_redis_store_factory", lambda _: stores.__getitem__)
     monkeypatch.setattr("urllib.request.urlopen", read)
-    monkeypatch.setattr(AsyncpgTelemetrySource, "snapshot", snapshot)
+    monkeypatch.setattr(AsyncpgTelemetrySource, "snapshot_signals", snapshot_signals)
     status = psp.retirement_acceptance_main()
     output = capsys.readouterr().out
     result = json.loads(output)
     assert "private-config" not in output
+    assert scopes == [[f"signal-{n}" for n in range(4)]]
     assert status == 1 and result["exit_code"] == 1, result
     assert len(result["decisions"]) == 9
     assert sum(r["reason"] == "superseded_by_publication" for r in result["decisions"]) == 5
@@ -283,3 +290,54 @@ def test_hosted_metadata_identity_is_checked_even_when_snapshot_omits_tenant():
     assert report()["exit_code"] == 0
     dest["metadata"]["tenant_id"] = "other"
     assert report()["failures"] == ["release_lineage:" + DID]
+
+
+@pytest.mark.parametrize("later,status,failures", [
+    (None, 0, []),
+    ({"metadata": {"noop_reason": "duplicate_signal_id"}}, 0, []),
+    ({"event_type": "order_rejection"}, 1, ["runtime_rejection:" + DID]),
+    ({"event_type": "paper_order_simulated"}, 1, ["runtime_outcome:" + DID]),
+    ({"signal_id": "sig-conflict"}, 1, None),
+])
+def test_cli_reads_release_signals_across_the_first_telemetry_batch(
+        signal_db, monkeypatch, capsys, later, status, failures):
+    """2100 unrelated outcomes separate the original from anything recorded after it."""
+    dsn, run = signal_db
+    original = _retained_order(reason_code="position_already_closed")
+    bindings, stores, runtime = _retirement_inputs(events=[])
+
+    def row(event):
+        return event["event_id"], event["event_type"], json.dumps(event)
+
+    async def seed(conn):
+        await conn.execute(
+            "INSERT INTO telemetry_events (event_id, event_type, created_at, payload, ingested_seq) "
+            "VALUES ($1, $2, now(), $3::jsonb, 0)", *row(original))
+        if later is not None:
+            event = deepcopy(original)
+            event["event_id"] = "later"
+            event["metadata"].update(later.get("metadata", {}))
+            event.update({k: v for k, v in later.items() if k != "metadata"})
+            await _insert_signal_rows(conn, [row(event)])
+
+    run(seed)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 12, 14, tzinfo=tz)
+
+    monkeypatch.setenv("ACCEPTANCE_RETIREMENTS_SINCE", SINCE)
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_URL", "http://manager")
+    monkeypatch.setenv("SIGNAL_STORE_URL", "private-config")
+    monkeypatch.setenv("TELEMETRY_DB_DSN", dsn)
+    monkeypatch.setattr(psp, "datetime", Clock)
+    monkeypatch.setattr(psp, "_redis_store_factory", lambda _: stores.__getitem__)
+    monkeypatch.setattr(psp, "fetch_eligible_paper_bindings", lambda *_, **__: bindings)
+    monkeypatch.setattr(psp, "_retirement_runtime", lambda *_: runtime)
+    assert psp.retirement_acceptance_main() == status
+    result = json.loads(capsys.readouterr().out)
+    if failures is None:
+        assert result["failure"] == "ProbeError"
+    else:
+        assert result["failures"] == failures, result
