@@ -9,7 +9,16 @@
   "independent_review": {
     "status": "pending"
   },
-  "base_commit": "79a427dad1173c6c066e3f94889df9c1f8825ae0",
+  "base_commit": "bae4c159b88f58e566475eca797f52abe372f2fc",
+  "ci_return": {
+    "pr": 8909,
+    "returned_head": "8de826c2b6f0552ea3dcafda2203de75724c0e3e",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/49197041582/job/151352923312",
+    "diagnosis": "The only failure in Service suites (postgres) was the consultation lease assertion at 415 virtual seconds against a 410 second bound. That job runs consultation, deployment, governance and trade_journey. Telemetry runs in Service suites (runtime).",
+    "isolated_command": "timeout 45 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing",
+    "isolated_result": "1 passed in 2.69s, exit 0. The cause remains unconfirmed.",
+    "refresh": "Merged dev for independent review. The telemetry test blob 33155190743918ded8c726442277dbb1fdfe036a is unchanged from the returned head. No changes to consultation, workflow jobs or thresholds."
+  },
   "scope": [
     "services/telemetry/test_heartbeat_retention.py",
     "docs/deployment/evidence/TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202-DEV-3/evidence.json"
@@ -46,23 +55,23 @@
   },
   "offline": {
     "environment": "pg_cluster via scripts.disposable_container.postgres_container, postgres:16-alpine 16.16, repository migrations. Each count starts with a fresh database.",
-    "tested_commit": "e43c3b9ced672755a634a4ba8330b1160bf2c824",
+    "tested_commit": "1ff7f466180a880783d2d16155e9d1ed8af7ee91",
     "review_followup": "On #8909 the reviewer saw two setup errors at 54,644 rows when the incremental sync scanned zero rows. Bulk inserts can trigger autoanalyze and delay the SHARE lock. Initial sync, incremental sync and rebuild now pass writer_fence_lock_timeout_ms=15000 and statement_timeout_ms=15000 and require settled=true. The production fence default remains 200 ms. Only the wide page checks set a session timeout of 15 s. Fixture inserts and the legacy reference query run outside it.",
-    "setup": "python3 scripts/dev/provision_python_distribution.py",
+    "setup": "python3 scripts/dev/provision_python_distribution.py --check-only",
     "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q -s -rsx --tb=short services/telemetry/test_heartbeat_retention.py scripts/test_telemetry_heartbeat_reclaim.py scripts/test_verify_telemetry_14d_keep_set.py",
     "exit_code": 0,
     "passed": 41,
     "errors": 0,
     "skipped": 0,
     "xfailed": 4,
-    "seconds": 269.54,
+    "seconds": 143.17,
     "interpretation": "All 39 prior cases and both wide page/rebuild cases passed. Only the four measured capacity violations are XFAIL. No capacity pass is claimed.",
     "capacity_only": {
       "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q --runxfail --tb=short services/telemetry/test_heartbeat_retention.py::test_14d_wide_anchor_storage_budget",
       "exit_code": 1,
       "failed": 4,
       "errors": 0,
-      "seconds": 92.37,
+      "seconds": 32.45,
       "total_bytes_by_initial_then_updated": {
         "54644": [35340288, 35414016],
         "56100": [37347328, 37412864]
@@ -90,24 +99,24 @@
       "mean_bytes": 113.657,
       "initial": {
         "kept_ids": 53956,
-        "heap_main_bytes": 14098432,
-        "table_bytes": 14139392,
-        "primary_key_bytes": 16302080,
-        "event_id_index_bytes": 4333568,
-        "indexes_bytes": 20635648,
-        "total_bytes": 34775040,
-        "excess_bytes": 10775040,
+        "heap_main_bytes": 14647296,
+        "table_bytes": 14680064,
+        "primary_key_bytes": 16310272,
+        "event_id_index_bytes": 4349952,
+        "indexes_bytes": 20660224,
+        "total_bytes": 35340288,
+        "excess_bytes": 11340288,
         "capacity_met": false
       },
       "updated": {
         "kept_ids": 54042,
-        "heap_main_bytes": 14155776,
-        "table_bytes": 14196736,
+        "heap_main_bytes": 14704640,
+        "table_bytes": 14737408,
         "primary_key_bytes": 16310272,
-        "event_id_index_bytes": 4333568,
-        "indexes_bytes": 20643840,
-        "total_bytes": 34840576,
-        "excess_bytes": 10840576,
+        "event_id_index_bytes": 4366336,
+        "indexes_bytes": 20676608,
+        "total_bytes": 35414016,
+        "excess_bytes": 11414016,
         "capacity_met": false
       }
     },
@@ -148,7 +157,7 @@
         "capacity_met": false
       }
     },
-    "variation": "The detailed sizes above come from the full regression. The separate --runxfail run measured 35,340,288 and 35,414,016 total bytes at 54,644 rows, with identical key counts. Totals at 56,100 matched the full run. Page use can vary across fresh builds. Both runs exceeded even 24 MiB in every case.",
+    "variation": "The detailed sizes above come from the full regression after refreshing dev. The full regression at e43c3b9ced measured 34,775,040 and 34,840,576 total bytes at 54,644 rows with identical key counts. Totals at 56,100 were unchanged. Both runs exceeded even 24 MiB in every case.",
     "pages": {
       "method": "After the incremental update, PREPARE production _anchor_integrity_sql with and without cursor. Follow each returned last_key and check it against ordered winners. EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) on every page in each forced mode.",
       "modes": [
@@ -175,6 +184,7 @@
     "remaining": "Attach this task's reviewed head, evidence blob and merge SHA when available. Parent retains candidate selection, a fresh 24h window with zero 14-day statement timeouts, zero eligible backlog and the legacy comparison including strict and excluded-tail outcomes. No deployment, hosted edits or acceptance here."
   },
   "residual_findings": [
+    "RC1 required checks under CI load. Report the recurrence on #8909 to the consultation and CI owners alongside #8865 job 150772411654 in docs/operations/problem-register.md. The virtual clock advances in both a timer thread and the lease renewal. Check their ordering between the budget check and the progress callback.",
     "RC3 WP3.2 remains over 24 MB including indexes. At 56,100 rows the first build alone costs 32,915,456 bytes for table plus PK. Both indexes are required. The composite PK is about 80% of index space locally. The update added only 65,536 total bytes. Update churn is unnecessary to reproduce the excess.",
     "The parent should first evaluate a more compact lossless representation of the repeated composite key in the table and primary index. With the updated table and event_id index held fixed at 56,100, only 4,347,392 bytes remain for the 17,760,256 byte PK. Preserve exact uniqueness, cursor ordering, ID probes and rebuild parity. Recheck both manifest entries and measure each hosted index separately before assigning the hosted split."
   ]
