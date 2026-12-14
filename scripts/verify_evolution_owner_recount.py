@@ -56,6 +56,23 @@ ALLOWED_DECISION_STATES: frozenset[str] = frozenset(
         "superseded",
     }
 )
+ALLOWED_EVIDENCE_CLASSES: frozenset[str] = frozenset(
+    {
+        "threshold_signal",
+        "incident_followup",
+        "incident_severity",
+        "unclassified",
+    }
+)
+ALLOWED_SUBJECT_CLASSES: frozenset[str] = frozenset(
+    {
+        "strategy",
+        "infrastructure",
+        "deployment",
+        "test",
+        "unclassified",
+    }
+)
 METRIC_FIELD_ALIASES: Tuple[str, ...] = ("metric_name", "metricName", "metric")
 
 AUTO_PROPOSAL_PARTS: Tuple[str, ...] = (
@@ -771,6 +788,41 @@ def _decision_metrics(decision: Mapping[str, Any]) -> Set[str]:
         if isinstance(val, str) and val.strip():
             metrics.add(val.strip().lower())
     return metrics
+
+
+def _extract_decision_target_id(decision: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    """Extract decision target_id (falling back to artifact_id when target_id is absent/null)."""
+    errs: List[str] = []
+    primary_keys = ("target_id", "targetId")
+    primary_present = [k for k in primary_keys if k in decision and decision.get(k) is not None]
+    keys = primary_keys if primary_present else ("artifact_id", "artifactId")
+    vals: List[str] = []
+    for k in keys:
+        if k in decision and decision.get(k) is not None:
+            raw = decision.get(k)
+            if not isinstance(raw, str) or not raw.strip():
+                errs.append(f"invalid_{k}")
+            else:
+                vals.append(raw.strip())
+    if len(set(vals)) > 1:
+        errs.append("conflicting_target_id")
+    return (vals[0] if vals and not errs else ""), errs
+
+
+def _extract_decision_action_type(decision: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    """Extract normalized decision action_type across aliases."""
+    errs: List[str] = []
+    vals: List[str] = []
+    for k in ("action_type", "actionType"):
+        if k in decision and decision.get(k) is not None:
+            raw = decision.get(k)
+            if not isinstance(raw, str) or not raw.strip():
+                errs.append(f"invalid_{k}")
+            else:
+                vals.append(raw.strip().lower())
+    if len(set(vals)) > 1:
+        errs.append("conflicting_action_type")
+    return (vals[0] if vals and not errs else ""), errs
 
 
 def _decision_evidence_class(decision: Mapping[str, Any]) -> str:
@@ -1516,11 +1568,22 @@ def _extract_program_link_sets(
 
 
 def _program_equivalence_key(program: Mapping[str, Any]) -> Tuple[Any, ...]:
+    raw_rev = program.get("revision")
+    if "revision" not in program or raw_rev is None:
+        prog_revision: Any = ("NULL",) if "revision" in program else None
+    elif _is_int(raw_rev) and raw_rev >= 0:
+        prog_revision = int(raw_rev)
+    else:
+        prog_revision = ("INVALID", type(raw_rev).__name__, repr(raw_rev))
+
     qual = program.get("qualification")
     if qual is None:
         qual_dec: Any = ""
         qual_metric: Any = ""
         qual_criteria: Any = ()
+        qual_evaluated_at: Any = ""
+        qual_policy_version: Any = ""
+        qual_target_id: Any = ""
     elif isinstance(qual, Mapping):
         qd_vals: List[str] = []
         qd_err: Any = None
@@ -1556,6 +1619,67 @@ def _program_equivalence_key(program: Mapping[str, Any]) -> Tuple[Any, ...]:
         else:
             qual_metric = qm_vals[0] if qm_vals else ""
 
+        qe_vals: List[str] = []
+        qe_err: Any = None
+        for ek in ("evaluated_at", "evaluatedAt"):
+            if ek in qual:
+                raw_qe = qual.get(ek)
+                if raw_qe is None:
+                    qe_err = ("NULL", ek)
+                    break
+                if not isinstance(raw_qe, str) or not raw_qe.strip():
+                    qe_err = ("INVALID", ek, type(raw_qe).__name__, repr(raw_qe))
+                    break
+                parsed_qe = _parse_rfc3339(raw_qe)
+                if parsed_qe is None:
+                    qe_err = ("INVALID_TS", ek, repr(raw_qe))
+                    break
+                qe_vals.append(parsed_qe.isoformat())
+        if qe_err is not None:
+            qual_evaluated_at = qe_err
+        elif len(set(qe_vals)) > 1:
+            qual_evaluated_at = ("CONFLICT", tuple(qe_vals))
+        else:
+            qual_evaluated_at = qe_vals[0] if qe_vals else ""
+
+        qp_vals: List[str] = []
+        qp_err: Any = None
+        for pk in ("policy_version", "policyVersion"):
+            if pk in qual:
+                raw_qp = qual.get(pk)
+                if raw_qp is None:
+                    qp_err = ("NULL", pk)
+                    break
+                if not isinstance(raw_qp, str) or not raw_qp.strip():
+                    qp_err = ("INVALID", pk, type(raw_qp).__name__, repr(raw_qp))
+                    break
+                qp_vals.append(raw_qp.strip())
+        if qp_err is not None:
+            qual_policy_version = qp_err
+        elif len(set(qp_vals)) > 1:
+            qual_policy_version = ("CONFLICT", tuple(qp_vals))
+        else:
+            qual_policy_version = qp_vals[0] if qp_vals else ""
+
+        qt_vals: List[str] = []
+        qt_err: Any = None
+        for tk in ("target_id", "targetId"):
+            if tk in qual:
+                raw_qt = qual.get(tk)
+                if raw_qt is None:
+                    qt_err = ("NULL", tk)
+                    break
+                if not isinstance(raw_qt, str) or not raw_qt.strip():
+                    qt_err = ("INVALID", tk, type(raw_qt).__name__, repr(raw_qt))
+                    break
+                qt_vals.append(raw_qt.strip())
+        if qt_err is not None:
+            qual_target_id = qt_err
+        elif len(set(qt_vals)) > 1:
+            qual_target_id = ("CONFLICT", tuple(qt_vals))
+        else:
+            qual_target_id = qt_vals[0] if qt_vals else ""
+
         raw_qc = qual.get("criteria")
         if raw_qc is None:
             qual_criteria = ()
@@ -1578,6 +1702,9 @@ def _program_equivalence_key(program: Mapping[str, Any]) -> Tuple[Any, ...]:
         qual_dec = ("INVALID", type(qual).__name__, repr(qual))
         qual_metric = qual_dec
         qual_criteria = qual_dec
+        qual_evaluated_at = qual_dec
+        qual_policy_version = qual_dec
+        qual_target_id = qual_dec
 
     present_src_keys = [k for k in ("source_decision_ids", "sourceDecisionIds") if k in program]
     src_groups: List[Tuple[Any, ...]] = []
@@ -1627,9 +1754,13 @@ def _program_equivalence_key(program: Mapping[str, Any]) -> Tuple[Any, ...]:
         tuple(explicit_tenants),
         str(program.get("status") or "").strip().lower(),
         str(program.get("origin") or "").strip().lower(),
+        prog_revision,
         src_ids,
         qual_dec,
         qual_metric,
+        qual_evaluated_at,
+        qual_policy_version,
+        qual_target_id,
         qual_criteria,
         top_dec,
         _normalize_timestamp_key(program.get("created_at")),
@@ -3181,6 +3312,28 @@ def _collect_journal_pages(
                 page_summary_returned = page_summary_returned_vals[0]
 
         raw_counts = raw_jdata.get("auto_proposal_counts")
+        if isinstance(raw_counts, Mapping):
+            jac_found, jac_errs = _extract_explicit_tenants(
+                raw_counts,
+                prefix=f"{page_label}.data.auto_proposal_counts",
+                include_meta=True,
+                include_metadata=True,
+            )
+            failures.extend(jac_errs)
+            for field, val in jac_found:
+                page_tenants.append((f"{page_label}.data.auto_proposal_counts.{field}", val))
+            _collect_meta_observation_timestamps(
+                raw_counts,
+                ts_prefix=f"{page_label}.data.auto_proposal_counts",
+                unavailable_prefix="bff_journal",
+                snapshot_timestamps=snapshot_timestamps,
+                failures=failures,
+                relevant_surfaces=relevant_surfaces,
+                check_unavailable_surfaces=unavailable_surfaces,
+            )
+            if journal_summaries is not None:
+                counts_snap_dt = _min_valid_rfc3339(snapshot_timestamps[page_ts_start:])
+                journal_summaries.append((f"{page_label}_auto_proposal_counts", raw_counts, counts_snap_dt))
         if idx == 0:
             if not isinstance(raw_counts, Mapping):
                 failures.append("malformed_source:bff_journal:missing_auto_proposal_counts")
@@ -4585,6 +4738,7 @@ def verify_snapshot(
                     (
                         "owner_decisions",
                         "bff_decisions",
+                        "bff_journal",
                         "owner_qualification",
                         "bff_qualification",
                         "owner_programs",
@@ -4803,9 +4957,12 @@ def verify_snapshot(
                 _record_id(j_item, "id", "source_id", "decision_id", "postmortem_id")
                 or f"idx_{j_idx}"
             )
+            pre_ji_t = len(failures)
             _check_record_tenants(
                 j_item, label="bff_journal_item", rec_id=ji_id, expected=expected_tenant
             )
+            if len(failures) > pre_ji_t:
+                linkage_tenant_unverifiable = True
             embedded_decs = _journal_item_embedded_decisions(j_item)
             embedded_dec_keys = {k for k, _ in embedded_decs}
             for sub_key in JOURNAL_ITEM_SUB_KEYS:
@@ -5274,25 +5431,31 @@ def verify_snapshot(
                             f"window_drift:{src_label}_program_updated_after_observation_window:{pid}"
                         )
             qual_block = prog.get("qualification")
-            if (
-                isinstance(qual_block, Mapping)
-                and "evaluated_at" in qual_block
-                and qual_block.get("evaluated_at") not in (None, "")
-            ):
-                pq_eval_dt = _parse_rfc3339(qual_block.get("evaluated_at"))
-                if pq_eval_dt is None:
+            if isinstance(qual_block, Mapping):
+                s_pid_win = _sanitize_identifier(pid)
+                pq_eval_dts: List[datetime] = []
+                for ev_key in ("evaluated_at", "evaluatedAt"):
+                    if ev_key in qual_block:
+                        raw_pq_eval = qual_block.get(ev_key)
+                        pq_eval_dt = _parse_rfc3339(raw_pq_eval) if isinstance(raw_pq_eval, str) and raw_pq_eval.strip() else None
+                        if pq_eval_dt is None:
+                            failures.append(
+                                f"window_drift:{src_label}_program_qualification_invalid_{ev_key}:{s_pid_win}"
+                            )
+                        else:
+                            pq_eval_dts.append(pq_eval_dt)
+                            if page_snap_dt is not None and pq_eval_dt > page_snap_dt:
+                                failures.append(
+                                    f"window_drift:{src_label}_program_qualification_evaluated_at_after_page_snapshot:{s_pid_win}:{page_label}"
+                                )
+                            if latest_snapshot_dt is not None and pq_eval_dt > latest_snapshot_dt:
+                                failures.append(
+                                    f"window_drift:{src_label}_program_qualification_evaluated_at_after_observation_window:{s_pid_win}"
+                                )
+                if len(pq_eval_dts) > 1 and pq_eval_dts[0] != pq_eval_dts[1]:
                     failures.append(
-                        f"window_drift:{src_label}_program_qualification_invalid_evaluated_at:{pid}"
+                        f"window_drift:{src_label}_program_qualification_conflicting_evaluated_at:{s_pid_win}"
                     )
-                else:
-                    if page_snap_dt is not None and pq_eval_dt > page_snap_dt:
-                        failures.append(
-                            f"window_drift:{src_label}_program_qualification_evaluated_at_after_page_snapshot:{pid}:{page_label}"
-                        )
-                    if latest_snapshot_dt is not None and pq_eval_dt > latest_snapshot_dt:
-                        failures.append(
-                            f"window_drift:{src_label}_program_qualification_evaluated_at_after_observation_window:{pid}"
-                        )
 
     for src_label, q_rep, q_row_snaps in (
         ("owner_qualification", owner_qual, owner_qual_row_snapshots),
@@ -5796,6 +5959,61 @@ def verify_snapshot(
                                 f"qualification_row_mismatch:{src_label}:{s_row_label_id}:denied_metric_passed_threshold_signal"
                             )
                             has_unverifiable_qual_row = True
+
+                        qt_vals: List[str] = []
+                        qt_err = False
+                        for tk in ("target_id", "targetId"):
+                            if tk in q_row:
+                                raw_qt = q_row.get(tk)
+                                if not isinstance(raw_qt, str) or not raw_qt.strip():
+                                    failures.append(
+                                        f"malformed_qualification_row:{src_label}:{s_row_label_id}:invalid_{tk}"
+                                    )
+                                    has_unverifiable_qual_row = True
+                                    qt_err = True
+                                else:
+                                    qt_vals.append(raw_qt.strip())
+                        if len(set(qt_vals)) > 1:
+                            failures.append(
+                                f"malformed_qualification_row:{src_label}:{s_row_label_id}:conflicting_target_id"
+                            )
+                            has_unverifiable_qual_row = True
+                            qt_err = True
+                        elif not qt_err and qt_vals and dec_obj is not None:
+                            dec_tid, dec_t_errs = _extract_decision_target_id(dec_obj)
+                            if dec_t_errs or not dec_tid or qt_vals[0] != dec_tid:
+                                failures.append(
+                                    f"qualification_row_mismatch:{src_label}:{s_row_label_id}:target_id_mismatch"
+                                )
+                                has_unverifiable_qual_row = True
+
+                        qa_vals: List[str] = []
+                        qa_err = False
+                        for ak in ("action_type", "actionType"):
+                            if ak in q_row:
+                                raw_qa = q_row.get(ak)
+                                if not isinstance(raw_qa, str) or not raw_qa.strip():
+                                    failures.append(
+                                        f"malformed_qualification_row:{src_label}:{s_row_label_id}:invalid_{ak}"
+                                    )
+                                    has_unverifiable_qual_row = True
+                                    qa_err = True
+                                else:
+                                    qa_vals.append(raw_qa.strip().lower())
+                        if len(set(qa_vals)) > 1:
+                            failures.append(
+                                f"malformed_qualification_row:{src_label}:{s_row_label_id}:conflicting_action_type"
+                            )
+                            has_unverifiable_qual_row = True
+                            qa_err = True
+                        elif not qa_err and qa_vals and dec_obj is not None:
+                            dec_act, dec_a_errs = _extract_decision_action_type(dec_obj)
+                            if dec_a_errs or not dec_act or qa_vals[0] != dec_act:
+                                failures.append(
+                                    f"qualification_row_mismatch:{src_label}:{s_row_label_id}:action_type_mismatch"
+                                )
+                                has_unverifiable_qual_row = True
+
                         q_criteria = q_row.get("criteria")
                         if isinstance(q_criteria, list) and any(
                             isinstance(c, Mapping) and c.get("result") != "passed"
@@ -5905,8 +6123,11 @@ def verify_snapshot(
         raw_decision_maps.append(("bff", bff_decisions_by_id))
 
     for _, j_idx, j_item, _ in journal_items_for_tenant_check:
+        j_entry_type = str(
+            _first_non_empty(j_item.get("entry_type"), j_item.get("entryType")) or ""
+        ).strip().lower()
         embedded_decs = _journal_item_embedded_decisions(j_item)
-        if not embedded_decs:
+        if not embedded_decs and j_entry_type != "evolution_decision":
             continue
         if len(embedded_decs) == 2:
             (_, d_obj), (_, r_obj) = embedded_decs
@@ -5917,6 +6138,8 @@ def verify_snapshot(
                 _decision_threshold_snapshot_sig(d_obj),
                 _decision_evidence_class(d_obj),
                 _decision_program_ref(d_obj),
+                _extract_decision_target_id(d_obj)[0],
+                _extract_decision_action_type(d_obj)[0],
             )
             r_sig = (
                 _record_id(r_obj, "decision_id", "id", "evolution_decision_id"),
@@ -5925,20 +6148,24 @@ def verify_snapshot(
                 _decision_threshold_snapshot_sig(r_obj),
                 _decision_evidence_class(r_obj),
                 _decision_program_ref(r_obj),
+                _extract_decision_target_id(r_obj)[0],
+                _extract_decision_action_type(r_obj)[0],
             )
             if not _strict_json_equal(d_sig, r_sig):
                 s_ref = _sanitize_identifier(d_sig[0] or r_sig[0] or f"idx_{j_idx}")
                 failures.append(f"journal_decision_mismatch:{s_ref}:decision_record_conflict")
                 has_journal_decision_contradiction = True
 
-        src_id_val = j_item.get("source_id")
+        src_id_val = _first_non_empty(j_item.get("source_id"), j_item.get("sourceId"))
         src_id_str = src_id_val.strip() if isinstance(src_id_val, str) and src_id_val.strip() else ""
+        embedded_dec_ids: List[str] = []
         for sub_key, j_dec in embedded_decs:
             j_dec_id = _record_id(j_dec, "decision_id", "id", "evolution_decision_id")
             if not j_dec_id:
                 failures.append(f"malformed_decision:bff_journal_{sub_key}:missing_id")
                 has_journal_decision_contradiction = True
                 continue
+            embedded_dec_ids.append(j_dec_id)
             s_j_dec_id = _sanitize_identifier(j_dec_id)
             if src_id_str and src_id_str != j_dec_id:
                 failures.append(f"journal_decision_mismatch:{s_j_dec_id}:source_id_mismatch")
@@ -5966,6 +6193,13 @@ def verify_snapshot(
                 incident_followup_ids.add(j_dec_id)
             if "severity1_incident_count" in j_metrics:
                 incident_severity_ids.add(j_dec_id)
+
+            j_tid, j_t_errs = _extract_decision_target_id(j_dec)
+            j_act, j_a_errs = _extract_decision_action_type(j_dec)
+            if j_t_errs or j_a_errs:
+                for err in (*j_t_errs, *j_a_errs):
+                    failures.append(f"malformed_decision:bff_journal_{sub_key}:{s_j_dec_id}:{err}")
+                has_journal_decision_contradiction = True
 
             for raw_label, raw_map in raw_decision_maps:
                 if j_dec_id not in raw_map:
@@ -6003,6 +6237,222 @@ def verify_snapshot(
                         f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:program_ref_differ"
                     )
                     has_journal_decision_contradiction = True
+                raw_tid, _ = _extract_decision_target_id(raw_dec)
+                if not j_t_errs and j_tid != raw_tid:
+                    failures.append(
+                        f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:target_id_differ"
+                    )
+                    has_journal_decision_contradiction = True
+                raw_act, _ = _extract_decision_action_type(raw_dec)
+                if not j_a_errs and j_act != raw_act:
+                    failures.append(
+                        f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:action_type_differ"
+                    )
+                    has_journal_decision_contradiction = True
+
+        ref_dec_ids: List[str] = list(dict.fromkeys(embedded_dec_ids))
+        if not ref_dec_ids and j_entry_type == "evolution_decision":
+            if not src_id_str:
+                failures.append(f"malformed_journal_item:idx_{j_idx}:missing_source_id")
+                has_journal_decision_contradiction = True
+            else:
+                ref_dec_ids = [src_id_str]
+                s_src_id = _sanitize_identifier(src_id_str)
+                for raw_label, raw_map in raw_decision_maps:
+                    if src_id_str not in raw_map:
+                        failures.append(
+                            f"window_drift:bff_journal_item:decision_missing_from_{raw_label}_decisions:{s_src_id}"
+                        )
+                        has_journal_decision_contradiction = True
+
+        s_ref = _sanitize_identifier(ref_dec_ids[0] if ref_dec_ids else (src_id_str or f"idx_{j_idx}"))
+
+        if any(k in j_item for k in ("status", "decision_state", "state")):
+            outer_st_found, outer_st_errs = _extract_explicit_statuses(
+                j_item,
+                fields=("status", "decision_state", "state"),
+                prefix=f"bff_journal_item:{s_ref}",
+                allowed_values=ALLOWED_DECISION_STATES,
+                require_non_empty=True,
+            )
+            if outer_st_errs:
+                failures.extend(outer_st_errs)
+                has_journal_decision_contradiction = True
+            elif outer_st_found:
+                outer_status = sorted({v for _, v in outer_st_found})[0]
+                for sub_key, j_dec in embedded_decs:
+                    if outer_status != _decision_status(j_dec):
+                        failures.append(
+                            f"journal_decision_mismatch:item:{sub_key}:{s_ref}:outer_status_differ"
+                        )
+                        has_journal_decision_contradiction = True
+                for did in ref_dec_ids:
+                    for raw_label, raw_map in raw_decision_maps:
+                        if did in raw_map and outer_status != _decision_status(raw_map[did]):
+                            failures.append(
+                                f"journal_decision_mismatch:{raw_label}:item:{s_ref}:outer_status_differ"
+                            )
+                            has_journal_decision_contradiction = True
+
+        if "evidence_class" in j_item or "evidenceClass" in j_item:
+            ec_vals: List[str] = []
+            ec_err = False
+            for eck in ("evidence_class", "evidenceClass"):
+                if eck in j_item:
+                    raw_ec = j_item.get(eck)
+                    if not isinstance(raw_ec, str) or not raw_ec.strip():
+                        failures.append(f"malformed_journal_item:{s_ref}:invalid_{eck}")
+                        has_journal_decision_contradiction = True
+                        ec_err = True
+                    else:
+                        norm_ec = raw_ec.strip().lower()
+                        if norm_ec not in ALLOWED_EVIDENCE_CLASSES:
+                            failures.append(f"malformed_journal_item:{s_ref}:invalid_{eck}")
+                            has_journal_decision_contradiction = True
+                            ec_err = True
+                        else:
+                            ec_vals.append(norm_ec)
+            if len(set(ec_vals)) > 1:
+                failures.append(f"malformed_journal_item:{s_ref}:conflicting_evidence_class")
+                has_journal_decision_contradiction = True
+                ec_err = True
+            elif not ec_err and ec_vals:
+                outer_ev_class = ec_vals[0]
+                for sub_key, j_dec in embedded_decs:
+                    if outer_ev_class != _decision_evidence_class(j_dec):
+                        failures.append(
+                            f"journal_decision_mismatch:item:{sub_key}:{s_ref}:outer_evidence_class_differ"
+                        )
+                        has_journal_decision_contradiction = True
+                for did in ref_dec_ids:
+                    for raw_label, raw_map in raw_decision_maps:
+                        if did in raw_map and outer_ev_class != _decision_evidence_class(raw_map[did]):
+                            failures.append(
+                                f"journal_decision_mismatch:{raw_label}:item:{s_ref}:outer_evidence_class_differ"
+                            )
+                            has_journal_decision_contradiction = True
+
+        if "action_type" in j_item or "actionType" in j_item:
+            oa_vals: List[Optional[str]] = []
+            oa_err = False
+            for oak in ("action_type", "actionType"):
+                if oak in j_item:
+                    raw_oa = j_item.get(oak)
+                    if raw_oa is None:
+                        oa_vals.append(None)
+                    elif not isinstance(raw_oa, str) or not raw_oa.strip():
+                        failures.append(f"malformed_journal_item:{s_ref}:invalid_{oak}")
+                        has_journal_decision_contradiction = True
+                        oa_err = True
+                    else:
+                        oa_vals.append(raw_oa.strip().lower())
+            if len(set(oa_vals)) > 1:
+                failures.append(f"malformed_journal_item:{s_ref}:conflicting_action_type")
+                has_journal_decision_contradiction = True
+                oa_err = True
+            elif not oa_err and oa_vals:
+                outer_action = oa_vals[0] or ""
+                for sub_key, j_dec in embedded_decs:
+                    j_act, j_a_errs = _extract_decision_action_type(j_dec)
+                    if not j_a_errs and outer_action != j_act:
+                        failures.append(
+                            f"journal_decision_mismatch:item:{sub_key}:{s_ref}:outer_action_type_differ"
+                        )
+                        has_journal_decision_contradiction = True
+                for did in ref_dec_ids:
+                    for raw_label, raw_map in raw_decision_maps:
+                        if did in raw_map:
+                            raw_act, raw_a_errs = _extract_decision_action_type(raw_map[did])
+                            if not raw_a_errs and outer_action != raw_act:
+                                failures.append(
+                                    f"journal_decision_mismatch:{raw_label}:item:{s_ref}:outer_action_type_differ"
+                                )
+                                has_journal_decision_contradiction = True
+
+        if "target" in j_item and j_item.get("target") is not None:
+            j_target = j_item.get("target")
+            if not isinstance(j_target, Mapping):
+                failures.append(f"malformed_journal_item:{s_ref}:target_not_object")
+                has_journal_decision_contradiction = True
+            elif "id" in j_target:
+                raw_tid = j_target.get("id")
+                if raw_tid is not None and (not isinstance(raw_tid, str) or not raw_tid.strip()):
+                    failures.append(f"malformed_journal_item:{s_ref}:invalid_target_id")
+                    has_journal_decision_contradiction = True
+                else:
+                    outer_tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
+                    for sub_key, j_dec in embedded_decs:
+                        exp_sub_tid = _first_non_empty(
+                            j_dec.get("target_id"),
+                            j_dec.get("targetId"),
+                            j_dec.get("artifact_id"),
+                            j_dec.get("artifactId"),
+                            _incident_ref(j_dec),
+                        )
+                        exp_sub_str = str(exp_sub_tid).strip() if exp_sub_tid is not None else ""
+                        if outer_tid != exp_sub_str:
+                            failures.append(
+                                f"journal_decision_mismatch:item:{sub_key}:{s_ref}:outer_target_id_differ"
+                            )
+                            has_journal_decision_contradiction = True
+                    for did in ref_dec_ids:
+                        for raw_label, raw_map in raw_decision_maps:
+                            if did in raw_map:
+                                raw_dec = raw_map[did]
+                                exp_raw_tid = _first_non_empty(
+                                    raw_dec.get("target_id"),
+                                    raw_dec.get("targetId"),
+                                    raw_dec.get("artifact_id"),
+                                    raw_dec.get("artifactId"),
+                                    _incident_ref(raw_dec),
+                                )
+                                exp_raw_str = str(exp_raw_tid).strip() if exp_raw_tid is not None else ""
+                                if outer_tid != exp_raw_str:
+                                    failures.append(
+                                        f"journal_decision_mismatch:{raw_label}:item:{s_ref}:outer_target_id_differ"
+                                    )
+                                    has_journal_decision_contradiction = True
+
+        if "subject_class" in j_item or "subjectClass" in j_item:
+            sc_vals: List[str] = []
+            sc_err = False
+            for sck in ("subject_class", "subjectClass"):
+                if sck in j_item:
+                    raw_sc = j_item.get(sck)
+                    if not isinstance(raw_sc, str) or not raw_sc.strip():
+                        failures.append(f"malformed_journal_item:{s_ref}:invalid_{sck}")
+                        has_journal_decision_contradiction = True
+                        sc_err = True
+                    else:
+                        norm_sc = raw_sc.strip().lower()
+                        if norm_sc not in ALLOWED_SUBJECT_CLASSES:
+                            failures.append(f"malformed_journal_item:{s_ref}:invalid_{sck}")
+                            has_journal_decision_contradiction = True
+                            sc_err = True
+                        else:
+                            sc_vals.append(norm_sc)
+            if len(set(sc_vals)) > 1:
+                failures.append(f"malformed_journal_item:{s_ref}:conflicting_subject_class")
+                has_journal_decision_contradiction = True
+                sc_err = True
+            elif not sc_err and sc_vals:
+                outer_subj = sc_vals[0]
+                for did in ref_dec_ids:
+                    for raw_label, raw_map in raw_decision_maps:
+                        if did in raw_map:
+                            raw_dec = raw_map[did]
+                            exp_subj, unres_inc = _decision_subject_class(
+                                raw_dec,
+                                personas_by_id=personas_by_id,
+                                incidents_by_id=incidents_by_id,
+                            )
+                            p_id = _decision_persona_id(raw_dec)
+                            if unres_inc is None and (not p_id or p_id in personas_by_id):
+                                if outer_subj != exp_subj:
+                                    failures.append(
+                                        f"journal_decision_mismatch:{raw_label}:item:{s_ref}:outer_subject_class_differ"
+                                    )
+                                    has_journal_decision_contradiction = True
 
     def _record_forbidden_link(
         bucket: List[Dict[str, str]],
@@ -6041,6 +6491,11 @@ def verify_snapshot(
             else:
                 norm_origin = str(raw_origin or "").strip().lower()
             s_pid = _sanitize_identifier(pid)
+            if "revision" in prog and prog.get("revision") is not None:
+                raw_rev = prog.get("revision")
+                if not _is_int(raw_rev) or raw_rev < 0:
+                    failures.append(f"malformed_program:{src_label}:{s_pid}:invalid_revision")
+                    has_malformed_program_link = True
             source_dec_ids: Set[str] = set()
             qual_dec_ids: Set[str] = set()
             top_dec_ids: Set[str] = set()
@@ -6118,6 +6573,59 @@ def verify_snapshot(
                             f"program_link_mismatch:{src_label}:{pid}:qualification_decision_not_in_source_decision_ids"
                         )
                         has_program_link_contradiction = True
+
+                    for pk in ("policy_version", "policyVersion"):
+                        if pk in qual_block and qual_block.get(pk) is None:
+                            failures.append(
+                                f"malformed_program_link:{src_label}:{s_pid}:qualification_{pk}_null"
+                            )
+                            has_malformed_program_link = True
+                    _, qp_errs, _ = _extract_string_alias_field(
+                        qual_block,
+                        ("policy_version", "policyVersion"),
+                        prefix=f"{src_label}:{s_pid}:qualification",
+                    )
+                    if qp_errs:
+                        failures.extend(qp_errs)
+                        has_malformed_program_link = True
+
+                    for tk in ("target_id", "targetId"):
+                        if tk in qual_block and qual_block.get(tk) is None:
+                            failures.append(
+                                f"malformed_program_link:{src_label}:{s_pid}:qualification_{tk}_null"
+                            )
+                            has_malformed_program_link = True
+                    qual_target_id, qt_errs, _ = _extract_string_alias_field(
+                        qual_block,
+                        ("target_id", "targetId"),
+                        prefix=f"{src_label}:{s_pid}:qualification",
+                    )
+                    if qt_errs:
+                        failures.extend(qt_errs)
+                        has_malformed_program_link = True
+                    if qual_target_id is not None:
+                        for q_did in sorted(qual_dec_ids or linked_ids):
+                            s_q_did = _sanitize_identifier(q_did)
+                            dec_obj = src_decisions_by_id.get(q_did) or decisions_by_id.get(q_did)
+                            if dec_obj is not None:
+                                dec_tid, dec_t_errs = _extract_decision_target_id(dec_obj)
+                                if dec_t_errs or not dec_tid or qual_target_id != dec_tid:
+                                    failures.append(
+                                        f"program_qualification_mismatch:{src_label}:{s_pid}:{s_q_did}:target_id_mismatch"
+                                    )
+                                    has_program_link_contradiction = True
+                            q_row = qual_rows_by_id.get(q_did)
+                            if q_row is not None:
+                                row_tids = [
+                                    str(q_row.get(tk)).strip()
+                                    for tk in ("target_id", "targetId")
+                                    if isinstance(q_row.get(tk), str) and str(q_row.get(tk)).strip()
+                                ]
+                                if len(set(row_tids)) == 1 and qual_target_id != row_tids[0]:
+                                    failures.append(
+                                        f"program_qualification_mismatch:{src_label}:{s_pid}:{s_q_did}:target_id_vs_report"
+                                    )
+                                    has_program_link_contradiction = True
 
                     qual_metrics: List[str] = []
                     for mk in ("metric_name", "metricName", "metric"):

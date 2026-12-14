@@ -127,6 +127,8 @@ def _make_decision(
 def _make_qual_row(
     decision_id: str,
     *,
+    target_id: str = "artifact-strat-01",
+    action_type: str = "retrain",
     metric_name: str = "rolling_drawdown_multiple",
     failing: Optional[str] = None,
     program_id: Optional[str] = None,
@@ -134,8 +136,8 @@ def _make_qual_row(
 ) -> Dict[str, Any]:
     return {
         "decision_id": decision_id,
-        "target_id": "artifact-strat-01",
-        "action_type": "retrain",
+        "target_id": target_id,
+        "action_type": action_type,
         "metric_name": metric_name,
         "qualified": failing is None,
         "first_failing_criterion": failing,
@@ -197,10 +199,30 @@ def _positive_snapshot() -> Dict[str, Any]:
     qual_rows = [
         _make_qual_row("dec-qual-1", failing=None, program_id="prog-auto-1", drafted=True),
         _make_qual_row("dec-thresh-fail-2", failing="persistent_breach"),
-        _make_qual_row("dec-followup-3", metric_name="incident_followup_required", failing="real_threshold_signal"),
-        _make_qual_row("dec-severity-4", metric_name="severity1_incident_count", failing="real_threshold_signal"),
-        _make_qual_row("dec-other-5", metric_name="custom_metric_x", failing="real_threshold_signal"),
-        _make_qual_row("dec-infra-inc-7", metric_name="incident_followup_required", failing="real_threshold_signal"),
+        _make_qual_row(
+            "dec-followup-3",
+            action_type="flag_for_review",
+            metric_name="incident_followup_required",
+            failing="real_threshold_signal",
+        ),
+        _make_qual_row(
+            "dec-severity-4",
+            action_type="freeze",
+            metric_name="severity1_incident_count",
+            failing="real_threshold_signal",
+        ),
+        _make_qual_row(
+            "dec-other-5",
+            action_type="flag_for_review",
+            metric_name="custom_metric_x",
+            failing="real_threshold_signal",
+        ),
+        _make_qual_row(
+            "dec-infra-inc-7",
+            action_type="flag_for_review",
+            metric_name="incident_followup_required",
+            failing="real_threshold_signal",
+        ),
     ]
     counts_fail = {"persistent_breach": 1, "real_threshold_signal": 4}
     qual_header = {
@@ -2299,6 +2321,8 @@ def test_round5_finding2_persona_classification_alignment_duplicates_and_http_fa
     snap_reg_wins["owner_decisions"][6]["target_id"] = "p"
     snap_reg_wins["bff_decisions_pages"][1]["items"][2]["target_type"] = "persona"
     snap_reg_wins["bff_decisions_pages"][1]["items"][2]["target_id"] = "p"
+    snap_reg_wins["owner_qualification_pages"][1]["items"][2]["target_id"] = "p"
+    snap_reg_wins["bff_qualification_pages"][1]["data"]["items"][2]["target_id"] = "p"
     snap_reg_wins["personas"] = {
         "data": [
             {
@@ -6787,3 +6811,389 @@ def test_round15_program_lifecycle_links_consistency_and_timestamps(tmp_path: Pa
             _set_prog2(_positive_snapshot(), mal_patch),
             "malformed_program_link:",
         )
+
+
+def test_round16_finding1_program_revision_and_qualification_provenance(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _formal_qual(
+        *,
+        evaluated_at: str = EVAL_AT_STR,
+        policy_version: str = "2026-11-05.1",
+        target_id: str = "artifact-strat-01",
+    ) -> Dict[str, Any]:
+        return {
+            "policy_version": policy_version,
+            "evaluated_at": evaluated_at,
+            "decision_id": "dec-qual-1",
+            "target_id": target_id,
+            "metric_name": "rolling_drawdown_multiple",
+            "criteria": _criteria(failing=None),
+        }
+
+    def _with_prog1(
+        owner_rev: Any = 2,
+        owner_qual: Optional[Mapping[str, Any]] = None,
+        bff_rev: Any = 2,
+        bff_qual: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        o_q = dict(owner_qual) if owner_qual is not None else _formal_qual()
+        b_q = dict(bff_qual) if bff_qual is not None else _formal_qual()
+        snap["owner_programs"][0]["revision"] = owner_rev
+        snap["owner_programs"][0]["qualification"] = o_q
+        snap["bff_programs_pages"][0]["items"][0]["revision"] = bff_rev
+        snap["bff_programs_pages"][0]["items"][0]["qualification"] = b_q
+        return snap
+
+    def _assert_pass(label: str, snap: Dict[str, Any]) -> None:
+        rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+        assert rc == 0, (label, out_cli["failures"])
+        assert out_cli["passed"] is True
+        assert out_cli["failures"] == []
+        assert out_cli["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+        assert out_cli["forbidden_program_links"]["unqualified_linked_count"] == 0
+        assert out_cli["forbidden_program_links"]["incident_followup_linked_count"] == 0
+        assert out_cli["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+        http_both = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap),
+            clock=fixed_clock,
+        )
+        assert http_both["passed"] is True, (label, http_both["failures"])
+        assert http_both["failures"] == []
+        assert http_both["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    def _assert_fail(
+        label: str,
+        snap: Dict[str, Any],
+        expected_substr: str,
+        *,
+        check_bff_only: bool = False,
+    ) -> None:
+        rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+        assert rc == 1, label
+        assert out_cli["passed"] is False, label
+        assert any(expected_substr in f for f in out_cli["failures"]), (label, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        http_both = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap),
+            clock=fixed_clock,
+        )
+        assert http_both["passed"] is False, label
+        assert any(expected_substr in f for f in http_both["failures"]), (label, http_both["failures"])
+        _assert_links_unverifiable(http_both)
+
+        if check_bff_only:
+            http_bff = verifier.verify_http(
+                bff_url="http://bff.local",
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap),
+                clock=fixed_clock,
+            )
+            assert http_bff["passed"] is False, label
+            assert any(expected_substr in f for f in http_bff["failures"]), (label, http_bff["failures"])
+            _assert_links_unverifiable(http_bff)
+
+    # 1a: Positive aligned formal qualification + revision=2
+    _assert_pass("r16_f1_pos_aligned", _with_prog1())
+
+    # 1b: Positive historical replay: older sweep evaluated_at + policy_version on BOTH owner & BFF
+    # must pass (not forced equal to latest sweep report).
+    replay_qual = _formal_qual(
+        evaluated_at="2025-12-14T01:59:00Z",
+        policy_version="2025-11-01.0",
+    )
+    _assert_pass(
+        "r16_f1_pos_historical_replay",
+        _with_prog1(owner_rev=2, owner_qual=replay_qual, bff_rev=2, bff_qual=replay_qual),
+    )
+
+    # 1c: Exact Codex repros: single-side BFF tampering on evaluated_at, revision, policy_version, target_id
+    _assert_fail(
+        "r16_f1_bff_stale_evaluated_at",
+        _with_prog1(bff_qual=_formal_qual(evaluated_at="2025-12-14T01:59:00Z")),
+        "owner_bff_mismatch:programs:field_differs:prog-auto-1",
+    )
+    _assert_fail(
+        "r16_f1_bff_stale_revision",
+        _with_prog1(bff_rev=1),
+        "owner_bff_mismatch:programs:field_differs:prog-auto-1",
+    )
+    _assert_fail(
+        "r16_f1_bff_diff_policy_version",
+        _with_prog1(bff_qual=_formal_qual(policy_version="2025-11-01.0")),
+        "owner_bff_mismatch:programs:field_differs:prog-auto-1",
+    )
+    _assert_fail(
+        "r16_f1_bff_diff_target_id",
+        _with_prog1(bff_qual=_formal_qual(target_id="artifact-other-99")),
+        "owner_bff_mismatch:programs:field_differs:prog-auto-1",
+    )
+
+    # 1d: Symmetric target_id contradiction against dec-qual-1 & qualification report
+    bad_target_qual = _formal_qual(target_id="artifact-other-99")
+    _assert_fail(
+        "r16_f1_both_wrong_target_id",
+        _with_prog1(owner_qual=bad_target_qual, bff_qual=bad_target_qual),
+        "program_qualification_mismatch:",
+        check_bff_only=True,
+    )
+
+    # 1e: Invalid revision type / negative revision / future evaluated_at
+    _assert_fail(
+        "r16_f1_invalid_revision_bool",
+        _with_prog1(owner_rev=True, bff_rev=True),
+        ":prog-auto-1:invalid_revision",
+        check_bff_only=True,
+    )
+    _assert_fail(
+        "r16_f1_future_evaluated_at",
+        _with_prog1(
+            owner_qual=_formal_qual(evaluated_at="2026-12-14T02:05:00Z"),
+            bff_qual=_formal_qual(evaluated_at="2026-12-14T02:05:00Z"),
+        ),
+        "program_qualification_evaluated_at_after_observation_window",
+        check_bff_only=True,
+    )
+
+
+def test_round16_finding2_qualification_row_target_and_action_crosscheck(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _mutate_dec1_qual_row(field: str, value: Any) -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        snap["owner_qualification_pages"][0]["items"][0][field] = value
+        snap["bff_qualification_pages"][0]["data"]["items"][0][field] = value
+        return snap
+
+    for case_name, field, bad_val, expected_err in (
+        (
+            "r16_f2_target_id_mismatch",
+            "target_id",
+            "artifact-other-99",
+            "qualification_row_mismatch:owner_qualification:dec-qual-1:target_id_mismatch",
+        ),
+        (
+            "r16_f2_action_type_freeze",
+            "action_type",
+            "freeze",
+            "qualification_row_mismatch:owner_qualification:dec-qual-1:action_type_mismatch",
+        ),
+        (
+            "r16_f2_blank_target_id",
+            "target_id",
+            "",
+            "malformed_qualification_row:owner_qualification:dec-qual-1:invalid_target_id",
+        ),
+        (
+            "r16_f2_null_action_type",
+            "action_type",
+            None,
+            "malformed_qualification_row:owner_qualification:dec-qual-1:invalid_action_type",
+        ),
+    ):
+        snap_bad = _mutate_dec1_qual_row(field, bad_val)
+        rc, out_cli = _run_cli_snapshot(tmp_path, case_name, snap_bad)
+        assert rc == 1, case_name
+        assert out_cli["passed"] is False, case_name
+        assert expected_err in out_cli["failures"], (case_name, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        http_both = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap_bad),
+            clock=fixed_clock,
+        )
+        assert http_both["passed"] is False, case_name
+        assert expected_err in http_both["failures"], (case_name, http_both["failures"])
+        _assert_links_unverifiable(http_both)
+
+        http_bff = verifier.verify_http(
+            bff_url="http://bff.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap_bad),
+            clock=fixed_clock,
+        )
+        assert http_bff["passed"] is False, case_name
+        bff_expected = expected_err.replace("owner_qualification", "bff_qualification")
+        assert bff_expected in http_bff["failures"], (case_name, http_bff["failures"])
+        _assert_links_unverifiable(http_bff)
+
+    # Synthetic secret inside tampered target_id must never be echoed
+    snap_sec = _mutate_dec1_qual_row("target_id", "Bearer secret-r16-qual-token")
+    rc_s, out_s_cli = _run_cli_snapshot(tmp_path, "r16_f2_secret_target", snap_sec)
+    assert rc_s == 1
+    assert "secret-r16-qual-token" not in json.dumps(out_s_cli)
+    http_s = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_fixed_clock_snapshot_requester(snap_sec),
+        clock=fixed_clock,
+    )
+    assert http_s["passed"] is False
+    assert "secret-r16-qual-token" not in json.dumps(http_s)
+
+
+def test_round16_finding3_journal_display_fields_and_counts_tenant(tmp_path: Path) -> None:
+    from services.control_plane.bff.evolution.service import evolution_journal_decision_item
+
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _with_history_item(
+        item_patch: Optional[Mapping[str, Any]] = None,
+        counts_patch: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        dec_copy = copy.deepcopy(snap["owner_decisions"][-1])
+        j_item = evolution_journal_decision_item(dec_copy)
+        assert j_item is not None
+        j_item["subject_class"] = "strategy"
+        if item_patch:
+            j_item.update(copy.deepcopy(dict(item_patch)))
+        snap["bff_journal"]["data"]["items"] = [j_item]
+        snap["bff_journal"]["data"]["summary"] = {
+            "total_items": 1,
+            "returned_items": 1,
+            "decision_count": 8,
+        }
+        snap["bff_journal"]["page_info"] = {
+            "total": 1,
+            "page_size": 4,
+            "next_page_token": None,
+        }
+        if counts_patch:
+            snap["bff_journal"]["data"]["auto_proposal_counts"].update(
+                copy.deepcopy(dict(counts_patch))
+            )
+        return snap
+
+    # 3a: Positive aligned history item + matching auto_proposal_counts.tenant_id
+    snap_pos = _with_history_item(counts_patch={"tenant_id": TENANT})
+    rc_pos, out_pos = _run_cli_snapshot(tmp_path, "r16_f3_pos_history", snap_pos)
+    assert rc_pos == 0, out_pos["failures"]
+    assert out_pos["passed"] is True
+    assert out_pos["failures"] == []
+    assert out_pos["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    http_pos = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_fixed_clock_snapshot_requester(snap_pos),
+        clock=fixed_clock,
+    )
+    assert http_pos["passed"] is True, http_pos["failures"]
+    assert http_pos["failures"] == []
+    assert http_pos["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    # 3b: Exact Codex repros + outer display field contradictions + auto_proposal_counts foreign tenant
+    for case_name, item_patch, counts_patch, expected_substr in (
+        (
+            "r16_f3_outer_status_rejected",
+            {"status": "rejected"},
+            None,
+            "outer_status_differ",
+        ),
+        (
+            "r16_f3_outer_evidence_class_followup",
+            {"evidence_class": "incident_followup"},
+            None,
+            "outer_evidence_class_differ",
+        ),
+        (
+            "r16_f3_outer_action_type_freeze",
+            {"action_type": "freeze"},
+            None,
+            "outer_action_type_differ",
+        ),
+        (
+            "r16_f3_outer_target_id_mismatch",
+            {"target": {"type": "candidate_artifact", "id": "artifact-other-99", "version": "1.0.0"}},
+            None,
+            "outer_target_id_differ",
+        ),
+        (
+            "r16_f3_outer_subject_class_infra",
+            {"subject_class": "infrastructure"},
+            None,
+            "outer_subject_class_differ",
+        ),
+        (
+            "r16_f3_counts_foreign_tenant",
+            None,
+            {"tenant_id": "other-tenant-z"},
+            "tenant_mismatch:bff_journal.data.auto_proposal_counts.tenant_id:other-tenant-z!=",
+        ),
+        (
+            "r16_f3_counts_stale_snapshot_at",
+            None,
+            {"snapshot_at": "2026-12-10T01:00:00Z"},
+            "window_drift:snapshot_skew_exceeded:",
+        ),
+    ):
+        snap_neg = _with_history_item(item_patch=item_patch, counts_patch=counts_patch)
+        rc_n, out_n_cli = _run_cli_snapshot(tmp_path, case_name, snap_neg)
+        assert rc_n == 1, case_name
+        assert out_n_cli["passed"] is False, case_name
+        assert any(expected_substr in f for f in out_n_cli["failures"]), (case_name, out_n_cli["failures"])
+        _assert_links_unverifiable(out_n_cli)
+
+        for evo_url, pm_url in (
+            ("http://evolution.local", "http://postmortems.local"),
+            (None, None),
+        ):
+            http_n = verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url=evo_url,
+                postmortems_url=pm_url,
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap_neg),
+                clock=fixed_clock,
+            )
+            assert http_n["passed"] is False, (case_name, evo_url)
+            assert any(expected_substr in f for f in http_n["failures"]), (case_name, http_n["failures"])
+            _assert_links_unverifiable(http_n)
+
+    # 3c: Synthetic Bearer marker inside auto_proposal_counts.tenant_id is redacted
+    snap_sec = _with_history_item(counts_patch={"tenant_id": "Bearer secret-r16-journal"})
+    rc_sec, out_sec_cli = _run_cli_snapshot(tmp_path, "r16_f3_counts_secret", snap_sec)
+    assert rc_sec == 1
+    assert "secret-r16-journal" not in json.dumps(out_sec_cli)
+    http_sec = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_fixed_clock_snapshot_requester(snap_sec),
+        clock=fixed_clock,
+    )
+    assert http_sec["passed"] is False
+    assert "secret-r16-journal" not in json.dumps(http_sec)
