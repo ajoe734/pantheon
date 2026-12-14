@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "530b5159004eeb1ea9192e04b77ab753138440a8",
-  "validated_source": "f11e51c55c283594f30a0b4e79b2c8d8514bd182",
+  "validated_source": "218e7cf2522d65c7b3deef73e2aa3f402e424587",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -44,7 +44,8 @@
       "83d422b6564817e7829a4d533294740b34d29157",
       "5653ac3c9bfcfcc94f2441edba4598f72790e242",
       "ec47d8fa5e43a2769c03009eb9232c5083e87a0a",
-      "0f9d5e25461b41b266c76686bbad321d1e6477ca"
+      "0f9d5e25461b41b266c76686bbad321d1e6477ca",
+      "8061ba76b3d7d04d065be2294590a95a6dc58df6"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -106,7 +107,8 @@
       "54_r16_committed_fill_lower_bound: _fills_required_by_valuation requires every fill created before a pnl_snapshot checkpoint or staged pending_performance_pair and timestamped at or before its valuation time; only a same-second fill that may postdate the record remains ambiguous.",
       "55_r16_owner_tenant_stamped_redelivery: _tenant_bound_fingerprint compares outbox payloads and admitted snapshots on the verified account tenant (telemetry bind_event_tenant semantics) in the pair check, single-point audit() and cross-account uniqueness; foreign tenants and changed facts still conflict.",
       "56_r16_formal_source_contradictions: _verify_formal_source_claims rejects conflicting correlation_envelope tenant/environment, non-paper environment, contradicting authority_refs and top-level vs metadata symbol on fills, checkpoints and pending pair legs.",
-      "57_r16_trading_pulse_governance_refs: _verify_bff_governance_refs compares row plan_ref and artifact_ref with the binding's declared plan_id, artifact_id and artifact_version."
+      "57_r16_trading_pulse_governance_refs: _verify_bff_governance_refs compares row plan_ref and artifact_ref with the binding's declared plan_id, artifact_id and artifact_version.",
+      "58_r17_redelivery_owner_own_envelope_and_missing_attribution: pending fill redeliveries are checked with _verify_formal_source_claims; a top-level correlation_envelope must match its own event_id and UTC created_at (the upstream envelope in metadata is not compared); a fill missing tenant_id/runtime_id/capital_pool_id/deployment_stage/binding id is attribution_missing (exit 77) while a contradicting value stays exit 1."
     ]
   },
   "counterexample_reproduction": {
@@ -122,9 +124,9 @@
   },
   "validation": [
     {
-      "command": "timeout 590 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "command": "timeout 580 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "199 passed, 1 warning in 334.42s; the four round-16 tests all fail against the previous head's probe."
+      "result": "200 passed, 1 warning in 367.76s; the new round-17 test fails against the previous head's probe."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
@@ -159,7 +161,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head round-17 remediation of the round-16 findings 1-4, exit 77 vs 1 boundaries, preserved single-point behaviour, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head remediation of the round-17 findings (redelivery ownership, own-envelope ID/time, exit 77 vs 1), preserved single-point behaviour, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
