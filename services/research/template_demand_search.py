@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import copy
 from collections import Counter
-from datetime import timezone
+from datetime import date, datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -60,6 +61,7 @@ CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
 MAX_EVALUATION_SYMBOL_DAYS = 31200
 _UNSET = object()
+_LOGGER = logging.getLogger(__name__)
 # Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
 # hosted combined cold read took 64.399 s; allow 25.601 s margin (39.8%). No
 # deployed p95 is available. Timeouts fail closed; never extend per template.
@@ -314,9 +316,15 @@ def _corporate_action_halts(root: Path, symbols: list[str], sessions: list[str],
 
 
 # Single definition of the datasets carried by ``market_from_dataset`` (the gate market).
-# Reuses candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS);
-# no second hand-written dataset list. Add a dataset here only when ``market_from_dataset`` attaches it.
-GATE_MARKET_SERVED_DATASETS: frozenset[str] = _DAILY_PRICE_LIKE_DATASETS
+# Reuses candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS)
+# plus the fundamental datasets attached below; no second hand-written dataset list. Add a dataset here
+# only together with the code in ``market_from_dataset`` that attaches it.
+GATE_MARKET_FUNDAMENTAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "tw_monthly_revenue": ("revenue", "mom", "yoy"),
+    "tw_quarterly_statements": ("eps", "gross_margin", "operating_margin", "roe"),
+}
+GATE_MARKET_FUNDAMENTAL_DATASETS: frozenset[str] = frozenset(GATE_MARKET_FUNDAMENTAL_FIELDS)
+GATE_MARKET_SERVED_DATASETS: frozenset[str] = _DAILY_PRICE_LIKE_DATASETS | GATE_MARKET_FUNDAMENTAL_DATASETS
 
 
 def unserved_gate_market_datasets(
@@ -333,6 +341,415 @@ def unserved_gate_market_datasets(
     }
     missing.discard("")
     return tuple(sorted(ds for ds in missing if ds not in available))
+
+
+def _attach_market_fundamentals(
+    symbols: dict[str, dict],
+    ordered_sessions: list[str],
+    store_path: Path,
+) -> tuple[dict[str, Any], list[str]]:
+    """Attach stored point-in-time monthly revenue & quarterly statements via the shared feed reader."""
+    from services.registry.candidate_pool import _cutoff
+    from services.registry.factor_rule import (
+        FactorRuleValidationError,
+        _parse_timestamp_utc,
+        get_feature_definition,
+    )
+    from services.source_ingestion.candidate_pool_market_feed import (
+        _canonical,
+        _parse_stored_available_time,
+        _partitions,
+        _read_observations,
+        _storage_dataset,
+    )
+
+    first_session = date.fromisoformat(ordered_sessions[0])
+    in_sample_cutoff = _cutoff(first_session)
+    boundary_symbols = sorted(symbols)
+    boundary_count = len(boundary_symbols)
+    fundamentals_meta: dict[str, Any] = {}
+    extra_source_refs: list[str] = []
+
+    for dataset, allowed_fields in GATE_MARKET_FUNDAMENTAL_FIELDS.items():
+        storage_dataset = _storage_dataset(dataset)
+        read_error: str | None = None
+        paths: list[Path] = []
+        observed: dict[str, list[dict[str, Any]]] = {}
+        try:
+            paths = _partitions(store_path, dataset)
+            if paths:
+                observed = _read_observations(paths, dataset)
+        except Exception as exc:  # noqa: BLE001 - isolate corrupt/unreadable fundamental dataset
+            read_error = f"fundamentals_read_error:{type(exc).__name__}:{exc}"[:512]
+            _LOGGER.warning(
+                "Withholding fundamental dataset %s (%s) after read error: %s",
+                dataset,
+                storage_dataset,
+                read_error,
+            )
+            paths = []
+            observed = {}
+        ds_source_refs = [f"normalized/{storage_dataset}"] if paths and read_error is None else []
+        for ref in ds_source_refs:
+            if ref not in extra_source_refs:
+                extra_source_refs.append(ref)
+
+        by_field_symbol: dict[str, dict[str, list[tuple[datetime, datetime, dict[str, Any]]]]] = {
+            f: {} for f in allowed_fields
+        }
+        revisions: set[str] = set()
+        fallback_revisions: set[str] = set()
+        ds_stored_covered: set[str] = set()
+        ds_in_sample_covered: set[str] = set()
+        ds_first_avail: tuple[datetime, str] | None = None
+
+        for key, series in observed.items():
+            field, _, entity = key.partition("\x00")
+            if field not in by_field_symbol:
+                continue
+            symbol = _canonical(entity)
+            for obs in series:
+                rev = obs.get("value_revision")
+                if isinstance(rev, str) and rev.strip():
+                    fallback_revisions.add(rev.strip())
+                if symbol not in symbols:
+                    continue
+                val = obs.get("value")
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                    continue
+                avail_raw = obs.get("available_time")
+                event_raw = obs.get("event_time")
+                if not isinstance(avail_raw, str) or not isinstance(event_raw, str):
+                    continue
+                avail_dt = _parse_stored_available_time(avail_raw)
+                if avail_dt is None:
+                    continue
+                try:
+                    event_dt = _parse_timestamp_utc(event_raw, is_decision_time=False)
+                except FactorRuleValidationError:
+                    continue
+                if isinstance(rev, str) and rev.strip():
+                    revisions.add(rev.strip())
+                by_field_symbol[field].setdefault(symbol, []).append(
+                    (avail_dt, event_dt, {"event_time": event_raw, "available_time": avail_raw, "value": float(val)})
+                )
+
+        fields_meta: dict[str, Any] = {}
+        for field in allowed_fields:
+            cat_def = get_feature_definition(dataset, field)
+            cat_lag = cat_def.min_availability_lag_days if cat_def is not None else 0
+            cat_lag_delta = timedelta(days=cat_lag)
+            sym_entries = by_field_symbol[field]
+            stored_covered: list[str] = []
+            in_sample_covered: set[str] = set()
+            field_first_avail: tuple[datetime, str] | None = None
+            for symbol in sorted(sym_entries):
+                items = sym_entries[symbol]
+                # Deduplicate if multiple raw entity aliases collapsed onto the same canonical symbol.
+                dedup: dict[str, tuple[datetime, datetime, dict[str, Any]]] = {}
+                for avail_dt, event_dt, item in items:
+                    dedup[item["event_time"]] = (avail_dt, event_dt, item)
+                ordered_items = sorted(dedup.values(), key=lambda triple: (triple[2]["event_time"], triple[0]))
+                if not ordered_items:
+                    continue
+                stored_covered.append(symbol)
+                ds_stored_covered.add(symbol)
+                series_out = [triple[2] for triple in ordered_items]
+                symbols[symbol].setdefault("features", {})[f"{dataset}.{field}"] = series_out
+                for avail_dt, event_dt, item in ordered_items:
+                    if field_first_avail is None or avail_dt < field_first_avail[0]:
+                        field_first_avail = (avail_dt, item["available_time"])
+                    if ds_first_avail is None or avail_dt < ds_first_avail[0]:
+                        ds_first_avail = (avail_dt, item["available_time"])
+                    if avail_dt <= in_sample_cutoff and event_dt + cat_lag_delta <= in_sample_cutoff:
+                        in_sample_covered.add(symbol)
+                        ds_in_sample_covered.add(symbol)
+            uncovered = [s for s in boundary_symbols if s not in in_sample_covered]
+            fields_meta[field] = {
+                "stored_covered_symbols": len(stored_covered),
+                "covered_symbols": len(in_sample_covered),
+                "boundary_symbols": boundary_count,
+                "coverage": f"{len(in_sample_covered)}/{boundary_count}",
+                "uncovered_symbols": uncovered,
+                "first_available_time": field_first_avail[1] if field_first_avail else None,
+            }
+
+        rev_set = revisions or fallback_revisions
+        if len(rev_set) == 1:
+            value_revision: Any = next(iter(rev_set))
+        elif len(rev_set) > 1:
+            value_revision = sorted(rev_set)
+        else:
+            value_revision = None
+
+        fundamentals_meta[dataset] = {
+            "dataset": dataset,
+            "storage_dataset": storage_dataset,
+            "status": "read_error" if read_error else "ok",
+            "read_error": read_error,
+            "covered_symbols": len(ds_stored_covered),
+            "in_sample_covered_symbols": len(ds_in_sample_covered),
+            "boundary_symbols": boundary_count,
+            "coverage": f"{len(ds_stored_covered)}/{boundary_count}",
+            "in_sample_coverage": f"{len(ds_in_sample_covered)}/{boundary_count}",
+            "in_sample_start": ordered_sessions[0],
+            "first_available_time": ds_first_avail[1] if ds_first_avail else None,
+            "source_refs": ds_source_refs,
+            "value_revision": value_revision,
+            "fields": fields_meta,
+        }
+
+    return fundamentals_meta, extra_source_refs
+
+
+def _parse_iso_day(raw: Any) -> date | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _canonical_boundary_symbol(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return _symbols([text])[0]
+    except (ValueError, TypeError):
+        return text
+
+
+def _governed_records_boundary(dataset: Mapping[str, Any] | None) -> tuple[bool, set[str], date | None]:
+    if not isinstance(dataset, Mapping):
+        return False, set(), None
+    records = dataset.get("records")
+    if not isinstance(records, Sequence) or isinstance(records, (str, bytes)) or not records:
+        return False, set(), None
+    record_symbols: set[str] = set()
+    first_day: date | None = None
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        sym = _canonical_boundary_symbol(rec.get("instrument"))
+        if sym:
+            record_symbols.add(sym)
+        day = _parse_iso_day(rec.get("date"))
+        if day is not None and (first_day is None or day < first_day):
+            first_day = day
+    return True, record_symbols, first_day
+
+
+def _effective_fundamental_input_lag(item: Mapping[str, Any], ds: str, fld: str) -> tuple[str, int | None]:
+    """Return ``(lag_unit, effective_lag)`` matching ``factor_rule.resolve_point_in_time_inputs``."""
+    from services.registry.factor_rule import get_feature_definition
+
+    cat_def = get_feature_definition(ds, fld)
+    if cat_def is not None and cat_def.availability_lag_unit == "minutes":
+        raw_lag = item.get("availability_lag_minutes")
+        if raw_lag is None:
+            item_lag = 0
+        elif isinstance(raw_lag, bool) or not isinstance(raw_lag, int) or raw_lag < 0:
+            return ("minutes", None)
+        else:
+            item_lag = raw_lag
+        return ("minutes", max(item_lag, int(cat_def.min_availability_lag or 0)))
+
+    raw_lag = item.get("availability_lag_days")
+    if raw_lag is None:
+        item_lag = 0
+    elif isinstance(raw_lag, bool) or not isinstance(raw_lag, int) or raw_lag < 0:
+        return ("days", None)
+    else:
+        item_lag = raw_lag
+    min_lag = cat_def.min_availability_lag_days if cat_def is not None else 0
+    return ("days", max(item_lag, min_lag))
+
+
+def _series_has_visible_pre_is_observation(
+    series: Any,
+    *,
+    in_sample_cutoff: datetime,
+    lag_unit: str,
+    effective_lag: int | None,
+) -> bool:
+    """True when ``series`` is a valid dated list with >=1 visible numeric observation at ``in_sample_cutoff``."""
+    from services.registry.factor_rule import (
+        FactorRuleValidationError,
+        _filter_point_in_time_series,
+        _latest_visible_versions,
+        _parse_timestamp_utc,
+    )
+    from services.source_ingestion.candidate_pool_market_feed import _parse_stored_available_time
+
+    if effective_lag is None or not isinstance(series, list) or not series:
+        return False
+
+    for obs in series:
+        if not isinstance(obs, Mapping):
+            return False
+        event_raw = obs.get("event_time")
+        avail_raw = obs.get("available_time")
+        if not event_raw or not avail_raw or _parse_stored_available_time(avail_raw) is None:
+            return False
+        try:
+            _parse_timestamp_utc(event_raw, is_decision_time=False)
+        except FactorRuleValidationError:
+            return False
+
+    visible = _latest_visible_versions(
+        series,
+        availability_lag_days=effective_lag,
+        decision_time=in_sample_cutoff,
+        lag_unit=lag_unit,
+    )
+    if not visible:
+        return False
+    try:
+        values = _filter_point_in_time_series(
+            visible,
+            input_name="coverage_probe",
+            availability_lag_days=effective_lag,
+            decision_time=in_sample_cutoff,
+            lag_unit=lag_unit,
+        )
+    except FactorRuleValidationError:
+        return False
+    return bool(values) and all(math.isfinite(val) for val in values)
+
+
+def gate_market_fundamental_coverage_gaps(
+    inputs: Sequence[Mapping[str, Any]] | None,
+    market: Mapping[str, Any] | None,
+    *,
+    dataset: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return coverage gaps for fundamental inputs where any boundary symbol lacks a pre-IS observation."""
+    from services.registry.candidate_pool import _cutoff
+
+    requested_lags: dict[tuple[str, str], tuple[str, int | None]] = {}
+    for item in (inputs or ()):
+        if not isinstance(item, Mapping):
+            continue
+        ds = str(item.get("dataset") or "").strip()
+        fld = str(item.get("field") or "").strip()
+        if ds not in GATE_MARKET_FUNDAMENTAL_DATASETS or not fld:
+            continue
+        lag_unit, lag_val = _effective_fundamental_input_lag(item, ds, fld)
+        key = (ds, fld)
+        if key not in requested_lags:
+            requested_lags[key] = (lag_unit, lag_val)
+        else:
+            prev_unit, prev_val = requested_lags[key]
+            if prev_val is None or lag_val is None:
+                requested_lags[key] = (prev_unit, None)
+            else:
+                requested_lags[key] = (prev_unit, max(prev_val, lag_val))
+
+    requested = sorted(requested_lags.items())
+    if not requested:
+        return []
+    if market is None and isinstance(dataset, Mapping) and isinstance(dataset.get("candidate_pool_market"), Mapping):
+        market = dataset["candidate_pool_market"]
+
+    has_records, record_symbols, record_first_day = _governed_records_boundary(dataset)
+
+    market_by_sym: dict[str, Mapping[str, Any]] = {}
+    raw_symbols = market.get("symbols") if isinstance(market, Mapping) else None
+    if isinstance(raw_symbols, Mapping):
+        for raw_sym, payload in raw_symbols.items():
+            if not isinstance(payload, Mapping):
+                continue
+            canon = _canonical_boundary_symbol(raw_sym) or str(raw_sym).strip()
+            if canon:
+                market_by_sym[canon] = payload
+
+    market_first_day: date | None = None
+    sessions = market.get("trading_sessions") if isinstance(market, Mapping) else None
+    if isinstance(sessions, Sequence) and not isinstance(sessions, (str, bytes)) and sessions:
+        parsed_sessions = [_parse_iso_day(s) for s in sessions]
+        if all(d is not None for d in parsed_sessions):
+            market_first_day = min(d for d in parsed_sessions if d is not None)
+
+    boundary = sorted(record_symbols | set(market_by_sym))
+    boundary_count = len(boundary)
+    records_ok = (not has_records) or (bool(record_symbols) and record_first_day is not None)
+    market_ok = bool(market_by_sym) and (market_first_day is not None)
+    fund_meta = market.get("fundamentals") if isinstance(market, Mapping) else None
+
+    if not boundary or not records_ok or not market_ok:
+        fail_gaps: list[dict[str, Any]] = []
+        for (ds, fld), _ in requested:
+            gap_entry: dict[str, Any] = {
+                "dataset": ds,
+                "field": fld,
+                "covered": 0,
+                "boundary": boundary_count,
+                "uncovered_symbols": list(boundary),
+                "reason": f"needs_data:{ds}.{fld}:coverage=0/{boundary_count}",
+            }
+            ds_meta = fund_meta.get(ds) if isinstance(fund_meta, Mapping) else None
+            if isinstance(ds_meta, Mapping) and ds_meta.get("read_error"):
+                gap_entry["read_error"] = ds_meta["read_error"]
+            fail_gaps.append(gap_entry)
+        return fail_gaps
+
+    first_session = min(d for d in (record_first_day, market_first_day) if d is not None)
+    in_sample_cutoff = _cutoff(first_session)
+    gaps: list[dict[str, Any]] = []
+    for (ds, fld), (lag_unit, effective_lag) in requested:
+        feature_key = f"{ds}.{fld}"
+        covered = 0
+        uncovered: list[str] = []
+        for sym in boundary:
+            payload = market_by_sym.get(sym)
+            feats = payload.get("features") if isinstance(payload, Mapping) else None
+            series = feats.get(feature_key) if isinstance(feats, Mapping) else None
+            ok = _series_has_visible_pre_is_observation(
+                series,
+                in_sample_cutoff=in_sample_cutoff,
+                lag_unit=lag_unit,
+                effective_lag=effective_lag,
+            )
+            if ok:
+                covered += 1
+            else:
+                uncovered.append(sym)
+        if covered < boundary_count:
+            gap_entry = {
+                "dataset": ds,
+                "field": fld,
+                "covered": covered,
+                "boundary": boundary_count,
+                "uncovered_symbols": uncovered,
+                "reason": f"needs_data:{ds}.{fld}:coverage={covered}/{boundary_count}",
+            }
+            ds_meta = fund_meta.get(ds) if isinstance(fund_meta, Mapping) else None
+            if isinstance(ds_meta, Mapping) and ds_meta.get("read_error"):
+                gap_entry["read_error"] = ds_meta["read_error"]
+            gaps.append(gap_entry)
+    return gaps
+
+
+def format_fundamental_coverage_reason(gaps: Sequence[Mapping[str, Any]]) -> str | None:
+    """Format fundamental coverage gaps into a deterministic ``needs_data:...`` reason."""
+    if not gaps:
+        return None
+    parts: list[str] = []
+    for gap in gaps:
+        base = str(gap["reason"])
+        uncovered = gap.get("uncovered_symbols") or ()
+        if uncovered:
+            parts.append(f"{base}:uncovered={','.join(str(s) for s in uncovered)}")
+        else:
+            parts.append(base)
+    return "; ".join(parts)
 
 
 def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
@@ -371,15 +788,22 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     ordered = sorted(sessions)
     from services.research.governed_market_dataset import store_root
 
+    store_path = Path(root) if root is not None else store_root()
     attestation, measurement = _read_survivorship(
-        Path(root) if root is not None else store_root(), ordered, timeout_seconds,
+        store_path, ordered, timeout_seconds,
         symbols=sorted(symbols) if project_non_traded else None)
+    fundamentals_meta, extra_source_refs = _attach_market_fundamentals(symbols, ordered, store_path)
+    source_refs = list(dataset["source_dataset_refs"])
+    for ref in extra_source_refs:
+        if ref not in source_refs:
+            source_refs.append(ref)
     return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
-            "source_refs": list(dataset["source_dataset_refs"]), "trading_sessions": ordered,
+            "source_refs": source_refs, "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,
+            "fundamentals": fundamentals_meta,
             "non_traded_sessions": _non_traded_sessions(attestation),
             "corporate_action_halts": _corporate_action_halts(
-                Path(root) if root is not None else store_root(), sorted(symbols), ordered),
+                store_path, sorted(symbols), ordered),
             "includes_delisted": attestation["includes_delisted"],
             "includes_suspended": attestation["includes_suspended"],
             "survivorship_attestation": attestation, "survivorship_read": measurement,

@@ -1,0 +1,52 @@
+{
+  "task": "RC1-CI-SOURCE-FRONTIER-RETRY-20261214",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "class": "RC1 WP1.4 / Required check that fails under CI load (market-data owner)",
+  "base": "79a427dad1173c6c066e3f94889df9c1f8825ae0",
+  "test_blob": "9e5f3014386f638a316378914be1272e5087aa95",
+  "node": "services/source_ingestion/tests/test_scheduled_connector.py::test_run_scheduled_frontier_retry_backoff_and_dlq_replay_are_durable",
+  "dev_smoke_failures": [
+    {
+      "commit": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/49158928346/job/151224671698",
+      "result": "assert 1 == 0, 1 failed, 704 passed, 2 skipped in 271.97s"
+    },
+    {
+      "commit": "4c35015f79d9811d308c6d6cb27f4aa0b69d7905",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/49191609770/job/151328754631",
+      "result": "assert 1 == 0, 1 failed, 704 passed, 2 skipped in 405.34s"
+    }
+  ],
+  "diagnosis": [
+    "Both job logs identify the same node and assertion. Neither measures the request gap. git diff <each failed SHA> 79a427dad -- services/source_ingestion is empty.",
+    "runtime.failure_policy supplies the one-second schedule and 300-second fixture backoff. scheduler.note_failure_repeat caps the first delay at min(1, 300) = 1 second. The repeat and frontier deadlines use whole UTC seconds. Pipeline cooling and claim_due_frontier both allow equality at expiry.",
+    "The first sweep exhausts two configured fetch failures and records a retry and DLQ entry. At expiry a third fetch legitimately succeeds. The original test assumed a second HTTP request would always precede expiry. Local reproduction identified line 885 on the base."
+  ],
+  "controlled_clock": {
+    "method": "Run the isolated node with a temporary autouse pytest fixture substituting a datetime subclass for pipeline.datetime and scheduler.datetime. Start at 2026-12-14T01:00:00.990Z. Wrap TestClient.post to advance the outer clock only before forwarding the second run-scheduled call. Read responses and connector fetch state without changing scheduling or persistence.",
+    "base": {
+      "next_retry_at_and_available_at": "2026-12-14T01:00:01Z",
+      "columns": ["delay_ms", "attempts", "claimed", "total_ran", "pytest_exit"],
+      "rows": [[9, 2, 0, 0, 0], [10, 3, 1, 1, 1], [5010, 3, 1, 1, 1]]
+    },
+    "fixed": "All three passed. The test owns the two module clocks, anchors once at a whole UTC second, checks both real deadlines at +1s and advances to +999ms. Each second sweep saw two attempts, zero claims, zero runs and zero failures. Original correlated replay, source read and reload assertions passed."
+  },
+  "isolated": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q --disable-warnings <node>",
+    "fresh_processes_passed": 7,
+    "real_delay_method": "For additional runs use a temporary pytest plugin wrapping TestClient.post. Before forwarding the second scheduled POST, repeat GET /api/source-ingest/frontier?status=retry for at least 1.1s by time.monotonic(), checking HTTP 200 and a single retry on every read. No sleeps. Use git show 79a427dad:<test path> for the original file.",
+    "columns": ["reads", "elapsed_seconds", "total_ran", "pytest_exit"],
+    "base": [[58, 1.1071, 1, 1]],
+    "fixed": [[49, 1.1221, 0, 0], [98, 1.1101, 0, 0], [63, 1.1119, 0, 0]]
+  },
+  "regression": {
+    "command": "PANTHEON_CLOSE_TEST_SEQUENTIAL=1 .venv-pantheon/bin/python3 -m pytest -q -rs --durations=6 services/source_ingestion/tests/test_scheduled_connector.py",
+    "result": "85 passed, 0 skipped, 1 Starlette TestClient deprecation warning in 443.40s, exit 0",
+    "guard": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+    "guard_result": "test wall-clock check passed, exit 0"
+  },
+  "product_source_changed": false,
+  "residual_findings": [],
+  "ci_follow_up": "Verify Branch CI Gate and Smoke acceptance for the handoff head and the subsequent dev push containing the merge. Local runs provide no hosted acceptance evidence."
+}
