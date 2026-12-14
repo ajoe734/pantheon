@@ -7,6 +7,9 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
 import sys
 import time
 import types
@@ -16,6 +19,7 @@ import uuid
 
 import pytest
 
+from scripts.disposable_container import label_args
 from services.trade_journey import hosted_lifecycle_probe as probe
 from services.trade_journey.lifecycle_projector import LifecycleProjector, _fingerprint
 from services.trade_journey.materializer import JourneyMaterializer
@@ -134,6 +138,209 @@ def test_asyncpg_telemetry_source_filters_watermark_and_snapshot(monkeypatch):
     assert fetch[2] == 100
     assert fetch[3] == probe.QUERY_TYPES
     assert fetch[4] == 17
+
+
+_SIGNAL_EVENT_TYPES = ("paper_order_simulated", "paper_fill_simulated", "order_rejection")
+
+
+@pytest.fixture(scope="module")
+def signal_pg_dsn():
+    """The file's opt-in owned loopback PostgreSQL, else a disposable container."""
+    explicit = os.getenv("PROBE_TEST_POSTGRES_DSN") or os.getenv("PANTHEON_TEST_POSTGRES_DSN")
+    if explicit:
+        yield _validate_owned_loopback_pg_dsn(explicit.strip())
+        return
+    asyncpg = pytest.importorskip("asyncpg")
+    if not shutil.which("docker") or subprocess.run(["docker", "info"], capture_output=True).returncode:
+        pytest.skip("PostgreSQL is unavailable")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    name = f"pantheon-signal-qa-{uuid.uuid4().hex[:10]}"
+    subprocess.run(
+        ["docker", "run", "--rm", "-d", *label_args("pantheon-signal-qa"), "--name", name,
+         "-e", "POSTGRES_PASSWORD=postgres", "-p", f"127.0.0.1:{port}:5432", "postgres:16-alpine"],
+        check=True, capture_output=True,
+    )
+    dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
+
+    async def ping():
+        await (await asyncpg.connect(dsn, timeout=1)).close()
+
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                asyncio.run(ping())
+                break
+            except Exception:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.3)
+        yield dsn
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
+
+
+def _signal_row(event_id, event_type="paper_order_simulated", signal_id=None, metadata=None, **extra):
+    payload = {"event_id": event_id, "event_type": event_type, **extra}
+    if signal_id is not None:
+        payload["signal_id"] = signal_id
+    if metadata is not None:
+        payload["metadata"] = metadata
+    return event_id, event_type, json.dumps(payload)
+
+
+async def _insert_signal_rows(conn, rows):
+    await conn.executemany(
+        "INSERT INTO telemetry_events (event_id, event_type, created_at, payload) "
+        "VALUES ($1, $2, now(), $3::jsonb)",
+        rows,
+    )
+
+
+@pytest.fixture
+def signal_db(signal_pg_dsn):
+    """An isolated schema holding 2100 unrelated outcomes around the targets."""
+    asyncpg = pytest.importorskip("asyncpg")
+    schema = f"signal_{uuid.uuid4().hex}"
+    dsn = f"{signal_pg_dsn}{'&' if '?' in signal_pg_dsn else '?'}search_path={schema}"
+
+    def run(*statements):
+        async def execute():
+            conn = await asyncpg.connect(dsn)
+            try:
+                for statement in statements:
+                    await statement(conn)
+            finally:
+                await conn.close()
+
+        asyncio.run(execute())
+
+    async def create(conn):
+        await conn.execute(f"CREATE SCHEMA {schema}")
+        await conn.execute(
+            "CREATE TABLE telemetry_events (event_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, "
+            "created_at TIMESTAMPTZ NOT NULL, payload JSONB NOT NULL, ingested_seq BIGSERIAL, "
+            "ingested_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp())"
+        )
+        unrelated = [_signal_row(f"noise-{n}", signal_id=f"other-{n}") for n in range(2100)]
+        await _insert_signal_rows(conn, [
+            _signal_row("early", "order_rejection", signal_id="sig-a"),
+            *unrelated[:2050],
+            _signal_row("boundary", metadata={"signal_id": "sig-b"}),
+            _signal_row("late-duplicate", metadata={"signal_id": "sig-a", "noop_reason": "duplicate_signal_id"}),
+            _signal_row("late-fill", "paper_fill_simulated", signal_id="sig-a", metadata={"signal_id": "sig-a"}),
+            _signal_row("other-type", "order_submitted", signal_id="sig-a"),
+            *unrelated[2050:],
+        ])
+
+    async def drop(conn):
+        await conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+    run(create)
+    try:
+        yield dsn, run
+    finally:
+        run(drop)
+
+
+def _signal_source(dsn, row_limit=2000):
+    return probe.AsyncpgTelemetrySource(dsn, row_limit=row_limit, query_types=_SIGNAL_EVENT_TYPES)
+
+
+def test_signal_snapshot_is_complete_past_the_first_batch(signal_db):
+    dsn, _ = signal_db
+    source = _signal_source(dsn)
+
+    # The original defect: reading from zero stops at the first batch.
+    high, first_batch = asyncio.run(source.snapshot())
+    assert len(first_batch) == 2000 and max(r["ingested_seq"] for r in first_batch) < high
+    assert {r["event_id"] for r in first_batch if not r["event_id"].startswith("noise")} == {"early"}
+
+    rows = asyncio.run(source.snapshot_signals(["sig-b", "sig-a", "sig-a", "sig-absent"]))
+    assert [r["event_id"] for r in rows] == ["late-fill", "late-duplicate", "boundary", "early"]
+    assert rows[-1]["event_type"] == "order_rejection"
+    assert asyncio.run(source.snapshot_signals(["sig-absent"])) == []
+
+
+def test_signal_snapshot_fails_closed_on_overflow(signal_db, monkeypatch):
+    dsn, _ = signal_db
+    with pytest.raises(probe.ProbeError) as error:
+        asyncio.run(_signal_source(dsn, row_limit=3).snapshot_signals(["sig-a", "sig-b"]))
+    assert error.value.code == "source_signal_result_overflow"
+    assert len(asyncio.run(_signal_source(dsn, row_limit=4).snapshot_signals(["sig-a", "sig-b"]))) == 4
+    monkeypatch.setattr(probe, "MAX_SIGNAL_PAYLOAD_BYTES", 10)
+    with pytest.raises(probe.ProbeError) as error:
+        asyncio.run(_signal_source(dsn).snapshot_signals(["sig-a"]))
+    assert error.value.code == "source_signal_result_overflow"
+
+
+@pytest.mark.parametrize("payload,code", [
+    ({"event_id": "bad", "signal_id": "sig-a", "metadata": {"signal_id": "sig-z"}}, "source_identity_conflict"),
+    ({"event_id": "not-bad", "signal_id": "sig-a"}, "source_identity_conflict"),
+    ({"event_id": "bad", "event_type": "order_rejection", "signal_id": "sig-a"}, "source_identity_conflict"),
+    ("not-an-object", "source_decode_error"),
+])
+def test_signal_snapshot_fails_closed_on_bad_rows(signal_db, payload, code):
+    dsn, run = signal_db
+    if isinstance(payload, dict):
+        payload = {"event_type": "paper_order_simulated", **payload}
+    run(lambda conn: _insert_signal_rows(conn, [("bad", "paper_order_simulated", json.dumps(payload))]))
+    with pytest.raises(probe.ProbeError) as error:
+        asyncio.run(_signal_source(dsn).snapshot_signals(["sig-a"]))
+    assert error.value.code == code
+
+
+def test_signal_snapshot_reads_one_readonly_snapshot(signal_db, monkeypatch):
+    """A commit between the count and the read is invisible to both."""
+    import asyncpg
+
+    dsn, _ = signal_db
+    fetchrow = asyncpg.Connection.fetchrow
+    seen: list[tuple[str, str]] = []
+
+    async def fetchrow_then_commit(self, query, *args, **kwargs):
+        result = await fetchrow(self, query, *args, **kwargs)
+        seen.append((
+            await self.fetchval("SHOW transaction_isolation"),
+            await self.fetchval("SHOW transaction_read_only"),
+        ))
+        writer = await asyncpg.connect(dsn)
+        try:
+            await _insert_signal_rows(writer, [_signal_row("concurrent", signal_id="sig-a")])
+        finally:
+            await writer.close()
+        return result
+
+    monkeypatch.setattr(asyncpg.Connection, "fetchrow", fetchrow_then_commit)
+    rows = asyncio.run(_signal_source(dsn).snapshot_signals(["sig-a"]))
+    assert seen == [("repeatable read", "on")]
+    assert [r["event_id"] for r in rows] == ["late-fill", "late-duplicate", "early"]
+    monkeypatch.undo()
+    assert len(asyncio.run(_signal_source(dsn).snapshot_signals(["sig-a"]))) == 4
+
+
+def test_signal_snapshot_scope_and_timeout_limits(monkeypatch):
+    async def connect(dsn):
+        await asyncio.sleep(5)
+
+    monkeypatch.setitem(sys.modules, "asyncpg", types.SimpleNamespace(connect=connect))
+    source = _signal_source("postgresql://unit")
+    assert asyncio.run(source.snapshot_signals([])) == []
+    for scope, code in (
+        ("sig-a", "source_signal_scope_invalid"),
+        ([""], "source_signal_scope_invalid"),
+        ([None], "source_signal_scope_invalid"),
+        ([f"s{n}" for n in range(probe.MAX_SIGNAL_IDS + 1)], "source_signal_scope_overflow"),
+    ):
+        with pytest.raises(probe.ProbeError) as error:
+            asyncio.run(source.snapshot_signals(scope))
+        assert error.value.code == code
+    monkeypatch.setattr(probe, "SIGNAL_QUERY_TIMEOUT_SECONDS", 0.01)
+    with pytest.raises(probe.ProbeError) as error:
+        asyncio.run(source.snapshot_signals(["sig-a"]))
+    assert error.value.code == "source_query_error"
 
 
 from services.source_ingestion.requirement_state import (

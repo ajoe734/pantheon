@@ -4085,27 +4085,19 @@ def _same_retirement_outcome(recent, retained):
     return True
 
 
-def _retirement_history():
-    """Read one bounded lifecycle snapshot to cross-check the worker's rolling window."""
+def _retirement_history(signal_ids):
+    """Read every retained outcome for the released signals; the source fails closed."""
     import asyncio
     from services.trade_journey.hosted_lifecycle_probe import AsyncpgTelemetrySource
 
-    async def snapshot():
-        source = AsyncpgTelemetrySource(os.environ["TELEMETRY_DB_DSN"], row_limit=2000,
-                                        query_types=_RETIREMENT_OUTCOMES)
-        return await asyncio.wait_for(source.snapshot(), timeout=20)
-
-    high, rows = asyncio.run(snapshot())
-    if max((r["ingested_seq"] for r in rows), default=0) != high:
-        raise ValueError("incomplete telemetry snapshot")
+    source = AsyncpgTelemetrySource(os.environ["TELEMETRY_DB_DSN"], row_limit=2000,
+                                    query_types=_RETIREMENT_OUTCOMES)
     by_signal = {}
-    for row in rows:
+    for row in asyncio.run(source.snapshot_signals(signal_ids)):
         event = row["payload"]
-        if event.get("event_type") != row["event_type"] or event.get("event_id") != row["event_id"]:
-            raise ValueError("telemetry identity mismatch")
-        for sid in {event.get("signal_id"), (event.get("metadata") or {}).get("signal_id")}:
-            if sid:
-                by_signal.setdefault(sid, []).append(event)
+        # snapshot_signals has already rejected rows whose two signal IDs disagree.
+        sid = event.get("signal_id") or event["metadata"]["signal_id"]
+        by_signal.setdefault(sid, []).append(event)
     return by_signal
 
 
@@ -4262,6 +4254,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
     Exit 77 means a real publication/outcome is still unobserved; 1 is a mismatch.
     Caller supplies the deployment switch time as ``since``. At most 2000 indexed
     records per binding within the existing 45-day discovery window are read.
+    ``history`` is called at most once, with every released signal ID.
     """
     by_id = {b["binding_id"]: b for b in bindings}
     if len(by_id) != len(bindings):
@@ -4274,8 +4267,8 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
     successors = {}
     rows, failures, waiting = [], [], []
+    released_decisions = []
     runtime_cache = {}
-    retained = None
     proven = 0
     for binding in retired:
         bid = binding["binding_id"]
@@ -4352,9 +4345,13 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
                 dest_id = destination["binding_id"]
                 runtime_id = destination["runtime_id"]
-                sid = pending["decision_out"]["signal_id"]
+                sid = pending["decision_out"].get("signal_id")
                 row.update(released_to_binding_id=dest_id, released_at=marker.get("released_at"),
                            runtime_id=runtime_id, signal_id=sid)
+                if not isinstance(sid, str) or not sid:
+                    # The history read cannot cover this ID, so recent events cannot pass it.
+                    failures.append("invalid_signal_id:" + did)
+                    continue
                 if settled.get("release_binding") is None:
                     waiting.append("release_snapshot_missing:" + did)
                 if not released:
@@ -4371,96 +4368,105 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                         elif admission == "unknown":
                             waiting.append("release_admission_unknown:" + did)
 
-                # A missing old worker leaves a gap in the overlap check, but
-                # must not hide independent retained evidence or other rows.
-                key = (runtime_id, dest_id)
-                if key not in runtime_cache:
-                    runtime_cache[key] = _retirement_recent(runtime_for, destination)
-                worker_issue, events = runtime_cache[key]
-                if worker_issue:
-                    issues = waiting if worker_issue == "release_worker_missing" else failures
-                    issues.append(worker_issue + ":" + did)
-                duplicate_ids = set()
-                recent = _retirement_outcomes(events, sid, duplicate_ids)
-                if retained is None:
-                    retained = history() if history is not None else {}
-                historical = _retirement_outcomes(retained.get(sid, []), sid, duplicate_ids)
-                if any(e["event_type"] == "order_rejection" for e in recent + historical):
-                    failures.append("runtime_rejection:" + did)
-                    continue
-                if not recent and not historical:
-                    if worker_issue in (None, "release_worker_missing"):
-                        waiting.append("runtime_outcome_not_retained:" + did)
-                    continue
-                if (len(recent) > 1 or len(historical) > 1
-                        or any(e.get("event_id") in duplicate_ids for e in recent + historical)
-                        or (recent and historical and not _same_retirement_outcome(recent[0], historical[0]))):
-                    failures.append("runtime_outcome:" + did)
-                    continue
-                event = (recent or historical)[0]
-                metadata = event.get("metadata") or {}
-                qty = event.get("quantity")
-                journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
-                fill = settled["fill"]
-                tenant, persona, _, pool = _retirement_scope(destination)
-                expected = {"tenant_id": tenant, "runtime_id": runtime_id, "binding_id": dest_id,
-                            "signal_id": sid, "decision_id": did, "journey_id": journey.get("journey_id"),
-                            "execution_mode": "paper", "capital_pool_id": pool}
-                if historical:
-                    original = historical[0]
-                    if (not original.get("event_id") or any(original.get(k) != v for k, v in expected.items())
-                            or original.get("artifact_version", destination["artifact_version"]) != destination["artifact_version"]
-                            or (original.get("authority_refs") or {}).get("persona_id", persona) != persona):
-                        failures.append("telemetry_identity:" + did)
-                        continue
-                    if qty is None:
-                        qty = original.get("quantity")
-                # Recent OrderEvent identity lives mainly in metadata. A valid
-                # worker or telemetry envelope cannot override a conflicting ID.
-                expected["persona_id"] = persona
-                if any(part.get(k, v) != v for outcome in recent + historical
-                       for part in (outcome, outcome.get("metadata") or {}) for k, v in expected.items()):
-                    failures.append("runtime_outcome:" + did)
-                    continue
-                if (not sid or not event.get("event_id") or not journey.get("journey_id")
-                        or settled.get("retired_binding_id") != bid
-                        or not binding.get("artifact_version")
-                        or (journey.get("binding") or {}).get("binding_id") != bid
-                        or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")
-                        or (settled.get("decision_out") or {}).get("signal_id", sid) != sid
-                        or metadata.get("signal_id") != sid
-                        or metadata.get("decision_id") != did
-                        or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")):
-                    failures.append("runtime_outcome:" + did)
-                    continue
-                row.update(event_type=event["event_type"], event_id=event["event_id"],
-                           event_reason=metadata.get("noop_reason") or metadata.get("reason_code"))
-                if qty is None:
-                    waiting.append("runtime_quantity_not_retained:" + did)
-                if (metadata.get("noop_reason") == "hold_signal"
-                        or not _release_clocks_valid(pending, fill, released, destination, event, now)):
-                    failures.append("runtime_outcome:" + did)
-                    continue
-                if qty is None:
-                    continue
-                numeric = type(qty) in (int, float) and math.isfinite(qty)
-                is_fill = event["event_type"] == "paper_fill_simulated" and numeric and qty != 0
-                zero_resize = (event["event_type"] == "paper_order_simulated" and numeric and qty == 0
-                               and type(metadata.get("resized_quantity")) in (int, float)
-                               and metadata["resized_quantity"] == 0 and metadata.get("resized_at_submission") is True)
-                no_trade_reason = _submission_no_trade_reason(event, metadata)
-                if (not store_for(dest_id).is_execution_completed(sid)
-                        or not (is_fill or zero_resize or no_trade_reason)):
-                    failures.append("runtime_outcome:" + did)
-                    continue
-                if len(failures) > initial_failures or len(waiting) > initial_waiting:
-                    row["observed_quantity"] = qty
-                    continue
-                row.update(journey_id=journey["journey_id"], retired_artifact_version=binding["artifact_version"],
-                           price=fill["price"], quantity=qty)
-                if no_trade_reason is not None:
-                    row["no_trade_reason"] = no_trade_reason
-                proven += 1
+                released_decisions.append((
+                    binding, row, pending, settled, destination, released,
+                    len(failures) > initial_failures or len(waiting) > initial_waiting))
+    # One scoped read covers every released signal, so wait until all are known.
+    signal_ids = sorted({r["signal_id"] for _, r, *_ in released_decisions})
+    retained = history(signal_ids) if history is not None and signal_ids else {}
+    for binding, row, pending, settled, destination, released, has_gap in released_decisions:
+        bid, did, sid = binding["binding_id"], row["decision_id"], row["signal_id"]
+        dest_id, runtime_id = destination["binding_id"], destination["runtime_id"]
+        store = store_for(bid)
+        initial_failures, initial_waiting = len(failures), len(waiting)
+        # A missing old worker leaves a gap in the overlap check, but
+        # must not hide independent retained evidence or other rows.
+        key = (runtime_id, dest_id)
+        if key not in runtime_cache:
+            runtime_cache[key] = _retirement_recent(runtime_for, destination)
+        worker_issue, events = runtime_cache[key]
+        if worker_issue:
+            issues = waiting if worker_issue == "release_worker_missing" else failures
+            issues.append(worker_issue + ":" + did)
+        duplicate_ids = set()
+        recent = _retirement_outcomes(events, sid, duplicate_ids)
+        historical = _retirement_outcomes(retained.get(sid, []), sid, duplicate_ids)
+        if any(e["event_type"] == "order_rejection" for e in recent + historical):
+            failures.append("runtime_rejection:" + did)
+            continue
+        if not recent and not historical:
+            if worker_issue in (None, "release_worker_missing"):
+                waiting.append("runtime_outcome_not_retained:" + did)
+            continue
+        if (len(recent) > 1 or len(historical) > 1
+                or any(e.get("event_id") in duplicate_ids for e in recent + historical)
+                or (recent and historical and not _same_retirement_outcome(recent[0], historical[0]))):
+            failures.append("runtime_outcome:" + did)
+            continue
+        event = (recent or historical)[0]
+        metadata = event.get("metadata") or {}
+        qty = event.get("quantity")
+        journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
+        fill = settled["fill"]
+        tenant, persona, _, pool = _retirement_scope(destination)
+        expected = {"tenant_id": tenant, "runtime_id": runtime_id, "binding_id": dest_id,
+                    "signal_id": sid, "decision_id": did, "journey_id": journey.get("journey_id"),
+                    "execution_mode": "paper", "capital_pool_id": pool}
+        if historical:
+            original = historical[0]
+            if (not original.get("event_id") or any(original.get(k) != v for k, v in expected.items())
+                    or original.get("artifact_version", destination["artifact_version"]) != destination["artifact_version"]
+                    or (original.get("authority_refs") or {}).get("persona_id", persona) != persona):
+                failures.append("telemetry_identity:" + did)
+                continue
+            if qty is None:
+                qty = original.get("quantity")
+        # Recent OrderEvent identity lives mainly in metadata. A valid
+        # worker or telemetry envelope cannot override a conflicting ID.
+        expected["persona_id"] = persona
+        if any(part.get(k, v) != v for outcome in recent + historical
+               for part in (outcome, outcome.get("metadata") or {}) for k, v in expected.items()):
+            failures.append("runtime_outcome:" + did)
+            continue
+        if (not event.get("event_id") or not journey.get("journey_id")
+                or settled.get("retired_binding_id") != bid
+                or not binding.get("artifact_version")
+                or (journey.get("binding") or {}).get("binding_id") != bid
+                or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")
+                or (settled.get("decision_out") or {}).get("signal_id", sid) != sid
+                or metadata.get("signal_id") != sid
+                or metadata.get("decision_id") != did
+                or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")):
+            failures.append("runtime_outcome:" + did)
+            continue
+        row.update(event_type=event["event_type"], event_id=event["event_id"],
+                   event_reason=metadata.get("noop_reason") or metadata.get("reason_code"))
+        if qty is None:
+            waiting.append("runtime_quantity_not_retained:" + did)
+        if (metadata.get("noop_reason") == "hold_signal"
+                or not _release_clocks_valid(pending, fill, released, destination, event, now)):
+            failures.append("runtime_outcome:" + did)
+            continue
+        if qty is None:
+            continue
+        numeric = type(qty) in (int, float) and math.isfinite(qty)
+        is_fill = event["event_type"] == "paper_fill_simulated" and numeric and qty != 0
+        zero_resize = (event["event_type"] == "paper_order_simulated" and numeric and qty == 0
+                       and type(metadata.get("resized_quantity")) in (int, float)
+                       and metadata["resized_quantity"] == 0 and metadata.get("resized_at_submission") is True)
+        no_trade_reason = _submission_no_trade_reason(event, metadata)
+        if (not store_for(dest_id).is_execution_completed(sid)
+                or not (is_fill or zero_resize or no_trade_reason)):
+            failures.append("runtime_outcome:" + did)
+            continue
+        if has_gap or len(failures) > initial_failures or len(waiting) > initial_waiting:
+            row["observed_quantity"] = qty
+            continue
+        row.update(journey_id=journey["journey_id"], retired_artifact_version=binding["artifact_version"],
+                   price=fill["price"], quantity=qty)
+        if no_trade_reason is not None:
+            row["no_trade_reason"] = no_trade_reason
+        proven += 1
     code = 1 if failures else 77 if not retired or not proven or waiting else 0
     return {"exit_code": code, "status": "failed" if code == 1 else "skipped" if code == 77 else "passed",
             "decisions": rows, "failures": failures, "waiting": waiting,
