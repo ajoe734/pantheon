@@ -17,7 +17,9 @@ from fastapi import FastAPI
 
 from services.execution.lean_runtime import pool_market_inputs as pmi
 from services.execution.lean_runtime.paper_runtime import PaperRuntimeService
-from services.execution.lean_runtime.paper_signal_producer import CurrentArtifactStrategy, PaperSignalProducer
+from services.execution.lean_runtime.paper_signal_producer import (
+    CurrentArtifactStrategy, PaperSignalProducer, SignalDecisionUnavailable,
+)
 from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
 from services.execution.lean_runtime.test_current_artifact_signal import (
     _binding, _identity, _runtime_binding, _RuntimeManager, _Telemetry,
@@ -26,6 +28,9 @@ from services.execution.lean_runtime.test_portfolio_target_positions import (
     cash_candidates, multi_envelope, production_inputs,
 )
 from services.execution.lean_runtime.test_expression_inputs import _pool, _summary
+from services.registry.strategy_artifact import strategy_artifact_minimum_closes
+from services.registry.test_factor_rule import _sample_factor_rule_artifact
+from services.registry.test_portfolio_envelope import envelope, member_artifact
 from services.source_ingestion.requirement_state import (
     LatestMarketSnapshot, LatestMarketSnapshotStore, MarketSnapshotPoint, _checksum,
 )
@@ -116,6 +121,64 @@ def _service(binding, tmp_path, summary, opens=None):
     service._algo._in_process_broker = True
     service._algo.Time = datetime.fromisoformat(DAY + "T06:00:00+00:00")
     return producer, service
+
+
+def _one_close_factor(symbol):
+    artifact = _sample_factor_rule_artifact()
+    artifact["parameters"]["symbols"] = [symbol]
+    logic = artifact["strategy_logic"]
+    logic["inputs"][0].update(name="close", dataset="tw_price_daily", field="close", availability_lag_days=0)
+    logic["signal"] = {"ref": "close"}
+    return artifact
+
+
+def _factor_pair(second):
+    return envelope([
+        {"member_id": "a", "artifact": _one_close_factor(SYMBOLS[0]), "risk_weight": .5},
+        {"member_id": "b", "artifact": second, "risk_weight": .5},
+    ])
+
+
+@pytest.mark.parametrize("pool", [False, True], ids=["single", "portfolio"])
+def test_one_close_policy_evaluates_pinned_factors_from_source(source, pool):
+    artifact = _one_close_factor(SYMBOLS[0])
+    if pool:
+        second = _one_close_factor(SYMBOLS[1])
+        second.update(artifact_id="second-factor", strategy_id="second")
+        artifact = _factor_pair(second)
+    assert strategy_artifact_minimum_closes(artifact) == 1
+    binding = _binding_for(artifact)
+    policy = binding.pop("market_data_policy")
+    binding["metadata"] = {"market_data_policy": {**policy, "minimum_closes": 1}}
+    snapshots = [_snapshot(s, [101]) for s in artifact["parameters"]["symbols"]]
+    source.publish(snapshots)
+    strategy = CurrentArtifactStrategy(expression_layer=pool, expression_inputs=production_inputs(_summary()),
+                                       candidates_builder=cash_candidates)
+    result = strategy(binding, NOW)
+    decisions = result["portfolio_decisions"] if pool else [result]
+    assert len(decisions) == len(snapshots)
+    assert {d["metadata"]["market_input_snapshot_id"] for d in decisions} == {
+        s.to_public_dict()["snapshot_id"] for s in snapshots}
+    for decision in decisions:
+        assert decision["metadata"]["artifact_checksum"] == binding["artifact_checksum"]
+        assert decision["action"] == "BUY"
+    if pool:
+        assert sorted(source.requests) == sorted(SYMBOLS[:2])
+        assert {m for d in decisions for m in d["metadata"]["portfolio_member_views"]} == {"a", "b"}
+
+
+def test_one_close_policy_cannot_override_momentum_member(source):
+    momentum = member_artifact(symbols=[SYMBOLS[1]])
+    momentum["parameters"].update(market="TW", data_source="twse_openapi")
+    momentum["mutation_surface"]["immutable_parameters"].append("market")
+    artifact = _factor_pair(momentum)
+    assert strategy_artifact_minimum_closes(artifact) == 2
+    binding = _binding_for(artifact)
+    binding["market_data_policy"]["minimum_closes"] = 1
+    with pytest.raises(SignalDecisionUnavailable) as error:
+        CurrentArtifactStrategy()(binding, NOW)
+    assert error.value.code == "market_input_policy_invalid"
+    assert not source.requests
 
 
 def test_two_member_three_symbol_pool_orders_from_real_source(source, tmp_path):
