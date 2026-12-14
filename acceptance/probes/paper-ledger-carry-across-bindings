@@ -6048,6 +6048,24 @@ def _inspect_holding_item_health(item):
     }
 
 
+def _verify_holding_row_identity(item):
+    """PM12 writes id and holding_id as the same ``<runtime_id>:<holding_key>``.
+
+    Only fields the row provides are compared; a key never supplies a runtime_id.
+    """
+    if not isinstance(item, dict):
+        return
+    provided = [item[key] for key in ("id", "holding_id") if item.get(key) is not None]
+    raw_rid = item.get("runtime_id")
+    rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
+    if (
+        any(not isinstance(value, str) for value in provided)
+        or len(set(provided)) > 1
+        or (rid and any(not value.startswith(f"{rid}:") for value in provided))
+    ):
+        raise _ContinuityFailure("bff_attribution_mismatch")
+
+
 def _verify_holdings_coverage(
     pbh,
     *,
@@ -7853,6 +7871,8 @@ def _verify_bff_readbacks(
             pbh_data = pbh.get("data")
             if not isinstance(pbh_data, dict) or not isinstance(pbh_data.get("items"), list):
                 raise _ContinuityUnverifiable("bff_readback_missing")
+            for item in pbh_data["items"]:
+                _verify_holding_row_identity(item)
 
             pbh_candidates, pbh_time_amb, pbh_ca_amb = _resolve_bff_expected_candidates(
                 snap_at=pbh_snap_at,

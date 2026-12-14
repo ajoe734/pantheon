@@ -12431,3 +12431,54 @@ def test_paper_ledger_replacement_continuity_independent_reads_within_fill_secon
         sc["after_snapshot"][surface] = stale[surface]
     res = _run_continuity_cli(tmp_path, sc)
     assert res.returncode == expected, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_paper_ledger_replacement_continuity_checks_holding_row_identity(tmp_path, side):
+    """PR #8916: id/holding_id must agree with each other and with an explicit runtime_id."""
+    own, other = "rt-3b65a843:0050.TWSE", "rt-ad81501b:0050.TWSE"
+
+    def _run(name: str, fields: dict):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        row = sc[f"{side}_snapshot"]["portfolio_book_holdings"]["data"]["items"][0]
+        assert row["runtime_id"] == "rt-3b65a843"
+        row.pop("runtime_binding_id")
+        row.pop("holding_id")
+        row.update(fields)
+        res = _run_continuity_cli(sub, sc)
+        return res, json.loads(res.stdout)
+
+    for name, fields in (
+        ("pm12_shape", {"id": own, "holding_id": own}),
+        ("key_with_colons", {"id": "rt-3b65a843:eq:0050", "holding_id": "rt-3b65a843:eq:0050"}),
+        ("id_only", {"id": own}),
+    ):
+        res, report = _run(name, fields)
+        assert res.returncode == 0, (name, res.stdout, res.stderr)
+        assert report["complete_proof"] is True
+
+    for name, fields in (
+        ("holding_id_other", {"id": own, "holding_id": other}),
+        ("id_other", {"id": other, "holding_id": own}),
+        ("both_other", {"id": other, "holding_id": other}),
+        ("only_id_other", {"id": other}),
+        ("fields_disagree", {"id": own, "holding_id": "rt-3b65a843:2330.TWSE"}),
+        ("non_string", {"holding_id": 7}),
+    ):
+        res, report = _run(name, fields)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        assert report["complete_proof"] is False
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-3b65a843"]["code"] == "bff_attribution_mismatch", (name, report)
+
+
+def test_paper_ledger_replacement_continuity_never_infers_runtime_id_from_holding_key(tmp_path):
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    row = sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"][0]
+    row.pop("runtime_id")
+    row["id"] = row["holding_id"] = "rt-ad81501b:0050.TWSE"
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == 77, res.stdout + res.stderr
+    by_rt = {a["runtime_id"]: a for a in json.loads(res.stdout)["accounts"]}
+    assert by_rt["rt-3b65a843"]["code"] == "attribution_missing"
