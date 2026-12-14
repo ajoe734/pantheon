@@ -8481,3 +8481,312 @@ def test_paper_ledger_replacement_continuity_rejects_unfunded_and_submitted_to_b
     res_sb_ok = _run_continuity_cli(sub_sb_ok, sc_sb_ok)
     assert res_sb_ok.returncode == 0, res_sb_ok.stdout + res_sb_ok.stderr
     assert json.loads(res_sb_ok.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_rejects_catalog_id_reuse_and_active_tip_parent_claim(tmp_path):
+    """Covers PR #8916 round-11 finding (1): full-catalog unique binding IDs and active-tip replacement_parent_binding_id conflicts."""
+    mod = _load_paper_ledger_probe()
+
+    # Counterexample 1A: before.bindings contains retired rb-hy-new (rt-3b65a843, pool-other, 11/01..11/03); after reuses rb-hy-new for pool-hy.
+    sub_reuse = tmp_path / "r11_f1_catalog_id_reuse"
+    sc_reuse = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_reuse))
+    sc_reuse["before_snapshot"]["bindings"].append(
+        _continuity_binding(
+            "rb-hy-new",
+            runtime_id="rt-3b65a843",
+            pool_id="pool-other",
+            persona_id="persona-hy",
+            status="retired",
+            effective_at="2026-11-01T00:00:00Z",
+            retired_at="2026-11-03T00:00:00Z",
+        )
+    )
+    res_reuse = _run_continuity_cli(sub_reuse, sc_reuse)
+    assert res_reuse.returncode == 1, res_reuse.stdout + res_reuse.stderr
+    rep_reuse = json.loads(res_reuse.stdout)
+    assert rep_reuse["status"] == "failed" and rep_reuse["complete_proof"] is False
+    by_rt_reuse = {a["runtime_id"]: a for a in rep_reuse["accounts"]}
+    assert by_rt_reuse["rt-3b65a843"]["status"] == "failed" and by_rt_reuse["rt-3b65a843"]["code"] == "forward_lineage_mismatch"
+    assert by_rt_reuse["rt-3252fa75"]["status"] == "passed" and by_rt_reuse["rt-ad81501b"]["status"] == "passed"
+
+    # Counterexample 1B: after.bindings adds retired rb-other (rt-other, pool-other) claiming active/paused rb-hy-new as forward parent.
+    sub_claim = tmp_path / "r11_f1_active_tip_parent_claim"
+    sc_claim = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_claim))
+    sc_claim["after_snapshot"]["bindings"].append(
+        _continuity_binding(
+            "rb-other",
+            runtime_id="rt-other",
+            pool_id="pool-other",
+            persona_id="persona-other",
+            status="retired",
+            effective_at="2026-12-09T11:00:00Z",
+            retired_at="2026-12-09T12:00:00Z",
+            parent_id="rb-hy-new",
+            replacement_kind="forward",
+        )
+    )
+    res_claim = _run_continuity_cli(sub_claim, sc_claim)
+    assert res_claim.returncode == 1, res_claim.stdout + res_claim.stderr
+    rep_claim = json.loads(res_claim.stdout)
+    assert rep_claim["status"] == "failed" and rep_claim["complete_proof"] is False
+    by_rt_claim = {a["runtime_id"]: a for a in rep_claim["accounts"]}
+    assert by_rt_claim["rt-3b65a843"]["status"] == "failed" and by_rt_claim["rt-3b65a843"]["code"] == "forward_lineage_mismatch"
+    assert by_rt_claim["rt-3252fa75"]["status"] == "passed" and by_rt_claim["rt-ad81501b"]["status"] == "passed"
+
+    # Single-point audit() also rejects Counterexample 1B.
+    with pytest.raises(ValueError, match="paper_account_forward_lineage_unverified"):
+        mod.audit(
+            sc_claim["after_snapshot"],
+            str(sc_claim["after_root"]),
+            ["rt-3b65a843", "rt-3252fa75", "rt-ad81501b"],
+        )
+
+    # Positive control: omit inverse replacement_binding_id on rb-hy-old and add unrelated retired rb-unrelated (11/01..11/03) in both catalogs -> exit 0.
+    sub_ok = tmp_path / "r11_f1_positive_omitted_inverse_and_unrelated_retired"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    sc_ok["after_snapshot"]["bindings"][0].pop("replacement_binding_id", None)
+    unrelated_retired = _continuity_binding(
+        "rb-unrelated",
+        runtime_id="rt-3b65a843",
+        pool_id="pool-other",
+        persona_id="persona-hy",
+        status="retired",
+        effective_at="2026-11-01T00:00:00Z",
+        retired_at="2026-11-03T00:00:00Z",
+    )
+    sc_ok["before_snapshot"]["bindings"].append(dict(unrelated_retired))
+    sc_ok["after_snapshot"]["bindings"].append(dict(unrelated_retired))
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_rejects_unaligned_heartbeat_and_age_threshold_staleness(tmp_path):
+    """Covers PR #8916 round-11 finding (2): telemetry last_heartbeat_at alignment even when last_updated_at is null, and staleness age>threshold."""
+    def _run_case(name: str, mutator, *, expected_exit: int, expected_code: str, target_rt: str = "rt-3b65a843"):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        expected_status = "unverifiable" if expected_exit == 77 else "failed"
+        assert report["complete_proof"] is False and report["status"] == expected_status, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt]["status"] == expected_status and by_rt[target_rt]["code"] == expected_code, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    # Counterexample 2A-1: last_heartbeat_at 1s after snapshot + matching derived last_updated_at -> exit 77.
+    _run_case(
+        "hb_1s_after_with_derived_last_updated_at",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__(
+                "last_heartbeat_at", "2026-12-10T10:00:01Z",
+            ),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__(
+                "last_updated_at", "2026-12-10T10:00:01Z",
+            ),
+        ),
+        expected_exit=77,
+        expected_code="bff_snapshot_time_unaligned",
+    )
+
+    # Counterexample 2A-2: last_heartbeat_at 1s after snapshot with last_updated_at=None (and omitted) -> exit 77.
+    _run_case(
+        "hb_1s_after_with_null_last_updated_at",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__(
+                "last_heartbeat_at", "2026-12-10T10:00:01Z",
+            ),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__(
+                "last_updated_at", None,
+            ),
+        ),
+        expected_exit=77,
+        expected_code="bff_snapshot_time_unaligned",
+    )
+    _run_case(
+        "hb_1s_after_with_omitted_last_updated_at",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__(
+            "last_heartbeat_at", "2026-12-10T10:00:01Z",
+        ),
+        expected_exit=77,
+        expected_code="bff_snapshot_time_unaligned",
+    )
+
+    # Contradiction separation 2A-3: last_updated_at earlier than last_heartbeat_at -> exit 1; pre-effective_at heartbeat with null last_updated_at -> exit 1.
+    _run_case(
+        "hb_1s_after_contradicts_earlier_last_updated_at",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__(
+                "last_heartbeat_at", "2026-12-10T10:00:01Z",
+            ),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__(
+                "last_updated_at", "2026-12-10T10:00:00Z",
+            ),
+        ),
+        expected_exit=1,
+        expected_code="bff_telemetry_time_mismatch",
+    )
+    _run_case(
+        "hb_pre_effective_with_null_last_updated_at",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__(
+                "last_heartbeat_at", "2026-12-08T10:00:00Z",
+            ),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__(
+                "last_updated_at", None,
+            ),
+        ),
+        expected_exit=1,
+        expected_code="bff_telemetry_time_mismatch",
+    )
+
+    # Counterexample 2B-1 & 2B-2: staleness {age_seconds: 301, threshold_seconds: 300} -> exit 77 bff_surface_unavailable.
+    _run_case(
+        "staleness_age_gt_threshold_both",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__(
+                "staleness", {"age_seconds": 301, "threshold_seconds": 300},
+            ),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["performance_context"].__setitem__(
+                "staleness", {"age_seconds": 301, "threshold_seconds": 300},
+            ),
+        ),
+        expected_exit=77,
+        expected_code="bff_surface_unavailable",
+    )
+    _run_case(
+        "staleness_age_gt_threshold_perf_ctx_only",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["performance_context"].__setitem__(
+            "staleness", {"age_seconds": 301, "threshold_seconds": 300},
+        ),
+        expected_exit=77,
+        expected_code="bff_surface_unavailable",
+    )
+
+    # Contradiction separation 2B-3: is_stale=False contradicts age_seconds=301 > threshold_seconds=300 -> exit 1.
+    _run_case(
+        "staleness_is_stale_false_contradicts_age_gt_threshold",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__(
+            "staleness", {"is_stale": False, "age_seconds": 301, "threshold_seconds": 300},
+        ),
+        expected_exit=1,
+        expected_code="bff_telemetry_time_mismatch",
+    )
+
+    # Positive control: last_heartbeat_at == snapshot_at, last_updated_at=None, age_seconds == threshold_seconds (300 == 300) -> exit 0.
+    sub_ok = tmp_path / "r11_f2_positive"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    row0_ok = sc_ok["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]
+    row0_ok["last_updated_at"] = None
+    row0_ok["telemetry_summary"]["last_heartbeat_at"] = sc_ok["after_captured"]
+    row0_ok["telemetry_summary"]["staleness"] = {"age_seconds": 300, "threshold_seconds": 300}
+    row0_ok["performance_context"]["staleness"] = {"age_seconds": 300, "threshold_seconds": 300}
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_rejects_tp_position_attribution_conflicts(tmp_path):
+    """Covers PR #8916 round-11 finding (3): reject explicit attribution conflicts on trading_pulse positions while keeping omitted fields valid."""
+    def _run_conflict(name: str, mutator):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-3b65a843"]["status"] == "failed" and by_rt["rt-3b65a843"]["code"] == "bff_attribution_mismatch", (name, report)
+        assert by_rt["rt-3252fa75"]["status"] == "passed" and by_rt["rt-ad81501b"]["status"] == "passed", (name, report)
+
+    bad_attrs = {
+        "tenant_id": "another",
+        "runtime_binding_id": "rb-cc-new",
+        "deployment_stage": "live",
+    }
+    # Counterexample 3A: both positions[0] and telemetry_summary.positions[0] carry conflicting attribution.
+    _run_conflict(
+        "both_row_and_telemetry_positions_conflict",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["positions"][0].update(bad_attrs),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"]["positions"][0].update(bad_attrs),
+        ),
+    )
+    # Individual conflicts on positions[0] alone and telemetry_summary.positions[0] alone.
+    _run_conflict(
+        "row_position_only_conflict",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["positions"][0].update(bad_attrs),
+    )
+    _run_conflict(
+        "telemetry_position_only_conflict",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"]["positions"][0].update(bad_attrs),
+    )
+
+    # Positive control: explicit matching attribution passes (and default omitted fields pass).
+    sub_ok = tmp_path / "r11_f3_positive_explicit_attrs"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    good_attrs = {
+        "tenant_id": "tenant-dev",
+        "runtime_binding_id": "rb-hy-new",
+        "deployment_stage": "paper",
+    }
+    sc_ok["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["positions"][0].update(good_attrs)
+    sc_ok["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"]["positions"][0].update(good_attrs)
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_rejects_holdings_counts_exceeding_runtime_filter(tmp_path):
+    """Covers PR #8916 round-11 finding (4): holdings runtime_count/telemetry_runtime_count cannot exceed explicit meta.filters.runtime_id."""
+    def _set_filtered_counts(sc: dict, *, filter_key: str, filter_val: str, count: int):
+        pbh = sc["after_snapshot"]["portfolio_book_holdings"]
+        pbh["meta"]["filters"] = {filter_key: filter_val}
+        pbh["data"]["summary"]["runtime_count"] = count
+        pbh["data"]["summary"]["telemetry_runtime_count"] = count
+        pbh["data"]["summary"]["source_coverage"]["runtime_count"] = count
+        pbh["data"]["summary"]["source_coverage"]["telemetry_runtime_count"] = count
+
+    # Counterexample 4A: 3-ID CSV runtime_id filter with runtime_count=telemetry_runtime_count=4 -> exit 1.
+    for case_name, fkey, fval in (
+        ("csv_runtime_id_exceeds_3_with_4", "runtime_id", "rt-3b65a843,rt-3252fa75,rt-ad81501b"),
+        ("camel_runtimeId_exceeds_3_with_4", "runtimeId", "rt-3b65a843,rt-3252fa75,rt-ad81501b"),
+        ("duplicate_csv_runtime_id_exceeds_3_distinct_with_4", "runtime_id", "rt-3b65a843,rt-3b65a843,rt-3252fa75,rt-ad81501b"),
+    ):
+        sub = tmp_path / case_name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        _set_filtered_counts(sc, filter_key=fkey, filter_val=fval, count=4)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (case_name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (case_name, report)
+        assert all(
+            a["status"] == "failed" and a["code"] == "bff_portfolio_book_holdings_mismatch"
+            for a in report["accounts"]
+        ), (case_name, report)
+
+    # Positive control 1: 3-ID CSV filter with runtime_count=telemetry_runtime_count=3 -> exit 0.
+    sub_ok3 = tmp_path / "r11_f4_positive_filtered_3"
+    sc_ok3 = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok3))
+    _set_filtered_counts(sc_ok3, filter_key="runtime_id", filter_val="rt-3b65a843,rt-3252fa75,rt-ad81501b", count=3)
+    res_ok3 = _run_continuity_cli(sub_ok3, sc_ok3)
+    assert res_ok3.returncode == 0, res_ok3.stdout + res_ok3.stderr
+    assert json.loads(res_ok3.stdout)["complete_proof"] is True
+
+    # Positive control 2: unfiltered (filters={}) with runtime_count=telemetry_runtime_count=4 -> exit 0.
+    sub_ok4 = tmp_path / "r11_f4_positive_unfiltered_4"
+    sc_ok4 = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok4))
+    pbh_ok4 = sc_ok4["after_snapshot"]["portfolio_book_holdings"]
+    pbh_ok4["meta"]["filters"] = {}
+    pbh_ok4["data"]["summary"]["runtime_count"] = 4
+    pbh_ok4["data"]["summary"]["telemetry_runtime_count"] = 4
+    pbh_ok4["data"]["summary"]["source_coverage"]["runtime_count"] = 4
+    pbh_ok4["data"]["summary"]["source_coverage"]["telemetry_runtime_count"] = 4
+    res_ok4 = _run_continuity_cli(sub_ok4, sc_ok4)
+    assert res_ok4.returncode == 0, res_ok4.stdout + res_ok4.stderr
+    assert json.loads(res_ok4.stdout)["complete_proof"] is True
