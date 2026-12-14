@@ -455,11 +455,39 @@ def audit(snapshot, state_root, runtime_ids):
                 error_cls=ValueError,
                 error_code="paper_account_probe_execution_mode_mismatch",
             )
+        _verify_lineage_inverse_pointers(
+            lineage,
+            catalog=catalog,
+            error_cls=ValueError,
+            error_code="paper_account_forward_lineage_unverified",
+        )
         ids = [item["binding_id"] for item in lineage]
         ledger = read_json(Path(state_root) / paper_account_state_filename(binding))
         history = snapshot["histories"][runtime_id]
         if history.get("complete") is not True or not isinstance(history.get("events"), list):
             raise ValueError("paper_account_probe_history_incomplete")
+        raw_unfunded = history.get("unfunded")
+        if raw_unfunded is not None and not isinstance(raw_unfunded, bool):
+            raise ValueError("paper_account_unfunded_history_conflict")
+        if raw_unfunded is True:
+            if (
+                len(ids) != 1
+                or bool(history.get("events"))
+                or history.get("initial_cash") is not None
+                or bool(history.get("pnl_snapshots"))
+                or bool(history.get("corporate_actions"))
+                or bool(ledger.get("fill_count"))
+            ):
+                raise ValueError("paper_account_unfunded_history_conflict")
+        h_bindings = history.get("bindings")
+        if isinstance(h_bindings, list) and h_bindings and all(
+            isinstance(hb, dict) and isinstance(hb.get("binding_id"), str) for hb in h_bindings
+        ):
+            _verify_lineage_inverse_pointers(
+                h_bindings,
+                error_cls=ValueError,
+                error_code="paper_account_forward_lineage_unverified",
+            )
         if isinstance(history.get("paper_account"), dict):
             _validate_explicit_paper_execution_mode(
                 history["paper_account"],
@@ -582,6 +610,83 @@ def _validate_explicit_paper_execution_mode(
             continue
         if not isinstance(candidate, str) or candidate.strip() != "paper":
             raise error_cls(error_code)
+
+
+_INVERSE_REPLACEMENT_POINTER_KEYS = (
+    "replacement_binding_id",
+    "replaced_by_binding_id",
+    "superseded_by_binding_id",
+)
+
+
+def _verify_lineage_inverse_pointers(
+    lineage,
+    *,
+    catalog=None,
+    error_cls=_ContinuityFailure,
+    error_code="forward_lineage_mismatch",
+):
+    """Validate every explicit inverse replacement pointer along a lineage (and catalog).
+
+    Cutover does not require inverse pointers to be persisted; when absent or empty,
+    unique child-to-parent forward resolution remains valid. When any inverse pointer
+    is explicitly present (including on tip/active bindings or metadata), it must match
+    the exact next child in the lineage.
+    """
+    if not isinstance(lineage, list) or not lineage:
+        raise error_cls(error_code)
+    lineage_ids = []
+    for item in lineage:
+        if not isinstance(item, dict):
+            raise error_cls(error_code)
+        bid = item.get("binding_id")
+        if not isinstance(bid, str) or not bid.strip():
+            raise error_cls(error_code)
+        lineage_ids.append(bid.strip())
+
+    expected_next = {
+        lineage_ids[idx]: (lineage_ids[idx + 1] if idx + 1 < len(lineage_ids) else None)
+        for idx in range(len(lineage_ids))
+    }
+    for item in lineage:
+        bid = item["binding_id"].strip()
+        raw_meta = item.get("metadata")
+        if raw_meta is not None and not isinstance(raw_meta, dict):
+            raise error_cls(error_code)
+        meta = raw_meta or {}
+        for key in _INVERSE_REPLACEMENT_POINTER_KEYS:
+            for raw_ptr in (item.get(key), meta.get(key)):
+                if raw_ptr is None:
+                    continue
+                if not isinstance(raw_ptr, str):
+                    raise error_cls(error_code)
+                ptr = raw_ptr.strip()
+                if not ptr:
+                    continue
+                if expected_next[bid] is None or ptr != expected_next[bid]:
+                    raise error_cls(error_code)
+
+    if catalog is not None:
+        lineage_id_set = set(lineage_ids)
+        expected_parent = {
+            lineage_ids[idx + 1]: lineage_ids[idx]
+            for idx in range(len(lineage_ids) - 1)
+        }
+        for other in catalog:
+            if not isinstance(other, dict):
+                continue
+            other_bid = other.get("binding_id")
+            other_bid_str = other_bid.strip() if isinstance(other_bid, str) else ""
+            raw_meta = other.get("metadata")
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            for key in _INVERSE_REPLACEMENT_POINTER_KEYS:
+                for raw_ptr in (other.get(key), meta.get(key)):
+                    if not isinstance(raw_ptr, str):
+                        continue
+                    ptr = raw_ptr.strip()
+                    if ptr and ptr in lineage_id_set:
+                        if expected_parent.get(ptr) != other_bid_str:
+                            raise error_cls(error_code)
 
 
 def _explicit_paper_account_identity(binding):
@@ -842,6 +947,22 @@ def _verify_event_attribution(event, identity, *, expected_persona=None):
             raise _ContinuityFailure("history_attribution_mismatch")
         if meta.get("persona_id") not in (None, "") and meta.get("persona_id") != expected_persona:
             raise _ContinuityFailure("history_attribution_mismatch")
+    metrics = event.get("metrics")
+    if metrics is not None and not isinstance(metrics, dict):
+        raise _ContinuityFailure("ledger_event_invalid")
+    metrics = metrics or {}
+    sub_vals = []
+    for raw_sub in (
+        event.get("submitted_to_broker"),
+        metrics.get("submitted_to_broker"),
+        meta.get("submitted_to_broker"),
+    ):
+        if raw_sub is not None:
+            if not isinstance(raw_sub, bool):
+                raise _ContinuityFailure("ledger_event_invalid")
+            sub_vals.append(raw_sub)
+    if len(set(sub_vals)) > 1:
+        raise _ContinuityFailure("ledger_event_invalid")
     if meta.get("paper_account") is not None:
         pa = meta.get("paper_account")
         if not isinstance(pa, dict):
@@ -862,8 +983,23 @@ def _verify_history_attribution(history, lineage, identity):
         not isinstance(history, dict)
         or history.get("complete") is not True
         or not isinstance(history.get("events"), list)
-        or not _is_finite_number(history.get("initial_cash"))
     ):
+        raise _ContinuityUnverifiable("history_incomplete")
+
+    raw_unfunded = history.get("unfunded")
+    if raw_unfunded is not None and not isinstance(raw_unfunded, bool):
+        raise _ContinuityFailure("history_unfunded_conflict")
+    if raw_unfunded is True:
+        if (
+            len(lineage) != 1
+            or bool(history.get("events"))
+            or history.get("initial_cash") is not None
+            or bool(history.get("pnl_snapshots"))
+            or bool(history.get("corporate_actions"))
+        ):
+            raise _ContinuityFailure("history_unfunded_conflict")
+
+    if not _is_finite_number(history.get("initial_cash")):
         raise _ContinuityUnverifiable("history_incomplete")
 
     pa = history.get("paper_account")
@@ -945,14 +1081,16 @@ def _verify_history_attribution(history, lineage, identity):
         ):
             raise _ContinuityFailure("history_lineage_mismatch")
 
-        next_child_id = expected_ids[idx + 1] if idx + 1 < len(expected_ids) else None
-        for ptr in (hb.get("replacement_binding_id"), hb_meta.get("replacement_binding_id")):
-            if ptr not in (None, ""):
-                if next_child_id is None or ptr != next_child_id:
-                    raise _ContinuityFailure("history_lineage_mismatch")
-        for cb_ptr in (cb.get("replacement_binding_id"), cb_meta.get("replacement_binding_id")):
-            if cb_ptr not in (None, "") and hb.get("replacement_binding_id") not in (None, "") and hb.get("replacement_binding_id") != cb_ptr:
-                raise _ContinuityFailure("history_lineage_mismatch")
+    _verify_lineage_inverse_pointers(
+        h_bindings,
+        error_cls=_ContinuityFailure,
+        error_code="history_lineage_mismatch",
+    )
+    _verify_lineage_inverse_pointers(
+        lineage,
+        error_cls=_ContinuityFailure,
+        error_code="history_lineage_mismatch",
+    )
 
 
 def _parse_pnl_snapshot_position_facts(raw_position_facts):
@@ -1744,6 +1882,19 @@ def _verify_replacement_lineage(before_binding, before_catalog, after_binding, a
     if before_persona:
         persona_ids.add(before_persona)
 
+    _verify_lineage_inverse_pointers(
+        before_lineage,
+        catalog=before_catalog,
+        error_cls=_ContinuityFailure,
+        error_code="forward_lineage_mismatch",
+    )
+    _verify_lineage_inverse_pointers(
+        after_lineage,
+        catalog=after_catalog,
+        error_cls=_ContinuityFailure,
+        error_code="forward_lineage_mismatch",
+    )
+
     for idx in range(len(before_ids) - 1, len(after_ids) - 1):
         parent = after_lineage[idx]
         child = after_lineage[idx + 1]
@@ -1760,10 +1911,6 @@ def _verify_replacement_lineage(before_binding, before_catalog, after_binding, a
             raise _ContinuityFailure("forward_lineage_mismatch")
         if children_by_parent.get(parent["binding_id"]) != [child["binding_id"]]:
             raise _ContinuityFailure("forward_lineage_mismatch")
-        parent_meta = parent.get("metadata") if isinstance(parent.get("metadata"), dict) else {}
-        for inverse_ptr in (parent.get("replacement_binding_id"), parent_meta.get("replacement_binding_id")):
-            if inverse_ptr not in (None, "") and inverse_ptr != child["binding_id"]:
-                raise _ContinuityFailure("forward_lineage_mismatch")
         for candidate in (parent, child):
             pid = _binding_persona_id(candidate)
             if pid:
@@ -2249,6 +2396,12 @@ def _verify_bff_last_fill_obj(
                 raise _ContinuityFailure("bff_last_fill_mismatch")
             lf_action = aval
 
+    lf_submitted = None
+    if "submitted_to_broker" in lf_obj and lf_obj["submitted_to_broker"] is not None:
+        if not isinstance(lf_obj["submitted_to_broker"], bool):
+            raise _ContinuityFailure("bff_last_fill_mismatch")
+        lf_submitted = lf_obj["submitted_to_broker"]
+
     if (
         lf_sym is None
         and lf_inst_id is None
@@ -2256,6 +2409,7 @@ def _verify_bff_last_fill_obj(
         and lf_qty is None
         and lf_price is None
         and lf_action is None
+        and lf_submitted is None
     ):
         return
 
@@ -2277,6 +2431,20 @@ def _verify_bff_last_fill_obj(
             ev_action = "buy" if ev_qty > 0 else "sell"
         else:
             ev_action = None
+        raw_ev_sub_vals = []
+        for raw_ev_sub in (
+            ev_metrics.get("submitted_to_broker"),
+            ev.get("submitted_to_broker"),
+            ev_meta.get("submitted_to_broker"),
+        ):
+            if raw_ev_sub is not None:
+                if not isinstance(raw_ev_sub, bool):
+                    raw_ev_sub_vals = None
+                    break
+                raw_ev_sub_vals.append(raw_ev_sub)
+        if raw_ev_sub_vals is None or len(set(raw_ev_sub_vals)) > 1:
+            continue
+        ev_submitted = raw_ev_sub_vals[0] if raw_ev_sub_vals else False
 
         if lf_event_id is not None and lf_event_id != ev_eid:
             continue
@@ -2304,6 +2472,8 @@ def _verify_bff_last_fill_obj(
         ):
             continue
         if lf_action is not None and (ev_action is None or lf_action != ev_action):
+            continue
+        if lf_submitted is not None and lf_submitted is not ev_submitted:
             continue
         return
     raise _ContinuityFailure("bff_last_fill_mismatch")
@@ -3203,10 +3373,14 @@ def _verify_holdings_coverage(
     items_tel_false_rids = set()
     items_src_row_sum = 0
     items_with_src_row_count = 0
-    items_sym_without_src_row_count = 0
     runtime_sym_counts = {}
     runtime_src_counts = {}
+    runtime_pools = {}
+    runtime_personas = {}
     runtime_degraded_rids = set()
+    unattr_sym_items = []
+    unattr_sym_src_sum = 0
+    unattr_sym_without_src = 0
     for item in pbh_data["items"]:
         health = _inspect_holding_item_health(item)
         if health["is_degraded"]:
@@ -3226,13 +3400,27 @@ def _verify_holdings_coverage(
                 raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
             if has_sym and raw_item_src == 0 and not health["is_degraded"]:
                 raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+            if not has_sym and raw_item_src > 0:
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+            if raw_item_src > symbol_item_count:
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
             items_src_row_sum += raw_item_src
             items_with_src_row_count += 1
             if item_rid:
                 runtime_src_counts.setdefault(item_rid, set()).add(raw_item_src)
-        elif has_sym:
-            items_sym_without_src_row_count += 1
+        if has_sym and not item_rid:
+            unattr_sym_items.append(item)
+            if raw_item_src is not None:
+                unattr_sym_src_sum += raw_item_src
+            else:
+                unattr_sym_without_src += 1
         if item_rid:
+            raw_pool = item.get("capital_pool_id")
+            if isinstance(raw_pool, str) and raw_pool.strip():
+                runtime_pools.setdefault(item_rid, set()).add(raw_pool.strip())
+            raw_persona = item.get("persona_id")
+            if isinstance(raw_persona, str) and raw_persona.strip():
+                runtime_personas.setdefault(item_rid, set()).add(raw_persona.strip())
             if not has_sym:
                 items_unavail_rids.add(item_rid)
             else:
@@ -3271,14 +3459,52 @@ def _verify_holdings_coverage(
         if rt_src_val == 0 and rt_sym_cnt > 0 and rid_k not in runtime_degraded_rids:
             raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
 
+    source_row_count_unverified = False
     if source_row_val is not None:
         if items_with_src_row_count == len(pbh_data["items"]):
             if source_row_val != items_src_row_sum:
                 raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
-        else:
-            min_expected_src_rows = items_src_row_sum + items_sym_without_src_row_count
-            if source_row_val < min_expected_src_rows:
+        base_sq = sum(k * k for k in runtime_sym_counts.values())
+        if not unattr_sym_items:
+            if source_row_val != base_sq:
                 raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        else:
+            def _item_compatible_with_runtime(it, rid_k):
+                it_pool = it.get("capital_pool_id").strip() if isinstance(it.get("capital_pool_id"), str) else ""
+                it_pers = it.get("persona_id").strip() if isinstance(it.get("persona_id"), str) else ""
+                rt_pools = runtime_pools.get(rid_k) or set()
+                rt_pers = runtime_personas.get(rid_k) or set()
+                if it_pool and rt_pools and it_pool not in rt_pools:
+                    return False
+                if it_pers and rt_pers and it_pers not in rt_pers:
+                    return False
+                return True
+
+            u = len(unattr_sym_items)
+            if u == 1 and unattr_sym_without_src == 1:
+                compat_ks = [
+                    k for rid_k, k in runtime_sym_counts.items()
+                    if _item_compatible_with_runtime(unattr_sym_items[0], rid_k)
+                ]
+                possible = {base_sq + 1} | {base_sq + 2 * k + 1 for k in compat_ks}
+                if source_row_val not in possible:
+                    raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+                if len(possible) > 1:
+                    source_row_count_unverified = True
+            else:
+                min_expected = base_sq + unattr_sym_src_sum + unattr_sym_without_src
+                compat_max_k = max(
+                    (
+                        k for rid_k, k in runtime_sym_counts.items()
+                        if any(_item_compatible_with_runtime(it, rid_k) for it in unattr_sym_items)
+                    ),
+                    default=0,
+                )
+                max_expected = base_sq - (compat_max_k * compat_max_k) + ((compat_max_k + u) * (compat_max_k + u))
+                if source_row_val < min_expected or source_row_val > max_expected:
+                    raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+                if items_with_src_row_count < len(pbh_data["items"]):
+                    source_row_count_unverified = True
 
     unavail_rt_count = summary.get("positions_unavailable_runtime_count")
     if unavail_rt_count is not None and (
@@ -3405,6 +3631,67 @@ def _verify_holdings_coverage(
     expected_covered = matching_catalog_rids | {runtime_id} | items_runtime_ids
     if cov_rt < len(expected_covered):
         raise _ContinuityUnverifiable("bff_holdings_coverage_incomplete")
+    return source_row_count_unverified
+
+
+def _collect_tp_last_updated_source_timestamps(*, expected_binding, telemetry_summary, row):
+    """Collect known source timestamps matching management_read_models/service.py:1513-1536."""
+    rb_latest = (row.get("rollback_summary") or {}).get("latest") if isinstance(row.get("rollback_summary"), dict) else None
+    mon = row.get("paper_runtime_monitoring") if isinstance(row.get("paper_runtime_monitoring"), dict) else None
+    raw_candidates = (
+        expected_binding.get("last_updated_at"),
+        expected_binding.get("updated_at"),
+        expected_binding.get("started_at"),
+        expected_binding.get("created_at"),
+        telemetry_summary.get("last_heartbeat_at"),
+        telemetry_summary.get("last_event_at"),
+        telemetry_summary.get("collected_at"),
+        (rb_latest or {}).get("completed_at") if isinstance(rb_latest, dict) else None,
+        (rb_latest or {}).get("initiated_at") if isinstance(rb_latest, dict) else None,
+        mon.get("last_heartbeat_at") if isinstance(mon, dict) else None,
+        mon.get("ended_at") if isinstance(mon, dict) else None,
+        mon.get("started_at") if isinstance(mon, dict) else None,
+    )
+    parsed = []
+    for cand in raw_candidates:
+        if cand not in (None, "") and isinstance(cand, str):
+            dt = _parse_utc_timestamp(cand)
+            if dt is not None:
+                parsed.append(dt)
+    return parsed
+
+
+def _verify_tp_last_updated_at(
+    raw_lu,
+    *,
+    source_ts_list,
+    binding_effective_at_dt,
+    cand_last_ts,
+    is_after,
+    retired_at_dt,
+    tp_snap_at,
+    row_last_updated_at=None,
+):
+    if raw_lu in (None, ""):
+        return None
+    if not isinstance(raw_lu, str):
+        raise _ContinuityFailure("bff_telemetry_time_mismatch")
+    lu_dt = _parse_utc_timestamp(raw_lu)
+    if lu_dt is None:
+        return "bff_snapshot_time_unaligned"
+    if lu_dt < binding_effective_at_dt:
+        raise _ContinuityFailure("bff_telemetry_time_mismatch")
+    if source_ts_list and lu_dt < max(source_ts_list):
+        raise _ContinuityFailure("bff_telemetry_time_mismatch")
+    if cand_last_ts is not None and lu_dt < cand_last_ts:
+        raise _ContinuityFailure("bff_telemetry_time_mismatch")
+    if row_last_updated_at not in (None, ""):
+        row_lu_dt = _parse_utc_timestamp(row_last_updated_at)
+        if row_lu_dt is not None and lu_dt != row_lu_dt:
+            raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+    if lu_dt > tp_snap_at or (lu_dt < retired_at_dt if is_after else lu_dt > retired_at_dt):
+        return "bff_snapshot_time_unaligned"
+    return None
 
 
 def _verify_trading_pulse_rankings(
@@ -3420,6 +3707,9 @@ def _verify_trading_pulse_rankings(
     catalog_binding_to_runtime,
     cand_ledger,
     cand_last_ts,
+    cand_last_bid=None,
+    cand_last_events=(),
+    source_ts_list=(),
     tp_snap_at,
     retired_at_dt,
     binding_effective_at_dt,
@@ -3515,6 +3805,17 @@ def _verify_trading_pulse_rankings(
             if isinstance(raw_cnt, bool) or not isinstance(raw_cnt, int) or raw_cnt != cand_ledger["fill_count"]:
                 raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
 
+    if "last_fill" in rank_row and rank_row.get("last_fill") is not None:
+        _verify_bff_last_fill_obj(
+            rank_row.get("last_fill"),
+            identity=identity,
+            expected_persona=expected_persona,
+            cand_last_ts=cand_last_ts,
+            cand_last_bid=cand_last_bid,
+            cand_last_events=cand_last_events,
+            snapshot_captured_at_dt=known_captured_at_dt,
+            bff_snap_at=tp_snap_at,
+        )
     if "last_fill_at" in rank_row:
         _verify_bff_last_fill_at(
             rank_row.get("last_fill_at"),
@@ -3537,21 +3838,20 @@ def _verify_trading_pulse_rankings(
 
     defer_unverifiable = None
     raw_rlu = rank_row.get("last_updated_at")
-    if raw_rlu not in (None, ""):
-        if not isinstance(raw_rlu, str):
-            raise _ContinuityFailure("bff_telemetry_time_mismatch")
-        rlu_dt = _parse_utc_timestamp(raw_rlu)
-        if rlu_dt is None:
-            defer_unverifiable = "bff_snapshot_time_unaligned"
-        else:
-            if rlu_dt < binding_effective_at_dt:
-                raise _ContinuityFailure("bff_telemetry_time_mismatch")
-            if row_last_updated_at not in (None, ""):
-                row_lu_dt = _parse_utc_timestamp(row_last_updated_at)
-                if row_lu_dt is not None and rlu_dt != row_lu_dt:
-                    raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
-            if rlu_dt > tp_snap_at:
-                defer_unverifiable = "bff_snapshot_time_unaligned"
+    if "last_updated_at" in rank_row and raw_rlu in (None, "") and row_last_updated_at not in (None, ""):
+        raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+    rlu_unverifiable = _verify_tp_last_updated_at(
+        raw_rlu,
+        source_ts_list=source_ts_list,
+        binding_effective_at_dt=binding_effective_at_dt,
+        cand_last_ts=cand_last_ts,
+        is_after=is_after,
+        retired_at_dt=retired_at_dt,
+        tp_snap_at=tp_snap_at,
+        row_last_updated_at=row_last_updated_at,
+    )
+    if rlu_unverifiable is not None:
+        defer_unverifiable = rlu_unverifiable
 
     if "performance_context" in rank_row and rank_row.get("performance_context") is None:
         if row_perf_ctx and defer_unverifiable is None:
@@ -4114,6 +4414,21 @@ def _verify_bff_readbacks(
                         ):
                             raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
 
+                tp_lu_source_ts = _collect_tp_last_updated_source_timestamps(
+                    expected_binding=expected_binding,
+                    telemetry_summary=telemetry_summary,
+                    row=row,
+                )
+                row_lu_unverifiable = _verify_tp_last_updated_at(
+                    row.get("last_updated_at"),
+                    source_ts_list=tp_lu_source_ts,
+                    binding_effective_at_dt=binding_effective_at_dt,
+                    cand_last_ts=cand_last_ts,
+                    is_after=is_after,
+                    retired_at_dt=retired_at_dt,
+                    tp_snap_at=tp_snap_at,
+                )
+
                 _verify_bff_last_fill_at(
                     perf_ctx.get("last_fill_at"),
                     required=True,
@@ -4146,6 +4461,12 @@ def _verify_bff_readbacks(
                         if isinstance(v1, str) and isinstance(v2, str) and v1.strip() and v2.strip():
                             if v1.strip() != v2.strip():
                                 raise _ContinuityFailure("bff_last_fill_mismatch")
+                    if (
+                        isinstance(row_lf.get("submitted_to_broker"), bool)
+                        and isinstance(ts_lf.get("submitted_to_broker"), bool)
+                        and row_lf["submitted_to_broker"] is not ts_lf["submitted_to_broker"]
+                    ):
+                        raise _ContinuityFailure("bff_last_fill_mismatch")
                 _verify_bff_as_of(
                     row.get("as_of"),
                     secondary_as_of=perf_ctx.get("as_of"),
@@ -4240,6 +4561,9 @@ def _verify_bff_readbacks(
                     catalog_binding_to_runtime=catalog_binding_to_runtime,
                     cand_ledger=cand_ledger,
                     cand_last_ts=cand_last_ts,
+                    cand_last_bid=cand_last_bid,
+                    cand_last_events=cand_last_events,
+                    source_ts_list=tp_lu_source_ts,
                     tp_snap_at=tp_snap_at,
                     retired_at_dt=retired_at_dt,
                     binding_effective_at_dt=binding_effective_at_dt,
@@ -4257,6 +4581,8 @@ def _verify_bff_readbacks(
                     raise _ContinuityUnverifiable("bff_trading_pulse_telemetry_missing")
                 if rank_unverifiable is not None:
                     raise _ContinuityUnverifiable(rank_unverifiable)
+                if row_lu_unverifiable is not None:
+                    raise _ContinuityUnverifiable(row_lu_unverifiable)
                 if pending_tp_scope_unavailable:
                     raise _ContinuityUnverifiable("bff_surface_unavailable")
                 if pending_tp_summary_time_unaligned:
@@ -4614,7 +4940,7 @@ def _verify_bff_readbacks(
                     ):
                         raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
 
-                _verify_holdings_coverage(
+                pbh_src_count_unverified = _verify_holdings_coverage(
                     pbh,
                     catalog=catalog,
                     runtime_id=runtime_id,
@@ -4628,11 +4954,15 @@ def _verify_bff_readbacks(
                     _assert_positions_match(bff_holdings, cand_holdings, "bff_portfolio_book_holdings_mismatch")
                 if target_item_unavailable or pbh_surface_unavailable:
                     raise _ContinuityUnverifiable("bff_surface_unavailable")
-                return (
+                if (
                     missing_runtime_id_for_target
                     or unattributed_holding_for_target
                     or pbh_missing_scope_attr
-                )
+                ):
+                    return True
+                if pbh_src_count_unverified:
+                    raise _ContinuityUnverifiable("bff_holdings_coverage_unverified")
+                return False
 
             if _run_surface_with_candidates(
                 pbh_candidates, pbh_time_amb, pbh_ca_amb, _check_pbh_candidate,

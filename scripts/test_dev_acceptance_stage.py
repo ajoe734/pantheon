@@ -3229,8 +3229,14 @@ def _build_bff_bundle(
             # Explicitly flat books omit holding rows from data.items while keeping surface status ok.
             pass
     covered_runtime_count = len(accounts)
+    pbh_rt_counts = {}
+    for item in pbh_items:
+        rid = str(item.get("runtime_id") or "").strip()
+        if rid:
+            pbh_rt_counts[rid] = pbh_rt_counts.get(rid, 0) + 1
+    pbh_source_row_count = sum(cnt * cnt for cnt in pbh_rt_counts.values())
     pbh_source_coverage = {
-        "source_row_count": len(pbh_items),
+        "source_row_count": pbh_source_row_count,
         "runtime_count": covered_runtime_count,
         "telemetry_runtime_count": covered_runtime_count,
         "stale_row_count": 0,
@@ -8049,3 +8055,429 @@ def test_paper_ledger_replacement_continuity_enforces_tp_operator_scope_status_a
         expected_code="bff_telemetry_time_mismatch",
         target_rt="rt-3b65a843",
     )
+
+
+def _detach_scenario_snapshots(sc: dict) -> dict:
+    sc["before_snapshot"] = json.loads(json.dumps(sc["before_snapshot"]))
+    sc["after_snapshot"] = json.loads(json.dumps(sc["after_snapshot"]))
+    return sc
+
+
+def test_paper_ledger_replacement_continuity_verifies_all_explicit_inverse_pointers(tmp_path):
+    """Covers PR #8916 round-10 finding (1): check every explicit inverse pointer across catalogs and histories."""
+    mod = _load_paper_ledger_probe()
+
+    # Positive control: cutover omits inverse pointers on rb-cc-old / rb-qh-old while rb-hy-old keeps valid pointer.
+    sub_ok = tmp_path / "r10_f1_positive"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+    def _run_case(name: str, mutator, *, expected_code: str = "forward_lineage_mismatch", target_rt: str = "rt-3b65a843"):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["complete_proof"] is False and report["status"] == "failed", (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt]["status"] == "failed" and by_rt[target_rt]["code"] == expected_code, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    # Exact Codex counterexample 1: after.bindings[1] (active tip rb-hy-new) points back to predecessor rb-hy-old.
+    _run_case(
+        "after_tip_metadata_points_back_to_predecessor",
+        lambda sc: sc["after_snapshot"]["bindings"][1]["metadata"].__setitem__(
+            "replacement_binding_id", "rb-hy-old",
+        ),
+        expected_code="forward_lineage_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    # Exact Codex counterexample 2: before.bindings[0] (before tip rb-hy-old) points across accounts to rb-cc-new.
+    _run_case(
+        "before_tip_metadata_points_cross_account",
+        lambda sc: sc["before_snapshot"]["bindings"][0]["metadata"].__setitem__(
+            "replacement_binding_id", "rb-cc-new",
+        ),
+        expected_code="forward_lineage_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    # History-only explicit inverse pointer contradictions (catalog left valid).
+    _run_case(
+        "after_history_tip_metadata_points_back",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"]["bindings"][1]["metadata"].__setitem__(
+            "replacement_binding_id", "rb-hy-old",
+        ),
+        expected_code="history_lineage_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    _run_case(
+        "before_history_tip_metadata_points_cross_account",
+        lambda sc: sc["before_snapshot"]["histories"]["rt-3b65a843"]["bindings"][0]["metadata"].__setitem__(
+            "replacement_binding_id", "rb-cc-new",
+        ),
+        expected_code="history_lineage_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    # Catalog-only predecessor metadata wrong pointer while history omits top-level replacement_binding_id.
+    _run_case(
+        "after_catalog_predecessor_metadata_wrong_unrelated",
+        lambda sc: (
+            sc["after_snapshot"]["bindings"][0]["metadata"].__setitem__("replacement_binding_id", "rb-unrelated"),
+            sc["after_snapshot"]["histories"]["rt-3b65a843"]["bindings"][0].pop("replacement_binding_id", None),
+        ),
+        expected_code="forward_lineage_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    # Cross-account pointer into rb-cc-new fails both source (rt-3b65a843) and target (rt-3252fa75).
+    sub_cross = tmp_path / "after_catalog_predecessor_metadata_cross_account"
+    sc_cross = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_cross))
+    sc_cross["after_snapshot"]["bindings"][0]["metadata"]["replacement_binding_id"] = "rb-cc-new"
+    sc_cross["after_snapshot"]["histories"]["rt-3b65a843"]["bindings"][0].pop("replacement_binding_id", None)
+    res_cross = _run_continuity_cli(sub_cross, sc_cross)
+    assert res_cross.returncode == 1, res_cross.stdout + res_cross.stderr
+    by_rt_cross = {a["runtime_id"]: a for a in json.loads(res_cross.stdout)["accounts"]}
+    assert by_rt_cross["rt-3b65a843"]["code"] == "forward_lineage_mismatch"
+    assert by_rt_cross["rt-3252fa75"]["code"] == "forward_lineage_mismatch"
+    assert by_rt_cross["rt-ad81501b"]["status"] == "passed"
+
+    # Single-point audit() also rejects explicit inverse pointer contradictions.
+    sub_sp = tmp_path / "single_point_inverse_ptr"
+    sc_sp = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_sp))
+    sc_sp["after_snapshot"]["bindings"][1]["metadata"]["replacement_binding_id"] = "rb-hy-old"
+    with pytest.raises(ValueError, match="paper_account_forward_lineage_unverified"):
+        mod.audit(sc_sp["after_snapshot"], str(sc_sp["after_root"]), ["rt-3b65a843", "rt-3252fa75", "rt-ad81501b"])
+
+
+def test_paper_ledger_replacement_continuity_reconciles_pm12_source_row_count_without_item_field(tmp_path):
+    """Covers PR #8916 round-10 finding (2): exact pm12 k*k source_row_count check even when item field is omitted."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    # Exact Codex counterexample: remove runtime_binding_id, keep item.source_row_count omitted, set summary & coverage to 99 -> exit 1.
+    sub_cex = tmp_path / "r10_f2_codex_99_omitted_item_src"
+    sc_cex = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_cex))
+    pbh_cex = sc_cex["after_snapshot"]["portfolio_book_holdings"]
+    pbh_cex["data"]["items"][0].pop("runtime_binding_id", None)
+    assert "source_row_count" not in pbh_cex["data"]["items"][0]
+    pbh_cex["data"]["summary"]["source_row_count"] = 99
+    pbh_cex["data"]["summary"]["source_coverage"]["source_row_count"] = 99
+    res_cex = _run_continuity_cli(sub_cex, sc_cex)
+    assert res_cex.returncode == 1, res_cex.stdout + res_cex.stderr
+    assert all(
+        a["status"] == "failed" and a["code"] == "bff_portfolio_book_holdings_mismatch"
+        for a in json.loads(res_cex.stdout)["accounts"]
+    )
+
+    # Multi-holding book (k=2 on rt-3b65a843) with item.source_row_count omitted: 4 passes (exit 0), 2 or 99 fails (exit 1).
+    def _build_multi_no_item_src(sub: Path):
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        f1_second = _continuity_fill(
+            "ev-hy-2-2330", binding_id="rb-hy-old", runtime_id="rt-3b65a843", pool_id="pool-hy",
+            symbol="2330.TWSE", quantity=10.0, price=1000.0, created_at="2026-12-02T03:00:00Z",
+            ledger_fill_count=2, fee=14.25,
+            position_quantity_before=0.0, position_quantity_after=10.0, position_quantity=10.0,
+            cash_before=56938.73, cash_after=46924.48, ledger_cash=46924.48,
+        )
+        for snap_key, root_key, bind_idx in (
+            ("before_snapshot", "before_root", 0),
+            ("after_snapshot", "after_root", 1),
+        ):
+            sc[snap_key]["histories"]["rt-3b65a843"]["events"].append(dict(f1_second))
+            b_hy = sc[snap_key]["bindings"][bind_idx]
+            p_hy = sc[root_key] / paper_account_state_filename(b_hy)
+            if p_hy.exists():
+                p_hy.unlink()
+            l_hy, _ = _write_continuity_ledger(
+                sc[root_key], b_hy, sc[snap_key]["bindings"], sc[snap_key]["histories"]["rt-3b65a843"],
+            )
+            accounts = []
+            for idx, rid in enumerate(("rt-3b65a843", "rt-3252fa75", "rt-ad81501b")):
+                b_obj = sc[snap_key]["bindings"][idx if snap_key == "before_snapshot" else (idx * 2 + 1)]
+                l_obj = l_hy if rid == "rt-3b65a843" else json.loads(
+                    (sc[root_key] / paper_account_state_filename(b_obj)).read_text(encoding="utf-8"),
+                )
+                accounts.append({"binding": b_obj, "ledger": l_obj})
+            bff = _build_bff_bundle(accounts, snapshot_at=sc[snap_key]["captured_at"])
+            for k, v in bff.items():
+                sc[snap_key][k] = v
+        return _detach_scenario_snapshots(sc)
+
+    sub_multi_ok = tmp_path / "r10_f2_multi_k2_ok"
+    sc_multi_ok = _build_multi_no_item_src(sub_multi_ok)
+    assert sc_multi_ok["after_snapshot"]["portfolio_book_holdings"]["data"]["summary"]["source_row_count"] == 4
+    res_multi_ok = _run_continuity_cli(sub_multi_ok, sc_multi_ok)
+    assert res_multi_ok.returncode == 0, res_multi_ok.stdout + res_multi_ok.stderr
+    assert json.loads(res_multi_ok.stdout)["complete_proof"] is True
+
+    sub_multi_bad = tmp_path / "r10_f2_multi_k2_bad_2"
+    sc_multi_bad = _build_multi_no_item_src(sub_multi_bad)
+    sc_multi_bad["after_snapshot"]["portfolio_book_holdings"]["data"]["summary"]["source_row_count"] = 2
+    sc_multi_bad["after_snapshot"]["portfolio_book_holdings"]["data"]["summary"]["source_coverage"]["source_row_count"] = 2
+    res_multi_bad = _run_continuity_cli(sub_multi_bad, sc_multi_bad)
+    assert res_multi_bad.returncode == 1, res_multi_bad.stdout + res_multi_bad.stderr
+    assert all(
+        a["code"] == "bff_portfolio_book_holdings_mismatch"
+        for a in json.loads(res_multi_bad.stdout)["accounts"]
+    )
+
+    # Empty/flat book: summary source_row_count == 0 passes (exit 0), 1 fails (exit 1).
+    def _build_all_flat_scenario(sub: Path):
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub, zero_fill_flat=True))
+        for snap_key, root_key, bind_idx in (
+            ("before_snapshot", "before_root", 0),
+            ("after_snapshot", "after_root", 1),
+        ):
+            sc[snap_key]["histories"]["rt-3b65a843"]["events"] = []
+            b_hy = sc[snap_key]["bindings"][bind_idx]
+            p_hy = sc[root_key] / paper_account_state_filename(b_hy)
+            if p_hy.exists():
+                p_hy.unlink()
+            l_hy, _ = _write_continuity_ledger(
+                sc[root_key], b_hy, sc[snap_key]["bindings"], sc[snap_key]["histories"]["rt-3b65a843"],
+            )
+            accounts = []
+            for idx, rid in enumerate(("rt-3b65a843", "rt-3252fa75", "rt-ad81501b")):
+                b_obj = sc[snap_key]["bindings"][idx if snap_key == "before_snapshot" else (idx * 2 + 1)]
+                l_obj = l_hy if rid == "rt-3b65a843" else json.loads(
+                    (sc[root_key] / paper_account_state_filename(b_obj)).read_text(encoding="utf-8"),
+                )
+                accounts.append({"binding": b_obj, "ledger": l_obj})
+            bff = _build_bff_bundle(accounts, snapshot_at=sc[snap_key]["captured_at"])
+            for k, v in bff.items():
+                sc[snap_key][k] = v
+        return _detach_scenario_snapshots(sc)
+
+    sub_flat_ok = tmp_path / "r10_f2_all_flat_0_ok"
+    sc_flat_ok = _build_all_flat_scenario(sub_flat_ok)
+    assert sc_flat_ok["after_snapshot"]["portfolio_book_holdings"]["data"]["items"] == []
+    assert sc_flat_ok["after_snapshot"]["portfolio_book_holdings"]["data"]["summary"]["source_row_count"] == 0
+    res_flat_ok = _run_continuity_cli(sub_flat_ok, sc_flat_ok)
+    assert res_flat_ok.returncode == 0, res_flat_ok.stdout + res_flat_ok.stderr
+    assert json.loads(res_flat_ok.stdout)["complete_proof"] is True
+
+    sub_flat_bad = tmp_path / "r10_f2_all_flat_1_bad"
+    sc_flat_bad = _build_all_flat_scenario(sub_flat_bad)
+    sc_flat_bad["after_snapshot"]["portfolio_book_holdings"]["data"]["summary"]["source_row_count"] = 1
+    sc_flat_bad["after_snapshot"]["portfolio_book_holdings"]["data"]["summary"]["source_coverage"]["source_row_count"] = 1
+    res_flat_bad = _run_continuity_cli(sub_flat_bad, sc_flat_bad)
+    assert res_flat_bad.returncode == 1, res_flat_bad.stdout + res_flat_bad.stderr
+    assert all(
+        a["code"] == "bff_portfolio_book_holdings_mismatch"
+        for a in json.loads(res_flat_bad.stdout)["accounts"]
+    )
+
+    # Unattributed holding omitting source_row_count -> exit 77 attribution_missing.
+    sub_unattr_77 = tmp_path / "r10_f2_unattr_omitted_77"
+    sc_unattr_77 = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_unattr_77))
+    pbh_u = sc_unattr_77["after_snapshot"]["portfolio_book_holdings"]
+    pbh_u["data"]["items"].append({
+        "holding_id": ":2330.TWSE",
+        "symbol": "2330.TWSE",
+        "quantity": 10.0,
+        "deployment_stage": "paper",
+        "positions_status": "available",
+        "source_status": "ok",
+        "telemetry_available": True,
+    })
+    pbh_u["page_info"]["total"] = 2
+    pbh_u["data"]["summary"]["holding_count"] = 2
+    pbh_u["data"]["summary"]["source_row_count"] = 4
+    pbh_u["data"]["summary"]["source_coverage"]["source_row_count"] = 4
+    res_u77 = _run_continuity_cli(sub_unattr_77, sc_unattr_77)
+    assert res_u77.returncode == 77, res_u77.stdout + res_u77.stderr
+    assert all(
+        a["status"] == "unverifiable" and a["code"] == "attribution_missing"
+        for a in json.loads(res_u77.stdout)["accounts"]
+    )
+
+
+def test_paper_ledger_replacement_continuity_verifies_tp_last_updated_at_independently(tmp_path):
+    """Covers PR #8916 round-10 finding (3): validate trading_pulse last_updated_at against sources, fills, and snapshot."""
+    def _attach_rankings(sc: dict, *, last_updated_at: str):
+        tp_data = sc["after_snapshot"]["trading_pulse"]["data"]
+        rankings = []
+        for r in tp_data["runtime_rows"]:
+            r["last_updated_at"] = last_updated_at
+            tel = r.get("telemetry_summary") if isinstance(r.get("telemetry_summary"), dict) else {}
+            metrics = tel.get("metrics") if isinstance(tel.get("metrics"), dict) else {}
+            rankings.append({
+                "runtime_id": r["runtime_id"],
+                "runtime_binding_id": r["runtime_binding_id"],
+                "tenant_id": r["tenant_id"],
+                "capital_pool_id": r["capital_pool_id"],
+                "persona_id": r["persona_id"],
+                "deployment_stage": r["deployment_stage"],
+                "status": r["status"],
+                "initial_cash": r["initial_cash"],
+                "cash": r["cash"],
+                "fill_count": r["fill_count"],
+                "total_trades": metrics.get("total_trades"),
+                "last_fill_at": (r.get("performance_context") or {}).get("last_fill_at"),
+                "as_of": r["as_of"],
+                "last_updated_at": last_updated_at,
+                "performance_context": dict(r["performance_context"]),
+            })
+        tp_data["rankings"] = rankings
+
+    # Positive control: last_updated_at matches after_captured (2026-12-10T10:00:00Z) -> exit 0.
+    sub_ok = tmp_path / "r10_f3_positive"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    _attach_rankings(sc_ok, last_updated_at=sc_ok["after_captured"])
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+    def _run_case(name: str, mutator, *, expected_exit: int, expected_code: str, target_rt: str):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        _attach_rankings(sc, last_updated_at=sc["after_captured"])
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        expected_status = "unverifiable" if expected_exit == 77 else "failed"
+        assert report["complete_proof"] is False and report["status"] == expected_status, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt]["status"] == expected_status and by_rt[target_rt]["code"] == expected_code, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    # Exact Codex counterexample: set BOTH rt-ad81501b runtime_rows[2] and rankings[2] last_updated_at to 2026-12-09T11:00:00Z.
+    _run_case(
+        "qh_row_and_ranking_stale_2026_12_09T11",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2].__setitem__(
+                "last_updated_at", "2026-12-09T11:00:00Z",
+            ),
+            sc["after_snapshot"]["trading_pulse"]["data"]["rankings"][2].__setitem__(
+                "last_updated_at", "2026-12-09T11:00:00Z",
+            ),
+        ),
+        expected_exit=1,
+        expected_code="bff_telemetry_time_mismatch",
+        target_rt="rt-ad81501b",
+    )
+    # Even without rankings, stale row.last_updated_at < fill/collected_at fails closed -> exit 1.
+    _run_case(
+        "qh_row_only_stale_without_rankings",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"].pop("rankings", None),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2].__setitem__(
+                "last_updated_at", "2026-12-09T11:00:00Z",
+            ),
+        ),
+        expected_exit=1,
+        expected_code="bff_telemetry_time_mismatch",
+        target_rt="rt-ad81501b",
+    )
+    # rt-3b65a843 (no post-retirement fill) with last_updated_at earlier than telemetry collected_at -> exit 1.
+    _run_case(
+        "hy_row_and_ranking_earlier_than_telemetry_collected_at",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__(
+                "last_updated_at", "2026-12-09T11:00:00Z",
+            ),
+            sc["after_snapshot"]["trading_pulse"]["data"]["rankings"][0].__setitem__(
+                "last_updated_at", "2026-12-09T11:00:00Z",
+            ),
+        ),
+        expected_exit=1,
+        expected_code="bff_telemetry_time_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    # Future last_updated_at beyond tp_snap_at -> exit 77 bff_snapshot_time_unaligned.
+    _run_case(
+        "qh_row_and_ranking_future_after_snapshot",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2].__setitem__(
+                "last_updated_at", "2026-12-10T12:00:00Z",
+            ),
+            sc["after_snapshot"]["trading_pulse"]["data"]["rankings"][2].__setitem__(
+                "last_updated_at", "2026-12-10T12:00:00Z",
+            ),
+        ),
+        expected_exit=77,
+        expected_code="bff_snapshot_time_unaligned",
+        target_rt="rt-ad81501b",
+    )
+
+
+def test_paper_ledger_replacement_continuity_rejects_unfunded_and_submitted_to_broker_conflicts(tmp_path):
+    """Covers PR #8916 round-10 finding (4): unfunded history conflicts and last_fill submitted_to_broker parity."""
+    mod = _load_paper_ledger_probe()
+
+    # Exact Codex counterexample 1: after.histories["rt-3b65a843"].unfunded = True with fills & initial_cash -> exit 1.
+    sub_unf_after = tmp_path / "r10_f4_after_unfunded_conflict"
+    sc_unf_after = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_unf_after))
+    sc_unf_after["after_snapshot"]["histories"]["rt-3b65a843"]["unfunded"] = True
+    res_unf_after = _run_continuity_cli(sub_unf_after, sc_unf_after)
+    assert res_unf_after.returncode == 1, res_unf_after.stdout + res_unf_after.stderr
+    by_rt_ua = {a["runtime_id"]: a for a in json.loads(res_unf_after.stdout)["accounts"]}
+    assert by_rt_ua["rt-3b65a843"]["status"] == "failed" and by_rt_ua["rt-3b65a843"]["code"] == "history_unfunded_conflict"
+    assert by_rt_ua["rt-3252fa75"]["status"] == "passed" and by_rt_ua["rt-ad81501b"]["status"] == "passed"
+
+    # Before history unfunded=True with fills & initial_cash -> exit 1 history_unfunded_conflict.
+    sub_unf_before = tmp_path / "r10_f4_before_unfunded_conflict"
+    sc_unf_before = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_unf_before))
+    sc_unf_before["before_snapshot"]["histories"]["rt-3b65a843"]["unfunded"] = True
+    res_unf_before = _run_continuity_cli(sub_unf_before, sc_unf_before)
+    assert res_unf_before.returncode == 1, res_unf_before.stdout + res_unf_before.stderr
+    by_rt_ub = {a["runtime_id"]: a for a in json.loads(res_unf_before.stdout)["accounts"]}
+    assert by_rt_ub["rt-3b65a843"]["code"] == "history_unfunded_conflict"
+
+    # Replaced multi-binding zero-fill account cannot claim unfunded=True even with initial_cash=None -> exit 1 (not 77).
+    sub_unf_zero = tmp_path / "r10_f4_replaced_zero_fill_unfunded"
+    sc_unf_zero = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_unf_zero, zero_fill_flat=True))
+    sc_unf_zero["after_snapshot"]["histories"]["rt-3252fa75"]["unfunded"] = True
+    sc_unf_zero["after_snapshot"]["histories"]["rt-3252fa75"]["initial_cash"] = None
+    res_unf_zero = _run_continuity_cli(sub_unf_zero, sc_unf_zero)
+    assert res_unf_zero.returncode == 1, res_unf_zero.stdout + res_unf_zero.stderr
+    by_rt_uz = {a["runtime_id"]: a for a in json.loads(res_unf_zero.stdout)["accounts"]}
+    assert by_rt_uz["rt-3252fa75"]["code"] == "history_unfunded_conflict"
+
+    # Single-point audit() also rejects unfunded=True on funded/fill history.
+    with pytest.raises(ValueError, match="paper_account_unfunded_history_conflict"):
+        mod.audit(
+            sc_unf_after["after_snapshot"],
+            str(sc_unf_after["after_root"]),
+            ["rt-3b65a843", "rt-3252fa75", "rt-ad81501b"],
+        )
+
+    # Exact Codex counterexample 2: rt-ad81501b last fill metrics.submitted_to_broker=False vs row.last_fill.submitted_to_broker=True -> exit 1.
+    sub_sb_bad = tmp_path / "r10_f4_submitted_to_broker_conflict"
+    sc_sb_bad = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_sb_bad))
+    sc_sb_bad["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["metrics"]["submitted_to_broker"] = False
+    sc_sb_bad["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2]["last_fill"]["submitted_to_broker"] = True
+    res_sb_bad = _run_continuity_cli(sub_sb_bad, sc_sb_bad)
+    assert res_sb_bad.returncode == 1, res_sb_bad.stdout + res_sb_bad.stderr
+    by_rt_sb = {a["runtime_id"]: a for a in json.loads(res_sb_bad.stdout)["accounts"]}
+    assert by_rt_sb["rt-ad81501b"]["status"] == "failed" and by_rt_sb["rt-ad81501b"]["code"] == "bff_last_fill_mismatch"
+    assert by_rt_sb["rt-3b65a843"]["status"] == "passed" and by_rt_sb["rt-3252fa75"]["status"] == "passed"
+
+    # Reverse conflict: paper sandbox fill submitted_to_broker=True vs BFF last_fill submitted_to_broker=False -> exit 1.
+    sub_sb_rev = tmp_path / "r10_f4_submitted_to_broker_reverse_conflict"
+    sc_sb_rev = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_sb_rev))
+    sc_sb_rev["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["metrics"]["submitted_to_broker"] = True
+    sc_sb_rev["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2]["last_fill"]["submitted_to_broker"] = False
+    res_sb_rev = _run_continuity_cli(sub_sb_rev, sc_sb_rev)
+    assert res_sb_rev.returncode == 1, res_sb_rev.stdout + res_sb_rev.stderr
+    by_rt_sr = {a["runtime_id"]: a for a in json.loads(res_sb_rev.stdout)["accounts"]}
+    assert by_rt_sr["rt-ad81501b"]["code"] == "bff_last_fill_mismatch"
+
+    # Positive paper sandbox control: metrics.submitted_to_broker=True matches row.last_fill and telemetry_summary.last_fill -> exit 0.
+    sub_sb_ok = tmp_path / "r10_f4_paper_sandbox_positive"
+    sc_sb_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_sb_ok))
+    sc_sb_ok["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["metrics"]["submitted_to_broker"] = True
+    sc_sb_ok["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2]["last_fill"]["submitted_to_broker"] = True
+    sc_sb_ok["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2]["telemetry_summary"]["last_fill"] = {
+        "at": sc_sb_ok["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["created_at"],
+        "submitted_to_broker": True,
+    }
+    res_sb_ok = _run_continuity_cli(sub_sb_ok, sc_sb_ok)
+    assert res_sb_ok.returncode == 0, res_sb_ok.stdout + res_sb_ok.stderr
+    assert json.loads(res_sb_ok.stdout)["complete_proof"] is True
