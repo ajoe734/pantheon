@@ -2191,7 +2191,8 @@ class TestValuationFailureProjection(unittest.TestCase):
 
     def test_failure_scoped_to_missing_symbols(self):
         store = self._store()
-        store.project_event(_fill_event(symbol="2317.TW", qty=1.0, price=100.0))
+        # A second fill is a second event: the synthetic id comes from created_at (3b-1 counts by event id).
+        store.project_event(_fill_event(symbol="2317.TW", qty=1.0, price=100.0, created_at="2026-05-01T00:02:00Z"))
         store.project_event(_valuation_event([_mark(symbol="2317.TW", price=101.0)], event_id="o"))
         summary = store.project_event(
             self._perf_heartbeat("2026-10-21T04:00:00Z", missing_symbols=["2330.TW"])

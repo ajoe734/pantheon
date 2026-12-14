@@ -1,0 +1,76 @@
+{
+  "task_id": "GATE-MARKET-FUNDAMENTALS-WIRING-20261212-DEV",
+  "development_for": "GATE-MARKET-FUNDAMENTALS-WIRING-20261212",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_dev_sha": "ae0e9b9dd50fe4a93f337366bc351c52371d2542",
+  "code_commit_sha": "49492bfde28b9e086794889a333f91c7569ab7f9",
+  "review": "The canonical owner handoff binds the PR head including this manifest for independent review by Antigravity.",
+  "acceptance": {
+    "storage": "_partitions resolves the two fundamentals via DatasetSpec.normalized_dataset. The quarterly source ref names normalized/tw_financial_statement. _read_observations and observations_from_row take tw_quarterly_statements.",
+    "selection": "Within one catalogue dataset, group by canonical symbol, field and event date. Compare parsed ingest instants from the normalized row or metadata. Ignore missing or malformed ingest times. On equal instants keep the first row in sorted file order. Preserve the selected observation's availability, value, ingest, entity, lag and supplied source_id, source_dataset and value_revision.",
+    "pool": "build_candidate_pool_market consumes both datasets using the shared reader. Its feature payload keeps event_time, available_time and value. The offline test compares bars and sessions with the price-only build.",
+    "runtime": "One local selection map per read, at most one entry per distinct symbol/field/event in that dataset. No new cache, schedule or persistent writer. The existing eight-entry pool cache is unchanged."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_gate_market_fundamentals.py --tb=line",
+      "at": "407110a39bf2a9b74f5d0ff07e16b8910befba91",
+      "exit": 1,
+      "expected": "3 failures before repair. Reversed monthly reads differed, quarterly lookup returned zero paths and pool construction raised CandidatePoolMarketNeedsData."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_gate_market_fundamentals.py",
+      "exit": 0,
+      "passed": 4,
+      "at": "f8e7da004ed296bbaeb9811231230f490014f272"
+    },
+    {
+      "command": "timeout -k 15s 1200s .venv-pantheon/bin/python3 -m pytest -q -n 4 --dist=loadfile services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_governed_market_dataset.py services/research/tests/test_template_demand_search.py --tb=short",
+      "exit": 0,
+      "passed": 127,
+      "seconds": 643.52,
+      "warnings": 548,
+      "prior_attempt": "480s batch exited 124. Only the full rerun is counted.",
+      "at": "f8e7da004ed296bbaeb9811231230f490014f272"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_gate_market_fundamentals.py services/source_ingestion/tests/{test_candidate_pool_market_feed,test_feature_catalogue,test_finmind_fundamentals}.py --tb=short",
+      "exit": 0,
+      "passed": 91,
+      "seconds": 56.56
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300",
+      "environment": "TemporaryDirectory under /dev/shm for TMPDIR, SOURCE_INGEST_TEST_POSTGRES_DSN from scripts.disposable_container.postgres_container (PostgreSQL 16 Alpine). Both cleaned up.",
+      "collected": 4284,
+      "ran": 4284,
+      "passed": 4274,
+      "skipped": 10,
+      "failed": 0,
+      "exit": 0,
+      "shard_exit": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "seconds": 1016,
+      "max_case_seconds": 224.171,
+      "prior_attempt": "Pre-rebase batch exceeded the 1420s wrapper timeout (exit 1). No partial results counted."
+    }
+  ],
+  "integration": "After merge Antigravity can call _read_observations(_partitions(root, dataset), dataset) from market_from_dataset and extend services/research/tests/test_gate_market_fundamentals.py. The parent owns gate coverage holds, evaluator fallback, full Research regression, memory and timing measurements and read-only hosted acceptance. Codex reviews only the later Antigravity changes.",
+  "residual_findings": [
+    "Provider-latest restatements can introduce look-ahead bias. A statutory availability time cannot establish the first-released value. The reader retains value_revision. Existing RC2 market-data finding belongs to cb4f6795."
+  ],
+  "pre_rebase": {
+    "base": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
+    "code": "f8e7da004ed296bbaeb9811231230f490014f272",
+    "change": "dev advanced by #8876 (telemetry, paper probe and evidence). Reader and fixture blobs match before and after rebase."
+  }
+}

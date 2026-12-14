@@ -2457,3 +2457,813 @@ def test_pg16_decision_and_shadow_handoff_preserve_owner_boundary_and_retry_unde
     assert wd2.status_code == 200, wd2.text
     assert wd2.json()["data"] == wd1.json()["data"]
 
+
+# ---------------------------------------------------------------------------
+# AGORA-VIZ-R2-LIB-SEARCH-RESTORE-BE-20261212:
+# 260k-row selective GIN search plans, ACL/multilingual/cursor parity,
+# upgrade backfill compatibility, and isolated pg_dump -> pg_restore verification
+# ---------------------------------------------------------------------------
+
+
+def _pg_dump_and_restore(source_dsn: str, schema: str, restore_db: str, dump_path) -> tuple[int, str]:
+    import hashlib
+    import shutil
+    import subprocess
+    import urllib.parse
+    from scripts.disposable_container import label_args
+
+    parsed = urllib.parse.urlparse(source_dsn)
+    host = parsed.hostname or "127.0.0.1"
+    port = str(parsed.port or 5432)
+    user = parsed.username or "postgres"
+    db_name = parsed.path.lstrip("/") or "postgres"
+    password = parsed.password or ""
+
+    if shutil.which("pg_dump") and shutil.which("pg_restore"):
+        env = {**os.environ, "PGPASSWORD": password} if password else dict(os.environ)
+        subprocess.run(
+            ["pg_dump", "-h", host, "-p", port, "-U", user, "-d", db_name, "-n", schema, "-Fc", "-f", str(dump_path)],
+            env=env, capture_output=True, check=True,
+        )
+        subprocess.run(
+            ["pg_restore", "-h", host, "-p", port, "-U", user, "-d", restore_db, "--clean", "--if-exists", "--no-owner", str(dump_path)],
+            env=env, capture_output=True, check=True,
+        )
+    else:
+        dump_res = subprocess.run(
+            [
+                "docker", "run", "--rm", "--network", "host", *label_args("agora-pg-dump", 1),
+                "-e", f"PGPASSWORD={password}", "postgres:16-alpine",
+                "pg_dump", "-h", host, "-p", port, "-U", user, "-d", db_name, "-n", schema, "-Fc",
+            ],
+            capture_output=True, check=True,
+        )
+        dump_path.write_bytes(dump_res.stdout)
+        subprocess.run(
+            [
+                "docker", "run", "--rm", "-i", "--network", "host", *label_args("agora-pg-restore", 1),
+                "-e", f"PGPASSWORD={password}", "postgres:16-alpine",
+                "pg_restore", "-h", host, "-p", port, "-U", user, "-d", restore_db, "--clean", "--if-exists", "--no-owner",
+            ],
+            input=dump_path.read_bytes(), capture_output=True, check=True,
+        )
+
+    raw = dump_path.read_bytes()
+    assert len(raw) > 0
+    return len(raw), hashlib.sha256(raw).hexdigest()
+
+
+def test_pg16_selective_260k_search_uses_gin_for_count_and_page_and_preserves_substring_semantics():
+    """Reproduce 260,000 thin rows / 52 selective matches on PG16: GIN idx_lib_search_tsv for count + page."""
+    import psycopg
+
+    schema = _schema()
+    try:
+        store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f"""
+                WITH src AS (
+                    SELECT
+                        g,
+                        CASE
+                            WHEN g <= 40 THEN 'rareneedle momentum alpha widget ' || g
+                            WHEN g <= 52 THEN 'rareneedle 台積電均線策略 btc-usd_v2.1 widget ' || g
+                            WHEN g > 250000 AND g <= 250020 THEN 'rareneedle foreign tenant decoy ' || g
+                            ELSE 'common desk panel monitor widget ' || g
+                        END AS stext
+                    FROM generate_series(1, 260000) AS g
+                )
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                )
+                SELECT
+                    'rel:librel_' || lpad(g::text, 12, '0'),
+                    CASE WHEN g <= 250000 THEN 't1' ELSE 't2' END,
+                    'shared_release',
+                    NULL,
+                    'libast_' || lpad(g::text, 12, '0'),
+                    'librel_' || lpad(g::text, 12, '0'),
+                    'tenant_published',
+                    'widget',
+                    ARRAY['builtin']::text[],
+                    ARRAY['agora.strategy.summary']::text[],
+                    'u_pub_' || (g % 50),
+                    ARRAY['quant']::text[],
+                    ARRAY['general']::text[],
+                    'compatible',
+                    {library_pg._search_vector_sql_expr("stext")},
+                    jsonb_build_object(
+                        'assetId', 'libast_' || lpad(g::text, 12, '0'),
+                        'releaseId', 'librel_' || lpad(g::text, 12, '0'),
+                        'title', CASE WHEN g <= 52 THEN 'rareneedle ' || g ELSE 'panel ' || g END,
+                        'assetKind', 'widget',
+                        'visibility', 'tenant_published'
+                    ),
+                    TIMESTAMP WITH TIME ZONE '2026-06-01 00:00:00+00' + (g || ' seconds')::interval,
+                    jsonb_build_object('search_text', stext)
+                FROM src
+            """)
+            conn.commit()
+            conn.execute(f'ANALYZE "{schema}"."library_search_index"')
+            conn.commit()
+
+            # Verify normal planner settings (never forced via enable_seqscan=off)
+            assert conn.execute("SHOW enable_seqscan").fetchone()[0] == "on"
+            assert conn.execute("SHOW enable_bitmapscan").fetchone()[0] == "on"
+            assert conn.execute("SHOW enable_indexscan").fetchone()[0] == "on"
+
+            repo = PostgresLibraryRepository(schema, connect=lambda: psycopg.connect(_dsn()))
+            scope = AuthenticatedScope(tenant_id="t1", user_id="u2")
+            for q_text, expected_count in (
+                ("rareneedle", 52),
+                ("eedle", 52),
+                ("均線", 12),
+                ("usd_v2", 12),
+                ("eedle momen", 40),
+            ):
+                where, params = repo._where(scope, LibrarySearchQuery(scope="all", q=q_text, limit=20))
+                tbl = repo._t("library_search_index")
+                count_sql = f"SELECT count(*) FROM {tbl} s WHERE {where}"
+                page_sql = (
+                    "SELECT s.projection_json, to_char(s.updated_at AT TIME ZONE 'UTC', "
+                    "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), s.search_row_id "
+                    f"FROM {tbl} s WHERE {where} ORDER BY s.updated_at DESC, s.search_row_id DESC LIMIT %(lim)s"
+                )
+                count_plan = "\n".join(r[0] for r in conn.execute("EXPLAIN (ANALYZE, BUFFERS) " + count_sql, params).fetchall())
+                page_plan = "\n".join(
+                    r[0] for r in conn.execute("EXPLAIN (ANALYZE, BUFFERS) " + page_sql, {**params, "lim": 21}).fetchall()
+                )
+                assert "idx_lib_search_tsv" in count_plan, count_plan
+                assert "idx_lib_search_tsv" in page_plan, page_plan
+                assert "Rows Removed by Filter: 249" not in count_plan, count_plan
+                assert "Rows Removed by Filter: 249" not in page_plan, page_plan
+                assert conn.execute(count_sql, params).fetchone()[0] == expected_count
+
+            # Walk all 52 selective matches across 3 pages with cursor continuity (t2 decoys excluded)
+            seen, cursor, pages = [], None, 0
+            while True:
+                res = repo.search(scope, LibrarySearchQuery(scope="all", q="rareneedle", limit=20, cursor=cursor))
+                assert res.total == 52
+                seen.extend(item["assetId"] for item in res.items)
+                pages += 1
+                cursor = res.next_cursor
+                if not cursor:
+                    break
+            assert pages == 3
+            assert len(seen) == 52 and len(set(seen)) == 52
+            assert all(int(aid.split("_")[1]) <= 52 for aid in seen)
+    finally:
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_pg16_search_acl_revoked_grants_partial_multilingual_and_cursor_parity():
+    """Verify PG vs Memory parity across tenants, role/group/user grants, revocations, multilingual/punctuation, and tie cursors."""
+    schema = _schema()
+    try:
+        clock = Clock("2026-06-22T10:00:00Z")
+        store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        client = make_app(store, clock)
+        ws_t1_u1 = make_workspace(client, "u1", "t1", strategy="s-t1-u1")
+        ws_t1_u2 = make_workspace(client, "u2", "t1", strategy="s-t1-u2")
+        ws_t2_u9 = make_workspace(client, "u9", "t2", strategy="s-t2-u9")
+
+        # Private asset for u1 (invisible to u2)
+        a_priv, _ = create_widget(client, ws_t1_u1, user="u1", tenant="t1", title="Needle Secret Private")
+        # Shared release with user grant to u2 (later revoked) + role grant to analyst + group grant to desk_alpha
+        a_sh, e_sh = create_widget(client, ws_t1_u1, user="u1", tenant="t1", title="Needle Shared Alpha", tags=["btc-usd_v2.1"])
+        rel_sh = publish(client, a_sh, e_sh, "shared").json()["data"]["release"]
+        e_sh = client.get(f"{A}/assets/{a_sh['assetId']}", headers=h("u1", "t1")).headers["etag"]
+        g_user = client.put(
+            f"{A}/assets/{a_sh['assetId']}/grants",
+            headers=h("u1", "t1", **{**K(), "If-Match": e_sh}),
+            json={"principalType": "user", "principalId": "u2", "permission": "view"},
+        ).json()["data"]["grant"]
+        e_sh = client.get(f"{A}/assets/{a_sh['assetId']}", headers=h("u1", "t1")).headers["etag"]
+        client.put(
+            f"{A}/assets/{a_sh['assetId']}/grants",
+            headers=h("u1", "t1", **{**K(), "If-Match": e_sh}),
+            json={"principalType": "role", "principalId": "analyst", "permission": "view"},
+        )
+        e_sh = client.get(f"{A}/assets/{a_sh['assetId']}", headers=h("u1", "t1")).headers["etag"]
+        client.put(
+            f"{A}/assets/{a_sh['assetId']}/grants",
+            headers=h("u1", "t1", **{**K(), "If-Match": e_sh}),
+            json={"principalType": "group", "principalId": "desk_alpha", "permission": "view"},
+        )
+        # u2 bookmarks shared asset in collection
+        assert client.post(
+            f"{A}/collections",
+            headers=h("u2", "t1", **K()),
+            json={"assetId": a_sh["assetId"], "releaseId": rel_sh["releaseId"]},
+        ).status_code == 201
+
+        # Multilingual + punctuation tenant_published assets at same timestamp (tests tie cursor continuity)
+        a_cjk, e_cjk = create_widget(client, ws_t1_u1, user="u1", tenant="t1", title="台積電均線策略 Needle", tags=["a'b\\c:*&"])
+        publish(client, a_cjk, e_cjk, "tenant_published")
+        a_acc, e_acc = create_widget(client, ws_t1_u2, user="u2", tenant="t1", title="Café Naïve Résumé 日本語テスト")
+        publish(client, a_acc, e_acc, "tenant_published", user="u2")
+        # Foreign tenant decoy
+        create_widget(client, ws_t2_u9, user="u9", tenant="t2", title="Needle Foreign 台積電均線策略")
+
+        def build_twin():
+            mem = TradingRoomStore()
+            with store._connect() as conn:
+                for attr, tbl in library_pg._BACKFILL_TABLE_MAP:
+                    spec = library_pg.TABLE_SPECS[tbl]
+                    recs = conn.execute(f'SELECT {spec.select_list()} FROM "{schema}"."{tbl}"').fetchall()
+                    bucket = {}
+                    for rec in recs:
+                        row = library_pg.row_from_record(spec, rec)
+                        key = row[spec.pk[0]]
+                        if spec.key_outside_row:
+                            del row[spec.pk[0]]
+                        bucket[key] = row
+                    setattr(mem, attr, bucket)
+            return MemoryLibraryRepository(mem)
+
+        repo = PostgresLibraryRepository(schema, connect=store._connect)
+
+        def walk_ids(r, sc, **kw):
+            out, cursor = [], None
+            while True:
+                p = r.search(sc, LibrarySearchQuery(limit=2, cursor=cursor, **kw))
+                out.extend(i["assetId"] for i in p.items)
+                if not p.next_cursor:
+                    return out, p.total
+                cursor = p.next_cursor
+
+        def assert_parity(sc, **kw):
+            twin = build_twin()
+            pg_res = walk_ids(repo, sc, **kw)
+            mem_res = walk_ids(twin, sc, **kw)
+            assert pg_res == mem_res, f"Mismatch for {sc} {kw}: PG={pg_res} MEM={mem_res}"
+            return pg_res
+
+        sc_u2 = AuthenticatedScope(tenant_id="t1", user_id="u2")
+        sc_role = AuthenticatedScope(tenant_id="t1", user_id="u3", roles=("analyst",))
+        sc_group = AuthenticatedScope(tenant_id="t1", user_id="u4", groups=("desk_alpha",))
+        sc_t2 = AuthenticatedScope(tenant_id="t2", user_id="u9")
+
+        assert assert_parity(sc_u2, scope="all", q="eedle")[1] == 2  # a_sh + a_cjk (never a_priv or t2)
+        assert assert_parity(sc_u2, scope="shared", q="usd_v2")[1] == 1
+        assert assert_parity(sc_u2, scope="tenant", q="均線")[1] == 1
+        assert assert_parity(sc_u2, scope="tenant", q="a'b\\c:*&")[1] == 1
+        assert assert_parity(sc_u2, scope="tenant", q="naïv 日本語")[1] == 1
+        assert assert_parity(sc_u2, scope="collection", q="eedle")[1] == 1
+        assert assert_parity(sc_u2, scope="mine", q="café")[1] == 2  # private_asset + published shared_release
+        assert assert_parity(sc_u2, scope="all")[1] == 4  # u2 private/drafts (a_acc priv + rel) + a_sh + a_cjk
+        assert assert_parity(sc_role, scope="shared", q="eedle")[1] == 1
+        assert assert_parity(sc_group, scope="shared", q="eedle")[1] == 1
+        assert assert_parity(sc_t2, scope="all", q="均線")[1] == 1
+
+        # Revoke u2's direct grant -> u2 loses shared + collection visibility immediately; role/group users keep access
+        assert client.delete(f"{A}/assets/{a_sh['assetId']}/grants/{g_user['grantId']}", headers=h("u1", "t1", **K())).status_code == 200
+        assert assert_parity(sc_u2, scope="shared", q="eedle")[1] == 0
+        assert assert_parity(sc_u2, scope="collection", q="eedle")[1] == 0
+        assert assert_parity(sc_u2, scope="all", q="eedle")[1] == 1  # only a_cjk remains
+        assert assert_parity(sc_role, scope="shared", q="eedle")[1] == 1
+        assert assert_parity(sc_group, scope="shared", q="eedle")[1] == 1
+        # Negative control: invalid cursor fails 422 over HTTP
+        bad_cur = client.get(f"{A}/search", headers=h("u2", "t1"), params={"cursor": "bad-cursor"})
+        assert bad_cur.status_code == 422
+    finally:
+        import psycopg
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_pg16_search_vector_upgrade_compatibility_without_rewriting_001():
+    """Pre-upgrade rows lacking ^ng1 backfill idempotently on boot without altering 001_agora_library_and_idempotency.sql."""
+    import psycopg
+
+    schema = _schema()
+    try:
+        store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        client = make_app(store, Clock())
+        ws = make_workspace(client)
+        a1, e1 = create_widget(client, ws, title="RareNeedle 台積電均線策略", tags=["btc-usd_v2.1"])
+        publish(client, a1, e1, "tenant_published")
+
+        expected_001 = library_pg.migration_digest(library_pg.migration_files()[0])
+        ledger_001 = _q(schema, "SELECT sha256 FROM {s}.trading_room_schema_migrations WHERE version='001_agora_library_and_idempotency.sql'")[0][0].strip()
+        assert ledger_001 == expected_001
+
+        # Drop trigger before simulating pre-upgrade legacy search_vector (otherwise trigger re-enriches immediately)
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP TRIGGER IF EXISTS "{library_pg.SEARCH_VECTOR_NGRAM_TRIGGER_NAME}" ON "{schema}"."library_search_index"')
+            conn.execute(
+                f"UPDATE \"{schema}\".library_search_index SET search_vector = to_tsvector('simple', coalesce(extra->>'search_text', ''))"
+            )
+            conn.commit()
+            assert conn.execute(
+                f"SELECT count(*) FROM \"{schema}\".library_search_index WHERE search_vector @@ '''^ng1'''::tsquery"
+            ).fetchone()[0] == 0
+
+        # Rebooting store triggers run_migrations -> trigger install + backfill without MigrationDigestMismatch
+        upgraded = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), Clock())
+        assert _q(
+            schema,
+            "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = 'library_search_index' AND t.tgname = %s AND NOT t.tgisinternal",
+            (schema, library_pg.SEARCH_VECTOR_NGRAM_TRIGGER_NAME),
+        )[0][0] == 1
+        assert _q(schema, "SELECT count(*) FROM {s}.library_search_index WHERE NOT (search_vector @@ '''^ng1'''::tsquery)")[0][0] == 0
+        # Existing simple tsvector queries still work
+        assert _q(schema, "SELECT count(*) FROM {s}.library_search_index WHERE search_vector @@ plainto_tsquery('simple', 'widget')")[0][0] >= 1
+        # Idempotent second backfill updates 0 rows
+        with psycopg.connect(_dsn()) as conn:
+            assert library_pg.backfill_search_vector_ngrams(conn, schema) == 0
+        # HTTP search finds infix, CJK, and punctuation tokens after upgrade
+        for q_val in ("eedle", "均線", "usd_v2"):
+            r = upgraded.get(f"{A}/search", headers=h(), params={"q": q_val, "scope": "tenant"})
+            assert r.status_code == 200 and r.json()["data"]["total"] == 1
+
+        # Exact lexeme-set parity between Python search_vector_grams() and PG16 trigger/backfill across all 29 Python whitespace code points
+        all_ws_chars = [chr(i) for i in range(0x110000) if chr(i).isspace()]
+        assert len(all_ws_chars) == 29
+        ws_sample = (
+            "".join(f"t{idx}{ch}" for idx, ch in enumerate(all_ws_chars))
+            + "tend a\x0eb\x1bc\x21d\u200be 台積電\u00a0均線\u2007策略\u202falpha\u1680beta\u001cgamma"
+        )
+        expected_grams = set(library_pg.search_vector_grams(ws_sample))
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'ws_parity_row', 't_ws', 'shared_release', NULL, 'ast_ws', 'rel_ws',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u_ws',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', %s),
+                    '{{}}'::jsonb, now(), jsonb_build_object('search_text', %s::text)
+                )
+                """,
+                (ws_sample, ws_sample),
+            )
+            pg_grams = {
+                r[0]
+                for r in conn.execute(
+                    f"""
+                    SELECT lex FROM "{schema}"."library_search_index",
+                    LATERAL unnest(tsvector_to_array(search_vector)) AS lex
+                    WHERE search_row_id = 'ws_parity_row' AND (lex = '^ng1' OR lex LIKE '~%%')
+                    """
+                ).fetchall()
+            }
+            assert pg_grams == expected_grams
+    finally:
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_pg16_mixed_version_old_writer_insert_and_update_after_backfill_no_reboot():
+    """Blue/green mixed-version cutover: old-shape INSERT and ON CONFLICT UPDATE after backfill stay searchable without reboot."""
+    import psycopg
+
+    schema = _schema()
+    try:
+        # 1. Seed pre-upgrade row without trigger or ^ng1 (exact aaa87b710 writer shape)
+        store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP TRIGGER IF EXISTS "{library_pg.SEARCH_VECTOR_NGRAM_TRIGGER_NAME}" ON "{schema}"."library_search_index"')
+            pre_text = "precutoverneedle alpha widget"
+            conn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'rel:librel_pre', 't1', 'shared_release', NULL, 'libast_pre', 'librel_pre',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u1',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', %s),
+                    '{{"assetId":"libast_pre","releaseId":"librel_pre","title":"PreCutoverNeedle"}}'::jsonb,
+                    TIMESTAMPTZ '2026-06-22T10:00:00Z', jsonb_build_object('search_text', %s::text)
+                )
+                """,
+                (pre_text, pre_text),
+            )
+            conn.commit()
+
+        # 2. Boot new color (installs BEFORE INSERT OR UPDATE trigger + runs one-time backfill)
+        new_store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        new_client = make_app(new_store, Clock())
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "precutover"}).json()["data"]["total"] == 1
+
+        # 3. Old writer (no ^ng1) inserts DuringCutoverNeedle AFTER backfill, with NO reboot
+        during_text = "duringcutoverneedle beta widget"
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'rel:librel_during', 't1', 'shared_release', NULL, 'libast_during', 'librel_during',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u1',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', %s),
+                    '{{"assetId":"libast_during","releaseId":"librel_during","title":"DuringCutoverNeedle"}}'::jsonb,
+                    TIMESTAMPTZ '2026-06-22T10:01:00Z', jsonb_build_object('search_text', %s::text)
+                )
+                """,
+                (during_text, during_text),
+            )
+            conn.commit()
+
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "duringcutover"}).json()["data"]["total"] == 1
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "needle"}).json()["data"]["total"] == 2
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1")).json()["data"]["total"] == 2
+
+        # 4. Old writer re-upserts existing row without grams (publish/update during blue/green), NO reboot
+        updated_text = "updatedcutoverlabel 台積電均線 widget"
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'rel:librel_pre', 't1', 'shared_release', NULL, 'libast_pre', 'librel_pre',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u1',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', %s),
+                    '{{"assetId":"libast_pre","releaseId":"librel_pre","title":"UpdatedCutoverLabel"}}'::jsonb,
+                    TIMESTAMPTZ '2026-06-22T10:02:00Z', jsonb_build_object('search_text', %s::text)
+                )
+                ON CONFLICT (search_row_id) DO UPDATE SET
+                    search_vector = EXCLUDED.search_vector,
+                    projection_json = EXCLUDED.projection_json,
+                    updated_at = EXCLUDED.updated_at,
+                    extra = EXCLUDED.extra
+                """,
+                (updated_text, updated_text),
+            )
+            conn.commit()
+
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "updatedcutover"}).json()["data"]["total"] == 1
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "均線"}).json()["data"]["total"] == 1
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "precutover"}).json()["data"]["total"] == 0
+        assert new_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "duringcutover"}).json()["data"]["total"] == 1
+        assert _q(schema, "SELECT count(*) FROM {s}.library_search_index WHERE NOT (search_vector @@ '''^ng1'''::tsquery)")[0][0] == 0
+        assert _q(schema, "SELECT count(*) FROM {s}.library_search_index WHERE search_vector @@ plainto_tsquery('simple', 'widget')")[0][0] == 2
+    finally:
+        with psycopg.connect(_dsn()) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_pg16_real_backup_restore_into_empty_db_verifies_pins_receipts_grants_cleanup_and_migrations(tmp_path):
+    """Real pg_dump -Fc -> CREATE DATABASE -> pg_restore into an empty local DB; verify all state, replay, cleanup, and clean teardown."""
+    import psycopg
+    from .library_test_support import sample_widget
+
+    schema = _schema()
+    restore_db = f"agora_restore_{uuid.uuid4().hex[:10]}"
+    dump_path = tmp_path / f"{schema}.dump"
+    base_clock = Clock("2026-06-22T10:00:00Z")
+    try:
+        store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        client = make_app(store, base_clock)
+        ws1 = make_workspace(client, "u1", "t1", strategy="strat-br-1")
+        ws2 = make_workspace(client, "u2", "t1", strategy="strat-br-2")
+
+        # 1. Inline asset create receipt + draft update (creates prunable superseded revision)
+        k_inline = idem()
+        w_body = {"assetKind": "widget", "title": "BackupRestore 台積電均線", "tags": ["btc-usd_v2.1"], "payload": sample_widget(ws1["workspace"])}
+        r_inline = client.post(f"{A}/assets", headers=h("u1", "t1", **{"Idempotency-Key": k_inline}), json=w_body)
+        assert r_inline.status_code == 201
+        asset1 = r_inline.json()["data"]["asset"]
+        upd = client.patch(
+            f"{A}/assets/{asset1['assetId']}",
+            headers=h("u1", "t1", **{**K(), "If-Match": r_inline.headers["etag"]}),
+            json={"payload": {**sample_widget(ws1["workspace"]), "title": "BackupRestore v2", "purpose": "br export " + ("z" * 4500)}},
+        )
+        assert upd.status_code == 200
+
+        # Publish v1.0.0 and v1.0.1 (shared, canExport=True via asset update or new exportable asset)
+        e_a = upd.headers["etag"]
+        upd2 = client.patch(
+            f"{A}/assets/{asset1['assetId']}",
+            headers=h("u1", "t1", **{**K(), "If-Match": e_a}),
+            json={"canExport": True},
+        )
+        assert upd2.status_code == 200
+        rel1 = publish(client, upd2.json()["data"]["asset"], upd2.headers["etag"], "shared", releaseVersion="1.0.0").json()["data"]["release"]
+        e_a = client.get(f"{A}/assets/{asset1['assetId']}", headers=h("u1", "t1")).headers["etag"]
+        rel2 = publish(client, upd.json()["data"]["asset"], e_a, "shared", releaseVersion="1.0.1").json()["data"]["release"]
+        e_a = client.get(f"{A}/assets/{asset1['assetId']}", headers=h("u1", "t1")).headers["etag"]
+        client.put(
+            f"{A}/assets/{asset1['assetId']}/grants",
+            headers=h("u1", "t1", **{**K(), "If-Match": e_a}),
+            json={"principalType": "user", "principalId": "u2", "permission": "export"},
+        )
+        e_a = client.get(f"{A}/assets/{asset1['assetId']}", headers=h("u1", "t1")).headers["etag"]
+        g_rev = client.put(
+            f"{A}/assets/{asset1['assetId']}/grants",
+            headers=h("u1", "t1", **{**K(), "If-Match": e_a}),
+            json={"principalType": "user", "principalId": "u3", "permission": "view"},
+        ).json()["data"]["grant"]
+        assert client.delete(f"{A}/assets/{asset1['assetId']}/grants/{g_rev['grantId']}", headers=h("u1", "t1", **K())).status_code == 200
+
+        # Collection bookmark + >4 KiB export receipt + install v1.0.0 + upgrade to v1.0.1 (keeps ins1 as rollback target)
+        assert client.post(
+            f"{A}/collections",
+            headers=h("u2", "t1", **K()),
+            json={"assetId": asset1["assetId"], "releaseId": rel1["releaseId"]},
+        ).status_code == 201
+        k_exp = idem()
+        r_exp = client.post(f"{A}/releases/{rel1['releaseId']}/export", headers=h("u2", "t1", **{"Idempotency-Key": k_exp}))
+        assert r_exp.status_code == 200
+
+        pv_ins = install(client, rel1["releaseId"], ws2, user="u2").json()["data"]
+        k_ins = idem()
+        r_ins = apply(client, pv_ins["previewId"], ws2["etag"], user="u2", key=k_ins)
+        assert r_ins.status_code == 200
+        ins1 = r_ins.json()["data"]["installation"]
+        up_pv = client.post(f"{A}/installations/{ins1['installationId']}/upgrade-preview", headers=h("u2", "t1", **K()), json={"targetReleaseId": rel2["releaseId"]}).json()["data"]
+        r_up = client.post(
+            f"{A}/installations/{ins1['installationId']}/upgrade-apply",
+            headers=h("u2", "t1", **{**K(), "If-Match": r_ins.headers["etag"]}),
+            json={"previewId": up_pv["previewId"]},
+        )
+        assert r_up.status_code == 200
+        ins2 = r_up.json()["data"]["installation"]
+
+        # Workspace layout >4 KiB receipt
+        k_ws = idem()
+        ws2_latest = r_up.json()["data"]["workspace"]
+        r_ws = client.patch(
+            f"{WS_URL}/{ws2_latest['id']}/layout",
+            headers=h("u2", "t1", **{"Idempotency-Key": k_ws, "If-Match": r_up.headers["etag"]}),
+            json=_layout_body(ws2_latest, x=3),
+        )
+        assert r_ws.status_code == 200
+
+        # Revoked release tombstone + uninstalled non-rollback-target installation (to verify tombstone kept & uninstalled pruned)
+        a_rev, rel_rev, _ = published(client, ws1, visibility="tenant_published", title="Revoked Asset")
+        ins_rev_pv = install(client, rel_rev["releaseId"], ws1, user="u1").json()["data"]
+        ins_rev_ap = apply(client, ins_rev_pv["previewId"], ws1["etag"], user="u1")
+        assert ins_rev_ap.status_code == 200
+        ins_rev_id = ins_rev_ap.json()["data"]["installation"]["installationId"]
+        assert client.post(f"{A}/releases/{rel_rev['releaseId']}/revoke", headers=h("sec1", "t1", roles="security", **K()), json={"reason": "safety"}).status_code == 200
+
+        a_un, rel_un, _ = published(client, ws1, visibility="tenant_published", title="Uninstallable Asset")
+        ins_un_pv = install(client, rel_un["releaseId"], ws1, user="u1").json()["data"]
+        ins_un_ap = apply(client, ins_un_pv["previewId"], ins_rev_ap.headers["etag"], user="u1")
+        assert ins_un_ap.status_code == 200
+        ins_un_id = ins_un_ap.json()["data"]["installation"]["installationId"]
+        un_pv = client.post(f"{A}/installations/{ins_un_id}/uninstall-preview", headers=h("u1", "t1", **K()), json={}).json()["data"]
+        assert client.post(
+            f"{A}/installations/{ins_un_id}/uninstall-apply",
+            headers=h("u1", "t1", **{**K(), "If-Match": ins_un_ap.headers["etag"]}),
+            json={"previewId": un_pv["previewId"]},
+        ).status_code == 200
+
+        all_tables = (*TABLES, "trading_room_store_state", "trading_room_schema_migrations")
+        pre_counts = {t: _q(schema, f"SELECT count(*) FROM {{s}}.{t}")[0][0] for t in all_tables}
+        assert pre_counts["trading_room_idempotency_payloads"] >= 2
+
+        # 2. Create empty local DB and perform real pg_dump -> pg_restore
+        with psycopg.connect(_dsn(), autocommit=True) as aconn:
+            aconn.execute(f'DROP DATABASE IF EXISTS "{restore_db}" WITH (FORCE)')
+            aconn.execute(f'CREATE DATABASE "{restore_db}"')
+        dump_bytes, dump_sha = _pg_dump_and_restore(_dsn(), schema, restore_db, dump_path)
+        assert dump_bytes > 0 and len(dump_sha) == 64
+
+        restore_dsn = _dsn().rsplit("/", 1)[0] + f"/{restore_db}"
+        restored_store = store_module.PostgresTradingRoomStore(dsn=restore_dsn, schema=schema)
+        with psycopg.connect(restore_dsn) as rconn:
+            assert library_pg.run_migrations(rconn, schema) == []
+            assert rconn.execute(
+                "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relname = 'library_search_index' AND t.tgname = %s AND NOT t.tgisinternal",
+                (schema, library_pg.SEARCH_VECTOR_NGRAM_TRIGGER_NAME),
+            ).fetchone()[0] == 1
+            post_counts = {t: rconn.execute(f'SELECT count(*) FROM "{schema}".{t}').fetchone()[0] for t in all_tables}
+            assert post_counts == pre_counts
+            ledger = rconn.execute(f'SELECT version, sha256 FROM "{schema}".trading_room_schema_migrations ORDER BY version').fetchall()
+            assert [(v, s.strip()) for v, s in ledger] == [(p.name, library_pg.migration_digest(p)) for p in library_pg.migration_files()]
+
+        # 3. Verify pins, grants, authorized search, restored trigger, and clock-advance replay on restored DB
+        restored_client = make_app(restored_store, Clock("2026-06-22T13:15:00Z"))
+        # Restored trigger enriches an old-shape insert without ^ng1 immediately
+        with psycopg.connect(restore_dsn) as rconn:
+            rconn.execute(
+                f"""
+                INSERT INTO "{schema}"."library_search_index" (
+                    search_row_id, tenant_id, entry_kind, owner_scope_user_id, asset_id, release_id,
+                    visibility, asset_kind, renderer_modes, required_data_sources, publisher_user_id,
+                    categories, tags, compatibility_status, search_vector, projection_json, updated_at, extra
+                ) VALUES (
+                    'rel:restore_probe', 't1', 'shared_release', NULL, 'ast_restore_probe', 'rel_restore_probe',
+                    'tenant_published', 'widget', ARRAY[]::text[], ARRAY[]::text[], 'u1',
+                    ARRAY[]::text[], ARRAY[]::text[], 'compatible', to_tsvector('simple', 'restoredtriggerneedle'),
+                    '{{"assetId":"ast_restore_probe","releaseId":"rel_restore_probe","title":"RestoredTriggerNeedle"}}'::jsonb,
+                    now(), jsonb_build_object('search_text', 'restoredtriggerneedle')
+                )
+                """
+            )
+            rconn.commit()
+        assert restored_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "triggerneedle"}).json()["data"]["total"] == 1
+        with psycopg.connect(restore_dsn) as rconn:
+            rconn.execute(f'DELETE FROM "{schema}"."library_search_index" WHERE search_row_id = %s', ("rel:restore_probe",))
+            rconn.commit()
+        got_ins2 = restored_client.get(f"{A}/installations/{ins2['installationId']}", headers=h("u2", "t1")).json()["data"]["installation"]
+        assert got_ins2["pinnedReleaseVersion"] == "1.0.1"
+        assert got_ins2["dependencyLock"] == ins2["dependencyLock"]
+        assert restored_client.get(f"{A}/installations/{ins_rev_id}", headers=h("u1", "t1")).json()["data"]["installation"]["status"] == "revoked_blocked"
+        assert restored_client.get(f"{A}/search", headers=h("u2", "t1"), params={"q": "均線", "scope": "shared"}).json()["data"]["total"] == 2
+        assert restored_client.get(f"{A}/search", headers=h("u3", "t1"), params={"q": "均線", "scope": "shared"}).json()["data"]["total"] == 0
+        assert restored_client.get(f"{A}/search", headers=h("u2", "t2"), params={"q": "均線"}).json()["data"]["total"] == 0
+
+        for first_resp, replay_call in (
+            (r_inline, restored_client.post(f"{A}/assets", headers=h("u1", "t1", **{"Idempotency-Key": k_inline}), json=w_body)),
+            (r_exp, restored_client.post(f"{A}/releases/{rel1['releaseId']}/export", headers=h("u2", "t1", **{"Idempotency-Key": k_exp}))),
+            (r_ins, apply(restored_client, pv_ins["previewId"], ws2["etag"], user="u2", key=k_ins)),
+            (r_ws, restored_client.patch(f"{WS_URL}/{ws2_latest['id']}/layout", headers=h("u2", "t1", **{"Idempotency-Key": k_ws, "If-Match": r_up.headers["etag"]}), json=_layout_body(ws2_latest, x=3))),
+        ):
+            assert replay_call.status_code == first_resp.status_code
+            assert replay_call.headers["Idempotency-Replayed"] == "true"
+            assert replay_call.headers.get("etag") == first_resp.headers.get("etag")
+            assert replay_call.json() == first_resp.json()
+
+        # Negative control: reused key with altered payload -> 409 mismatch on restored DB
+        mismatch = restored_client.post(f"{A}/assets", headers=h("u1", "t1", **{"Idempotency-Key": k_inline}), json={**w_body, "title": "tampered"})
+        assert mismatch.status_code == 409 and mismatch.json()["detail"]["reason"] == "idempotency_payload_mismatch"
+
+        # 4. Verify retention & cleanup on restored DB
+        repo = PostgresLibraryRepository(schema, connect=restored_store._connect)
+        pruned = repo.prune("2026-08-01T00:00:00Z")
+        assert pruned["revisions"] >= 1
+        assert pruned["grants"] >= 1
+        assert pruned["installations"] >= 1
+        assert pruned["audit"] >= 1
+        assert pruned["receipts"] >= 4
+        with psycopg.connect(restore_dsn) as rconn:
+            assert rconn.execute(f'SELECT count(*) FROM "{schema}".trading_room_idempotency').fetchone()[0] == 0
+            assert rconn.execute(f'SELECT count(*) FROM "{schema}".trading_room_idempotency_payloads').fetchone()[0] == 0
+            # Protected rows survive cleanup: ins1 (rollback target of active ins2), ins2 (active), rel_rev (revoked tombstone)
+            assert rconn.execute(f'SELECT status FROM "{schema}".library_installations WHERE installation_id=%s', (ins1["installationId"],)).fetchone() == ("upgraded",)
+            assert rconn.execute(f'SELECT status FROM "{schema}".library_installations WHERE installation_id=%s', (ins2["installationId"],)).fetchone() == ("active",)
+            assert rconn.execute(f'SELECT count(*) FROM "{schema}".library_installations WHERE installation_id=%s', (ins_un_id,)).fetchone()[0] == 0
+            assert rconn.execute(f'SELECT publication_state FROM "{schema}".library_releases WHERE release_id=%s', (rel_rev["releaseId"],)).fetchone() == ("revoked",)
+            # Negative migration check on restored DB: ledger drift fails closed
+            rconn.execute(f'UPDATE "{schema}".trading_room_schema_migrations SET sha256 = repeat(\'0\', 64)')
+        with pytest.raises(library_pg.MigrationDigestMismatch):
+            store_module.PostgresTradingRoomStore(dsn=restore_dsn, schema=schema)
+    finally:
+        if dump_path.exists():
+            dump_path.unlink()
+        with psycopg.connect(_dsn(), autocommit=True) as aconn:
+            aconn.execute(f'DROP DATABASE IF EXISTS "{restore_db}" WITH (FORCE)')
+            aconn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_pg16_unicode_lowercase_expansion_regression_and_tsvector_bounds():
+    """Post-lowercase U+0130 expansion + compound simple hword regression: 201 publish, bounds, untruncated search, budget split."""
+    import psycopg
+    from .library_models import json_bytes
+
+    schema = _schema()
+    try:
+        store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+        client = make_app(store, Clock("2026-06-22T10:00:00Z"))
+        ws = make_workspace(client, "u1", "t1", strategy="strat-u0130")
+        repo = PostgresLibraryRepository(schema, connect=store._connect)
+
+        # 1. Exact Codex reproducer: pre-lowercase field limits + 8 KiB listing cap allow 1,560 x ('İ' + CJK)
+        s = "".join("\u0130" + chr(0x4E00 + i) for i in range(1560))
+        listing_title = s[:160]
+        listing_summary = s[160:2160]
+        chunks = [s[2160:][i : i + 48] for i in range(0, len(s[2160:]), 48)]
+        cats, tags = chunks[:8], chunks[8:]
+        assert len(cats) == 8 and len(tags) == 12
+        assert json_bytes({"t": listing_title, "s": listing_summary, "c": cats, "g": tags}) == 7887 <= B.LIBRARY_MAX_RELEASE_LISTING_BYTES
+
+        asset1, etag1 = create_widget(client, ws, title="base-u0130")
+        pub1 = publish(
+            client,
+            asset1,
+            etag1,
+            "tenant_published",
+            listingTitle=listing_title,
+            listingSummary=listing_summary,
+            categories=cats,
+            tags=tags,
+        )
+        assert pub1.status_code == 201, pub1.text
+        rel1 = pub1.json()["data"]["release"]
+        row_id1 = f"rel:{rel1['releaseId']}"
+
+        with psycopg.connect(_dsn()) as conn:
+            stext, stored_b, detoast_b, proj_b, n_simple = conn.execute(
+                f"""
+                SELECT
+                    extra->>'search_text',
+                    pg_column_size(search_vector),
+                    pg_column_size(search_vector || ''::tsvector),
+                    octet_length(projection_json::text),
+                    COALESCE(array_length(tsvector_to_array(to_tsvector('simple', coalesce(extra->>'search_text', ''))), 1), 0)
+                FROM "{schema}"."library_search_index"
+                WHERE search_row_id = %s
+                """,
+                (row_id1,),
+            ).fetchone()
+            pg_grams = {
+                r[0]
+                for r in conn.execute(
+                    f"""
+                    SELECT lex FROM "{schema}"."library_search_index",
+                    LATERAL unnest(tsvector_to_array(search_vector)) AS lex
+                    WHERE search_row_id = %s AND (lex = '^ng1' OR lex LIKE '~%%')
+                    """,
+                    (row_id1,),
+                ).fetchall()
+            }
+
+        # U+0130 -> 'i\u0307' expands search_text to 4,686 non-space chars and 4,687 grams (> 3,331), within 6,643 / 154,324 B bounds
+        assert sum(len(w) for w in stext.split()) == 4686
+        py_grams = library_pg.search_vector_grams(stext)
+        assert len(py_grams) == 4687 <= 6643
+        assert pg_grams == set(py_grams)
+        assert n_simple >= 20
+        assert stored_b <= detoast_b <= 154_324
+        assert detoast_b < 1_048_575
+        assert proj_b <= 3072 and proj_b < stored_b
+
+        # Untruncated substring semantics across title start, mid-summary, and final tag (plus decomposed lowercase form)
+        for q in (
+            "\u0130" + chr(0x4E00),
+            "\u0130" + chr(0x4E00 + 700),
+            "\u0130" + chr(0x4E00 + 1559),
+            "i\u0307" + chr(0x4E00 + 1559),
+        ):
+            res = client.get(f"{A}/search", headers=h("u2", "t1"), params={"scope": "tenant", "q": q})
+            assert res.status_code == 200 and res.json()["data"]["total"] == 1
+        assert _q(schema, f"SELECT count(*) FROM {{s}}.library_search_index WHERE search_row_id = %s AND search_vector @@ plainto_tsquery('simple', 'widget')", (row_id1,))[0][0] == 1
+
+        # 2. Adversarial compound hword + U+0130 listing (> 1,000 simple lexemes + > 3,330 post-lowercase grams inside 8 KiB)
+        h_groups = [
+            "-".join("\u0130" + chr(0x6000 + g * 5 + j) for j in range(5))
+            for g in range(212)
+        ]
+        h_title = " ".join(h_groups[:10])
+        h_summary = " ".join(h_groups[10:140])
+        h_cats = [" ".join(h_groups[140 + i * 3 : 140 + (i + 1) * 3]) for i in range(8)]
+        h_tags = [" ".join(h_groups[164 + i * 3 : 164 + (i + 1) * 3]) for i in range(16)]
+        assert json_bytes({"t": h_title, "s": h_summary, "c": h_cats, "g": h_tags}) <= B.LIBRARY_MAX_RELEASE_LISTING_BYTES
+
+        asset2, etag2 = create_widget(client, ws, title="base-hword")
+        pub2 = publish(
+            client,
+            asset2,
+            etag2,
+            "tenant_published",
+            listingTitle=h_title,
+            listingSummary=h_summary,
+            categories=h_cats,
+            tags=h_tags,
+        )
+        assert pub2.status_code == 201, pub2.text
+        rel2 = pub2.json()["data"]["release"]
+        row_id2 = f"rel:{rel2['releaseId']}"
+
+        with psycopg.connect(_dsn()) as conn:
+            h_stext, h_stored_b, h_detoast_b, h_proj_b, h_simple = conn.execute(
+                f"""
+                SELECT
+                    extra->>'search_text',
+                    pg_column_size(search_vector),
+                    pg_column_size(search_vector || ''::tsvector),
+                    octet_length(projection_json::text),
+                    COALESCE(array_length(tsvector_to_array(to_tsvector('simple', coalesce(extra->>'search_text', ''))), 1), 0)
+                FROM "{schema}"."library_search_index"
+                WHERE search_row_id = %s
+                """,
+                (row_id2,),
+            ).fetchone()
+        assert sum(len(w) for w in h_stext.split()) > 3330
+        assert len(library_pg.search_vector_grams(h_stext)) <= 6643
+        assert h_simple > 1000
+        assert h_stored_b <= h_detoast_b <= 154_324
+        assert h_proj_b <= 3072 and h_proj_b < h_stored_b
+        for q in (h_groups[0], h_groups[-1]):
+            res = client.get(f"{A}/search", headers=h("u2", "t1"), params={"scope": "tenant", "q": q})
+            assert res.status_code == 200 and res.json()["data"]["total"] == 1
+
+        # 3. Prove tenant_retained_bytes counts projection_json only (library_repository.py:358), not search_vector/index overhead
+        retained_with = repo.tenant_retained_bytes("t1")
+        repo.delete_search_row(row_id1)
+        retained_without = repo.tenant_retained_bytes("t1")
+        assert retained_with - retained_without == proj_b
+    finally:
+        with psycopg.connect(_dsn(), autocommit=True) as aconn:
+            aconn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+

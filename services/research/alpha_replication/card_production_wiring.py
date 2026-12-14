@@ -373,7 +373,8 @@ def build_dataset_resolver(env: Mapping[str, str],
 
             if symbols and set(symbols) != {r["instrument"] for r in resolved["records"]}:
                 resolved["replaced_binding_symbols"] = list(symbols)
-            resolved["candidate_pool_market"] = market_from_dataset(resolved, root=governed.store_root(env))
+            resolved["candidate_pool_market"] = market_from_dataset(
+                resolved, root=governed.store_root(env), project_non_traded=True)
         return resolved
 
     return resolve
@@ -413,7 +414,8 @@ def build_gate_dataset_resolver(env: Mapping[str, str],
         symbols = binding.get("symbols")
         if symbols and set(symbols) != {r["instrument"] for r in resolved["records"]}:
             resolved["replaced_binding_symbols"] = list(symbols)
-        market = market_from_dataset(resolved, root=governed.store_root(env))
+        # Projected to this dataset's symbols: the whole-market non-traded lists do not fit the 768 MiB worker.
+        market = market_from_dataset(resolved, root=governed.store_root(env), project_non_traded=True)
         from services.registry.candidate_pool import market_survivorship_attested
         from services.research.template_demand_search import _survivorship_refusal
 
