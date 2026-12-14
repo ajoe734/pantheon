@@ -160,15 +160,16 @@ async def legacy_ids(
 # Match the deployed state's two signed XOR halves, including duplicate IDs
 # that win more than one rule. Compare the distinct event IDs separately.
 ANCHOR_SELECT = r"""
-SELECT rule_name, group_key, event_id, ingested_seq,
-       decode(md5(rule_name || E'\x1f' || group_key || E'\x1f' || event_id || E'\x1f' ||
+SELECT key_hash, collision_slot, event_id, ingested_seq,
+       decode(md5(key_hash::text || E'\x1f' || collision_slot::text || E'\x1f' ||
+                  rule_name || E'\x1f' || group_key || E'\x1f' || event_id || E'\x1f' ||
                   to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') ||
                   E'\x1f' || ingested_seq::text || E'\x1f' || metric_as_of_key), 'hex') AS digest
 FROM public.telemetry_retention_14d_anchors
 """
-ANCHOR_ORDER = " ORDER BY rule_name, group_key LIMIT $1"
+ANCHOR_ORDER = " ORDER BY key_hash, collision_slot LIMIT $1"
 FIRST_ANCHORS = ANCHOR_SELECT + ANCHOR_ORDER
-NEXT_ANCHORS = ANCHOR_SELECT + " WHERE (rule_name, group_key) > ($2, $3)" + ANCHOR_ORDER
+NEXT_ANCHORS = ANCHOR_SELECT + " WHERE (key_hash, collision_slot) > (SELECT $2::int, $3::int)" + ANCHOR_ORDER
 
 
 async def excluded_tail(
@@ -246,7 +247,7 @@ async def verify(
             if len(page) < batch_size:
                 break
             page = await conn.fetch(
-                NEXT_ANCHORS, batch_size, page[-1]["rule_name"], page[-1]["group_key"]
+                NEXT_ANCHORS, batch_size, page[-1]["key_hash"], page[-1]["collision_slot"]
             )
         recorded = (state["anchor_row_count"], state["anchor_digest_lo"], state["anchor_digest_hi"])
         counts = {

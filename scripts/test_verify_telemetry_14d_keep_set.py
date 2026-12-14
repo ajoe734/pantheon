@@ -141,11 +141,11 @@ def test_cli_counts_both_directions_and_rejects_corruption(database):
             counts = _cli(database, 2)
             assert (counts["missing"], counts["extra"], counts["sync_errors"]) == (2, 1, 1)
             # The schema permits empty text keys. Never hide a corrupt row
-            # behind an initial ('', '') pagination boundary.
+            # behind an initial cursor boundary.
             await conn.execute("""
                 INSERT INTO public.telemetry_retention_14d_anchors
-                    (rule_name, group_key, event_id, created_at, ingested_seq)
-                VALUES ('', '', 'unrecognized', now(), 3)
+                    (rule_name, group_key, event_id, created_at, ingested_seq, collision_slot)
+                VALUES ('', '', 'unrecognized', now(), 3, 1)
             """)
             assert (await probe.verify(conn, 1))["extra"] == 2
         finally:
@@ -463,6 +463,55 @@ def test_incomplete_tail_or_legacy_page_never_proves_equality(database):
                 with pytest.raises(ValueError, match="tail sequence mismatch"):
                     await probe.verify(broken, 2, prove_excluded_tail=True)
                 assert not conn.is_in_transaction()
+        finally:
+            await conn.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+def test_same_bucket_preserves_distinct_keys_and_updates_only_exact_match(database, chunk_size):
+    """Two real oldest_per_binding keys have MD5 prefix 31322d32."""
+    import asyncpg
+
+    async def check():
+        conn = await asyncpg.connect(database)
+        try:
+            await conn.execute("""
+                INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
+                VALUES ('a', 'deploy_started', '2026-01-02', '{"binding_id":"binding-20732"}'),
+                       ('b', 'deploy_started', '2026-01-02', '{"binding_id":"binding-51978"}')
+            """)
+            winners = """
+                SELECT key_hash, collision_slot, group_key, event_id
+                FROM public.telemetry_retention_14d_anchors
+                WHERE rule_name = 'oldest_per_binding' ORDER BY group_key
+            """
+            for ids in (["a", "b"], ["a", "earlier-b"]):
+                sync = await sync_protected_telemetry_anchors(conn, chunk_size=chunk_size)
+                assert sync["complete"] and not sync["rebuilt"]
+                rows = await conn.fetch(winners)
+                assert [r["event_id"] for r in rows] == ids
+                assert [r["key_hash"] for r in rows] == [0x31322D32] * 2
+                assert len({r["collision_slot"] for r in rows}) == 2
+                assert len({r["group_key"] for r in rows}) == 2
+                expected = await _reference_protected_telemetry_anchor_event_ids(conn)
+                actual = await probe.verify(conn, 1)
+                assert actual["stored_ids"] == actual["legacy_ids"] == len(expected)
+                assert actual["sync_errors"] == actual["missing"] == actual["extra"] == 0
+                if ids[1] == "b":
+                    await conn.execute("""
+                        INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
+                        SELECT 'earlier-b', event_type, created_at - interval '1 day', payload
+                        FROM public.telemetry_events WHERE event_id = 'b'
+                    """)
+            await conn.execute("""
+                UPDATE public.telemetry_retention_14d_anchors SET collision_slot = 42
+                WHERE event_id = 'earlier-b'
+            """)
+            assert (await probe.verify(conn, 1))["sync_errors"] == 1
+            assert (await sync_protected_telemetry_anchors(conn, chunk_size=1))["rebuilt"]
+            assert (await probe.verify(conn, 1))["sync_errors"] == 0
         finally:
             await conn.close()
 
