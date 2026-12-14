@@ -4869,3 +4869,463 @@ def test_round11_finding3_journal_termination_proof_and_meta_offset_checks(tmp_p
     )
     assert http_3c["passed"] is True, http_3c["failures"]
     assert http_3c["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 19. Review-round-12 regression checks (Findings 1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps(tmp_path: Path) -> None:
+    future_ts = "2026-12-18T03:00:00Z"
+    future_fresh_obs = {
+        "runtime_id": "rt-1",
+        "latest_evaluation_id": "eval-1",
+        "latest_evaluated_at": future_ts,
+        "latest_governed_threshold_breached": True,
+    }
+
+    # 1a: Future criteria[3] (fresh_evidence).observed.latest_evaluated_at in both reports -> MUST FAIL
+    snap_1a = _positive_snapshot()
+    snap_1a["owner_qualification_pages"][0]["items"][0]["criteria"][3]["observed"] = dict(future_fresh_obs)
+    snap_1a["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][3]["observed"] = dict(future_fresh_obs)
+
+    rc_1a, out_1a = _run_cli_snapshot(tmp_path, "r12_f1_qual_fresh_future", snap_1a)
+    assert rc_1a == 1
+    assert out_1a["passed"] is False
+    assert (
+        "window_drift:owner_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in out_1a["failures"]
+    )
+    assert (
+        "window_drift:bff_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in out_1a["failures"]
+    )
+    _assert_links_unverifiable(out_1a)
+
+    http_1a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1a),
+    )
+    assert http_1a["passed"] is False
+    assert (
+        "window_drift:owner_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in http_1a["failures"]
+    )
+    assert (
+        "window_drift:bff_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in http_1a["failures"]
+    )
+    _assert_links_unverifiable(http_1a)
+
+    # 1b: Future fresh_evidence.observed.latest_evaluated_at inside owner/BFF program.qualification.criteria -> MUST FAIL
+    snap_1b = _positive_snapshot()
+    prog_crit = _criteria(failing=None)
+    prog_crit[3]["observed"] = dict(future_fresh_obs)
+    for prog in (snap_1b["owner_programs"][0], snap_1b["bff_programs_pages"][0]["items"][0]):
+        prog["qualification"] = {
+            "policy_version": "2026-11-05.1",
+            "evaluated_at": EVAL_AT_STR,
+            "decision_id": "dec-qual-1",
+            "target_id": "artifact-strat-01",
+            "metric_name": "rolling_drawdown_multiple",
+            "criteria": copy.deepcopy(prog_crit),
+        }
+
+    rc_1b, out_1b = _run_cli_snapshot(tmp_path, "r12_f1_prog_fresh_future", snap_1b)
+    assert rc_1b == 1
+    assert out_1b["passed"] is False
+    assert (
+        "window_drift:owner_program_prog-auto-1_qualification_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in out_1b["failures"]
+    )
+    assert (
+        "window_drift:bff_program_prog-auto-1_qualification_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in out_1b["failures"]
+    )
+    _assert_links_unverifiable(out_1b)
+
+    http_1b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1b),
+    )
+    assert http_1b["passed"] is False
+    assert (
+        "window_drift:owner_program_prog-auto-1_qualification_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in http_1b["failures"]
+    )
+    _assert_links_unverifiable(http_1b)
+
+    # 1c: Future incidents["inc-infra-99"].created_at only -> MUST FAIL
+    snap_1c = _positive_snapshot()
+    snap_1c["incidents"]["inc-infra-99"]["created_at"] = future_ts
+
+    rc_1c, out_1c = _run_cli_snapshot(tmp_path, "r12_f1_incident_future", snap_1c)
+    assert rc_1c == 1
+    assert out_1c["passed"] is False
+    assert "window_drift:incident_inc-infra-99_created_at_after_observation_window" in out_1c["failures"]
+    _assert_links_unverifiable(out_1c)
+
+    http_1c = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1c),
+    )
+    assert http_1c["passed"] is False
+    assert "window_drift:incident_inc-infra-99_created_at_after_observation_window" in http_1c["failures"]
+    _assert_links_unverifiable(http_1c)
+
+    # 1d: Future bff_journal.data.summary.latest_at -> MUST FAIL
+    snap_1d = _positive_snapshot()
+    snap_1d["bff_journal"]["data"]["summary"]["latest_at"] = future_ts
+
+    rc_1d, out_1d = _run_cli_snapshot(tmp_path, "r12_f1_journal_latest_at_future", snap_1d)
+    assert rc_1d == 1
+    assert out_1d["passed"] is False
+    assert "window_drift:bff_journal_summary_latest_at_after_observation_window" in out_1d["failures"]
+    _assert_links_unverifiable(out_1d)
+
+    http_1d = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1d),
+    )
+    assert http_1d["passed"] is False
+    assert "window_drift:bff_journal_summary_latest_at_after_observation_window" in http_1d["failures"]
+    _assert_links_unverifiable(http_1d)
+
+    # 1e: Positive companion: historical incident created_at, legal post-sweep-start latest_evaluated_at (<= page/window cutoff),
+    # and in-window Journal summary.latest_at -> PASSES
+    snap_1e = _positive_snapshot()
+    legal_fresh_obs = {
+        "runtime_id": "rt-1",
+        "latest_evaluation_id": "eval-1",
+        "latest_evaluated_at": "2026-12-14T01:59:15Z",
+        "latest_governed_threshold_breached": True,
+    }
+    snap_1e["incidents"]["inc-infra-99"]["created_at"] = "2026-12-01T00:00:00Z"
+    snap_1e["bff_journal"]["data"]["summary"]["latest_at"] = DEC_CREATED_STR
+    snap_1e["owner_qualification_pages"][0]["items"][0]["criteria"][3]["observed"] = dict(legal_fresh_obs)
+    snap_1e["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][3]["observed"] = dict(legal_fresh_obs)
+    ok_crit = _criteria(failing=None)
+    ok_crit[3]["observed"] = dict(legal_fresh_obs)
+    for prog in (snap_1e["owner_programs"][0], snap_1e["bff_programs_pages"][0]["items"][0]):
+        prog["qualification"] = {
+            "policy_version": "2026-11-05.1",
+            "evaluated_at": EVAL_AT_STR,
+            "decision_id": "dec-qual-1",
+            "target_id": "artifact-strat-01",
+            "metric_name": "rolling_drawdown_multiple",
+            "criteria": copy.deepcopy(ok_crit),
+        }
+
+    rc_1e, out_1e = _run_cli_snapshot(tmp_path, "r12_f1_positive", snap_1e)
+    assert rc_1e == 0, out_1e["failures"]
+    assert out_1e["passed"] is True
+    assert out_1e["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    base_req_1e = _make_live_http_requester(snap_1e)
+    live_now_str = base_req_1e("bff", "/bff/management/evolution-journal")["meta"]["snapshot_at"]
+    live_dt = verifier._parse_rfc3339(live_now_str)
+    assert live_dt is not None
+    live_fresh_str = (live_dt - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    live_eval_str = (live_dt - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    snap_1e_http = copy.deepcopy(snap_1e)
+    live_fresh_obs = {**legal_fresh_obs, "latest_evaluated_at": live_fresh_str}
+    snap_1e_http["owner_qualification_pages"][0]["items"][0]["criteria"][3]["observed"] = dict(live_fresh_obs)
+    snap_1e_http["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][3]["observed"] = dict(live_fresh_obs)
+    ok_crit_http = _criteria(failing=None)
+    ok_crit_http[3]["observed"] = dict(live_fresh_obs)
+    for prog in (snap_1e_http["owner_programs"][0], snap_1e_http["bff_programs_pages"][0]["items"][0]):
+        prog["qualification"]["evaluated_at"] = live_eval_str
+        prog["qualification"]["criteria"] = copy.deepcopy(ok_crit_http)
+
+    http_1e = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1e_http),
+        clock=lambda: live_dt,
+    )
+    assert http_1e["passed"] is True, http_1e["failures"]
+    assert http_1e["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round12_finding2_http_capture_clock_skew_covers_owner_and_final_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_snap = _positive_snapshot()
+    probe_req = _make_live_http_requester(base_snap)
+    live_now_str = probe_req("bff", "/bff/management/evolution-journal")["meta"]["snapshot_at"]
+    base_dt = verifier._parse_rfc3339(live_now_str)
+    assert base_dt is not None
+
+    # 2a: Clock advances +601s when evolution GET runs (owner endpoints carry no snapshot_at) -> MUST FAIL
+    sim_dt_2a = [base_dt]
+    req_2a_inner = _make_live_http_requester(base_snap)
+    for page in base_snap["bff_journal"], *base_snap["bff_decisions_pages"]:
+        assert "snapshot_at" in page["meta"]
+
+    def _req_2a(kind: str, path: str) -> Any:
+        if kind == "evolution":
+            sim_dt_2a[0] = base_dt + timedelta(seconds=601)
+        return req_2a_inner(kind, path)
+
+    res_2a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_req_2a,
+        clock=lambda: sim_dt_2a[0],
+    )
+    assert res_2a["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in res_2a["failures"])
+    assert res_2a["observation_window"]["snapshot_skew_seconds"] is not None
+    assert res_2a["observation_window"]["snapshot_skew_seconds"] >= 601.0
+    _assert_links_unverifiable(res_2a)
+
+    # 2b: Same +601s clock jump verified via monkeypatched verifier.datetime (default clock=None path) -> MUST FAIL
+    sim_dt_2b = [base_dt]
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            dt = sim_dt_2b[0]
+            return dt if tz is None else dt.astimezone(tz)
+
+    monkeypatch.setattr(verifier, "datetime", _FakeDatetime)
+    req_2b_inner = _make_live_http_requester(base_snap)
+
+    def _req_2b(kind: str, path: str) -> Any:
+        if kind == "evolution":
+            sim_dt_2b[0] = base_dt + timedelta(seconds=601)
+        return req_2b_inner(kind, path)
+
+    res_2b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_req_2b,
+    )
+    assert res_2b["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in res_2b["failures"])
+    assert res_2b["observation_window"]["snapshot_skew_seconds"] >= 601.0
+    _assert_links_unverifiable(res_2b)
+
+    # 2c: Clock advances +601s during final incident lookup read -> MUST FAIL
+    sim_dt_2c = [base_dt]
+
+    def _req_2c(kind: str, path: str) -> Any:
+        if path.startswith("/api/v1/incidents/"):
+            sim_dt_2c[0] = base_dt + timedelta(seconds=601)
+        return req_2b_inner(kind, path)
+
+    res_2c = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_req_2c,
+        clock=lambda: sim_dt_2c[0],
+    )
+    assert res_2c["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in res_2c["failures"])
+    _assert_links_unverifiable(res_2c)
+
+    # 2d: Positive companion: +10s advance during evolution GET stays within 300s limit -> PASSES
+    sim_dt_2d = [base_dt]
+
+    def _req_2d(kind: str, path: str) -> Any:
+        if kind == "evolution":
+            sim_dt_2d[0] = base_dt + timedelta(seconds=10)
+        return req_2b_inner(kind, path)
+
+    res_2d = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_req_2d,
+        clock=lambda: sim_dt_2d[0],
+    )
+    assert res_2d["passed"] is True, res_2d["failures"]
+    assert res_2d["observation_window"]["snapshot_skew_seconds"] == 10.0
+    assert res_2d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round12_finding3_cross_page_duplicate_journal_item_rejected(tmp_path: Path) -> None:
+    from services.control_plane.bff.evolution.service import (
+        _management_prune_camel_aliases,
+        evolution_journal_postmortem_item,
+        evolution_journal_summary,
+    )
+
+    pm_items: List[Dict[str, Any]] = []
+    for idx in range(1, 6):
+        pm_raw = {
+            "postmortem_id": f"pm-pub-{idx}",
+            "tenant_id": TENANT,
+            "status": "published",
+            "title": f"Published Postmortem {idx}",
+            "created_at": DEC_CREATED_STR,
+            "published_at": DEC_CREATED_STR,
+        }
+        j_it = evolution_journal_postmortem_item(pm_raw)
+        assert j_it is not None
+        pm_items.append(_management_prune_camel_aliases(j_it))
+
+    base_snap = _positive_snapshot()
+    global_counts = copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"])
+    base_meta = copy.deepcopy(base_snap["bff_journal"]["meta"])
+
+    def _build_two_page_journal(page1_items: List[Dict[str, Any]], snap_at: str) -> List[Dict[str, Any]]:
+        meta_copy = copy.deepcopy(base_meta)
+        meta_copy["snapshot_at"] = snap_at
+        return [
+            {
+                "data": {
+                    "id": "management_evolution_journal",
+                    "items": copy.deepcopy(pm_items[:4]),
+                    "summary": evolution_journal_summary(pm_items, 4),
+                    "auto_proposal_counts": copy.deepcopy(global_counts),
+                },
+                "page_info": {"total": 5, "page_size": 4, "next_page_token": "4"},
+                "meta": copy.deepcopy(meta_copy),
+            },
+            {
+                "data": {
+                    "id": "management_evolution_journal",
+                    "items": copy.deepcopy(page1_items),
+                    "summary": evolution_journal_summary(pm_items, len(page1_items)),
+                    "auto_proposal_counts": copy.deepcopy(global_counts),
+                },
+                "page_info": {"total": 5, "page_size": 4, "next_page_token": None},
+                "meta": copy.deepcopy(meta_copy),
+            },
+        ]
+
+    def _make_journal_http_requester(snap: Mapping[str, Any], j_pages: List[Dict[str, Any]]):
+        snap_for_req = copy.deepcopy(dict(snap))
+        snap_for_req.setdefault("bff_journal", copy.deepcopy(base_snap["bff_journal"]))
+        base_req = _make_live_http_requester(snap_for_req)
+        live_now = base_req("bff", "/bff/management/evolution-journal")["meta"]["snapshot_at"]
+        live_pages = copy.deepcopy(j_pages)
+        for lp in live_pages:
+            lp["meta"]["snapshot_at"] = live_now
+
+        def _req(kind: str, path: str) -> Any:
+            parsed = urlparse(path)
+            if kind == "bff" and parsed.path == "/bff/management/evolution-journal":
+                qs = parse_qs(parsed.query)
+                idx = 1 if qs.get("page_token") == ["4"] else 0
+                return live_pages[idx]
+            return base_req(kind, path)
+
+        return _req
+
+    # 3a: Positive companion: 5 distinct published postmortems across 2 pages (4+1) + legal raw decision duplicate -> PASSES
+    snap_3a = _positive_snapshot()
+    snap_3a["owner_decisions"].append(copy.deepcopy(snap_3a["owner_decisions"][0]))
+    snap_3a.pop("bff_journal", None)
+    pages_3a = _build_two_page_journal(pm_items[4:], NOW_STR)
+    snap_3a["bff_journal_pages"] = pages_3a
+
+    rc_3a, out_3a = _run_cli_snapshot(tmp_path, "r12_f3_positive_two_page_journal", snap_3a)
+    assert rc_3a == 0, out_3a["failures"]
+    assert out_3a["passed"] is True
+    assert out_3a["decisions"]["duplicates_removed"] == 1
+    assert out_3a["journal_recount"]["recounted"]["total"] == 7
+    assert out_3a["journal_recount"]["recounted"]["postmortem_draft"] == 3
+    assert out_3a["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    http_3a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_journal_http_requester(snap_3a, pages_3a),
+    )
+    assert http_3a["passed"] is True, http_3a["failures"]
+    assert http_3a["decisions"]["duplicates_removed"] == 1
+    assert http_3a["journal_recount"]["recounted"]["total"] == 7
+    assert http_3a["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    # 3b: Negative repro: replace page 2 sole item with page 1 first item (4 unique journal_ids, total=5) -> MUST FAIL
+    snap_3b = _positive_snapshot()
+    snap_3b.pop("bff_journal", None)
+    pages_3b = _build_two_page_journal([pm_items[0]], NOW_STR)
+    snap_3b["bff_journal_pages"] = pages_3b
+
+    rc_3b, out_3b = _run_cli_snapshot(tmp_path, "r12_f3_cross_page_dup_journal", snap_3b)
+    assert rc_3b == 1
+    assert out_3b["passed"] is False
+    assert (
+        "pagination_incomplete:bff_journal:duplicate_journal_item_across_pages:postmortem:pm-pub-1"
+        in out_3b["failures"]
+    )
+    assert "pagination_incomplete:bff_journal:unique_items_lt_total:4<5" in out_3b["failures"]
+    _assert_links_unverifiable(out_3b)
+
+    http_3b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_journal_http_requester(snap_3b, pages_3b),
+    )
+    assert http_3b["passed"] is False
+    assert (
+        "pagination_incomplete:bff_journal:duplicate_journal_item_across_pages:postmortem:pm-pub-1"
+        in http_3b["failures"]
+    )
+    assert "pagination_incomplete:bff_journal:unique_items_lt_total:4<5" in http_3b["failures"]
+    _assert_links_unverifiable(http_3b)
+
+    # 3c: Same-page duplicate and tampered journal_id with duplicate (entry_type, source_id) -> MUST FAIL
+    snap_3c_same = _positive_snapshot()
+    snap_3c_same["bff_journal"]["data"]["items"] = [copy.deepcopy(pm_items[0]), copy.deepcopy(pm_items[0])]
+    snap_3c_same["bff_journal"]["data"]["summary"] = evolution_journal_summary(pm_items[:2], 2)
+    snap_3c_same["bff_journal"]["page_info"] = {"total": 2, "page_size": 4, "next_page_token": None}
+    res_3c_same = verifier.verify_snapshot(snap_3c_same)
+    assert res_3c_same["passed"] is False
+    assert "malformed_source:bff_journal:duplicate_journal_item:postmortem:pm-pub-1" in res_3c_same["failures"]
+    assert "pagination_incomplete:bff_journal:unique_items_lt_total:1<2" in res_3c_same["failures"]
+    _assert_links_unverifiable(res_3c_same)
+
+    tampered_dup = copy.deepcopy(pm_items[0])
+    tampered_dup["id"] = "postmortem:pm-fake-5"
+    tampered_dup["journal_id"] = "postmortem:pm-fake-5"
+    snap_3c_tamper = _positive_snapshot()
+    snap_3c_tamper.pop("bff_journal", None)
+    snap_3c_tamper["bff_journal_pages"] = _build_two_page_journal([tampered_dup], NOW_STR)
+    res_3c_tamper = verifier.verify_snapshot(snap_3c_tamper)
+    assert res_3c_tamper["passed"] is False
+    assert (
+        "pagination_incomplete:bff_journal:duplicate_journal_item_across_pages:postmortem:pm-pub-1"
+        in res_3c_tamper["failures"]
+    )
+    _assert_links_unverifiable(res_3c_tamper)
