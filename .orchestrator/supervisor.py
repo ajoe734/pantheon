@@ -12868,9 +12868,11 @@ def _recover_runtime_phase_reservation(
         if snapshot_event_id and (
             event_id != snapshot_event_id
             or queue_record_snapshot is None
-            or queue_record != queue_record_snapshot
         ):
             return False
+        queue_record_changed = bool(
+            snapshot_event_id and queue_record != queue_record_snapshot
+        )
         adopted_worker = deepcopy(worker)
         binding = _validate_launch_intent_binding(
             intent=intent,
@@ -12925,6 +12927,83 @@ def _recover_runtime_phase_reservation(
         q_status = str(queue_record.get("status") or "").strip()
         q_run_id = str(queue_record.get("run_id") or "").strip()
         q_lease_owner = str(queue_record.get("lease_owner") or "").strip()
+
+        def _validated_superseded_launch_proof() -> dict[str, Any] | None:
+            if (
+                not isinstance(queue_record.get("intent"), Mapping)
+                or binding["task_generation"] is None
+                or binding["receipt_conflict"]
+            ):
+                return None
+            if not _worker_process_identity_fields_valid(adopted_worker)[0]:
+                return None
+            if (
+                q_status not in {"started", "waiting_approval"}
+                or not q_run_id
+                or q_run_id != q_lease_owner
+                or q_run_id == run_id
+            ):
+                return None
+            q_exp = _parse_iso_utc(str(queue_record.get("lease_expires_at") or ""))
+            if q_exp is None or datetime.now(timezone.utc) > q_exp:
+                return None
+            winner_worker = workers_map.get(q_run_id)
+            if not isinstance(winner_worker, Mapping):
+                return None
+            if (
+                str(winner_worker.get("run_id") or "").strip() != q_run_id
+                or str(winner_worker.get("queue_event_id") or "").strip() != event_id
+                or str(winner_worker.get("task_id") or "").strip() != binding["task_id"]
+                or _strict_positive_int(winner_worker.get("task_generation"))
+                != binding["task_generation"]
+                or str(winner_worker.get("status") or "").strip() not in active_statuses
+            ):
+                return None
+            w_nested_ok, w_nested_receipt = validated_worker_nested_bindings(
+                winner_worker,
+                event_id=event_id,
+                task_id=binding["task_id"],
+                task_generation=binding["task_generation"],
+            )
+            if not w_nested_ok:
+                return None
+            w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
+                config,
+                winner_worker,
+                require_actor=bool(expected_actor_norm),
+            )
+            if not w_actor_ok or (
+                expected_actor_norm and w_actor_norm != expected_actor_norm
+            ):
+                return None
+            bound_rcpt = str(binding.get("recovery_receipt_id") or "").strip()
+            if bound_rcpt:
+                w_rcpt = str(winner_worker.get("recovery_receipt_id") or "").strip()
+                if w_rcpt and w_rcpt != bound_rcpt:
+                    return None
+                if w_nested_receipt and w_nested_receipt != bound_rcpt:
+                    return None
+            proof: dict[str, Any] = {
+                "worker_run_id": run_id,
+                "winning_run_id": q_run_id,
+                "task_id": binding["task_id"],
+                "queue_event_id": event_id,
+                "task_generation": binding["task_generation"],
+            }
+            if bound_rcpt:
+                proof["recovery_receipt_id"] = bound_rcpt
+            return proof
+
+        if queue_record_changed:
+            if adopted_from_marker and current_reservation.get("launch_receipt") is None:
+                proof = _validated_superseded_launch_proof()
+                if (
+                    proof is not None
+                    and current_reservation.get("superseded_launch_proof") != proof
+                ):
+                    current_reservation["superseded_launch_proof"] = proof
+                    save_runtime_state(config, current)
+            return False
         obsolete_reason = ""
         winning_run_id = ""
         if q_status in {"completed", "failed"}:
@@ -13045,6 +13124,18 @@ def _recover_runtime_phase_reservation(
                     adopted_marker=adopted_marker,
                 )
             ):
+                if (
+                    obsolete_reason == "superseded_by_competing_queue_run"
+                    and adopted_from_marker
+                    and current_reservation.get("launch_receipt") is None
+                ):
+                    proof = _validated_superseded_launch_proof()
+                    if (
+                        proof is not None
+                        and current_reservation.get("superseded_launch_proof") != proof
+                    ):
+                        current_reservation["superseded_launch_proof"] = proof
+                        save_runtime_state(config, current)
                 return False
             reservations = current.setdefault("supervisor", {}).setdefault(
                 "runtime_phase_reservations",

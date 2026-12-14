@@ -7477,6 +7477,9 @@ def has_unresolved_launch_reservation_for_candidate(
             return True
         if launch_receipt is not None and not isinstance(launch_receipt, Mapping):
             return True
+        superseded_proof = reservation.get("superseded_launch_proof")
+        if superseded_proof is not None and not isinstance(superseded_proof, Mapping):
+            return True
 
         task_ids: set[str] = set()
         event_ids: set[str] = set()
@@ -7536,6 +7539,44 @@ def has_unresolved_launch_reservation_for_candidate(
         if not (task_ids or event_ids or run_ids or receipt_ids):
             return True
 
+        base_task_ids = set(task_ids)
+        base_event_ids = set(event_ids)
+        base_run_ids = set(run_ids)
+        base_receipt_ids = set(receipt_ids)
+
+        proof_valid = False
+        proof_worker_run_id = ""
+        proof_winning_run_id = ""
+        proof_task_id = ""
+        proof_event_id = ""
+        proof_receipt_id = ""
+        if isinstance(superseded_proof, Mapping):
+            proof_worker_run_id = str(superseded_proof.get("worker_run_id") or "").strip()
+            proof_winning_run_id = str(superseded_proof.get("winning_run_id") or "").strip()
+            proof_task_id = str(superseded_proof.get("task_id") or "").strip()
+            proof_event_id = str(superseded_proof.get("queue_event_id") or "").strip()
+            proof_receipt_id = str(superseded_proof.get("recovery_receipt_id") or "").strip()
+            if proof_worker_run_id:
+                run_ids.add(proof_worker_run_id)
+            if proof_task_id:
+                task_ids.add(proof_task_id)
+            if proof_event_id:
+                event_ids.add(proof_event_id)
+            if proof_receipt_id:
+                receipt_ids.add(proof_receipt_id)
+            proof_valid = bool(
+                proof_worker_run_id
+                and proof_winning_run_id
+                and proof_worker_run_id != proof_winning_run_id
+                and proof_task_id
+                and proof_event_id
+                and (not base_task_ids or base_task_ids == {proof_task_id})
+                and (not base_event_ids or base_event_ids == {proof_event_id})
+                and (not base_receipt_ids or base_receipt_ids == {proof_receipt_id})
+                and (not base_run_ids or proof_worker_run_id in base_run_ids)
+                and proof_winning_run_id not in base_run_ids
+            )
+
         candidate_matches_scope = bool(
             (norm_event_id and norm_event_id in event_ids)
             or (norm_task_id and norm_task_id in task_ids)
@@ -7549,10 +7590,29 @@ def has_unresolved_launch_reservation_for_candidate(
 
         if norm_run_id and norm_run_id in run_ids:
             return True
-        if candidate_matches_scope and (
-            not norm_run_id or (launch_receipt is not None and not run_ids)
-        ):
+        if not candidate_matches_scope:
+            continue
+        if not norm_run_id:
             return True
+        if launch_receipt is not None:
+            if not base_run_ids:
+                return True
+            continue
+        if base_run_ids:
+            continue
+        if (
+            proof_valid
+            and norm_run_id == proof_winning_run_id
+            and (not norm_event_id or norm_event_id == proof_event_id)
+            and (not norm_task_id or norm_task_id == proof_task_id)
+            and (
+                not norm_receipt_id
+                or not proof_receipt_id
+                or norm_receipt_id == proof_receipt_id
+            )
+        ):
+            continue
+        return True
 
     return False
 

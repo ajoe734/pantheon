@@ -6342,3 +6342,152 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 same_run_only=True,
             )
         )
+
+        # Intent-only reservation (no launch_receipt, no run_ids) blocks matching scope
+        # in both modes until superseded_launch_proof proves a distinct winner, while
+        # leaving unrelated TASK-B unblocked.
+        intent_only_state = copy.deepcopy(base_state)
+        del intent_only_state["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]
+        for same_run_only in (False, True):
+            for cand_run in ("old-run", "run-winner", ""):
+                self.assertTrue(
+                    common.has_unresolved_launch_reservation_for_candidate(
+                        intent_only_state,
+                        event_id="evt-a",
+                        task_id="TASK-A",
+                        run_id=cand_run,
+                        receipt_id="rcpt-a",
+                        same_run_only=same_run_only,
+                    )
+                )
+            self.assertFalse(
+                common.has_unresolved_launch_reservation_for_candidate(
+                    intent_only_state,
+                    event_id="evt-b",
+                    task_id="TASK-B",
+                    run_id="run-b",
+                    receipt_id="rcpt-b",
+                    same_run_only=same_run_only,
+                )
+            )
+
+        # Valid superseded_launch_proof allows ONLY the exact proven competing winner
+        # under same_run_only=True, while still blocking old-run, third runs, empty run_id,
+        # mismatched receipt/event, and same_run_only=False.
+        proven_winner_state = copy.deepcopy(intent_only_state)
+        proven_winner_state["supervisor"]["runtime_phase_reservations"]["process_queue"][
+            "superseded_launch_proof"
+        ] = {
+            "worker_run_id": "old-run",
+            "winning_run_id": "run-winner",
+            "task_id": "TASK-A",
+            "queue_event_id": "evt-a",
+            "recovery_receipt_id": "rcpt-a",
+        }
+        self.assertFalse(
+            common.has_unresolved_launch_reservation_for_candidate(
+                proven_winner_state,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                same_run_only=True,
+            )
+        )
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                proven_winner_state,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                same_run_only=False,
+            )
+        )
+        for blocked_run in ("old-run", "run-third", ""):
+            self.assertTrue(
+                common.has_unresolved_launch_reservation_for_candidate(
+                    proven_winner_state,
+                    event_id="evt-a",
+                    task_id="TASK-A",
+                    run_id=blocked_run,
+                    receipt_id="rcpt-a",
+                    same_run_only=True,
+                )
+            )
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                proven_winner_state,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-other",
+                same_run_only=True,
+            )
+        )
+
+        # Malformed or conflicting superseded_launch_proof and run-id-less launch_receipt fail closed.
+        for bad_proof in (
+            "bad-proof",
+            {
+                "worker_run_id": "run-winner",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-A",
+                "queue_event_id": "evt-a",
+                "recovery_receipt_id": "rcpt-a",
+            },
+            {
+                "worker_run_id": "old-run",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-OTHER",
+                "queue_event_id": "evt-a",
+                "recovery_receipt_id": "rcpt-a",
+            },
+            {
+                "worker_run_id": "old-run",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-A",
+                "queue_event_id": "evt-other",
+                "recovery_receipt_id": "rcpt-a",
+            },
+            {
+                "worker_run_id": "old-run",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-A",
+                "queue_event_id": "evt-a",
+                "recovery_receipt_id": "rcpt-other",
+            },
+        ):
+            bad_proof_state = copy.deepcopy(intent_only_state)
+            bad_proof_state["supervisor"]["runtime_phase_reservations"]["process_queue"][
+                "superseded_launch_proof"
+            ] = bad_proof
+            self.assertTrue(
+                common.has_unresolved_launch_reservation_for_candidate(
+                    bad_proof_state,
+                    event_id="evt-a",
+                    task_id="TASK-A",
+                    run_id="run-winner",
+                    receipt_id="rcpt-a",
+                    same_run_only=True,
+                )
+            )
+
+        runless_receipt_with_proof = copy.deepcopy(runless_receipt_state)
+        runless_receipt_with_proof["supervisor"]["runtime_phase_reservations"]["process_queue"][
+            "superseded_launch_proof"
+        ] = copy.deepcopy(
+            proven_winner_state["supervisor"]["runtime_phase_reservations"]["process_queue"][
+                "superseded_launch_proof"
+            ]
+        )
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                runless_receipt_with_proof,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                same_run_only=True,
+            )
+        )
