@@ -3290,6 +3290,7 @@ def _build_bff_bundle(
                     "currency": "TWD",
                     "pnl_currency": "TWD",
                     "as_of": snapshot_at,
+                    "total_trades": sum(int(r["fill_count"]) for r in pb_rows),
                 },
                 "persona_breakdown": pb_rows,
                 "last_fill_at": max(fill_times) if fill_times else None,
@@ -4950,6 +4951,10 @@ def test_paper_ledger_replacement_continuity_distinguishes_missing_runtime_id_77
                 "paper_runtime_count": 4,
                 "telemetry_runtime_count": 4,
                 "paused_runtime_count": 3,
+                "total_trades": sum(
+                    int(r["fill_count"])
+                    for r in sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"]
+                ),
             }),
         ),
         expected_exit=1,
@@ -5286,6 +5291,10 @@ def test_paper_ledger_replacement_continuity_verifies_bff_summary_scope_telemetr
                 "paper_runtime_count": 4,
                 "telemetry_runtime_count": 4,
                 "active_runtime_count": 2,
+                "total_trades": sum(
+                    int(r["fill_count"])
+                    for r in sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"]
+                ),
             }),
         ),
         target_rt="rt-3b65a843",
@@ -5867,6 +5876,7 @@ def test_paper_ledger_replacement_continuity_verifies_bff_summary_last_fill_stat
         "paper_runtime_count": 4,
         "telemetry_runtime_count": 4,
         "active_runtime_count": 2,
+        "total_trades": 8,
     })
     sc_ok["after_snapshot"]["portfolio_book"]["data"]["last_fill_at"] = "2026-12-10T09:00:00Z"
     res_ok = _run_continuity_cli(sub_ok, sc_ok)
@@ -6622,6 +6632,10 @@ def test_paper_ledger_replacement_continuity_verifies_local_predecessor_pnl_snap
             )
             sc[snap_key]["portfolio_book"]["data"]["totalCash"] = new_tot
             sc[snap_key]["portfolio_book"]["data"]["summary"]["total_cash"] = new_tot
+            sc[snap_key]["portfolio_book"]["data"]["summary"]["total_trades"] = sum(
+                int(r["fill_count"])
+                for r in sc[snap_key]["portfolio_book"]["data"]["persona_breakdown"]
+            )
             sc[snap_key]["portfolio_book_holdings"]["data"]["items"][0]["quantity"] = 225.0
             sc[snap_key]["portfolio_book_holdings"]["data"]["items"][0]["average_price"] = 199.555556
 
@@ -6815,3 +6829,349 @@ def test_paper_ledger_replacement_continuity_verifies_portfolio_book_summary_sco
         expected_exit=77,
         expected_code="bff_portfolio_book_coverage_incomplete",
     )
+
+
+def test_paper_ledger_replacement_continuity_rejects_execution_mode_conflicts(tmp_path):
+    """Covers PR #8916 round-7 finding (1): enforce execution_mode consistency across catalog & history."""
+    # Positive control 1: legacy omitted execution_mode passes.
+    sub_legacy = tmp_path / "r7_f1_legacy_omitted"
+    sc_legacy = _build_three_account_replacement_scenario(sub_legacy)
+    res_legacy = _run_continuity_cli(sub_legacy, sc_legacy)
+    assert res_legacy.returncode == 0, res_legacy.stdout + res_legacy.stderr
+    assert json.loads(res_legacy.stdout)["complete_proof"] is True
+
+    # Positive control 2: explicit execution_mode="paper" across catalog & history passes.
+    sub_paper = tmp_path / "r7_f1_explicit_paper"
+    sc_paper = _build_three_account_replacement_scenario(sub_paper)
+    for snap_key in ("before_snapshot", "after_snapshot"):
+        for b in sc_paper[snap_key]["bindings"]:
+            b["execution_mode"] = "paper"
+        for hist in sc_paper[snap_key]["histories"].values():
+            hist["paper_account"]["execution_mode"] = "paper"
+            for hb in hist["bindings"]:
+                hb["execution_mode"] = "paper"
+    res_paper = _run_continuity_cli(sub_paper, sc_paper)
+    assert res_paper.returncode == 0, res_paper.stdout + res_paper.stderr
+    assert json.loads(res_paper.stdout)["complete_proof"] is True
+
+    def _run_conflict(name: str, mutator):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed", (name, report)
+        assert report["complete_proof"] is False
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-3b65a843"]["status"] == "failed", (name, report)
+        assert by_rt["rt-3252fa75"]["status"] == "passed", (name, report)
+        assert by_rt["rt-ad81501b"]["status"] == "passed", (name, report)
+
+    _run_conflict(
+        "after_binding_and_history_live",
+        lambda sc: (
+            sc["after_snapshot"]["bindings"][1].__setitem__("execution_mode", "live"),
+            sc["after_snapshot"]["histories"]["rt-3b65a843"]["bindings"][1].__setitem__("execution_mode", "live"),
+        ),
+    )
+    _run_conflict(
+        "after_history_only_live",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"]["bindings"][1].__setitem__("execution_mode", "live"),
+    )
+    _run_conflict(
+        "before_binding_only_live",
+        lambda sc: sc["before_snapshot"]["bindings"][0].__setitem__("execution_mode", "live"),
+    )
+    _run_conflict(
+        "after_predecessor_binding_only_live",
+        lambda sc: sc["after_snapshot"]["bindings"][0].__setitem__("execution_mode", "live"),
+    )
+    _run_conflict(
+        "before_history_only_live",
+        lambda sc: sc["before_snapshot"]["histories"]["rt-3b65a843"]["bindings"][0].__setitem__("execution_mode", "live"),
+    )
+    _run_conflict(
+        "after_binding_metadata_canary",
+        lambda sc: sc["after_snapshot"]["bindings"][1]["metadata"].__setitem__("execution_mode", "canary"),
+    )
+    _run_conflict(
+        "after_binding_non_str_execution_mode",
+        lambda sc: sc["after_snapshot"]["bindings"][1].__setitem__("execution_mode", 123),
+    )
+
+
+def test_paper_ledger_replacement_continuity_verifies_tp_telemetry_coverage_pb_total_trades_and_rankings(tmp_path):
+    """Covers PR #8916 round-7 finding (2): TP telemetry coverage, PB summary.total_trades, and TP data.rankings."""
+    def _recompute_tp_coverage_and_rankings(sc, *, include_rankings: bool = True):
+        tp_data = sc["after_snapshot"]["trading_pulse"]["data"]
+        tp_meta = sc["after_snapshot"]["trading_pulse"]["meta"]
+        rows = tp_data["runtime_rows"]
+        all_rids = [str(r.get("runtime_id") or "").strip() for r in rows if r.get("runtime_id")]
+        tel_rids = [
+            str(r.get("runtime_id") or "").strip()
+            for r in rows
+            if isinstance(r.get("telemetry_summary"), dict)
+        ]
+        missing_tel_rids = sorted(set(all_rids) - set(tel_rids))
+        cov = {
+            "runtime_count": len(rows),
+            "paper_runtime_count": len(rows),
+            "telemetry_coverage_count": len(tel_rids),
+            "missing_telemetry_runtime_ids": missing_tel_rids,
+        }
+        trade_vals = [
+            r["telemetry_summary"]["metrics"]["total_trades"]
+            for r in rows
+            if isinstance(r.get("telemetry_summary"), dict)
+            and isinstance((r["telemetry_summary"].get("metrics") or {}).get("total_trades"), int)
+        ]
+        tp_data["summary"].update({
+            "runtime_count": len(rows),
+            "telemetry_coverage_count": len(tel_rids),
+            "missing_telemetry_runtime_ids": missing_tel_rids,
+            "total_trades": sum(trade_vals) if trade_vals else None,
+            "coverage": dict(cov),
+        })
+        tp_data["summary"]["operator_scope"]["runtime_count"] = len(rows)
+        tp_meta["coverage"] = dict(cov)
+        if include_rankings:
+            rankings = []
+            for r in rows:
+                tel = r.get("telemetry_summary") if isinstance(r.get("telemetry_summary"), dict) else {}
+                metrics = tel.get("metrics") if isinstance(tel.get("metrics"), dict) else {}
+                rankings.append({
+                    "runtime_id": r["runtime_id"],
+                    "runtime_binding_id": r["runtime_binding_id"],
+                    "tenant_id": r["tenant_id"],
+                    "capital_pool_id": r["capital_pool_id"],
+                    "persona_id": r["persona_id"],
+                    "deployment_stage": r["deployment_stage"],
+                    "status": r["status"],
+                    "initial_cash": r["initial_cash"],
+                    "cash": r["cash"],
+                    "fill_count": r["fill_count"],
+                    "total_trades": metrics.get("total_trades"),
+                    "last_fill_at": (r.get("performance_context") or {}).get("last_fill_at"),
+                    "as_of": r["as_of"],
+                    "performance_context": dict(r["performance_context"]),
+                })
+            tp_data["rankings"] = rankings
+
+    # Positive control: full TP coverage + rankings + PB summary.total_trades=5 passes.
+    sub_ok = tmp_path / "r7_f2_positive"
+    sc_ok = _build_three_account_replacement_scenario(sub_ok)
+    _recompute_tp_coverage_and_rankings(sc_ok)
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+    def _run_case(name: str, mutator, *, expected_exit: int, expected_code: str, target_rt: str | None = None):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        _recompute_tp_coverage_and_rankings(sc)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["complete_proof"] is False, (name, report)
+        expected_status = "unverifiable" if expected_exit == 77 else "failed"
+        assert report["status"] == expected_status, (name, report)
+        if target_rt is None:
+            assert report.get("code") == expected_code or any(
+                a.get("code") == expected_code for a in report["accounts"]
+            ), (name, report)
+        else:
+            by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+            assert by_rt[target_rt]["status"] == expected_status, (name, report)
+            assert by_rt[target_rt]["code"] == expected_code, (name, report)
+
+    # 2A. Remove after trading_pulse runtime_rows[0].telemetry_summary and recompute coverage -> exit 77.
+    def _drop_hy_telemetry(sc):
+        sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].pop("telemetry_summary")
+        _recompute_tp_coverage_and_rankings(sc)
+
+    _run_case(
+        "tp_missing_telemetry_summary_recomputed_77",
+        _drop_hy_telemetry,
+        expected_exit=77,
+        expected_code="bff_trading_pulse_telemetry_missing",
+        target_rt="rt-3b65a843",
+    )
+    _run_case(
+        "tp_missing_telemetry_stale_coverage_count_1",
+        lambda sc: (
+            _drop_hy_telemetry(sc),
+            sc["after_snapshot"]["trading_pulse"]["data"]["summary"].__setitem__("telemetry_coverage_count", 3),
+        ),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_scope_mismatch",
+    )
+    _run_case(
+        "tp_missing_telemetry_stale_missing_ids_1",
+        lambda sc: (
+            _drop_hy_telemetry(sc),
+            sc["after_snapshot"]["trading_pulse"]["meta"]["coverage"].__setitem__(
+                "missing_telemetry_runtime_ids", [],
+            ),
+        ),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_scope_mismatch",
+    )
+    _run_case(
+        "tp_missing_telemetry_plus_cash_contradiction_1",
+        lambda sc: (
+            _drop_hy_telemetry(sc),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__("cash", 100000.0),
+        ),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_cash_mismatch",
+        target_rt="rt-3b65a843",
+    )
+
+    # 2B. portfolio_book.data.summary.total_trades=0 while persona_breakdown=[1,2,2] and TP=5 -> exit 1.
+    _run_case(
+        "pb_summary_total_trades_zero_contradicts_rows_1",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__("total_trades", 0),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_trade_count_mismatch",
+    )
+    _run_case(
+        "pb_summary_total_trades_none_1",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__("total_trades", None),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_trade_count_mismatch",
+    )
+    _run_case(
+        "pb_summary_total_trades_omitted_77",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["summary"].pop("total_trades"),
+        expected_exit=77,
+        expected_code="bff_portfolio_book_coverage_unverified",
+    )
+    _run_case(
+        "pb_summary_total_trades_cross_surface_tp_5_pb_4_1",
+        lambda sc: (
+            sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0].pop("fill_count"),
+            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__("total_trades", 4),
+        ),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_trade_count_mismatch",
+    )
+
+    # 2C. TP data.rankings zeroed cash/fill_count/total_trades on same binding -> exit 1.
+    _run_case(
+        "tp_rankings_zeroed_cash_and_trades_1",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["rankings"][0].update({
+            "cash": 0.0,
+            "fill_count": 0,
+            "total_trades": 0,
+        }),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_rankings_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    _run_case(
+        "tp_rankings_predecessor_binding_1",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["rankings"][0].__setitem__(
+            "runtime_binding_id", "rb-hy-old",
+        ),
+        expected_exit=1,
+        expected_code="bff_attribution_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    _run_case(
+        "tp_rankings_predecessor_binding_without_runtime_id_1",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["rankings"][0].update({
+            "runtime_id": None,
+            "runtime_binding_id": "rb-hy-old",
+        }),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_rankings_mismatch",
+        target_rt="rt-3b65a843",
+    )
+    _run_case(
+        "tp_rankings_missing_target_row_77",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["rankings"].pop(0),
+        expected_exit=77,
+        expected_code="bff_trading_pulse_rankings_incomplete",
+        target_rt="rt-3b65a843",
+    )
+
+
+def test_paper_ledger_replacement_continuity_enforces_readonly_ledger_load_state_contract(tmp_path):
+    """Covers PR #8916 round-7 finding (3): reject unloadable ledgers matching PaperExecutionAlgorithm._load_state."""
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm, paper_account_state_filename,
+    )
+
+    mod = _load_paper_ledger_probe()
+
+    # Positive control: valid optional _load_state metadata passes.
+    sub_ok = tmp_path / "r7_f3_positive"
+    sc_ok = _build_three_account_replacement_scenario(sub_ok)
+    hy_binding = sc_ok["after_snapshot"]["bindings"][1]
+    hy_ledger_path = sc_ok["after_root"] / paper_account_state_filename(hy_binding)
+    hy_payload = json.loads(hy_ledger_path.read_text(encoding="utf-8"))
+    hy_payload["ledger_revision"] = 3
+    hy_payload["drawdown_ladder"] = {"state": "normal"}
+    hy_payload["turnover_by_session"] = {"2026-12-09": 43000.0}
+    hy_ledger_path.write_text(json.dumps(hy_payload, sort_keys=True), encoding="utf-8")
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+    # Confirm actual PaperExecutionAlgorithm._load_state + BindPerformanceAccount rejects these on a temp copy.
+    for tag, bad_fields in (
+        ("neg_rev", {"ledger_revision": -1}),
+        ("bad_pair", {"pending_performance_pair": {"binding_id": "rb-cc-new"}}),
+    ):
+        tmp_copy = tmp_path / f"direct_load_{tag}.json"
+        copy_payload = dict(hy_payload)
+        copy_payload.update(bad_fields)
+        tmp_copy.write_text(json.dumps(copy_payload), encoding="utf-8")
+        algo = PaperExecutionAlgorithm(initial_cash=100000.0, state_path=str(tmp_copy))
+        assert algo._state_error is not None
+        assert algo.BindPerformanceAccount(
+            hy_binding,
+            sc_ok["after_snapshot"]["bindings"],
+            history=sc_ok["after_snapshot"]["histories"]["rt-3b65a843"],
+        ) is False
+
+    # CLI must reject every unloadable ledger with exit 1 without mutating the file.
+    bad_cases = (
+        ("ledger_revision_negative", {"ledger_revision": -1}),
+        ("ledger_revision_bool", {"ledger_revision": True}),
+        ("pending_performance_pair_mismatch", {"pending_performance_pair": {"binding_id": "rb-cc-new"}}),
+        ("pending_fill_publications_malformed", {"pending_fill_publications": [{"event_id": 123, "event_type": "unknown"}]}),
+        ("drawdown_ladder_invalid", {"drawdown_ladder": {"state": "bogus"}}),
+        ("turnover_by_session_invalid_key", {"turnover_by_session": {"not-a-date": 100.0}}),
+        ("performance_window_non_dict", {"performance_window": "invalid"}),
+    )
+    for name, bad_fields in bad_cases:
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        ledger_path = sc["after_root"] / paper_account_state_filename(hy_binding)
+        payload = json.loads(ledger_path.read_text(encoding="utf-8"))
+        payload.update(bad_fields)
+        written_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
+        ledger_path.write_bytes(written_bytes)
+
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed", (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-3b65a843"]["status"] == "failed", (name, report)
+        assert by_rt["rt-3b65a843"]["code"] == "ledger_load_state_mismatch", (name, report)
+        assert by_rt["rt-3252fa75"]["status"] == "passed", (name, report)
+        assert by_rt["rt-ad81501b"]["status"] == "passed", (name, report)
+        # Read-only guarantee: original file bytes remain untouched.
+        assert ledger_path.read_bytes() == written_bytes
+
+        # Single-point audit() also rejects the unloadable ledger.
+        single_snap = {
+            "bindings": sc["after_snapshot"]["bindings"],
+            "histories": {"rt-3b65a843": sc["after_snapshot"]["histories"]["rt-3b65a843"]},
+        }
+        with pytest.raises(ValueError, match="paper_account_probe_load_state_mismatch"):
+            mod.audit(single_snap, str(sc["after_root"]), ["rt-3b65a843"])

@@ -151,6 +151,152 @@ def _sum_recorded_fill_costs(events):
     return recorded_costs
 
 
+def _validate_ledger_load_contract(ledger, *, binding_id, identity, ids):
+    from services.execution.lean_runtime.paper_runtime import (
+        CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+        LEDGER_TURNOVER_SESSION_KEEP,
+        PaperExecutionAlgorithm,
+        paper_account_identity,
+    )
+
+    try:
+        json.dumps(ledger, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("paper_account_probe_load_state_mismatch") from exc
+
+    if not _is_finite_number(ledger.get("initial_cash")) or float(ledger["initial_cash"]) <= 0:
+        raise ValueError("paper_account_probe_load_state_mismatch")
+    if not _is_finite_number(ledger.get("cash")):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+    if not _is_finite_number(ledger.get("injected_equity_capital", 0.0)):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    margin_call_active = ledger.get("margin_call_active", False)
+    if not isinstance(margin_call_active, bool):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+    margin_call_since = ledger.get("margin_call_since")
+    if margin_call_since is not None and not isinstance(margin_call_since, str):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+    last_futures_mark = ledger.get("last_futures_mark_session_date")
+    if last_futures_mark is not None and not isinstance(last_futures_mark, str):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    settled_contracts = ledger.get("settled_futures_contracts", [])
+    if not isinstance(settled_contracts, list) or not all(isinstance(item, str) for item in settled_contracts):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    applied_ca_ids = ledger.get("applied_corporate_action_ids", [])
+    if (
+        not isinstance(applied_ca_ids, list)
+        or not all(isinstance(item, str) and item.strip() for item in applied_ca_ids)
+        or len(set(applied_ca_ids)) != len(applied_ca_ids)
+    ):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    applied_ca_units = ledger.get("applied_corporate_action_units", [])
+    if not isinstance(applied_ca_units, list) or not all(isinstance(item, dict) for item in applied_ca_units):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    ca_refusals = ledger.get("corporate_action_refusals", [])
+    if not isinstance(ca_refusals, list) or not all(isinstance(item, dict) for item in ca_refusals):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    performance_window = ledger.get("performance_window", {})
+    if not isinstance(performance_window, dict):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    pending_pair = ledger.get("pending_performance_pair")
+    if pending_pair is not None:
+        if not binding_id or not isinstance(pending_pair, dict):
+            raise ValueError("paper_account_probe_load_state_mismatch")
+        try:
+            PaperExecutionAlgorithm._validated_performance_pair(pending_pair, binding_id=binding_id)
+        except ValueError as exc:
+            raise ValueError("paper_account_probe_load_state_mismatch") from exc
+
+    pending_pubs = ledger.get("pending_fill_publications", [])
+    if not isinstance(pending_pubs, list):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+    for record in pending_pubs:
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("event_id"), str)
+            or record.get("event_type") not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}
+        ):
+            raise ValueError("paper_account_probe_load_state_mismatch")
+
+    open_episodes = ledger.get("open_episodes")
+    if open_episodes is not None:
+        if not isinstance(open_episodes, dict):
+            raise ValueError("paper_account_probe_load_state_mismatch")
+        for sym, ep_id in open_episodes.items():
+            if not isinstance(sym, str) or not sym.strip() or not isinstance(ep_id, str) or not ep_id.strip():
+                raise ValueError("paper_account_probe_load_state_mismatch")
+
+    try:
+        PaperExecutionAlgorithm._validated_drawdown_ladder(ledger.get("drawdown_ladder"))
+    except ValueError as exc:
+        raise ValueError("paper_account_probe_load_state_mismatch") from exc
+
+    raw_revision = ledger.get("ledger_revision")
+    if raw_revision is not None and (
+        isinstance(raw_revision, bool) or not isinstance(raw_revision, int) or raw_revision < 0
+    ):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    raw_turnover = ledger.get("turnover_by_session")
+    if raw_turnover is not None:
+        if not isinstance(raw_turnover, dict) or len(raw_turnover) > LEDGER_TURNOVER_SESSION_KEEP:
+            raise ValueError("paper_account_probe_load_state_mismatch")
+        for session, val in raw_turnover.items():
+            if (
+                not isinstance(session, str)
+                or len(session) != 10
+                or PaperExecutionAlgorithm._taiwan_session_date(session) != session
+                or not _is_finite_number(val)
+                or float(val) < 0
+            ):
+                raise ValueError("paper_account_probe_load_state_mismatch")
+
+    raw_mark_diag = ledger.get("futures_mark_diagnostic")
+    if raw_mark_diag is not None and not isinstance(raw_mark_diag, dict):
+        raise ValueError("paper_account_probe_load_state_mismatch")
+
+    if "paper_account" in ledger:
+        account = ledger["paper_account"]
+        lineage = ledger.get("binding_lineage")
+        try:
+            resolved = paper_account_identity(account) if isinstance(account, dict) else None
+        except ValueError as exc:
+            raise ValueError("paper_account_probe_load_state_mismatch") from exc
+        if (
+            not isinstance(account, dict)
+            or resolved != account
+            or account != identity
+            or not isinstance(lineage, list)
+            or not lineage
+            or len(lineage) > 4096
+            or not all(isinstance(item, str) and item for item in lineage)
+            or len(set(lineage)) != len(lineage)
+            or lineage != ids
+            or lineage[-1] != binding_id
+        ):
+            raise ValueError("paper_account_probe_load_state_mismatch")
+
+    if ledger.get("fill_count") == 0:
+        if ledger.get("first_fill_at") is not None:
+            raise ValueError("paper_account_probe_first_fill_at_mismatch")
+        if ledger.get("last_fill_at") is not None:
+            raise ValueError("paper_account_probe_last_fill_at_mismatch")
+        expected_zero_cash = (
+            float(ledger["initial_cash"])
+            + float(ledger.get("realized_pnl", 0.0))
+            - float(ledger.get("total_costs", 0.0))
+        )
+        if not math.isclose(float(ledger["cash"]), expected_zero_cash, rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError("paper_account_probe_load_state_mismatch")
+
+
 def _compare_ledger_to_replay(ledger, identity, ids, history, expected):
     from services.execution.lean_runtime.paper_runtime import ledger_book_from_state
 
@@ -276,6 +422,7 @@ def _compare_ledger_to_replay(ledger, identity, ids, history, expected):
                 float(act_val), float(exp_val), rel_tol=1e-12, abs_tol=1e-8,
             ):
                 raise ValueError("paper_account_probe_instrument_positions_mismatch")
+    _validate_ledger_load_contract(ledger, binding_id=ids[-1], identity=identity, ids=ids)
 
 
 def audit(snapshot, state_root, runtime_ids):
@@ -301,6 +448,12 @@ def audit(snapshot, state_root, runtime_ids):
         binding = select_current_paper_binding(catalog, runtime_id)
         identity = paper_account_identity(binding)
         lineage = verified_paper_account_lineage(binding, catalog)
+        for item in lineage:
+            _validate_explicit_paper_execution_mode(
+                item,
+                error_cls=ValueError,
+                error_code="paper_account_probe_execution_mode_mismatch",
+            )
         ids = [item["binding_id"] for item in lineage]
         ledger = read_json(Path(state_root) / paper_account_state_filename(binding))
         history = snapshot["histories"][runtime_id]
@@ -354,6 +507,23 @@ def _is_finite_number(value):
     )
 
 
+def _validate_explicit_paper_execution_mode(
+    obj,
+    *,
+    error_cls=_ContinuityFailure,
+    error_code="replacement_identity_mismatch",
+):
+    if not isinstance(obj, dict):
+        raise error_cls(error_code)
+    raw_meta = obj.get("metadata")
+    metadata = raw_meta if isinstance(raw_meta, dict) else {}
+    for candidate in (obj.get("execution_mode"), metadata.get("execution_mode")):
+        if candidate is None or candidate == "":
+            continue
+        if not isinstance(candidate, str) or candidate.strip() != "paper":
+            raise error_cls(error_code)
+
+
 def _explicit_paper_account_identity(binding):
     if not isinstance(binding, dict):
         raise _ContinuityFailure("replacement_identity_mismatch")
@@ -381,6 +551,11 @@ def _explicit_paper_account_identity(binding):
         identity[field] = chosen
     if identity["deployment_mode"] != "paper":
         raise _ContinuityFailure("replacement_identity_mismatch")
+    _validate_explicit_paper_execution_mode(
+        binding,
+        error_cls=_ContinuityFailure,
+        error_code="replacement_identity_mismatch",
+    )
     return identity
 
 
@@ -488,16 +663,16 @@ def _verify_ledger_against_history(
     if not isinstance(ledger, dict):
         raise _ContinuityFailure("ledger_unreadable")
 
-    raw_applied = ledger.get("applied_corporate_action_ids")
-    if raw_applied is None:
+    if "applied_corporate_action_ids" not in ledger:
         ledger_applied_ids = []
-    elif (
-        not isinstance(raw_applied, list)
-        or any(not isinstance(item, str) or not item.strip() for item in raw_applied)
-        or len(set(raw_applied)) != len(raw_applied)
-    ):
-        raise _ContinuityFailure("ledger_corporate_actions_mismatch")
     else:
+        raw_applied = ledger.get("applied_corporate_action_ids")
+        if (
+            not isinstance(raw_applied, list)
+            or any(not isinstance(item, str) or not item.strip() for item in raw_applied)
+            or len(set(raw_applied)) != len(raw_applied)
+        ):
+            raise _ContinuityFailure("ledger_corporate_actions_mismatch")
         ledger_applied_ids = list(raw_applied)
     for aid in ledger_applied_ids:
         if aid not in corporate_actions_by_id:
@@ -592,6 +767,16 @@ def _verify_event_attribution(event, identity, *, expected_persona=None):
         or meta.get("deployment_mode", "paper") != "paper"
     ):
         raise _ContinuityFailure("history_attribution_mismatch")
+    _validate_explicit_paper_execution_mode(
+        event,
+        error_cls=_ContinuityFailure,
+        error_code="history_attribution_mismatch",
+    )
+    _validate_explicit_paper_execution_mode(
+        meta,
+        error_cls=_ContinuityFailure,
+        error_code="history_attribution_mismatch",
+    )
     if expected_persona:
         if event.get("persona_id") not in (None, "") and event.get("persona_id") != expected_persona:
             raise _ContinuityFailure("history_attribution_mismatch")
@@ -604,6 +789,11 @@ def _verify_event_attribution(event, identity, *, expected_persona=None):
         for field in CONTINUITY_IDENTITY_FIELDS:
             if pa.get(field) != identity[field]:
                 raise _ContinuityFailure("history_attribution_mismatch")
+        _validate_explicit_paper_execution_mode(
+            pa,
+            error_cls=_ContinuityFailure,
+            error_code="history_attribution_mismatch",
+        )
     return bid
 
 
@@ -627,6 +817,11 @@ def _verify_history_attribution(history, lineage, identity):
             raise _ContinuityUnverifiable("attribution_missing")
         if not isinstance(val, str) or val.strip() != identity[field]:
             raise _ContinuityFailure("history_attribution_mismatch")
+    _validate_explicit_paper_execution_mode(
+        pa,
+        error_cls=_ContinuityFailure,
+        error_code="history_attribution_mismatch",
+    )
 
     expected_ids = [item["binding_id"] for item in lineage]
     h_lineage = history.get("binding_lineage")
@@ -1633,6 +1828,11 @@ def _verify_bff_stage(obj, *, required, error_code="bff_attribution_mismatch"):
     mode_val = raw_mode.strip() if isinstance(raw_mode, str) else ""
     if (stage_val and stage_val != "paper") or (mode_val and mode_val != "paper"):
         raise _ContinuityFailure(error_code)
+    _validate_explicit_paper_execution_mode(
+        obj,
+        error_cls=_ContinuityFailure,
+        error_code=error_code,
+    )
     if not stage_val and not mode_val and required:
         raise _ContinuityUnverifiable("attribution_missing")
 
@@ -2197,6 +2397,28 @@ def _verify_portfolio_book_summary(pb_data, *, pb_snap_at):
     rows = pb_data.get("persona_breakdown") or []
     actual_row_count = len(rows)
 
+    row_fcs = []
+    valued_fcs = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        r_valued = r.get("valuation_status") in {"current", "last_valued_sample"} or _is_finite_number(r.get("cash"))
+        r_counts = []
+        for fc_key in ("fill_count", "total_trades", "executed_trade_count"):
+            if fc_key in r and r.get(fc_key) is not None:
+                raw_fc = r.get(fc_key)
+                if isinstance(raw_fc, bool) or not isinstance(raw_fc, int) or raw_fc < 0:
+                    raise _ContinuityFailure("bff_portfolio_book_trade_count_mismatch")
+                r_counts.append(raw_fc)
+        if len(set(r_counts)) > 1:
+            raise _ContinuityFailure("bff_portfolio_book_trade_count_mismatch")
+        if r.get("fill_count") is not None:
+            row_fcs.append(r["fill_count"])
+            if r_valued:
+                valued_fcs.append(r["fill_count"])
+        elif r_counts and r_valued:
+            valued_fcs.append(r_counts[0])
+
     for data_key, sum_key in (
         ("totalNav", "total_nav"),
         ("grossExposure", "gross_exposure"),
@@ -2326,15 +2548,32 @@ def _verify_portfolio_book_summary(pb_data, *, pb_snap_at):
                 raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
 
     raw_tel_cnt = pb_summary.get("telemetry_runtime_count")
+    valued_rows = sum(
+        1 for r in rows
+        if isinstance(r, dict)
+        and (r.get("valuation_status") in {"current", "last_valued_sample"} or _is_finite_number(r.get("cash")))
+    )
     if raw_tel_cnt is not None:
         tel_cnt = _require_nonneg_int(raw_tel_cnt)
-        valued_rows = sum(
-            1 for r in rows
-            if isinstance(r, dict)
-            and (r.get("valuation_status") in {"current", "last_valued_sample"} or _is_finite_number(r.get("cash")))
-        )
         if tel_cnt > actual_row_count or tel_cnt < valued_rows:
             raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    has_sum_total_trades = "total_trades" in pb_summary
+    if has_sum_total_trades:
+        raw_pb_trades = pb_summary.get("total_trades")
+        if raw_pb_trades is None or isinstance(raw_pb_trades, bool) or not isinstance(raw_pb_trades, int) or raw_pb_trades < 0:
+            raise _ContinuityFailure("bff_portfolio_book_trade_count_mismatch")
+        if actual_row_count == 0:
+            if raw_pb_trades != 0:
+                raise _ContinuityFailure("bff_portfolio_book_trade_count_mismatch")
+        elif len(row_fcs) == actual_row_count and (raw_tel_cnt is None or raw_tel_cnt == actual_row_count):
+            if raw_pb_trades != sum(row_fcs):
+                raise _ContinuityFailure("bff_portfolio_book_trade_count_mismatch")
+        elif raw_tel_cnt is not None and len(valued_fcs) == raw_tel_cnt and valued_rows == raw_tel_cnt:
+            if raw_pb_trades != sum(valued_fcs):
+                raise _ContinuityFailure("bff_portfolio_book_trade_count_mismatch")
+        elif row_fcs and (raw_tel_cnt is None or raw_tel_cnt == actual_row_count) and raw_pb_trades < sum(row_fcs):
+            raise _ContinuityFailure("bff_portfolio_book_trade_count_mismatch")
 
     for sum_field, row_key in (("trading_persona_count", "persona_id"), ("trading_pool_count", "capital_pool_id")):
         raw_cnt = pb_summary.get(sum_field)
@@ -2354,6 +2593,7 @@ def _verify_portfolio_book_summary(pb_data, *, pb_snap_at):
         raw_rt_cnt is None
         or pb_summary.get("paper_runtime_count") is None
         or raw_tel_cnt is None
+        or not has_sum_total_trades
         or "as_of" not in pb_summary
         or (pb_summary.get("as_of") in (None, "") and raw_data_as_of in (None, ""))
     ):
@@ -2784,6 +3024,176 @@ def _verify_holdings_coverage(
         raise _ContinuityUnverifiable("bff_holdings_coverage_incomplete")
 
 
+def _verify_trading_pulse_rankings(
+    tp_data,
+    *,
+    runtime_id,
+    identity,
+    expected_persona,
+    expected_binding_status,
+    expected_binding_id,
+    predecessor_ids,
+    is_after,
+    catalog_binding_to_runtime,
+    cand_ledger,
+    cand_last_ts,
+    tp_snap_at,
+    retired_at_dt,
+    binding_effective_at_dt,
+    known_captured_at_dt,
+    allow_carried_tp,
+    row_as_of,
+    telemetry_summary_present,
+    telemetry_total_trades_present,
+):
+    if "rankings" not in tp_data or tp_data["rankings"] is None:
+        return False, None
+    rankings = tp_data["rankings"]
+    if not isinstance(rankings, list):
+        raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+
+    r_matches = []
+    r_binding_only = []
+    r_predecessor_only = []
+    unattributed_ranking_row = False
+    for candidate in rankings:
+        if not isinstance(candidate, dict):
+            raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+        raw_rid = candidate.get("runtime_id")
+        if raw_rid is not None and not isinstance(raw_rid, str):
+            raise _ContinuityFailure("bff_attribution_mismatch")
+        cand_rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
+        cand_bid = _extract_single_binding_id(candidate)
+        if cand_rid == runtime_id:
+            r_matches.append(candidate)
+        elif cand_rid:
+            if cand_bid == expected_binding_id or (is_after and cand_bid in predecessor_ids):
+                raise _ContinuityFailure("bff_attribution_mismatch")
+        else:
+            if cand_bid == expected_binding_id:
+                r_binding_only.append(candidate)
+            elif is_after and cand_bid in predecessor_ids:
+                r_predecessor_only.append(candidate)
+            elif not _row_positively_belongs_to_other_account(
+                candidate,
+                identity=identity,
+                expected_persona=expected_persona,
+                runtime_id=runtime_id,
+                catalog_binding_to_runtime=catalog_binding_to_runtime,
+            ):
+                unattributed_ranking_row = True
+
+    if len(r_matches) + len(r_binding_only) + len(r_predecessor_only) > 1:
+        raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+    if r_predecessor_only:
+        raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+    if r_matches:
+        rank_row = r_matches[0]
+        rank_missing_runtime_id = False
+    elif r_binding_only:
+        rank_row = r_binding_only[0]
+        rank_missing_runtime_id = True
+    else:
+        return False, ("attribution_missing" if unattributed_ranking_row else "bff_trading_pulse_rankings_incomplete")
+
+    _check_str_field(rank_row, "tenant_id", identity["tenant_id"], required=False)
+    _check_str_field(rank_row, "capital_pool_id", identity["capital_pool_id"], required=False)
+    if expected_persona:
+        _check_str_field(rank_row, "persona_id", expected_persona, required=False)
+    _verify_bff_stage(rank_row, required=False)
+    if "status" in rank_row:
+        _verify_bff_binding_status(rank_row, expected_binding_status)
+    rank_bid = _extract_single_binding_id(rank_row)
+    if rank_bid and rank_bid != expected_binding_id:
+        raise _ContinuityFailure("bff_attribution_mismatch")
+
+    if "cash" in rank_row:
+        r_cash = rank_row.get("cash")
+        if not _is_finite_number(r_cash) or not math.isclose(
+            float(r_cash), float(cand_ledger["cash"]), rel_tol=1e-9, abs_tol=1e-6,
+        ):
+            raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+    if "initial_cash" in rank_row and rank_row.get("initial_cash") is not None:
+        r_init = rank_row.get("initial_cash")
+        if not _is_finite_number(r_init) or not math.isclose(
+            float(r_init), float(cand_ledger["initial_cash"]), rel_tol=1e-9, abs_tol=1e-6,
+        ):
+            raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+
+    for count_key in ("fill_count", "executed_trade_count", "total_trades"):
+        if count_key in rank_row:
+            raw_cnt = rank_row.get(count_key)
+            if raw_cnt is None:
+                if count_key == "total_trades" and (not telemetry_summary_present or not telemetry_total_trades_present):
+                    continue
+                raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+            if isinstance(raw_cnt, bool) or not isinstance(raw_cnt, int) or raw_cnt != cand_ledger["fill_count"]:
+                raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+
+    if "last_fill_at" in rank_row:
+        _verify_bff_last_fill_at(
+            rank_row.get("last_fill_at"),
+            required=True,
+            last_event_ts=cand_last_ts,
+            snapshot_captured_at_dt=known_captured_at_dt,
+            bff_snap_at=tp_snap_at,
+        )
+    if rank_row.get("as_of") not in (None, ""):
+        _verify_bff_as_of(
+            rank_row.get("as_of"),
+            secondary_as_of=row_as_of,
+            is_after=is_after,
+            retired_at_dt=retired_at_dt,
+            binding_effective_at_dt=binding_effective_at_dt,
+            last_event_ts=cand_last_ts,
+            bff_snap_at=tp_snap_at,
+            allow_carried_flat=allow_carried_tp,
+        )
+
+    defer_unverifiable = None
+    if "performance_context" in rank_row and rank_row.get("performance_context") is not None:
+        rpc = rank_row.get("performance_context")
+        if not isinstance(rpc, dict):
+            raise _ContinuityFailure("bff_attribution_mismatch")
+        _verify_nested_bff_source_identity(
+            rpc,
+            identity=identity,
+            expected_persona=expected_persona,
+            expected_binding_id=expected_binding_id,
+            row_is_predecessor=False,
+        )
+        if rpc.get("valuation_status") == "binding_mismatch":
+            raise _ContinuityFailure("bff_attribution_mismatch")
+        if rpc.get("source_status") in {"unavailable", "stale"} or rpc.get("valuation_status") in {"unavailable", "stale"}:
+            defer_unverifiable = "bff_surface_unavailable"
+        if rpc.get("cash") is not None and (
+            not _is_finite_number(rpc.get("cash"))
+            or not math.isclose(float(rpc["cash"]), float(cand_ledger["cash"]), rel_tol=1e-9, abs_tol=1e-6)
+        ):
+            raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+        if rpc.get("initial_cash") is not None and (
+            not _is_finite_number(rpc.get("initial_cash"))
+            or not math.isclose(float(rpc["initial_cash"]), float(cand_ledger["initial_cash"]), rel_tol=1e-9, abs_tol=1e-6)
+        ):
+            raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+        if rpc.get("ledger_fill_count") is not None and (
+            isinstance(rpc.get("ledger_fill_count"), bool)
+            or not isinstance(rpc.get("ledger_fill_count"), int)
+            or rpc.get("ledger_fill_count") != cand_ledger["fill_count"]
+        ):
+            raise _ContinuityFailure("bff_trading_pulse_rankings_mismatch")
+        if "last_fill_at" in rpc:
+            _verify_bff_last_fill_at(
+                rpc.get("last_fill_at"),
+                required=True,
+                last_event_ts=cand_last_ts,
+                snapshot_captured_at_dt=known_captured_at_dt,
+                bff_snap_at=tp_snap_at,
+            )
+
+    return rank_missing_runtime_id, defer_unverifiable
+
+
 def _verify_bff_readbacks(
     *,
     bff_bundle,
@@ -2948,6 +3358,7 @@ def _verify_bff_readbacks(
                 if nested is not None and not isinstance(nested, dict):
                     raise _ContinuityFailure("bff_attribution_mismatch")
             perf_ctx = raw_perf_ctx or {}
+            tp_missing_telemetry_summary = raw_telemetry_summary is None
             telemetry_summary = raw_telemetry_summary or {}
             monitoring = raw_monitoring or {}
             for nested in (telemetry_summary, perf_ctx, monitoring):
@@ -2984,6 +3395,50 @@ def _verify_bff_readbacks(
                 pending_tp_summary_attribution_missing = False
                 pending_tp_summary_time_unaligned = False
                 pending_tp_scope_unavailable = False
+                actual_row_count = len(tp_data["runtime_rows"])
+                actual_tel_cov = sum(
+                    1 for r in tp_data["runtime_rows"]
+                    if isinstance(r, dict) and isinstance(r.get("telemetry_summary"), dict)
+                )
+                actual_row_rids = {
+                    r["runtime_id"].strip()
+                    for r in tp_data["runtime_rows"]
+                    if isinstance(r, dict) and isinstance(r.get("runtime_id"), str) and r["runtime_id"].strip()
+                }
+                actual_tel_rids = {
+                    r["runtime_id"].strip()
+                    for r in tp_data["runtime_rows"]
+                    if isinstance(r, dict)
+                    and isinstance(r.get("telemetry_summary"), dict)
+                    and isinstance(r.get("runtime_id"), str)
+                    and r["runtime_id"].strip()
+                }
+                actual_missing_tel_rids = sorted(actual_row_rids - actual_tel_rids)
+
+                def _validate_tp_cov_container(cov_obj):
+                    if "runtime_count" in cov_obj and cov_obj["runtime_count"] is not None:
+                        rt_cnt = cov_obj["runtime_count"]
+                        if isinstance(rt_cnt, bool) or not isinstance(rt_cnt, int) or rt_cnt != actual_row_count:
+                            raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                    if "telemetry_coverage_count" in cov_obj and cov_obj["telemetry_coverage_count"] is not None:
+                        tel_cnt = cov_obj["telemetry_coverage_count"]
+                        if isinstance(tel_cnt, bool) or not isinstance(tel_cnt, int) or tel_cnt != actual_tel_cov:
+                            raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                    if "missing_telemetry_runtime_ids" in cov_obj and cov_obj["missing_telemetry_runtime_ids"] is not None:
+                        raw_missing = cov_obj["missing_telemetry_runtime_ids"]
+                        if not isinstance(raw_missing, list) or any(
+                            not isinstance(item, str) or not item.strip() for item in raw_missing
+                        ):
+                            raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                        if sorted({item.strip() for item in raw_missing}) != actual_missing_tel_rids:
+                            raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+
+                tp_meta_cov = (tp.get("meta") or {}).get("coverage") if isinstance(tp.get("meta"), dict) else None
+                if tp_meta_cov is not None and not isinstance(tp_meta_cov, dict):
+                    raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                if isinstance(tp_meta_cov, dict):
+                    _validate_tp_cov_container(tp_meta_cov)
+
                 if "summary" not in tp_data or tp_data["summary"] is None:
                     pending_tp_summary_attribution_missing = True
                 elif not isinstance(tp_data["summary"], dict):
@@ -2991,7 +3446,6 @@ def _verify_bff_readbacks(
                 else:
                     tp_summary = tp_data["summary"]
                     op_scope = tp_summary.get("operator_scope")
-                    actual_row_count = len(tp_data["runtime_rows"])
                     if op_scope is None:
                         pending_tp_summary_attribution_missing = True
                     elif not isinstance(op_scope, dict):
@@ -3010,26 +3464,16 @@ def _verify_bff_readbacks(
                                 or op_rt_cnt != actual_row_count
                             ):
                                 raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
-                    if "runtime_count" in tp_summary and tp_summary["runtime_count"] is not None:
-                        sum_rt_cnt = tp_summary["runtime_count"]
-                        if (
-                            isinstance(sum_rt_cnt, bool)
-                            or not isinstance(sum_rt_cnt, int)
-                            or sum_rt_cnt != actual_row_count
-                        ):
-                            raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
-                    if "telemetry_coverage_count" in tp_summary and tp_summary["telemetry_coverage_count"] is not None:
-                        sum_tel_cov = tp_summary["telemetry_coverage_count"]
-                        actual_tel_cov = sum(
-                            1 for r in tp_data["runtime_rows"]
-                            if isinstance(r, dict) and isinstance(r.get("telemetry_summary"), dict)
-                        )
-                        if (
-                            isinstance(sum_tel_cov, bool)
-                            or not isinstance(sum_tel_cov, int)
-                            or sum_tel_cov != actual_tel_cov
-                        ):
-                            raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                    _validate_tp_cov_container(tp_summary)
+                    tp_summary_cov = tp_summary.get("coverage")
+                    if tp_summary_cov is not None and not isinstance(tp_summary_cov, dict):
+                        raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                    if isinstance(tp_summary_cov, dict):
+                        _validate_tp_cov_container(tp_summary_cov)
+                    if isinstance(tp_summary_cov, dict) and isinstance(tp_meta_cov, dict):
+                        for cov_k in ("runtime_count", "telemetry_coverage_count", "missing_telemetry_runtime_ids"):
+                            if cov_k in tp_summary_cov and cov_k in tp_meta_cov and tp_summary_cov[cov_k] != tp_meta_cov[cov_k]:
+                                raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
                     for sum_field, row_field in (("by_status", "status"), ("by_stage", "deployment_stage")):
                         if sum_field in tp_summary and tp_summary[sum_field] is not None:
                             raw_counts = tp_summary[sum_field]
@@ -3236,6 +3680,37 @@ def _verify_bff_readbacks(
                     ts_pos_count = telemetry_summary.get("position_count")
                     if isinstance(ts_pos_count, bool) or not isinstance(ts_pos_count, int) or ts_pos_count != len(cand_holdings):
                         raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
+
+                tp_missing_telemetry_trades = bool(
+                    raw_telemetry_summary is not None and telemetry_metrics.get("total_trades") is None
+                )
+                rank_missing_rid, rank_unverifiable = _verify_trading_pulse_rankings(
+                    tp_data,
+                    runtime_id=runtime_id,
+                    identity=identity,
+                    expected_persona=expected_persona,
+                    expected_binding_status=expected_binding_status,
+                    expected_binding_id=expected_binding_id,
+                    predecessor_ids=predecessor_ids,
+                    is_after=is_after,
+                    catalog_binding_to_runtime=catalog_binding_to_runtime,
+                    cand_ledger=cand_ledger,
+                    cand_last_ts=cand_last_ts,
+                    tp_snap_at=tp_snap_at,
+                    retired_at_dt=retired_at_dt,
+                    binding_effective_at_dt=binding_effective_at_dt,
+                    known_captured_at_dt=known_captured_at_dt,
+                    allow_carried_tp=allow_carried_tp,
+                    row_as_of=row.get("as_of"),
+                    telemetry_summary_present=not tp_missing_telemetry_summary,
+                    telemetry_total_trades_present=not tp_missing_telemetry_trades,
+                )
+                if rank_missing_rid:
+                    pending_tp_summary_attribution_missing = True
+                if tp_missing_telemetry_summary or tp_missing_telemetry_trades or runtime_id in actual_missing_tel_rids:
+                    raise _ContinuityUnverifiable("bff_trading_pulse_telemetry_missing")
+                if rank_unverifiable is not None:
+                    raise _ContinuityUnverifiable(rank_unverifiable)
                 if pending_tp_scope_unavailable:
                     raise _ContinuityUnverifiable("bff_surface_unavailable")
                 if pending_tp_summary_time_unaligned:
@@ -4168,6 +4643,55 @@ def audit_replacement_continuity(
                 has_unverifiable = True
                 if cross_account_code is None:
                     cross_account_code = exc.code
+
+        tp_obj = bundle.get("trading_pulse")
+        if (
+            isinstance(tp_obj, dict)
+            and isinstance(tp_obj.get("data"), dict)
+            and isinstance(pb_obj, dict)
+            and isinstance(pb_obj.get("data"), dict)
+        ):
+            tp_meta_snap = _parse_utc_timestamp((tp_obj.get("meta") or {}).get("snapshot_at")) if isinstance(tp_obj.get("meta"), dict) else None
+            pb_meta_snap = _parse_utc_timestamp((pb_obj.get("meta") or {}).get("snapshot_at")) if isinstance(pb_obj.get("meta"), dict) else None
+            tp_rows_list = tp_obj["data"].get("runtime_rows")
+            pb_rows_list = pb_obj["data"].get("persona_breakdown")
+            tp_sum = tp_obj["data"].get("summary")
+            pb_sum = pb_obj["data"].get("summary")
+            if (
+                tp_meta_snap is not None
+                and pb_meta_snap is not None
+                and tp_meta_snap == pb_meta_snap
+                and isinstance(tp_rows_list, list)
+                and isinstance(pb_rows_list, list)
+                and isinstance(tp_sum, dict)
+                and isinstance(pb_sum, dict)
+                and len(tp_rows_list) > 0
+                and len(tp_rows_list) == len(pb_rows_list)
+            ):
+                tp_rids = [r.get("runtime_id").strip() for r in tp_rows_list if isinstance(r, dict) and isinstance(r.get("runtime_id"), str) and r.get("runtime_id").strip()]
+                pb_rids = [r.get("runtime_id").strip() for r in pb_rows_list if isinstance(r, dict) and isinstance(r.get("runtime_id"), str) and r.get("runtime_id").strip()]
+                tp_tel_cov = sum(1 for r in tp_rows_list if isinstance(r, dict) and isinstance(r.get("telemetry_summary"), dict))
+                pb_tel_cov = pb_sum.get("telemetry_runtime_count")
+                tp_trades = tp_sum.get("total_trades")
+                pb_trades = pb_sum.get("total_trades")
+                if (
+                    len(tp_rids) == len(tp_rows_list)
+                    and len(pb_rids) == len(pb_rows_list)
+                    and len(set(tp_rids)) == len(tp_rows_list)
+                    and set(tp_rids) == set(pb_rids)
+                    and tp_tel_cov == len(tp_rows_list)
+                    and isinstance(pb_tel_cov, int)
+                    and not isinstance(pb_tel_cov, bool)
+                    and pb_tel_cov == len(pb_rows_list)
+                    and isinstance(tp_trades, int)
+                    and not isinstance(tp_trades, bool)
+                    and isinstance(pb_trades, int)
+                    and not isinstance(pb_trades, bool)
+                    and pb_trades != tp_trades
+                ):
+                    has_failed = True
+                    if cross_account_code is None:
+                        cross_account_code = "bff_portfolio_book_trade_count_mismatch"
 
     report = {
         "scope": scope,
