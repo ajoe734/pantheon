@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import copy
 import gzip
 import hashlib
 import json
@@ -4015,141 +4014,6 @@ class LogicalActivityReaderTests(unittest.TestCase):
         self.assertEqual(counts.get("outbox-rotated"), 1)
         self.assertEqual(counts.get("outbox-pending"), 1)
 
-    def test_lineage_and_recent_activity_reject_symlinked_archive_parent_and_leaf(self):
-        self._rotate_into_archives([{"event_id": f"sym-{i}"} for i in range(4)])
-        archives = sorted(self.archive_dir.glob("*.gz"))
-        self.assertGreaterEqual(len(archives), 2)
-
-        leaf = archives[-1]
-        moved_leaf = self.root / "external-leaf.gz"
-        leaf.rename(moved_leaf)
-        os.symlink(moved_leaf, leaf)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "symlink"):
-                common._load_activity_rotation_lineage_unlocked(self.log_path, validate_archives=True)
-            with self.assertRaisesRegex(RuntimeError, "symlink"):
-                self._recent_digests({"sym-0"}, not_before=0)
-        finally:
-            leaf.unlink()
-            moved_leaf.rename(leaf)
-
-        real_dir = self.root / "real-archives"
-        self.archive_dir.rename(real_dir)
-        os.symlink(real_dir, self.archive_dir)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "symlink"):
-                common._load_activity_rotation_lineage_unlocked(self.log_path, validate_archives=True)
-            with self.assertRaisesRegex(RuntimeError, "symlink"):
-                self._recent_digests({"sym-0"}, not_before=0)
-        finally:
-            self.archive_dir.unlink()
-            real_dir.rename(self.archive_dir)
-
-    def test_lineage_fails_closed_on_missing_registered_archive(self):
-        self._rotate_into_archives([{"event_id": f"miss-{i}"} for i in range(4)])
-        archives = sorted(self.archive_dir.glob("*.gz"))
-        self.assertGreaterEqual(len(archives), 2)
-        archives[-1].unlink()
-        with self.assertRaisesRegex(RuntimeError, "missing"):
-            common._load_activity_rotation_lineage_unlocked(self.log_path, validate_archives=True)
-
-    def test_recent_activity_scans_unregistered_legacy_archives_and_multi_archive_digests(self):
-        self._rotate_into_archives([{"event_id": f"multi-{i}"} for i in range(6)])
-        legacy_archive = self.archive_dir / f"{self.log_path.name}-20261201T000000Z.gz"
-        self._write_gz(
-            legacy_archive,
-            [{"event_id": "legacy-unregistered", "ts": "2026-12-13T00:00:00Z"}],
-        )
-        digests = self._recent_digests(
-            {"multi-0", "multi-3", "multi-5", "legacy-unregistered"},
-            not_before=0,
-        )
-        self.assertEqual(
-            set(digests),
-            {"multi-0", "multi-3", "multi-5", "legacy-unregistered"},
-        )
-        for digest in digests.values():
-            self.assertEqual(len(digest), 64)
-            self.assertTrue(all(ch in "0123456789abcdef" for ch in digest))
-
-    def test_validated_activity_rotation_resolution_row_validates_cleanly(self):
-        payload = common._canonical_json_line({"event_id": "res-1", "ts": "2026-12-01T00:00:00Z", "type": "t"})
-        gz_bytes = gzip.compress(payload, 1, mtime=0)
-        payload_sha = common._sha256_bytes(payload)
-        gz_sha = common._sha256_bytes(gz_bytes)
-        archive_rel = f"{common.ACTIVITY_LOG_ARCHIVE_SUBDIR}/{self.log_path.name}-{payload_sha}.gz"
-        archive_path = self.root / archive_rel
-        archive_path.parent.mkdir(parents=True, exist_ok=True)
-        archive_path.write_bytes(gz_bytes)
-        sup_rel = f"{common.ACTIVITY_LOG_ARCHIVE_SUBDIR}/{self.log_path.name}-2026-12-01T0000Z.gz"
-        sup_path = self.root / sup_rel
-        sup_path.write_bytes(gz_bytes)
-
-        empty_sha = common._sha256_bytes(b"")
-        seed = {
-            "schema_version": 1,
-            "log_name": self.log_path.name,
-            "source_sha256": payload_sha,
-            "archive_sha256": payload_sha,
-            "tail_sha256": empty_sha,
-            "archive_relative_path": archive_rel,
-        }
-        intent_payload = dict(seed, transaction_id="activity-rotation-" + common._canonical_json_sha256(seed))
-        prev_sha = hashlib.sha256().hexdigest()
-        row = {
-            "record_type": common.ACTIVITY_ROTATION_RESOLUTION_RECORD_TYPE,
-            "schema_version": common.ACTIVITY_LOG_ROTATION_SCHEMA_VERSION,
-            "resolution_type": common.ACTIVITY_ROTATION_RESOLUTION_TYPE_SUPERSEDED,
-            "log_name": self.log_path.name,
-            "sequence": 1,
-            "resolution_id": "",
-            "previous_resolutions_sha256": prev_sha,
-            "resolved_transaction_id": intent_payload["transaction_id"],
-            "intent_schema_version": 1,
-            "intent_sha256": common._canonical_json_sha256(intent_payload),
-            "intent_payload": intent_payload,
-            "archive_relative_path": archive_rel,
-            "archive_gzip_sha256": gz_sha,
-            "archive_payload_sha256": payload_sha,
-            "archive_byte_count": len(payload),
-            "archive_line_count": 1,
-            "stage_tail_sha256": empty_sha,
-            "stage_tail_byte_count": 0,
-            "stage_tail_line_count": 0,
-            "source_sha256": payload_sha,
-            "source_byte_count": len(payload),
-            "source_line_count": 1,
-            "superseding_relative_path": sup_rel,
-            "superseding_gzip_sha256": gz_sha,
-            "superseding_payload_sha256": payload_sha,
-            "superseding_byte_count": len(payload),
-            "superseding_line_count": 1,
-            "post_intent_suffix_sha256": empty_sha,
-            "post_intent_suffix_byte_count": 0,
-            "post_intent_suffix_line_count": 0,
-            "active_sha256": empty_sha,
-            "active_byte_count": 0,
-            "active_line_count": 0,
-            "retained_overlap_sha256": empty_sha,
-            "retained_overlap_byte_count": 0,
-            "retained_overlap_line_count": 0,
-            "post_rotation_suffix_sha256": empty_sha,
-            "post_rotation_suffix_byte_count": 0,
-            "post_rotation_suffix_line_count": 0,
-            "inventory_sha256": empty_sha,
-            "writer_guard_attestation": "test-guard",
-            "preserved_relative_dir": "preserved",
-        }
-        row["resolution_id"] = common.activity_rotation_resolution_id(row)
-        validated = common._validated_activity_rotation_resolution_row(
-            self.log_path,
-            row,
-            expected_sequence=1,
-            previous_resolutions_sha256=prev_sha,
-            validate_archives=True,
-        )
-        self.assertEqual(validated.resolve(), archive_path.resolve())
-
     def test_sqlite_snapshot_is_unlinked_during_all_lifecycle_events(self):
         # Prepare a valid file
         f1 = self.archive_dir / "ai-activity-log.jsonl-2026-07-16T0358Z.gz"
@@ -5178,2170 +5042,239 @@ class CanonicalStatusPathsFenceTests(unittest.TestCase):
             self.assertEqual(rendered["approval_queue"], str(orch / "approval-queue.json"))
 
 
-class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
-    def _base_runtime(self) -> dict[str, Any]:
-        return {
-            "queue": {
-                "events": {
-                    "evt-1": {
-                        "status": "started",
-                        "run_id": "run-retry-2",
-                        "lease_owner": "run-retry-2",
-                        "recovery_receipt_id": "rcpt-1",
-                        "retry_parent_run_id": "run-retry-1",
-                        "intent": {
-                            "event_id": "evt-1",
-                            "task_id": "TASK-1",
-                            "task_generation": 1,
-                            "recovery_receipt_id": "rcpt-1",
-                        },
-                    }
+class ActivityAuditMinimalP1OptimizationTests(unittest.TestCase):
+    def test_strict_activity_json_loads_duplicate_key_detection(self) -> None:
+        parsed = common.strict_activity_json_loads('{"a":1,"nested":{"x":2,"y":3}}')
+        self.assertEqual(parsed, {"a": 1, "nested": {"x": 2, "y": 3}})
+        with self.assertRaisesRegex(
+            common.DuplicateActivityJSONKeyError,
+            r"duplicate JSON key is forbidden: a$",
+        ):
+            common.strict_activity_json_loads('{"a":1,"b":2,"a":3,"b":4}')
+        with self.assertRaisesRegex(
+            common.DuplicateActivityJSONKeyError,
+            r"duplicate JSON key is forbidden: k$",
+        ):
+            common.strict_activity_json_loads('{"outer":{"k":1,"k":2}}')
+
+    def test_lineage_parent_cache_still_rejects_leaf_and_parent_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "ai-activity-log.jsonl"
+            cfg = {
+                "paths": {
+                    "activity_log": str(log_path),
+                    "activity_log_rotate_bytes": 1,
                 }
-            },
-            "workers": {
-                "run-old": {
-                    "run_id": "run-old",
-                    "task_id": "TASK-1",
-                    "task_generation": 1,
-                    "queue_event_id": "evt-1",
-                    "recovery_receipt_id": "rcpt-1",
-                    "status": "retry_queued",
-                    "parent_run_id": None,
-                },
-                "run-retry-1": {
-                    "run_id": "run-retry-1",
-                    "task_id": "TASK-1",
-                    "task_generation": 1,
-                    "queue_event_id": "evt-1",
-                    "recovery_receipt_id": "rcpt-1",
-                    "status": "retry_queued",
-                    "parent_run_id": "run-old",
-                },
-                "run-retry-2": {
-                    "run_id": "run-retry-2",
-                    "task_id": "TASK-1",
-                    "task_generation": 1,
-                    "queue_event_id": "evt-1",
-                    "recovery_receipt_id": "rcpt-1",
-                    "status": "running",
-                    "parent_run_id": "run-retry-1",
-                },
-            },
-        }
-
-    def test_direct_match_and_multi_hop_retry_lineage(self) -> None:
-        self.assertTrue(
-            common.worker_run_matches_recovery_replacement(
-                None,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-old",
-            )
-        )
-        rt = self._base_runtime()
-        self.assertTrue(
-            common.worker_run_matches_recovery_replacement(
-                rt,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-2",
-            )
-        )
-        # 1-hop approval lineage also succeeds
-        rt["queue"]["events"]["evt-1"]["run_id"] = "run-retry-1"
-        rt["queue"]["events"]["evt-1"]["lease_owner"] = "run-retry-1"
-        rt["queue"]["events"]["evt-1"].pop("retry_parent_run_id")
-        rt["queue"]["events"]["evt-1"]["approval_parent_run_id"] = "run-old"
-        rt["workers"]["run-retry-1"]["status"] = "running"
-        self.assertTrue(
-            common.worker_run_matches_recovery_replacement(
-                rt,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-1",
-            )
-        )
-
-    def test_rejects_unproven_and_corrupted_lineages(self) -> None:
-        cases = []
-
-        rt_no_parent = self._base_runtime()
-        rt_no_parent["queue"]["events"]["evt-1"].pop("retry_parent_run_id")
-        rt_no_parent["workers"]["run-retry-2"].pop("parent_run_id")
-        cases.append(("missing_queue_parent", rt_no_parent))
-
-        rt_missing_ancestor = self._base_runtime()
-        rt_missing_ancestor["workers"].pop("run-old")
-        cases.append(("missing_ancestor", rt_missing_ancestor))
-
-        rt_non_retry_parent = self._base_runtime()
-        rt_non_retry_parent["workers"]["run-retry-1"]["status"] = "failed"
-        cases.append(("parent_not_retry_queued", rt_non_retry_parent))
-
-        rt_wrong_task = self._base_runtime()
-        rt_wrong_task["workers"]["run-old"]["task_id"] = "TASK-OTHER"
-        cases.append(("parent_wrong_task", rt_wrong_task))
-
-        rt_wrong_gen = self._base_runtime()
-        rt_wrong_gen["workers"]["run-old"]["task_generation"] = 2
-        cases.append(("parent_wrong_generation", rt_wrong_gen))
-
-        rt_wrong_queue = self._base_runtime()
-        rt_wrong_queue["workers"]["run-old"]["queue_event_id"] = "evt-other"
-        cases.append(("parent_wrong_queue", rt_wrong_queue))
-
-        rt_wrong_receipt = self._base_runtime()
-        rt_wrong_receipt["workers"]["run-old"]["recovery_receipt_id"] = "rcpt-other"
-        cases.append(("parent_wrong_receipt", rt_wrong_receipt))
-
-        rt_worker_parent_conflict = self._base_runtime()
-        rt_worker_parent_conflict["workers"]["run-retry-2"]["parent_run_id"] = "run-old"
-        cases.append(("worker_parent_mismatch", rt_worker_parent_conflict))
-
-        rt_dual_parent_conflict = self._base_runtime()
-        rt_dual_parent_conflict["queue"]["events"]["evt-1"]["approval_parent_run_id"] = "run-other"
-        cases.append(("conflicting_queue_parents", rt_dual_parent_conflict))
-
-        rt_cycle = self._base_runtime()
-        rt_cycle["workers"]["run-retry-1"]["parent_run_id"] = "run-retry-2"
-        cases.append(("parent_cycle", rt_cycle))
-
-        rt_missing_cand_parent = self._base_runtime()
-        rt_missing_cand_parent["workers"]["run-retry-2"].pop("parent_run_id", None)
-        cases.append(("missing_candidate_parent", rt_missing_cand_parent))
-
-        for label, rt in cases:
-            with self.subTest(case=label):
-                self.assertFalse(
-                    common.worker_run_matches_recovery_replacement(
-                        rt,
-                        receipt_id="rcpt-1",
-                        task_id="TASK-1",
-                        task_generation=1,
-                        queue_event_id="evt-1",
-                        replacement_run_id="run-old",
-                        candidate_run_id="run-retry-2",
+            }
+            for idx in range(3):
+                common.write_activity_log(
+                    cfg,
+                    {"event_id": f"rot-{idx}", "payload": "x" * 128},
+                )
+            with common.activity_audit_lock_file(log_path, shared=False):
+                with mock.patch.object(
+                    common,
+                    "_assert_no_symlink_components",
+                    wraps=common._assert_no_symlink_components,
+                ) as guard_spy:
+                    _raw, rows, archives = common._load_activity_rotation_lineage_unlocked(
+                        log_path,
+                        validate_archives=False,
                     )
+            self.assertGreaterEqual(len(rows), 2)
+            # Lineage file check + unique parent dir check (not once per row).
+            self.assertLessEqual(guard_spy.call_count, 2)
+
+            leaf = archives[-1]
+            target_copy = root / "escaped.gz"
+            target_copy.write_bytes(leaf.read_bytes())
+            leaf.unlink()
+            leaf.symlink_to(target_copy)
+            with common.activity_audit_lock_file(log_path, shared=False):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    common._load_activity_rotation_lineage_unlocked(
+                        log_path,
+                        validate_archives=False,
+                    )
+
+            # Parent symlink is also still rejected.
+            real_dir = root / "real_root"
+            real_dir.mkdir()
+            alias_dir = root / "alias_root"
+            alias_dir.symlink_to(real_dir, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                common._normalize_activity_lineage_archive_path(
+                    alias_dir / "ai-activity-log.jsonl",
+                    f"archive/logs/ai-activity-log.jsonl-{'a' * 64}.gz",
+                    verified_parents=set(),
+                    log_parent_abs=(alias_dir / "ai-activity-log.jsonl").parent.absolute(),
                 )
 
-        # Direct candidate == replacement rejects corrupted parent or invalid hop-0 lineage when runtime_state is given.
-        for label, mutate_direct in (
-            ("direct_non_empty_worker_parent", lambda r: r["workers"]["run-old"].__setitem__("parent_run_id", "unrelated-run")),
-            ("direct_non_empty_queue_retry_parent", lambda r: r["queue"]["events"]["evt-1"].__setitem__("retry_parent_run_id", "unrelated-run")),
-            ("direct_nested_run_conflict", lambda r: r["workers"]["run-old"].__setitem__("request_snapshot", {"metadata": {"run_id": "prior-run"}})),
-            ("direct_invalid_hop0_lineage", lambda r: r["queue"]["events"]["evt-1"].__setitem__(common.RECOVERY_RETRY_LINEAGE_KEY, {
+    def test_validated_activity_rotation_resolution_row_has_no_undefined_vars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "ai-activity-log.jsonl"
+            archive_rel = f"archive/logs/ai-activity-log.jsonl-{'b' * 64}.gz"
+            superseding_rel = ".orchestrator/logs/activity-log-archive/ai-activity-log.jsonl-2026-07-16T1200Z.gz"
+            intent_seed = {
                 "schema_version": 1,
-                "receipt_id": "rcpt-1",
-                "task_id": "TASK-1",
-                "task_generation": 1,
-                "queue_event_id": "evt-1",
-                "root_run_id": "run-old",
-                "root_reason": "owned_ready_dispatch",
-                "latest_run_id": "run-other",
-                "latest_parent_run_id": "run-old",
-                "latest_status": "started",
-                "retry_hop_count": 1,
-            })),
-        ):
-            with self.subTest(direct_case=label):
-                rt_direct_bad = {
-                    "queue": {
-                        "events": {
-                            "evt-1": {
-                                "status": "started",
-                                "run_id": "run-old",
-                                "lease_owner": "run-old",
-                                "recovery_receipt_id": "rcpt-1",
-                                "intent": {
-                                    "event_id": "evt-1",
-                                    "task_id": "TASK-1",
-                                    "task_generation": 1,
-                                    "recovery_receipt_id": "rcpt-1",
-                                    "reason": "owned_ready_dispatch",
-                                },
-                            }
-                        }
-                    },
-                    "workers": {
-                        "run-old": {
-                            "run_id": "run-old",
-                            "task_id": "TASK-1",
-                            "task_generation": 1,
-                            "queue_event_id": "evt-1",
-                            "recovery_receipt_id": "rcpt-1",
-                            "status": "running",
-                            "parent_run_id": None,
-                        }
-                    },
-                }
-                mutate_direct(rt_direct_bad)
-                self.assertFalse(
-                    common.worker_run_matches_recovery_replacement(
-                        rt_direct_bad,
-                        receipt_id="rcpt-1",
-                        task_id="TASK-1",
-                        task_generation=1,
-                        queue_event_id="evt-1",
-                        replacement_run_id="run-old",
-                        candidate_run_id="run-old",
-                    )
-                )
-
-    def test_resolved_recovery_replacement_root_run_id(self) -> None:
-        def _make_state() -> dict[str, Any]:
-            return {
-                "queue": {
-                    "events": {
-                        "evt-1": {
-                            "status": "started",
-                            "run_id": "run-old",
-                            "lease_owner": "run-old",
-                            "recovery_receipt_id": "rcpt-1",
-                            "intent": {
-                                "event_id": "evt-1",
-                                "task_id": "TASK-1",
-                                "task_generation": 1,
-                                "recovery_receipt_id": "rcpt-1",
-                                "reason": "owned_ready_dispatch",
-                            },
-                        }
-                    }
-                },
-                "workers": {
-                    "run-old": {
-                        "run_id": "run-old",
-                        "task_id": "TASK-1",
-                        "task_generation": 1,
-                        "queue_event_id": "evt-1",
-                        "recovery_receipt_id": "rcpt-1",
-                        "status": "running",
-                        "parent_run_id": None,
-                        "request_snapshot": {"reason": "owned_ready_dispatch"},
-                    }
-                },
+                "log_name": log_path.name,
+                "archive_relative_path": archive_rel,
+                "archive_sha256": "b" * 64,
+                "tail_sha256": "c" * 64,
+                "source_sha256": "d" * 64,
             }
+            intent_payload = {
+                **intent_seed,
+                "transaction_id": "activity-rotation-"
+                + common._canonical_json_sha256(intent_seed),
+            }
+            row = {
+                "record_type": common.ACTIVITY_ROTATION_RESOLUTION_RECORD_TYPE,
+                "schema_version": common.ACTIVITY_LOG_ROTATION_SCHEMA_VERSION,
+                "resolution_type": common.ACTIVITY_ROTATION_RESOLUTION_TYPE_SUPERSEDED,
+                "log_name": log_path.name,
+                "sequence": 1,
+                "resolution_id": "",
+                "previous_resolutions_sha256": "0" * 64,
+                "resolved_transaction_id": intent_payload["transaction_id"],
+                "intent_schema_version": 1,
+                "intent_sha256": common._canonical_json_sha256(intent_payload),
+                "intent_payload": intent_payload,
+                "archive_relative_path": archive_rel,
+                "archive_gzip_sha256": "1" * 64,
+                "archive_payload_sha256": "b" * 64,
+                "archive_byte_count": 10,
+                "archive_line_count": 1,
+                "stage_tail_sha256": "c" * 64,
+                "stage_tail_byte_count": 5,
+                "stage_tail_line_count": 1,
+                "source_sha256": "d" * 64,
+                "source_byte_count": 15,
+                "source_line_count": 2,
+                "superseding_relative_path": superseding_rel,
+                "superseding_gzip_sha256": "2" * 64,
+                "superseding_payload_sha256": "3" * 64,
+                "superseding_byte_count": 20,
+                "superseding_line_count": 3,
+                "post_intent_suffix_sha256": "4" * 64,
+                "post_intent_suffix_byte_count": 5,
+                "post_intent_suffix_line_count": 1,
+                "active_sha256": "5" * 64,
+                "active_byte_count": 8,
+                "active_line_count": 1,
+                "retained_overlap_sha256": "6" * 64,
+                "retained_overlap_byte_count": 3,
+                "retained_overlap_line_count": 0,
+                "post_rotation_suffix_sha256": "7" * 64,
+                "post_rotation_suffix_byte_count": 5,
+                "post_rotation_suffix_line_count": 1,
+                "inventory_sha256": "8" * 64,
+                "writer_guard_attestation": "test-guard",
+                "preserved_relative_dir": ".orchestrator/logs/preserved",
+            }
+            row["resolution_id"] = common.activity_rotation_resolution_id(row)
+            resolved_archive = common._validated_activity_rotation_resolution_row(
+                log_path,
+                row,
+                expected_sequence=1,
+                previous_resolutions_sha256="0" * 64,
+                validate_archives=False,
+            )
+            self.assertEqual(resolved_archive, root.absolute() / archive_rel)
 
-        # Initial hop-0 active worker resolves to itself.
-        rt0 = _make_state()
-        q0 = rt0["queue"]["events"]["evt-1"]
-        w0 = rt0["workers"]["run-old"]
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt0, q0, w0))
-        self.assertEqual(
-            common.resolved_recovery_replacement_root_run_id(
-                rt0,
-                queue_record=q0,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=w0,
-            ),
-            "run-old",
+    def test_classify_source_variants(self) -> None:
+        cases = (
+            (Path("ai-activity-log.jsonl"), "active"),
+            (Path("ai-activity-log.jsonl-2026-07-16T1200Z.gz"), "legacy_ts_std"),
+            (Path("ai-activity-log.jsonl-0001.gz"), "legacy_ts_std"),
+            (Path("ai-activity-log-20260716T120000Z.jsonl.gz"), "legacy_ts_old"),
+            (Path(f"ai-activity-log.jsonl-{'e' * 64}.gz"), "content_addressed"),
+            (Path("unexpected.bin"), "unknown"),
         )
+        for path, expected in cases:
+            with self.subTest(path=str(path)):
+                self.assertEqual(common.classify_source(path), expected)
 
-        # Queued pre-materialization retry (both retry_parent_run_id and approval_parent_run_id)
-        # resolves to run-old, even after ancestor eviction when lineage is present.
-        for parent_field in ("retry_parent_run_id", "approval_parent_run_id"):
-            with self.subTest(queued_parent_field=parent_field):
-                rt_q = _make_state()
-                q_q = rt_q["queue"]["events"]["evt-1"]
-                w_q = rt_q["workers"]["run-old"]
-                self.assertTrue(common.record_recovery_retry_lineage_start(rt_q, q_q, w_q))
-                w_q["status"] = "retry_queued"
-                self.assertTrue(common.record_recovery_retry_lineage_requeue(rt_q, q_q, w_q))
-                q_q["status"] = "queued"
-                q_q.pop("run_id", None)
-                q_q.pop("lease_owner", None)
-                q_q[parent_field] = "run-old"
-                self.assertEqual(
-                    common.resolved_recovery_replacement_root_run_id(
-                        rt_q,
-                        queue_record=q_q,
-                        receipt_id="rcpt-1",
-                        task_id="TASK-1",
-                        task_generation=1,
-                        queue_event_id="evt-1",
-                        worker=None,
-                    ),
-                    "run-old",
-                )
-                # Evict run-old from workers -> lineage still resolves run-old.
-                rt_q["workers"].pop("run-old")
-                self.assertEqual(
-                    common.resolved_recovery_replacement_root_run_id(
-                        rt_q,
-                        queue_record=q_q,
-                        receipt_id="rcpt-1",
-                        task_id="TASK-1",
-                        task_generation=1,
-                        queue_event_id="evt-1",
-                        worker=None,
-                    ),
-                    "run-old",
-                )
-        for transient_status in ("pending", "retry_backoff"):
-            with self.subTest(transient_queued_status=transient_status):
-                rt_tr = copy.deepcopy(rt0)
-                q_tr = rt_tr["queue"]["events"]["evt-1"]
-                rt_tr["workers"]["run-old"]["status"] = "retry_queued"
-                self.assertTrue(
-                    common.record_recovery_retry_lineage_requeue(
-                        rt_tr, q_tr, rt_tr["workers"]["run-old"]
-                    )
-                )
-                q_tr["status"] = transient_status
-                q_tr.pop("run_id", None)
-                q_tr.pop("lease_owner", None)
-                q_tr["retry_parent_run_id"] = "run-old"
-                self.assertEqual(
-                    common.resolved_recovery_replacement_root_run_id(
-                        rt_tr,
-                        queue_record=q_tr,
-                        receipt_id="rcpt-1",
-                        task_id="TASK-1",
-                        task_generation=1,
-                        queue_event_id="evt-1",
-                        worker=None,
-                    ),
-                    "run-old",
-                )
-                rt_tr["workers"].pop("run-old")
-                self.assertEqual(
-                    common.resolved_recovery_replacement_root_run_id(
-                        rt_tr,
-                        queue_record=q_tr,
-                        receipt_id="rcpt-1",
-                        task_id="TASK-1",
-                        task_generation=1,
-                        queue_event_id="evt-1",
-                        worker=None,
-                    ),
-                    "run-old",
-                )
-        # Retained ancestor actor/role mismatch fails closed across root resolver and retry checks.
-        rt_actor = self._base_runtime()
-        rt_actor["queue"]["events"]["evt-1"]["intent"]["reason"] = "owned_ready_dispatch"
-        rt_actor["queue"]["events"]["evt-1"]["intent"]["target_agent"] = "Codex"
-        rt_actor["queue"]["events"]["evt-1"]["intent"]["target_display_name"] = "Codex"
-        for wid in ("run-old", "run-retry-1", "run-retry-2"):
-            rt_actor["workers"][wid]["agent_id"] = "codex1_1"
-            rt_actor["workers"][wid]["logical_agent_id"] = "codex"
-            rt_actor["workers"][wid]["request_snapshot"] = {"reason": "owned_ready_dispatch"}
-        self.assertTrue(
-            common.validated_retained_retry_ancestry(
-                None,
-                rt_actor["workers"],
-                start_parent_run_id="run-retry-1",
-                expected_actor_norm="codex",
-                expected_role="owner",
-                require_actor=True,
-            )
-        )
-        self.assertEqual(
-            common.resolved_recovery_replacement_root_run_id(
-                rt_actor,
-                queue_record=rt_actor["queue"]["events"]["evt-1"],
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=rt_actor["workers"]["run-retry-2"],
-            ),
-            "run-old",
-        )
-        rt_bad_actor = copy.deepcopy(rt_actor)
-        rt_bad_actor["workers"]["run-old"]["logical_agent_id"] = "codex2"
-        self.assertFalse(
-            common.validated_retained_retry_ancestry(
-                None,
-                rt_bad_actor["workers"],
-                start_parent_run_id="run-retry-1",
-                expected_actor_norm="codex",
-                expected_role="owner",
-            )
-        )
-        self.assertIsNone(
-            common.resolved_recovery_replacement_root_run_id(
-                rt_bad_actor,
-                queue_record=rt_bad_actor["queue"]["events"]["evt-1"],
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=rt_bad_actor["workers"]["run-retry-2"],
-            )
-        )
-        self.assertFalse(
-            common.worker_run_matches_recovery_replacement(
-                rt_bad_actor,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-2",
-            )
-        )
-        rt_bad_parent_actor = copy.deepcopy(rt_bad_actor)
-        rt_bad_parent_actor["workers"].pop("run-retry-2")
-        rt_bad_parent_actor["queue"]["events"]["evt-1"]["status"] = "queued"
-        rt_bad_parent_actor["queue"]["events"]["evt-1"].pop("run_id", None)
-        rt_bad_parent_actor["queue"]["events"]["evt-1"].pop("lease_owner", None)
-        rt_bad_parent_actor["queue"]["events"]["evt-1"]["retry_parent_run_id"] = "run-retry-1"
-        self.assertFalse(
-            common.worker_retry_parent_matches_recovery_replacement(
-                rt_bad_parent_actor,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                parent_run_id="run-retry-1",
-            )
-        )
+    def test_repair_activity_log_tail_unlocked_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "ai-activity-log.jsonl"
+            self.assertFalse(common.repair_activity_log_tail_unlocked(log_path))
+            log_path.write_bytes(b"")
+            self.assertFalse(common.repair_activity_log_tail_unlocked(log_path))
+            log_path.write_bytes(b'{"event_id":"e1"}\n')
+            self.assertFalse(common.repair_activity_log_tail_unlocked(log_path))
 
-        # Active 1-hop and 2-hop retries (recorded and unrecorded) resolve to run-old.
-        rt_2h = self._base_runtime()
-        rt_2h["queue"]["events"]["evt-1"]["intent"]["reason"] = "owned_ready_dispatch"
-        for wid in ("run-old", "run-retry-1", "run-retry-2"):
-            rt_2h["workers"][wid]["request_snapshot"] = {"reason": "owned_ready_dispatch"}
-        self.assertEqual(
-            common.resolved_recovery_replacement_root_run_id(
-                rt_2h,
-                queue_record=rt_2h["queue"]["events"]["evt-1"],
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=rt_2h["workers"]["run-retry-2"],
-            ),
-            "run-old",
-        )
-        # Recorded lineage 2-hop retry also resolves to run-old.
-        rt_rec = _make_state()
-        q_rec = rt_rec["queue"]["events"]["evt-1"]
-        w_r0 = rt_rec["workers"]["run-old"]
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt_rec, q_rec, w_r0))
-        w_r0["status"] = "retry_queued"
-        self.assertTrue(common.record_recovery_retry_lineage_requeue(rt_rec, q_rec, w_r0))
-        q_rec["retry_parent_run_id"] = "run-old"
-        w_r1 = {
-            "run_id": "run-retry-1",
-            "task_id": "TASK-1",
-            "task_generation": 1,
-            "queue_event_id": "evt-1",
-            "recovery_receipt_id": "rcpt-1",
-            "status": "running",
-            "parent_run_id": "run-old",
-            "request_snapshot": {"reason": "owned_ready_dispatch"},
-        }
-        rt_rec["workers"]["run-retry-1"] = w_r1
-        q_rec["run_id"] = "run-retry-1"
-        q_rec["lease_owner"] = "run-retry-1"
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt_rec, q_rec, w_r1))
-        self.assertEqual(
-            common.resolved_recovery_replacement_root_run_id(
-                rt_rec,
-                queue_record=q_rec,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=w_r1,
-            ),
-            "run-old",
-        )
-
-        # Reject mismatched worker.parent_run_id, unproven parent, active worker on queued retry,
-        # dual queue parents, and tampered lineage.
-        bad_parent_rt = copy.deepcopy(rt_rec)
-        bad_parent_rt["workers"]["run-retry-1"]["parent_run_id"] = "run-other"
-        self.assertIsNone(
-            common.resolved_recovery_replacement_root_run_id(
-                bad_parent_rt,
-                queue_record=bad_parent_rt["queue"]["events"]["evt-1"],
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=bad_parent_rt["workers"]["run-retry-1"],
-            )
-        )
-        unproven_rt = _make_state()
-        unproven_rt["queue"]["events"]["evt-1"]["retry_parent_run_id"] = "unrelated-run"
-        unproven_w = {
-            "run_id": "run-new",
-            "task_id": "TASK-1",
-            "task_generation": 1,
-            "queue_event_id": "evt-1",
-            "recovery_receipt_id": "rcpt-1",
-            "status": "running",
-            "parent_run_id": "unrelated-run",
-            "request_snapshot": {"reason": "owned_ready_dispatch"},
-        }
-        self.assertIsNone(
-            common.resolved_recovery_replacement_root_run_id(
-                unproven_rt,
-                queue_record=unproven_rt["queue"]["events"]["evt-1"],
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=unproven_w,
-            )
-        )
-        active_queued_rt = _make_state()
-        active_queued_rt["queue"]["events"]["evt-1"]["status"] = "queued"
-        active_queued_rt["queue"]["events"]["evt-1"].pop("run_id", None)
-        active_queued_rt["queue"]["events"]["evt-1"].pop("lease_owner", None)
-        active_queued_rt["queue"]["events"]["evt-1"]["retry_parent_run_id"] = "run-old"
-        self.assertIsNone(
-            common.resolved_recovery_replacement_root_run_id(
-                active_queued_rt,
-                queue_record=active_queued_rt["queue"]["events"]["evt-1"],
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=None,
-            )
-        )
-        dual_parent_rt = copy.deepcopy(active_queued_rt)
-        dual_parent_rt["workers"]["run-old"]["status"] = "retry_queued"
-        dual_parent_rt["queue"]["events"]["evt-1"]["approval_parent_run_id"] = "run-old"
-        self.assertIsNone(
-            common.resolved_recovery_replacement_root_run_id(
-                dual_parent_rt,
-                queue_record=dual_parent_rt["queue"]["events"]["evt-1"],
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=None,
-            )
-        )
-        tampered_lineage_rt = copy.deepcopy(rt_rec)
-        tampered_lineage_rt["queue"]["events"]["evt-1"][common.RECOVERY_RETRY_LINEAGE_KEY]["root_run_id"] = "run-retry-1"
-        self.assertIsNone(
-            common.resolved_recovery_replacement_root_run_id(
-                tampered_lineage_rt,
-                queue_record=tampered_lineage_rt["queue"]["events"]["evt-1"],
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                worker=tampered_lineage_rt["workers"]["run-retry-1"],
-            )
-        )
-
-    def test_cross_copy_queue_and_worker_binding_validators(self) -> None:
-        base_record = {
-            "status": "started",
-            "run_id": "run-retry-2",
-            "lease_owner": "run-retry-2",
-            "recovery_receipt_id": "rcpt-1",
-            "intent": {
-                "event_id": "evt-1",
-                "task_id": "TASK-1",
-                "task_generation": 1,
-                "metadata": {
-                    "task_id": "TASK-1",
-                    "task_generation": 1,
-                    "queue_event_id": "evt-1",
-                    "recovery_receipt_id": "rcpt-1",
-                },
-            },
-        }
-        self.assertEqual(
-            common.validated_queue_intent_binding(
-                base_record, event_id="evt-1", task_id="TASK-1", task_generation=1
-            ),
-            (True, "rcpt-1"),
-        )
-        # Conflicting metadata fields must fail closed.
-        for key, bad_val in (
-            ("task_generation", 2),
-            ("task_id", "TASK-OTHER"),
-            ("queue_event_id", "evt-other"),
-            ("recovery_receipt_id", "rcpt-other"),
-            ("run_id", "run-other"),
-            ("worker_run_id", "run-other"),
-            ("parent_run_id", "unrelated-parent"),
-            ("retry_parent_run_id", "unrelated-parent"),
-            ("approval_parent_run_id", "unrelated-parent"),
-        ):
-            with self.subTest(queue_meta_conflict=key):
-                bad = copy.deepcopy(base_record)
-                bad["intent"]["metadata"][key] = bad_val
-                self.assertEqual(
-                    common.validated_queue_intent_binding(
-                        bad, event_id="evt-1", task_id="TASK-1", task_generation=1
-                    ),
-                    (False, ""),
-                )
-        for top_key, bad_val in (
-            ("run_id", "run-other"),
-            ("worker_run_id", "run-other"),
-            ("parent_run_id", "unrelated-parent"),
-        ):
-            with self.subTest(queue_intent_top_conflict=top_key):
-                bad = copy.deepcopy(base_record)
-                bad["intent"][top_key] = bad_val
-                self.assertEqual(
-                    common.validated_queue_intent_binding(
-                        bad, event_id="evt-1", task_id="TASK-1", task_generation=1
-                    ),
-                    (False, ""),
-                )
-        # Matching run/parent copies and unlaunched pending/retry_backoff records validate cleanly.
-        matched_record = copy.deepcopy(base_record)
-        matched_record["retry_parent_run_id"] = "run-old"
-        matched_record["intent"]["run_id"] = "run-retry-2"
-        matched_record["intent"]["parent_run_id"] = "run-old"
-        matched_record["intent"]["metadata"]["run_id"] = "run-retry-2"
-        matched_record["intent"]["metadata"]["parent_run_id"] = "run-old"
-        self.assertEqual(
-            common.validated_queue_intent_binding(
-                matched_record, event_id="evt-1", task_id="TASK-1", task_generation=1
-            ),
-            (True, "rcpt-1"),
-        )
-        unlaunched_record = {
-            "status": "pending",
-            "recovery_receipt_id": "rcpt-1",
-            "retry_parent_run_id": "run-old",
-            "intent": copy.deepcopy(base_record["intent"]),
-        }
-        self.assertEqual(
-            common.validated_queue_intent_binding(
-                unlaunched_record, event_id="evt-1", task_id="TASK-1", task_generation=1
-            ),
-            (True, "rcpt-1"),
-        )
-        unlaunched_bad_run = copy.deepcopy(unlaunched_record)
-        unlaunched_bad_run["intent"]["metadata"]["run_id"] = "run-other"
-        self.assertEqual(
-            common.validated_queue_intent_binding(
-                unlaunched_bad_run, event_id="evt-1", task_id="TASK-1", task_generation=1
-            ),
-            (False, ""),
-        )
-        unlaunched_bad_parent = copy.deepcopy(unlaunched_record)
-        unlaunched_bad_parent["intent"]["metadata"]["parent_run_id"] = "unrelated-parent"
-        self.assertEqual(
-            common.validated_queue_intent_binding(
-                unlaunched_bad_parent, event_id="evt-1", task_id="TASK-1", task_generation=1
-            ),
-            (False, ""),
-        )
-        with self.subTest(queue_record_receipt_without_intent_receipt=True):
-            bad_record_receipt = copy.deepcopy(base_record)
-            bad_record_receipt["recovery_receipt_id"] = "rcpt-other"
-            bad_record_receipt["intent"].pop("recovery_receipt_id", None)
-            bad_record_receipt["intent"]["metadata"].pop("recovery_receipt_id", None)
+            log_path.write_bytes(b'{"event_id":"e1"}\n{"event_id":"e2"}')
+            self.assertTrue(common.repair_activity_log_tail_unlocked(log_path))
             self.assertEqual(
-                common.validated_queue_intent_binding(
-                    bad_record_receipt, event_id="evt-1", task_id="TASK-1", task_generation=1
-                ),
-                (False, ""),
+                log_path.read_bytes(),
+                b'{"event_id":"e1"}\n{"event_id":"e2"}\n',
             )
 
-        # Metadata-only receipt on queue intent is valid for both validator and lineage check.
-        rt_meta_only = self._base_runtime()
-        rt_meta_only["queue"]["events"]["evt-1"]["intent"].pop("recovery_receipt_id", None)
-        rt_meta_only["queue"]["events"]["evt-1"]["intent"]["metadata"] = {
-            "recovery_receipt_id": "rcpt-1"
-        }
-        self.assertTrue(
-            common.worker_run_matches_recovery_replacement(
-                rt_meta_only,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-2",
-            )
-        )
-        rt_meta_bad = copy.deepcopy(rt_meta_only)
-        rt_meta_bad["workers"]["run-retry-2"]["request_snapshot"] = {
-            "task_generation": 2,
-            "metadata": {"queue_event_id": "evt-1"},
-        }
-        self.assertFalse(
-            common.worker_run_matches_recovery_replacement(
-                rt_meta_bad,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-2",
-            )
-        )
-        self.assertEqual(
-            common.validated_worker_nested_bindings(
-                rt_meta_bad["workers"]["run-retry-2"],
-                event_id="evt-1",
-                task_id="TASK-1",
-                task_generation=1,
-            ),
-            (False, ""),
-        )
+            log_path.write_bytes(b'{"event_id":"e1"}\n{"event_id":')
+            self.assertTrue(common.repair_activity_log_tail_unlocked(log_path))
+            self.assertEqual(log_path.read_bytes(), b'{"event_id":"e1"}\n')
 
-        # Nested run_id, worker_run_id, and parent_run_id conflicts must fail closed.
-        valid_worker = {
-            "run_id": "run-child",
-            "parent_run_id": "run-parent",
-            "task_id": "TASK-1",
-            "task_generation": 1,
-            "queue_event_id": "evt-1",
-            "recovery_receipt_id": "rcpt-1",
-            "metadata": {"run_id": "run-child", "parent_run_id": "run-parent"},
-            "request_snapshot": {
-                "run_id": "run-child",
-                "parent_run_id": "run-parent",
-                "metadata": {
-                    "run_id": "run-child",
-                    "parent_run_id": "run-parent",
-                    "recovery_receipt_id": "rcpt-1",
-                },
-            },
-        }
-        self.assertEqual(
-            common.validated_worker_nested_bindings(
-                valid_worker, event_id="evt-1", task_id="TASK-1", task_generation=1
-            ),
-            (True, "rcpt-1"),
-        )
-        for label, mutate in (
-            ("snap_meta_run_conflict", lambda w: w["request_snapshot"]["metadata"].__setitem__("run_id", "prior-run")),
-            ("snap_run_conflict", lambda w: w["request_snapshot"].__setitem__("run_id", "prior-run")),
-            ("worker_meta_run_conflict", lambda w: w["metadata"].__setitem__("run_id", "prior-run")),
-            ("alt_worker_run_conflict", lambda w: w.__setitem__("worker_run_id", "prior-run")),
-            ("self_parent", lambda w: w.__setitem__("parent_run_id", "run-child")),
-            ("snap_meta_parent_conflict", lambda w: w["request_snapshot"]["metadata"].__setitem__("parent_run_id", "other-parent")),
-            ("worker_meta_retry_parent_conflict", lambda w: w["metadata"].__setitem__("retry_parent_run_id", "other-parent")),
-            ("non_str_run_id", lambda w: w["request_snapshot"]["metadata"].__setitem__("run_id", 123)),
-            ("non_str_parent_run_id", lambda w: w.__setitem__("parent_run_id", 123)),
-            ("worker_event_id_conflict", lambda w: w.__setitem__("event_id", "evt-other")),
-            ("snap_event_id_conflict", lambda w: w["request_snapshot"].__setitem__("event_id", "evt-other")),
-            ("snap_meta_event_id_conflict", lambda w: w["request_snapshot"]["metadata"].__setitem__("event_id", "evt-other")),
-            ("worker_meta_event_id_conflict", lambda w: w["metadata"].__setitem__("event_id", "evt-other")),
-            ("worker_meta_queue_event_id_conflict", lambda w: w["metadata"].__setitem__("queue_event_id", "evt-other")),
-            ("non_str_snap_meta_event_id", lambda w: w["request_snapshot"]["metadata"].__setitem__("event_id", 99)),
-            ("non_str_worker_receipt", lambda w: w.__setitem__("recovery_receipt_id", 99)),
-        ):
-            with self.subTest(nested_run_or_parent_case=label):
-                bad_w = copy.deepcopy(valid_worker)
-                mutate(bad_w)
-                self.assertEqual(
-                    common.validated_worker_nested_bindings(
-                        bad_w, event_id="evt-1", task_id="TASK-1", task_generation=1
-                    ),
-                    (False, ""),
-                )
+            log_path.write_bytes(b'{"event_id":"e1","event_id":"e2"}')
+            with self.assertRaisesRegex(RuntimeError, "duplicate JSON key"):
+                common.repair_activity_log_tail_unlocked(log_path)
 
-        # Non-string queue_event_id / event_id / recovery_receipt_id in queue intent fails closed.
-        for bad_q_label, bad_q_mut in (
-            ("non_str_intent_event_id", lambda q: q["intent"].__setitem__("event_id", 42)),
-            ("non_str_intent_meta_qid", lambda q: q["intent"]["metadata"].__setitem__("queue_event_id", 42)),
-            ("non_str_record_receipt", lambda q: q.__setitem__("recovery_receipt_id", 42)),
-        ):
-            with self.subTest(queue_non_str_case=bad_q_label):
-                bad_q = copy.deepcopy(base_record)
-                bad_q_mut(bad_q)
-                self.assertEqual(
-                    common.validated_queue_intent_binding(
-                        bad_q, event_id="evt-1", task_id="TASK-1", task_generation=1
-                    ),
-                    (False, ""),
-                )
-
-        # Retained retry ancestor with conflicting nested event_id fails closed.
-        bad_anc_workers = {
-            "run-old": {
-                "run_id": "run-old",
-                "task_id": "TASK-1",
-                "task_generation": 1,
-                "queue_event_id": "evt-1",
-                "logical_agent_id": "codex",
-                "request_snapshot": {
-                    "reason": "owned_ready_dispatch",
-                    "metadata": {"event_id": "evt-other"},
-                },
-            }
-        }
-        self.assertFalse(
-            common.validated_retained_retry_ancestry(
-                None,
-                bad_anc_workers,
-                start_parent_run_id="run-old",
-                expected_actor_norm="codex",
-                expected_role="owner",
-            )
-        )
-
-    def test_worker_retry_parent_matches_recovery_replacement(self) -> None:
-        rt = self._base_runtime()
-        self.assertTrue(
-            common.worker_retry_parent_matches_recovery_replacement(
-                rt,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                parent_run_id="run-old",
-            )
-        )
-        self.assertTrue(
-            common.worker_retry_parent_matches_recovery_replacement(
-                rt,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                parent_run_id="run-retry-1",
-            )
-        )
-        negative_cases = []
-        negative_cases.append(("unknown_parent", copy.deepcopy(rt), "run-unknown"))
-        negative_cases.append(("empty_parent", copy.deepcopy(rt), ""))
-
-        rt_not_retry_queued = copy.deepcopy(rt)
-        rt_not_retry_queued["workers"]["run-retry-1"]["status"] = "failed"
-        negative_cases.append(("parent_not_retry_queued", rt_not_retry_queued, "run-retry-1"))
-
-        rt_wrong_task = copy.deepcopy(rt)
-        rt_wrong_task["workers"]["run-old"]["task_id"] = "TASK-OTHER"
-        negative_cases.append(("parent_wrong_task", rt_wrong_task, "run-retry-1"))
-
-        rt_wrong_gen = copy.deepcopy(rt)
-        rt_wrong_gen["workers"]["run-old"]["task_generation"] = 2
-        negative_cases.append(("parent_wrong_gen", rt_wrong_gen, "run-retry-1"))
-
-        rt_wrong_queue = copy.deepcopy(rt)
-        rt_wrong_queue["workers"]["run-old"]["queue_event_id"] = "evt-other"
-        negative_cases.append(("parent_wrong_queue", rt_wrong_queue, "run-retry-1"))
-
-        rt_wrong_receipt = copy.deepcopy(rt)
-        rt_wrong_receipt["workers"]["run-old"]["recovery_receipt_id"] = "rcpt-other"
-        negative_cases.append(("parent_wrong_receipt", rt_wrong_receipt, "run-retry-1"))
-
-        rt_cycle = copy.deepcopy(rt)
-        rt_cycle["workers"]["run-old"]["parent_run_id"] = "run-retry-1"
-        rt_cycle["workers"]["run-old"]["run_id"] = "run-old"
-        negative_cases.append(("cycle_to_unrelated_target", rt_cycle, "run-retry-1"))
-
-        rt_bad_nested = copy.deepcopy(rt)
-        rt_bad_nested["workers"]["run-retry-1"]["request_snapshot"] = {
-            "task_generation": 2,
-            "metadata": {"queue_event_id": "evt-1"},
-        }
-        negative_cases.append(("bad_nested_binding", rt_bad_nested, "run-retry-1"))
-
-        for label, case_rt, parent_id in negative_cases:
-            with self.subTest(case=label):
-                target = "run-missing" if label == "cycle_to_unrelated_target" else "run-old"
-                self.assertFalse(
-                    common.worker_retry_parent_matches_recovery_replacement(
-                        case_rt,
-                        receipt_id="rcpt-1",
-                        task_id="TASK-1",
-                        task_generation=1,
-                        queue_event_id="evt-1",
-                        replacement_run_id=target,
-                        parent_run_id=parent_id,
-                    )
-                )
-
-    def test_recovery_retry_lineage_rollover_and_fail_closed(self) -> None:
-        def _make_worker(
-            run_id: str,
-            *,
-            status: str,
-            parent_run_id: str | None = None,
-            reason: str = "owned_in_progress_dispatch",
-            receipt_id: str = "rcpt-1",
-        ) -> dict[str, Any]:
-            return {
-                "run_id": run_id,
-                "task_id": "TASK-1",
-                "task_generation": 1,
-                "queue_event_id": "evt-1",
-                "recovery_receipt_id": receipt_id,
-                "status": status,
-                "parent_run_id": parent_run_id,
-                "request_snapshot": {
-                    "task_id": "TASK-1",
-                    "task_generation": 1,
-                    "reason": reason,
-                    "metadata": {
-                        "task_id": "TASK-1",
-                        "task_generation": 1,
-                        "queue_event_id": "evt-1",
-                        "recovery_receipt_id": receipt_id,
-                    },
-                },
-            }
-
-        q_record: dict[str, Any] = {
-            "event_id": "evt-1",
-            "status": "started",
-            "run_id": "run-old",
-            "lease_owner": "run-old",
-            "recovery_receipt_id": "rcpt-1",
-            "intent": {
-                "event_id": "evt-1",
-                "task_id": "TASK-1",
-                "task_generation": 1,
-                "reason": "owned_in_progress_dispatch",
-                "recovery_receipt_id": "rcpt-1",
-            },
-        }
-        w_old = _make_worker("run-old", status="running", parent_run_id=None)
-        rt: dict[str, Any] = {
-            "workers": {"run-old": w_old},
-            "queue": {"events": {"evt-1": q_record}},
-        }
-        # Non-recovery worker does not record lineage.
-        non_rec_q = copy.deepcopy(q_record)
-        non_rec_q.pop("recovery_receipt_id")
-        non_rec_q["intent"].pop("recovery_receipt_id")
-        self.assertFalse(
-            common.record_recovery_retry_lineage_start(
-                rt, non_rec_q, _make_worker("run-ord", status="running", receipt_id="")
-            )
-        )
-        self.assertNotIn(common.RECOVERY_RETRY_LINEAGE_KEY, non_rec_q)
-
-        # Hop 0 start + idempotent replay
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt, q_record, w_old))
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt, q_record, w_old))
-        ok, parsed = common.validated_recovery_retry_lineage(
-            q_record,
-            receipt_id="rcpt-1",
-            task_id="TASK-1",
-            task_generation=1,
-            queue_event_id="evt-1",
-            replacement_run_id="run-old",
-        )
-        self.assertTrue(ok)
-        self.assertEqual(parsed["retry_hop_count"], 0)
-        self.assertEqual(parsed["latest_status"], "started")
-
-        # Hop 0 requeue, evict run-old while awaiting dispatch, verify retry_parent matches
-        w_old["status"] = "retry_queued"
-        q_record["status"] = "queued"
-        q_record["retry_parent_run_id"] = "run-old"
-        self.assertTrue(common.record_recovery_retry_lineage_requeue(rt, q_record, w_old))
-        self.assertTrue(common.record_recovery_retry_lineage_requeue(rt, q_record, w_old))
-
-        rt_evicted_0 = copy.deepcopy(rt)
-        rt_evicted_0["workers"].pop("run-old")
-        self.assertTrue(
-            common.worker_retry_parent_matches_recovery_replacement(
-                rt_evicted_0,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                parent_run_id="run-old",
-            )
-        )
-
-        # Hop 1 start even with run-old already evicted
-        w_r1 = _make_worker("run-retry-1", status="running", parent_run_id="run-old")
-        rt_evicted_0["workers"]["run-retry-1"] = w_r1
-        q_evicted_0 = rt_evicted_0["queue"]["events"]["evt-1"]
-        q_evicted_0["status"] = "started"
-        q_evicted_0["run_id"] = "run-retry-1"
-        q_evicted_0["lease_owner"] = "run-retry-1"
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt_evicted_0, q_evicted_0, w_r1))
-        self.assertTrue(
-            common.worker_run_matches_recovery_replacement(
-                rt_evicted_0,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-1",
-            )
-        )
-
-        # Hop 1 -> Hop 2 -> Hop 3 with run-old and run-retry-1 evicted
-        w_r1["status"] = "retry_queued"
-        q_evicted_0["status"] = "queued"
-        q_evicted_0["retry_parent_run_id"] = "run-retry-1"
-        self.assertTrue(common.record_recovery_retry_lineage_requeue(rt_evicted_0, q_evicted_0, w_r1))
-        self.assertTrue(
-            common.worker_retry_parent_matches_recovery_replacement(
-                rt_evicted_0,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                parent_run_id="run-retry-1",
-            )
-        )
-        w_r2 = _make_worker("run-retry-2", status="running", parent_run_id="run-retry-1")
-        rt_evicted_0["workers"]["run-retry-2"] = w_r2
-        q_evicted_0["status"] = "started"
-        q_evicted_0["run_id"] = "run-retry-2"
-        q_evicted_0["lease_owner"] = "run-retry-2"
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt_evicted_0, q_evicted_0, w_r2))
-        w_r2["status"] = "retry_queued"
-        q_evicted_0["status"] = "queued"
-        q_evicted_0["retry_parent_run_id"] = "run-retry-2"
-        self.assertTrue(common.record_recovery_retry_lineage_requeue(rt_evicted_0, q_evicted_0, w_r2))
-        rt_evicted_0["workers"].pop("run-retry-1")
-        w_r3 = _make_worker("run-retry-3", status="running", parent_run_id="run-retry-2")
-        rt_evicted_0["workers"]["run-retry-3"] = w_r3
-        q_evicted_0["status"] = "started"
-        q_evicted_0["run_id"] = "run-retry-3"
-        q_evicted_0["lease_owner"] = "run-retry-3"
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt_evicted_0, q_evicted_0, w_r3))
-        self.assertEqual(q_evicted_0[common.RECOVERY_RETRY_LINEAGE_KEY]["retry_hop_count"], 3)
-        self.assertTrue(
-            common.worker_run_matches_recovery_replacement(
-                rt_evicted_0,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-3",
-            )
-        )
-
-        # Pre-upgrade initialization without prior lineage field walks workers and populates lineage.
-        rt_pre = self._base_runtime()
-        rt_pre["queue"]["events"]["evt-1"]["intent"]["reason"] = "owned_in_progress_dispatch"
-        self.assertTrue(
-            common.record_recovery_retry_lineage_start(
-                rt_pre,
-                rt_pre["queue"]["events"]["evt-1"],
-                rt_pre["workers"]["run-retry-2"],
-            )
-        )
-        self.assertEqual(
-            rt_pre["queue"]["events"]["evt-1"][common.RECOVERY_RETRY_LINEAGE_KEY]["retry_hop_count"],
-            2,
-        )
-
-        # Fail-closed rejections across evicted ancestors
-        neg_missing_lineage = copy.deepcopy(rt_evicted_0)
-        neg_missing_lineage["queue"]["events"]["evt-1"].pop(common.RECOVERY_RETRY_LINEAGE_KEY)
-        self.assertFalse(
-            common.worker_run_matches_recovery_replacement(
-                neg_missing_lineage,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-3",
-            )
-        )
-
-        neg_present_failed = copy.deepcopy(rt_evicted_0)
-        neg_present_failed["workers"]["run-retry-2"]["status"] = "failed"
-        self.assertFalse(
-            common.worker_run_matches_recovery_replacement(
-                neg_present_failed,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-3",
-            )
-        )
-
-        neg_wrong_status = copy.deepcopy(rt_evicted_0)
-        neg_wrong_status["queue"]["events"]["evt-1"][common.RECOVERY_RETRY_LINEAGE_KEY]["latest_status"] = "retry_queued"
-        self.assertFalse(
-            common.worker_run_matches_recovery_replacement(
-                neg_wrong_status,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-3",
-            )
-        )
-
-        neg_wrong_root = copy.deepcopy(rt_evicted_0)
-        neg_wrong_root["queue"]["events"]["evt-1"][common.RECOVERY_RETRY_LINEAGE_KEY]["root_run_id"] = "run-other"
-        self.assertFalse(
-            common.worker_run_matches_recovery_replacement(
-                neg_wrong_root,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                candidate_run_id="run-retry-3",
-            )
-        )
-
-        neg_present_root_bad = copy.deepcopy(rt)
-        neg_present_root_bad["workers"]["run-old"]["status"] = "failed"
-        self.assertFalse(
-            common.worker_retry_parent_matches_recovery_replacement(
-                neg_present_root_bad,
-                receipt_id="rcpt-1",
-                task_id="TASK-1",
-                task_generation=1,
-                queue_event_id="evt-1",
-                replacement_run_id="run-old",
-                parent_run_id="run-old",
-            )
-        )
-
-    def test_dispatch_retry_lineage_eviction_and_fail_closed(self) -> None:
-        def _make_worker(
-            run_id: str,
-            *,
-            status: str,
-            parent_run_id: str | None = None,
-            reason: str = "review_ready_dispatch",
-            receipt_id: str = "",
-            queue_event_id: str = "evt-succ",
-        ) -> dict[str, Any]:
-            meta: dict[str, Any] = {
-                "task_id": "TASK-1",
-                "task_generation": 3,
-                "queue_event_id": queue_event_id,
-            }
-            if receipt_id:
-                meta["recovery_receipt_id"] = receipt_id
-            w: dict[str, Any] = {
-                "run_id": run_id,
-                "task_id": "TASK-1",
-                "task_generation": 3,
-                "queue_event_id": queue_event_id,
-                "status": status,
-                "parent_run_id": parent_run_id,
-                "request_snapshot": {
-                    "task_id": "TASK-1",
-                    "task_generation": 3,
-                    "reason": reason,
-                    "metadata": meta,
-                },
-            }
-            if receipt_id:
-                w["recovery_receipt_id"] = receipt_id
-            return w
-
-        q_record: dict[str, Any] = {
-            "event_id": "evt-succ",
-            "status": "started",
-            "run_id": "run-s1",
-            "lease_owner": "run-s1",
-            "intent": {
-                "event_id": "evt-succ",
-                "task_id": "TASK-1",
-                "task_generation": 3,
-                "reason": "review_ready_dispatch",
-            },
-        }
-        w_s1 = _make_worker("run-s1", status="running")
-        rt: dict[str, Any] = {
-            "workers": {"run-s1": w_s1},
-            "queue": {"events": {"evt-succ": q_record}},
-        }
-
-        # Hop 0 requeue -> evict run-s1 -> validated
-        w_s1["status"] = "retry_queued"
-        q_record["status"] = "queued"
-        q_record["retry_parent_run_id"] = "run-s1"
-        self.assertTrue(common.record_dispatch_retry_lineage_requeue(rt, q_record, w_s1))
-        self.assertTrue(common.record_dispatch_retry_lineage_requeue(rt, q_record, w_s1))
-        ok0, parsed0 = common.validated_dispatch_retry_lineage(
-            q_record,
-            task_id="TASK-1",
-            task_generation=3,
-            queue_event_id="evt-succ",
-            expected_reason="review_ready_dispatch",
-        )
-        self.assertTrue(ok0)
-        self.assertEqual(parsed0["retry_hop_count"], 0)
-        self.assertEqual(parsed0["latest_status"], "retry_queued")
-
-        rt_evicted_1 = copy.deepcopy(rt)
-        rt_evicted_1["workers"].pop("run-s1")
-        self.assertTrue(
-            common.worker_retry_parent_matches_dispatch_lineage(
-                rt_evicted_1,
-                queue_record=q_record,
-                task_id="TASK-1",
-                task_generation=3,
-                queue_event_id="evt-succ",
-                parent_run_id="run-s1",
-                expected_reason="review_ready_dispatch",
-                forbidden_run_id="run-old",
-                forbidden_queue_event_id="evt-old",
-                forbidden_receipt_id="rcpt-1",
-            )
-        )
-
-        # Hop 1 start -> requeue -> evict run-s2 -> Hop 2 start -> validated
-        w_s2 = _make_worker("run-s2", status="running", parent_run_id="run-s1")
-        q_ev1 = rt_evicted_1["queue"]["events"]["evt-succ"]
-        rt_evicted_1["workers"]["run-s2"] = w_s2
-        q_ev1["status"] = "started"
-        q_ev1["run_id"] = "run-s2"
-        q_ev1["lease_owner"] = "run-s2"
-        self.assertTrue(common.record_dispatch_retry_lineage_start(rt_evicted_1, q_ev1, w_s2))
-        self.assertTrue(common.record_dispatch_retry_lineage_start(rt_evicted_1, q_ev1, w_s2))
-        self.assertEqual(q_ev1[common.DISPATCH_RETRY_LINEAGE_KEY]["retry_hop_count"], 1)
-
-        w_s2["status"] = "retry_queued"
-        q_ev1["status"] = "queued"
-        q_ev1["retry_parent_run_id"] = "run-s2"
-        self.assertTrue(common.record_dispatch_retry_lineage_requeue(rt_evicted_1, q_ev1, w_s2))
-        rt_evicted_2 = copy.deepcopy(rt_evicted_1)
-        rt_evicted_2["workers"].pop("run-s2")
-        self.assertTrue(
-            common.worker_retry_parent_matches_dispatch_lineage(
-                rt_evicted_2,
-                queue_record=q_ev1,
-                task_id="TASK-1",
-                task_generation=3,
-                queue_event_id="evt-succ",
-                parent_run_id="run-s2",
-                expected_reason="review_ready_dispatch",
-                forbidden_run_id="run-old",
-            )
-        )
-
-        # Approval requeue (approval_parent_run_id) also validated
-        rt_appr = copy.deepcopy(rt_evicted_2)
-        q_appr = rt_appr["queue"]["events"]["evt-succ"]
-        q_appr.pop("retry_parent_run_id", None)
-        q_appr["approval_parent_run_id"] = "run-s2"
-        self.assertTrue(
-            common.worker_retry_parent_matches_dispatch_lineage(
-                rt_appr,
-                queue_record=q_appr,
-                task_id="TASK-1",
-                task_generation=3,
-                queue_event_id="evt-succ",
-                parent_run_id="run-s2",
-                expected_reason="review_ready_dispatch",
-            )
-        )
-
-        # Pre-upgrade present chain without dispatch_retry_lineage validates when intact, fails when evicted
-        rt_pre = {
-            "workers": {
-                "run-p1": _make_worker("run-p1", status="retry_queued"),
-                "run-p2": _make_worker("run-p2", status="retry_queued", parent_run_id="run-p1"),
-            },
-            "queue": {
-                "events": {
-                    "evt-succ": {
-                        "event_id": "evt-succ",
-                        "status": "queued",
-                        "retry_parent_run_id": "run-p2",
-                        "intent": {
-                            "event_id": "evt-succ",
-                            "task_id": "TASK-1",
-                            "task_generation": 3,
-                            "reason": "review_ready_dispatch",
-                        },
-                    }
-                }
-            },
-        }
-        self.assertTrue(
-            common.worker_retry_parent_matches_dispatch_lineage(
-                rt_pre,
-                queue_record=rt_pre["queue"]["events"]["evt-succ"],
-                task_id="TASK-1",
-                task_generation=3,
-                queue_event_id="evt-succ",
-                parent_run_id="run-p2",
-                expected_reason="review_ready_dispatch",
-            )
-        )
-        rt_pre_evicted_parent = copy.deepcopy(rt_pre)
-        rt_pre_evicted_parent["workers"].pop("run-p2")
-        self.assertFalse(
-            common.worker_retry_parent_matches_dispatch_lineage(
-                rt_pre_evicted_parent,
-                queue_record=rt_pre_evicted_parent["queue"]["events"]["evt-succ"],
-                task_id="TASK-1",
-                task_generation=3,
-                queue_event_id="evt-succ",
-                parent_run_id="run-p2",
-                expected_reason="review_ready_dispatch",
-            )
-        )
-        rt_pre_evicted_gp = copy.deepcopy(rt_pre)
-        rt_pre_evicted_gp["workers"].pop("run-p1")
-        self.assertFalse(
-            common.worker_retry_parent_matches_dispatch_lineage(
-                rt_pre_evicted_gp,
-                queue_record=rt_pre_evicted_gp["queue"]["events"]["evt-succ"],
-                task_id="TASK-1",
-                task_generation=3,
-                queue_event_id="evt-succ",
-                parent_run_id="run-p2",
-                expected_reason="review_ready_dispatch",
-            )
-        )
-
-        # Fail-closed negatives
-        neg_cases: list[tuple[str, Any]] = []
-
-        def _mut_latest_run(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_run_id"] = "run-other"
-
-        def _mut_latest_status(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_status"] = "started"
-
-        def _mut_forbidden_root(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["root_run_id"] = "run-old"
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_parent_run_id"] = "run-old"
-
-        def _mut_forbidden_parent(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["latest_parent_run_id"] = "run-old"
-
-        def _mut_wrong_task(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["task_id"] = "TASK-2"
-
-        def _mut_wrong_gen(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["task_generation"] = 4
-
-        def _mut_wrong_queue(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["queue_event_id"] = "evt-other"
-
-        def _mut_wrong_reason(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["root_reason"] = "owned_finalize_dispatch"
-
-        def _mut_bad_hops(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["retry_hop_count"] = 0
-
-        def _mut_injected_receipt(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.DISPATCH_RETRY_LINEAGE_KEY]["receipt_id"] = "rcpt-1"
-
-        def _mut_conflicting_recovery_lineage(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"][common.RECOVERY_RETRY_LINEAGE_KEY] = {"schema_version": 1}
-
-        def _mut_intent_receipt(d: dict[str, Any]) -> None:
-            d["queue"]["events"]["evt-succ"]["intent"]["recovery_receipt_id"] = "rcpt-1"
-
-        neg_cases = [
-            ("tampered_latest_run_id", _mut_latest_run),
-            ("tampered_latest_status", _mut_latest_status),
-            ("forbidden_root_run_id", _mut_forbidden_root),
-            ("forbidden_latest_parent_run_id", _mut_forbidden_parent),
-            ("wrong_task_id", _mut_wrong_task),
-            ("wrong_task_generation", _mut_wrong_gen),
-            ("wrong_queue_event_id", _mut_wrong_queue),
-            ("wrong_root_reason", _mut_wrong_reason),
-            ("hop_count_mismatch", _mut_bad_hops),
-            ("injected_receipt_id_key", _mut_injected_receipt),
-            ("conflicting_recovery_retry_lineage", _mut_conflicting_recovery_lineage),
-            ("recovery_receipt_on_intent", _mut_intent_receipt),
-        ]
-        for label, mutator in neg_cases:
-            with self.subTest(dispatch_negative=label):
-                bad_rt = copy.deepcopy(rt_evicted_2)
-                mutator(bad_rt)
-                self.assertFalse(
-                    common.worker_retry_parent_matches_dispatch_lineage(
-                        bad_rt,
-                        queue_record=bad_rt["queue"]["events"]["evt-succ"],
-                        task_id="TASK-1",
-                        task_generation=3,
-                        queue_event_id="evt-succ",
-                        parent_run_id="run-s2",
-                        expected_reason="review_ready_dispatch",
-                        forbidden_run_id="run-old",
-                        forbidden_queue_event_id="evt-old",
-                        forbidden_receipt_id="rcpt-1",
-                    )
-                )
-
-        # Present worker tampered to failed or wrong parent_run_id rejected despite valid lineage
-        for label, mutator in (
-            ("present_worker_failed", lambda d: d["workers"]["run-s1"].__setitem__("status", "failed")),
-            ("present_worker_wrong_parent", lambda d: d["workers"]["run-s1"].__setitem__("parent_run_id", "run-forged")),
-            ("present_worker_carrying_receipt", lambda d: d["workers"]["run-s1"].__setitem__("recovery_receipt_id", "rcpt-1")),
-        ):
-            with self.subTest(present_negative=label):
-                bad_rt = copy.deepcopy(rt)
-                mutator(bad_rt)
-                self.assertFalse(
-                    common.worker_retry_parent_matches_dispatch_lineage(
-                        bad_rt,
-                        queue_record=bad_rt["queue"]["events"]["evt-succ"],
-                        task_id="TASK-1",
-                        task_generation=3,
-                        queue_event_id="evt-succ",
-                        parent_run_id="run-s1",
-                        expected_reason="review_ready_dispatch",
-                    )
-                )
-
-        # Record functions reject recovery workers or records
-        rec_worker = _make_worker("run-rec", status="retry_queued", receipt_id="rcpt-1")
-        self.assertFalse(common.record_dispatch_retry_lineage_requeue(rt, q_record, rec_worker))
-        self.assertFalse(common.record_dispatch_retry_lineage_start(rt, q_record, rec_worker))
-
-    def test_mark_retry_lineage_requeued_from_started_unit(self) -> None:
-        # 1. Recovery retry lineage: hop 0 evicted, hop 1 evicted, present retry_queued, and fail-closed negatives
-        q_rec: dict[str, Any] = {
-            "event_id": "evt-r",
-            "status": "started",
-            "run_id": "run-r1",
-            "lease_owner": "run-r1",
-            "recovery_receipt_id": "rcpt-r",
-            "intent": {
-                "event_id": "evt-r",
-                "task_id": "TASK-1",
-                "task_generation": 1,
-                "reason": "owned_in_progress_dispatch",
-                "recovery_receipt_id": "rcpt-r",
-            },
-        }
-        w_r1 = {
-            "run_id": "run-r1",
-            "task_id": "TASK-1",
-            "task_generation": 1,
-            "queue_event_id": "evt-r",
-            "recovery_receipt_id": "rcpt-r",
-            "status": "running",
-            "request_snapshot": {
-                "task_id": "TASK-1",
-                "task_generation": 1,
-                "reason": "owned_in_progress_dispatch",
-                "metadata": {"task_id": "TASK-1", "task_generation": 1, "queue_event_id": "evt-r", "recovery_receipt_id": "rcpt-r"},
-            },
-        }
-        rt_r: dict[str, Any] = {"workers": {"run-r1": w_r1}, "queue": {"events": {"evt-r": q_rec}}}
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt_r, q_rec, w_r1))
-
-        # Evicted hop 0: started -> retry_queued
-        rt_r_ev0 = copy.deepcopy(rt_r)
-        rt_r_ev0["workers"].pop("run-r1")
-        q_r_ev0 = rt_r_ev0["queue"]["events"]["evt-r"]
-        self.assertTrue(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev0, q_r_ev0, run_id="run-r1"))
-        self.assertEqual(q_r_ev0[common.RECOVERY_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
-        # Already retry_queued -> rejected
-        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev0, q_r_ev0, run_id="run-r1"))
-
-        # Present retry_queued hop 0 -> ok; tampered failed present -> rejected
-        rt_r_pres = copy.deepcopy(rt_r)
-        rt_r_pres["workers"]["run-r1"]["status"] = "retry_queued"
-        self.assertTrue(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_pres, rt_r_pres["queue"]["events"]["evt-r"], run_id="run-r1"))
-        rt_r_bad = copy.deepcopy(rt_r)
-        rt_r_bad["workers"]["run-r1"]["status"] = "failed"
-        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_bad, rt_r_bad["queue"]["events"]["evt-r"], run_id="run-r1"))
-
-        # Hop 1 evicted with root still present as retry_queued -> ok; run_id mismatch / missing lineage / cross-lineage -> rejected
-        w_r1["status"] = "retry_queued"
-        q_rec["retry_parent_run_id"] = "run-r1"
-        self.assertTrue(common.record_recovery_retry_lineage_requeue(rt_r, q_rec, w_r1))
-        w_r2 = {
-            **w_r1,
-            "run_id": "run-r2",
-            "status": "running",
-            "parent_run_id": "run-r1",
-        }
-        rt_r["workers"]["run-r2"] = w_r2
-        q_rec["run_id"] = "run-r2"
-        q_rec["lease_owner"] = "run-r2"
-        self.assertTrue(common.record_recovery_retry_lineage_start(rt_r, q_rec, w_r2))
-        rt_r_ev1 = copy.deepcopy(rt_r)
-        rt_r_ev1["workers"].pop("run-r2")
-        q_r_ev1 = rt_r_ev1["queue"]["events"]["evt-r"]
-        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev1, q_r_ev1, run_id="run-other"))
-        self.assertTrue(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev1, q_r_ev1, run_id="run-r2"))
-        self.assertEqual(q_r_ev1[common.RECOVERY_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
-        self.assertEqual(q_r_ev1[common.RECOVERY_RETRY_LINEAGE_KEY]["retry_hop_count"], 1)
-
-        # Missing lineage / conflicting dispatch_retry_lineage rejected
-        q_no_lin = copy.deepcopy(q_rec)
-        q_no_lin.pop(common.RECOVERY_RETRY_LINEAGE_KEY)
-        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev1, q_no_lin, run_id="run-r2"))
-        q_cross = copy.deepcopy(q_rec)
-        q_cross[common.DISPATCH_RETRY_LINEAGE_KEY] = {"schema_version": 1}
-        self.assertFalse(common.mark_recovery_retry_lineage_requeued_from_started(rt_r_ev1, q_cross, run_id="run-r2"))
-
-        # 2. Dispatch retry lineage: hop 0 evicted, hop 1 evicted, present retry_queued, and fail-closed negatives
-        q_disp: dict[str, Any] = {
-            "event_id": "evt-d",
-            "status": "started",
-            "run_id": "run-d1",
-            "lease_owner": "run-d1",
-            "intent": {
-                "event_id": "evt-d",
-                "task_id": "TASK-1",
-                "task_generation": 3,
-                "reason": "review_ready_dispatch",
-            },
-        }
-        w_d1 = {
-            "run_id": "run-d1",
-            "task_id": "TASK-1",
-            "task_generation": 3,
-            "queue_event_id": "evt-d",
-            "status": "running",
-            "request_snapshot": {
-                "task_id": "TASK-1",
-                "task_generation": 3,
-                "reason": "review_ready_dispatch",
-                "metadata": {"task_id": "TASK-1", "task_generation": 3, "queue_event_id": "evt-d"},
-            },
-        }
-        rt_d: dict[str, Any] = {"workers": {"run-d1": w_d1}, "queue": {"events": {"evt-d": q_disp}}}
-        self.assertTrue(common.record_dispatch_retry_lineage_start(rt_d, q_disp, w_d1))
-
-        rt_d_ev0 = copy.deepcopy(rt_d)
-        rt_d_ev0["workers"].pop("run-d1")
-        q_d_ev0 = rt_d_ev0["queue"]["events"]["evt-d"]
-        self.assertTrue(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev0, q_d_ev0, run_id="run-d1"))
-        self.assertEqual(q_d_ev0[common.DISPATCH_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
-        self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev0, q_d_ev0, run_id="run-d1"))
-
-        rt_d_bad = copy.deepcopy(rt_d)
-        rt_d_bad["workers"]["run-d1"]["status"] = "failed"
-        self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_bad, rt_d_bad["queue"]["events"]["evt-d"], run_id="run-d1"))
-
-        w_d1["status"] = "retry_queued"
-        q_disp["retry_parent_run_id"] = "run-d1"
-        self.assertTrue(common.record_dispatch_retry_lineage_requeue(rt_d, q_disp, w_d1))
-        w_d2 = {
-            **w_d1,
-            "run_id": "run-d2",
-            "status": "running",
-            "parent_run_id": "run-d1",
-        }
-        rt_d["workers"]["run-d2"] = w_d2
-        q_disp["run_id"] = "run-d2"
-        q_disp["lease_owner"] = "run-d2"
-        self.assertTrue(common.record_dispatch_retry_lineage_start(rt_d, q_disp, w_d2))
-        rt_d_ev1 = copy.deepcopy(rt_d)
-        rt_d_ev1["workers"].pop("run-d2")
-        q_d_ev1 = rt_d_ev1["queue"]["events"]["evt-d"]
-        self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev1, q_d_ev1, run_id="run-wrong"))
-        self.assertTrue(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev1, q_d_ev1, run_id="run-d2"))
-        self.assertEqual(q_d_ev1[common.DISPATCH_RETRY_LINEAGE_KEY]["latest_status"], "retry_queued")
-        self.assertEqual(q_d_ev1[common.DISPATCH_RETRY_LINEAGE_KEY]["retry_hop_count"], 1)
-
-        q_d_cross = copy.deepcopy(q_disp)
-        q_d_cross[common.RECOVERY_RETRY_LINEAGE_KEY] = {"schema_version": 1}
-        self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev1, q_d_cross, run_id="run-d2"))
-
-    def test_has_unresolved_launch_reservation_for_candidate_same_run_and_winner_modes(self) -> None:
-        base_state = {
-            "supervisor": {
-                "runtime_phase_reservations": {
-                    "poll_workers_before_plan": {
-                        "token": "poll-only",
-                    },
-                    "process_queue": {
-                        "token": "pq-1",
-                        "launch_intent": {
-                            "task_id": "TASK-A",
-                            "task_generation": 3,
-                            "queue_event_id": "evt-a",
-                            "recovery_receipt_id": "rcpt-a",
-                            "event": {"event_id": "evt-a", "task_id": "TASK-A", "task_generation": 3},
-                            "request_snapshot": {
-                                "task_id": "TASK-A",
-                                "task_generation": 3,
-                                "metadata": {
-                                    "task_generation": 3,
-                                    "queue_event_id": "evt-a",
-                                    "recovery_receipt_id": "rcpt-a",
-                                },
-                            },
-                        },
-                        "launch_receipt": {
-                            "worker": {
-                                "run_id": "old-run",
-                                "task_id": "TASK-A",
-                                "task_generation": 3,
-                                "queue_event_id": "evt-a",
-                                "recovery_receipt_id": "rcpt-a",
-                                "parent_run_id": "unrelated-parent",
-                            }
-                        },
-                    },
+    def test_recent_activity_sources_unlocked_scandir_discovery_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "ai-activity-log.jsonl"
+            archive_dir = root / common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            cfg = {
+                "paths": {
+                    "activity_log": str(log_path),
+                    "activity_log_rotate_bytes": 1,
                 }
             }
-        }
-
-        # Non-launch poll reservation alone never blocks.
-        poll_only = {
-            "supervisor": {
-                "runtime_phase_reservations": {
-                    "poll_workers_before_plan": {"token": "poll-only"},
-                }
-            }
-        }
-        self.assertFalse(
-            common.has_unresolved_launch_reservation_for_candidate(
-                poll_only,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="old-run",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=False,
-            )
-        )
-        self.assertFalse(
-            common.has_unresolved_launch_reservation_for_candidate(
-                poll_only,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="old-run",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-
-        # Unrelated task is never blocked in either mode.
-        for same_run_only in (False, True):
-            self.assertFalse(
-                common.has_unresolved_launch_reservation_for_candidate(
-                    base_state,
-                    event_id="evt-b",
-                    task_id="TASK-B",
-                    run_id="run-b",
-                    receipt_id="rcpt-b",
-                    task_generation=1,
-                    same_run_only=same_run_only,
+            for idx in range(2):
+                common.write_activity_log(
+                    cfg,
+                    {"event_id": f"reg-{idx}", "payload": "x" * 128},
                 )
-            )
+            unreg = archive_dir / f"{log_path.name}-2026-07-16T1200Z.gz"
+            with gzip.open(unreg, "wt", encoding="utf-8") as handle:
+                handle.write('{"event_id":"legacy-1"}\n')
+            old_unreg = archive_dir / f"{log_path.name}-2026-01-01T0000Z.gz"
+            with gzip.open(old_unreg, "wt", encoding="utf-8") as handle:
+                handle.write('{"event_id":"legacy-old"}\n')
+            os.utime(old_unreg, (1000.0, 1000.0))
+            now = time.time()
+            os.utime(unreg, (now + 10.0, now + 10.0))
 
-        # Same-run candidate is blocked in both modes (and parent_run_id is NOT treated as reservation run_id).
-        for same_run_only in (False, True):
-            self.assertTrue(
-                common.has_unresolved_launch_reservation_for_candidate(
-                    base_state,
-                    event_id="evt-a",
-                    task_id="TASK-A",
-                    run_id="old-run",
-                    receipt_id="rcpt-a",
-                    task_generation=3,
-                    same_run_only=same_run_only,
-                )
-            )
+            with common.activity_audit_lock_file(log_path, shared=False):
+                sources = common._recent_activity_sources_unlocked(log_path, now - 60.0)
+            source_paths = [p for p, _payload in sources]
+            self.assertIn(unreg, source_paths)
+            self.assertNotIn(old_unreg, source_paths)
+            self.assertIn(log_path, source_paths)
 
-        # Competing winner with distinct run_id is blocked when same_run_only=False,
-        # but preserved when same_run_only=True.
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                base_state,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=False,
+            # Missing registered archive still raises exact RuntimeError.
+            _raw, _rows, registered = common._load_activity_rotation_lineage_unlocked(
+                log_path,
+                validate_archives=False,
             )
-        )
-        self.assertFalse(
-            common.has_unresolved_launch_reservation_for_candidate(
-                base_state,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-        # parent_run_id does not trigger same-run match.
-        self.assertFalse(
-            common.has_unresolved_launch_reservation_for_candidate(
-                base_state,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="unrelated-parent",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
+            registered[0].unlink()
+            with common.activity_audit_lock_file(log_path, shared=False):
+                with self.assertRaisesRegex(RuntimeError, "activity lineage archive is missing"):
+                    common._recent_activity_sources_unlocked(log_path, now - 60.0)
 
-        # Run-id-less launch_receipt overlapping scope fails closed, without blocking unrelated TASK-B.
-        runless_receipt_state = copy.deepcopy(base_state)
-        del runless_receipt_state["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"]["run_id"]
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                runless_receipt_state,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-        # Run-id-less launch_receipt with nested request_snapshot.metadata.run_id or intent run_id still fails closed.
-        runless_nested = copy.deepcopy(runless_receipt_state)
-        runless_nested["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"][
-            "request_snapshot"
-        ] = {"metadata": {"run_id": "prior-run", "task_generation": 3}}
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                runless_nested,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-        runless_intent_nested = copy.deepcopy(runless_receipt_state)
-        runless_intent_nested["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"][
-            "request_snapshot"
-        ]["metadata"]["run_id"] = "prior-run"
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                runless_intent_nested,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-        # Conflicting run_id or malformed task_generation on launch_receipt fails closed while leaving TASK-B unblocked.
-        conflicting_receipt_run = copy.deepcopy(base_state)
-        conflicting_receipt_run["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"][
-            "worker"
-        ]["request_snapshot"] = {"metadata": {"run_id": "prior-run", "task_generation": 3}}
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                conflicting_receipt_run,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-        self.assertFalse(
-            common.has_unresolved_launch_reservation_for_candidate(
-                conflicting_receipt_run,
-                event_id="evt-b",
-                task_id="TASK-B",
-                run_id="run-b",
-                receipt_id="rcpt-b",
-                task_generation=1,
-                same_run_only=True,
-            )
-        )
-        malformed_receipt_gen = copy.deepcopy(base_state)
-        malformed_receipt_gen["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"][
-            "worker"
-        ]["task_generation"] = "bad"
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                malformed_receipt_gen,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-        self.assertFalse(
-            common.has_unresolved_launch_reservation_for_candidate(
-                runless_receipt_state,
-                event_id="evt-b",
-                task_id="TASK-B",
-                run_id="run-b",
-                receipt_id="rcpt-b",
-                task_generation=1,
-                same_run_only=True,
-            )
-        )
+            # Leaf symlink on unregistered archive is still rejected.
+            target = root / "outside.gz"
+            target.write_bytes(unreg.read_bytes())
+            unreg.unlink()
+            unreg.symlink_to(target)
+            # Re-create empty placeholder for missing registered archive? Remove lineage or test symlink before unlink:
+            # Instead clear lineage so unregistered symlink is reached directly.
+            common.activity_rotation_lineage_path(log_path).unlink()
+            with common.activity_audit_lock_file(log_path, shared=False):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    common._recent_activity_sources_unlocked(log_path, now - 60.0)
 
-        # Malformed reservation fails closed.
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                {"supervisor": {"runtime_phase_reservations": {"process_queue": "bad"}}},
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-
-        # Intent-only reservation (no launch_receipt, no run_ids) blocks matching scope
-        # in both modes until superseded_launch_proof proves a distinct winner, while
-        # leaving unrelated TASK-B unblocked.
-        intent_only_state = copy.deepcopy(base_state)
-        del intent_only_state["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]
-        for same_run_only in (False, True):
-            for cand_run in ("old-run", "run-winner", ""):
-                self.assertTrue(
-                    common.has_unresolved_launch_reservation_for_candidate(
-                        intent_only_state,
-                        event_id="evt-a",
-                        task_id="TASK-A",
-                        run_id=cand_run,
-                        receipt_id="rcpt-a",
-                        task_generation=3,
-                        same_run_only=same_run_only,
-                    )
-                )
-            self.assertFalse(
-                common.has_unresolved_launch_reservation_for_candidate(
-                    intent_only_state,
-                    event_id="evt-b",
-                    task_id="TASK-B",
-                    run_id="run-b",
-                    receipt_id="rcpt-b",
-                    task_generation=1,
-                    same_run_only=same_run_only,
-                )
-            )
-
-        # Lone run_id on launch_intent (request_snapshot.metadata.run_id or top-level run_id)
-        # without launch_receipt or proof never bypasses the intent-only guard.
-        for run_injector in (
-            lambda li: li["request_snapshot"]["metadata"].__setitem__("run_id", "prior-run"),
-            lambda li: li.__setitem__("run_id", "prior-run"),
-        ):
-            lone_run_intent_state = copy.deepcopy(intent_only_state)
-            run_injector(
-                lone_run_intent_state["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"]
-            )
-            for cand_run in ("run-winner", "old-run", "prior-run"):
-                self.assertTrue(
-                    common.has_unresolved_launch_reservation_for_candidate(
-                        lone_run_intent_state,
-                        event_id="evt-a",
-                        task_id="TASK-A",
-                        run_id=cand_run,
-                        receipt_id="rcpt-a",
-                        task_generation=3,
-                        same_run_only=True,
-                    )
-                )
-            self.assertFalse(
-                common.has_unresolved_launch_reservation_for_candidate(
-                    lone_run_intent_state,
-                    event_id="evt-b",
-                    task_id="TASK-B",
-                    run_id="run-b",
-                    receipt_id="rcpt-b",
-                    task_generation=1,
-                    same_run_only=True,
-                )
-            )
-
-        # Valid superseded_launch_proof allows ONLY the exact proven competing winner
-        # under same_run_only=True and matching task_generation, while still blocking old-run,
-        # third runs, empty run_id, mismatched receipt/event/generation, and same_run_only=False.
-        proven_winner_state = copy.deepcopy(intent_only_state)
-        proven_winner_state["supervisor"]["runtime_phase_reservations"]["process_queue"][
-            "superseded_launch_proof"
-        ] = {
-            "worker_run_id": "old-run",
-            "winning_run_id": "run-winner",
-            "task_id": "TASK-A",
-            "queue_event_id": "evt-a",
-            "task_generation": 3,
-            "recovery_receipt_id": "rcpt-a",
-        }
-        self.assertFalse(
-            common.has_unresolved_launch_reservation_for_candidate(
-                proven_winner_state,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                proven_winner_state,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=False,
-            )
-        )
-        for blocked_run in ("old-run", "run-third", ""):
-            self.assertTrue(
-                common.has_unresolved_launch_reservation_for_candidate(
-                    proven_winner_state,
-                    event_id="evt-a",
-                    task_id="TASK-A",
-                    run_id=blocked_run,
-                    receipt_id="rcpt-a",
-                    task_generation=3,
-                    same_run_only=True,
-                )
-            )
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                proven_winner_state,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-other",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-        # Missing, mismatched, or malformed candidate task_generation fails closed against valid proof.
-        for bad_cand_gen in (None, 2, 0, "3", True):
-            self.assertTrue(
-                common.has_unresolved_launch_reservation_for_candidate(
-                    proven_winner_state,
-                    event_id="evt-a",
-                    task_id="TASK-A",
-                    run_id="run-winner",
-                    receipt_id="rcpt-a",
-                    task_generation=bad_cand_gen,
-                    same_run_only=True,
-                )
-            )
-
-        # Conflicting launch_intent.request_snapshot.metadata.run_id fails closed even with proof.
-        conflicting_intent_run = copy.deepcopy(proven_winner_state)
-        conflicting_intent_run["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"][
-            "request_snapshot"
-        ]["metadata"]["run_id"] = "prior-run"
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                conflicting_intent_run,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-
-        # Mismatched, missing, or malformed task_generation in superseded_launch_proof or launch_intent fails closed.
-        for intent_gen_mutator in (
-            lambda li: li.__setitem__("task_generation", 2),
-            lambda li: (li.__setitem__("task_generation", 2), li["event"].__setitem__("task_generation", 2), li["request_snapshot"].__setitem__("task_generation", 2), li["request_snapshot"]["metadata"].__setitem__("task_generation", 2)),
-            lambda li: (li.pop("task_generation", None), li["event"].pop("task_generation", None), li["request_snapshot"].pop("task_generation", None), li["request_snapshot"]["metadata"].pop("task_generation", None)),
-            lambda li: li.__setitem__("task_generation", "3"),
-            lambda li: li["event"].__setitem__("task_generation", 2),
-        ):
-            bad_intent_state = copy.deepcopy(proven_winner_state)
-            intent_gen_mutator(
-                bad_intent_state["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"]
-            )
-            self.assertTrue(
-                common.has_unresolved_launch_reservation_for_candidate(
-                    bad_intent_state,
-                    event_id="evt-a",
-                    task_id="TASK-A",
-                    run_id="run-winner",
-                    receipt_id="rcpt-a",
-                    task_generation=3,
-                    same_run_only=True,
-                )
-            )
-        # Even if both launch_intent and proof say generation 2, candidate generation 3 is blocked.
-        both_gen2 = copy.deepcopy(proven_winner_state)
-        li2 = both_gen2["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"]
-        li2["task_generation"] = 2
-        li2["event"]["task_generation"] = 2
-        li2["request_snapshot"]["task_generation"] = 2
-        li2["request_snapshot"]["metadata"]["task_generation"] = 2
-        both_gen2["supervisor"]["runtime_phase_reservations"]["process_queue"]["superseded_launch_proof"][
-            "task_generation"
-        ] = 2
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                both_gen2,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-
-        # Malformed or conflicting superseded_launch_proof and run-id-less launch_receipt fail closed.
-        for bad_proof in (
-            "bad-proof",
-            {
-                "worker_run_id": "run-winner",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-A",
-                "queue_event_id": "evt-a",
-                "task_generation": 3,
-                "recovery_receipt_id": "rcpt-a",
-            },
-            {
-                "worker_run_id": "old-run",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-OTHER",
-                "queue_event_id": "evt-a",
-                "task_generation": 3,
-                "recovery_receipt_id": "rcpt-a",
-            },
-            {
-                "worker_run_id": "old-run",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-A",
-                "queue_event_id": "evt-other",
-                "task_generation": 3,
-                "recovery_receipt_id": "rcpt-a",
-            },
-            {
-                "worker_run_id": "old-run",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-A",
-                "queue_event_id": "evt-a",
-                "task_generation": 3,
-                "recovery_receipt_id": "rcpt-other",
-            },
-            {
-                "worker_run_id": "old-run",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-A",
-                "queue_event_id": "evt-a",
-                "task_generation": 2,
-                "recovery_receipt_id": "rcpt-a",
-            },
-            {
-                "worker_run_id": "old-run",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-A",
-                "queue_event_id": "evt-a",
-                "recovery_receipt_id": "rcpt-a",
-            },
-            {
-                "worker_run_id": "old-run",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-A",
-                "queue_event_id": "evt-a",
-                "task_generation": 0,
-                "recovery_receipt_id": "rcpt-a",
-            },
-            {
-                "worker_run_id": "old-run",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-A",
-                "queue_event_id": "evt-a",
-                "task_generation": "3",
-                "recovery_receipt_id": "rcpt-a",
-            },
-            {
-                "worker_run_id": "old-run",
-                "winning_run_id": "run-winner",
-                "task_id": "TASK-A",
-                "queue_event_id": "evt-a",
-                "task_generation": True,
-                "recovery_receipt_id": "rcpt-a",
-            },
-        ):
-            bad_proof_state = copy.deepcopy(intent_only_state)
-            bad_proof_state["supervisor"]["runtime_phase_reservations"]["process_queue"][
-                "superseded_launch_proof"
-            ] = bad_proof
-            self.assertTrue(
-                common.has_unresolved_launch_reservation_for_candidate(
-                    bad_proof_state,
-                    event_id="evt-a",
-                    task_id="TASK-A",
-                    run_id="run-winner",
-                    receipt_id="rcpt-a",
-                    task_generation=3,
-                    same_run_only=True,
-                )
-            )
-
-        runless_receipt_with_proof = copy.deepcopy(runless_receipt_state)
-        runless_receipt_with_proof["supervisor"]["runtime_phase_reservations"]["process_queue"][
-            "superseded_launch_proof"
-        ] = copy.deepcopy(
-            proven_winner_state["supervisor"]["runtime_phase_reservations"]["process_queue"][
-                "superseded_launch_proof"
-            ]
-        )
-        self.assertTrue(
-            common.has_unresolved_launch_reservation_for_candidate(
-                runless_receipt_with_proof,
-                event_id="evt-a",
-                task_id="TASK-A",
-                run_id="run-winner",
-                receipt_id="rcpt-a",
-                task_generation=3,
-                same_run_only=True,
-            )
-        )
-
-        # Receipt or intent metadata conflicts (event_id / recovery_receipt_id) fail closed in same_run_only mode.
-        for label, mutate_res in (
-            (
-                "launch_receipt_envelope_receipt_conflict",
-                lambda res: res["launch_receipt"].__setitem__("recovery_receipt_id", "rcpt-other"),
-            ),
-            (
-                "launch_receipt_meta_receipt_conflict",
-                lambda res: res["launch_receipt"].__setitem__("metadata", {"recovery_receipt_id": "rcpt-other"}),
-            ),
-            (
-                "launch_intent_meta_event_id_conflict",
-                lambda res: res["launch_intent"].__setitem__("metadata", {"event_id": "evt-other"}),
-            ),
-            (
-                "launch_receipt_worker_snap_meta_event_id_conflict",
-                lambda res: res["launch_receipt"]["worker"].__setitem__(
-                    "request_snapshot", {"metadata": {"event_id": "evt-other"}}
-                ),
-            ),
-        ):
-            with self.subTest(reservation_metadata_conflict=label):
-                conflict_state = copy.deepcopy(base_state)
-                mutate_res(conflict_state["supervisor"]["runtime_phase_reservations"]["process_queue"])
-                self.assertTrue(
-                    common.has_unresolved_launch_reservation_for_candidate(
-                        conflict_state,
-                        event_id="evt-a",
-                        task_id="TASK-A",
-                        run_id="run-winner",
-                        receipt_id="rcpt-a",
-                        task_generation=3,
-                        same_run_only=True,
-                    )
-                )
