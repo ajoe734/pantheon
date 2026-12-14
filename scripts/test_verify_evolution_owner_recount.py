@@ -2470,3 +2470,352 @@ def test_round5_finding4_requires_bff_snapshot_contract_and_checks_per_page_time
         and f.endswith(":bff_decisions[0]")
         for f in res_dd["failures"]
     )
+
+
+# ---------------------------------------------------------------------------
+# 13. Review-round-6 regression checks (Findings 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_round6_finding1_journal_embedded_sources_tenant_mismatch(tmp_path: Path) -> None:
+    from services.control_plane.bff.evolution.service import evolution_journal_decision_item
+
+    # 1a: Exact Codex repro: projected decision item with foreign tenant in decision/record -> MUST FAIL
+    snap_foreign_dec = _positive_snapshot()
+    foreign_item = evolution_journal_decision_item(
+        dict(snap_foreign_dec["owner_decisions"][-1], tenant_id="foreign-tenant")
+    )
+    assert foreign_item is not None
+    snap_foreign_dec["bff_journal"]["data"]["items"] = [foreign_item]
+
+    rc_fd, out_fd = _run_cli_snapshot(tmp_path, "r6_f1_foreign_journal_dec", snap_foreign_dec)
+    assert rc_fd == 1
+    assert out_fd["passed"] is False
+    assert any(
+        f.startswith("tenant_mismatch:bff_journal_item.decision:") and "foreign-tenant" in f
+        for f in out_fd["failures"]
+    )
+    assert any(
+        f.startswith("tenant_mismatch:bff_journal_item.record:") and "foreign-tenant" in f
+        for f in out_fd["failures"]
+    )
+
+    http_fd = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_foreign_dec),
+    )
+    assert http_fd["passed"] is False
+    assert any(
+        f.startswith("tenant_mismatch:bff_journal_item.decision:") for f in http_fd["failures"]
+    )
+
+    # 1b: Companion: same-tenant projected journal item passes
+    snap_same_dec = _positive_snapshot()
+    same_item = evolution_journal_decision_item(dict(snap_same_dec["owner_decisions"][-1]))
+    assert same_item is not None
+    snap_same_dec["bff_journal"]["data"]["items"] = [same_item]
+    rc_sd, out_sd = _run_cli_snapshot(tmp_path, "r6_f1_same_journal_dec", snap_same_dec)
+    assert rc_sd == 0, out_sd["failures"]
+
+    # 1c: Embedded foreign tenant across postmortem, mutation_review.approval_decision, freeze_order, rollback
+    for sub_key, sub_payload in (
+        ("postmortem", {"postmortem_id": "pm-draft-1", "tenant_id": "foreign-tenant"}),
+        ("freeze_order", {"freeze_order_id": "fo-1", "tenant_id": "foreign-tenant"}),
+        ("rollback", {"rollback_id": "rb-1", "tenant_id": "foreign-tenant"}),
+        (
+            "mutation_review",
+            {
+                "decision_id": "dec-qual-1",
+                "approval_decision": {"approval_decision_id": "app-1", "tenant_id": "foreign-tenant"},
+            },
+        ),
+    ):
+        snap_sub = _positive_snapshot()
+        snap_sub["bff_journal"]["data"]["items"] = [{"id": f"ji-{sub_key}", sub_key: sub_payload}]
+        res_sub = verifier.verify_snapshot(snap_sub)
+        assert res_sub["passed"] is False
+        assert any(
+            f.startswith(f"tenant_mismatch:bff_journal_item.{sub_key}") and "foreign-tenant" in f
+            for f in res_sub["failures"]
+        ), res_sub["failures"]
+
+    # Non-Mapping item inside bff_journal.data.items fails closed
+    snap_bad_item = _positive_snapshot()
+    snap_bad_item["bff_journal"]["data"]["items"] = ["not-an-object"]
+    res_bad = verifier.verify_snapshot(snap_bad_item)
+    assert res_bad["passed"] is False
+    assert "malformed_source:bff_journal:item_0_not_object" in res_bad["failures"]
+
+
+def test_round6_finding2_qualification_pagination_contradictory_signals(tmp_path: Path) -> None:
+    # 2a: Exact Codex repros on bff_qualification_pages[-1] (CLI + simulated HTTP)
+    bff_cases = [
+        (
+            "truncated",
+            lambda p: p["meta"].__setitem__("truncated", True),
+            "pagination_incomplete:bff_qualification:truncated_flag",
+        ),
+        (
+            "has_more",
+            lambda p: p["data"].__setitem__("has_more", True),
+            "pagination_incomplete:bff_qualification:page_1_has_more_true_on_terminal_page",
+        ),
+        (
+            "next_page_token",
+            lambda p: p["data"].__setitem__("next_page_token", "6"),
+            "pagination_incomplete:bff_qualification:next_page_token_unfetched",
+        ),
+        (
+            "limit_1",
+            lambda p: p["data"].__setitem__("limit", 1),
+            "pagination_incomplete:bff_qualification:page_1_exceeds_limit:got=3>limit=1",
+        ),
+    ]
+    for label, mutator, expected_failure in bff_cases:
+        snap = _positive_snapshot()
+        mutator(snap["bff_qualification_pages"][-1])
+
+        rc, out = _run_cli_snapshot(tmp_path, f"r6_f2_bff_{label}", snap)
+        assert rc == 1, label
+        assert out["passed"] is False, label
+        assert expected_failure in out["failures"], (label, out["failures"])
+
+        http_res = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_live_http_requester(snap),
+        )
+        assert http_res["passed"] is False, label
+        assert expected_failure in http_res["failures"], (label, http_res["failures"])
+
+    # 2b: Same contradictory signals on unwrapped owner_qualification_pages[-1] + envelope/data conflicts
+    owner_cases = [
+        (
+            lambda p: p.__setitem__("truncated", True),
+            "pagination_incomplete:owner_qualification:truncated_flag",
+        ),
+        (
+            lambda p: p.__setitem__("hasMore", True),
+            "pagination_incomplete:owner_qualification:page_1_has_more_true_on_terminal_page",
+        ),
+        (
+            lambda p: p.__setitem__("nextPageToken", "6"),
+            "pagination_incomplete:owner_qualification:next_page_token_unfetched",
+        ),
+        (
+            lambda p: p.__setitem__("limit", 1),
+            "pagination_incomplete:owner_qualification:page_1_exceeds_limit:got=3>limit=1",
+        ),
+    ]
+    for mutator, expected_failure in owner_cases:
+        snap = _positive_snapshot()
+        mutator(snap["owner_qualification_pages"][-1])
+        res = verifier.verify_snapshot(snap)
+        assert res["passed"] is False
+        assert expected_failure in res["failures"]
+
+    # Envelope-vs-data conflicts and next_offset contradiction on BFF qualification
+    for mutator, expected_failure in (
+        (
+            lambda p: p.__setitem__("total", 99),
+            "malformed_source:bff_qualification:page_1_inconsistent_total",
+        ),
+        (
+            lambda p: p.__setitem__("offset", 99),
+            "malformed_source:bff_qualification:page_1_inconsistent_offset",
+        ),
+        (
+            lambda p: p.__setitem__("limit", 1),
+            "malformed_source:bff_qualification:page_1_inconsistent_limit",
+        ),
+        (
+            lambda p: p["data"].__setitem__("next_offset", 6),
+            "pagination_incomplete:bff_qualification:page_1_next_offset_unfetched",
+        ),
+    ):
+        snap = _positive_snapshot()
+        mutator(snap["bff_qualification_pages"][-1])
+        res = verifier.verify_snapshot(snap)
+        assert res["passed"] is False
+        assert expected_failure in res["failures"], res["failures"]
+
+
+def test_round6_finding3_program_qualification_metric_and_drafted_link_consistency(
+    tmp_path: Path,
+) -> None:
+    # 3a: Both owner & BFF prog-auto-1 qualification.metric_name set to forbidden incident metric -> MUST FAIL
+    for metric_name, expected_failure, linked_field in (
+        (
+            "severity1_incident_count",
+            "forbidden_program_link:severity1_incident_count:1",
+            "incident_severity_linked_count",
+        ),
+        (
+            "incident_followup_required",
+            "forbidden_program_link:incident_followup_required:1",
+            "incident_followup_linked_count",
+        ),
+    ):
+        snap_forb = _positive_snapshot()
+        snap_forb["owner_programs"][0]["qualification"]["metric_name"] = metric_name
+        snap_forb["bff_programs_pages"][0]["items"][0]["qualification"]["metric_name"] = metric_name
+
+        rc_f, out_f = _run_cli_snapshot(tmp_path, f"r6_f3_{metric_name}", snap_forb)
+        assert rc_f == 1
+        assert out_f["passed"] is False
+        assert expected_failure in out_f["failures"]
+        assert out_f["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+        assert out_f["forbidden_program_links"][linked_field] == 1
+
+        http_f = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_live_http_requester(snap_forb),
+        )
+        assert http_f["passed"] is False
+        assert expected_failure in http_f["failures"]
+        assert http_f["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+        assert http_f["forbidden_program_links"][linked_field] == 1
+
+    # 3b: Only BFF prog-auto-1 qualification.metric_name differs (forbidden and non-forbidden) -> MUST FAIL
+    for bff_metric, check_forb in (
+        ("severity1_incident_count", "forbidden_program_link:severity1_incident_count:1"),
+        ("rolling_sharpe_ratio", "program_qualification_mismatch:bff:prog-auto-1:dec-qual-1:metric_name:rolling_sharpe_ratio!=rolling_drawdown_multiple"),
+    ):
+        snap_bff = _positive_snapshot()
+        snap_bff["bff_programs_pages"][0]["items"][0]["qualification"]["metric_name"] = bff_metric
+        res_bff = verifier.verify_snapshot(snap_bff)
+        assert res_bff["passed"] is False
+        assert "owner_bff_mismatch:programs:field_differs:prog-auto-1" in res_bff["failures"]
+        assert check_forb in res_bff["failures"]
+        assert res_bff["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+
+    # 3c: Exact Codex repro: both owner & BFF prog-auto-1 point to dec-approved-8 while qual report says dec-qual-1 drafted to prog-auto-1
+    snap_repoint = _positive_snapshot()
+    for prog in (snap_repoint["owner_programs"][0], snap_repoint["bff_programs_pages"][0]["items"][0]):
+        prog["source_decision_ids"] = ["dec-approved-8"]
+        prog["qualification"]["decision_id"] = "dec-approved-8"
+
+    rc_rp, out_rp = _run_cli_snapshot(tmp_path, "r6_f3_repoint_dec", snap_repoint)
+    assert rc_rp == 1
+    assert out_rp["passed"] is False
+    assert (
+        "program_link_mismatch:owner:dec-qual-1:prog-auto-1:program_does_not_reference_decision"
+        in out_rp["failures"]
+    )
+    assert (
+        "program_link_mismatch:bff:dec-qual-1:prog-auto-1:qualification_decision_mismatch:dec-approved-8"
+        in out_rp["failures"]
+    )
+    assert out_rp["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert out_rp["forbidden_program_links"]["unqualified_linked_count"] is None
+    assert out_rp["forbidden_program_links"]["incident_followup_linked_count"] is None
+    assert out_rp["forbidden_program_links"]["incident_severity_linked_count"] is None
+
+    http_rp = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_repoint),
+    )
+    assert http_rp["passed"] is False
+    assert http_rp["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert http_rp["forbidden_program_links"]["unqualified_linked_count"] is None
+
+
+def test_round6_finding4_unverifiable_program_links_never_report_verified_zero(
+    tmp_path: Path,
+) -> None:
+    # 4a: Remove both owner_programs and bff_programs_pages -> zero_forbidden_links_verified=False & None counts
+    snap_no_progs = _positive_snapshot()
+    del snap_no_progs["owner_programs"]
+    del snap_no_progs["bff_programs_pages"]
+    rc_np, out_np = _run_cli_snapshot(tmp_path, "r6_f4_no_programs", snap_no_progs)
+    assert rc_np == 1
+    assert out_np["passed"] is False
+    assert "missing_source:bff_programs" in out_np["failures"]
+    assert "missing_source:programs" in out_np["failures"]
+    assert out_np["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert out_np["forbidden_program_links"]["unqualified_linked_count"] is None
+    assert out_np["forbidden_program_links"]["incident_followup_linked_count"] is None
+    assert out_np["forbidden_program_links"]["incident_severity_linked_count"] is None
+
+    # 4b: Keep owner_programs intact, set bff_programs_pages[-1].page_info.next_page_token="2" -> MUST NOT verify zero
+    snap_unfetched_progs = _positive_snapshot()
+    snap_unfetched_progs["bff_programs_pages"][-1]["page_info"]["next_page_token"] = "2"
+    rc_up, out_up = _run_cli_snapshot(tmp_path, "r6_f4_unfetched_bff_progs", snap_unfetched_progs)
+    assert rc_up == 1
+    assert out_up["passed"] is False
+    assert "pagination_incomplete:bff_programs:next_page_token_unfetched" in out_up["failures"]
+    assert out_up["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert out_up["forbidden_program_links"]["unqualified_linked_count"] is None
+    assert out_up["forbidden_program_links"]["incident_followup_linked_count"] is None
+    assert out_up["forbidden_program_links"]["incident_severity_linked_count"] is None
+
+    http_up = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_unfetched_progs),
+    )
+    assert http_up["passed"] is False
+    assert http_up["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert http_up["forbidden_program_links"]["unqualified_linked_count"] is None
+
+    # 4c: Incomplete decisions or qualification pages also render links unverifiable
+    snap_bad_dec = _positive_snapshot()
+    snap_bad_dec["bff_decisions_pages"][-1]["page_info"]["next_page_token"] = "8"
+    res_bd = verifier.verify_snapshot(snap_bad_dec)
+    assert res_bd["passed"] is False
+    assert res_bd["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert res_bd["forbidden_program_links"]["unqualified_linked_count"] is None
+
+    snap_bad_qual = _positive_snapshot()
+    snap_bad_qual["bff_qualification_pages"][-1]["meta"]["truncated"] = True
+    res_bq = verifier.verify_snapshot(snap_bad_qual)
+    assert res_bq["passed"] is False
+    assert res_bq["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert res_bq["forbidden_program_links"]["unqualified_linked_count"] is None
+
+
+def test_round6_finding5_criteria_with_null_entry_returns_structured_failure(
+    tmp_path: Path,
+) -> None:
+    snap_null_crit = _positive_snapshot()
+    snap_null_crit["owner_qualification_pages"][0]["items"][0]["criteria"].append(None)
+    snap_null_crit["bff_qualification_pages"][0]["data"]["items"][0]["criteria"].append(None)
+
+    rc_nc, out_nc = _run_cli_snapshot(tmp_path, "r6_f5_criteria_null", snap_null_crit)
+    assert rc_nc == 1
+    assert out_nc["passed"] is False
+    assert "malformed_qualification_row:dec-qual-1:invalid_criteria_list" in out_nc["failures"]
+    assert out_nc["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert out_nc["forbidden_program_links"]["unqualified_linked_count"] is None
+    assert out_nc["forbidden_program_links"]["incident_followup_linked_count"] is None
+    assert out_nc["forbidden_program_links"]["incident_severity_linked_count"] is None
+
+    http_nc = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_null_crit),
+    )
+    assert http_nc["passed"] is False
+    assert "malformed_qualification_row:dec-qual-1:invalid_criteria_list" in http_nc["failures"]
+    assert http_nc["forbidden_program_links"]["zero_forbidden_links_verified"] is False

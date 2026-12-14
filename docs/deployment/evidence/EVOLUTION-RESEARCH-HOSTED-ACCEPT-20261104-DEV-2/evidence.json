@@ -11,8 +11,8 @@
   "reviewer": "Codex",
   "base_sha": "dcd25a504c90372c16cc1104e791ba244e60c5df",
   "source_blobs": {
-    "scripts/verify_evolution_owner_recount.py": "7cd6c6cbc01e64fb8cfc5f799c47720add4b4096",
-    "scripts/test_verify_evolution_owner_recount.py": "fd6ad5ddb73042c6e1c595d431c0e28e96ae32aa"
+    "scripts/verify_evolution_owner_recount.py": "f83c5c350b5ee36b8f94db12d0c3f61620bddc95",
+    "scripts/test_verify_evolution_owner_recount.py": "13e191c27c55ac2dac901e7d0f61fe43820500fc"
   },
   "contracts_verified": [
     "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
@@ -31,7 +31,8 @@
     "Round 4 Finding 2: _collect_lookup_records & verify_http preserve raw incident/persona envelopes, validate non-null Mapping data, queried incident ID match, outer/inner meta.tenant_id, and pre-dedup tenant/conflict checks on list entries without overwriting.",
     "Round 4 Finding 3: _collect_qualification_pages checks required integer summary counts and boolean row qualified/drafted on every page of both owner and BFF reports; _strict_json_equal rejects bool-as-int (True != 1) across header/summary/cross-checks.",
     "Round 4 Finding 4: _extract_explicit_statuses rejects status/decision_state/state conflicts across decisions, programs, and postmortems; _collect_meta_observation_timestamps checks explicit meta.surfaces.*.snapshot_at timestamps against the observation window.",
-    "Round 5 Findings 1-4: Verify traceability of every program-linked decision ID (never declare zero linkage on untraceable/malformed links); align persona classification metadata priority, dataScope, test flags, duplicate equivalence, and HTTP/snapshot null/foreign-tenant handling; enforce page-by-page explicit total/next_page_token/nextPageToken/has_more/hasMore consistency while keeping valid no-total formats; require meta.snapshot_at on BFF snapshot-contract surfaces and validate per-page observation timestamps."
+    "Round 5 Findings 1-4: Verify traceability of every program-linked decision ID (never declare zero linkage on untraceable/malformed links); align persona classification metadata priority, dataScope, test flags, duplicate equivalence, and HTTP/snapshot null/foreign-tenant handling; enforce page-by-page explicit total/next_page_token/nextPageToken/has_more/hasMore consistency while keeping valid no-total formats; require meta.snapshot_at on BFF snapshot-contract surfaces and validate per-page observation timestamps.",
+    "Round 6 Findings 1-5: Validate explicit tenants on all embedded source sub-objects inside bff_journal.data.items and meta.surfaces; enforce page-by-page qualification envelope/data consistency, limit/offset/total/truncated/has_more/next_page_token/next_offset signals while keeping normal offset pagination; inspect program.qualification.metric_name, criteria, and drafted/qualified decision linkage consistency; report zero_forbidden_links_verified=false and null linked counts whenever any linkage source is missing, incomplete, mismatched, or unverifiable; guard non-Mapping entries inside qualification criteria lists with structured malformed_qualification_row failures."
   ],
   "executable_commands": {
     "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
@@ -42,13 +43,13 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
       "exit": 0,
-      "passed": 32,
+      "passed": 37,
       "failed": 0,
       "skipped": 0,
-      "seconds": 11.01,
-      "junit_sha256": "b1c9db6ea33320ed15ab41113649c6e08f073af0839c21b57e86ef106a750f89",
+      "seconds": 13.02,
+      "junit_sha256": "430936e7ed37d3fd1ac9efa62017ba98cdee84ca2333468905de5ab862e6c1d8",
       "by_module": {
-        "scripts.test_verify_evolution_owner_recount": 32
+        "scripts.test_verify_evolution_owner_recount": 37
       }
     },
     {
@@ -57,8 +58,8 @@
       "passed": 40,
       "failed": 0,
       "skipped": 0,
-      "seconds": 59.50,
-      "junit_sha256": "08c028e43d152d2a0900fe074f7b782b193e93bd5a99fa02f32465438ca1d061",
+      "seconds": 58.01,
+      "junit_sha256": "5a08a87f5242495f51f74acb5bce5686afbc95365190e0c953440fd556045107",
       "by_module": {
         "acceptance.test_mgmt_evolution_pages_readable": 10,
         "scripts.test_run_evolution_program_simulation": 20,
@@ -66,16 +67,16 @@
       }
     },
     {
-      "command": "CLI check against isolated positive snapshot and round-5 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a); HTTP round-5 cases covered by pytest",
+      "command": "CLI check against isolated positive snapshot and round-6 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a); all round-6 HTTP cases covered by pytest",
       "positive_exit": 0,
       "positive_passed": true,
       "negative_cases_exit_1": [
-        "r5_f1_missing_decision: untraceable_program_decision_link:bff:prog-manual-2:dec-approved-8, incident_severity_linked_count=None",
-        "r5_f2_wrong_1_2: journal_recount_mismatch:incident_followup:bff=1!=recounted=2, infrastructure:bff=2!=recounted=1",
-        "r5_f3_owner_items_bad_total: pagination_incomplete:owner_programs:total_mismatch:2!=3",
-        "r5_f3_bff_prog_conflict: malformed_source:bff_programs:page_1_inconsistent_next_page_token, total_mismatch:2!=3",
-        "r5_f4_no_bff_snapshot_at: window_drift:missing_snapshot_at:*, missing_surface_observation_timestamp",
-        "r5_f4_page_snapshot_drift: window_drift:bff_program_created_after_page_snapshot:prog-auto-1:bff_programs[0]"
+        "r6_f1_journal_foreign: tenant_mismatch:bff_journal_item.decision & record foreign-tenant",
+        "r6_f2_qual_limit1: pagination_incomplete:bff_qualification:page_1_exceeds_limit:got=3>limit=1, window_drift:bff_qualification:limit_changed_across_pages",
+        "r6_f3_prog_metric_sev: forbidden_program_link:severity1_incident_count:1, zero_forbidden_links_verified=False, incident_severity_linked_count=1",
+        "r6_f3_repoint_dec: program_link_mismatch:owner/bff:dec-qual-1:prog-auto-1, zero_forbidden_links_verified=False, linked_counts=None",
+        "r6_f4_unfetched_progs: pagination_incomplete:bff_programs:next_page_token_unfetched, zero_forbidden_links_verified=False, linked_counts=None",
+        "r6_f5_criteria_null: malformed_qualification_row:dec-qual-1:invalid_criteria_list, zero_forbidden_links_verified=False, linked_counts=None"
       ]
     }
   ],
