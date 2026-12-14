@@ -45,20 +45,24 @@
     "capacity_met": false
   },
   "offline": {
-    "environment": "pg_cluster via scripts.disposable_container.postgres_container, postgres:16-alpine 16.16, repository migrations, 15s statement_timeout. Each count starts with a fresh database.",
+    "environment": "pg_cluster via scripts.disposable_container.postgres_container, postgres:16-alpine 16.16, repository migrations. Each count starts with a fresh database.",
+    "tested_commit": "e43c3b9ced672755a634a4ba8330b1160bf2c824",
+    "review_followup": "On #8909 the reviewer saw two setup errors at 54,644 rows when the incremental sync scanned zero rows. Bulk inserts can trigger autoanalyze and delay the SHARE lock. Initial sync, incremental sync and rebuild now pass writer_fence_lock_timeout_ms=15000 and statement_timeout_ms=15000 and require settled=true. The production fence default remains 200 ms. Only the wide page checks set a session timeout of 15 s. Fixture inserts and the legacy reference query run outside it.",
     "setup": "python3 scripts/dev/provision_python_distribution.py",
     "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q -s -rsx --tb=short services/telemetry/test_heartbeat_retention.py scripts/test_telemetry_heartbeat_reclaim.py scripts/test_verify_telemetry_14d_keep_set.py",
     "exit_code": 0,
     "passed": 41,
+    "errors": 0,
     "skipped": 0,
     "xfailed": 4,
-    "seconds": 194.8,
+    "seconds": 269.54,
     "interpretation": "All 39 prior cases and both wide page/rebuild cases passed. Only the four measured capacity violations are XFAIL. No capacity pass is claimed.",
     "capacity_only": {
       "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q --runxfail --tb=short services/telemetry/test_heartbeat_retention.py::test_14d_wide_anchor_storage_budget",
       "exit_code": 1,
       "failed": 4,
-      "seconds": 40.05,
+      "errors": 0,
+      "seconds": 92.37,
       "total_bytes_by_initial_then_updated": {
         "54644": [35340288, 35414016],
         "56100": [37347328, 37412864]
@@ -86,13 +90,13 @@
       "mean_bytes": 113.657,
       "initial": {
         "kept_ids": 53956,
-        "heap_main_bytes": 14106624,
-        "table_bytes": 14147584,
-        "primary_key_bytes": 16310272,
+        "heap_main_bytes": 14098432,
+        "table_bytes": 14139392,
+        "primary_key_bytes": 16302080,
         "event_id_index_bytes": 4333568,
-        "indexes_bytes": 20643840,
-        "total_bytes": 34791424,
-        "excess_bytes": 10791424,
+        "indexes_bytes": 20635648,
+        "total_bytes": 34775040,
+        "excess_bytes": 10775040,
         "capacity_met": false
       },
       "updated": {
@@ -144,7 +148,7 @@
         "capacity_met": false
       }
     },
-    "variation": "The earlier focused run at cbe7153ed1 measured 35,340,288 and 35,414,016 total bytes at 54,644 rows, with identical key counts. Totals at 56,100 matched the full run. Page use can vary across fresh builds. All three runs exceeded even 24 MiB in every case.",
+    "variation": "The detailed sizes above come from the full regression. The separate --runxfail run measured 35,340,288 and 35,414,016 total bytes at 54,644 rows, with identical key counts. Totals at 56,100 matched the full run. Page use can vary across fresh builds. Both runs exceeded even 24 MiB in every case.",
     "pages": {
       "method": "After the incremental update, PREPARE production _anchor_integrity_sql with and without cursor. Follow each returned last_key and check it against ordered winners. EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) on every page in each forced mode.",
       "modes": [
