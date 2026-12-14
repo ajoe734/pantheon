@@ -8585,3 +8585,287 @@ def test_round19_finding3_auto_qualified_source_decision_ids_exact_match(tmp_pat
     for prog in (snap_3c["owner_programs"][1], snap_3c["bff_programs_pages"][1]["items"][0]):
         prog["source_decision_ids"] = ["dec-approved-8", "dec-qual-1"]
     _r19_assert_pass_all(tmp_path, "r19_f3_pos_manual_multi_source", snap_3c)
+
+
+# ---------------------------------------------------------------------------
+# 26. Review-round-20 regression checks (Findings 1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_round20_finding1_journal_mutation_review_identity_and_reverse_links(
+    tmp_path: Path,
+) -> None:
+    from services.control_plane.bff.evolution.service import (
+        evolution_journal_decision_item,
+        evolution_journal_summary,
+    )
+
+    def _snap_with_dec2_mutation_review() -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        dec2 = copy.deepcopy(snap["owner_decisions"][1])
+        j_item = evolution_journal_decision_item(dec2)
+        assert j_item is not None
+        j_item["subject_class"] = "strategy"
+        j_item["mutation_review"] = {
+            "decision_id": dec2["decision_id"],
+            "target_type": dec2["target_type"],
+            "target_id": dec2["target_id"],
+            "target_version": dec2["target_version"],
+            "action_type": dec2["action_type"],
+            "decision_state": dec2["decision_state"],
+            "risk_level": dec2["risk_level"],
+            "created_at": dec2["created_at"],
+            "proposed_changes": {"summary": ""},
+            "evidence_class": j_item["evidence_class"],
+            "metadata": copy.deepcopy(dec2["metadata"]),
+            "approval_decision": None,
+        }
+        snap["bff_journal"]["data"]["items"] = [j_item]
+        j_sum = evolution_journal_summary([j_item], 1)
+        snap["bff_journal"]["data"]["summary"] = {
+            **j_sum,
+            "decision_count": 1,
+            "by_type": {"evolution_decision": 1},
+        }
+        snap["bff_journal"]["page_info"]["total"] = 1
+        return snap
+
+    # 1a: Exact Codex repro - only set mutation_review.metadata.program_id = "prog-manual-2" -> MUST FAIL
+    snap_1a = _snap_with_dec2_mutation_review()
+    snap_1a["bff_journal"]["data"]["items"][0]["mutation_review"]["metadata"]["program_id"] = "prog-manual-2"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r20_f1_mr_metadata_program_id",
+        snap_1a,
+        ("forbidden_program_link:unqualified:1", "program_ref_differ"),
+    )
+
+    # 1b: Exact Codex repro - only swap mutation_review.decision_id = "dec-followup-3" -> MUST FAIL
+    snap_1b = _snap_with_dec2_mutation_review()
+    snap_1b["bff_journal"]["data"]["items"][0]["mutation_review"]["decision_id"] = "dec-followup-3"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r20_f1_mr_decision_id_swapped",
+        snap_1b,
+        ("mutation_review_source_id_mismatch", "mutation_review_decision_id_mismatch"),
+    )
+
+    # 1c: Synthetic Bearer marker in mutation_review fields -> fails with zero marker/Bearer echo
+    secret_marker = "Bearer r20-secret-mr-token"
+    for field_kind in ("program_id", "decision_id"):
+        snap_1c = _snap_with_dec2_mutation_review()
+        if field_kind == "program_id":
+            snap_1c["bff_journal"]["data"]["items"][0]["mutation_review"]["metadata"]["program_id"] = secret_marker
+        else:
+            snap_1c["bff_journal"]["data"]["items"][0]["mutation_review"]["decision_id"] = secret_marker
+        res_secret = verifier.verify_snapshot(copy.deepcopy(snap_1c), tenant_id=TENANT)
+        assert res_secret["passed"] is False, field_kind
+        _assert_links_unverifiable(res_secret)
+        dumped = json.dumps(res_secret)
+        assert secret_marker not in dumped
+        assert "Bearer" not in dumped
+
+    # 1d: Positive companion - unmodified valid mutation_review projection (no threshold_snapshots) passes with no double-counting
+    snap_1d = _snap_with_dec2_mutation_review()
+    _r19_assert_pass_all(tmp_path, "r20_f1_pos_valid_mutation_review", snap_1d)
+    res_1d = verifier.verify_snapshot(copy.deepcopy(snap_1d), tenant_id=TENANT)
+    assert res_1d["journal_recount"]["recounted"] == res_1d["journal_recount"]["bff_reported"]
+
+
+def test_round20_finding2_excluded_infrastructure_auto_qualified_program_rejected(
+    tmp_path: Path,
+) -> None:
+    # 2a: Exact Codex repro - dec-infra-bind-6 keeps proposed + metadata.runtime_binding_id="infra-subject-vm-01",
+    # action_type="retrain", valid threshold_snapshots copied from dec-qual-1, and p2 converted to auto_qualified
+    # linked solely to dec-infra-bind-6 -> MUST FAIL
+    snap_2a = _positive_snapshot()
+    valid_snaps = copy.deepcopy(snap_2a["owner_decisions"][0]["threshold_snapshots"])
+    for dec in (snap_2a["owner_decisions"][5], snap_2a["bff_decisions_pages"][1]["items"][1]):
+        assert dec["decision_id"] == "dec-infra-bind-6"
+        dec["action_type"] = "retrain"
+        dec["threshold_snapshots"] = copy.deepcopy(valid_snaps)
+    infra_crit = _criteria(failing=None)
+    for prog in (snap_2a["owner_programs"][1], snap_2a["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "auto_qualified"
+        prog["created_at"] = EVAL_AT_STR
+        prog["source_decision_ids"] = ["dec-infra-bind-6"]
+        prog["qualification"] = {
+            "decision_id": "dec-infra-bind-6",
+            "target_id": "artifact-strat-01",
+            "metric_name": "rolling_drawdown_multiple",
+            "policy_version": "2026-11-05.1",
+            "evaluated_at": EVAL_AT_STR,
+            "criteria": copy.deepcopy(infra_crit),
+        }
+    _r19_assert_fail_all(
+        tmp_path,
+        "r20_f2_excluded_infra_with_auto_program",
+        snap_2a,
+        ("excluded_infrastructure_auto_qualified_program",),
+    )
+
+    # 2b: Non-proposed dec-approved-8 (absent from qualification report) claiming same-sweep evaluated_at -> MUST FAIL
+    snap_2b = _positive_snapshot()
+    for prog in (snap_2b["owner_programs"][1], snap_2b["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "auto_qualified"
+        prog["created_at"] = EVAL_AT_STR
+        prog["source_decision_ids"] = ["dec-approved-8"]
+        prog["qualification"] = {
+            "decision_id": "dec-approved-8",
+            "target_id": "artifact-strat-01",
+            "metric_name": "rolling_drawdown_multiple",
+            "policy_version": "2026-11-05.1",
+            "evaluated_at": EVAL_AT_STR,
+            "criteria": _criteria(failing=None),
+        }
+    _r19_assert_fail_all(
+        tmp_path,
+        "r20_f2_missing_from_report_same_sweep",
+        snap_2b,
+        ("auto_program_missing_from_qualification_report",),
+    )
+
+    # 2c: Positive companion - legal historical auto_qualified program on non-proposed dec-approved-8 -> PASSES
+    snap_2c = _positive_snapshot()
+    for dec in (snap_2c["owner_decisions"][-1], snap_2c["bff_decisions_pages"][1]["items"][-1]):
+        dec["created_at"] = "2026-12-13T01:55:00Z"
+        dec["updated_at"] = "2026-12-13T01:55:00Z"
+    for prog in (snap_2c["owner_programs"][1], snap_2c["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "auto_qualified"
+        prog["created_at"] = "2026-12-13T01:59:00Z"
+        prog["source_decision_ids"] = ["dec-approved-8"]
+        prog["qualification"] = {
+            "decision_id": "dec-approved-8",
+            "target_id": "artifact-strat-01",
+            "metric_name": "rolling_drawdown_multiple",
+            "policy_version": "2025-11-01.0",
+            "evaluated_at": "2026-12-13T01:59:00Z",
+            "criteria": _criteria(failing=None),
+        }
+    _r19_assert_pass_all(tmp_path, "r20_f2_pos_historical_auto_program", snap_2c)
+
+
+def test_round20_finding3_drafted_real_threshold_signal_evidence_matches_program_criteria(
+    tmp_path: Path,
+) -> None:
+    def _build_two_snap_fixture(
+        *,
+        row_drafted: bool,
+        report_obs_val: float,
+        owner_prog_obs_val: float,
+        bff_prog_obs_val: float,
+        dec_created_at: str = DEC_CREATED_STR,
+        prog_created_at: str = EVAL_AT_STR,
+        qual_evaluated_at: str = EVAL_AT_STR,
+        qual_policy_version: str = "2026-11-05.1",
+    ) -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        snaps = [
+            {
+                "signal_type": "performance_degradation",
+                "metric_name": "rolling_drawdown_multiple",
+                "comparator": "gte",
+                "observed_value": 1.5,
+                "threshold_value": 1.0,
+                "breached": True,
+            },
+            {
+                "signal_type": "performance_degradation",
+                "metric_name": "rolling_drawdown_multiple",
+                "comparator": "gte",
+                "observed_value": 2.5,
+                "threshold_value": 1.0,
+                "breached": True,
+            },
+        ]
+        for dec in (snap["owner_decisions"][0], snap["bff_decisions_pages"][0]["items"][0]):
+            dec["created_at"] = dec_created_at
+            dec["updated_at"] = dec_created_at
+            dec["threshold_snapshots"] = copy.deepcopy(snaps)
+        for qp in snap["owner_qualification_pages"]:
+            qp["drafted"] = 1 if row_drafted else 0
+        for qp in snap["bff_qualification_pages"]:
+            qp["data"]["drafted"] = 1 if row_drafted else 0
+        thr = {"comparator": "gte", "threshold_value": 1.0}
+        rep_obs = {
+            "signal_type": "performance_degradation",
+            "metric_name": "rolling_drawdown_multiple",
+            "observed_value": report_obs_val,
+        }
+        for q_row in (
+            snap["owner_qualification_pages"][0]["items"][0],
+            snap["bff_qualification_pages"][0]["data"]["items"][0],
+        ):
+            q_row["drafted"] = row_drafted
+            q_row["criteria"][0]["observed"] = dict(rep_obs)
+            q_row["criteria"][0]["threshold"] = dict(thr)
+        for prog, obs_val in (
+            (snap["owner_programs"][0], owner_prog_obs_val),
+            (snap["bff_programs_pages"][0]["items"][0], bff_prog_obs_val),
+        ):
+            prog["created_at"] = prog_created_at
+            prog_crit = _criteria(failing=None)
+            prog_crit[0]["observed"] = {
+                "signal_type": "performance_degradation",
+                "metric_name": "rolling_drawdown_multiple",
+                "observed_value": obs_val,
+            }
+            prog_crit[0]["threshold"] = dict(thr)
+            prog["qualification"] = {
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "policy_version": qual_policy_version,
+                "evaluated_at": qual_evaluated_at,
+                "criteria": prog_crit,
+            }
+        return snap
+
+    # 3a: Exact Codex repro - drafted=True, report real_threshold_signal=1.5, both programs=2.5 -> MUST FAIL
+    snap_3a = _build_two_snap_fixture(
+        row_drafted=True,
+        report_obs_val=1.5,
+        owner_prog_obs_val=2.5,
+        bff_prog_obs_val=2.5,
+    )
+    _r19_assert_fail_all(
+        tmp_path,
+        "r20_f3_drafted_rts_evidence_mismatch",
+        snap_3a,
+        ("drafted_real_threshold_signal_mismatch",),
+    )
+
+    # 3b: Single-side BFF-only criteria divergence on drafted=True -> MUST FAIL
+    snap_3b = _build_two_snap_fixture(
+        row_drafted=True,
+        report_obs_val=1.5,
+        owner_prog_obs_val=1.5,
+        bff_prog_obs_val=2.5,
+    )
+    res_3b = verifier.verify_snapshot(copy.deepcopy(snap_3b), tenant_id=TENANT)
+    assert res_3b["passed"] is False
+    assert any("drafted_real_threshold_signal_mismatch" in f for f in res_3b["failures"]), res_3b["failures"]
+    assert any("owner_bff_mismatch:programs" in f for f in res_3b["failures"]), res_3b["failures"]
+    _assert_links_unverifiable(res_3b)
+
+    # 3c: Positive companion - drafted=True with matching explicit real_threshold_signal 1.5 -> PASSES
+    snap_3c = _build_two_snap_fixture(
+        row_drafted=True,
+        report_obs_val=1.5,
+        owner_prog_obs_val=1.5,
+        bff_prog_obs_val=1.5,
+    )
+    _r19_assert_pass_all(tmp_path, "r20_f3_pos_drafted_matching_rts", snap_3c)
+
+    # 3d: Positive historical replay companion - drafted=False with historical 2.5 vs current 1.5 -> PASSES
+    snap_3d = _build_two_snap_fixture(
+        row_drafted=False,
+        report_obs_val=1.5,
+        owner_prog_obs_val=2.5,
+        bff_prog_obs_val=2.5,
+        dec_created_at="2026-12-13T01:55:00Z",
+        prog_created_at="2026-12-13T01:59:00Z",
+        qual_evaluated_at="2026-12-13T01:59:00Z",
+        qual_policy_version="2025-11-01.0",
+    )
+    _r19_assert_pass_all(tmp_path, "r20_f3_pos_replay_divergent_rts", snap_3d)
