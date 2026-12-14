@@ -150,28 +150,31 @@ R2_SUPERSESSION_START = parse_ts("2026-11-30T15:40:48Z")
 def _is_legacy_pre_r2_superseded(binding, by_id, did, pending, settled, marker, target, now):
     """Verify the old writer's frozen pending envelope and immediate replacement."""
     if (binding.get("status") != "retired" or settled.get("status") != "expired_no_price"
-            or "target_open_before_retirement" in settled or "fill" not in settled):
+            or "target_open_before_retirement" in settled or "target_open_before_retirement" in pending
+            or "release_binding" in settled or "fill" not in settled):
         return False
     try:
         retired = parse_ts(binding["retired_at"])
         expired, _ = _outcome_times(settled, marker, target, now)
-        if not expired == parse_ts(settled["retired_at"]) == retired < R2_SUPERSESSION_START:
+        if retired >= R2_SUPERSESSION_START or expired != retired or parse_ts(settled["retired_at"]) != retired:
             return False
         bid = binding["binding_id"]
         replacement = by_id[binding["replacement_binding_id"]]
-        if (not bid or not did or settled["retired_binding_id"] != bid
+        metadata = replacement.get("metadata") or {}
+        if (not bid or not did or not replacement["binding_id"] or settled["retired_binding_id"] != bid
                 or settled["replacement_binding_id"] != replacement["binding_id"]
-                or (replacement.get("metadata") or {}).get("replacement_parent_binding_id") != bid
+                or metadata.get("replacement_kind") != "forward" or metadata.get("replacement_parent_binding_id") != bid
                 or parse_ts(replacement["effective_at"]) != retired
                 or (replacement.get("status") == "retired" and parse_ts(replacement["retired_at"]) <= retired)):
             return False
         out, plan = pending["decision_out"], pending["plan"]
         decided = parse_ts(out["timestamp"])
-        if (not pending["binding_id"] == out["binding_id"] == settled["binding_id"] == bid
-                or not pending["decision_id"] == out["decision_id"] == settled["decision_id"] == did
+        if any(record["binding_id"] != bid or record["decision_id"] != did for record in (pending, out, settled)):
+            return False
+        if (settled["target_day"] != plan["target_day"]
+                or plan["target_day"] != target.astimezone(TAIPEI_TZ).date().isoformat()
                 or settled["decision_out"] != out or settled["plan"] != plan
-                or not settled["target_day"] == plan["target_day"] == target.astimezone(TAIPEI_TZ).date().isoformat()
-                or not parse_ts(plan["decision_time"]) == decided <= target < retired
+                or parse_ts(plan["decision_time"]) != decided or not decided <= target < retired
                 or ("effective_at" in binding and parse_ts(binding["effective_at"]) > decided)):
             return False
         return not any(start <= expired and (end is None or expired < end)

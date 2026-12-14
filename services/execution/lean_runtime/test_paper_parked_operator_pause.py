@@ -904,6 +904,7 @@ def test_probe_legacy_supersession_survives_later_market_pause():
     ("target_open_before_retirement", True),
     ("target_open_before_retirement", False),
     ("target_open_before_retirement", None),
+    ("release_binding", {}),
     ("fill", {"price": 220}),
 ])
 def test_probe_unproven_supersession_fails_in_both_states(field, value):
@@ -916,7 +917,9 @@ def test_probe_unproven_supersession_fails_in_both_states(field, value):
         assert report["failures"] and not report["legacy"]
 
 
-@pytest.mark.parametrize("conflict", ["marker", "index", "origin", "decision_clock", "cutover", "parent"])
+@pytest.mark.parametrize("conflict", [
+    "marker", "index", "origin", "decision_clock", "cutover", "parent", "rollback", "source_clock", "pause",
+])
 def test_probe_legacy_requires_consistent_source_and_cutover(conflict):
     ctx, records, did = _legacy_only_chain()
     middle = ctx["bindings"][1]
@@ -927,12 +930,23 @@ def test_probe_legacy_requires_consistent_source_and_cutover(conflict):
         pending["decision_id"] = "other"
     elif conflict == "origin":
         pending["decision_out"]["binding_id"] = "other"
+        records[did + "#intraday-settlement"]["decision_out"]["binding_id"] = "other"
     elif conflict == "decision_clock":
-        pending["decision_out"]["timestamp"] = "2026-11-18T07:00:03Z"
+        for record in (pending, records[did + "#intraday-settlement"]):
+            record["decision_out"]["timestamp"] = record["plan"]["decision_time"] = "2026-11-18T07:00:03Z"
     elif conflict == "cutover":
         middle["effective_at"] = "2026-11-18T07:00:03Z"
     elif conflict == "parent":
         middle["metadata"]["replacement_parent_binding_id"] = "other"
+    elif conflict == "rollback":
+        middle["metadata"]["replacement_kind"] = "rollback"
+    elif conflict == "source_clock":
+        ctx["predecessor"]["effective_at"] = "2026-11-18T00:00:00Z"
+    elif conflict == "pause":
+        middle["metadata"]["session_admission"] = {
+            "reason_code": "market_input_stale", "observed_at": middle["effective_at"],
+            "resumed_at": "2026-11-18T07:05:00Z",
+        }
     for report in _check_before_and_during_later_market_pause(ctx):
         assert report["exit_code"] == 1
         assert report["failures"] and not report["legacy"]
