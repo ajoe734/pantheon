@@ -389,6 +389,20 @@ def test_both_retirement_probes_preserve_pending_paused_successor():
         now=parse_ts(NOW), since=since)["exit_code"] == 1
 
 
+def test_settled_without_marker_waits_for_release_even_when_successor_pauses():
+    _, stores, old, destination, pending = world(reason="market_input_stale")
+    did = pending["decision_id"]
+    stores[old["binding_id"]].put_decision_record(did + psp.SETTLEMENT_RECORD_SUFFIX, {
+        "status": "settled", "fill": {"price": 220}, "retired_binding_id": old["binding_id"]})
+    for status, reason in (("paused", "successor_paused"), ("active", "release_pending")):
+        destination["status"] = status
+        report = psp.retirement_acceptance_report(
+            [old, destination], stores.__getitem__, lambda *_: pytest.fail("no release yet"),
+            history=lambda: pytest.fail("no release yet"), now=parse_ts(NOW), since=parse_ts("2026-12-01T00:00:00Z"))
+        assert report["exit_code"] == 77 and not report["failures"]
+        assert report["waiting"] == [reason + ":" + did]
+
+
 def test_operator_expiry_releases_counterfactual_carrier_marks():
     from services.execution.lean_runtime.paper_signal_producer import _carrier_still_holds
     producer, stores, old, destination, pending = world()

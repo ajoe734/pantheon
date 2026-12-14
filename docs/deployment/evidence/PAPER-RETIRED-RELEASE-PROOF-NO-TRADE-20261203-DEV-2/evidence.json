@@ -1,0 +1,95 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-2",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register_class": "RC2 binding replacement",
+  "base_dev": "c4a24512fde57b9518bb05be71162309e9db6987",
+  "validated_source": "091401fc9b474dc494aca11583fdb5087a8b3f27",
+  "delivery": {
+    "scope": "Offline source development and independent review. No change to the original tasks or candidates.",
+    "hosted_operations": false,
+    "hosted_acceptance": "Pending original readback owners",
+    "entry": "ACCEPTANCE_RETIREMENTS_SINCE=<original switch timestamp> python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance"
+  },
+  "handback": [
+    {
+      "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
+      "pr": 8396,
+      "acceptance": "AC5",
+      "resume": "Original owner to read the same served version with cutoff 2026-12-02T10:00:00Z. Both SELL decisions require original order quantities and historical admission evidence."
+    },
+    {
+      "task_id": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+      "pr": 8399,
+      "acceptance": "AC9",
+      "resume": "Original owner to retain the original deployment cutoff and December 9 replacement evidence on that same version. Neither hold_signal receipt qualifies."
+    }
+  ],
+  "evidence_limits": {
+    "lineage": "services/runtime_manager/service.py stamps forward child metadata and carries the operator window. RuntimeBindingStore.cutover in services/runtime_manager/runtime_binding.py atomically retires the parent and publishes the child. Each traversed edge must have one explicit child. Both child effective_at and parent retired_at must have elapsed by marker.released_at. Stop at the recorded destination before its own retirement. Compare the frozen lifecycle projection and marker origin with the binding details. Tenant may live only in detail metadata.",
+    "admission": "services/control-plane/internal/internal_api.py retains the operator pause window. services/paper_fleet_reconciler/paper_fleet_reconciler.py records market admission observed_at and resumed_at. Pause starts are inclusive and resume ends the pause. Only an applicable session resume can establish the resumed interval here. A later pause by itself leaves earlier admission unknown. These latest metadata patches do not reconstruct overwritten intervals.",
+    "worker": "Resolve only the exact released-to worker with the existing leader, fence, port and identity checks. A missing worker prevents success. A mismatched worker supplies no events. The bounded retained source can still expose event identity, reason, observed quantity or a missing quantity. Present worker state and lifecycle identity do not prove earlier admission.",
+    "outcomes": "Check event clock, journey, official open, observation deadline and destination completion fence. Keep #8906 uniqueness, overlap, rejection and duplicate checks. Quantity must come from an original top-level order field. A fill metric or requested amount cannot replace it. Missing evidence prevents a pass and a contradiction fails.",
+    "boundaries": "Compared producer source bytes with base before the retirement reader and from retirement_acceptance_main onward. Production pause protection, marker writing, settlement, trading, CLI wiring, _retirement_history and overlap comparison are unchanged. test_paper_runtime.py is an additional direct report caller. Its local R2 fixture supplies binding, admission and execution clocks for its existing assertions."
+  },
+  "offline_regression": {
+    "test": "test_retirement_release_history.py::test_cli_five_superseded_four_settled_with_only_the_latest_worker",
+    "fixtures": "Synthetic identities and dates with retained event shapes from #8906. In-process retirement_acceptance_main with offline HTTP, stores and telemetry. One worker state GET for the tail. No hosted reads.",
+    "superseded": 5,
+    "settled": 4,
+    "exit_code": 1,
+    "missing_original_quantity": 4,
+    "missing_historical_admission": 4,
+    "missing_destination_worker": 2,
+    "position_already_closed": [
+      14240056,
+      14240064
+    ],
+    "hold_signal": [
+      14418493,
+      14446061
+    ],
+    "proven_releases": 0
+  },
+  "runtime_budget": {
+    "cadence": "On-demand read-only CLI only.",
+    "size_and_count_at_hosted_scale": "Three trading personas. The nine-decision regression emits one in-memory report on stdout. Zero additional persistent objects or bytes.",
+    "growth_per_day": "0 bytes",
+    "cap": "Existing 45 days and 2000 indexed decisions per retired binding. One rolling window per exact destination (20 events) and one configured telemetry snapshot (2000 rows, 20 seconds).",
+    "cleanup": "Process exit releases in-memory evidence. No persistent writer, recurring job, emitter or replay added."
+  },
+  "validation": [
+    {
+      "command": "timeout 90 python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-local interpreter verified."
+    },
+    {
+      "command": "set -e; export TMPDIR=$(mktemp -d /tmp/retirement-tests.XXXXXXXX); export TMP=$TMPDIR TEMP=$TMPDIR; timeout 240 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --basetemp=\"$TMPDIR/pytest\" services/execution/lean_runtime/test_{retirement_release_history,intraday_settlement,paper_signal_producer,paper_parked_operator_pause,paper_submission_no_trade_status,paper_runtime,signal_consumer}.py services/trade_journey/test_hosted_lifecycle_probe.py::test_asyncpg_telemetry_source_filters_watermark_and_snapshot",
+      "exit_code": 0,
+      "result": "600 passed, 47 warnings, 128 subtests passed in 83.83s."
+    },
+    {
+      "command": "timeout 60 python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "394 entries, 4 waivers, 0 failures."
+    },
+    {
+      "command": "timeout 30 env -u ACCEPTANCE_RETIREMENTS_SINCE -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL -u TELEMETRY_DB_DSN .venv-pantheon/bin/python3 -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+      "exit_code": 77,
+      "result": "Skipped with missing_read_configuration, as expected offline."
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    }
+  ],
+  "independent_review": "Antigravity to verify the official entry point, historical attribution, absence of current-state shortcuts, and unchanged production behavior at the bound PR head.",
+  "residual_findings": [
+    {
+      "owner": "RC2 persona-loop coordinator and original AC5 / AC9 acceptance owners",
+      "finding": "Known #8906 evidence gaps persist. The four historical receipt shapes lack original quantity and two are holds. Worker eviction and overwritten pause metadata can also leave evidence unavailable. No offline result satisfies hosted acceptance."
+    }
+  ]
+}
