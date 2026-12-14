@@ -341,3 +341,45 @@ def test_cli_reads_release_signals_across_the_first_telemetry_batch(
         assert result["failure"] == "ProbeError"
     else:
         assert result["failures"] == failures, result
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_cli_fails_a_release_whose_signal_id_cannot_be_looked_up(monkeypatch, capsys, mixed):
+    """A recent event alone must not pass a release that the history read cannot cover."""
+    bindings, stores, runtime = _retirement_inputs(events=[_retained_order(reason_code="position_already_closed")])
+    records = stores["rb-old"].records
+    bad_did = "dec-invalid" if mixed else DID
+    if mixed:
+        for key, value in list(records.items()):
+            if key.startswith(DID):
+                records[bad_did + key[len(DID):]] = deepcopy(value)
+        records[psp.index_slot_id("rb-old", "2026-12-02", 1)] = {"decision_id": bad_did}
+        records[bad_did + psp.ENQUEUED_RECORD_SUFFIX]["decision_id"] = bad_did
+    records[bad_did + psp.PENDING_RECORD_SUFFIX]["decision_out"].update(signal_id=123, decision_id=bad_did)
+    stores["rb-new"].completed_ids.add(123)
+    bad_event = _retained_order(reason_code="position_already_closed", signal_id=123, decision_id=bad_did)
+    runtime["paper_state"]["recent_order_events"].append(dict(bad_event, event_id="bad-event"))
+    scopes = []
+
+    async def snapshot_signals(self, signal_ids):
+        scopes.append(list(signal_ids))
+        return []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 12, 14, tzinfo=tz)
+
+    monkeypatch.setenv("ACCEPTANCE_RETIREMENTS_SINCE", SINCE)
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_URL", "http://manager")
+    monkeypatch.setenv("SIGNAL_STORE_URL", "private-config")
+    monkeypatch.setenv("TELEMETRY_DB_DSN", "private-config")
+    monkeypatch.setattr(psp, "datetime", Clock)
+    monkeypatch.setattr(psp, "_redis_store_factory", lambda _: stores.__getitem__)
+    monkeypatch.setattr(psp, "fetch_eligible_paper_bindings", lambda *_, **__: bindings)
+    monkeypatch.setattr(psp, "_retirement_runtime", lambda *_: runtime)
+    monkeypatch.setattr(AsyncpgTelemetrySource, "snapshot_signals", snapshot_signals)
+    assert psp.retirement_acceptance_main() == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["failures"] == ["invalid_signal_id:" + bad_did], result
+    assert scopes == ([[SID]] if mixed else [])

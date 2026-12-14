@@ -4345,9 +4345,13 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
                 dest_id = destination["binding_id"]
                 runtime_id = destination["runtime_id"]
-                sid = pending["decision_out"]["signal_id"]
+                sid = pending["decision_out"].get("signal_id")
                 row.update(released_to_binding_id=dest_id, released_at=marker.get("released_at"),
                            runtime_id=runtime_id, signal_id=sid)
+                if not isinstance(sid, str) or not sid:
+                    # The history read cannot cover this ID, so recent events cannot pass it.
+                    failures.append("invalid_signal_id:" + did)
+                    continue
                 if settled.get("release_binding") is None:
                     waiting.append("release_snapshot_missing:" + did)
                 if not released:
@@ -4368,8 +4372,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     binding, row, pending, settled, destination, released,
                     len(failures) > initial_failures or len(waiting) > initial_waiting))
     # One scoped read covers every released signal, so wait until all are known.
-    signal_ids = sorted({r["signal_id"] for _, r, *_ in released_decisions
-                         if isinstance(r["signal_id"], str) and r["signal_id"]})
+    signal_ids = sorted({r["signal_id"] for _, r, *_ in released_decisions})
     retained = history(signal_ids) if history is not None and signal_ids else {}
     for binding, row, pending, settled, destination, released, has_gap in released_decisions:
         bid, did, sid = binding["binding_id"], row["decision_id"], row["signal_id"]
@@ -4425,7 +4428,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                for part in (outcome, outcome.get("metadata") or {}) for k, v in expected.items()):
             failures.append("runtime_outcome:" + did)
             continue
-        if (not sid or not event.get("event_id") or not journey.get("journey_id")
+        if (not event.get("event_id") or not journey.get("journey_id")
                 or settled.get("retired_binding_id") != bid
                 or not binding.get("artifact_version")
                 or (journey.get("binding") or {}).get("binding_id") != bid
