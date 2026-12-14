@@ -1896,6 +1896,57 @@ def _parse_history_corporate_actions(history):
     return by_id, ordered
 
 
+def _verify_corporate_action_row_attribution(
+    history, identity, lineage_ids, *, expected_persona, expected_gov_by_bid,
+):
+    """Admit each raw owner row's explicit attribution before any of it is relied on.
+
+    The reader omits these fields, so omission is normal; a declared one must agree.
+    """
+    error = {"error_cls": _ContinuityFailure, "error_code": "corporate_action_conflict"}
+    for row in history.get("corporate_actions") or []:
+        meta = row.get("metadata")
+        if meta is None:
+            meta = {}
+        if not isinstance(meta, dict):
+            raise _ContinuityFailure("corporate_action_conflict")
+        _verify_formal_source_claims(row, identity, expected_persona=expected_persona, **error)
+        claimed = set()
+        for source in (row, meta):
+            for key in ("tenant_id", "runtime_id", "capital_pool_id"):
+                if source.get(key) not in (None, "") and source[key] != identity[key]:
+                    raise _ContinuityFailure("corporate_action_conflict")
+            for key in ("deployment_stage", "deployment_mode"):
+                if source.get(key) not in (None, "", "paper"):
+                    raise _ContinuityFailure("corporate_action_conflict")
+            account = source.get("paper_account")
+            if account is not None:
+                if not isinstance(account, dict) or any(
+                    account.get(field) != identity[field] for field in CONTINUITY_IDENTITY_FIELDS
+                ):
+                    raise _ContinuityFailure("corporate_action_conflict")
+                _validate_explicit_paper_execution_mode(account, **error)
+                _validate_explicit_paper_safety_flags(account, expected_sim_fill=None, **error)
+            _validate_explicit_paper_execution_mode(source, **error)
+            _validate_explicit_paper_safety_flags(source, expected_sim_fill=None, **error)
+            if expected_persona and source.get("persona_id") not in (None, "", expected_persona):
+                raise _ContinuityFailure("corporate_action_conflict")
+            for key in ("binding_id", "runtime_binding_id", "persona_binding_id"):
+                value = source.get(key)
+                if value in (None, ""):
+                    continue
+                if not isinstance(value, str) or value.strip() not in lineage_ids:
+                    raise _ContinuityFailure("corporate_action_conflict")
+                claimed.add(value.strip())
+        if len(claimed) > 1:
+            raise _ContinuityFailure("corporate_action_conflict")
+        bid = next(iter(claimed), None)
+        for source in (row, meta):
+            _verify_binding_governance_identity_match(
+                source, (expected_gov_by_bid or {}).get(bid), include_target=True, **error,
+            )
+
+
 def _ledger_corporate_action_booked_times(ledger, action):
     """Times at which the persisted ledger shows this action was actually booked.
 
@@ -1980,6 +2031,8 @@ def _corporate_action_shares_second(booked, at):
 def _corporate_action_claimed_bindings(action_id, history, ledgers):
     """Bindings that the owner rows and redeliverable records explicitly name for an action."""
     rows = [row for row in history.get("corporate_actions") or [] if isinstance(row, dict)]
+    rows += [row["metadata"] | {"action_id": row.get("action_id")}
+             for row in rows if isinstance(row.get("metadata"), dict)]
     for ledger in ledgers:
         pending = ledger.get("pending_fill_publications")
         for rec in pending if isinstance(pending, list) else []:
@@ -1989,7 +2042,7 @@ def _corporate_action_claimed_bindings(action_id, history, ledgers):
         row[key].strip()
         for row in rows
         if str(row.get("action_id") or "").strip() == action_id
-        for key in ("binding_id", "runtime_binding_id")
+        for key in ("binding_id", "runtime_binding_id", "persona_binding_id")
         if isinstance(row.get(key), str) and row[key].strip()
     }
 
@@ -2124,6 +2177,115 @@ def _verify_applied_corporate_action_units(ledger, applied_ids, corporate_action
             raise mismatch
         if not same:
             raise mismatch
+
+
+_MAX_CORPORATE_ACTION_BOOKING_ORDERS = 64
+
+
+def _live_corporate_action_units(identity, lineage_ids, initial_cash, sorted_events, actions, positions):
+    """Units the runtime retains when each action is booked after ``positions[i]`` fills.
+
+    Later fills go through the live commit path, so late-fill adjustments apply.
+    """
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
+    replay = PaperExecutionAlgorithm(initial_cash=float(initial_cash))
+    replay._performance_binding_id = lineage_ids[-1]
+    replay._paper_account = identity
+    for index in range(len(sorted_events) + 1):
+        for action, position in zip(actions, positions):
+            if position == index and replay.ApplyCorporateAction(
+                action, applied_at=f"{action['effective_date']}T01:00:00Z", emit_event=False,
+            ).get("status") != "applied":
+                return None
+        if index == len(sorted_events):
+            break
+        event = sorted_events[index][2]
+        metadata, metrics = event["metadata"], event["metrics"]
+        symbol = metadata["symbol"]
+        quantity, price = float(metrics["fill_quantity"]), float(metrics["fill_price"])
+        costs = float(metadata.get("fee", 0.0)) + float(metadata.get("tax", 0.0))
+        replay._current_signal_metadata = dict(metadata, persona_binding_id=lineage_ids[-1])
+        holding = float(replay._holding(replay._resolve_holding_symbol(symbol)).Quantity)
+        replay._commit_fill(
+            symbol,
+            next_quantity=holding + quantity,
+            next_cash=float(replay._cash) - quantity * price - costs,
+            cost_delta=costs,
+            execution_price=price,
+            price_as_of=event["created_at"],
+            price_source="committed_paper_fill_replay",
+            filled_at=event["created_at"],
+            is_market=str(metadata.get("order_type") or "market").lower() == "market",
+            trade_session_price_as_of=metadata.get("market_price_as_of"),
+        )
+    return replay._applied_corporate_action_units
+
+
+def _verify_retained_pre_action_quantities(
+    ledger, identity, lineage_ids, initial_cash, sorted_events, *,
+    applied_ids, corporate_actions_by_id, replayed_units,
+):
+    """A retained pre-action quantity must be one that some admissible booking order produces.
+
+    Admissible: the replayed ex-date order, or live booking inside each action's window.
+    Omitted units or symbols are legitimate truncation. Returns a reason when the
+    live orders cannot all be replayed and the stored value matches none that can.
+    """
+    stored = {
+        unit["action_id"]: unit["pre_quantities"]
+        for unit in ledger.get("applied_corporate_action_units", [])
+        if unit.get("pre_quantities") is not None
+    }
+    if not stored:
+        return None
+    mismatch = _ContinuityFailure("ledger_corporate_actions_mismatch")
+    if any(
+        not isinstance(values, dict) or any(not _is_finite_number(v) for v in values.values())
+        for values in stored.values()
+    ):
+        raise mismatch
+
+    def _matches(units):
+        found = {unit["action_id"]: unit.get("pre_quantities") or {} for unit in units}
+        return all(
+            aid in found and all(
+                key in found[aid] and math.isclose(float(value), found[aid][key], rel_tol=1e-12, abs_tol=1e-8)
+                for key, value in values.items()
+            )
+            for aid, values in stored.items()
+        )
+
+    if _matches(replayed_units):
+        return None
+    choices = []
+    for aid in applied_ids:
+        earliest, latest = corporate_actions_by_id[aid][1]
+        first = sum(1 for ts, _eid, _ev in sorted_events if ts < earliest)
+        last = sum(
+            1 for ts, _eid, _ev in sorted_events
+            if ts <= latest or (earliest == latest and _corporate_action_shares_second(latest, ts))
+        )
+        choices.append(range(first, last + 1))
+    if math.prod(len(c) for c in choices) > _MAX_CORPORATE_ACTION_BOOKING_ORDERS:
+        return "corporate_action_time_ambiguous"
+    actions = [corporate_actions_by_id[aid][0] for aid in applied_ids]
+    unreplayable = False
+    for positions in itertools.product(*choices):
+        if list(positions) != sorted(positions):
+            continue
+        try:
+            units = _live_corporate_action_units(
+                identity, lineage_ids, initial_cash, sorted_events, actions, positions,
+            )
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            unreplayable = True
+            continue
+        if units is not None and _matches(units):
+            return None
+    if unreplayable:
+        return "corporate_action_evidence_missing"
+    raise mismatch
 
 
 def _reconcile_ledger_pending_fill_publications(
@@ -3010,6 +3172,13 @@ def _verify_ledger_against_history(
         raise _ContinuityFailure("ledger_corporate_actions_mismatch")
     if list(ledger.get("corporate_action_refusals") or []) != list(expected.get("corporate_action_refusals") or []):
         raise _ContinuityFailure("ledger_corporate_actions_mismatch")
+    retained_unverifiable = _verify_retained_pre_action_quantities(
+        ledger, identity, ids, history["initial_cash"], combined_sorted_events,
+        applied_ids=ledger_applied_ids, corporate_actions_by_id=corporate_actions_by_id,
+        replayed_units=replay._applied_corporate_action_units,
+    )
+    if pending_unverifiable is None:
+        pending_unverifiable = retained_unverifiable
 
     raw_started = ledger.get("ledger_started_at")
     raw_first = ledger.get("first_fill_at")
@@ -5478,10 +5647,8 @@ def _resolve_bff_expected_candidates(
     known_ca_list,
     known_ca_by_id,
     known_pnl_snapshots,
-    baseline_captured_at_dt,
     baseline_sorted_events,
     baseline_ca_list,
-    baseline_ca_by_id,
     baseline_ledger,
     baseline_holdings,
 ):
@@ -5492,19 +5659,12 @@ def _resolve_bff_expected_candidates(
     if len(strictly_before) == len(at_or_before):
         event_variants = [at_or_before]
         time_ambiguous = False
-    elif (
-        snap_at == baseline_captured_at_dt
-        and [it[1] for it in at_or_before] == [it[1] for it in baseline_sorted_events]
-    ):
-        event_variants = [at_or_before]
-        time_ambiguous = False
     else:
         event_variants = [strictly_before, at_or_before]
         time_ambiguous = True
 
     definite_cas = []
     boundary_cas = []
-    all_boundary_in_baseline = True
     for ca in known_ca_list:
         aid = ca["action_id"]
         window = known_ca_by_id[aid][1]
@@ -5514,16 +5674,12 @@ def _resolve_bff_expected_candidates(
             definite_cas.append(ca)
         elif booked is None:
             boundary_cas.append(ca)
-            if aid not in baseline_ca_by_id:
-                all_boundary_in_baseline = False
 
     if not boundary_cas:
         ca_variants = [definite_cas]
         ca_ambiguous = False
-    elif snap_at == baseline_captured_at_dt and all_boundary_in_baseline:
-        ca_variants = [list(baseline_ca_list)]
-        ca_ambiguous = False
     else:
+        # The BFF and owner reads are independent; equal stamps do not order them.
         ca_ambiguous = True
         combined_cas = sorted(
             definite_cas + boundary_cas,
@@ -6787,8 +6943,6 @@ def _verify_bff_readbacks(
     known_captured_at_dt,
     baseline_sorted_events,
     baseline_ca_list,
-    baseline_ca_by_id,
-    baseline_captured_at_dt,
     baseline_ledger,
     baseline_holdings,
     retired_at_dt,
@@ -6863,10 +7017,8 @@ def _verify_bff_readbacks(
                 known_ca_list=known_ca_list,
                 known_ca_by_id=known_ca_by_id,
                 known_pnl_snapshots=known_pnl_snapshots,
-                baseline_captured_at_dt=baseline_captured_at_dt,
                 baseline_sorted_events=baseline_sorted_events,
                 baseline_ca_list=baseline_ca_list,
-                baseline_ca_by_id=baseline_ca_by_id,
                 baseline_ledger=baseline_ledger,
                 baseline_holdings=baseline_holdings,
             )
@@ -7510,10 +7662,8 @@ def _verify_bff_readbacks(
                 known_ca_list=known_ca_list,
                 known_ca_by_id=known_ca_by_id,
                 known_pnl_snapshots=known_pnl_snapshots,
-                baseline_captured_at_dt=baseline_captured_at_dt,
                 baseline_sorted_events=baseline_sorted_events,
                 baseline_ca_list=baseline_ca_list,
-                baseline_ca_by_id=baseline_ca_by_id,
                 baseline_ledger=baseline_ledger,
                 baseline_holdings=baseline_holdings,
             )
@@ -7712,10 +7862,8 @@ def _verify_bff_readbacks(
                 known_ca_list=known_ca_list,
                 known_ca_by_id=known_ca_by_id,
                 known_pnl_snapshots=known_pnl_snapshots,
-                baseline_captured_at_dt=baseline_captured_at_dt,
                 baseline_sorted_events=baseline_sorted_events,
                 baseline_ca_list=baseline_ca_list,
-                baseline_ca_by_id=baseline_ca_by_id,
                 baseline_ledger=baseline_ledger,
                 baseline_holdings=baseline_holdings,
             )
@@ -8084,6 +8232,11 @@ def _audit_single_replacement_account(
             continue  # Ledger admission below reports missing or unreadable files.
         if isinstance(ledger, dict):
             ledgers.append(ledger)
+    for ca_history, ca_lineage_ids in ((before_history, before_ids), (after_history, after_ids)):
+        _verify_corporate_action_row_attribution(
+            ca_history, identity, ca_lineage_ids,
+            expected_persona=expected_persona, expected_gov_by_bid=observed_gov_by_bid,
+        )
     _resolve_corporate_action_booking(
         before_ca_by_id, after_ca_by_id, ledgers,
         before_captured_at_dt=before_captured_at_dt, after_captured_at_dt=after_captured_at_dt,
@@ -8458,8 +8611,6 @@ def _audit_single_replacement_account(
                 known_captured_at_dt=after_captured_at_dt,
                 baseline_sorted_events=sorted_before,
                 baseline_ca_list=before_ca_list,
-                baseline_ca_by_id=before_ca_by_id,
-                baseline_captured_at_dt=before_captured_at_dt,
                 baseline_ledger=before_bff_ledger,
                 baseline_holdings=before_bff_holdings,
                 retired_at_dt=retired_at_dt,
@@ -8499,8 +8650,6 @@ def _audit_single_replacement_account(
             known_captured_at_dt=after_captured_at_dt,
             baseline_sorted_events=sorted_after,
             baseline_ca_list=after_ca_list,
-            baseline_ca_by_id=after_ca_by_id,
-            baseline_captured_at_dt=after_captured_at_dt,
             baseline_ledger=after_bff_ledger,
             baseline_holdings=after_bff_holdings,
             retired_at_dt=after_parent_retired_at_dt,

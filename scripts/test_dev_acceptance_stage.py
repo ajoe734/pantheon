@@ -12040,3 +12040,153 @@ def test_paper_ledger_replacement_continuity_bff_readback_in_booking_second(
     if expected_exit is None:
         expected_exit = 1 if stale else 0
     _split_account(tmp_path, sc, expected_exit)
+
+
+@pytest.mark.parametrize("fields, expected_exit", [
+    ({}, 77),
+    ({
+        "binding_id": "rb-hy-new", "tenant_id": "tenant-dev", "runtime_id": "rt-3b65a843",
+        "capital_pool_id": "pool-hy", "deployment_stage": "paper",
+    }, 0),
+    ({"binding_id": "rb-hy-new", "tenant_id": "other"}, 1),
+    ({"binding_id": "rb-hy-old", "tenant_id": "other"}, 1),
+    ({"runtime_id": "rt-3252fa75"}, 1),
+    ({"capital_pool_id": "pool-cc"}, 1),
+    ({"deployment_mode": "live"}, 1),
+    ({"paper_account": {"tenant_id": "other"}}, 1),
+    ({"metadata": {"tenant_id": "other"}}, 1),
+    ({"binding_id": "rb-hy-new", "persona_binding_id": "rb-hy-old"}, 1),
+])
+def test_paper_ledger_replacement_continuity_history_split_row_attribution(
+    tmp_path, fields, expected_exit,
+):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-09T10:00:00Z", ack=True,
+    )
+    sc["after_snapshot"]["histories"]["rt-3b65a843"]["corporate_actions"][0].update(fields)
+    account = _split_account(tmp_path, sc, expected_exit)
+    if expected_exit == 1:
+        assert account["code"] == "corporate_action_conflict", account
+
+
+def test_paper_ledger_replacement_continuity_split_owner_disagrees_with_pending_persona_binding(tmp_path):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-09T10:00:00Z",
+        pending_meta={"persona_binding_id": "rb-hy-new"},
+    )
+    sc["after_snapshot"]["histories"]["rt-3b65a843"]["corporate_actions"][0]["binding_id"] = "rb-hy-old"
+    account = _split_account(tmp_path, sc, 1)
+    assert account["code"] == "corporate_action_conflict", account
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_paper_ledger_replacement_continuity_equal_capture_stamp_does_not_order_split(tmp_path, stale):
+    """BFF snapshot_at == owner captured_at == booking second: 430 and 215 are both possible."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-10T10:00:00Z", ack=True,
+    )
+    if stale:
+        for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+            sc["after_snapshot"][key] = sc["after_bff"][key]
+    account = _split_account(tmp_path, sc, 77)
+    assert account["code"] == "corporate_action_time_ambiguous", account
+
+
+@pytest.mark.parametrize("pre_quantities, expected_exit", [
+    ({"eq:0050": 215.0}, 0),
+    ({}, 0),
+    (None, 0),
+    ({"eq:0050": 0.0}, 1),
+    ({"eq:0050": 214.0}, 1),
+    ({"eq:0050": "215"}, 1),
+    ({"eq:0056": 215.0}, 1),
+])
+def test_paper_ledger_replacement_continuity_retained_pre_split_quantity(
+    tmp_path, pre_quantities, expected_exit,
+):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-10T09:00:00Z", ack=True,
+    )
+    path = _successor_ledger_path(sc)
+    ledger = json.loads(path.read_text(encoding="utf-8"))
+    unit = ledger["applied_corporate_action_units"][0]
+    if pre_quantities is None:
+        del unit["pre_quantities"]
+    else:
+        unit["pre_quantities"] = pre_quantities
+    path.write_text(json.dumps(ledger, sort_keys=True), encoding="utf-8")
+    account = _split_account(tmp_path, sc, expected_exit)
+    if expected_exit:
+        assert account["code"] == "ledger_corporate_actions_mismatch", account
+
+
+@pytest.mark.parametrize("stored, raises", [
+    (220.0, False),  # Booked first in ex-date order.
+    (215.0, False),  # Retained by live booking; two later actions suppress late adjustment.
+    (0.0, True),
+    (217.0, True),
+])
+def test_paper_ledger_retained_pre_split_quantity_admits_live_booking_order(stored, raises):
+    """A late pre-ex fill after two live actions leaves the older unit's live quantity behind."""
+    mod = _load_paper_ledger_probe()
+    identity = {
+        "tenant_id": "tenant-dev", "runtime_id": "rt-a", "capital_pool_id": "pool-a",
+        "deployment_mode": "paper",
+    }
+
+    def _fill(eid, created_at, price_as_of, quantity):
+        return (mod._parse_utc_timestamp(created_at), eid, {
+            "event_id": eid, "created_at": created_at,
+            "metrics": {"fill_quantity": quantity, "fill_price": 10.0},
+            "metadata": {"symbol": "0050.TWSE", "market_price_as_of": price_as_of},
+        })
+
+    events = [
+        _fill("a", "2026-12-02T02:00:00Z", "2026-12-02T02:00:00Z", 215.0),
+        _fill("b", "2026-12-11T02:00:00Z", "2026-12-02T03:00:00Z", 5.0),
+    ]
+    actions = {}
+    for aid, effective, booked in (
+        ("s1", "2026-12-04", "2026-12-04T01:00:00Z"), ("s2", "2026-12-08", "2026-12-08T01:00:00Z"),
+    ):
+        at = mod._parse_utc_timestamp(booked)
+        actions[aid] = ({
+            "action_id": aid, "venue": "TWSE", "symbol": "0050", "action_type": "split",
+            "effective_date": effective, "quantity_factor": 2.0, "price_factor": 0.5,
+            "reference_price": 100.0,
+        }, (at, at))
+    ledger = {"applied_corporate_action_units": [{"action_id": "s1", "pre_quantities": {"eq:0050": stored}}]}
+
+    def _verify():
+        return mod._verify_retained_pre_action_quantities(
+            ledger, identity, ["rb-a"], 100000.0, events, applied_ids=["s1", "s2"],
+            corporate_actions_by_id=actions,
+            replayed_units=[{"action_id": "s1", "pre_quantities": {"eq:0050": 220.0}}],
+        )
+
+    if raises:
+        with pytest.raises(mod._ContinuityFailure):
+            _verify()
+    else:
+        assert _verify() is None
+
+
+def test_paper_ledger_equal_capture_stamp_does_not_order_fill():
+    """An independent BFF read stamped like the fill and the owner capture may precede the fill."""
+    mod = _load_paper_ledger_probe()
+    at = mod._parse_utc_timestamp("2026-12-10T10:00:00Z")
+    identity = {
+        "tenant_id": "tenant-dev", "runtime_id": "rt-a", "capital_pool_id": "pool-a",
+        "deployment_mode": "paper",
+    }
+    events = [(at, "a", {
+        "event_id": "a", "event_type": "paper_fill_simulated", "binding_id": "rb-a",
+        "created_at": "2026-12-10T10:00:00Z",
+    })]
+    ledger = {"instrument_positions": [], "binding_lineage": ["rb-a"]}
+    candidates, time_ambiguous, ca_ambiguous = mod._resolve_bff_expected_candidates(
+        snap_at=at, identity=identity, lineage_ids=["rb-a"], initial_cash=100000.0,
+        known_events=events, known_ca_list=[], known_ca_by_id={}, known_pnl_snapshots=None,
+        baseline_sorted_events=events, baseline_ca_list=[], baseline_ledger=ledger, baseline_holdings={},
+    )
+    assert (time_ambiguous, ca_ambiguous, len(candidates)) == (True, False, 2)
