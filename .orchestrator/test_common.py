@@ -5315,6 +5315,10 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
         rt_cycle["workers"]["run-retry-1"]["parent_run_id"] = "run-retry-2"
         cases.append(("parent_cycle", rt_cycle))
 
+        rt_missing_cand_parent = self._base_runtime()
+        rt_missing_cand_parent["workers"]["run-retry-2"].pop("parent_run_id", None)
+        cases.append(("missing_candidate_parent", rt_missing_cand_parent))
+
         for label, rt in cases:
             with self.subTest(case=label):
                 self.assertFalse(
@@ -5328,6 +5332,296 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                         candidate_run_id="run-retry-2",
                     )
                 )
+
+        # Direct candidate == replacement rejects corrupted parent or invalid hop-0 lineage when runtime_state is given.
+        for label, mutate_direct in (
+            ("direct_non_empty_worker_parent", lambda r: r["workers"]["run-old"].__setitem__("parent_run_id", "unrelated-run")),
+            ("direct_non_empty_queue_retry_parent", lambda r: r["queue"]["events"]["evt-1"].__setitem__("retry_parent_run_id", "unrelated-run")),
+            ("direct_nested_run_conflict", lambda r: r["workers"]["run-old"].__setitem__("request_snapshot", {"metadata": {"run_id": "prior-run"}})),
+            ("direct_invalid_hop0_lineage", lambda r: r["queue"]["events"]["evt-1"].__setitem__(common.RECOVERY_RETRY_LINEAGE_KEY, {
+                "schema_version": 1,
+                "receipt_id": "rcpt-1",
+                "task_id": "TASK-1",
+                "task_generation": 1,
+                "queue_event_id": "evt-1",
+                "root_run_id": "run-old",
+                "root_reason": "owned_ready_dispatch",
+                "latest_run_id": "run-other",
+                "latest_parent_run_id": "run-old",
+                "latest_status": "started",
+                "retry_hop_count": 1,
+            })),
+        ):
+            with self.subTest(direct_case=label):
+                rt_direct_bad = {
+                    "queue": {
+                        "events": {
+                            "evt-1": {
+                                "status": "started",
+                                "run_id": "run-old",
+                                "lease_owner": "run-old",
+                                "recovery_receipt_id": "rcpt-1",
+                                "intent": {
+                                    "event_id": "evt-1",
+                                    "task_id": "TASK-1",
+                                    "task_generation": 1,
+                                    "recovery_receipt_id": "rcpt-1",
+                                    "reason": "owned_ready_dispatch",
+                                },
+                            }
+                        }
+                    },
+                    "workers": {
+                        "run-old": {
+                            "run_id": "run-old",
+                            "task_id": "TASK-1",
+                            "task_generation": 1,
+                            "queue_event_id": "evt-1",
+                            "recovery_receipt_id": "rcpt-1",
+                            "status": "running",
+                            "parent_run_id": None,
+                        }
+                    },
+                }
+                mutate_direct(rt_direct_bad)
+                self.assertFalse(
+                    common.worker_run_matches_recovery_replacement(
+                        rt_direct_bad,
+                        receipt_id="rcpt-1",
+                        task_id="TASK-1",
+                        task_generation=1,
+                        queue_event_id="evt-1",
+                        replacement_run_id="run-old",
+                        candidate_run_id="run-old",
+                    )
+                )
+
+    def test_resolved_recovery_replacement_root_run_id(self) -> None:
+        def _make_state() -> dict[str, Any]:
+            return {
+                "queue": {
+                    "events": {
+                        "evt-1": {
+                            "status": "started",
+                            "run_id": "run-old",
+                            "lease_owner": "run-old",
+                            "recovery_receipt_id": "rcpt-1",
+                            "intent": {
+                                "event_id": "evt-1",
+                                "task_id": "TASK-1",
+                                "task_generation": 1,
+                                "recovery_receipt_id": "rcpt-1",
+                                "reason": "owned_ready_dispatch",
+                            },
+                        }
+                    }
+                },
+                "workers": {
+                    "run-old": {
+                        "run_id": "run-old",
+                        "task_id": "TASK-1",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-1",
+                        "recovery_receipt_id": "rcpt-1",
+                        "status": "running",
+                        "parent_run_id": None,
+                        "request_snapshot": {"reason": "owned_ready_dispatch"},
+                    }
+                },
+            }
+
+        # Initial hop-0 active worker resolves to itself.
+        rt0 = _make_state()
+        q0 = rt0["queue"]["events"]["evt-1"]
+        w0 = rt0["workers"]["run-old"]
+        self.assertTrue(common.record_recovery_retry_lineage_start(rt0, q0, w0))
+        self.assertEqual(
+            common.resolved_recovery_replacement_root_run_id(
+                rt0,
+                queue_record=q0,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=w0,
+            ),
+            "run-old",
+        )
+
+        # Queued pre-materialization retry (both retry_parent_run_id and approval_parent_run_id)
+        # resolves to run-old, even after ancestor eviction when lineage is present.
+        for parent_field in ("retry_parent_run_id", "approval_parent_run_id"):
+            with self.subTest(queued_parent_field=parent_field):
+                rt_q = _make_state()
+                q_q = rt_q["queue"]["events"]["evt-1"]
+                w_q = rt_q["workers"]["run-old"]
+                self.assertTrue(common.record_recovery_retry_lineage_start(rt_q, q_q, w_q))
+                w_q["status"] = "retry_queued"
+                self.assertTrue(common.record_recovery_retry_lineage_requeue(rt_q, q_q, w_q))
+                q_q["status"] = "queued"
+                q_q.pop("run_id", None)
+                q_q.pop("lease_owner", None)
+                q_q[parent_field] = "run-old"
+                self.assertEqual(
+                    common.resolved_recovery_replacement_root_run_id(
+                        rt_q,
+                        queue_record=q_q,
+                        receipt_id="rcpt-1",
+                        task_id="TASK-1",
+                        task_generation=1,
+                        queue_event_id="evt-1",
+                        worker=None,
+                    ),
+                    "run-old",
+                )
+                # Evict run-old from workers -> lineage still resolves run-old.
+                rt_q["workers"].pop("run-old")
+                self.assertEqual(
+                    common.resolved_recovery_replacement_root_run_id(
+                        rt_q,
+                        queue_record=q_q,
+                        receipt_id="rcpt-1",
+                        task_id="TASK-1",
+                        task_generation=1,
+                        queue_event_id="evt-1",
+                        worker=None,
+                    ),
+                    "run-old",
+                )
+
+        # Active 1-hop and 2-hop retries (recorded and unrecorded) resolve to run-old.
+        rt_2h = self._base_runtime()
+        rt_2h["queue"]["events"]["evt-1"]["intent"]["reason"] = "owned_ready_dispatch"
+        for wid in ("run-old", "run-retry-1", "run-retry-2"):
+            rt_2h["workers"][wid]["request_snapshot"] = {"reason": "owned_ready_dispatch"}
+        self.assertEqual(
+            common.resolved_recovery_replacement_root_run_id(
+                rt_2h,
+                queue_record=rt_2h["queue"]["events"]["evt-1"],
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=rt_2h["workers"]["run-retry-2"],
+            ),
+            "run-old",
+        )
+        # Recorded lineage 2-hop retry also resolves to run-old.
+        rt_rec = _make_state()
+        q_rec = rt_rec["queue"]["events"]["evt-1"]
+        w_r0 = rt_rec["workers"]["run-old"]
+        self.assertTrue(common.record_recovery_retry_lineage_start(rt_rec, q_rec, w_r0))
+        w_r0["status"] = "retry_queued"
+        self.assertTrue(common.record_recovery_retry_lineage_requeue(rt_rec, q_rec, w_r0))
+        q_rec["retry_parent_run_id"] = "run-old"
+        w_r1 = {
+            "run_id": "run-retry-1",
+            "task_id": "TASK-1",
+            "task_generation": 1,
+            "queue_event_id": "evt-1",
+            "recovery_receipt_id": "rcpt-1",
+            "status": "running",
+            "parent_run_id": "run-old",
+            "request_snapshot": {"reason": "owned_ready_dispatch"},
+        }
+        rt_rec["workers"]["run-retry-1"] = w_r1
+        q_rec["run_id"] = "run-retry-1"
+        q_rec["lease_owner"] = "run-retry-1"
+        self.assertTrue(common.record_recovery_retry_lineage_start(rt_rec, q_rec, w_r1))
+        self.assertEqual(
+            common.resolved_recovery_replacement_root_run_id(
+                rt_rec,
+                queue_record=q_rec,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=w_r1,
+            ),
+            "run-old",
+        )
+
+        # Reject mismatched worker.parent_run_id, unproven parent, active worker on queued retry,
+        # dual queue parents, and tampered lineage.
+        bad_parent_rt = copy.deepcopy(rt_rec)
+        bad_parent_rt["workers"]["run-retry-1"]["parent_run_id"] = "run-other"
+        self.assertIsNone(
+            common.resolved_recovery_replacement_root_run_id(
+                bad_parent_rt,
+                queue_record=bad_parent_rt["queue"]["events"]["evt-1"],
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=bad_parent_rt["workers"]["run-retry-1"],
+            )
+        )
+        unproven_rt = _make_state()
+        unproven_rt["queue"]["events"]["evt-1"]["retry_parent_run_id"] = "unrelated-run"
+        unproven_w = {
+            "run_id": "run-new",
+            "task_id": "TASK-1",
+            "task_generation": 1,
+            "queue_event_id": "evt-1",
+            "recovery_receipt_id": "rcpt-1",
+            "status": "running",
+            "parent_run_id": "unrelated-run",
+            "request_snapshot": {"reason": "owned_ready_dispatch"},
+        }
+        self.assertIsNone(
+            common.resolved_recovery_replacement_root_run_id(
+                unproven_rt,
+                queue_record=unproven_rt["queue"]["events"]["evt-1"],
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=unproven_w,
+            )
+        )
+        active_queued_rt = _make_state()
+        active_queued_rt["queue"]["events"]["evt-1"]["status"] = "queued"
+        active_queued_rt["queue"]["events"]["evt-1"].pop("run_id", None)
+        active_queued_rt["queue"]["events"]["evt-1"].pop("lease_owner", None)
+        active_queued_rt["queue"]["events"]["evt-1"]["retry_parent_run_id"] = "run-old"
+        self.assertIsNone(
+            common.resolved_recovery_replacement_root_run_id(
+                active_queued_rt,
+                queue_record=active_queued_rt["queue"]["events"]["evt-1"],
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=None,
+            )
+        )
+        dual_parent_rt = copy.deepcopy(active_queued_rt)
+        dual_parent_rt["workers"]["run-old"]["status"] = "retry_queued"
+        dual_parent_rt["queue"]["events"]["evt-1"]["approval_parent_run_id"] = "run-old"
+        self.assertIsNone(
+            common.resolved_recovery_replacement_root_run_id(
+                dual_parent_rt,
+                queue_record=dual_parent_rt["queue"]["events"]["evt-1"],
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=None,
+            )
+        )
+        tampered_lineage_rt = copy.deepcopy(rt_rec)
+        tampered_lineage_rt["queue"]["events"]["evt-1"][common.RECOVERY_RETRY_LINEAGE_KEY]["root_run_id"] = "run-retry-1"
+        self.assertIsNone(
+            common.resolved_recovery_replacement_root_run_id(
+                tampered_lineage_rt,
+                queue_record=tampered_lineage_rt["queue"]["events"]["evt-1"],
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=tampered_lineage_rt["workers"]["run-retry-1"],
+            )
+        )
 
     def test_cross_copy_queue_and_worker_binding_validators(self) -> None:
         base_record = {
@@ -5423,6 +5717,52 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
             ),
             (False, ""),
         )
+
+        # Nested run_id, worker_run_id, and parent_run_id conflicts must fail closed.
+        valid_worker = {
+            "run_id": "run-child",
+            "parent_run_id": "run-parent",
+            "task_id": "TASK-1",
+            "task_generation": 1,
+            "queue_event_id": "evt-1",
+            "recovery_receipt_id": "rcpt-1",
+            "metadata": {"run_id": "run-child", "parent_run_id": "run-parent"},
+            "request_snapshot": {
+                "run_id": "run-child",
+                "parent_run_id": "run-parent",
+                "metadata": {
+                    "run_id": "run-child",
+                    "parent_run_id": "run-parent",
+                    "recovery_receipt_id": "rcpt-1",
+                },
+            },
+        }
+        self.assertEqual(
+            common.validated_worker_nested_bindings(
+                valid_worker, event_id="evt-1", task_id="TASK-1", task_generation=1
+            ),
+            (True, "rcpt-1"),
+        )
+        for label, mutate in (
+            ("snap_meta_run_conflict", lambda w: w["request_snapshot"]["metadata"].__setitem__("run_id", "prior-run")),
+            ("snap_run_conflict", lambda w: w["request_snapshot"].__setitem__("run_id", "prior-run")),
+            ("worker_meta_run_conflict", lambda w: w["metadata"].__setitem__("run_id", "prior-run")),
+            ("alt_worker_run_conflict", lambda w: w.__setitem__("worker_run_id", "prior-run")),
+            ("self_parent", lambda w: w.__setitem__("parent_run_id", "run-child")),
+            ("snap_meta_parent_conflict", lambda w: w["request_snapshot"]["metadata"].__setitem__("parent_run_id", "other-parent")),
+            ("worker_meta_retry_parent_conflict", lambda w: w["metadata"].__setitem__("retry_parent_run_id", "other-parent")),
+            ("non_str_run_id", lambda w: w["request_snapshot"]["metadata"].__setitem__("run_id", 123)),
+            ("non_str_parent_run_id", lambda w: w.__setitem__("parent_run_id", 123)),
+        ):
+            with self.subTest(nested_run_or_parent_case=label):
+                bad_w = copy.deepcopy(valid_worker)
+                mutate(bad_w)
+                self.assertEqual(
+                    common.validated_worker_nested_bindings(
+                        bad_w, event_id="evt-1", task_id="TASK-1", task_generation=1
+                    ),
+                    (False, ""),
+                )
 
     def test_worker_retry_parent_matches_recovery_replacement(self) -> None:
         rt = self._base_runtime()

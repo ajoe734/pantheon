@@ -11879,6 +11879,30 @@ def _validate_supervisor_dispatch_batch_authority(
             raise RuntimeError(
                 f"Supervisor dispatch batch expired queue lease {queue_event_id} for {task_id}"
             )
+        raw_q_retry = queue_record.get("retry_parent_run_id")
+        raw_q_approval = queue_record.get("approval_parent_run_id")
+        raw_w_parent = worker.get("parent_run_id")
+        if (
+            (raw_q_retry is not None and not isinstance(raw_q_retry, str))
+            or (raw_q_approval is not None and not isinstance(raw_q_approval, str))
+            or (raw_w_parent is not None and not isinstance(raw_w_parent, str))
+        ):
+            raise RuntimeError(
+                f"Supervisor dispatch batch malformed parent binding for {task_id}"
+            )
+        q_retry = str(raw_q_retry or "").strip()
+        q_approval = str(raw_q_approval or "").strip()
+        if q_retry and q_approval and q_retry != q_approval:
+            raise RuntimeError(
+                f"Supervisor dispatch batch conflicting queue parents for {task_id}"
+            )
+        q_parent = q_retry or q_approval
+        w_parent = str(raw_w_parent or "").strip()
+        if w_parent != q_parent or (w_parent and w_parent == expected_run_id):
+            raise RuntimeError(
+                f"Supervisor dispatch batch parent binding mismatch for {task_id}: "
+                f"{w_parent!r} != {q_parent!r}"
+            )
 
         intent = queue_record.get("intent")
         if not isinstance(intent, Mapping):
@@ -12134,6 +12158,19 @@ def _validate_supervisor_dispatch_batch_authority(
                             f"Supervisor dispatch batch receipt run mismatch for {task_id}: "
                             f"{replacement.get('worker_run_id')!r} != {expected_run_id!r}"
                         )
+                elif has_runtime_binding and not worker_run_matches_recovery_replacement(
+                    runtime_snapshot,
+                    receipt_id=receipt_id,
+                    task_id=task_id,
+                    task_generation=current_generation,
+                    queue_event_id=queue_event_id,
+                    replacement_run_id=replacement_run_id,
+                    candidate_run_id=expected_run_id,
+                ):
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch invalid recovery root state for {task_id}: "
+                        f"{expected_run_id!r}"
+                    )
         else:
             raise RuntimeError(
                 f"Supervisor dispatch batch recovery receipt {receipt_id} is not materialized ({receipt_status}) for {task_id}"

@@ -4448,6 +4448,262 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                     )
                 self.assertEqual(ai_status.get_task(st_rl, "BATCH-ONE")["status"], "todo")
 
+    def test_batch_authority_rejects_worker_run_and_parent_conflicts_and_invalid_root_lineage(
+        self,
+    ) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        commands = {"start": ai_status.command_start}
+
+        def _base_two_task_state(with_recovery: bool = True):
+            st = deepcopy(self.state)
+            st["tasks"] = [
+                {
+                    "id": "BATCH-ONE",
+                    "title": "Batch one",
+                    "status": "todo",
+                    "owner": "Codex",
+                    "reviewer": "Human/Ops",
+                    "depends_on": [],
+                    "generation": 1,
+                },
+                {
+                    "id": "BATCH-TWO",
+                    "title": "Batch two",
+                    "status": "todo",
+                    "owner": "Codex2",
+                    "reviewer": "Human/Ops",
+                    "depends_on": [],
+                    "generation": 1,
+                },
+            ]
+            if with_recovery:
+                st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = {
+                    "receipt_id": "rcpt-one",
+                    "status": "materialized",
+                    "task_generation": 1,
+                    "fence_generation": 1,
+                    "replacement_generation": 1,
+                }
+                st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY] = {
+                    "rcpt-one": {
+                        "receipt_id": "rcpt-one",
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 1,
+                        "status": "materialized",
+                        "replacement": {
+                            "task_generation": 1,
+                            "agent": "Codex",
+                            "owner": "Codex",
+                            "reviewer": "Human/Ops",
+                            "queue_event_id": "evt-one",
+                            "worker_run_id": "run-one",
+                        },
+                    }
+                }
+            mut_one = {
+                "task_id": "BATCH-ONE",
+                "command": "start",
+                "actor": "Codex",
+                "expected_statuses": ["todo"],
+                "message": "Batch start one",
+                "run_id": "run-one",
+                "workspace_path": "/tmp/ws-one",
+                "queue_event_id": "evt-one",
+                "task_generation": 1,
+                **({"recovery_receipt_id": "rcpt-one"} if with_recovery else {}),
+            }
+            mut_two = {
+                "task_id": "BATCH-TWO",
+                "command": "start",
+                "actor": "Codex2",
+                "expected_statuses": ["todo"],
+                "message": "Batch start two",
+                "run_id": "run-two",
+                "workspace_path": "/tmp/ws-two",
+                "queue_event_id": "evt-two",
+                "task_generation": 1,
+            }
+            rt = {
+                "workers": {
+                    "run-one": {
+                        "run_id": "run-one",
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-one",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "logical_agent_id": "codex",
+                        "agent_id": "codex",
+                        "parent_run_id": None,
+                        **({"recovery_receipt_id": "rcpt-one"} if with_recovery else {}),
+                        "request_snapshot": {
+                            "task_id": "BATCH-ONE",
+                            "task_generation": 1,
+                            "reason": "owned_ready_dispatch",
+                            "metadata": {
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 1,
+                                "queue_event_id": "evt-one",
+                                **({"recovery_receipt_id": "rcpt-one"} if with_recovery else {}),
+                            },
+                        },
+                    },
+                    "run-two": {
+                        "run_id": "run-two",
+                        "task_id": "BATCH-TWO",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-two",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "logical_agent_id": "codex2",
+                        "agent_id": "codex2",
+                        "parent_run_id": None,
+                        "request_snapshot": {
+                            "task_id": "BATCH-TWO",
+                            "task_generation": 1,
+                            "reason": "owned_ready_dispatch",
+                            "metadata": {
+                                "task_id": "BATCH-TWO",
+                                "task_generation": 1,
+                                "queue_event_id": "evt-two",
+                            },
+                        },
+                    },
+                },
+                "queue": {
+                    "events": {
+                        "evt-one": {
+                            "status": "started",
+                            "run_id": "run-one",
+                            "lease_owner": "run-one",
+                            "lease_expires_at": future_iso,
+                            **({"recovery_receipt_id": "rcpt-one"} if with_recovery else {}),
+                            "intent": {
+                                "event_id": "evt-one",
+                                "queue_event_id": "evt-one",
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 1,
+                                "target_agent": "Codex",
+                                "target_display_name": "Codex",
+                                "reason": "owned_ready_dispatch",
+                                **({"recovery_receipt_id": "rcpt-one"} if with_recovery else {}),
+                            },
+                        },
+                        "evt-two": {
+                            "status": "started",
+                            "run_id": "run-two",
+                            "lease_owner": "run-two",
+                            "lease_expires_at": future_iso,
+                            "intent": {
+                                "event_id": "evt-two",
+                                "queue_event_id": "evt-two",
+                                "task_id": "BATCH-TWO",
+                                "task_generation": 1,
+                                "target_agent": "Codex2",
+                                "target_display_name": "Codex2",
+                                "reason": "owned_ready_dispatch",
+                            },
+                        },
+                    }
+                },
+            }
+            return st, mut_one, mut_two, rt
+
+        cases = [
+            (
+                "recovery_snap_meta_run_id_conflict",
+                True,
+                lambda rt: rt["workers"]["run-one"]["request_snapshot"]["metadata"].__setitem__(
+                    "run_id", "prior-run"
+                ),
+                lambda rt: rt["workers"]["run-one"]["request_snapshot"]["metadata"].pop(
+                    "run_id", None
+                ),
+            ),
+            (
+                "recovery_worker_parent_without_queue_parent",
+                True,
+                lambda rt: rt["workers"]["run-one"].__setitem__(
+                    "parent_run_id", "unrelated-run"
+                ),
+                lambda rt: rt["workers"]["run-one"].__setitem__("parent_run_id", None),
+            ),
+            (
+                "non_recovery_worker_parent_without_queue_parent",
+                False,
+                lambda rt: rt["workers"]["run-one"].__setitem__(
+                    "parent_run_id", "unrelated-run"
+                ),
+                lambda rt: rt["workers"]["run-one"].__setitem__("parent_run_id", None),
+            ),
+            (
+                "recovery_root_invalid_hop0_lineage",
+                True,
+                lambda rt: rt["queue"]["events"]["evt-one"].__setitem__(
+                    "recovery_retry_lineage",
+                    {
+                        "schema_version": 1,
+                        "receipt_id": "rcpt-one",
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-one",
+                        "root_run_id": "run-one",
+                        "root_reason": "owned_ready_dispatch",
+                        "latest_run_id": "run-other",
+                        "latest_parent_run_id": "run-one",
+                        "latest_status": "started",
+                        "retry_hop_count": 1,
+                    },
+                ),
+                lambda rt: rt["queue"]["events"]["evt-one"].pop(
+                    "recovery_retry_lineage", None
+                ),
+            ),
+        ]
+
+        for label, with_recovery, corrupt_fn, repair_fn in cases:
+            with self.subTest(case=label):
+                st, mut_one, mut_two, rt = _base_two_task_state(with_recovery=with_recovery)
+                corrupt_fn(rt)
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        ai_status.run_supervisor_dispatch_batch(
+                            st,
+                            [mut_one],
+                            commands=commands,
+                            runtime_snapshot=rt,
+                            config={},
+                        )
+                    self.assertEqual(ai_status.get_task(st, "BATCH-ONE")["status"], "todo")
+
+                    # Unrelated BATCH-TWO continues independently.
+                    ai_status.run_supervisor_dispatch_batch(
+                        st,
+                        [mut_two],
+                        commands=commands,
+                        runtime_snapshot=rt,
+                        config={},
+                    )
+                    self.assertEqual(ai_status.get_task(st, "BATCH-TWO")["status"], "in_progress")
+
+                    # Repairing BATCH-ONE lets it start cleanly.
+                    repair_fn(rt)
+                    ai_status.run_supervisor_dispatch_batch(
+                        st,
+                        [mut_one],
+                        commands=commands,
+                        runtime_snapshot=rt,
+                        config={},
+                    )
+                    self.assertEqual(ai_status.get_task(st, "BATCH-ONE")["status"], "in_progress")
+
 
 class TerminalFactRepairTests(unittest.TestCase):
     def test_local_human_ops_records_missing_historical_terminal_dependency(self) -> None:
