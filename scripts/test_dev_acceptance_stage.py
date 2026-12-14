@@ -3272,8 +3272,24 @@ def _build_bff_bundle(
                 "totalCash": round(sum(float(r["cash"]) for r in pb_rows), 6),
                 "currency": "TWD",
                 "summary": {
+                    "runtime_count": len(pb_rows),
+                    "active_runtime_count": sum(
+                        1 for r in pb_rows if r.get("status") in {"active", "running", "healthy"}
+                    ),
+                    "paused_runtime_count": sum(
+                        1 for r in pb_rows if r.get("status") in {"paused", "pending_pause"}
+                    ),
+                    "paper_runtime_count": sum(
+                        1 for r in pb_rows if r.get("deployment_stage") == "paper"
+                    ),
+                    "live_runtime_count": sum(
+                        1 for r in pb_rows if r.get("deployment_stage") == "live"
+                    ),
+                    "telemetry_runtime_count": len(pb_rows),
                     "total_cash": round(sum(float(r["cash"]) for r in pb_rows), 6),
                     "currency": "TWD",
+                    "pnl_currency": "TWD",
+                    "as_of": snapshot_at,
                 },
                 "persona_breakdown": pb_rows,
                 "last_fill_at": max(fill_times) if fill_times else None,
@@ -4928,10 +4944,13 @@ def test_paper_ledger_replacement_continuity_distinguishes_missing_runtime_id_77
                     6,
                 ),
             ),
-            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__(
-                "total_cash",
-                sc["after_snapshot"]["portfolio_book"]["data"]["totalCash"],
-            ),
+            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].update({
+                "total_cash": sc["after_snapshot"]["portfolio_book"]["data"]["totalCash"],
+                "runtime_count": 4,
+                "paper_runtime_count": 4,
+                "telemetry_runtime_count": 4,
+                "paused_runtime_count": 3,
+            }),
         ),
         expected_exit=1,
         expected_code="bff_portfolio_book_row_ambiguous",
@@ -5261,10 +5280,13 @@ def test_paper_ledger_replacement_continuity_verifies_bff_summary_scope_telemetr
                     6,
                 ),
             ),
-            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__(
-                "total_cash",
-                sc["after_snapshot"]["portfolio_book"]["data"]["totalCash"],
-            ),
+            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].update({
+                "total_cash": sc["after_snapshot"]["portfolio_book"]["data"]["totalCash"],
+                "runtime_count": 4,
+                "paper_runtime_count": 4,
+                "telemetry_runtime_count": 4,
+                "active_runtime_count": 2,
+            }),
         ),
         target_rt="rt-3b65a843",
         expected_exit=1,
@@ -5712,7 +5734,7 @@ def test_paper_ledger_replacement_continuity_rejects_holding_scope_instrument_an
     pb_data_f["currency"] = None
     pb_data_f["currency_status"] = "mixed"
     pb_data_f["totalCash"] = None
-    pb_data_f["summary"] = {"total_cash": None, "currency": None}
+    pb_data_f["summary"].update({"total_cash": None, "currency": None, "pnl_currency": None})
     pb_data_f["persona_breakdown"][1]["currency"] = "USD"
     res_f = _run_continuity_cli(sub_f, sc_f)
     assert res_f.returncode == 0, res_f.stdout + res_f.stderr
@@ -5839,9 +5861,13 @@ def test_paper_ledger_replacement_continuity_verifies_bff_summary_last_fill_stat
     sc_ok["after_snapshot"]["portfolio_book"]["data"]["totalCash"] = round(
         sum(r["cash"] for r in sc_ok["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"]), 6,
     )
-    sc_ok["after_snapshot"]["portfolio_book"]["data"]["summary"]["total_cash"] = (
-        sc_ok["after_snapshot"]["portfolio_book"]["data"]["totalCash"]
-    )
+    sc_ok["after_snapshot"]["portfolio_book"]["data"]["summary"].update({
+        "total_cash": sc_ok["after_snapshot"]["portfolio_book"]["data"]["totalCash"],
+        "runtime_count": 4,
+        "paper_runtime_count": 4,
+        "telemetry_runtime_count": 4,
+        "active_runtime_count": 2,
+    })
     sc_ok["after_snapshot"]["portfolio_book"]["data"]["last_fill_at"] = "2026-12-10T09:00:00Z"
     res_ok = _run_continuity_cli(sub_ok, sc_ok)
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
@@ -5912,8 +5938,13 @@ def test_paper_ledger_replacement_continuity_verifies_bff_summary_last_fill_stat
     )
     _run_fail(
         "pb_successor_status_retired",
-        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0].__setitem__(
-            "status", "retired",
+        lambda sc: (
+            sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0].__setitem__(
+                "status", "retired",
+            ),
+            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__(
+                "paused_runtime_count", 1,
+            ),
         ),
         target_rt="rt-3b65a843",
         expected_code="bff_attribution_mismatch",
@@ -6043,3 +6074,744 @@ def test_paper_ledger_replacement_continuity_requires_holdings_pagination_and_pr
     rep_d = json.loads(res_d.stdout)
     assert rep_d["status"] == "unverifiable"
     assert all(a["code"] == "bff_readback_missing" for a in rep_d["accounts"])
+
+
+def test_paper_ledger_replacement_continuity_separates_valuation_as_of_from_readback_time(tmp_path):
+    """Covers PR #8916 round-6 finding (1): carried flat valuation as_of vs readback time & pnl_snapshot valuation_as_of."""
+    from services.control_plane.bff.management_read_models.service import _pulse_performance
+    from services.control_plane.bff.management_read_models.trading_performance import (
+        compute_trading_portfolio_totals,
+        extract_binding_ledger_performance,
+    )
+    from services.execution.lean_runtime.performance_telemetry import value_portfolio
+
+    def _build_carried_flat_cc_bff_payload(sc):
+        val_res = value_portfolio(
+            cash=100395.45,
+            initial_cash=100000.0,
+            fill_count=2,
+            positions=[],
+            marks={},
+            last_fill_at="2026-12-03T02:00:00Z",
+        )
+        assert val_res.status == "valued" and val_res.sample is not None
+        sample = val_res.sample
+        assert sample.as_of == "2026-12-03T02:00:00Z"
+
+        cc_obs = {
+            "runtime_id": "rt-3252fa75",
+            "binding_id": "rb-cc-old",
+            "status": "known",
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "as_of": sample.as_of,
+            "pnl": sample.pnl,
+            "equity": sample.portfolio_value,
+            "portfolio_value": sample.portfolio_value,
+            "initial_cash": sample.initial_cash,
+            "cash": sample.cash,
+            "fill_count": sample.fill_count,
+            "currency": "TWD",
+        }
+        cc_raw = {
+            "runtime_id": "rt-3252fa75",
+            "runtime_binding_id": "rb-cc-new",
+            "binding_id": "rb-cc-new",
+            "tenant_id": "tenant-dev",
+            "capital_pool_id": "pool-cc",
+            "persona_id": "persona-cc",
+            "deployment_stage": "paper",
+            "ledger_fill_count": 2,
+            "ledger_cash": 100395.45,
+            "initial_cash": 100000.0,
+            "pnl_currency": "TWD",
+            "positions": [],
+            "position_count": 0,
+            "last_fill": {"at": "2026-12-03T02:00:00Z"},
+            "collected_at": sc["after_captured"],
+            "last_event_at": sc["after_captured"],
+            "projection_updated_at": sc["after_captured"],
+            "executed_trade_count": 2,
+            "metrics": {"total_trades": 2},
+            "positions_status": "known",
+            "paper_account_lineage_binding_ids": ["rb-cc-old", "rb-cc-new"],
+            "quarter_equity_observations": [cc_obs],
+        }
+        tp_row = {
+            "runtime_id": "rt-3252fa75",
+            "runtime_binding_id": "rb-cc-new",
+            "tenant_id": "tenant-dev",
+            "capital_pool_id": "pool-cc",
+            "persona_id": "persona-cc",
+            "deployment_stage": "paper",
+            "status": "paused",
+            "positions": [],
+            "position_count": 0,
+            "last_fill": {"at": "2026-12-03T02:00:00Z"},
+            "telemetry_summary": {
+                "runtime_binding_id": "rb-cc-new",
+                "deployment_stage": "paper",
+                "collected_at": sc["after_captured"],
+                "last_event_at": sc["after_captured"],
+                "projection_updated_at": sc["after_captured"],
+                "executed_trade_count": 2,
+                "metrics": {"total_trades": 2},
+                "position_count": 0,
+                "positions": [],
+                "positions_status": "known",
+                "last_fill": {"at": "2026-12-03T02:00:00Z"},
+            },
+            "metrics": {},
+        }
+        _pulse_performance(tp_row, cc_raw, sc["after_captured"])
+        assert tp_row["as_of"] == "2026-12-03T02:00:00Z"
+        assert tp_row["performance_context"]["as_of"] == "2026-12-03T02:00:00Z"
+        assert tp_row["performance_context"]["pnl_at"] == "2026-12-03T02:00:00Z"
+        assert tp_row["performance_context"]["snapshot_at"] == sc["after_captured"]
+        assert tp_row["performance_context"]["valuation_status"] == "current"
+
+        b_cc_new = next(
+            b for b in sc["after_snapshot"]["bindings"] if b["binding_id"] == "rb-cc-new"
+        )
+        cc_perf = extract_binding_ledger_performance(
+            b_cc_new, cc_raw, snapshot_at=sc["after_captured"], persona={"persona_id": "persona-cc"},
+        )
+        assert cc_perf["as_of"] == "2026-12-03T02:00:00Z"
+        assert cc_perf["cash"] == 100395.45
+        assert cc_perf["fill_count"] == 2
+
+        pb_perf_rows = [
+            {
+                "persona_id": r["persona_id"],
+                "runtime_id": r["runtime_id"],
+                "runtime_binding_id": r["runtime_binding_id"],
+                "capital_pool_id": r["capital_pool_id"],
+                "deployment_stage": r["deployment_stage"],
+                "status": r["status"],
+                "portfolio_value": r["cash"] + r["gross_exposure"],
+                "cash": r["cash"],
+                "initial_cash": r["initial_cash"],
+                "gross_exposure": r["gross_exposure"],
+                "pnl": 0.0,
+                "return": 0.0,
+                "return_on_capital": 0.0,
+                "realized_pnl": 0.0,
+                "unrealized_pnl": 0.0,
+                "pnl_today": 0.0,
+                "fill_count": r["fill_count"],
+                "currency": "TWD",
+                "as_of": r["as_of"],
+                "last_fill_at": r["last_fill_at"],
+                "valuation_status": r["valuation_status"],
+            }
+            for r in sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"]
+        ]
+        pb_perf_rows[1] = cc_perf
+        pb_totals = compute_trading_portfolio_totals(pb_perf_rows)
+        pb_row_cc = dict(pb_totals["persona_breakdown"][1])
+        pb_row_cc["last_fill_at"] = cc_perf["last_fill_at"]
+        pb_row_cc["tenant_id"] = "tenant-dev"
+        return tp_row, pb_row_cc, pb_totals
+
+    # 1a-1. Replace only TP row for rb-cc-new -> exit 0.
+    sub_tp = tmp_path / "cc_carried_flat_tp_only"
+    sc_tp = _build_three_account_replacement_scenario(sub_tp)
+    tp_row_cc, _pb_row_cc, _pb_totals = _build_carried_flat_cc_bff_payload(sc_tp)
+    sc_tp["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][1] = tp_row_cc
+    res_tp = _run_continuity_cli(sub_tp, sc_tp)
+    assert res_tp.returncode == 0, res_tp.stdout + res_tp.stderr
+    assert json.loads(res_tp.stdout)["complete_proof"] is True
+
+    # 1a-2. Replace only PB row / totals for rb-cc-new -> exit 0.
+    sub_pb = tmp_path / "cc_carried_flat_pb_only"
+    sc_pb = _build_three_account_replacement_scenario(sub_pb)
+    _tp_row_cc, pb_row_cc, pb_totals = _build_carried_flat_cc_bff_payload(sc_pb)
+    pb_data = sc_pb["after_snapshot"]["portfolio_book"]["data"]
+    pb_data["persona_breakdown"][1] = pb_row_cc
+    pb_data["totalCash"] = pb_totals["totalCash"]
+    pb_data["as_of"] = pb_totals["as_of"]
+    pb_data["summary"].update({"total_cash": pb_totals["totalCash"], "as_of": pb_totals["as_of"]})
+    res_pb = _run_continuity_cli(sub_pb, sc_pb)
+    assert res_pb.returncode == 0, res_pb.stdout + res_pb.stderr
+    assert json.loads(res_pb.stdout)["complete_proof"] is True
+
+    # 1a-3. Replace both TP and PB -> exit 0.
+    sub_both = tmp_path / "cc_carried_flat_tp_and_pb"
+    sc_both = _build_three_account_replacement_scenario(sub_both)
+    tp_row_both, pb_row_both, pb_totals_both = _build_carried_flat_cc_bff_payload(sc_both)
+    sc_both["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][1] = tp_row_both
+    pb_data_both = sc_both["after_snapshot"]["portfolio_book"]["data"]
+    pb_data_both["persona_breakdown"][1] = pb_row_both
+    pb_data_both["totalCash"] = pb_totals_both["totalCash"]
+    pb_data_both["as_of"] = pb_totals_both["as_of"]
+    pb_data_both["summary"].update({"total_cash": pb_totals_both["totalCash"], "as_of": pb_totals_both["as_of"]})
+    res_both = _run_continuity_cli(sub_both, sc_both)
+    assert res_both.returncode == 0, res_both.stdout + res_both.stderr
+    assert json.loads(res_both.stdout)["complete_proof"] is True
+
+    # 1a-4. Negative guards: non-flat rt-3b65a843 with pre-retirement as_of=12/02 02Z or flat rt-3252fa75 with arbitrary 12/08 as_of -> exit 77.
+    sub_nf = tmp_path / "hy_non_flat_carried_as_of_rejected"
+    sc_nf = _build_three_account_replacement_scenario(sub_nf)
+    sc_nf["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["as_of"] = "2026-12-02T02:00:00Z"
+    sc_nf["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["performance_context"]["as_of"] = "2026-12-02T02:00:00Z"
+    res_nf = _run_continuity_cli(sub_nf, sc_nf)
+    assert res_nf.returncode == 77, res_nf.stdout + res_nf.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_nf.stdout)["accounts"]}["rt-3b65a843"]["code"] == "bff_snapshot_time_unaligned"
+
+    sub_flat_bad = tmp_path / "cc_flat_arbitrary_pre_retire_as_of_rejected"
+    sc_flat_bad = _build_three_account_replacement_scenario(sub_flat_bad)
+    sc_flat_bad["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][1]["as_of"] = "2026-12-08T10:00:00Z"
+    res_flat_bad = _run_continuity_cli(sub_flat_bad, sc_flat_bad)
+    assert res_flat_bad.returncode == 77, res_flat_bad.stdout + res_flat_bad.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_flat_bad.stdout)["accounts"]}["rt-3252fa75"]["code"] == "bff_snapshot_time_unaligned"
+
+    # 1b. Reverse direction: pnl_snapshot metrics.pnl_as_of & metadata.valuation_as_of on rt-ad81501b & rt-3252fa75.
+    def _qh_new_pnl_snap(*, pnl_as_of: str, valuation_as_of: str):
+        return {
+            "event_id": "ev-qh-snap-new",
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-qh-new",
+            "runtime_binding_id": "rb-qh-new",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-ad81501b",
+            "capital_pool_id": "pool-qh",
+            "deployment_stage": "paper",
+            "created_at": "2026-12-10T09:59:58Z",
+            "metadata": {
+                "runtime_binding_id": "rb-qh-new",
+                "valuation_as_of": valuation_as_of,
+                "paper_account": {
+                    "tenant_id": "tenant-dev",
+                    "runtime_id": "rt-ad81501b",
+                    "capital_pool_id": "pool-qh",
+                    "deployment_mode": "paper",
+                },
+            },
+            "metrics": {
+                "initial_cash": 100000.0,
+                "cash": 100439.29,
+                "fill_count": 2,
+                "open_position_count": 0,
+                "pnl": 439.29,
+                "pnl_as_of": pnl_as_of,
+            },
+        }
+
+    # Pre-fill valuation_as_of (01Z) cannot borrow future 02Z fill -> exit 1.
+    sub_early = tmp_path / "qh_pnl_as_of_01z_borrows_02z_fill"
+    sc_early = _build_three_account_replacement_scenario(sub_early)
+    sc_early["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {
+        "rb-qh-new": _qh_new_pnl_snap(pnl_as_of="2026-12-10T01:00:00Z", valuation_as_of="2026-12-10T01:00:00Z"),
+    }
+    res_early = _run_continuity_cli(sub_early, sc_early)
+    assert res_early.returncode == 1, res_early.stdout + res_early.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_early.stdout)["accounts"]}["rt-ad81501b"]["code"] == "committed_fill_history_gap"
+
+    # Future valuation_as_of after created_at (12/11 03Z > 12/10 09:59:58Z) -> exit 1 history_checkpoint_time_mismatch.
+    sub_future = tmp_path / "qh_pnl_as_of_next_day_03z"
+    sc_future = _build_three_account_replacement_scenario(sub_future)
+    sc_future["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {
+        "rb-qh-new": _qh_new_pnl_snap(pnl_as_of="2026-12-11T03:00:00Z", valuation_as_of="2026-12-11T03:00:00Z"),
+    }
+    res_future = _run_continuity_cli(sub_future, sc_future)
+    assert res_future.returncode == 1, res_future.stdout + res_future.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_future.stdout)["accounts"]}["rt-ad81501b"]["code"] == "history_checkpoint_time_mismatch"
+
+    # Mismatched pnl_as_of vs valuation_as_of -> exit 1 history_checkpoint_mismatch.
+    sub_mismatch = tmp_path / "qh_pnl_as_of_vs_valuation_as_of_mismatch"
+    sc_mismatch = _build_three_account_replacement_scenario(sub_mismatch)
+    sc_mismatch["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {
+        "rb-qh-new": _qh_new_pnl_snap(pnl_as_of="2026-12-10T02:00:00Z", valuation_as_of="2026-12-10T03:00:00Z"),
+    }
+    res_mismatch = _run_continuity_cli(sub_mismatch, sc_mismatch)
+    assert res_mismatch.returncode == 1, res_mismatch.stdout + res_mismatch.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_mismatch.stdout)["accounts"]}["rt-ad81501b"]["code"] == "history_checkpoint_mismatch"
+
+    # Valid aligned valuation_as_of == 12/10 02Z (rt-ad81501b) & 12/03 02Z (carried flat rt-3252fa75) -> exit 0.
+    sub_valid = tmp_path / "qh_and_cc_valid_valuation_as_of"
+    sc_valid = _build_three_account_replacement_scenario(sub_valid)
+    sc_valid["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {
+        "rb-qh-new": _qh_new_pnl_snap(pnl_as_of="2026-12-10T02:00:00Z", valuation_as_of="2026-12-10T02:00:00Z"),
+    }
+    sc_valid["after_snapshot"]["histories"]["rt-3252fa75"]["pnl_snapshots"] = {
+        "rb-cc-new": {
+            "event_id": "ev-cc-snap-new",
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-cc-new",
+            "runtime_binding_id": "rb-cc-new",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-3252fa75",
+            "capital_pool_id": "pool-cc",
+            "deployment_stage": "paper",
+            "created_at": "2026-12-10T09:59:58Z",
+            "metadata": {
+                "runtime_binding_id": "rb-cc-new",
+                "valuation_as_of": "2026-12-03T02:00:00Z",
+                "paper_account": {
+                    "tenant_id": "tenant-dev",
+                    "runtime_id": "rt-3252fa75",
+                    "capital_pool_id": "pool-cc",
+                    "deployment_mode": "paper",
+                },
+            },
+            "metrics": {
+                "initial_cash": 100000.0,
+                "cash": 100395.45,
+                "fill_count": 2,
+                "open_position_count": 0,
+                "pnl": 395.45,
+                "pnl_as_of": "2026-12-03T02:00:00Z",
+            },
+        },
+    }
+    res_valid = _run_continuity_cli(sub_valid, sc_valid)
+    assert res_valid.returncode == 0, res_valid.stdout + res_valid.stderr
+    assert json.loads(res_valid.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_enforces_direct_parent_retirement_on_multihop_lineage(tmp_path):
+    """Covers PR #8916 round-6 finding (2): A->B->C multi-hop enforces direct parent retirement for fills and checkpoints."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    def _build_abc_scenario(
+        name: str,
+        *,
+        c_fill_at: str,
+        c_snap: dict | None = None,
+    ):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        retired_a = "2026-12-09T10:00:00Z"
+        retired_b = "2026-12-10T03:00:00Z"
+
+        # Rebuild rt-ad81501b after catalog/history/ledger as A (rb-qh-old) -> B (rb-qh-mid) -> C (rb-qh-new).
+        b3_a = next(b for b in sc["after_snapshot"]["bindings"] if b["binding_id"] == "rb-qh-old")
+        b3_a["retired_at"] = retired_a
+        b3_a["replacement_binding_id"] = "rb-qh-mid"
+        b3_b = _continuity_binding(
+            "rb-qh-mid", runtime_id="rt-ad81501b", pool_id="pool-qh", persona_id="persona-qh",
+            status="retired", effective_at=retired_a, retired_at=retired_b,
+            parent_id="rb-qh-old", replacement_kind="forward", replacement_binding_id="rb-qh-new",
+        )
+        b3_c = _continuity_binding(
+            "rb-qh-new", runtime_id="rt-ad81501b", pool_id="pool-qh", persona_id="persona-qh",
+            status="active", effective_at="2026-12-10T01:59:59Z",
+            parent_id="rb-qh-mid", replacement_kind="forward",
+        )
+        other_after = [b for b in sc["after_snapshot"]["bindings"] if b["runtime_id"] != "rt-ad81501b"]
+        sc["after_snapshot"]["bindings"] = [*other_after, b3_a, b3_b, b3_c]
+
+        qh_hist = sc["after_snapshot"]["histories"]["rt-ad81501b"]
+        qh_hist["binding_lineage"] = ["rb-qh-old", "rb-qh-mid", "rb-qh-new"]
+        qh_hist["bindings"] = [dict(b3_a), dict(b3_b), dict(b3_c)]
+        qh_hist["events"][1]["created_at"] = c_fill_at
+        if c_snap is not None:
+            qh_hist["pnl_snapshots"] = {"rb-qh-new": c_snap}
+
+        old_ledger_path = sc["after_root"] / paper_account_state_filename(b3_c)
+        if old_ledger_path.exists():
+            old_ledger_path.unlink()
+        new_ledger, _ = _write_continuity_ledger(
+            sc["after_root"], b3_c, sc["after_snapshot"]["bindings"], qh_hist,
+        )
+        pb_row = sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][2]
+        pb_row["last_fill_at"] = new_ledger["last_fill_at"]
+        tp_row = sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2]
+        tp_row["last_fill"]["at"] = new_ledger["last_fill_at"]
+        tp_row["performance_context"]["last_fill_at"] = new_ledger["last_fill_at"]
+        sc["after_snapshot"]["portfolio_book"]["data"]["last_fill_at"] = new_ledger["last_fill_at"]
+        return sub, sc
+
+    # Exact Codex counterexample: C effective 01:59:59Z, C fill 02:00:00Z while B retired at 03:00:00Z -> exit 1.
+    sub_early_fill, sc_early_fill = _build_abc_scenario("abc_c_fill_before_b_retired", c_fill_at="2026-12-10T02:00:00Z")
+    res_early_fill = _run_continuity_cli(sub_early_fill, sc_early_fill)
+    assert res_early_fill.returncode == 1, res_early_fill.stdout + res_early_fill.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_early_fill.stdout)["accounts"]}["rt-ad81501b"]["code"] == "successor_fill_before_retired_at"
+
+    # C pnl_snapshot created before direct parent B retired (02:30Z < 03:00Z) -> exit 1.
+    early_snap = {
+        "event_id": "ev-qh-c-early-snap",
+        "event_type": "pnl_snapshot",
+        "binding_id": "rb-qh-new",
+        "runtime_binding_id": "rb-qh-new",
+        "tenant_id": "tenant-dev",
+        "runtime_id": "rt-ad81501b",
+        "capital_pool_id": "pool-qh",
+        "deployment_stage": "paper",
+        "created_at": "2026-12-10T02:30:00Z",
+        "metadata": {
+            "runtime_binding_id": "rb-qh-new",
+            "paper_account": {
+                "tenant_id": "tenant-dev",
+                "runtime_id": "rt-ad81501b",
+                "capital_pool_id": "pool-qh",
+                "deployment_mode": "paper",
+            },
+        },
+        "metrics": {
+            "initial_cash": 100000.0,
+            "cash": 89985.75,
+            "fill_count": 1,
+            "open_position_count": 1,
+            "pnl": 0.0,
+        },
+    }
+    sub_early_snap, sc_early_snap = _build_abc_scenario(
+        "abc_c_snap_before_b_retired", c_fill_at="2026-12-10T03:05:00Z", c_snap=early_snap,
+    )
+    res_early_snap = _run_continuity_cli(sub_early_snap, sc_early_snap)
+    assert res_early_snap.returncode == 1, res_early_snap.stdout + res_early_snap.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_early_snap.stdout)["accounts"]}["rt-ad81501b"]["code"] == "history_checkpoint_time_mismatch"
+
+    # Legal slight effective_at overlap (C effective 01:59:59Z < B retired 03Z) with fill after B retired (03:05Z) -> exit 0.
+    sub_ok, sc_ok = _build_abc_scenario("abc_legal_overlap_fill_after_b_retired", c_fill_at="2026-12-10T03:05:00Z")
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_verifies_local_predecessor_pnl_snapshot_with_ancestor(tmp_path):
+    """Covers PR #8916 round-6 finding (3): map_idx>0 predecessor pnl_snapshots lacking metadata.paper_account."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    def _build_hy_with_ancestor(name: str, *, include_anc_fill: bool = False, old_snap: dict | None = None):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        b_anc_before = _continuity_binding(
+            "rb-hy-anc", runtime_id="rt-3b65a843", pool_id="pool-hy", persona_id="persona-hy",
+            status="retired", effective_at="2026-11-15T01:00:00Z", retired_at="2026-12-01T01:00:00Z",
+            replacement_binding_id="rb-hy-old",
+        )
+        b_anc_after = dict(b_anc_before)
+
+        for snap_key in ("before_snapshot", "after_snapshot"):
+            cat = sc[snap_key]["bindings"]
+            old_b = next(b for b in cat if b["binding_id"] == "rb-hy-old")
+            old_b["metadata"]["replacement_kind"] = "forward"
+            old_b["metadata"]["replacement_parent_binding_id"] = "rb-hy-anc"
+            cat.insert(0, b_anc_before if snap_key == "before_snapshot" else b_anc_after)
+
+            hist = sc[snap_key]["histories"]["rt-3b65a843"]
+            hist["binding_lineage"] = ["rb-hy-anc", *hist["binding_lineage"]]
+            anc_copy = dict(b_anc_before if snap_key == "before_snapshot" else b_anc_after)
+            hist["bindings"] = [anc_copy, *hist["bindings"]]
+            if include_anc_fill:
+                anc_fill = _continuity_fill(
+                    "ev-hy-anc-1", binding_id="rb-hy-anc", runtime_id="rt-3b65a843", pool_id="pool-hy",
+                    symbol="0050.TWSE", quantity=10.0, price=190.0, created_at="2026-11-16T02:00:00Z",
+                    ledger_fill_count=1, fee=2.7,
+                    position_quantity_before=0.0, position_quantity_after=10.0, position_quantity=10.0,
+                    cash_before=100000.0, cash_after=98097.3, ledger_cash=98097.3,
+                )
+                hist["events"] = [anc_fill, *hist["events"]]
+                f1 = hist["events"][1]
+                f1["metadata"]["ledger_fill_count"] = 2
+                f1["metadata"]["position_quantity_before"] = 10.0
+                f1["metadata"]["position_quantity_after"] = 225.0
+                f1["metadata"]["position_quantity"] = 225.0
+                f1["metadata"]["cash_before"] = 98097.3
+                f1["metadata"]["cash_after"] = 55036.03
+                f1["metadata"]["ledger_cash"] = 55036.03
+                f1["metadata"]["paper_account"] = {
+                    "tenant_id": "tenant-dev", "runtime_id": "rt-3b65a843",
+                    "capital_pool_id": "pool-hy", "deployment_mode": "paper",
+                }
+
+        for snap_key, root_key in (("before_snapshot", "before_root"), ("after_snapshot", "after_root")):
+            cur_b = next(
+                b for b in sc[snap_key]["bindings"]
+                if b["runtime_id"] == "rt-3b65a843" and b["status"] in {"active", "paused"}
+            )
+            cur_p = sc[root_key] / paper_account_state_filename(cur_b)
+            if cur_p.exists():
+                cur_p.unlink()
+            _write_continuity_ledger(
+                sc[root_key], cur_b, sc[snap_key]["bindings"], sc[snap_key]["histories"]["rt-3b65a843"],
+            )
+
+        if old_snap is not None:
+            sc["after_snapshot"]["histories"]["rt-3b65a843"]["pnl_snapshots"] = {"rb-hy-old": old_snap}
+        return sub, sc
+
+    # 3a. Positive baseline without pnl_snapshots -> exit 0.
+    sub_base, sc_base = _build_hy_with_ancestor("hy_anc_zero_fill_baseline")
+    res_base = _run_continuity_cli(sub_base, sc_base)
+    assert res_base.returncode == 0, res_base.stdout + res_base.stderr
+    assert json.loads(res_base.stdout)["complete_proof"] is True
+
+    # 3b. Valid local rb-hy-old pnl_snapshot without paper_account (0-fill ancestor) -> exit 0.
+    valid_local_snap = {
+        "event_id": "ev-hy-old-local-snap",
+        "event_type": "pnl_snapshot",
+        "binding_id": "rb-hy-old",
+        "runtime_binding_id": "rb-hy-old",
+        "tenant_id": "tenant-dev",
+        "runtime_id": "rt-3b65a843",
+        "capital_pool_id": "pool-hy",
+        "deployment_stage": "paper",
+        "created_at": "2026-12-09T09:59:58Z",
+        "metadata": {
+            "runtime_binding_id": "rb-hy-old",
+            "position_facts": [
+                {"symbol": "0050.TWSE", "quantity": 215.0, "multiplier": 1.0, "mark_price": 200.0, "notional": 43000.0},
+            ],
+        },
+        "metrics": {
+            "initial_cash": 100000.0,
+            "cash": 56938.73,
+            "fill_count": 1,
+            "open_position_count": 1,
+            "pnl": -61.27,
+        },
+    }
+    sub_ok, sc_ok = _build_hy_with_ancestor("hy_anc_valid_local_snap", old_snap=valid_local_snap)
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+    # 3c. Exact Codex counterexample: bogus local rb-hy-old pnl_snapshot (cash=100k, open=0, position_facts=[]) -> exit 1.
+    bogus_local_snap = {
+        "event_id": "ev-hy-old-bogus-local-snap",
+        "event_type": "pnl_snapshot",
+        "binding_id": "rb-hy-old",
+        "runtime_binding_id": "rb-hy-old",
+        "tenant_id": "tenant-dev",
+        "runtime_id": "rt-3b65a843",
+        "capital_pool_id": "pool-hy",
+        "deployment_stage": "paper",
+        "created_at": "2026-12-09T09:59:58Z",
+        "metadata": {
+            "runtime_binding_id": "rb-hy-old",
+            "position_facts": [],
+        },
+        "metrics": {
+            "initial_cash": 100000.0,
+            "cash": 100000.0,
+            "fill_count": 1,
+            "open_position_count": 0,
+            "pnl": 0.0,
+        },
+    }
+    sub_bogus, sc_bogus = _build_hy_with_ancestor("hy_anc_bogus_local_snap", old_snap=bogus_local_snap)
+    res_bogus = _run_continuity_cli(sub_bogus, sc_bogus)
+    assert res_bogus.returncode == 1, res_bogus.stdout + res_bogus.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_bogus.stdout)["accounts"]}["rt-3b65a843"]["code"] == "history_checkpoint_mismatch"
+
+    # 3d. Ancestor HAS a fill + rb-hy-old lacks paper_account:
+    # matching carried state exits 77 attribution_missing, while contradicting both local & global exits 1.
+    def _sync_hy_bff_with_anc_fill(sc):
+        for snap_key in ("before_snapshot", "after_snapshot"):
+            tp_r = sc[snap_key]["trading_pulse"]["data"]["runtime_rows"][0]
+            tp_r["cash"] = 55036.03
+            tp_r["fill_count"] = 2
+            tp_r["total_trades"] = 2
+            tp_r["executed_trade_count"] = 2
+            tp_r["positions"] = [{"symbol": "0050.TWSE", "quantity": 225.0, "average_price": 199.555556}]
+            tp_r["telemetry_summary"]["executed_trade_count"] = 2
+            tp_r["telemetry_summary"]["metrics"]["total_trades"] = 2
+            tp_r["telemetry_summary"]["positions"] = tp_r["positions"]
+            tp_r["performance_context"]["cash"] = 55036.03
+            tp_r["performance_context"]["ledger_fill_count"] = 2
+            sc[snap_key]["trading_pulse"]["data"]["summary"]["total_trades"] = (
+                5 if snap_key == "before_snapshot" else 6
+            )
+            pb_r = sc[snap_key]["portfolio_book"]["data"]["persona_breakdown"][0]
+            pb_r["cash"] = 55036.03
+            pb_r["fill_count"] = 2
+            new_tot = round(
+                sum(r["cash"] for r in sc[snap_key]["portfolio_book"]["data"]["persona_breakdown"]), 6,
+            )
+            sc[snap_key]["portfolio_book"]["data"]["totalCash"] = new_tot
+            sc[snap_key]["portfolio_book"]["data"]["summary"]["total_cash"] = new_tot
+            sc[snap_key]["portfolio_book_holdings"]["data"]["items"][0]["quantity"] = 225.0
+            sc[snap_key]["portfolio_book_holdings"]["data"]["items"][0]["average_price"] = 199.555556
+
+    carried_snap_missing_pa = {
+        "event_id": "ev-hy-old-unattributed-snap",
+        "event_type": "pnl_snapshot",
+        "binding_id": "rb-hy-old",
+        "runtime_binding_id": "rb-hy-old",
+        "tenant_id": "tenant-dev",
+        "runtime_id": "rt-3b65a843",
+        "capital_pool_id": "pool-hy",
+        "deployment_stage": "paper",
+        "created_at": "2026-12-09T09:59:58Z",
+        "metadata": {
+            "runtime_binding_id": "rb-hy-old",
+            "position_facts": [
+                {"symbol": "0050.TWSE", "quantity": 225.0, "multiplier": 1.0, "mark_price": 200.0, "notional": 45000.0},
+            ],
+        },
+        "metrics": {
+            "initial_cash": 100000.0,
+            "cash": 55036.03,
+            "fill_count": 1,
+            "open_position_count": 1,
+            "pnl": -63.97,
+        },
+    }
+    sub_unattr, sc_unattr = _build_hy_with_ancestor(
+        "hy_anc_fill_plus_unattributed_old_snap", include_anc_fill=True, old_snap=carried_snap_missing_pa,
+    )
+    _sync_hy_bff_with_anc_fill(sc_unattr)
+    res_unattr = _run_continuity_cli(sub_unattr, sc_unattr)
+    assert res_unattr.returncode == 77, res_unattr.stdout + res_unattr.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_unattr.stdout)["accounts"]}["rt-3b65a843"]["code"] == "attribution_missing"
+
+    sub_both_bad, sc_both_bad = _build_hy_with_ancestor(
+        "hy_anc_fill_plus_bogus_old_snap", include_anc_fill=True, old_snap=bogus_local_snap,
+    )
+    _sync_hy_bff_with_anc_fill(sc_both_bad)
+    res_both_bad = _run_continuity_cli(sub_both_bad, sc_both_bad)
+    assert res_both_bad.returncode == 1, res_both_bad.stdout + res_both_bad.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_both_bad.stdout)["accounts"]}["rt-3b65a843"]["code"] == "history_checkpoint_mismatch"
+
+
+def test_paper_ledger_replacement_continuity_enforces_ledger_execution_prices_load_contract(tmp_path):
+    """Covers PR #8916 round-6 finding (4): persisted ledger must satisfy PaperExecutionAlgorithm._load_state execution_prices."""
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm,
+        paper_account_state_filename,
+    )
+
+    # 4a. Exact Codex counterexample: execution_prices={} on non-flat rt-3b65a843 successor ledger -> state_load_error & exit 1.
+    sub_empty = tmp_path / "hy_empty_execution_prices"
+    sc_empty = _build_three_account_replacement_scenario(sub_empty)
+    hy_new_b = next(b for b in sc_empty["after_snapshot"]["bindings"] if b["binding_id"] == "rb-hy-new")
+    hy_ledger_path = sc_empty["after_root"] / paper_account_state_filename(hy_new_b)
+    hy_payload = json.loads(hy_ledger_path.read_text(encoding="utf-8"))
+    hy_payload["execution_prices"] = {}
+    hy_ledger_path.write_text(json.dumps(hy_payload, sort_keys=True), encoding="utf-8")
+
+    # Confirm real PaperExecutionAlgorithm rejects the exact same ledger file with state_load_error.
+    algo = PaperExecutionAlgorithm(initial_cash=100000.0, state_path=str(hy_ledger_path))
+    load_err = algo.performance_ledger().get("state_load_error") or ""
+    assert "execution prices" in load_err and "0050.TWSE" in load_err, load_err
+
+    res_empty = _run_continuity_cli(sub_empty, sc_empty)
+    assert res_empty.returncode == 1, res_empty.stdout + res_empty.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_empty.stdout)["accounts"]}["rt-3b65a843"]["code"] == "ledger_execution_prices_mismatch"
+
+    # Single-point mode also rejects the unloadable ledger file.
+    probe_path = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+    after_snap_file = sub_empty / "single_after.json"
+    after_snap_file.write_text(json.dumps(sc_empty["after_snapshot"]), encoding="utf-8")
+    res_single = subprocess.run(
+        [
+            sys.executable, str(probe_path),
+            "--snapshot", str(after_snap_file),
+            "--state-root", str(sc_empty["after_root"]),
+        ],
+        cwd=probe_path.parents[2],
+        env={"PATH": os.environ.get("PATH", "")},
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert res_single.returncode == 1, res_single.stdout + res_single.stderr
+
+    # 4b. Non-positive execution_prices value -> exit 1 ledger_execution_prices_mismatch.
+    sub_zero_px = tmp_path / "hy_zero_execution_price"
+    sc_zero_px = _build_three_account_replacement_scenario(sub_zero_px)
+    hy_new_b2 = next(b for b in sc_zero_px["after_snapshot"]["bindings"] if b["binding_id"] == "rb-hy-new")
+    hy_ledger_path2 = sc_zero_px["after_root"] / paper_account_state_filename(hy_new_b2)
+    hy_payload2 = json.loads(hy_ledger_path2.read_text(encoding="utf-8"))
+    hy_payload2["execution_prices"] = {"0050.TWSE": 0.0}
+    hy_ledger_path2.write_text(json.dumps(hy_payload2, sort_keys=True), encoding="utf-8")
+    res_zero_px = _run_continuity_cli(sub_zero_px, sc_zero_px)
+    assert res_zero_px.returncode == 1, res_zero_px.stdout + res_zero_px.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_zero_px.stdout)["accounts"]}["rt-3b65a843"]["code"] == "ledger_execution_prices_mismatch"
+
+    # 4c. Flat rt-3252fa75 successor ledger with execution_prices={} remains valid -> exit 0.
+    sub_flat_ok = tmp_path / "cc_flat_empty_execution_prices_ok"
+    sc_flat_ok = _build_three_account_replacement_scenario(sub_flat_ok)
+    cc_new_b = next(b for b in sc_flat_ok["after_snapshot"]["bindings"] if b["binding_id"] == "rb-cc-new")
+    cc_ledger_path = sc_flat_ok["after_root"] / paper_account_state_filename(cc_new_b)
+    cc_payload = json.loads(cc_ledger_path.read_text(encoding="utf-8"))
+    cc_payload["execution_prices"] = {}
+    cc_ledger_path.write_text(json.dumps(cc_payload, sort_keys=True), encoding="utf-8")
+    res_flat_ok = _run_continuity_cli(sub_flat_ok, sc_flat_ok)
+    assert res_flat_ok.returncode == 0, res_flat_ok.stdout + res_flat_ok.stderr
+    assert json.loads(res_flat_ok.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_verifies_portfolio_book_summary_scope_as_of_and_coverage(tmp_path):
+    """Covers PR #8916 round-6 finding (5): portfolio_book.data.summary scope, as_of, and coverage verification."""
+    def _run_case(name: str, mutator, *, expected_exit: int, expected_code: str):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        rep = json.loads(res.stdout)
+        expected_status = "unverifiable" if expected_exit == 77 else "failed"
+        assert rep["status"] == expected_status, (name, rep)
+        assert all(a["status"] == expected_status and a["code"] == expected_code for a in rep["accounts"]), (name, rep)
+
+    # Exact Codex counterexamples: zeroed runtime_count / paper_runtime_count / telemetry_runtime_count -> exit 1.
+    for count_field in ("runtime_count", "paper_runtime_count", "telemetry_runtime_count"):
+        _run_case(
+            f"pb_summary_{count_field}_zero",
+            lambda sc, f=count_field: sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__(f, 0),
+            expected_exit=1,
+            expected_code="bff_portfolio_book_scope_mismatch",
+        )
+
+    # Exact Codex counterexample: summary.as_of 2026-11-11 contradicts data.as_of -> exit 1.
+    _run_case(
+        "pb_summary_as_of_contradicts_data_as_of",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__(
+            "as_of", "2026-11-11T10:00:00Z",
+        ),
+        expected_exit=1,
+        expected_code="bff_as_of_mismatch",
+    )
+
+    # Contradictory partial telemetry_runtime_count=2 while all 3 rows are valued current -> exit 1.
+    _run_case(
+        "pb_summary_telemetry_count_2_contradicts_3_valued_rows",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__(
+            "telemetry_runtime_count", 2,
+        ),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_scope_mismatch",
+    )
+
+    # Missing coverage metadata -> exit 77 bff_portfolio_book_coverage_unverified.
+    _run_case(
+        "pb_summary_missing",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"].pop("summary"),
+        expected_exit=77,
+        expected_code="bff_portfolio_book_coverage_unverified",
+    )
+    _run_case(
+        "pb_summary_missing_runtime_count",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["summary"].pop("runtime_count"),
+        expected_exit=77,
+        expected_code="bff_portfolio_book_coverage_unverified",
+    )
+
+    # Partial coverage with an extra unvalued 4th row (runtime_count=4, telemetry_runtime_count=3) -> exit 77 incomplete.
+    def _mutate_partial_coverage(sc):
+        pb_data = sc["after_snapshot"]["portfolio_book"]["data"]
+        pb_data["persona_breakdown"].append({
+            "persona_id": "persona-extra",
+            "runtime_id": "rt-extra-4",
+            "runtime_binding_id": "rb-extra-4",
+            "capital_pool_id": "pool-extra",
+            "deployment_stage": "paper",
+            "status": "paused",
+            "cash": None,
+            "fill_count": None,
+            "valuation_status": "unavailable",
+        })
+        pb_data["summary"].update({
+            "runtime_count": 4,
+            "paper_runtime_count": 4,
+            "paused_runtime_count": 3,
+            "telemetry_runtime_count": 3,
+        })
+
+    _run_case(
+        "pb_summary_partial_coverage_4_vs_3",
+        _mutate_partial_coverage,
+        expected_exit=77,
+        expected_code="bff_portfolio_book_coverage_incomplete",
+    )

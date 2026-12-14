@@ -177,19 +177,40 @@ def _compare_ledger_to_replay(ledger, identity, ids, history, expected):
         raise ValueError("paper_account_probe_fill_count_mismatch")
     positions = {item["symbol"]: float(item["quantity"]) for item in expected["positions"]}
     raw_holdings = ledger.get("holdings")
-    if not isinstance(raw_holdings, dict) or set(raw_holdings) != set(positions):
+    if not isinstance(raw_holdings, dict):
+        raise ValueError("paper_account_probe_holdings_mismatch")
+    restored_holdings = set()
+    for raw_sym, actual_qty in raw_holdings.items():
+        if not isinstance(raw_sym, str) or not raw_sym.strip():
+            raise ValueError("paper_account_probe_holdings_mismatch")
+        norm_sym = raw_sym.strip()
+        if norm_sym in restored_holdings or not _is_finite_number(actual_qty) or float(actual_qty) == 0.0:
+            raise ValueError("paper_account_probe_holdings_mismatch")
+        restored_holdings.add(norm_sym)
+    if restored_holdings != set(positions):
         raise ValueError("paper_account_probe_holdings_mismatch")
     for sym, expected_qty in positions.items():
         actual_qty = raw_holdings[sym]
-        if not _is_finite_number(actual_qty) or not math.isclose(
-            float(actual_qty), expected_qty, rel_tol=1e-12, abs_tol=1e-8,
-        ):
+        if not math.isclose(float(actual_qty), expected_qty, rel_tol=1e-12, abs_tol=1e-8):
             raise ValueError("paper_account_probe_holdings_mismatch")
+
+    raw_exec_prices = ledger.get("execution_prices", {})
+    if not isinstance(raw_exec_prices, dict):
+        raise ValueError("paper_account_probe_execution_prices_mismatch")
+    restored_prices = {}
+    for raw_sym, raw_px in raw_exec_prices.items():
+        if not isinstance(raw_sym, str) or not raw_sym.strip():
+            raise ValueError("paper_account_probe_execution_prices_mismatch")
+        norm_sym = raw_sym.strip()
+        if norm_sym in restored_prices or not _is_finite_number(raw_px) or float(raw_px) <= 0:
+            raise ValueError("paper_account_probe_execution_prices_mismatch")
+        restored_prices[norm_sym] = float(raw_px)
 
     raw_inst_positions = ledger.get("instrument_positions")
     if not isinstance(raw_inst_positions, list):
         raise ValueError("paper_account_probe_instrument_positions_mismatch")
     seen_keys = set()
+    open_futures_count = 0
     for pos in raw_inst_positions:
         if not isinstance(pos, dict):
             raise ValueError("paper_account_probe_instrument_positions_mismatch")
@@ -199,6 +220,7 @@ def _compare_ledger_to_replay(ledger, identity, ids, history, expected):
         sym = pos.get("symbol")
         status = pos.get("status")
         qty = pos.get("quantity")
+        raw_mark = pos.get("mark_price", 0.0)
         if (
             not isinstance(pbid, str) or pbid != ids[-1]
             or not isinstance(inst_id, str) or not inst_id.strip()
@@ -206,6 +228,7 @@ def _compare_ledger_to_replay(ledger, identity, ids, history, expected):
             or not isinstance(sym, str) or not sym.strip()
             or not isinstance(status, str) or not status.strip()
             or not _is_finite_number(qty)
+            or not _is_finite_number(raw_mark)
         ):
             raise ValueError("paper_account_probe_instrument_positions_mismatch")
         pos_key = (pbid, norm_u.strip(), inst_id.strip())
@@ -217,6 +240,18 @@ def _compare_ledger_to_replay(ledger, identity, ids, history, expected):
             raise ValueError("paper_account_probe_instrument_positions_mismatch")
         if status == "open" and not is_non_zero:
             raise ValueError("paper_account_probe_instrument_positions_mismatch")
+        if pos.get("kind") == "stock_future" and is_non_zero:
+            open_futures_count += 1
+        mark_val = float(raw_mark)
+        if mark_val > 0 and inst_id.strip() not in restored_prices:
+            restored_prices[inst_id.strip()] = mark_val
+
+    if raw_fill_count > 0 or restored_holdings:
+        missing_execution_prices = sorted(restored_holdings - set(restored_prices))
+        if missing_execution_prices:
+            raise ValueError("paper_account_probe_execution_prices_mismatch")
+    if len(restored_holdings) + open_futures_count > raw_fill_count:
+        raise ValueError("paper_account_probe_holdings_mismatch")
 
     actual_book = ledger_book_from_state(ledger)
     expected_book = ledger_book_from_state({
@@ -860,16 +895,39 @@ def _verify_history_checkpoints_and_initial_cash(
                 if raw_snap_open is not None and len(parsed_pos_facts[0]) != raw_snap_open:
                     raise _ContinuityFailure("history_checkpoint_mismatch")
 
+            map_idx = bid_index[map_bid]
+            prefix_ids = lineage_ids[:map_idx + 1]
+            prefix_id_set = set(prefix_ids)
+            parent_ret_dt = windows[lineage_ids[map_idx - 1]][1] if map_idx > 0 else None
+            b_eff, b_ret = windows[map_bid]
+            root_eff_dt = windows[lineage_ids[0]][0]
+
+            pnl_as_of_dt = None
+            raw_pnl_as_of = metrics_dict.get("pnl_as_of")
+            if raw_pnl_as_of is not None:
+                pnl_as_of_dt = _parse_utc_timestamp(raw_pnl_as_of)
+                if pnl_as_of_dt is None:
+                    raise _ContinuityFailure("history_checkpoint_invalid")
+            val_as_of_dt = None
+            raw_val_as_of = snap_meta.get("valuation_as_of")
+            if raw_val_as_of is not None:
+                val_as_of_dt = _parse_utc_timestamp(raw_val_as_of)
+                if val_as_of_dt is None:
+                    raise _ContinuityFailure("history_checkpoint_invalid")
+            if pnl_as_of_dt is not None and val_as_of_dt is not None and pnl_as_of_dt != val_as_of_dt:
+                raise _ContinuityFailure("history_checkpoint_mismatch")
+            val_dt = pnl_as_of_dt or val_as_of_dt
+
             snap_dt = None
             raw_created_at = snap.get("created_at")
             if raw_created_at not in (None, ""):
                 snap_dt = _parse_utc_timestamp(raw_created_at)
                 if snap_dt is None:
                     raise _ContinuityFailure("history_checkpoint_invalid")
-                b_eff, b_ret = windows[map_bid]
                 if (
                     snap_dt < b_eff
                     or (b_ret is not None and snap_dt > b_ret)
+                    or (parent_ret_dt is not None and snap_dt < parent_ret_dt)
                     or (
                         successor_id_set
                         and map_bid in successor_id_set
@@ -879,9 +937,15 @@ def _verify_history_checkpoints_and_initial_cash(
                 ):
                     raise _ContinuityFailure("history_checkpoint_time_mismatch")
 
-            map_idx = bid_index[map_bid]
-            prefix_ids = lineage_ids[:map_idx + 1]
-            prefix_id_set = set(prefix_ids)
+            if val_dt is not None and (
+                val_dt < root_eff_dt
+                or (b_ret is not None and val_dt > b_ret)
+                or (snap_dt is not None and val_dt > snap_dt)
+            ):
+                raise _ContinuityFailure("history_checkpoint_time_mismatch")
+
+            eval_dt = val_dt if val_dt is not None else snap_dt
+            is_successor_snap = bool(successor_id_set and map_bid in successor_id_set)
             global_count = bool(pa) and not pa_missing_field
             global_prefix_all = [
                 (ts, eid, ev)
@@ -893,11 +957,11 @@ def _verify_history_checkpoints_and_initial_cash(
                 for ts, eid, ev in sorted_events
                 if (ev.get("binding_id") or ev.get("runtime_binding_id") or "").strip() == map_bid
             ]
-            if snap_dt is not None:
-                global_eligible = [it for it in global_prefix_all if it[0] <= snap_dt]
-                global_strictly_before = [it for it in global_eligible if it[0] < snap_dt]
-                local_eligible = [it for it in local_bid_all if it[0] <= snap_dt]
-                local_strictly_before = [it for it in local_eligible if it[0] < snap_dt]
+            if eval_dt is not None:
+                global_eligible = [it for it in global_prefix_all if it[0] <= eval_dt]
+                global_strictly_before = [it for it in global_eligible if it[0] < eval_dt]
+                local_eligible = [it for it in local_bid_all if it[0] <= eval_dt]
+                local_strictly_before = [it for it in local_eligible if it[0] < eval_dt]
             else:
                 global_eligible = global_prefix_all
                 global_strictly_before = None
@@ -912,26 +976,47 @@ def _verify_history_checkpoints_and_initial_cash(
                     avail_upper = len(global_eligible) if global_count else len(local_eligible)
                     if count > avail_upper:
                         raise _ContinuityFailure("committed_fill_history_gap")
-                    if snap_dt is not None:
+                    if eval_dt is not None:
                         avail_lower = len(global_strictly_before) if global_count else len(local_strictly_before)
                         if count < avail_lower:
                             raise _ContinuityFailure("history_checkpoint_mismatch")
 
+            if val_dt is not None and snap_dt is not None:
+                scope_all = global_prefix_all if (global_count or is_successor_snap) else local_bid_all
+                strict_created_fills = [it for it in scope_all if it[0] < snap_dt]
+                if strict_created_fills and val_dt < strict_created_fills[-1][0]:
+                    raise _ContinuityFailure("history_checkpoint_time_mismatch")
+
+            prior_ancestor_fills_present = len(global_eligible) > len(local_eligible)
+            unattributable_local_predecessor = (
+                not global_count
+                and not is_successor_snap
+                and map_idx > 0
+                and prior_ancestor_fills_present
+            )
+
             snap_time_ambiguous = False
             snap_ca_ambiguous = False
-            if (
-                snap_dt is not None
-                and (global_count or map_idx == 0 or (successor_id_set and map_bid in successor_id_set))
-            ):
-                if global_count or (successor_id_set and map_bid in successor_id_set):
+            if eval_dt is not None:
+                if global_count or is_successor_snap:
                     strict_list, elig_list = global_strictly_before, global_eligible
+                    replay_lineage_ids = prefix_ids
+                    replay_prior_snaps = {
+                        k: v for k, v in raw_snaps.items()
+                        if k in prefix_id_set and k != map_bid
+                    }
                 else:
                     strict_list, elig_list = local_strictly_before, local_eligible
+                    replay_lineage_ids = prefix_ids if not prior_ancestor_fills_present else [map_bid]
+                    replay_prior_snaps = (
+                        {k: v for k, v in raw_snaps.items() if k in prefix_id_set and k != map_bid}
+                        if not prior_ancestor_fills_present else {}
+                    )
 
                 snap_ev_list = None
                 if len(strict_list) == len(elig_list):
                     snap_ev_list = [ev for _ts, _eid, ev in elig_list]
-                elif (global_count or map_idx == 0) and count is not None:
+                elif (global_count or not is_successor_snap) and count is not None:
                     if count == len(strict_list):
                         snap_ev_list = [ev for _ts, _eid, ev in strict_list]
                     elif count == len(elig_list):
@@ -942,12 +1027,12 @@ def _verify_history_checkpoints_and_initial_cash(
                     snap_time_ambiguous = True
 
                 snap_cas = []
-                snap_tw_date = _taiwan_date_str(snap_dt)
+                snap_tw_date = _taiwan_date_str(eval_dt)
                 ca_map = corporate_actions_by_id or {}
                 for ca in (ordered_corporate_actions or []):
                     _norm_ca, ca_ts = ca_map.get(ca["action_id"], (ca, None))
                     if ca_ts is not None:
-                        if ca_ts <= snap_dt:
+                        if ca_ts <= eval_dt:
                             snap_cas.append(ca)
                     else:
                         if ca["effective_date"] < snap_tw_date:
@@ -956,7 +1041,8 @@ def _verify_history_checkpoints_and_initial_cash(
                             snap_ca_ambiguous = True
 
                 has_legacy_non_strict = (
-                    map_idx == 0
+                    not global_count
+                    and not is_successor_snap
                     and any(
                         PaperExecutionAlgorithm._is_futures_fill_metadata(ev["metadata"])
                         or PaperExecutionAlgorithm._is_legacy_missing_cost_cash_fill(
@@ -966,19 +1052,20 @@ def _verify_history_checkpoints_and_initial_cash(
                     )
                 )
                 if not snap_ca_ambiguous and not has_legacy_non_strict:
-                    prior_snaps = {
-                        k: v for k, v in raw_snaps.items()
-                        if k in prefix_id_set and k != map_bid
-                    }
 
-                    def _check_snap_candidate(candidate_events):
+                    def _check_snap_candidate(
+                        candidate_events,
+                        *,
+                        cand_lineage_ids=replay_lineage_ids,
+                        cand_prior_snaps=replay_prior_snaps,
+                    ):
                         try:
                             snap_replay = PaperExecutionAlgorithm._replay_account_fills(
                                 identity,
-                                prefix_ids,
+                                cand_lineage_ids,
                                 candidate_events,
                                 expected_initial_cash,
-                                pnl_snapshots=prior_snaps or None,
+                                pnl_snapshots=cand_prior_snaps or None,
                                 corporate_actions=snap_cas or None,
                             )
                         except (ValueError, KeyError, TypeError) as exc:
@@ -1002,7 +1089,7 @@ def _verify_history_checkpoints_and_initial_cash(
                             _assert_positions_match(
                                 pf_holdings, expected_snap_holdings, "history_checkpoint_mismatch",
                             )
-                            snap_book = _ledger_book_by_symbol(snap_expected, prefix_ids)
+                            snap_book = _ledger_book_by_symbol(snap_expected, cand_lineage_ids)
                             snap_book_lookup = dict(snap_book)
                             for book_row in snap_book.values():
                                 iid = book_row.get("instrument_id")
@@ -1015,7 +1102,33 @@ def _verify_history_checkpoints_and_initial_cash(
                                     error_code="history_checkpoint_mismatch",
                                 )
 
-                    if snap_ev_list is not None:
+                    if unattributable_local_predecessor:
+                        prefix_prior_snaps = {
+                            k: v for k, v in raw_snaps.items()
+                            if k in prefix_id_set and k != map_bid
+                        }
+                        scope_specs = [
+                            (local_strictly_before, local_eligible, [map_bid], {}),
+                            (global_strictly_before, global_eligible, prefix_ids, prefix_prior_snaps),
+                        ]
+                        cand_runs = []
+                        for s_list, e_list, c_lineage, c_snaps in scope_specs:
+                            cand_runs.append(([ev for _ts, _eid, ev in e_list], c_lineage, c_snaps))
+                            if len(s_list) != len(e_list):
+                                cand_runs.append(([ev for _ts, _eid, ev in s_list], c_lineage, c_snaps))
+                        cand_failures = []
+                        for c_events, c_lineage, c_snaps in cand_runs:
+                            try:
+                                _check_snap_candidate(
+                                    c_events,
+                                    cand_lineage_ids=c_lineage,
+                                    cand_prior_snaps=c_snaps,
+                                )
+                            except _ContinuityFailure as exc:
+                                cand_failures.append(exc)
+                        if len(cand_failures) == len(cand_runs):
+                            raise cand_failures[0]
+                    elif snap_ev_list is not None:
                         _check_snap_candidate(snap_ev_list)
                     elif snap_time_ambiguous and strict_list is not None and elig_list is not None:
                         cand_lists = [
@@ -1044,7 +1157,8 @@ def _verify_history_checkpoints_and_initial_cash(
                 or not (snap.get("capital_pool_id") or "").strip()
                 or not (snap.get("deployment_stage") or "").strip()
                 or pa_missing_field
-                or (successor_id_set and map_bid in successor_id_set and not global_count)
+                or (is_successor_snap and not global_count)
+                or unattributable_local_predecessor
             ):
                 raise _ContinuityUnverifiable("attribution_missing")
             if (
@@ -1060,7 +1174,11 @@ def _verify_history_checkpoints_and_initial_cash(
                 raise _ContinuityUnverifiable("recorded_starting_cash_unavailable")
             if snap_ca_ambiguous:
                 raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
-            if snap_time_ambiguous or (snap_dt is not None and snap_dt > snapshot_captured_at_dt):
+            if (
+                snap_time_ambiguous
+                or (snap_dt is not None and snap_dt > snapshot_captured_at_dt)
+                or (val_dt is not None and val_dt > snapshot_captured_at_dt)
+            ):
                 raise _ContinuityUnverifiable("snapshot_time_unaligned")
 
     if (sorted_events or (isinstance(raw_snaps, dict) and raw_snaps)) and not recorded_cash_present:
@@ -1311,6 +1429,14 @@ def _validate_lineage_timeline(lineage):
     return windows
 
 
+def _lineage_parent_retired_map(lineage, windows):
+    parent_retired = {}
+    for idx, item in enumerate(lineage):
+        bid = item["binding_id"]
+        parent_retired[bid] = windows[lineage[idx - 1]["binding_id"]][1] if idx > 0 else None
+    return parent_retired
+
+
 def _verify_replacement_lineage(before_binding, before_catalog, after_binding, after_catalog, identity):
     from services.execution.lean_runtime.paper_runtime import verified_paper_account_lineage
 
@@ -1440,7 +1566,15 @@ def _sort_events_with_timestamps(events):
     return result
 
 
-def _validate_bff_meta(payload, *, is_after, retired_at_dt, binding_effective_at_dt, known_captured_at_dt):
+def _validate_bff_meta(
+    payload,
+    *,
+    is_after,
+    retired_at_dt,
+    binding_effective_at_dt,
+    known_captured_at_dt,
+    parent_retired_at_dt=None,
+):
     if not isinstance(payload, dict):
         raise _ContinuityUnverifiable("bff_readback_missing")
     meta = payload.get("meta")
@@ -1469,6 +1603,8 @@ def _validate_bff_meta(payload, *, is_after, retired_at_dt, binding_effective_at
             raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
     else:
         if snap_at > retired_at_dt:
+            raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+        if parent_retired_at_dt is not None and snap_at < parent_retired_at_dt:
             raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
     return snap_at
 
@@ -2047,6 +2183,188 @@ def _verify_portfolio_book_total_cash(pb_data):
         raise _ContinuityUnverifiable("bff_surface_unavailable")
 
 
+def _verify_portfolio_book_summary(pb_data, *, pb_snap_at):
+    deferred_unverifiable = None
+    try:
+        _verify_portfolio_book_total_cash(pb_data)
+    except _ContinuityUnverifiable as exc:
+        deferred_unverifiable = exc
+
+    raw_summary = pb_data.get("summary")
+    if raw_summary is not None and not isinstance(raw_summary, dict):
+        raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+    pb_summary = raw_summary or {}
+    rows = pb_data.get("persona_breakdown") or []
+    actual_row_count = len(rows)
+
+    for data_key, sum_key in (
+        ("totalNav", "total_nav"),
+        ("grossExposure", "gross_exposure"),
+        ("leverage", "leverage"),
+        ("unrealizedPnl", "unrealized_pnl"),
+        ("pnlToday", "pnl_today"),
+        ("total_pnl", "total_pnl"),
+    ):
+        if data_key in pb_data and sum_key in pb_summary:
+            d_val = pb_data.get(data_key)
+            s_val = pb_summary.get(sum_key)
+            if d_val is not None and not _is_finite_number(d_val):
+                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+            if s_val is not None and not _is_finite_number(s_val):
+                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+            if (d_val is None) != (s_val is None):
+                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+            if d_val is not None and not math.isclose(
+                float(d_val), float(s_val), rel_tol=1e-9, abs_tol=1e-5,
+            ):
+                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    if "unavailable_reasons" in pb_data and "unavailable_reasons" in pb_summary:
+        if (
+            not isinstance(pb_data["unavailable_reasons"], dict)
+            or not isinstance(pb_summary["unavailable_reasons"], dict)
+            or pb_data["unavailable_reasons"] != pb_summary["unavailable_reasons"]
+        ):
+            raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    raw_data_as_of = pb_data.get("as_of")
+    raw_sum_as_of = pb_summary.get("as_of")
+    if raw_data_as_of is not None and not isinstance(raw_data_as_of, str):
+        raise _ContinuityFailure("bff_as_of_mismatch")
+    if raw_sum_as_of is not None and not isinstance(raw_sum_as_of, str):
+        raise _ContinuityFailure("bff_as_of_mismatch")
+    data_as_of_dt = None
+    if isinstance(raw_data_as_of, str) and raw_data_as_of.strip():
+        data_as_of_dt = _parse_utc_timestamp(raw_data_as_of)
+        if data_as_of_dt is None:
+            raise _ContinuityFailure("bff_as_of_mismatch")
+    sum_as_of_dt = None
+    if isinstance(raw_sum_as_of, str) and raw_sum_as_of.strip():
+        sum_as_of_dt = _parse_utc_timestamp(raw_sum_as_of)
+        if sum_as_of_dt is None:
+            raise _ContinuityFailure("bff_as_of_mismatch")
+    if "as_of" in pb_summary:
+        if "as_of" in pb_data and (raw_sum_as_of in (None, "")) != (raw_data_as_of in (None, "")):
+            raise _ContinuityFailure("bff_as_of_mismatch")
+        if data_as_of_dt is not None and sum_as_of_dt is not None and sum_as_of_dt != data_as_of_dt:
+            raise _ContinuityFailure("bff_as_of_mismatch")
+
+    row_as_of_dts = []
+    all_rows_have_as_of = bool(rows)
+    for r in rows:
+        if not isinstance(r, dict):
+            all_rows_have_as_of = False
+            continue
+        r_as_of = r.get("as_of")
+        if r_as_of in (None, ""):
+            all_rows_have_as_of = False
+            continue
+        if not isinstance(r_as_of, str):
+            raise _ContinuityFailure("bff_as_of_mismatch")
+        r_dt = _parse_utc_timestamp(r_as_of)
+        if r_dt is None:
+            raise _ContinuityFailure("bff_as_of_mismatch")
+        row_as_of_dts.append(r_dt)
+    agg_as_of_dt = data_as_of_dt or sum_as_of_dt
+    if agg_as_of_dt is not None and row_as_of_dts:
+        max_row_as_of = max(row_as_of_dts)
+        if agg_as_of_dt < max_row_as_of:
+            raise _ContinuityFailure("bff_as_of_mismatch")
+        if all_rows_have_as_of and len(row_as_of_dts) == len(rows) and agg_as_of_dt != max_row_as_of:
+            raise _ContinuityFailure("bff_as_of_mismatch")
+
+    raw_lt = pb_summary.get("latest_telemetry_at")
+    parsed_lt = None
+    if raw_lt not in (None, ""):
+        if not isinstance(raw_lt, str):
+            raise _ContinuityFailure("bff_as_of_mismatch")
+        parsed_lt = _parse_utc_timestamp(raw_lt)
+        if parsed_lt is None:
+            raise _ContinuityFailure("bff_as_of_mismatch")
+        if agg_as_of_dt is not None and parsed_lt < agg_as_of_dt:
+            raise _ContinuityFailure("bff_as_of_mismatch")
+
+    def _require_nonneg_int(val):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+        return val
+
+    raw_rt_cnt = pb_summary.get("runtime_count")
+    if raw_rt_cnt is not None:
+        if _require_nonneg_int(raw_rt_cnt) != actual_row_count:
+            raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    stages = [
+        str(r.get("deployment_stage") or r.get("deployment_mode") or "").strip().lower()
+        if isinstance(r, dict) else ""
+        for r in rows
+    ]
+    all_have_stage = all(bool(s) for s in stages)
+    for sum_field, target_stage in (("paper_runtime_count", "paper"), ("live_runtime_count", "live")):
+        raw_cnt = pb_summary.get(sum_field)
+        if raw_cnt is not None:
+            cnt = _require_nonneg_int(raw_cnt)
+            known_stage_cnt = sum(1 for s in stages if s == target_stage)
+            if (all_have_stage and cnt != known_stage_cnt) or cnt < known_stage_cnt or cnt > actual_row_count:
+                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    statuses = [
+        str(r.get("status") or "").strip().lower()
+        if isinstance(r, dict) else ""
+        for r in rows
+    ]
+    all_have_status = all(bool(s) for s in statuses)
+    for sum_field, status_set in (
+        ("active_runtime_count", {"active", "running", "healthy"}),
+        ("paused_runtime_count", {"paused", "pending_pause"}),
+    ):
+        raw_cnt = pb_summary.get(sum_field)
+        if raw_cnt is not None:
+            cnt = _require_nonneg_int(raw_cnt)
+            known_status_cnt = sum(1 for s in statuses if s in status_set)
+            if (all_have_status and cnt != known_status_cnt) or cnt < known_status_cnt or cnt > actual_row_count:
+                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    raw_tel_cnt = pb_summary.get("telemetry_runtime_count")
+    if raw_tel_cnt is not None:
+        tel_cnt = _require_nonneg_int(raw_tel_cnt)
+        valued_rows = sum(
+            1 for r in rows
+            if isinstance(r, dict)
+            and (r.get("valuation_status") in {"current", "last_valued_sample"} or _is_finite_number(r.get("cash")))
+        )
+        if tel_cnt > actual_row_count or tel_cnt < valued_rows:
+            raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    for sum_field, row_key in (("trading_persona_count", "persona_id"), ("trading_pool_count", "capital_pool_id")):
+        raw_cnt = pb_summary.get(sum_field)
+        if raw_cnt is not None:
+            cnt = _require_nonneg_int(raw_cnt)
+            distinct_vals = {
+                str(r.get(row_key)).strip()
+                for r in rows
+                if isinstance(r, dict) and isinstance(r.get(row_key), str) and r.get(row_key).strip()
+            }
+            if cnt < len(distinct_vals):
+                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    if raw_summary is None:
+        return _ContinuityUnverifiable("bff_portfolio_book_coverage_unverified")
+    if (
+        raw_rt_cnt is None
+        or pb_summary.get("paper_runtime_count") is None
+        or raw_tel_cnt is None
+        or "as_of" not in pb_summary
+        or (pb_summary.get("as_of") in (None, "") and raw_data_as_of in (None, ""))
+    ):
+        return _ContinuityUnverifiable("bff_portfolio_book_coverage_unverified")
+    if raw_tel_cnt < raw_rt_cnt:
+        return _ContinuityUnverifiable("bff_portfolio_book_coverage_incomplete")
+    if parsed_lt is not None and parsed_lt > pb_snap_at:
+        return _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+    return deferred_unverifiable
+
+
 def _ledger_book_by_symbol(ledger_dict, lineage_ids):
     from services.execution.lean_runtime.paper_runtime import ledger_book_from_state
 
@@ -2258,6 +2576,7 @@ def _verify_bff_as_of(
     binding_effective_at_dt,
     last_event_ts,
     bff_snap_at,
+    allow_carried_flat=False,
 ):
     if raw_as_of in (None, ""):
         raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
@@ -2270,16 +2589,21 @@ def _verify_bff_as_of(
             raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
         if parsed_sec != parsed:
             raise _ContinuityFailure("bff_as_of_mismatch")
-    if parsed < binding_effective_at_dt or parsed > bff_snap_at:
+    if parsed > bff_snap_at:
         raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
-    if is_after:
-        if parsed < retired_at_dt:
-            raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
-    else:
-        if parsed > retired_at_dt:
-            raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+    if not is_after and parsed > retired_at_dt:
+        raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
     if last_event_ts is not None and parsed < last_event_ts:
         raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+    carried_flat_ok = bool(
+        allow_carried_flat and last_event_ts is not None and parsed == last_event_ts
+    )
+    if not carried_flat_ok:
+        if parsed < binding_effective_at_dt:
+            raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+        if is_after and parsed < retired_at_dt:
+            raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+    return parsed
 
 
 def _split_csv_filter(value, *, lower=False):
@@ -2488,6 +2812,7 @@ def _verify_bff_readbacks(
     baseline_holdings,
     retired_at_dt,
     binding_effective_at_dt,
+    parent_retired_at_dt=None,
     pb_last_fill_out=None,
     pb_snap_at_out=None,
 ):
@@ -2527,6 +2852,7 @@ def _verify_bff_readbacks(
             tp_snap_at = _validate_bff_meta(
                 tp, is_after=is_after, retired_at_dt=retired_at_dt,
                 binding_effective_at_dt=binding_effective_at_dt, known_captured_at_dt=known_captured_at_dt,
+                parent_retired_at_dt=parent_retired_at_dt,
             )
             tp_data = tp.get("data")
             if not isinstance(tp_data, dict) or not isinstance(tp_data.get("runtime_rows"), list):
@@ -2756,6 +3082,7 @@ def _verify_bff_readbacks(
                         ):
                             pending_tp_summary_time_unaligned = True
 
+                allow_carried_tp = bool(not cand_holdings and cand_last_ts is not None)
                 if raw_perf_ctx is not None:
                     pc_snap_dt = _parse_utc_timestamp(perf_ctx.get("snapshot_at"))
                     if (
@@ -2776,6 +3103,7 @@ def _verify_bff_readbacks(
                             binding_effective_at_dt=binding_effective_at_dt,
                             last_event_ts=cand_last_ts,
                             bff_snap_at=tp_snap_at,
+                            allow_carried_flat=allow_carried_tp,
                         )
                 for ts_val in (
                     perf_ctx.get("latest_report_at"),
@@ -2838,6 +3166,7 @@ def _verify_bff_readbacks(
                     binding_effective_at_dt=binding_effective_at_dt,
                     last_event_ts=cand_last_ts,
                     bff_snap_at=tp_snap_at,
+                    allow_carried_flat=allow_carried_tp,
                 )
 
                 exec_count = row.get("executed_trade_count")
@@ -2934,6 +3263,7 @@ def _verify_bff_readbacks(
             pb_snap_at = _validate_bff_meta(
                 pb, is_after=is_after, retired_at_dt=retired_at_dt,
                 binding_effective_at_dt=binding_effective_at_dt, known_captured_at_dt=known_captured_at_dt,
+                parent_retired_at_dt=parent_retired_at_dt,
             )
             pb_data = pb.get("data")
             if not isinstance(pb_data, dict) or not isinstance(pb_data.get("persona_breakdown"), list):
@@ -3048,23 +3378,43 @@ def _verify_bff_readbacks(
                     known_captured_at_dt=known_captured_at_dt,
                     pb_snap_at=pb_snap_at,
                 )
-                if pb_data.get("as_of") not in (None, ""):
-                    _verify_bff_as_of(
-                        pb_data.get("as_of"),
-                        is_after=is_after,
-                        retired_at_dt=retired_at_dt,
-                        binding_effective_at_dt=binding_effective_at_dt,
-                        last_event_ts=cand_last_ts,
-                        bff_snap_at=pb_snap_at,
-                    )
-                _verify_bff_as_of(
+                allow_carried_pb = bool(not cand_holdings and cand_last_ts is not None)
+                row_as_of_dt = _verify_bff_as_of(
                     row.get("as_of"),
                     is_after=is_after,
                     retired_at_dt=retired_at_dt,
                     binding_effective_at_dt=binding_effective_at_dt,
                     last_event_ts=cand_last_ts,
                     bff_snap_at=pb_snap_at,
+                    allow_carried_flat=allow_carried_pb,
                 )
+                if pb_data.get("as_of") not in (None, ""):
+                    pb_as_of_dt = _parse_utc_timestamp(pb_data.get("as_of"))
+                    if pb_as_of_dt is None:
+                        raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+                    if pb_as_of_dt < row_as_of_dt:
+                        raise _ContinuityFailure("bff_as_of_mismatch")
+                    if (
+                        pb_as_of_dt > pb_snap_at
+                        or (not is_after and pb_as_of_dt > retired_at_dt)
+                        or (cand_last_ts is not None and pb_as_of_dt < cand_last_ts)
+                    ):
+                        raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+                    if pb_as_of_dt < binding_effective_at_dt or (is_after and pb_as_of_dt < retired_at_dt):
+                        row_as_of_dts = []
+                        for r in pb_data["persona_breakdown"]:
+                            if isinstance(r, dict) and r.get("as_of") not in (None, ""):
+                                r_dt = _parse_utc_timestamp(r.get("as_of"))
+                                if r_dt is None:
+                                    raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+                                row_as_of_dts.append(r_dt)
+                        if not (
+                            allow_carried_pb
+                            and row_as_of_dts
+                            and max(row_as_of_dts) == pb_as_of_dt
+                            and all(r_dt <= pb_as_of_dt for r_dt in row_as_of_dts)
+                        ):
+                            raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
                 cash = row.get("cash")
                 if not _is_finite_number(cash):
                     raise _ContinuityUnverifiable("bff_portfolio_book_cash_missing")
@@ -3094,9 +3444,11 @@ def _verify_bff_readbacks(
                 )
             except _ContinuityUnverifiable as exc:
                 pb_unverifiable = exc
-            _verify_portfolio_book_total_cash(pb_data)
+            pb_summary_unverifiable = _verify_portfolio_book_summary(pb_data, pb_snap_at=pb_snap_at)
             if pb_unverifiable is not None:
                 raise pb_unverifiable
+            if pb_summary_unverifiable is not None:
+                raise pb_summary_unverifiable
             if pb_missing_runtime_id or unattributed_pb_row or pb_missing_scope_attr:
                 pending_attribution_missing = True
         except _ContinuityUnverifiable as exc:
@@ -3109,6 +3461,7 @@ def _verify_bff_readbacks(
             pbh_snap_at = _validate_bff_meta(
                 pbh, is_after=is_after, retired_at_dt=retired_at_dt,
                 binding_effective_at_dt=binding_effective_at_dt, known_captured_at_dt=known_captured_at_dt,
+                parent_retired_at_dt=parent_retired_at_dt,
             )
             pbh_data = pbh.get("data")
             if not isinstance(pbh_data, dict) or not isinstance(pbh_data.get("items"), list):
@@ -3330,12 +3683,17 @@ def _audit_single_replacement_account(
     after_ids = [item["binding_id"] for item in after_lineage]
     before_id_set = set(before_ids)
     successor_id_set = set(after_ids[len(before_ids):])
+    before_parent_retired = _lineage_parent_retired_map(before_lineage, before_windows)
+    after_parent_retired = _lineage_parent_retired_map(after_lineage, after_windows)
 
     for ts, _eid, event in sorted_before:
         ebid = _verify_event_attribution(event, identity, expected_persona=expected_persona)
         if ebid not in before_id_set:
             raise _ContinuityFailure("forward_lineage_mismatch")
         b_eff, b_ret = before_windows[ebid]
+        p_ret = before_parent_retired[ebid]
+        if p_ret is not None and ts < p_ret:
+            raise _ContinuityFailure("successor_fill_before_retired_at")
         if ts < b_eff:
             raise _ContinuityFailure("fill_before_binding_effective_at")
         if b_ret is not None and ts > b_ret:
@@ -3350,6 +3708,9 @@ def _audit_single_replacement_account(
         ebid = _verify_event_attribution(event, identity, expected_persona=expected_persona)
         if ebid in before_id_set:
             b_eff, b_ret = after_windows[ebid]
+            p_ret = after_parent_retired[ebid]
+            if p_ret is not None and ts < p_ret:
+                raise _ContinuityFailure("successor_fill_before_retired_at")
             if ts < b_eff:
                 raise _ContinuityFailure("fill_before_binding_effective_at")
             if (b_ret is not None and ts > b_ret) or ts > retired_at_dt:
@@ -3360,7 +3721,8 @@ def _audit_single_replacement_account(
             sorted_pre_retire.append((ts, eid, event))
         elif ebid in successor_id_set:
             b_eff, b_ret = after_windows[ebid]
-            if ts < retired_at_dt:
+            p_ret = after_parent_retired[ebid]
+            if ts < retired_at_dt or (p_ret is not None and ts < p_ret):
                 raise _ContinuityFailure("successor_fill_before_retired_at")
             if ts < b_eff:
                 raise _ContinuityFailure("fill_before_binding_effective_at")
@@ -3592,6 +3954,9 @@ def _audit_single_replacement_account(
     before_holdings = dict(before_ledger.get("holdings") or {})
 
     pending_unverifiable = pending_fill_unverifiable
+    before_parent_retired_at_dt = before_parent_retired[before_binding["binding_id"]]
+    after_parent_retired_at_dt = after_parent_retired[after_binding["binding_id"]]
+    after_predecessor_id_set = set(after_ids[:-1])
     if before_bff:
         try:
             _verify_bff_readbacks(
@@ -3621,6 +3986,7 @@ def _audit_single_replacement_account(
                 baseline_holdings=before_holdings,
                 retired_at_dt=retired_at_dt,
                 binding_effective_at_dt=before_eff_dt,
+                parent_retired_at_dt=before_parent_retired_at_dt,
                 pb_last_fill_out=before_pb_last_fill_out,
                 pb_snap_at_out=before_pb_snap_at_out,
             )
@@ -3638,7 +4004,7 @@ def _audit_single_replacement_account(
             expected_persona=expected_persona,
             expected_binding_status=after_binding["status"],
             before_binding_id=before_binding["binding_id"],
-            before_id_set=before_id_set,
+            before_id_set=after_predecessor_id_set,
             expected_binding_id=after_binding["binding_id"],
             expected_binding=after_binding,
             lineage_ids=after_ids,
@@ -3654,7 +4020,7 @@ def _audit_single_replacement_account(
             baseline_captured_at_dt=after_captured_at_dt,
             baseline_ledger=after_ledger,
             baseline_holdings=after_holdings,
-            retired_at_dt=retired_at_dt,
+            retired_at_dt=after_parent_retired_at_dt,
             binding_effective_at_dt=after_eff_dt,
             pb_last_fill_out=after_pb_last_fill_out,
             pb_snap_at_out=after_pb_snap_at_out,
