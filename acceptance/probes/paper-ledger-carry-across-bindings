@@ -1424,6 +1424,35 @@ def _parse_utc_timestamp(value):
     return parsed.astimezone(timezone.utc)
 
 
+def _binding_effective_at_aligned(
+    metadata, *, window, created_at, error_cls=_ContinuityFailure, error_code="binding_effective_at_mismatch",
+):
+    """Check an event's declared binding effective time (every form telemetry/runtime_summary reads).
+
+    Omitted is legacy-compatible. A declaration that differs from the owning binding's
+    window, or postdates the event citing it, fails; an unreadable one returns False.
+    """
+    if not isinstance(metadata, dict):
+        return True
+    claims = [metadata.get("runtime_binding_effective_at"), metadata.get("binding_effective_at")]
+    claims += [
+        metadata[key].get("effective_at")
+        for key in ("runtime_binding", "binding")
+        if isinstance(metadata.get(key), dict)
+    ]
+    event_dt = _parse_utc_timestamp(created_at)
+    aligned = True
+    for claim in claims:
+        if claim in (None, ""):
+            continue
+        declared = _parse_utc_timestamp(claim)
+        if declared is None:
+            aligned = False
+        elif (window is not None and declared != window[0]) or (event_dt is not None and declared > event_dt):
+            raise error_cls(error_code)
+    return aligned
+
+
 def _cash_share_instrument_id_matches_symbol(symbol, instrument_id):
     from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
 
@@ -1883,6 +1912,7 @@ def _reconcile_ledger_pending_fill_publications(
     snapshot_captured_at_dt=None,
     expected_persona=None,
     expected_gov_by_bid=None,
+    windows=None,
 ):
     from services.execution.lean_runtime.paper_runtime import CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
 
@@ -1928,6 +1958,23 @@ def _reconcile_ledger_pending_fill_publications(
             raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
         seen_pending_eids.add(eid)
         ev_type = rec["event_type"]
+        # Redelivery lets record metadata override the emitter's own declaration.
+        rec_meta = rec.get("metadata") or {}
+        hev = history_fills_by_id.get(eid, (None, {}))[1]
+        owner_bid = (
+            rec_meta.get("binding_id")
+            or rec_meta.get("runtime_binding_id")
+            or rec_meta.get("persona_binding_id")
+            or hev.get("binding_id")
+            or hev.get("runtime_binding_id")
+            or ids[-1]
+        ).strip()
+        if not _binding_effective_at_aligned(
+            rec_meta,
+            window=(windows or {}).get(owner_bid),
+            created_at=rec.get("created_at") or hev.get("created_at"),
+        ) and pending_unverifiable is None:
+            pending_unverifiable = "attribution_missing"
         if ev_type == "paper_fill_simulated":
             if eid in history_fills_by_id:
                 ev_ts, hev = history_fills_by_id[eid]
@@ -2292,6 +2339,11 @@ def _verify_ledger_pending_performance_pair(
             or (is_successor and not (isinstance(pa, dict) and not pa_missing_field))
         ):
             pair_attribution_missing = True
+        if windows and not _binding_effective_at_aligned(
+            meta, window=windows.get(binding_id), created_at=payload.get("created_at"),
+            error_cls=error_cls, error_code=error_code,
+        ):
+            pair_attribution_missing = True
 
         leg_records[leg_name] = {
             "payload": payload,
@@ -2568,6 +2620,7 @@ def _verify_ledger_against_history(
             snapshot_captured_at_dt=snapshot_captured_at_dt,
             expected_persona=expected_persona,
             expected_gov_by_bid=expected_gov_by_bid,
+            windows=windows,
         )
     )
 
@@ -2709,6 +2762,7 @@ def _verify_event_attribution(
     expected_gov_by_bid=None,
     observed_event_gov_by_bid=None,
     missing_attribution=None,
+    windows=None,
 ):
     if not isinstance(event, dict):
         raise _ContinuityFailure("history_attribution_mismatch")
@@ -2841,6 +2895,12 @@ def _verify_event_attribution(
         error_cls=_ContinuityFailure,
         error_code="history_attribution_mismatch",
     )
+    if not _binding_effective_at_aligned(
+        meta, window=(windows or {}).get(bid), created_at=event.get("created_at"),
+    ):
+        if missing_attribution is None:
+            raise _ContinuityUnverifiable("attribution_missing")
+        missing_attribution.append("runtime_binding_effective_at")
     if bid is None:
         if missing_attribution is None:
             raise _ContinuityUnverifiable("attribution_missing")
@@ -3332,6 +3392,10 @@ def _verify_history_checkpoints_and_initial_cash(
                 and prior_ancestor_fills_present
             )
 
+            effective_at_aligned = _binding_effective_at_aligned(
+                snap_meta, window=windows[map_bid], created_at=raw_created_at,
+            )
+
             snap_time_ambiguous = False
             snap_ca_ambiguous = False
             if eval_dt is not None:
@@ -3496,6 +3560,7 @@ def _verify_history_checkpoints_and_initial_cash(
                 or pa_missing_field
                 or (is_successor_snap and not global_count)
                 or unattributable_local_predecessor
+                or not effective_at_aligned
             ):
                 raise _ContinuityUnverifiable("attribution_missing")
             if (
@@ -7513,6 +7578,7 @@ def _audit_single_replacement_account(
             expected_gov_by_bid=observed_gov_by_bid,
             observed_event_gov_by_bid=observed_event_gov_by_bid,
             missing_attribution=missing_attribution,
+            windows=before_windows,
         )
         if ebid is None:
             continue
@@ -7540,6 +7606,7 @@ def _audit_single_replacement_account(
             expected_gov_by_bid=observed_gov_by_bid,
             observed_event_gov_by_bid=observed_event_gov_by_bid,
             missing_attribution=missing_attribution,
+            windows=after_windows,
         )
         if ebid is None:
             continue

@@ -10473,6 +10473,8 @@ def test_paper_ledger_replacement_continuity_verifies_pending_fill_redelivery_me
         ("meta_order_type_limit", lambda rec: rec["metadata"].__setitem__("order_type", "limit")),
         ("meta_paper_account_stripped", lambda rec: rec["metadata"].pop("paper_account", None)),
         ("meta_ledger_fill_count_stripped", lambda rec: rec["metadata"].pop("ledger_fill_count", None)),
+        ("meta_binding_effective_at_conflict", lambda rec: rec["metadata"].__setitem__(
+            "runtime_binding_effective_at", "2026-12-10T03:00:00Z")),
     ]
     for name, mutator in mutations:
         sub = tmp_path / f"r15_f3_{name}"
@@ -10489,7 +10491,10 @@ def test_paper_ledger_replacement_continuity_verifies_pending_fill_redelivery_me
         assert by_rt["rt-ad81501b"] == {
             "runtime_id": "rt-ad81501b",
             "status": "failed",
-            "code": "ledger_pending_fill_publication_mismatch",
+            "code": (
+                "binding_effective_at_mismatch" if name == "meta_binding_effective_at_conflict"
+                else "ledger_pending_fill_publication_mismatch"
+            ),
         }, (name, report)
         assert by_rt["rt-3b65a843"]["status"] == "passed"
         assert by_rt["rt-3252fa75"]["status"] == "passed"
@@ -10590,6 +10595,21 @@ def test_paper_ledger_replacement_continuity_verifies_pending_performance_pair_f
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
     assert json.loads(res_ok.stdout)["complete_proof"] is True
     assert qh_path_ok.read_bytes() == written_ok
+
+    for name, declared, expected in (
+        ("same_instant_offset", "2026-12-09T18:00:00+08:00", (0, True)),
+        ("conflict", "2026-12-10T04:00:00Z", (1, False)),
+        ("unreadable", "not-a-time", (77, False)),
+    ):
+        for leg_name in ("pnl_snapshot", "drawdown_snapshot"):
+            sub_eff = tmp_path / f"pair_effective_at_{name}_{leg_name}"
+            sc_eff = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_eff))
+            pair_eff = _build_valid_qh_pair()
+            pair_eff["events"][leg_name]["payload"]["metadata"]["runtime_binding_effective_at"] = declared
+            _write_qh_pair(sc_eff, pair_eff)
+            res_eff = _run_continuity_cli(sub_eff, sc_eff)
+            report_eff = json.loads(res_eff.stdout)
+            assert (res_eff.returncode, report_eff["complete_proof"]) == expected, (name, leg_name, report_eff)
 
     # Exact Codex counterexamples -> exit 1 ledger_pending_performance_pair_mismatch, ledger file untouched.
     def _set_cc_top(leg_name: str):
@@ -11194,3 +11214,54 @@ def test_paper_ledger_replacement_continuity_conflict_beats_missing_binding_id(t
     assert (code, row["status"], row["code"]) == (77, "unverifiable", "attribution_missing")
     code, row = _run("missing_and_conflict", conflict)
     assert code == 1 and row["status"] == "failed", row
+
+
+@pytest.mark.parametrize(
+    "declare, expected",
+    [
+        ({"runtime_binding_effective_at": "{same}"}, (0, "passed")),
+        ({"runtime_binding_effective_at": "{offset}"}, (0, "passed")),
+        ({"runtime_binding_effective_at": ""}, (0, "passed")),
+        ({"runtime_binding_effective_at": "{late}"}, (1, "failed")),
+        ({"runtime_binding_effective_at": "2026-11-30T00:00:00Z"}, (1, "failed")),
+        ({"binding_effective_at": "{late}"}, (1, "failed")),
+        ({"runtime_binding": {"effective_at": "{late}"}}, (1, "failed")),
+        ({"binding": {"effective_at": "{late}"}}, (1, "failed")),
+        ({"runtime_binding_effective_at": "2026-12-09T10:00:00"}, (77, "unverifiable")),
+        ({"runtime_binding_effective_at": 1}, (77, "unverifiable")),
+    ],
+)
+@pytest.mark.parametrize("surface", ["fill", "pnl_snapshot"])
+def test_paper_ledger_replacement_continuity_aligns_declared_binding_effective_at(
+    tmp_path, surface, declare, expected,
+):
+    """Covers PR #8916 round-20: a declared binding effective time must match the event's own binding."""
+    zero_fill = surface == "pnl_snapshot"
+    sc = _detach_scenario_snapshots(
+        _build_three_account_replacement_scenario(tmp_path, zero_fill_flat=zero_fill)
+    )
+    runtime_id = "rt-3252fa75" if zero_fill else "rt-ad81501b"
+    history = sc["after_snapshot"]["histories"][runtime_id]
+    if zero_fill:
+        event = history["pnl_snapshots"]["rb-cc-new"]
+    else:
+        event = history["events"][-1]
+        assert event["event_id"] == "ev-qh-2"
+    effective = {"same": "2026-12-09T10:00:00Z", "offset": "2026-12-09T18:00:00+08:00",
+                 "late": "2026-12-10T03:00:00Z"}
+
+    def _fill(value):
+        if isinstance(value, dict):
+            return {key: _fill(item) for key, item in value.items()}
+        return value.format(**effective) if isinstance(value, str) else value
+
+    event["metadata"].update(_fill(declare))
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    row = {a["runtime_id"]: a for a in report["accounts"]}[runtime_id]
+    assert (res.returncode, row["status"]) == expected, report
+    assert report["complete_proof"] is (expected[0] == 0), report
+    if expected[0] == 1:
+        assert row["code"] == "binding_effective_at_mismatch", report
+    elif expected[0] == 77:
+        assert row["code"] == "attribution_missing", report
