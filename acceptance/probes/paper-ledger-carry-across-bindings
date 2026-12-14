@@ -1941,6 +1941,9 @@ def _resolve_corporate_action_booking(
         cited_at = before_captured_at_dt if in_before else after_captured_at_dt
         if times:
             booked = times.pop()
+            # The owner never books before the Taiwan trading day reaches the effective date.
+            if _taiwan_date_str(booked) < action["effective_date"]:
+                raise _ContinuityFailure("corporate_action_booked_before_effective")
             if booked > cited_at:
                 raise _ContinuityUnverifiable("snapshot_time_unaligned")
             if not in_before and booked < before_captured_at_dt:
@@ -1960,6 +1963,28 @@ def _corporate_action_booked_by(window, at):
     if at >= latest:
         return True
     return False if at < earliest else None
+
+
+def _corporate_action_shares_second(booked, at):
+    """True when an owner booking time, truncated to seconds, cannot be ordered against ``at``."""
+    return booked == at or (booked.microsecond == 0 and booked == at.replace(microsecond=0))
+
+
+def _corporate_action_claimed_bindings(action_id, history, ledgers):
+    """Bindings that the owner rows and redeliverable records explicitly name for an action."""
+    rows = [row for row in history.get("corporate_actions") or [] if isinstance(row, dict)]
+    for ledger in ledgers:
+        pending = ledger.get("pending_fill_publications")
+        for rec in pending if isinstance(pending, list) else []:
+            if isinstance(rec, dict) and isinstance(rec.get("metadata"), dict):
+                rows.append(rec["metadata"])
+    return {
+        row[key].strip()
+        for row in rows
+        if str(row.get("action_id") or "").strip() == action_id
+        for key in ("binding_id", "runtime_binding_id")
+        if isinstance(row.get(key), str) and row[key].strip()
+    }
 
 
 def _verify_pending_corporate_action_record(
@@ -2115,10 +2140,18 @@ def _reconcile_ledger_pending_fill_publications(
                 continue
             effective, retired = windows[bid]
             parent_retired = windows[ids[ids.index(bid) - 1]][1] if ids.index(bid) else None
+
+            def _precedes(start):
+                if ev_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE and _corporate_action_shares_second(
+                    booked_dt, start,
+                ):
+                    return False
+                return booked_dt < start
+
             if (
-                booked_dt < effective
+                _precedes(effective)
                 or (retired is not None and booked_dt > retired)
-                or (parent_retired is not None and booked_dt < parent_retired)
+                or (parent_retired is not None and _precedes(parent_retired))
             ):
                 raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
         if not _binding_effective_at_aligned(
@@ -8087,7 +8120,20 @@ def _audit_single_replacement_account(
     for a_ca in after_ca_list:
         aid = a_ca["action_id"]
         earliest, latest = after_ca_by_id[aid][1]
-        if aid in before_ca_by_id or (earliest == latest and latest <= retired_at_dt):
+        if aid not in before_ca_by_id and earliest == latest and _corporate_action_shares_second(
+            latest, retired_at_dt,
+        ):
+            # The time cannot say which side of retirement booked it; only attribution can.
+            claims = _corporate_action_claimed_bindings(aid, after_history, ledgers)
+            if claims and claims <= before_id_set:
+                retired_corporate_actions.append(a_ca)
+            elif claims and claims <= successor_id_set:
+                post_retirement_corporate_actions.append(a_ca)
+            elif claims & before_id_set and claims & successor_id_set:
+                raise _ContinuityFailure("corporate_action_conflict")
+            else:
+                raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
+        elif aid in before_ca_by_id or (earliest == latest and latest <= retired_at_dt):
             retired_corporate_actions.append(a_ca)
         elif earliest > retired_at_dt:
             post_retirement_corporate_actions.append(a_ca)

@@ -11838,6 +11838,63 @@ def test_paper_ledger_replacement_continuity_pending_owner_interval(tmp_path, bi
         assert account["code"] == "ledger_pending_fill_publication_mismatch", account
 
 
+@pytest.mark.parametrize("booked_at, ack, binding_id, retired_qty", [
+    ("2026-12-09T10:00:00Z", False, "rb-hy-new", 215.0),
+    ("2026-12-09T10:00:01Z", False, "rb-hy-new", 215.0),
+    ("2026-12-09T10:00:00Z", False, "rb-hy-old", 430.0),
+    ("2026-12-09T10:00:00Z", True, None, None),
+])
+def test_paper_ledger_replacement_continuity_split_at_retirement_instant(
+    tmp_path, booked_at, ack, binding_id, retired_qty,
+):
+    """Booked in the retirement second: only explicit attribution says who booked it."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at=booked_at, ack=ack,
+        pending_meta={"binding_id": binding_id, "runtime_binding_id": binding_id} if binding_id else None,
+    )
+    account = _split_account(tmp_path, sc, 77 if retired_qty is None else 0)
+    if retired_qty is None:
+        assert account["code"] == "corporate_action_time_ambiguous", account
+    else:
+        assert account["retired_holdings"] == {"0050.TWSE": retired_qty}, account
+        assert account["after_holdings"] == {"0050.TWSE": 430.0}, account
+
+
+@pytest.mark.parametrize("binding_id, retired_qty", [("rb-hy-new", 215.0), ("rb-hy-old", 430.0)])
+def test_paper_ledger_replacement_continuity_split_in_fractional_retirement_second(
+    tmp_path, binding_id, retired_qty,
+):
+    """The owner truncates booking times, so a fractional retired_at shares that second."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-09T10:00:00Z",
+        pending_meta={"binding_id": binding_id, "runtime_binding_id": binding_id},
+    )
+    for snapshot in (sc["before_snapshot"], sc["after_snapshot"]):
+        catalogs = [snapshot["bindings"], *(h.get("bindings") or [] for h in snapshot["histories"].values())]
+        for binding in [b for rows in catalogs for b in rows]:
+            if binding["binding_id"] == "rb-hy-old" and binding.get("retired_at"):
+                binding["retired_at"] = "2026-12-09T10:00:00.500000Z"
+    account = _split_account(tmp_path, sc, 0)
+    assert account["retired_at"] == "2026-12-09T10:00:00.500000Z", account
+    assert account["retired_holdings"] == {"0050.TWSE": retired_qty}, account
+    assert account["after_holdings"] == {"0050.TWSE": 430.0}, account
+
+
+@pytest.mark.parametrize("booked_at, expected_exit", [
+    ("2026-12-09T09:30:00Z", 1),  # Taiwan 12/09 17:30, before the effective date.
+    ("2026-12-09T16:00:00Z", 0),  # Taiwan 12/10 00:00.
+])
+def test_paper_ledger_replacement_continuity_split_booked_before_effective_date(
+    tmp_path, booked_at, expected_exit,
+):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-10", booked_at=booked_at, ack=True,
+    )
+    account = _split_account(tmp_path, sc, expected_exit)
+    if expected_exit:
+        assert account["code"] == "corporate_action_booked_before_effective", account
+
+
 @pytest.mark.parametrize("pending_meta", [
     None,
     {"ledger_cash": 0.0},
