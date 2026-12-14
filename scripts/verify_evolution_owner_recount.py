@@ -99,6 +99,18 @@ DENIED_INCIDENT_METRICS: frozenset[str] = frozenset(
         "severity1_incident_count",
     }
 )
+KNOWN_POLICY_METRIC_ALLOWLISTS: Dict[str, frozenset[str]] = {
+    "2026-11-05.1": frozenset({"rolling_drawdown_multiple"}),
+}
+
+
+def _policy_metric_allowlist(policy_version: Optional[str]) -> Optional[frozenset[str]]:
+    if not isinstance(policy_version, str):
+        return None
+    ver = policy_version.strip()
+    if not ver:
+        return None
+    return KNOWN_POLICY_METRIC_ALLOWLISTS.get(ver)
 TEST_DATA_SCOPES: frozenset[str] = frozenset({"test", "acceptance", "fixture", "synthetic"})
 TEST_FLAG_KEYS: Tuple[str, ...] = ("is_test", "test_data", "acceptance_run", "is_acceptance")
 TRUTHY_STRINGS: frozenset[str] = frozenset({"1", "true", "yes"})
@@ -1113,7 +1125,12 @@ def _snapshot_numeric_value(val: Any) -> Optional[float]:
     return fval if math.isfinite(fval) else None
 
 
-def _snapshot_breaches_threshold(snap: Mapping[str, Any]) -> bool:
+def _snapshot_breaches_threshold(
+    snap: Mapping[str, Any],
+    *,
+    expected_metrics: Optional[Set[str]] = None,
+    policy_version: Optional[str] = None,
+) -> bool:
     """Return True iff snapshot records breached=True, allowed signal/metric, and comparator holds."""
     if snap.get("breached") is not True:
         return False
@@ -1123,7 +1140,13 @@ def _snapshot_breaches_threshold(snap: Mapping[str, Any]) -> bool:
     snap_metrics, snap_m_errs = _extract_explicit_metrics(snap, prefix="rts_breach")
     if snap_m_errs or not snap_metrics:
         return False
-    if any(m in DENIED_INCIDENT_METRICS for _, m in snap_metrics):
+    snap_metric_set = {m for _, m in snap_metrics}
+    if snap_metric_set & DENIED_INCIDENT_METRICS:
+        return False
+    if expected_metrics is not None and (not expected_metrics or snap_metric_set != expected_metrics):
+        return False
+    allowlist = _policy_metric_allowlist(policy_version)
+    if allowlist is not None and not snap_metric_set.issubset(allowlist):
         return False
     comp_sig = _extract_snap_comparator(snap)
     if comp_sig[0] != "STR":
@@ -1143,12 +1166,20 @@ def _check_rts_against_decision_snapshots(
     dec_obj: Mapping[str, Any],
     *,
     mismatch_prefix: str,
+    expected_metrics: Optional[Set[str]] = None,
+    policy_version: Optional[str] = None,
 ) -> List[str]:
     """Verify real_threshold_signal observed/threshold evidence and breach against decision.threshold_snapshots."""
     if not isinstance(criteria, list):
         return []
     raw_snaps = dec_obj.get("threshold_snapshots")
     snap_maps = [s for s in raw_snaps if isinstance(s, Mapping)] if isinstance(raw_snaps, list) else []
+    bound_metrics = (
+        {m.strip().lower() for m in expected_metrics if isinstance(m, str) and m.strip()}
+        if expected_metrics
+        else set()
+    )
+    allowlist = _policy_metric_allowlist(policy_version)
 
     errs: List[str] = []
     for entry in criteria:
@@ -1183,6 +1214,23 @@ def _check_rts_against_decision_snapshots(
             exp_thr_val = _extract_snap_scalar_alias(thr, ("threshold_value", "thresholdValue"))
             has_expected_fields = True
 
+        allowlist_failed = False
+        if is_passed:
+            if exp_metric is not None and bound_metrics and bound_metrics != {exp_metric}:
+                errs.append(f"{mismatch_prefix}:real_threshold_signal_metric_mismatch")
+            effective_metrics: Optional[Set[str]] = (
+                {exp_metric} if exp_metric is not None else (bound_metrics or None)
+            )
+            if (
+                allowlist is not None
+                and effective_metrics is not None
+                and not effective_metrics.issubset(allowlist)
+            ):
+                errs.append(f"{mismatch_prefix}:metric_not_in_policy_allowlist")
+                allowlist_failed = True
+        else:
+            effective_metrics = {exp_metric} if exp_metric is not None else None
+
         if not snap_maps:
             if is_passed:
                 errs.append(f"{mismatch_prefix}:real_threshold_signal_passed_without_threshold_snapshots")
@@ -1194,9 +1242,9 @@ def _check_rts_against_decision_snapshots(
         for snap in snap_maps:
             if exp_signal is not None and _extract_snap_signal_type(snap) != ("STR", exp_signal):
                 continue
-            if exp_metric is not None:
+            if effective_metrics is not None:
                 s_metrics, s_m_errs = _extract_explicit_metrics(snap, prefix="rts_snap")
-                if s_m_errs or exp_metric not in {m for _, m in s_metrics}:
+                if s_m_errs or {m for _, m in s_metrics} != effective_metrics:
                     continue
             if exp_obs_val is not None and _extract_snap_scalar_alias(snap, ("observed_value", "observedValue")) != exp_obs_val:
                 continue
@@ -1209,8 +1257,15 @@ def _check_rts_against_decision_snapshots(
         if has_expected_fields and not matched_snaps:
             errs.append(f"{mismatch_prefix}:real_threshold_signal_snapshot_mismatch")
         elif is_passed:
-            candidates = matched_snaps if has_expected_fields else snap_maps
-            if not any(_snapshot_breaches_threshold(s) for s in candidates):
+            candidates = matched_snaps if (has_expected_fields or effective_metrics is not None) else snap_maps
+            if not any(
+                _snapshot_breaches_threshold(
+                    s,
+                    expected_metrics=effective_metrics,
+                    policy_version=policy_version,
+                )
+                for s in candidates
+            ) and not allowlist_failed:
                 errs.append(f"{mismatch_prefix}:real_threshold_signal_not_breached")
     return errs
 
@@ -5350,6 +5405,7 @@ def verify_snapshot(
         ("bff_qualification", bff_qual),
     ):
         if isinstance(q_rep, Mapping) and isinstance(q_rep.get("items"), list):
+            q_policy_version = str(q_rep.get("policy_version") or "").strip() or None
             for q_idx, q_row in enumerate(q_rep["items"]):
                 if isinstance(q_row, Mapping):
                     _collect_nested_criteria_timestamps(
@@ -5796,6 +5852,7 @@ def verify_snapshot(
         ("bff_qualification", bff_qual, bff_qual_row_snapshots),
     ):
         if isinstance(q_rep, Mapping) and isinstance(q_rep.get("items"), list):
+            q_policy_version = str(q_rep.get("policy_version") or "").strip() or None
             for q_idx, q_row in enumerate(q_rep["items"]):
                 if not isinstance(q_row, Mapping):
                     continue
@@ -6044,6 +6101,7 @@ def verify_snapshot(
     qual_metric_followup_ids: Set[str] = set()
     qual_metric_severity_ids: Set[str] = set()
     drafted_program_refs: List[Tuple[str, str, bool]] = []
+    qualified_row_state: Dict[str, Tuple[Optional[str], bool]] = {}
     has_unverifiable_qual_row = False
 
     for idx, row in enumerate(qual_rows):
@@ -6098,19 +6156,71 @@ def verify_snapshot(
             recounted_counts_by_fail[row_first_failing] = (
                 recounted_counts_by_fail.get(row_first_failing, 0) + 1
             )
+        s_dec_id = _sanitize_identifier(dec_id)
+        row_pids: List[str] = []
+        row_pid_err = False
+        for pk in ("program_id", "programId"):
+            if pk in row and row[pk] is not None:
+                pval = row[pk]
+                if not isinstance(pval, str):
+                    if row_qualified:
+                        failures.append(f"malformed_qualification_row:{s_dec_id}:invalid_{pk}")
+                    has_unverifiable_qual_row = True
+                    row_pid_err = True
+                elif pval.strip():
+                    row_pids.append(pval.strip())
+        if len(set(row_pids)) > 1:
+            if row_qualified:
+                failures.append(f"malformed_qualification_row:{s_dec_id}:conflicting_program_id")
+            has_unverifiable_qual_row = True
+            row_pid_err = True
+        pid = row_pids[0] if (row_pids and not row_pid_err) else ""
+
+        draft_error_vals: List[str] = []
+        draft_error_invalid = False
+        for dk in ("draft_error", "draftError"):
+            if dk in row and row[dk] is not None:
+                raw_de = row[dk]
+                if not isinstance(raw_de, str) or not raw_de.strip():
+                    failures.append(f"malformed_qualification_row:{s_dec_id}:invalid_{dk}")
+                    has_unverifiable_qual_row = True
+                    draft_error_invalid = True
+                else:
+                    draft_error_vals.append(raw_de.strip())
+        if len(set(draft_error_vals)) > 1:
+            failures.append(f"malformed_qualification_row:{s_dec_id}:conflicting_draft_error")
+            has_unverifiable_qual_row = True
+            draft_error_invalid = True
+        has_valid_draft_error = bool(draft_error_vals) and not draft_error_invalid
+
         if not row_qualified:
             unqualified_decision_ids.add(dec_id)
             if row.get("drafted") is True:
                 failures.append(f"forbidden_qualification_draft:unqualified_row_drafted:{dec_id}")
-            if row.get("program_id") not in (None, ""):
+            if row.get("program_id") not in (None, "") or row.get("programId") not in (None, ""):
                 failures.append(f"forbidden_program_link:unqualified_row_program_id:{dec_id}")
-        elif row.get("drafted") is True or row.get("program_id") not in (None, ""):
-            pid = str(row.get("program_id") or "").strip() if isinstance(row.get("program_id"), str) else ""
-            if row.get("drafted") is True and not pid:
-                failures.append(f"malformed_qualification_row:{dec_id}:drafted_without_program_id")
+            if draft_error_vals:
+                failures.append(f"malformed_qualification_row:{s_dec_id}:unqualified_with_draft_error")
                 has_unverifiable_qual_row = True
-            elif pid:
-                drafted_program_refs.append((dec_id, pid, row.get("drafted") is True))
+        else:
+            qualified_row_state[dec_id] = (pid or None, has_valid_draft_error or draft_error_invalid)
+            if has_valid_draft_error:
+                if row.get("drafted") is True:
+                    failures.append(f"qualification_row_mismatch:{s_dec_id}:draft_error_with_drafted_true")
+                    has_unverifiable_qual_row = True
+                if pid:
+                    failures.append(f"qualification_row_mismatch:{s_dec_id}:draft_error_with_program_id")
+                    has_unverifiable_qual_row = True
+                    drafted_program_refs.append((dec_id, pid, row.get("drafted") is True))
+            elif not draft_error_invalid:
+                if row.get("drafted") is True and not pid:
+                    failures.append(f"malformed_qualification_row:{dec_id}:drafted_without_program_id")
+                    has_unverifiable_qual_row = True
+                elif not pid:
+                    failures.append(f"qualification_row_mismatch:{s_dec_id}:qualified_without_program_id")
+                    has_unverifiable_qual_row = True
+                else:
+                    drafted_program_refs.append((dec_id, pid, row.get("drafted") is True))
 
         row_metrics = {
             str(row.get(mk)).strip().lower()
@@ -6237,6 +6347,7 @@ def verify_snapshot(
         ("bff_qualification", bff_qual, bff_decisions_by_id),
     ):
         if isinstance(q_rep, Mapping) and isinstance(q_rep.get("items"), list):
+            q_policy_version = str(q_rep.get("policy_version") or "").strip() or None
             for q_idx, q_row in enumerate(q_rep["items"]):
                 if isinstance(q_row, Mapping):
                     all_qual_rows.append(q_row)
@@ -6292,9 +6403,18 @@ def verify_snapshot(
                                 q_row.get("criteria"),
                                 dec_obj,
                                 mismatch_prefix=f"qualification_row_mismatch:{src_label}:{s_row_label_id}",
+                                expected_metrics=all_row_metrics or None,
+                                policy_version=q_policy_version,
                             )
                             if rts_snap_errs:
                                 failures.extend(rts_snap_errs)
+                                has_unverifiable_qual_row = True
+                        elif q_rts_passed and all_row_metrics:
+                            q_allowlist = _policy_metric_allowlist(q_policy_version)
+                            if q_allowlist is not None and not all_row_metrics.issubset(q_allowlist):
+                                failures.append(
+                                    f"qualification_row_mismatch:{src_label}:{s_row_label_id}:metric_not_in_policy_allowlist"
+                                )
                                 has_unverifiable_qual_row = True
                         if q_rts_passed and (all_row_metrics & DENIED_INCIDENT_METRICS):
                             failures.append(
@@ -6903,6 +7023,9 @@ def verify_snapshot(
                         top_dec_ids.add(d_val.strip())
 
             linked_ids: Set[str] = source_dec_ids | top_dec_ids
+            prog_qual_policy_ver: Optional[str] = None
+            qual_metrics: List[str] = []
+            prog_rts_metrics: List[str] = []
             if "qualification" in prog and prog["qualification"] is not None:
                 qual_block = prog["qualification"]
                 if not isinstance(qual_block, Mapping):
@@ -6937,7 +7060,7 @@ def verify_snapshot(
                                 f"malformed_program_link:{src_label}:{s_pid}:qualification_{pk}_null"
                             )
                             has_malformed_program_link = True
-                    _, qp_errs, _ = _extract_string_alias_field(
+                    prog_qual_policy_ver, qp_errs, _ = _extract_string_alias_field(
                         qual_block,
                         ("policy_version", "policyVersion"),
                         prefix=f"{src_label}:{s_pid}:qualification",
@@ -6984,7 +7107,7 @@ def verify_snapshot(
                                     )
                                     has_program_link_contradiction = True
 
-                    qual_metrics: List[str] = []
+                    qual_metrics = []
                     for mk in ("metric_name", "metricName", "metric"):
                         if mk in qual_block and qual_block[mk] is not None:
                             m_val = qual_block[mk]
@@ -7163,10 +7286,20 @@ def verify_snapshot(
                             for q_did in sorted(qual_dec_ids or linked_ids):
                                 dec_obj = src_decisions_by_id.get(q_did) or decisions_by_id.get(q_did)
                                 if dec_obj is not None:
+                                    p_exp_metrics = set(qual_metrics) | set(prog_rts_metrics)
+                                    if not p_exp_metrics and q_did in qual_rows_by_id:
+                                        qr = qual_rows_by_id[q_did]
+                                        p_exp_metrics = {
+                                            str(qr.get(mk)).strip().lower()
+                                            for mk in METRIC_FIELD_ALIASES
+                                            if isinstance(qr.get(mk), str) and str(qr.get(mk)).strip()
+                                        }
                                     p_rts_errs = _check_rts_against_decision_snapshots(
                                         q_crit,
                                         dec_obj,
                                         mismatch_prefix=f"program_qualification_mismatch:{src_label}:{_sanitize_identifier(pid)}:{_sanitize_identifier(q_did)}",
+                                        expected_metrics=p_exp_metrics or None,
+                                        policy_version=prog_qual_policy_ver,
                                     )
                                     if p_rts_errs:
                                         failures.extend(p_rts_errs)
@@ -7197,7 +7330,26 @@ def verify_snapshot(
                             f"untraceable_auto_qualified_program:{src_label}:{s_pid}:missing_qualification_criteria"
                         )
                         has_untraceable_auto_program = True
-                for q_did in sorted(qual_dec_ids or source_dec_ids):
+                if qual_dec_ids and source_dec_ids and source_dec_ids != qual_dec_ids:
+                    failures.append(
+                        f"program_link_mismatch:{src_label}:{s_pid}:auto_qualified_source_decision_ids_mismatch"
+                    )
+                    has_program_link_contradiction = True
+                elif len(source_dec_ids) > 1:
+                    failures.append(
+                        f"program_link_mismatch:{src_label}:{s_pid}:auto_qualified_multiple_source_decision_ids"
+                    )
+                    has_program_link_contradiction = True
+                if top_dec_ids and (
+                    (qual_dec_ids and top_dec_ids != qual_dec_ids)
+                    or (source_dec_ids and top_dec_ids != source_dec_ids)
+                    or len(top_dec_ids) > 1
+                ):
+                    failures.append(
+                        f"program_link_mismatch:{src_label}:{s_pid}:auto_qualified_decision_id_mismatch"
+                    )
+                    has_program_link_contradiction = True
+                for q_did in sorted(qual_dec_ids | source_dec_ids | top_dec_ids):
                     dec_obj = src_decisions_by_id.get(q_did) or decisions_by_id.get(q_did)
                     if dec_obj is not None:
                         if not _decision_snapshot_metrics(dec_obj):
@@ -7206,17 +7358,46 @@ def verify_snapshot(
                             )
                             has_program_link_contradiction = True
                         else:
-                            raw_d_snaps = dec_obj.get("threshold_snapshots")
-                            d_snaps = (
-                                [s for s in raw_d_snaps if isinstance(s, Mapping)]
-                                if isinstance(raw_d_snaps, list)
-                                else []
-                            )
-                            if not any(_snapshot_breaches_threshold(s) for s in d_snaps):
+                            auto_exp_metrics = set(qual_metrics) | set(prog_rts_metrics)
+                            if not auto_exp_metrics and q_did in qual_rows_by_id:
+                                qr = qual_rows_by_id[q_did]
+                                auto_exp_metrics = {
+                                    str(qr.get(mk)).strip().lower()
+                                    for mk in METRIC_FIELD_ALIASES
+                                    if isinstance(qr.get(mk), str) and str(qr.get(mk)).strip()
+                                }
+                            non_denied_auto_metrics = {
+                                m for m in auto_exp_metrics if m not in DENIED_INCIDENT_METRICS
+                            }
+                            prog_allowlist = _policy_metric_allowlist(prog_qual_policy_ver)
+                            if (
+                                prog_allowlist is not None
+                                and non_denied_auto_metrics
+                                and not non_denied_auto_metrics.issubset(prog_allowlist)
+                            ):
                                 failures.append(
-                                    f"program_qualification_mismatch:{src_label}:{s_pid}:{_sanitize_identifier(q_did)}:auto_qualified_decision_not_breached"
+                                    f"program_qualification_mismatch:{src_label}:{s_pid}:{_sanitize_identifier(q_did)}:metric_not_in_policy_allowlist"
                                 )
                                 has_program_link_contradiction = True
+                            else:
+                                raw_d_snaps = dec_obj.get("threshold_snapshots")
+                                d_snaps = (
+                                    [s for s in raw_d_snaps if isinstance(s, Mapping)]
+                                    if isinstance(raw_d_snaps, list)
+                                    else []
+                                )
+                                if not any(
+                                    _snapshot_breaches_threshold(
+                                        s,
+                                        expected_metrics=non_denied_auto_metrics or None,
+                                        policy_version=prog_qual_policy_ver,
+                                    )
+                                    for s in d_snaps
+                                ):
+                                    failures.append(
+                                        f"program_qualification_mismatch:{src_label}:{s_pid}:{_sanitize_identifier(q_did)}:auto_qualified_decision_not_breached"
+                                    )
+                                    has_program_link_contradiction = True
 
             lifecycle_link_refs: List[Tuple[str, str]] = []
             prog_run_ids_list, _, run_id_errs = _extract_string_list_aliases(
@@ -7615,6 +7796,27 @@ def verify_snapshot(
                 f"duplicate_auto_qualified_program:cross_source:{_sanitize_identifier(did)}:{','.join(_sanitize_identifier(p) for p in sorted(pids))}"
             )
             has_program_link_contradiction = True
+
+    for src_label, src_progs_by_id in present_program_maps:
+        for pid, prog in sorted(src_progs_by_id.items()):
+            raw_origin = prog.get("origin")
+            if not (isinstance(raw_origin, str) and raw_origin.strip().lower() == "auto_qualified"):
+                continue
+            p_src_ids, p_qual_ids, p_top_ids, _ = _extract_program_link_sets(prog)
+            for did in sorted(p_src_ids | p_qual_ids | p_top_ids):
+                if did in qualified_row_state:
+                    row_pid, row_has_draft_error = qualified_row_state[did]
+                    if not row_has_draft_error:
+                        if row_pid is None:
+                            failures.append(
+                                f"program_link_mismatch:{src_label}:{_sanitize_identifier(did)}:{_sanitize_identifier(pid)}:auto_program_missing_from_qualification_row"
+                            )
+                            has_program_link_contradiction = True
+                        elif row_pid != pid:
+                            failures.append(
+                                f"program_link_mismatch:{src_label}:{_sanitize_identifier(did)}:{_sanitize_identifier(pid)}:auto_program_id_mismatch_with_qualification_row"
+                            )
+                            has_program_link_contradiction = True
 
     for dec_id, pid, row_drafted in drafted_program_refs:
         s_dec_id = _sanitize_identifier(dec_id)

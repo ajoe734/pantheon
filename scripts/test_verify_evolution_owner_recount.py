@@ -8204,3 +8204,384 @@ def test_round18_finding3_duplicate_auto_qualified_program_per_decision(tmp_path
             )
             assert http_ok["passed"] is True, (label, evo_url, http_ok["failures"])
             assert http_ok["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 25. Review-round-19 regression checks (Findings 1-3)
+# ---------------------------------------------------------------------------
+
+
+def _r19_assert_fail_all(
+    tmp_path: Path,
+    label: str,
+    snap: Mapping[str, Any],
+    expected_substrings: Tuple[str, ...],
+) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    snap_res = verifier.verify_snapshot(copy.deepcopy(dict(snap)), tenant_id=TENANT)
+    assert snap_res["passed"] is False, label
+    for sub in expected_substrings:
+        assert any(sub in f for f in snap_res["failures"]), (label, sub, snap_res["failures"])
+    _assert_links_unverifiable(snap_res)
+
+    rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+    assert rc == 1, label
+    assert out_cli["passed"] is False, label
+    for sub in expected_substrings:
+        assert any(sub in f for f in out_cli["failures"]), (label, sub, out_cli["failures"])
+    _assert_links_unverifiable(out_cli)
+
+    for evo_url, pm_url in (
+        ("http://evolution.local", "http://postmortems.local"),
+        (None, None),
+    ):
+        res_http = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap),
+            clock=fixed_clock,
+        )
+        assert res_http["passed"] is False, (label, evo_url)
+        for sub in expected_substrings:
+            assert any(sub in f for f in res_http["failures"]), (label, evo_url, sub, res_http["failures"])
+        _assert_links_unverifiable(res_http)
+
+
+def _r19_assert_pass_all(tmp_path: Path, label: str, snap: Mapping[str, Any]) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    snap_res = verifier.verify_snapshot(copy.deepcopy(dict(snap)), tenant_id=TENANT)
+    assert snap_res["passed"] is True, (label, snap_res["failures"])
+    assert snap_res["failures"] == []
+    assert snap_res["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+    assert rc == 0, (label, out_cli["failures"])
+    assert out_cli["passed"] is True
+    assert out_cli["failures"] == []
+    assert out_cli["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    for evo_url, pm_url in (
+        ("http://evolution.local", "http://postmortems.local"),
+        (None, None),
+    ):
+        http_res = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap),
+            clock=fixed_clock,
+        )
+        assert http_res["passed"] is True, (label, evo_url, http_res["failures"])
+        assert http_res["failures"] == []
+        assert http_res["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round19_finding1_passed_rts_metric_snapshot_binding_and_policy_allowlist(tmp_path: Path) -> None:
+    # 1a: Exact Codex repro - dec-qual-1 rolling_drawdown_multiple breached=False (0.5)
+    # plus second snapshot rolling_sharpe_ratio breached=True (1.5 gte 1.0), keeping
+    # report metric_name=rolling_drawdown_multiple and observed=None -> MUST FAIL
+    snap_1a = _positive_snapshot()
+    for dec in (snap_1a["owner_decisions"][0], snap_1a["bff_decisions_pages"][0]["items"][0]):
+        dec["threshold_snapshots"] = [
+            {
+                "signal_type": "performance_degradation",
+                "metric_name": "rolling_drawdown_multiple",
+                "comparator": "gte",
+                "observed_value": 0.5,
+                "threshold_value": 1.0,
+                "breached": False,
+            },
+            {
+                "signal_type": "performance_degradation",
+                "metric_name": "rolling_sharpe_ratio",
+                "comparator": "gte",
+                "observed_value": 1.5,
+                "threshold_value": 1.0,
+                "breached": True,
+            },
+        ]
+    _r19_assert_fail_all(
+        tmp_path,
+        "r19_f1_mixed_snapshots_unbreached_dd",
+        snap_1a,
+        ("real_threshold_signal_not_breached", "auto_qualified_decision_not_breached"),
+    )
+
+    # 1b: Exact Codex repro - consistent rolling_sharpe_ratio across decision, report,
+    # program qualification, and criteria observed/threshold under policy 2026-11-05.1 -> MUST FAIL
+    def _build_consistent_sharpe(
+        *,
+        policy_version: str,
+        row_drafted: bool = True,
+        dec_created_at: str = DEC_CREATED_STR,
+        prog_created_at: str = EVAL_AT_STR,
+        qual_evaluated_at: str = EVAL_AT_STR,
+    ) -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        obs = {
+            "signal_type": "performance_degradation",
+            "metric_name": "rolling_sharpe_ratio",
+            "observed_value": 1.5,
+        }
+        thr = {"comparator": "gte", "threshold_value": 1.0}
+        for dec in (snap["owner_decisions"][0], snap["bff_decisions_pages"][0]["items"][0]):
+            dec["created_at"] = dec_created_at
+            dec["updated_at"] = dec_created_at
+            dec["threshold_snapshots"] = [
+                {
+                    "signal_type": "performance_degradation",
+                    "metric_name": "rolling_sharpe_ratio",
+                    "comparator": "gte",
+                    "observed_value": 1.5,
+                    "threshold_value": 1.0,
+                    "breached": True,
+                }
+            ]
+        for q_page in snap["owner_qualification_pages"]:
+            q_page["policy_version"] = policy_version
+            q_page["drafted"] = 1 if row_drafted else 0
+        for q_page in snap["bff_qualification_pages"]:
+            q_page["data"]["policy_version"] = policy_version
+            q_page["data"]["drafted"] = 1 if row_drafted else 0
+        for q_row in (
+            snap["owner_qualification_pages"][0]["items"][0],
+            snap["bff_qualification_pages"][0]["data"]["items"][0],
+        ):
+            q_row["metric_name"] = "rolling_sharpe_ratio"
+            q_row["drafted"] = row_drafted
+            q_row["criteria"][0]["observed"] = dict(obs)
+            q_row["criteria"][0]["threshold"] = dict(thr)
+        prog_crit = _criteria(failing=None)
+        prog_crit[0]["observed"] = dict(obs)
+        prog_crit[0]["threshold"] = dict(thr)
+        for prog in (snap["owner_programs"][0], snap["bff_programs_pages"][0]["items"][0]):
+            prog["created_at"] = prog_created_at
+            prog["qualification"] = {
+                "decision_id": "dec-qual-1",
+                "policy_version": policy_version,
+                "evaluated_at": qual_evaluated_at,
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_sharpe_ratio",
+                "criteria": copy.deepcopy(prog_crit),
+            }
+        return snap
+
+    _r19_assert_fail_all(
+        tmp_path,
+        "r19_f1_sharpe_disallowed_2026_11_05_1",
+        _build_consistent_sharpe(policy_version="2026-11-05.1"),
+        ("metric_not_in_policy_allowlist",),
+    )
+
+    # 1c: Historical policy_version 2025-11-01.0:
+    # mixed unbreached rolling_drawdown_multiple + breached rolling_sharpe_ratio STILL fails,
+    # while consistent rolling_sharpe_ratio passes all paths!
+    snap_hist_mixed = copy.deepcopy(snap_1a)
+    for q_page in snap_hist_mixed["owner_qualification_pages"]:
+        q_page["policy_version"] = "2025-11-01.0"
+        q_page["drafted"] = 0
+    for q_page in snap_hist_mixed["bff_qualification_pages"]:
+        q_page["data"]["policy_version"] = "2025-11-01.0"
+        q_page["data"]["drafted"] = 0
+    for q_row in (
+        snap_hist_mixed["owner_qualification_pages"][0]["items"][0],
+        snap_hist_mixed["bff_qualification_pages"][0]["data"]["items"][0],
+    ):
+        q_row["drafted"] = False
+    for prog in (snap_hist_mixed["owner_programs"][0], snap_hist_mixed["bff_programs_pages"][0]["items"][0]):
+        prog["qualification"]["policy_version"] = "2025-11-01.0"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r19_f1_hist_mixed_still_fails",
+        snap_hist_mixed,
+        ("real_threshold_signal_not_breached", "auto_qualified_decision_not_breached"),
+    )
+
+    snap_hist_ok = _build_consistent_sharpe(
+        policy_version="2025-11-01.0",
+        row_drafted=False,
+        dec_created_at="2025-12-14T01:55:00Z",
+        prog_created_at="2025-12-14T01:59:00Z",
+        qual_evaluated_at="2025-12-14T01:59:00Z",
+    )
+    _r19_assert_pass_all(tmp_path, "r19_f1_hist_sharpe_pos", snap_hist_ok)
+
+    # 1d: Legal failed row under 2026-11-05.1 using rolling_sharpe_ratio (unlinked, qualified=False) passes!
+    snap_legal_failed = _positive_snapshot()
+    for dec in (snap_legal_failed["owner_decisions"][1], snap_legal_failed["bff_decisions_pages"][0]["items"][1]):
+        dec["threshold_snapshots"] = [
+            {
+                "signal_type": "performance_degradation",
+                "metric_name": "rolling_sharpe_ratio",
+                "comparator": "gte",
+                "observed_value": 1.5,
+                "threshold_value": 1.0,
+                "breached": True,
+            }
+        ]
+    for q_page in snap_legal_failed["owner_qualification_pages"]:
+        q_page["counts_by_first_failing_criterion"] = {"real_threshold_signal": 5}
+    for q_page in snap_legal_failed["bff_qualification_pages"]:
+        q_page["data"]["counts_by_first_failing_criterion"] = {"real_threshold_signal": 5}
+    for q_row in (
+        snap_legal_failed["owner_qualification_pages"][0]["items"][1],
+        snap_legal_failed["bff_qualification_pages"][0]["data"]["items"][1],
+    ):
+        q_row["metric_name"] = "rolling_sharpe_ratio"
+        q_row["first_failing_criterion"] = "real_threshold_signal"
+        q_row["criteria"] = _criteria(failing="real_threshold_signal", not_evaluated_after=True)
+        q_row["criteria"][0]["observed"] = {
+            "signal_type": "performance_degradation",
+            "metric_name": "rolling_sharpe_ratio",
+            "observed_value": 1.5,
+        }
+        q_row["criteria"][0]["threshold"] = {"comparator": "gte", "threshold_value": 1.0}
+    _r19_assert_pass_all(tmp_path, "r19_f1_legal_failed_sharpe", snap_legal_failed)
+
+
+def test_round19_finding2_qualified_row_auto_program_bidirectional_link_and_draft_error(
+    tmp_path: Path,
+) -> None:
+    # 2a: Exact Codex repro - replay drafted=False, summary drafted=0, keep prog-auto-1,
+    # remove dec-qual-1 program_id without draft_error -> MUST FAIL
+    snap_2a = _positive_snapshot()
+    for qp in snap_2a["owner_qualification_pages"]:
+        qp["drafted"] = 0
+    for qp in snap_2a["bff_qualification_pages"]:
+        qp["data"]["drafted"] = 0
+    for q_row in (
+        snap_2a["owner_qualification_pages"][0]["items"][0],
+        snap_2a["bff_qualification_pages"][0]["data"]["items"][0],
+    ):
+        q_row["drafted"] = False
+        q_row["program_id"] = None
+    _r19_assert_fail_all(
+        tmp_path,
+        "r19_f2_missing_program_id_no_draft_error",
+        snap_2a,
+        ("qualified_without_program_id", "auto_program_missing_from_qualification_row"),
+    )
+
+    # 2b: Malformed / contradictory draft_error cases + zero synthetic marker echo
+    snap_blank_de = copy.deepcopy(snap_2a)
+    for q_row in (
+        snap_blank_de["owner_qualification_pages"][0]["items"][0],
+        snap_blank_de["bff_qualification_pages"][0]["data"]["items"][0],
+    ):
+        q_row["draft_error"] = "   "
+    _r19_assert_fail_all(tmp_path, "r19_f2_blank_draft_error", snap_blank_de, ("invalid_draft_error",))
+
+    secret_marker = "Bearer r19-secret-draft-error-token"
+    snap_de_drafted = _positive_snapshot()
+    for q_row in (
+        snap_de_drafted["owner_qualification_pages"][0]["items"][0],
+        snap_de_drafted["bff_qualification_pages"][0]["data"]["items"][0],
+    ):
+        q_row["draft_error"] = secret_marker
+    res_secret = verifier.verify_snapshot(copy.deepcopy(snap_de_drafted), tenant_id=TENANT)
+    assert res_secret["passed"] is False
+    assert any("draft_error_with_drafted_true" in f for f in res_secret["failures"])
+    assert any("draft_error_with_program_id" in f for f in res_secret["failures"])
+    assert secret_marker not in json.dumps(res_secret)
+    assert "Bearer" not in json.dumps(res_secret)
+    _r19_assert_fail_all(
+        tmp_path,
+        "r19_f2_draft_error_with_drafted_true",
+        snap_de_drafted,
+        ("draft_error_with_drafted_true", "draft_error_with_program_id"),
+    )
+
+    snap_unqual_de = _positive_snapshot()
+    for q_row in (
+        snap_unqual_de["owner_qualification_pages"][0]["items"][1],
+        snap_unqual_de["bff_qualification_pages"][0]["data"]["items"][1],
+    ):
+        q_row["draft_error"] = "UnexpectedError"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r19_f2_unqualified_with_draft_error",
+        snap_unqual_de,
+        ("unqualified_with_draft_error",),
+    )
+
+    # 2c: Positive companions:
+    # (i) Legal replay: drafted=False, summary drafted=0, program_id="prog-auto-1", prog-auto-1 present
+    snap_legal_replay = _positive_snapshot()
+    for qp in snap_legal_replay["owner_qualification_pages"]:
+        qp["drafted"] = 0
+    for qp in snap_legal_replay["bff_qualification_pages"]:
+        qp["data"]["drafted"] = 0
+    for q_row in (
+        snap_legal_replay["owner_qualification_pages"][0]["items"][0],
+        snap_legal_replay["bff_qualification_pages"][0]["data"]["items"][0],
+    ):
+        q_row["drafted"] = False
+        q_row["program_id"] = "prog-auto-1"
+    _r19_assert_pass_all(tmp_path, "r19_f2_pos_replay_with_program_id", snap_legal_replay)
+
+    # (ii) Legal explicit draft_error with program_id=None, drafted=False, summary drafted=0
+    # both when prog-auto-1 already existed (submit error on replay) and when prog-auto-1 was not created
+    snap_de_with_prog = copy.deepcopy(snap_2a)
+    for q_row in (
+        snap_de_with_prog["owner_qualification_pages"][0]["items"][0],
+        snap_de_with_prog["bff_qualification_pages"][0]["data"]["items"][0],
+    ):
+        q_row["draft_error"] = "ProgramConflictError"
+    _r19_assert_pass_all(tmp_path, "r19_f2_pos_draft_error_existing_prog", snap_de_with_prog)
+
+    snap_de_no_prog = copy.deepcopy(snap_de_with_prog)
+    snap_de_no_prog["owner_programs"] = [snap_de_no_prog["owner_programs"][1]]
+    snap_de_no_prog["bff_programs_pages"] = [
+        {
+            "items": [copy.deepcopy(snap_de_no_prog["bff_programs_pages"][1]["items"][0])],
+            "page_info": {"next_page_token": None},
+            "meta": {"snapshot_at": NOW_STR, "surfaces": {"evolution_programs": {"status": "ok"}}},
+        }
+    ]
+    res_de_no_prog = verifier.verify_snapshot(copy.deepcopy(snap_de_no_prog), tenant_id=TENANT)
+    assert res_de_no_prog["passed"] is True, res_de_no_prog["failures"]
+    assert res_de_no_prog["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round19_finding3_auto_qualified_source_decision_ids_exact_match(tmp_path: Path) -> None:
+    # 3a: Exact Codex repro - prog-auto-1 source_decision_ids includes dec-approved-8
+    # with dec-approved-8 threshold_snapshots=[], while qualification.decision_id="dec-qual-1" -> MUST FAIL
+    snap_3a = _positive_snapshot()
+    for dec in (snap_3a["owner_decisions"][-1], snap_3a["bff_decisions_pages"][1]["items"][-1]):
+        dec["threshold_snapshots"] = []
+    for prog in (snap_3a["owner_programs"][0], snap_3a["bff_programs_pages"][0]["items"][0]):
+        prog["source_decision_ids"] = ["dec-qual-1", "dec-approved-8"]
+    _r19_assert_fail_all(
+        tmp_path,
+        "r19_f3_extra_source_decision_empty_snaps",
+        snap_3a,
+        ("auto_qualified_source_decision_ids_mismatch", "auto_qualified_decision_missing_metric"),
+    )
+
+    # 3b: Extra source_decision_id on auto_qualified program still fails even if dec-approved-8 has valid snapshots
+    snap_3b = _positive_snapshot()
+    for prog in (snap_3b["owner_programs"][0], snap_3b["bff_programs_pages"][0]["items"][0]):
+        prog["source_decision_ids"] = ["dec-qual-1", "dec-approved-8"]
+    _r19_assert_fail_all(
+        tmp_path,
+        "r19_f3_extra_source_decision_with_snaps",
+        snap_3b,
+        ("auto_qualified_source_decision_ids_mismatch",),
+    )
+
+    # 3c: Positive companion - manual program retains multi-decision links and empty threshold_snapshots
+    snap_3c = _positive_snapshot()
+    for dec in (snap_3c["owner_decisions"][-1], snap_3c["bff_decisions_pages"][1]["items"][-1]):
+        dec["threshold_snapshots"] = []
+    for prog in (snap_3c["owner_programs"][1], snap_3c["bff_programs_pages"][1]["items"][0]):
+        prog["source_decision_ids"] = ["dec-approved-8", "dec-qual-1"]
+    _r19_assert_pass_all(tmp_path, "r19_f3_pos_manual_multi_source", snap_3c)
