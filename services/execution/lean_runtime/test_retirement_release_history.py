@@ -60,17 +60,19 @@ def test_release_pause_intervals(clock, start, end, expected):
         assert result["failures"] == ["released_while_successor_paused:" + DID]
 
 
-@pytest.mark.parametrize("missing", ["released_at", "admission", "worker"])
+@pytest.mark.parametrize("missing", ["released_at", "admission", "worker", "snapshot"])
 def test_unproven_release_still_reports_retained_order_and_missing_original(missing):
     report, (dest, _), records, event, worker = _case()
     if missing == "released_at":
         del records[DID + psp.ENQUEUED_RECORD_SUFFIX]["released_at"]
+    elif missing == "snapshot":
+        del records[DID + psp.SETTLEMENT_RECORD_SUFFIX]["release_binding"]
     elif missing == "worker":
         worker.return_value = None
     else:
         del dest["metadata"]["session_admission"]
     gap = {"released_at": "release_time_missing", "admission": "release_admission_unknown",
-           "worker": "release_worker_missing"}[missing] + ":" + DID
+           "worker": "release_worker_missing", "snapshot": "release_snapshot_missing"}[missing] + ":" + DID
     result = report()
     assert result["exit_code"] == 77 and result["waiting"] == [gap]
     assert result["decisions"][0]["observed_quantity"] == 0
@@ -181,7 +183,7 @@ def test_cli_five_superseded_four_settled_with_only_the_latest_worker(monkeypatc
         event = _retained_order(signal_id=sid, decision_id=did, journey_id=f"journey-{n}",
                                 noop_reason="hold_signal" if hold else None,
                                 reason_code="no_feasible_instrument" if hold else "position_already_closed")
-        event.update(binding_id=new["binding_id"], event_id=f"event-{n}")
+        event.update(binding_id=new["binding_id"], event_id=f"event-{n}", created_at=day + "T23:37:01Z")
         event.pop("quantity")
         event["metrics"]["requested_quantity"] = 0
         rows.append(dict(ingested_seq=seq, event_id=event["event_id"], event_type=event["event_type"], payload=event))

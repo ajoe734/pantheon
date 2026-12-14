@@ -4116,11 +4116,11 @@ def _retirement_scope(binding):
 def _release_destination(source, by_id, children, settled, marker, released, did):
     """Stop at the recorded destination, even if it has since been replaced."""
     dest_id = marker.get("released_to_binding_id")
-    snapshot = settled["release_binding"]
+    snapshot = settled.get("release_binding")
     origin = marker.get("decision_origin") or {}
     if (not dest_id or dest_id == source["binding_id"] or marker.get("decision_id") != did
             or settled.get("decision_id", did) != did or settled.get("replacement_binding_id") != dest_id
-            or snapshot.get("binding_id") != dest_id or origin.get("replacement_binding_id", dest_id) != dest_id
+            or origin.get("replacement_binding_id", dest_id) != dest_id
             or settled.get("target_open_before_retirement") is not True
             or parse_ts(settled["retired_at"]) != parse_ts(source["retired_at"])
             or any(origin.get(k, source.get(k)) != source.get(k)
@@ -4159,17 +4159,14 @@ def _release_destination(source, by_id, children, settled, marker, released, did
     elif child.get("status") not in ("active", "paused") or child.get("retired_at"):
         raise ValueError("invalid destination interval")
 
-    # _lifecycle_binding deliberately omits status and admission history,
-    # and only preserves tenant_id when it was a top-level field.
-    expected = PaperSignalProducer._lifecycle_binding(child)
-    if (any(snapshot.get(k) != expected.get(k) for k in set(expected) | set(snapshot)
-            if k not in ("metadata", "tenant_id", "persona_id", "effective_at"))
-            or parse_ts(snapshot["effective_at"]) != effective
-            or any(snapshot.get(k, v) != v or (snapshot.get("metadata") or {}).get(k, v) != v
-                   for k, v in zip(("tenant_id", "persona_id"), scope))
-            or not (snapshot.get("persona_id") or (snapshot.get("metadata") or {}).get("persona_id"))
-            or ("tenant_id" in expected and not snapshot.get("tenant_id"))):
-        raise ValueError("release snapshot mismatch")
+    # The snapshot is an identity projection. In particular, hosted tenant_id
+    # in metadata is checked on every edge above but is absent from this projection.
+    if snapshot is not None:
+        expected = PaperSignalProducer._lifecycle_binding(child)
+        actual = dict(snapshot)
+        if (parse_ts(actual.pop("effective_at")) != parse_ts(expected.pop("effective_at"))
+                or actual != expected):
+            raise ValueError("release snapshot mismatch")
     return child
 
 
@@ -4181,15 +4178,16 @@ def _release_admission(destination, released):
     # Operator resume clears session_admission.paused_at. Market pauses
     # instead record observed_at (source_event_time is the market clock).
     resumed = parse_ts(admission["resumed_at"]) if admission.get("resumed_at") else None
+    incomplete = False
     for window in (operator, admission):
         if not window:
             continue
         since = window.get("paused_at")
-        if window is admission and window.get("reason_code") != "operator_requested_pause":
+        if window is admission and window.get("reason_code") not in (None, "operator_requested_pause"):
             since = window.get("observed_at") or since
         if not since:
             if window is operator or window.get("reason_code"):
-                raise ValueError("missing pause start")
+                incomplete = True
             continue
         start = parse_ts(since)
         end = parse_ts(window["resumed_at"]) if window.get("resumed_at") else None
@@ -4197,9 +4195,51 @@ def _release_admission(destination, released):
             raise ValueError("invalid pause window")
         if start <= released and (not end or released < end):
             return "paused"
-    if resumed and parse_ts(destination["effective_at"]) <= resumed <= released:
+    if not incomplete and resumed and parse_ts(destination["effective_at"]) <= resumed <= released:
         return "resumed"
     return "unknown"
+
+
+def _retirement_recent(runtime_for, destination):
+    """Validate the rolling window's owner separately from historical admission."""
+    runtime_id, dest_id = destination["runtime_id"], destination["binding_id"]
+    try:
+        runtime = runtime_for(runtime_id, dest_id)
+    except _RetirementWorkerMissing:
+        return "release_worker_missing", []
+    except (OSError, ValueError, KeyError, TypeError):
+        return "runtime_read_failed", []
+    if runtime is None:
+        return "release_worker_missing", []
+    lookup = runtime.get("binding_lookup") or {}
+    context = runtime.get("runtime_context") or {}
+    if (runtime.get("runtime_package") != "paper_execution_runtime"
+            or runtime.get("runtime_mode") != "paper"
+            or runtime.get("runtime_id") != runtime_id
+            or lookup.get("binding_id") != dest_id
+            or lookup.get("status") != "active"
+            or lookup.get("capital_pool_id") != destination["capital_pool_id"]
+            or any(lookup.get(k, destination.get(k)) != destination.get(k)
+                   for k in ("artifact_id", "artifact_version", "deployment_mode"))
+            or (context.get("loaded") and (context.get("runtime_binding_id") != dest_id
+                                           or context.get("runtime_id") != runtime_id))):
+        return "runtime_identity", []
+    return None, (runtime.get("paper_state") or {}).get("recent_order_events") or []
+
+
+def _release_clocks_valid(pending, fill, released, destination, event, now):
+    try:
+        target = parse_ts(pending["plan"]["execution_target_bar_start"])
+        observed = parse_ts(fill["price_observed_at"])
+        created = parse_ts(event["created_at"])
+        # Paper OrderEvent truncates the execution clock to whole seconds.
+        return (parse_ts(fill["bar_start"]) == target
+                and target <= observed <= parse_ts(pending["plan"]["expires_at"])
+                and (not released or (observed <= released and released.replace(microsecond=0) <= created))
+                and created <= now
+                and (not destination.get("retired_at") or created < parse_ts(destination["retired_at"])))
+    except (KeyError, ValueError):
+        return False
 
 
 def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since, history=None):
@@ -4224,7 +4264,6 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
     proven = 0
     for binding in retired:
         bid = binding["binding_id"]
-        successor = PaperSignalProducer._shared_successor(binding, by_id)
         store = store_for(bid)
         today = now.astimezone(TAIPEI_TZ).date()
         count = 0
@@ -4256,6 +4295,8 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 if marker is not None and (not pre or not settled or settled.get("status") != STATUS_SETTLED):
                     failures.append("unexpected_release:" + did)
                     continue
+                if marker is None:
+                    successor = PaperSignalProducer._shared_successor(binding, by_id)
                 if not settled:
                     waiting.append(("successor_paused:" if successor and successor.get("status") == "paused"
                                     else "settlement_pending:") + did)
@@ -4283,7 +4324,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
 
                 # From here on the current chain tail has no evidentiary role.
-                before = len(failures), len(waiting)
+                initial_failures, initial_waiting = len(failures), len(waiting)
                 try:
                     released = parse_ts(marker["released_at"]) if marker.get("released_at") else None
                     destination = _release_destination(binding, by_id, children, settled, marker, released, did)
@@ -4297,6 +4338,8 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 sid = pending["decision_out"]["signal_id"]
                 row.update(released_to_binding_id=dest_id, released_at=marker.get("released_at"),
                            runtime_id=runtime_id, signal_id=sid)
+                if settled.get("release_binding") is None:
+                    waiting.append("release_snapshot_missing:" + did)
                 if not released:
                     waiting.append("release_time_missing:" + did)
                 else:
@@ -4315,30 +4358,11 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 # must not hide independent retained evidence or other rows.
                 key = (runtime_id, dest_id)
                 if key not in runtime_cache:
-                    try:
-                        runtime_cache[key] = runtime_for(*key)
-                    except _RetirementWorkerMissing:
-                        runtime_cache[key] = None
-                    except (OSError, ValueError, KeyError, TypeError):
-                        runtime_cache[key] = {}
-                runtime = runtime_cache[key]
-                events = []
-                if runtime is None:
-                    waiting.append("release_worker_missing:" + did)
-                else:
-                    lookup = runtime.get("binding_lookup") or {}
-                    context = runtime.get("runtime_context") or {}
-                    if (runtime.get("runtime_package") != "paper_execution_runtime"
-                            or runtime.get("runtime_mode") != "paper"
-                            or runtime.get("runtime_id") != runtime_id
-                            or lookup.get("binding_id") != dest_id
-                            or lookup.get("status") != "active"
-                            or lookup.get("capital_pool_id") != destination["capital_pool_id"]
-                            or (context.get("loaded") and (context.get("runtime_binding_id") != dest_id
-                                                           or context.get("runtime_id") != runtime_id))):
-                        failures.append("runtime_identity:" + did)
-                    else:
-                        events = (runtime.get("paper_state") or {}).get("recent_order_events") or []
+                    runtime_cache[key] = _retirement_recent(runtime_for, destination)
+                worker_issue, events = runtime_cache[key]
+                if worker_issue:
+                    issues = waiting if worker_issue == "release_worker_missing" else failures
+                    issues.append(worker_issue + ":" + did)
                 duplicate_ids = set()
                 recent = _retirement_outcomes(events, sid, duplicate_ids)
                 if retained is None:
@@ -4348,7 +4372,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     failures.append("runtime_rejection:" + did)
                     continue
                 if not recent and not historical:
-                    if not failures[before[0]:]:
+                    if worker_issue in (None, "release_worker_missing"):
                         waiting.append("runtime_outcome_not_retained:" + did)
                     continue
                 if (len(recent) > 1 or len(historical) > 1
@@ -4382,9 +4406,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                         or event.get("signal_id", sid) != sid or metadata.get("signal_id") != sid
                         or metadata.get("decision_id") != did
                         or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")
-                        or parse_ts(fill["bar_start"]) != parse_ts(pending["plan"]["execution_target_bar_start"])
-                        or not parse_ts(fill["bar_start"]) <= parse_ts(fill["price_observed_at"]) <= parse_ts(pending["plan"]["expires_at"])
-                        or (released and parse_ts(fill["price_observed_at"]) > released)):
+                        or not _release_clocks_valid(pending, fill, released, destination, event, now)):
                     failures.append("runtime_outcome:" + did)
                     continue
                 row.update(event_type=event["event_type"], event_id=event["event_id"],
@@ -4406,7 +4428,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                         or not (is_fill or zero_resize or no_trade_reason)):
                     failures.append("runtime_outcome:" + did)
                     continue
-                if (len(failures), len(waiting)) != before:
+                if len(failures) > initial_failures or len(waiting) > initial_waiting:
                     row["observed_quantity"] = qty
                     continue
                 row.update(journey_id=journey["journey_id"], retired_artifact_version=binding["artifact_version"],

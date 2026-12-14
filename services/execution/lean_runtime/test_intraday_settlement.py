@@ -293,6 +293,7 @@ def _no_trade_event(
         metadata.update(extra_meta)
     event = {
         "event_type": event_type,
+        "created_at": "2026-12-02T23:37:01Z",
         "event_id": "retry" if noop_reason == "duplicate_signal_id" else "order-event",
         "symbol": "2330.TW",
         "quantity": quantity,
@@ -704,6 +705,7 @@ def test_retirement_acceptance_report_keeps_fill_and_zero_resize_without_no_trad
 def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_leg_no_trade(tmp_path, monkeypatch):
     from services.execution.lean_runtime import test_paper_submission_no_trade_status as pub_test
 
+    monkeypatch.setattr(pub_test, "NOW", "2026-12-02T23:37:01Z")
     events, [payload], _, _ = pub_test.produce_case("cash_close", tmp_path / "cash-close", monkeypatch)
     published = events[0].to_dict()
     published["metadata"]["signal_id"] = "sig-retired-sell-2330"

@@ -9839,6 +9839,7 @@ def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_p
         service._algo._member_virtual_books = service._member_virtual_books
         service._member_entry_reader = lambda *_: None
         service._algo.Time = datetime.fromisoformat(now.replace("Z", "+00:00"))
+        service._algo._session_clock = lambda: datetime.fromisoformat(now.replace("Z", "+00:00"))
         service._algo._in_process_broker = True
         before = list(service._member_virtual_books.books)
         assert before == []
