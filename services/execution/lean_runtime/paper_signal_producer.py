@@ -3953,7 +3953,8 @@ def _submission_no_trade_reason(event, metadata):
     qty = event.get("quantity")
     if isinstance(qty, bool) or not isinstance(qty, (int, float)) or qty != 0:
         return None
-    if event.get("submitted_to_broker") is True:
+    if any(part.get("submitted_to_broker") is True
+           for part in (event, metadata, event.get("metrics") or {})):
         return None
     order_status = metadata.get("order_status") if "order_status" in metadata else event.get("order_status")
     if order_status != "not_submitted":
@@ -4013,8 +4014,42 @@ def _retirement_runtime(runtime_id: str, binding_id: str) -> dict[str, Any]:
     return runtime
 
 
-def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since):
-    """Read-only first-publication proof. GET records/state only, never drain queues.
+_RETIREMENT_OUTCOMES = ("paper_order_simulated", "paper_fill_simulated", "order_rejection")
+
+
+def _retirement_outcomes(events, sid):
+    return [event for event in events if event.get("event_type") in _RETIREMENT_OUTCOMES
+            and sid in (event.get("signal_id"), (event.get("metadata") or {}).get("signal_id"))
+            and (event["event_type"] == "order_rejection"
+                 or (event.get("metadata") or {}).get("noop_reason") != "duplicate_signal_id")]
+
+
+def _retirement_history():
+    """Reuse the bounded, read-only lifecycle source for events lost from worker memory."""
+    import asyncio
+    from services.trade_journey.hosted_lifecycle_probe import AsyncpgTelemetrySource
+
+    async def snapshot():
+        source = AsyncpgTelemetrySource(os.environ["TELEMETRY_DB_DSN"], row_limit=2000,
+                                        query_types=_RETIREMENT_OUTCOMES)
+        return await asyncio.wait_for(source.snapshot(), timeout=20)
+
+    high, rows = asyncio.run(snapshot())
+    if max((r["ingested_seq"] for r in rows), default=0) != high:
+        raise ValueError("incomplete telemetry snapshot")
+    by_signal = {}
+    for row in rows:
+        event = row["payload"]
+        if event.get("event_type") != row["event_type"] or event.get("event_id") != row["event_id"]:
+            raise ValueError("telemetry identity mismatch")
+        sid = event.get("signal_id") or (event.get("metadata") or {}).get("signal_id")
+        if sid:
+            by_signal.setdefault(sid, []).append(event)
+    return by_signal
+
+
+def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since, history=None):
+    """Read-only first-publication proof. Never drain queues or replay telemetry.
 
     Exit 77 means a real publication/outcome is still unobserved; 1 is a mismatch.
     Caller supplies the deployment switch time as ``since``. At most 2000 indexed
@@ -4024,6 +4059,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
     rows, failures, waiting = [], [], []
     runtime_cache = {}
+    retained = None
     proven = 0
     for binding in retired:
         bid = binding["binding_id"]
@@ -4102,32 +4138,55 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
                 sid = pending["decision_out"]["signal_id"]
                 events = (runtime.get("paper_state") or {}).get("recent_order_events") or []
-                if any(e.get("event_type") == "order_rejection" and
-                       (e.get("metadata") or {}).get("signal_id") == sid for e in events):
+                outcomes = _retirement_outcomes(events, sid)
+                historical = not outcomes and history is not None
+                if historical:
+                    if retained is None:
+                        retained = history()
+                    outcomes = _retirement_outcomes(retained.get(sid, []), sid)
+                if any(e.get("event_type") == "order_rejection" for e in outcomes):
                     failures.append("runtime_rejection:" + did)
                     continue
-                outcomes = [e for e in events if (e.get("metadata") or {}).get("signal_id") == sid
-                            and (e.get("metadata") or {}).get("noop_reason") != "duplicate_signal_id"
-                            and e.get("event_type") in {"paper_fill_simulated", "paper_order_simulated"}]
                 if not outcomes:
                     waiting.append("runtime_outcome_not_retained:" + did)
                     continue
                 event = outcomes[0]
                 metadata = event.get("metadata") or {}
                 qty = event.get("quantity")
-                zero_qty = isinstance(qty, (int, float)) and not isinstance(qty, bool) and qty == 0
-                zero_resize = zero_qty and metadata.get("resized_quantity") == 0 and metadata.get("resized_at_submission") is True
-                no_trade_reason = _submission_no_trade_reason(event, metadata)
                 journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
                 fill = settled["fill"]
-                if (len(outcomes) != 1 or not store_for(dest_id).is_execution_completed(sid)
+                if historical:
+                    tenant = destination.get("tenant_id") or (destination.get("metadata") or {}).get("tenant_id")
+                    expected = {"tenant_id": tenant, "runtime_id": runtime_id, "binding_id": dest_id,
+                                "signal_id": sid, "decision_id": did, "journey_id": journey.get("journey_id"),
+                                "execution_mode": "paper", "capital_pool_id": destination["capital_pool_id"]}
+                    if not tenant or not event.get("event_id") or any(event.get(k) != v for k, v in expected.items()):
+                        failures.append("telemetry_identity:" + did)
+                        continue
+                if (len(outcomes) != 1 or not sid or not journey.get("journey_id")
                         or settled.get("retired_binding_id") != bid
+                        or not binding.get("artifact_version")
                         or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")
+                        or event.get("runtime_id", runtime_id) != runtime_id or event.get("binding_id", dest_id) != dest_id
+                        or event.get("signal_id", sid) != sid or metadata.get("signal_id") != sid
                         or metadata.get("decision_id") != did
                         or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")
                         or parse_ts(fill["bar_start"]) != parse_ts(pending["plan"]["execution_target_bar_start"])
                         or parse_ts(fill["price_observed_at"]) > parse_ts(pending["plan"]["expires_at"])
-                        or (event.get("event_type") != "paper_fill_simulated" and not zero_resize and not no_trade_reason)):
+                        or metadata.get("noop_reason") == "hold_signal"):
+                    failures.append("runtime_outcome:" + did)
+                    continue
+                if qty is None:
+                    waiting.append("runtime_quantity_not_retained:" + did)
+                    continue
+                numeric = type(qty) in (int, float) and math.isfinite(qty)
+                is_fill = event["event_type"] == "paper_fill_simulated" and numeric and qty != 0
+                zero_resize = (event["event_type"] == "paper_order_simulated" and numeric and qty == 0
+                               and type(metadata.get("resized_quantity")) in (int, float)
+                               and metadata["resized_quantity"] == 0 and metadata.get("resized_at_submission") is True)
+                no_trade_reason = _submission_no_trade_reason(event, metadata)
+                if (not store_for(dest_id).is_execution_completed(sid)
+                        or not (is_fill or zero_resize or no_trade_reason)):
                     failures.append("runtime_outcome:" + did)
                     continue
                 row.update(signal_id=sid, journey_id=journey.get("journey_id"), runtime_id=runtime_id,
@@ -4157,7 +4216,8 @@ def retirement_acceptance_main():
         bindings = fetch_eligible_paper_bindings(os.environ["PANTHEON_RUNTIME_MANAGER_URL"],
             raise_on_error=True, now_iso=now.isoformat(), require_retired_complete=True)
         report = retirement_acceptance_report(bindings, _redis_store_factory(os.environ["SIGNAL_STORE_URL"]),
-            _retirement_runtime, now=now, since=parse_ts(os.environ["ACCEPTANCE_RETIREMENTS_SINCE"]))
+            _retirement_runtime, now=now, since=parse_ts(os.environ["ACCEPTANCE_RETIREMENTS_SINCE"]),
+            history=_retirement_history if os.getenv("TELEMETRY_DB_DSN") else None)
     except Exception as exc:
         report = {"exit_code": 1, "status": "failed", "failure": type(exc).__name__}
     print(json.dumps(report, sort_keys=True))
