@@ -60,7 +60,8 @@ SIMULATION_PROPOSER_ID = "sim-human-operator-proposer-20261107"
 SIMULATION_REVIEWER_ID = "sim-human-governance-reviewer-20261107"
 SIMULATION_POLICY_VERSION = "2026-11-05.1-isolated-simulation-20261107"
 INSTRUMENTS = ("2330.TW", "2317.TW")
-BARS = 60
+BARS = 756
+SPEC_ID = "spec-sim-isolated-20261107"
 
 _FORBIDDEN_TENANTS = frozenset(
     {
@@ -99,7 +100,7 @@ class SimulationConfig:
     allow_broker_orders: bool = False
     allow_capital_writes: bool = False
     allow_shared_policy_mutation: bool = False
-    retrain_variant: str = "better"  # "better" (lookback=2 -> 3) or "worse" (lookback=3 -> 2)
+    retrain_variant: str = "better"  # "better" starts at 3 bars, "worse" at 2
 
 
 def validate_simulation_config(config: SimulationConfig) -> None:
@@ -300,13 +301,54 @@ def _http_json(
         return exc.code, parsed
 
 
-def _deterministic_closes() -> list[float]:
-    """Deterministic local 60-bar close series where lookback=3 beats lookback=2."""
-    prices = [100.0]
-    pattern = [0.008, 0.009, 0.011, -0.024, 0.013, 0.010, -0.004, 0.009, 0.012, -0.021]
-    for idx in range(BARS - 1):
-        prices.append(round(prices[-1] * (1.0 + pattern[idx % len(pattern)]), 4))
-    return prices
+def _strategy_spec(strategy_id: str) -> dict[str, Any]:
+    return {
+        "spec_version": "1.0",
+        "strategy_id": strategy_id,
+        "title": "Synthetic Taiwan momentum",
+        "hypothesis": "Short lookback momentum persists after next-open execution costs.",
+        "objective": "Evaluate daily momentum on held-out synthetic bars.",
+        "market_scope": {"symbols": list(INSTRUMENTS), "frequency": "1d"},
+        "data_dependencies": [{"ref": SIMULATION_CASE_ID, "kind": "note"}],
+        "execution_profile": {"signal_schema_version": "1.0", "quantity_type": "SHARES"},
+        "evaluation_plan": {"metrics": ["sharpe_ratio", "max_drawdown"]},
+        "governance": {"approval_required": True, "policy_id": "oc-001-research-normalization"},
+        "provenance": {"source_kind": "manual", "created_at": "2026-11-07T00:00:00Z"},
+    }
+
+
+def _training_authority(root: Path, now: datetime) -> Any:
+    """Materialize the same governed OHLCV and threshold files for Training and Research."""
+    from services.research.vectorbt.adapter.vectorbt_adapter import build_governed_tw_replication_dataset
+
+    tests = REPO_ROOT / "services" / "training-session" / "tests"
+    sys.path.insert(0, str(tests))
+    try:
+        import strict_test_support as support
+    finally:
+        sys.path.remove(str(tests))
+
+    def records(last_date: date, bars: int) -> list[dict[str, Any]]:
+        dataset = build_governed_tw_replication_dataset(
+            symbols=INSTRUMENTS, trading_days=bars,
+            start_date_iso=(last_date - timedelta(days=bars - 1)).isoformat(),
+        )
+        # The replication fixture includes the 0050 benchmark and uses .TWSE.
+        for row in dataset["records"]:
+            row["instrument"] = row["instrument"].replace(".TWSE", ".TW")
+        return dataset["records"]
+
+    original = support._INSTRUMENTS, support._canonical_records
+    support._INSTRUMENTS = (*INSTRUMENTS, "0050.TW")
+    support._canonical_records = records
+    try:
+        fixture = support.materialize_strict_authority(root, trusted_now=now, bars_per_instrument=BARS)
+    finally:
+        support._INSTRUMENTS, support._canonical_records = original
+    # The strict helper defaults to crypto. Keep the manifest consistent with the TW bars.
+    fixture.dataset["market_scope"] = ["TW"]
+    fixture.dataset_path.write_text(json.dumps(fixture.dataset), encoding="utf-8")
+    return fixture
 
 
 def _build_strategy_artifact(
@@ -333,13 +375,18 @@ def _build_strategy_artifact(
     artifact["artifact_id"] = artifact_id
     artifact["strategy_id"] = strategy_id
     artifact["version"] = "1.0.0"
+    artifact["lineage"]["source_strategy_spec_id"] = SPEC_ID
     artifact["parameters"]["symbols"] = list(INSTRUMENTS)
     artifact["parameters"]["lookback_bars"] = lookback_bars
     artifact["binding_intent"]["persona_id"] = persona_id
     artifact["binding_intent"]["persona_capital_binding_id"] = pcb_id
-    for control in artifact["mutation_surface"]["controls"]:
-        if control["parameter_key"] == "lookback_bars":
-            control["current_value"] = lookback_bars
+    # Keep both scenarios on the same two-point grid. The real search scores
+    # the other lookback against the parent regardless of the decision seed.
+    surface = artifact["mutation_surface"]
+    lookback = next(c for c in surface["controls"] if c["parameter_key"] == "lookback_bars")
+    lookback.update(current_value=lookback_bars, allowed_range={"min": 2, "max": 3})
+    surface["controls"] = [lookback]
+    surface["immutable_parameters"].append("momentum_threshold")
     return artifact, strategy_artifact_checksum(artifact)
 
 
@@ -713,49 +760,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
 
         # 3. Prepare deterministic Training Session authority fixture
         training_dir = REPO_ROOT / "services" / "training-session"
-        sys.path.insert(0, str(training_dir / "tests"))
-        try:
-            import strict_test_support as support
-        finally:
-            try:
-                sys.path.remove(str(training_dir / "tests"))
-            except ValueError:
-                pass
-
-        closes = _deterministic_closes()
-        orig_instruments = support._INSTRUMENTS
-        orig_canonical_records = support._canonical_records
-
-        def _sim_canonical_records(last_date: date, bars: int) -> list[dict[str, Any]]:
-            first = last_date - timedelta(days=bars - 1)
-            rows: list[dict[str, Any]] = []
-            for offset in range(bars):
-                for idx, inst in enumerate(INSTRUMENTS):
-                    close = round(closes[offset] + 10.0 * idx, 2)
-                    rows.append(
-                        {
-                            "instrument": inst,
-                            "date": (first + timedelta(days=offset)).isoformat(),
-                            "open": close,
-                            "high": close,
-                            "low": close,
-                            "close": close,
-                            "volume": 1000.0,
-                        }
-                    )
-            return rows
-
-        support._INSTRUMENTS = INSTRUMENTS
-        support._canonical_records = _sim_canonical_records
-        try:
-            training_fixture = support.materialize_strict_authority(
-                temp_root / "training_authority",
-                trusted_now=now,
-                bars_per_instrument=BARS,
-            )
-        finally:
-            support._INSTRUMENTS = orig_instruments
-            support._canonical_records = orig_canonical_records
+        training_fixture = _training_authority(temp_root / "training_authority", now)
 
         env_overrides: dict[str, str | None] = {
             **{
@@ -763,11 +768,22 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                 for k, v in training_fixture.environment().items()
                 if k not in {"TRAINING_SESSION_AUTH_DISABLED", "TRAINING_SESSION_TEST_TENANT_ID"}
             },
+            # The loopback URLs are assigned after each server starts. Restore
+            # the caller's environment even when a later admission fails.
+            **dict.fromkeys((
+                "REGISTRY_URL", "PANTHEON_REGISTRY_API_URL", "PERSONA_URL",
+                "TRAINING_SESSION_PERSONA_READBACK_URL_TEMPLATE", "EVOLUTION_GOVERNANCE_BASE_URL",
+                "RECONCILIATION_DRIFT_URL", "TRAINING_SESSION_URL", "EVOLUTION_RESEARCH_API_URL",
+                "RESEARCH_ORCHESTRATOR_URL",
+            )),
             **token_files,
             "AUTO_CONSUMER_CAPITAL_URL": capital_server.url,
             "AUTO_CONSUMER_CAPITAL_TOKEN": capital_token,
             "AUTO_CONSUMER_CAPITAL_TOKEN_FILE": None,
             "EVOLUTION_GOVERNANCE_SERVICE_TOKEN": None,
+            "REGISTRY_GOVERNANCE_BASE_URL": None,
+            "REGISTRY_GOVERNANCE_SERVICE_TOKEN": tokens["EVOLUTION_GOVERNANCE_SERVICE_TOKEN"],
+            "REGISTRY_GOVERNANCE_SERVICE_TOKEN_FILE": None,
             "EVOLUTION_REGISTRY_SERVICE_TOKEN": None,
             "EVOLUTION_PERSONA_SERVICE_TOKEN": None,
             "RESEARCH_REGISTRY_SERVICE_TOKEN": None,
@@ -809,6 +825,11 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
             ],
             "RESEARCH_ORCHESTRATOR_DATA_DIR": str(temp_root / "research"),
             "RESEARCH_RETRAIN_EVAL_POLL_SECONDS": "0.15",
+            "RESEARCH_RETRAIN_CANONICAL_DATASET_PATH": str(training_fixture.dataset_path),
+            "RESEARCH_RETRAIN_THRESHOLD_POLICY_PATH": str(training_fixture.policy_path),
+            "RESEARCH_RETRAIN_TRUSTED_NOW": now.isoformat(),
+            "ALPHA_REPLICATION_DATA_DIR": str(temp_root / "alpha"),
+            "RESEARCH_REPLICATION_TRIAL_COUNTER_PATH": str(temp_root / "alpha" / "family_trial_counts.json"),
             "EVOLUTION_DATA_DIR": str(temp_root / "evolution"),
             "INCIDENT_DATA_DIR": str(temp_root / "incidents"),
             "EVOLUTION_STORE_BACKEND": "json",
@@ -895,6 +916,24 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                 "TRAINING_SESSION_PERSONA_READBACK_URL_TEMPLATE"
             ] = f"{persona_server.url}/api/personas/{{persona_id}}/training-target"
 
+            # Seed the candidate spec under the same isolated Registry principal as its artifact.
+            spec_status, spec_view = _http_json(
+                "POST",
+                f"{registry_server.url}/api/registry/strategy-specs",
+                token=tokens["registry_operator"],
+                tenant_id=tenant_id,
+                body={
+                    "registry_id": SPEC_ID,
+                    "strategy_id": strategy_id,
+                    "version": "1.0.0",
+                    "artifact_state": "candidate",
+                    "lineage": {"source_run_ids": [SIMULATION_CASE_ID]},
+                    "strategy_spec": _strategy_spec(strategy_id),
+                },
+            )
+            if spec_status not in (200, 201) or spec_view["entry"]["owner_tenant"] != tenant_id:
+                raise RuntimeError(f"Failed seeding tenant StrategySpec: {spec_status} {spec_view}")
+
             # Seed strategy artifact in Registry
             reg_status, reg_body = _http_json(
                 "POST",
@@ -935,6 +974,52 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                 governance_server = _UvicornThreadServer(gov_main.app).start()
                 servers.append(governance_server)
                 os.environ["EVOLUTION_GOVERNANCE_BASE_URL"] = governance_server.url
+
+                os.environ["REGISTRY_GOVERNANCE_BASE_URL"] = governance_server.url
+                approvals_url = f"{governance_server.url}/api/governance/approvals"
+
+                def approve_synthetic_request(request_id: str, key: str) -> None:
+                    reviewer = {"actor_id": SIMULATION_REVIEWER_ID, "actor_role": "governance_reviewer"}
+                    for action, changes in (
+                        ("review", {"expected_version": 1}),
+                        ("decide", {"expected_version": 2, "outcome": "approved",
+                                    "rationale": f"Isolated synthetic {key} for {SIMULATION_CASE_ID}"}),
+                    ):
+                        status, result = _http_json(
+                            "POST", f"{approvals_url}/{request_id}/{action}",
+                            token=tokens["governance_reviewer"], tenant_id=tenant_id,
+                            headers={"Idempotency-Key": f"sim-gov-{action}-{key}"},
+                            body={**reviewer, **changes},
+                        )
+                        if status != 200:
+                            raise RuntimeError(f"Governance {action} failed: {status} {result}")
+
+                # Registry verifies Governance's decision against the exact spec checksum.
+                entry = spec_view["entry"]
+                status, proposal = _http_json(
+                    "POST", approvals_url, token=tokens["proposer_operator"], tenant_id=tenant_id,
+                    headers={"Idempotency-Key": "sim-gov-propose-spec"},
+                    body={
+                        "target_type": "registry_entry", "target_id": SPEC_ID,
+                        "target_version": entry["version"], "candidate_digest": entry["checksum"],
+                        "tenant_id": tenant_id, "owner_user_id": SIMULATION_PROPOSER_ID,
+                        "risk_level": "low", "expected_version": 0, "expires_at": "2099-01-01T00:00:00Z",
+                    },
+                )
+                if status != 201:
+                    raise RuntimeError(f"StrategySpec proposal failed: {status} {proposal}")
+                approve_synthetic_request(proposal["decision_id"], "spec")
+                status, approved_spec = _http_json(
+                    "POST", f"{registry_server.url}/api/registry/strategy-specs/{SPEC_ID}/advance",
+                    token=tokens["registry_operator"], tenant_id=tenant_id,
+                    body={
+                        "expected_artifact_state": "candidate", "target_state": "approved",
+                        "expected_version": entry["version"], "expected_updated_at": entry["updated_at"],
+                        "approval_decision_id": proposal["decision_id"], "command_key": "sim-advance-spec",
+                    },
+                )
+                if status != 200 or approved_spec["entry"]["artifact_state"] != "approved":
+                    raise RuntimeError(f"StrategySpec advance failed: {status} {approved_spec}")
 
                 # Start Reconciliation-Drift server
                 drift_mod = _load_isolated_module(
@@ -1526,37 +1611,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     }
 
                     # Step 4: Real Governance review + decide(approved) by distinct simulated reviewer
-                    rev_status, rev_body = _http_json(
-                        "POST",
-                        f"{governance_server.url}/api/governance/approvals/{approval_id}/review",
-                        token=tokens["governance_reviewer"],
-                        tenant_id=tenant_id,
-                        headers={"Idempotency-Key": "sim-gov-review-main"},
-                        body={
-                            "expected_version": 1,
-                            "actor_id": SIMULATION_REVIEWER_ID,
-                            "actor_role": "governance_reviewer",
-                        },
-                    )
-                    if rev_status != 200:
-                        raise RuntimeError(f"Governance review failed: {rev_status} {rev_body}")
-
-                    dec_status, dec_body = _http_json(
-                        "POST",
-                        f"{governance_server.url}/api/governance/approvals/{approval_id}/decide",
-                        token=tokens["governance_reviewer"],
-                        tenant_id=tenant_id,
-                        headers={"Idempotency-Key": "sim-gov-decide-main"},
-                        body={
-                            "expected_version": 2,
-                            "actor_id": SIMULATION_REVIEWER_ID,
-                            "actor_role": "governance_reviewer",
-                            "outcome": "approved",
-                            "rationale": "Approved isolated synthetic Evolution acceptance stimulus (EVOLUTION-ISOLATED-STIMULUS-20261107)",
-                        },
-                    )
-                    if dec_status != 200:
-                        raise RuntimeError(f"Governance decide failed: {dec_status} {dec_body}")
+                    approve_synthetic_request(approval_id, "main")
 
                     _, gov_readback = _http_json(
                         "GET",
@@ -1611,7 +1666,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     )
 
                     # Wait for Research Orchestrator background retrain execution to reach terminal status
-                    deadline = time.monotonic() + 45.0
+                    deadline = time.monotonic() + 150.0
                     terminal_run: dict[str, Any] | None = None
                     while time.monotonic() < deadline:
                         _, prog_runs_resp = _http_json(
@@ -1673,6 +1728,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                         f"{research_server.url}/api/research-orchestrator/tasks/{task_id}",
                         tenant_id=tenant_id,
                     )
+                    candidate_spec_id: str | None = None
                     candidate_entry_version: str | None = None
                     candidate_entry_state: str | None = None
                     cand_id = final_program_runs["items"][0].get("candidate_artifact_id")
@@ -1688,6 +1744,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                             if isinstance(cand_view, dict)
                             else None
                         ) or {}
+                        candidate_spec_id = cand_entry["lineage"]["source_strategy_spec_id"]
                         candidate_entry_version = cand_entry.get("version")
                         candidate_entry_state = cand_entry.get("artifact_state")
 
@@ -1909,6 +1966,8 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
             "executor": "services.research.main._execute_retrain",
             "adapter": research_run.get("adapter"),
             "requested_mode": research_run.get("requested_mode"),
+            "search": research_run.get("search"),
+            "out_of_sample_gate": research_run.get("out_of_sample_gate"),
             "outcome": run_item["outcome"],
             "outcome_reason": run_item["outcome_reason"],
             "session_id": run_item["session_id"],
@@ -1918,6 +1977,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
             "candidate_metrics": run_item["candidate_metrics"],
             "candidate_artifact_id": run_item["candidate_artifact_id"],
             "candidate_artifact_version": candidate_entry_version,
+            "candidate_source_strategy_spec_id": candidate_spec_id,
             "candidate_artifact_state": candidate_entry_state,
             "runtime_binding_changed": False,
             "capital_records_created": 0,

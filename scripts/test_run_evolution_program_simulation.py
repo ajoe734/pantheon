@@ -168,7 +168,15 @@ def test_run_evolution_program_simulation_candidate_created_end_to_end(
     assert res["run_status"] == "completed"
     assert res["executor"] == "services.research.main._execute_retrain"
     assert res["adapter"] == "training_session_evaluation"
-    assert res["outcome"] == "candidate_created"
+    assert res["outcome"] == "candidate_created", res
+    assert res["candidate_source_strategy_spec_id"] == simulation.SPEC_ID
+    search = res["search"]
+    assert search["window"] == "in_sample"
+    assert search["best"]["score"] > search["baseline_score"]
+    gate = res["out_of_sample_gate"]
+    assert gate["window"] == "out_of_sample" and gate["passed"] is True
+    assert gate["trial_count_after"] > gate["trial_count_before"] == search["trials_counted"]
+    assert gate["out_of_sample_sharpe_ratio"] > gate["deflated_sharpe_threshold"]
     assert res["candidate_artifact_id"] is not None
     assert res["candidate_artifact_version"] == "1.1.0"
     assert res["candidate_artifact_state"] == "candidate"
@@ -213,6 +221,11 @@ def test_run_evolution_program_simulation_no_candidate_variant(
     assert res["task_status"] == "completed"
     assert res["run_status"] == "completed"
     assert res["outcome"] == "no_candidate"
+    assert res["outcome_reason"] == "search_found_no_in_sample_improvement"
+    assert res["search"]["trials_counted"] > 0
+    assert res["search"]["best"] is None
+    assert res["out_of_sample_gate"] is None
+    assert report["idempotency"]["total_research_runs"] == 1
     assert res["candidate_artifact_id"] is None
     assert res["decision_readback"]["decision_state"] == "executed"
     assert res["outbox_readback"]["status"] == "published"
