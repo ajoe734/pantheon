@@ -2733,7 +2733,6 @@ def wide_anchors(pg_cluster: str, request: pytest.FixtureRequest) -> tuple[str, 
         dsn = await _create_migrated_db(pg_cluster, f"test_wide_{count}", with_trade_journey=False)
         conn = await asyncpg.connect(dsn)
         try:
-            await conn.execute("SET statement_timeout = '15s'")
             # 172 bindings, one with a strategy suffix. Only the production
             # chunk upsert constructs the JSON group keys.
             await conn.execute("""
@@ -2762,7 +2761,11 @@ def wide_anchors(pg_cluster: str, request: pytest.FixtureRequest) -> tuple[str, 
                         SELECT 'evt-' || md5(event_id), event_type, created_at + interval '1 day', payload
                         FROM public.telemetry_events ORDER BY ingested_seq DESC LIMIT 86
                     """)
-                sync = await sync_protected_telemetry_anchors(conn, max_chunks=20)
+                # Bulk inserts can start autoanalyze, which conflicts with the SHARE fence.
+                sync = await sync_protected_telemetry_anchors(
+                    conn, max_chunks=20, statement_timeout_ms=15_000, writer_fence_lock_timeout_ms=15_000,
+                )
+                assert sync["settled"]
                 assert sync["complete"]
                 if stage == "updated":
                     assert not sync["rebuilt"] and sync["rows_scanned"] == 86
@@ -2820,7 +2823,6 @@ def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
         conn = await asyncpg.connect(dsn)
         try:
             await conn.execute("""
-                SET statement_timeout = '15s';
                 ANALYZE public.telemetry_events;
                 ANALYZE public.telemetry_retention_14d_anchors;
             """)
@@ -2835,6 +2837,7 @@ def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
             """
             state = await conn.fetchrow(integrity)
             assert state["anchor_row_count"] == count
+            await conn.execute("SET statement_timeout = '15s'")
             await conn.execute(f"PREPARE first_page AS {_anchor_integrity_sql(first=True)}")
             await conn.execute(f"PREPARE next_page AS {_anchor_integrity_sql(first=False)}")
             for mode in ("force_generic_plan", "force_custom_plan"):
@@ -2853,8 +2856,12 @@ def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
                         *row["last_key"],
                     )
             await conn.execute("RESET plan_cache_mode")
+            await conn.execute("RESET statement_timeout")
             await conn.execute("TRUNCATE public.telemetry_retention_14d_anchors")
-            sync = await sync_protected_telemetry_anchors(conn, max_chunks=20)
+            sync = await sync_protected_telemetry_anchors(
+                conn, max_chunks=20, statement_timeout_ms=15_000, writer_fence_lock_timeout_ms=15_000,
+            )
+            assert sync["settled"]
             assert sync["complete"] and sync["rebuilt"]
             assert await conn.fetch(winners) == before
             assert await conn.fetchrow(integrity) == state
