@@ -200,6 +200,7 @@ def stack(monkeypatch, tmp_path, training_authority):
     # real in-sample search and real out-of-sample gate with per-test stores.
     monkeypatch.setenv("RESEARCH_RETRAIN_CANONICAL_DATASET_PATH", str(training_authority.dataset_path))
     monkeypatch.setenv("RESEARCH_RETRAIN_THRESHOLD_POLICY_PATH", str(training_authority.policy_path))
+    monkeypatch.setenv("RESEARCH_RETRAIN_TRUSTED_NOW", training_authority.trusted_now.isoformat())
     monkeypatch.setenv("RESEARCH_REPLICATION_TRIAL_COUNTER_PATH", str(tmp_path / "trials.json"))
     monkeypatch.setattr(research_main, "ALPHA_REPLICATION_DATA_DIR", str(tmp_path / "alpha"))
     parent, _ = simulation._build_strategy_artifact(
@@ -384,9 +385,9 @@ def _tick(stack: Stack, *, later: bool = False):
 
 
 def _wait_for_run(run_id: str, *, timeout: float = 150.0) -> dict:
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     store = research_main.get_store()
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         run = store.get_run(run_id)
         if run and run["status"] in {"completed", "failed", "rejected"}:
             return run

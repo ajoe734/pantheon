@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
 from scripts import run_evolution_program_simulation as simulation
-
 from scripts.run_evolution_program_simulation import (
     REPO_ROOT,
     SHARED_POLICY_PATH,
@@ -178,6 +178,7 @@ def test_run_evolution_program_simulation_candidate_created_end_to_end(
     assert gate["trial_count_after"] > gate["trial_count_before"] == search["trials_counted"]
     assert gate["out_of_sample_sharpe_ratio"] > gate["deflated_sharpe_threshold"]
     assert res["candidate_artifact_id"] is not None
+    assert res["registered_child_ids"] == [res["candidate_artifact_id"]]
     assert res["candidate_artifact_version"] == "1.1.0"
     assert res["candidate_artifact_state"] == "candidate"
     assert res["runtime_binding_changed"] is False
@@ -227,6 +228,7 @@ def test_run_evolution_program_simulation_no_candidate_variant(
     assert res["out_of_sample_gate"] is None
     assert report["idempotency"]["total_research_runs"] == 1
     assert res["candidate_artifact_id"] is None
+    assert res["registered_child_ids"] == []
     assert res["decision_readback"]["decision_state"] == "executed"
     assert res["outbox_readback"]["status"] == "published"
     assert report["cleanup"]["cleaned"] is True

@@ -1733,17 +1733,15 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     candidate_entry_state: str | None = None
                     cand_id = final_program_runs["items"][0].get("candidate_artifact_id")
                     if cand_id:
-                        _, cand_view = _http_json(
+                        cand_status, cand_view = _http_json(
                             "GET",
                             f"{registry_server.url}/api/registry/entries/{cand_id}",
                             token=tokens["RESEARCH_REGISTRY_SERVICE_TOKEN"],
                             tenant_id=tenant_id,
                         )
-                        cand_entry = (
-                            cand_view.get("entry")
-                            if isinstance(cand_view, dict)
-                            else None
-                        ) or {}
+                        if cand_status != 200 or cand_view["entry"]["registry_id"] != cand_id:
+                            raise RuntimeError(f"Registry candidate readback failed for {cand_id}: {cand_status}")
+                        cand_entry = cand_view["entry"]
                         candidate_spec_id = cand_entry["lineage"]["source_strategy_spec_id"]
                         candidate_entry_version = cand_entry.get("version")
                         candidate_entry_state = cand_entry.get("artifact_state")
@@ -1803,6 +1801,18 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                         f"{research_server.url}/api/research-orchestrator/runs",
                         tenant_id=tenant_id,
                     )
+                    # Check the family after replay even if Research returned no child ID.
+                    family_status, family = _http_json(
+                        "GET",
+                        f"{registry_server.url}/api/registry/strategies/{strategy_id}/strategy-artifacts",
+                        token=tokens["RESEARCH_REGISTRY_SERVICE_TOKEN"],
+                        tenant_id=tenant_id,
+                    )
+                    if family_status != 200:
+                        raise RuntimeError(f"Registry family readback failed: {family_status}")
+                    family_ids = [view["entry"]["registry_id"] for view in family]
+                    if artifact_id not in family_ids:
+                        raise RuntimeError("Registry family readback is missing the synthetic parent")
                 finally:
                     evo_main.incident_store = orig_evo_attrs["incident_store"]
                     evo_main.store = orig_evo_attrs["store"]
@@ -1978,6 +1988,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
             "candidate_artifact_id": run_item["candidate_artifact_id"],
             "candidate_artifact_version": candidate_entry_version,
             "candidate_source_strategy_spec_id": candidate_spec_id,
+            "registered_child_ids": [rid for rid in family_ids if rid != artifact_id],
             "candidate_artifact_state": candidate_entry_state,
             "runtime_binding_changed": False,
             "capital_records_created": 0,
