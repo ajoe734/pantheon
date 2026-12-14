@@ -261,6 +261,248 @@ def _verify_ledger_fill_replay(ledger, history, ids, *, replay_event_ids, verifi
         raise ValueError("paper_account_probe_fill_replay_mismatch")
 
 
+_ORDER_EVENT_ALLOWED_KEYS = frozenset({
+    "event_id",
+    "event_type",
+    "symbol",
+    "quantity",
+    "fill_price",
+    "action",
+    "submitted_to_broker",
+    "broker_submission_status",
+    "metadata",
+    "created_at",
+})
+_ORDER_EVENT_REQUIRED_KEYS = frozenset({
+    "event_id",
+    "event_type",
+    "symbol",
+    "quantity",
+    "fill_price",
+    "action",
+})
+
+
+def _validate_pending_fill_publication_record(
+    record,
+    *,
+    identity,
+    ids,
+    initial_cash=None,
+    expected_persona=None,
+    error_cls=ValueError,
+    error_code="paper_account_probe_load_state_mismatch",
+):
+    from services.execution.lean_runtime.paper_runtime import (
+        CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+        paper_account_identity,
+    )
+
+    if not isinstance(record, dict):
+        raise error_cls(error_code)
+    keys = set(record.keys())
+    if not _ORDER_EVENT_REQUIRED_KEYS.issubset(keys) or not keys.issubset(_ORDER_EVENT_ALLOWED_KEYS):
+        raise error_cls(error_code)
+    raw_eid = record.get("event_id")
+    if not isinstance(raw_eid, str) or not raw_eid.strip():
+        raise error_cls(error_code)
+    ev_type = record.get("event_type")
+    if ev_type not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:
+        raise error_cls(error_code)
+    for text_key in ("symbol", "action"):
+        raw_text = record.get(text_key)
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise error_cls(error_code)
+    raw_qty = record.get("quantity")
+    raw_px = record.get("fill_price")
+    if not _is_finite_number(raw_qty) or not _is_finite_number(raw_px):
+        raise error_cls(error_code)
+    if ev_type == "paper_fill_simulated" and (float(raw_qty) == 0.0 or float(raw_px) <= 0.0):
+        raise error_cls(error_code)
+    if "submitted_to_broker" in record:
+        raw_sub = record.get("submitted_to_broker")
+        if not isinstance(raw_sub, bool):
+            raise error_cls(error_code)
+        if ev_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE and raw_sub is True:
+            raise error_cls(error_code)
+    if "broker_submission_status" in record and record["broker_submission_status"] is not None:
+        if not isinstance(record["broker_submission_status"], str):
+            raise error_cls(error_code)
+    if "created_at" in record and record["created_at"] is not None:
+        if _parse_utc_timestamp(record["created_at"]) is None:
+            raise error_cls(error_code)
+    raw_meta = record.get("metadata")
+    if raw_meta is not None and not isinstance(raw_meta, dict):
+        raise error_cls(error_code)
+    meta = raw_meta or {}
+
+    if meta.get("paper_account") is not None:
+        pa = meta.get("paper_account")
+        if not isinstance(pa, dict):
+            raise error_cls(error_code)
+        try:
+            resolved_pa = paper_account_identity(pa)
+        except ValueError as exc:
+            raise error_cls(error_code) from exc
+        if resolved_pa != pa or pa != identity:
+            raise error_cls(error_code)
+        _validate_explicit_paper_execution_mode(pa, error_cls=error_cls, error_code=error_code)
+        _validate_explicit_paper_safety_flags(
+            pa, expected_sim_fill=None, error_cls=error_cls, error_code=error_code,
+        )
+
+    for key in ("tenant_id", "runtime_id", "capital_pool_id"):
+        val = meta.get(key)
+        if val is not None:
+            if not isinstance(val, str):
+                raise error_cls(error_code)
+            if val.strip() and val.strip() != identity[key]:
+                raise error_cls(error_code)
+
+    for stage_key in ("deployment_stage", "deployment_mode"):
+        val = meta.get(stage_key)
+        if val is not None:
+            if not isinstance(val, str):
+                raise error_cls(error_code)
+            if val.strip() and val.strip() != "paper":
+                raise error_cls(error_code)
+
+    _validate_explicit_paper_execution_mode(meta, error_cls=error_cls, error_code=error_code)
+    _validate_explicit_paper_safety_flags(
+        meta,
+        expected_sim_fill=(True if ev_type == "paper_fill_simulated" else None),
+        error_cls=error_cls,
+        error_code=error_code,
+    )
+
+    if expected_persona and meta.get("persona_id") is not None:
+        pid = meta.get("persona_id")
+        if not isinstance(pid, str):
+            raise error_cls(error_code)
+        if pid.strip() and pid.strip() != expected_persona:
+            raise error_cls(error_code)
+
+    bid_vals = []
+    for bkey in ("binding_id", "runtime_binding_id", "persona_binding_id"):
+        bval = meta.get(bkey)
+        if bval is not None:
+            if not isinstance(bval, str):
+                raise error_cls(error_code)
+            if bval.strip():
+                bid_vals.append(bval.strip())
+    if len(set(bid_vals)) > 1:
+        raise error_cls(error_code)
+    if bid_vals and bid_vals[0] not in set(ids):
+        raise error_cls(error_code)
+
+    if meta.get("ledger_initial_cash") is not None and initial_cash is not None:
+        raw_init = meta.get("ledger_initial_cash")
+        if not _is_finite_number(raw_init) or not math.isclose(
+            float(raw_init), float(initial_cash), rel_tol=1e-12, abs_tol=1e-8,
+        ):
+            raise error_cls(error_code)
+
+    if "ledger_committed" in meta and meta["ledger_committed"] is not None:
+        if meta["ledger_committed"] is not True:
+            raise error_cls(error_code)
+
+    if ev_type == "paper_fill_simulated":
+        _verify_cash_share_fill_instrument_id(
+            {**meta, "symbol": meta.get("symbol") or record["symbol"]},
+            error_cls=error_cls,
+            error_code=error_code,
+        )
+
+
+def _check_pending_fill_matches_history_event(
+    record,
+    event_ts,
+    event,
+    *,
+    error_cls=ValueError,
+    error_code="paper_account_probe_load_state_mismatch",
+):
+    hev_metrics = event.get("metrics") if isinstance(event.get("metrics"), dict) else {}
+    hev_meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    rec_meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+
+    hev_sym = (event.get("symbol") or hev_meta.get("symbol") or "")
+    if isinstance(hev_sym, str) and hev_sym.strip() and record["symbol"].strip() != hev_sym.strip():
+        raise error_cls(error_code)
+
+    hev_qty = hev_metrics.get("fill_quantity")
+    if hev_qty is None:
+        hev_qty = event.get("quantity")
+    if _is_finite_number(hev_qty) and not math.isclose(
+        float(record["quantity"]), float(hev_qty), rel_tol=1e-9, abs_tol=1e-6,
+    ):
+        raise error_cls(error_code)
+
+    hev_price = hev_metrics.get("fill_price")
+    if hev_price is None:
+        hev_price = hev_meta.get("fill_price")
+    if hev_price is None:
+        hev_price = event.get("fill_price")
+    if _is_finite_number(hev_price) and not math.isclose(
+        float(record["fill_price"]), float(hev_price), rel_tol=1e-9, abs_tol=1e-6,
+    ):
+        raise error_cls(error_code)
+
+    hev_action = hev_metrics.get("action") or event.get("action")
+    if isinstance(hev_action, str) and hev_action.strip() and record["action"].strip() != hev_action.strip():
+        raise error_cls(error_code)
+
+    rec_sub = bool(record.get("submitted_to_broker", False))
+    for sub_candidate in (
+        event.get("submitted_to_broker"),
+        hev_metrics.get("submitted_to_broker"),
+        hev_meta.get("submitted_to_broker"),
+    ):
+        if sub_candidate is not None and bool(sub_candidate) is not rec_sub:
+            raise error_cls(error_code)
+
+    if record.get("created_at") is not None:
+        rec_ts = _parse_utc_timestamp(record.get("created_at"))
+        if rec_ts != event_ts:
+            raise error_cls(error_code)
+
+    hev_bid = (event.get("binding_id") or event.get("runtime_binding_id") or "").strip()
+    rec_bid = (
+        rec_meta.get("binding_id")
+        or rec_meta.get("runtime_binding_id")
+        or rec_meta.get("persona_binding_id")
+        or ""
+    ).strip()
+    if rec_bid and hev_bid and rec_bid != hev_bid:
+        raise error_cls(error_code)
+
+    if rec_meta.get("ledger_fill_count") is not None and hev_meta.get("ledger_fill_count") is not None:
+        if (
+            isinstance(rec_meta["ledger_fill_count"], bool)
+            or not isinstance(rec_meta["ledger_fill_count"], int)
+            or rec_meta["ledger_fill_count"] != hev_meta["ledger_fill_count"]
+        ):
+            raise error_cls(error_code)
+
+    for num_key in (
+        "ledger_cash",
+        "position_quantity",
+        "cash_before",
+        "cash_after",
+        "position_quantity_before",
+        "position_quantity_after",
+    ):
+        if rec_meta.get(num_key) is not None and hev_meta.get(num_key) is not None:
+            if (
+                not _is_finite_number(rec_meta[num_key])
+                or not _is_finite_number(hev_meta[num_key])
+                or not math.isclose(
+                    float(rec_meta[num_key]), float(hev_meta[num_key]), rel_tol=1e-9, abs_tol=1e-6,
+                )
+            ):
+                raise error_cls(error_code)
+
+
 def _validate_ledger_load_contract(ledger, *, binding_id, identity, ids):
     from services.execution.lean_runtime.paper_runtime import (
         CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
@@ -327,13 +569,20 @@ def _validate_ledger_load_contract(ledger, *, binding_id, identity, ids):
     pending_pubs = ledger.get("pending_fill_publications", [])
     if not isinstance(pending_pubs, list):
         raise ValueError("paper_account_probe_load_state_mismatch")
+    seen_pending_eids = set()
     for record in pending_pubs:
-        if (
-            not isinstance(record, dict)
-            or not isinstance(record.get("event_id"), str)
-            or record.get("event_type") not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}
-        ):
+        _validate_pending_fill_publication_record(
+            record,
+            identity=identity,
+            ids=ids,
+            initial_cash=ledger.get("initial_cash"),
+            error_cls=ValueError,
+            error_code="paper_account_probe_load_state_mismatch",
+        )
+        cleaned_rec_eid = record["event_id"].strip()
+        if cleaned_rec_eid in seen_pending_eids:
             raise ValueError("paper_account_probe_load_state_mismatch")
+        seen_pending_eids.add(cleaned_rec_eid)
 
     open_episodes = ledger.get("open_episodes")
     if open_episodes is not None:
@@ -570,17 +819,26 @@ def audit(snapshot, state_root, runtime_ids):
         cleaned_rids.append(cleaned)
     results = []
     catalog = snapshot["bindings"]
-    seen_global_event_ids = set()
+    seen_global_event_ids = {}
+    seen_pending_records = {}
     for runtime_id in cleaned_rids:
         binding = select_current_paper_binding(catalog, runtime_id)
         identity = paper_account_identity(binding)
         lineage = verified_paper_account_lineage(binding, catalog)
+        lineage_pcb_by_bid = {}
         for item in lineage:
             _validate_explicit_paper_execution_mode(
                 item,
                 error_cls=ValueError,
                 error_code="paper_account_probe_execution_mode_mismatch",
             )
+            item_pcb = _extract_persona_capital_binding_id(
+                item,
+                error_cls=ValueError,
+                error_code="paper_account_probe_identity_mismatch",
+            )
+            if item_pcb is not None:
+                lineage_pcb_by_bid[item["binding_id"]] = item_pcb
         _verify_lineage_inverse_pointers(
             lineage,
             catalog=catalog,
@@ -614,6 +872,15 @@ def audit(snapshot, state_root, runtime_ids):
                 error_cls=ValueError,
                 error_code="paper_account_forward_lineage_unverified",
             )
+            for hb in h_bindings:
+                hb_pcb = _extract_persona_capital_binding_id(
+                    hb,
+                    error_cls=ValueError,
+                    error_code="paper_account_probe_identity_mismatch",
+                )
+                hb_bid = hb["binding_id"].strip()
+                if hb_pcb is not None and hb_bid in lineage_pcb_by_bid and hb_pcb != lineage_pcb_by_bid[hb_bid]:
+                    raise ValueError("paper_account_probe_identity_mismatch")
         if isinstance(history.get("paper_account"), dict):
             _validate_explicit_paper_execution_mode(
                 history["paper_account"],
@@ -623,6 +890,7 @@ def audit(snapshot, state_root, runtime_ids):
         init_cash = history.get("initial_cash")
         if not _is_finite_number(init_cash) or float(init_cash) <= 0:
             raise ValueError("paper_account_recorded_starting_cash_invalid")
+        events_by_id = {}
         for ev in history["events"]:
             if isinstance(ev, dict):
                 _validate_explicit_paper_execution_mode(
@@ -647,9 +915,16 @@ def audit(snapshot, state_root, runtime_ids):
                 eid = ev.get("event_id")
                 if isinstance(eid, str) and eid.strip():
                     cleaned_eid = eid.strip()
+                    ev_kind = str(ev.get("event_type") or "paper_fill_simulated").strip() or "paper_fill_simulated"
                     if cleaned_eid in seen_global_event_ids:
                         raise ValueError("paper_account_probe_event_id_conflict")
-                    seen_global_event_ids.add(cleaned_eid)
+                    if cleaned_eid in seen_pending_records:
+                        pend_rid, pend_kind, _pend_fp = seen_pending_records[cleaned_eid]
+                        if pend_rid != runtime_id or pend_kind != ev_kind:
+                            raise ValueError("paper_account_probe_event_id_conflict")
+                    seen_global_event_ids[cleaned_eid] = (runtime_id, ev_kind)
+                    if is_fill_ev:
+                        events_by_id[cleaned_eid] = ev
             ev_meta = ev.get("metadata") if isinstance(ev, dict) else None
             if isinstance(ev_meta, dict):
                 _validate_explicit_paper_execution_mode(
@@ -739,15 +1014,53 @@ def audit(snapshot, state_root, runtime_ids):
                 seid = snap.get("event_id")
                 if isinstance(seid, str) and seid.strip():
                     cleaned_seid = seid.strip()
+                    skind = str(snap.get("event_type") or "pnl_snapshot").strip() or "pnl_snapshot"
                     if cleaned_seid in seen_global_event_ids:
                         raise ValueError("paper_account_probe_event_id_conflict")
-                    seen_global_event_ids.add(cleaned_seid)
+                    if cleaned_seid in seen_pending_records:
+                        pend_rid, pend_kind, _pend_fp = seen_pending_records[cleaned_seid]
+                        if pend_rid != runtime_id or pend_kind != skind:
+                            raise ValueError("paper_account_probe_event_id_conflict")
+                    seen_global_event_ids[cleaned_seid] = (runtime_id, skind)
         replay = PaperExecutionAlgorithm._replay_account_fills(
             identity, ids, history["events"], history["initial_cash"],
             pnl_snapshots=history.get("pnl_snapshots"),
         )
         expected = replay.performance_ledger()
         _compare_ledger_to_replay(ledger, identity, ids, history, expected, replay=replay)
+        for rec in ledger.get("pending_fill_publications") or []:
+            _validate_pending_fill_publication_record(
+                rec,
+                identity=identity,
+                ids=ids,
+                initial_cash=ledger.get("initial_cash"),
+                error_cls=ValueError,
+                error_code="paper_account_probe_load_state_mismatch",
+            )
+            rec_eid = rec["event_id"].strip()
+            rec_kind = str(rec["event_type"]).strip()
+            rec_fp = _canonical_event_fingerprint(rec)
+            if rec_eid in seen_global_event_ids:
+                owner_rid, owner_kind = seen_global_event_ids[rec_eid]
+                if owner_rid != runtime_id or owner_kind != rec_kind:
+                    raise ValueError("paper_account_probe_event_id_conflict")
+            if rec_eid in seen_pending_records:
+                pend_rid, pend_kind, pend_fp = seen_pending_records[rec_eid]
+                if pend_rid != runtime_id or pend_kind != rec_kind or pend_fp != rec_fp:
+                    raise ValueError("paper_account_probe_event_id_conflict")
+            else:
+                seen_pending_records[rec_eid] = (runtime_id, rec_kind, rec_fp)
+            if rec_kind == "paper_fill_simulated":
+                matched_ev = events_by_id.get(rec_eid)
+                if matched_ev is None:
+                    raise ValueError("paper_account_probe_load_state_mismatch")
+                _check_pending_fill_matches_history_event(
+                    rec,
+                    _parse_utc_timestamp(matched_ev.get("created_at")),
+                    matched_ev,
+                    error_cls=ValueError,
+                    error_code="paper_account_probe_load_state_mismatch",
+                )
         results.append({"runtime_id": runtime_id, "binding_id": ids[-1],
                         "binding_status": binding["status"],
                         "fill_count": ledger["fill_count"], "status": "passed"})
@@ -1032,6 +1345,30 @@ def _binding_persona_id(binding):
     return top_val or meta_val or None
 
 
+def _extract_persona_capital_binding_id(
+    binding,
+    *,
+    error_cls=_ContinuityFailure,
+    error_code="replacement_identity_mismatch",
+):
+    if not isinstance(binding, dict):
+        raise error_cls(error_code)
+    raw_meta = binding.get("metadata")
+    if raw_meta is not None and not isinstance(raw_meta, dict):
+        raise error_cls(error_code)
+    metadata = raw_meta if isinstance(raw_meta, dict) else {}
+    top_raw = binding.get("persona_capital_binding_id")
+    meta_raw = metadata.get("persona_capital_binding_id")
+    for candidate in (top_raw, meta_raw):
+        if candidate is not None and not isinstance(candidate, str):
+            raise error_cls(error_code)
+    top_val = top_raw.strip() if isinstance(top_raw, str) else ""
+    meta_val = meta_raw.strip() if isinstance(meta_raw, str) else ""
+    if top_val and meta_val and top_val != meta_val:
+        raise error_cls(error_code)
+    return top_val or meta_val or None
+
+
 def _select_runtime_binding_for_continuity(catalog, runtime_id):
     if not isinstance(catalog, list):
         raise _ContinuityUnverifiable("missing_catalog")
@@ -1091,6 +1428,150 @@ def _parse_history_corporate_actions(history):
     return by_id, ordered
 
 
+def _reconcile_ledger_pending_fill_publications(
+    ledger,
+    identity,
+    ids,
+    history,
+    *,
+    sorted_events,
+    ledger_applied_ids,
+    corporate_actions_by_id,
+    snapshot_captured_at_dt=None,
+    expected_persona=None,
+):
+    from services.execution.lean_runtime.paper_runtime import CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+
+    raw_pending = ledger.get("pending_fill_publications", [])
+    if not isinstance(raw_pending, list):
+        raise _ContinuityFailure("ledger_load_state_mismatch")
+    if not raw_pending:
+        return [], None, False
+
+    for rec in raw_pending:
+        if (
+            not isinstance(rec, dict)
+            or not isinstance(rec.get("event_id"), str)
+            or rec.get("event_type") not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}
+        ):
+            raise _ContinuityFailure("ledger_load_state_mismatch")
+
+    history_fills_by_id = {eid.strip(): (ts, ev) for ts, eid, ev in sorted_events}
+    history_ca_by_eid = {}
+    for row in history.get("corporate_actions") or []:
+        if isinstance(row, dict) and isinstance(row.get("event_id"), str) and row["event_id"].strip():
+            history_ca_by_eid[row["event_id"].strip()] = row
+
+    seen_pending_eids = set()
+    synthetic_unadmitted = []
+    pending_unverifiable = None
+    missing_created_at = False
+    applied_ca_set = set(ledger_applied_ids or [])
+
+    for rec in raw_pending:
+        _validate_pending_fill_publication_record(
+            rec,
+            identity=identity,
+            ids=ids,
+            initial_cash=history.get("initial_cash"),
+            expected_persona=expected_persona,
+            error_cls=_ContinuityFailure,
+            error_code="ledger_pending_fill_publication_mismatch",
+        )
+        eid = rec["event_id"].strip()
+        if eid in seen_pending_eids:
+            raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+        seen_pending_eids.add(eid)
+        ev_type = rec["event_type"]
+        if ev_type == "paper_fill_simulated":
+            if eid in history_fills_by_id:
+                ev_ts, hev = history_fills_by_id[eid]
+                _check_pending_fill_matches_history_event(
+                    rec,
+                    ev_ts,
+                    hev,
+                    error_cls=_ContinuityFailure,
+                    error_code="ledger_pending_fill_publication_mismatch",
+                )
+            else:
+                raw_created = rec.get("created_at")
+                if raw_created is None:
+                    missing_created_at = True
+                    rec_ts = None
+                else:
+                    rec_ts = _parse_utc_timestamp(raw_created)
+                    if snapshot_captured_at_dt is not None and rec_ts > snapshot_captured_at_dt:
+                        if pending_unverifiable is None:
+                            pending_unverifiable = "snapshot_time_unaligned"
+                meta = dict(rec.get("metadata") or {})
+                meta.setdefault("symbol", rec["symbol"])
+                meta.setdefault("ledger_committed", True)
+                rec_bid = (
+                    meta.get("binding_id")
+                    or meta.get("runtime_binding_id")
+                    or meta.get("persona_binding_id")
+                    or ids[-1]
+                ).strip()
+                synthetic_ev = {
+                    "event_id": eid,
+                    "event_type": "paper_fill_simulated",
+                    "binding_id": rec_bid,
+                    "runtime_binding_id": rec_bid,
+                    "tenant_id": identity["tenant_id"],
+                    "runtime_id": identity["runtime_id"],
+                    "capital_pool_id": identity["capital_pool_id"],
+                    "deployment_stage": "paper",
+                    "created_at": raw_created,
+                    "metrics": {
+                        "fill_quantity": rec["quantity"],
+                        "fill_price": rec["fill_price"],
+                        "action": rec["action"],
+                        "submitted_to_broker": bool(rec.get("submitted_to_broker", False)),
+                    },
+                    "metadata": meta,
+                }
+                synthetic_unadmitted.append((rec_ts, eid, synthetic_ev))
+        elif ev_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+            meta = rec.get("metadata") or {}
+            aid = meta.get("action_id")
+            if aid is not None:
+                if not isinstance(aid, str) or not aid.strip():
+                    raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+                aid = aid.strip()
+                if aid not in applied_ca_set:
+                    raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+                if aid in corporate_actions_by_id:
+                    ca_row = corporate_actions_by_id[aid][0]
+                    if ca_row.get("symbol") and rec["symbol"].strip() != str(ca_row["symbol"]).strip():
+                        raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+                    raw_ca_row = history_ca_by_eid.get(eid)
+                    if raw_ca_row is not None and str(raw_ca_row.get("action_id") or "").strip() not in ("", aid):
+                        raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+            else:
+                if eid in history_ca_by_eid:
+                    ca_row = history_ca_by_eid[eid]
+                    if ca_row.get("symbol") and rec["symbol"].strip() != str(ca_row["symbol"]).strip():
+                        raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+                elif not applied_ca_set:
+                    raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+                elif pending_unverifiable is None:
+                    pending_unverifiable = "ledger_pending_fill_publications_unadmitted"
+
+    if synthetic_unadmitted:
+        raw_fc = ledger.get("fill_count")
+        if isinstance(raw_fc, bool) or not isinstance(raw_fc, int):
+            raise _ContinuityFailure("ledger_fill_count_mismatch")
+        combined_count = len(history["events"]) + len(synthetic_unadmitted)
+        if combined_count > raw_fc:
+            raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+        if combined_count < raw_fc:
+            raise _ContinuityFailure("ledger_fill_count_mismatch")
+        if pending_unverifiable is None:
+            pending_unverifiable = "ledger_pending_fill_publications_unadmitted"
+
+    return synthetic_unadmitted, pending_unverifiable, missing_created_at
+
+
 def _verify_ledger_against_history(
     binding,
     lineage,
@@ -1102,6 +1583,7 @@ def _verify_ledger_against_history(
     sorted_events,
     corporate_actions_by_id,
     ordered_corporate_actions,
+    expected_persona=None,
 ):
     from services.execution.lean_runtime.paper_runtime import (
         PaperExecutionAlgorithm, paper_account_state_filename,
@@ -1132,13 +1614,51 @@ def _verify_ledger_against_history(
         ):
             raise _ContinuityFailure("ledger_corporate_actions_mismatch")
         ledger_applied_ids = list(raw_applied)
+
+    synthetic_unadmitted, pending_unverifiable, missing_created_at = (
+        _reconcile_ledger_pending_fill_publications(
+            ledger,
+            identity,
+            ids,
+            history,
+            sorted_events=sorted_events,
+            ledger_applied_ids=ledger_applied_ids,
+            corporate_actions_by_id=corporate_actions_by_id,
+            snapshot_captured_at_dt=snapshot_captured_at_dt,
+            expected_persona=expected_persona,
+        )
+    )
+
     for aid in ledger_applied_ids:
         if aid not in corporate_actions_by_id:
             raise _ContinuityUnverifiable("corporate_action_evidence_missing")
 
+    if synthetic_unadmitted and missing_created_at:
+        try:
+            _validate_ledger_load_contract(ledger, binding_id=ids[-1], identity=identity, ids=ids)
+        except ValueError as exc:
+            msg = str(exc)
+            if msg.startswith("paper_account_probe_") and msg.endswith("_mismatch"):
+                field = msg[len("paper_account_probe_"):-len("_mismatch")]
+                raise _ContinuityFailure(f"ledger_{field}_mismatch") from exc
+            raise _ContinuityFailure("ledger_invariant_mismatch") from exc
+        raise _ContinuityUnverifiable(pending_unverifiable or "ledger_pending_fill_publications_unadmitted")
+
+    replay_events = (
+        [*history["events"], *(item[2] for item in synthetic_unadmitted)]
+        if synthetic_unadmitted
+        else history["events"]
+    )
+    replay_history = {**history, "events": replay_events} if synthetic_unadmitted else history
+    combined_sorted_events = (
+        sorted([*sorted_events, *synthetic_unadmitted], key=lambda item: (item[0], item[1]))
+        if synthetic_unadmitted
+        else sorted_events
+    )
+
     try:
         replay = PaperExecutionAlgorithm._replay_account_fills(
-            identity, ids, history["events"], history["initial_cash"],
+            identity, ids, replay_events, history["initial_cash"],
             pnl_snapshots=history.get("pnl_snapshots"),
             corporate_actions=ordered_corporate_actions or None,
         )
@@ -1146,7 +1666,7 @@ def _verify_ledger_against_history(
         raise _ContinuityFailure("ledger_replay_invalid") from exc
     expected = replay.performance_ledger()
     try:
-        _compare_ledger_to_replay(ledger, identity, ids, history, expected, replay=replay)
+        _compare_ledger_to_replay(ledger, identity, ids, replay_history, expected, replay=replay)
     except ValueError as exc:
         msg = str(exc)
         if msg == "paper_account_probe_ledger_identity_mismatch":
@@ -1183,8 +1703,8 @@ def _verify_ledger_against_history(
         last_dt = _parse_utc_timestamp(raw_last)
         if first_dt is None or last_dt is None or started_dt > first_dt or first_dt > last_dt:
             raise _ContinuityFailure("ledger_timestamp_mismatch")
-        first_event_ts = sorted_events[0][0]
-        last_event_ts = sorted_events[-1][0]
+        first_event_ts = combined_sorted_events[0][0]
+        last_event_ts = combined_sorted_events[-1][0]
         if first_dt != first_event_ts:
             raise _ContinuityFailure("ledger_first_fill_at_mismatch")
         if last_dt != last_event_ts:
@@ -1194,9 +1714,10 @@ def _verify_ledger_against_history(
             or first_dt > snapshot_captured_at_dt
             or last_dt > snapshot_captured_at_dt
         ):
-            raise _ContinuityUnverifiable("snapshot_time_unaligned")
+            if pending_unverifiable is None:
+                pending_unverifiable = "snapshot_time_unaligned"
 
-    return ledger, expected
+    return ledger, expected, pending_unverifiable, len(synthetic_unadmitted)
 
 
 def _verify_event_attribution(event, identity, *, expected_persona=None):
@@ -1359,9 +1880,21 @@ def _verify_history_attribution(history, lineage, identity):
         try:
             hb_identity = _explicit_paper_account_identity(hb)
             hb_persona = _binding_persona_id(hb)
+            hb_pcb = _extract_persona_capital_binding_id(
+                hb,
+                error_cls=_ContinuityFailure,
+                error_code="history_attribution_mismatch",
+            )
+            cb_pcb = _extract_persona_capital_binding_id(
+                cb,
+                error_cls=_ContinuityFailure,
+                error_code="history_attribution_mismatch",
+            )
         except _ContinuityFailure as exc:
             raise _ContinuityFailure("history_attribution_mismatch") from exc
         if hb_identity != identity or hb_persona != _binding_persona_id(cb):
+            raise _ContinuityFailure("history_attribution_mismatch")
+        if hb_pcb is not None and cb_pcb is not None and hb_pcb != cb_pcb:
             raise _ContinuityFailure("history_attribution_mismatch")
         if hb.get("status") != cb.get("status"):
             raise _ContinuityFailure("history_lineage_mismatch")
@@ -2197,8 +2730,27 @@ def _verify_replacement_lineage(before_binding, before_catalog, after_binding, a
     except (ValueError, TypeError) as exc:
         raise _ContinuityFailure("forward_lineage_mismatch") from exc
 
-    for item in before_lineage + after_lineage:
+    before_pcb_by_bid = {}
+    for item in before_lineage:
         if _explicit_paper_account_identity(item) != identity:
+            raise _ContinuityFailure("replacement_identity_mismatch")
+        pcb = _extract_persona_capital_binding_id(
+            item,
+            error_cls=_ContinuityFailure,
+            error_code="replacement_identity_mismatch",
+        )
+        if pcb is not None:
+            before_pcb_by_bid[item["binding_id"]] = pcb
+    for item in after_lineage:
+        if _explicit_paper_account_identity(item) != identity:
+            raise _ContinuityFailure("replacement_identity_mismatch")
+        pcb = _extract_persona_capital_binding_id(
+            item,
+            error_cls=_ContinuityFailure,
+            error_code="replacement_identity_mismatch",
+        )
+        bid = item["binding_id"]
+        if pcb is not None and bid in before_pcb_by_bid and before_pcb_by_bid[bid] != pcb:
             raise _ContinuityFailure("replacement_identity_mismatch")
 
     before_ids = [item["binding_id"] for item in before_lineage]
@@ -2933,157 +3485,228 @@ def _verify_portfolio_book_last_fill_at(
             raise _ContinuityFailure("bff_last_fill_at_mismatch")
 
 
-def _verify_portfolio_book_total_cash(pb_data):
+_ISO_CURRENCY_PLACEHOLDERS = frozenset({
+    "NULL",
+    "NONE",
+    "UNKNOWN",
+    "MIXED",
+    "NA",
+    "N/A",
+    "UNAVAILABLE",
+    "UNSET",
+})
+
+
+def _normalize_iso_currency(value):
+    if not isinstance(value, str):
+        return None
+    code = value.strip().upper()
+    if not code or not code.isalpha() or not (3 <= len(code) <= 5):
+        return None
+    if code in _ISO_CURRENCY_PLACEHOLDERS:
+        return None
+    return code
+
+
+def _verify_portfolio_book_totals(pb_data):
     raw_summary = pb_data.get("summary")
     if raw_summary is not None and not isinstance(raw_summary, dict):
         raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
     pb_summary = raw_summary or {}
 
-    has_data_total = "totalCash" in pb_data
-    raw_data_total = pb_data.get("totalCash")
-    has_sum_total = "total_cash" in pb_summary
-    raw_sum_total = pb_summary.get("total_cash")
-
-    if raw_data_total is not None and not _is_finite_number(raw_data_total):
-        raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-    if raw_sum_total is not None and not _is_finite_number(raw_sum_total):
-        raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-    if raw_data_total is not None and raw_sum_total is not None and not math.isclose(
-        float(raw_data_total), float(raw_sum_total), rel_tol=1e-9, abs_tol=1e-5,
-    ):
-        raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-    if has_data_total and has_sum_total and ((raw_data_total is None) != (raw_sum_total is None)):
-        raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-
     pb_unavail = pb_data.get("unavailable_reasons") if isinstance(pb_data.get("unavailable_reasons"), dict) else {}
     sum_unavail = pb_summary.get("unavailable_reasons") if isinstance(pb_summary.get("unavailable_reasons"), dict) else {}
-    for unavail_key in ("totalCash", "total_cash"):
-        for unavail_obj in (pb_unavail, sum_unavail):
-            uval = unavail_obj.get(unavail_key)
-            if isinstance(uval, str) and uval.strip() and (raw_data_total is not None or raw_sum_total is not None):
-                raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
 
-    rows = pb_data.get("persona_breakdown") or []
-    any_mixed = (
-        pb_data.get("currency_status") == "mixed"
-        or pb_summary.get("currency_status") == "mixed"
-        or pb_data.get("currency_reason") == "mixed_currency_without_fx"
-        or pb_summary.get("currency_reason") == "mixed_currency_without_fx"
-        or pb_unavail.get("totalCash") == "mixed_currency_without_fx"
-        or pb_unavail.get("total_cash") == "mixed_currency_without_fx"
-        or pb_unavail.get("currency") == "mixed_currency_without_fx"
-        or sum_unavail.get("totalCash") == "mixed_currency_without_fx"
-        or sum_unavail.get("total_cash") == "mixed_currency_without_fx"
-        or sum_unavail.get("currency") == "mixed_currency_without_fx"
-        or any(isinstance(r, dict) and r.get("currency_status") == "mixed" for r in rows)
-    )
+    raw_rows = pb_data.get("persona_breakdown")
+    if raw_rows is not None and not isinstance(raw_rows, list):
+        raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+    rows = raw_rows or []
+
     row_currencies = set()
-    any_missing_row_currency = False
+    has_mixed = False
+    has_missing_currency = False
     for r in rows:
         if not isinstance(r, dict):
+            has_missing_currency = True
             continue
-        rc = r.get("currency") or r.get("pnl_currency")
-        if isinstance(rc, str) and rc.strip():
-            row_currencies.add(rc.strip().upper())
+        if r.get("currency_status") == "mixed":
+            has_mixed = True
+        norm_rc = _normalize_iso_currency(r.get("currency") or r.get("pnl_currency"))
+        if norm_rc:
+            row_currencies.add(norm_rc)
         else:
-            any_missing_row_currency = True
+            has_missing_currency = True
 
+    if not rows:
+        expected_currency = None
+        expected_currency_status = "unknown"
+    elif has_mixed or len(row_currencies) > 1:
+        expected_currency = None
+        expected_currency_status = "mixed"
+    elif has_missing_currency or not row_currencies:
+        expected_currency = None
+        expected_currency_status = "unknown"
+    else:
+        expected_currency = next(iter(row_currencies))
+        expected_currency_status = "single_currency"
+
+    top_currency_entries = (
+        ("currency" in pb_data, pb_data.get("currency")),
+        ("currency" in pb_summary, pb_summary.get("currency")),
+        ("pnl_currency" in pb_summary, pb_summary.get("pnl_currency")),
+    )
     top_currencies = set()
-    for tc in (pb_data.get("currency"), pb_summary.get("currency"), pb_summary.get("pnl_currency")):
-        if isinstance(tc, str) and tc.strip():
-            top_currencies.add(tc.strip().upper())
+    for _present, raw_tc in top_currency_entries:
+        if raw_tc is None:
+            continue
+        if not isinstance(raw_tc, str):
+            raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
+        if raw_tc.strip():
+            norm_tc = _normalize_iso_currency(raw_tc)
+            if not norm_tc:
+                raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
+            top_currencies.add(norm_tc)
 
-    if any_mixed or len(row_currencies) > 1:
-        if (
-            raw_data_total is not None
-            or raw_sum_total is not None
-            or top_currencies
-            or pb_data.get("currency_status") == "single_currency"
-            or pb_summary.get("currency_status") == "single_currency"
+    top_status_candidates = (
+        pb_data.get("currency_status"),
+        pb_summary.get("currency_status"),
+    )
+    for st in top_status_candidates:
+        if st is not None and (not isinstance(st, str) or st != expected_currency_status):
+            raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
+
+    non_single_reasons = {
+        "mixed_currency_without_fx",
+        "missing_currency",
+        "currency_unverified",
+        "no_admitted_trading_runtimes",
+    }
+    explicit_non_single_reason = (
+        pb_data.get("currency_reason") in non_single_reasons
+        or pb_summary.get("currency_reason") in non_single_reasons
+        or pb_unavail.get("currency") in non_single_reasons
+        or sum_unavail.get("currency") in non_single_reasons
+    )
+    if expected_currency is None:
+        if top_currencies:
+            raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
+        if expected_currency_status == "mixed" and (
+            pb_data.get("currency_reason") in {"missing_currency", "no_admitted_trading_runtimes"}
+            or pb_summary.get("currency_reason") in {"missing_currency", "no_admitted_trading_runtimes"}
         ):
             raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-        return
-
-    if (
-        pb_data.get("currency_status") == "unknown"
-        or pb_summary.get("currency_status") == "unknown"
-        or pb_data.get("currency_reason") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
-        or pb_summary.get("currency_reason") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
-        or pb_unavail.get("currency") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
-        or sum_unavail.get("currency") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
-    ):
-        if (
-            raw_data_total is not None
-            or raw_sum_total is not None
-            or top_currencies
-            or pb_data.get("currency_status") == "single_currency"
-            or pb_summary.get("currency_status") == "single_currency"
-        ):
+    else:
+        if explicit_non_single_reason:
             raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-        return
-
-    if not rows or any(not isinstance(r, dict) or not _is_finite_number(r.get("cash")) for r in rows):
-        return
-
-    partial_or_explicit_missing_row_currency = any_missing_row_currency and (
-        bool(row_currencies)
-        or any("currency" in r or "pnl_currency" in r for r in rows)
-    )
-    if partial_or_explicit_missing_row_currency:
-        if (
-            raw_data_total is not None
-            or raw_sum_total is not None
-            or top_currencies
-            or pb_data.get("currency_status") == "single_currency"
-            or pb_summary.get("currency_status") == "single_currency"
-        ):
+        if len(top_currencies) > 1 or (top_currencies and top_currencies != {expected_currency}):
             raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-        return
+        for present, raw_tc in top_currency_entries:
+            if present and (raw_tc is None or (isinstance(raw_tc, str) and not raw_tc.strip())):
+                raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
 
-    if len(top_currencies) > 1 or (
-        len(row_currencies) == 1
-        and not any_missing_row_currency
-        and top_currencies
-        and top_currencies != row_currencies
-    ):
-        raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
+    deferred_unverifiable = None
+    computed_totals = {}
 
-    single_currency_comparable = (not any_mixed) and (
-        (len(row_currencies) == 1 and not any_missing_row_currency)
-        or (
-            len(top_currencies) == 1
-            and len(row_currencies) <= 1
-            and (not row_currencies or row_currencies == top_currencies)
-        )
+    def _validate_pair_and_unavail(data_key, sum_key, err_code):
+        has_d = data_key in pb_data
+        raw_d = pb_data.get(data_key)
+        has_s = sum_key in pb_summary
+        raw_s = pb_summary.get(sum_key)
+        if raw_d is not None and not _is_finite_number(raw_d):
+            raise _ContinuityFailure(err_code)
+        if raw_s is not None and not _is_finite_number(raw_s):
+            raise _ContinuityFailure(err_code)
+        if has_d and has_s and ((raw_d is None) != (raw_s is None)):
+            raise _ContinuityFailure(err_code)
+        if raw_d is not None and raw_s is not None and not math.isclose(
+            float(raw_d), float(raw_s), rel_tol=1e-9, abs_tol=1e-5,
+        ):
+            raise _ContinuityFailure(err_code)
+        for ukey in (data_key, sum_key):
+            for uobj in (pb_unavail, sum_unavail):
+                uval = uobj.get(ukey)
+                if isinstance(uval, str) and uval.strip() and (raw_d is not None or raw_s is not None):
+                    raise _ContinuityFailure(err_code)
+        return has_d, raw_d, has_s, raw_s
+
+    sum_specs = (
+        (("cash",), "totalCash", "total_cash", "bff_portfolio_book_total_cash_mismatch"),
+        (("portfolio_value", "nav"), "totalNav", "total_nav", "bff_portfolio_book_scope_mismatch"),
+        (("gross_exposure",), "grossExposure", "gross_exposure", "bff_portfolio_book_scope_mismatch"),
+        (("unrealized_pnl",), "unrealizedPnl", "unrealized_pnl", "bff_portfolio_book_scope_mismatch"),
+        (("pnl_today",), "pnlToday", "pnl_today", "bff_portfolio_book_scope_mismatch"),
+        (("pnl",), "total_pnl", "total_pnl", "bff_portfolio_book_scope_mismatch"),
     )
-    unlabelled_numeric_comparable = (
-        (not any_mixed)
-        and (not row_currencies)
-        and (not top_currencies)
-        and (raw_data_total is not None or raw_sum_total is not None)
-    )
-    if not (single_currency_comparable or unlabelled_numeric_comparable):
-        return
+    for row_keys, data_key, sum_key, err_code in sum_specs:
+        has_d, raw_d, has_s, raw_s = _validate_pair_and_unavail(data_key, sum_key, err_code)
+        if expected_currency is None or not rows:
+            if raw_d is not None or raw_s is not None:
+                raise _ContinuityFailure(err_code)
+            continue
+        row_vals = []
+        missing_row_val = False
+        for r in rows:
+            if not isinstance(r, dict):
+                missing_row_val = True
+                continue
+            if len(row_keys) == 2 and row_keys[0] in r and row_keys[1] in r:
+                v0, v1 = r.get(row_keys[0]), r.get(row_keys[1])
+                if (v0 is None) != (v1 is None):
+                    raise _ContinuityFailure(err_code)
+                if v0 is not None and v1 is not None:
+                    if not _is_finite_number(v0) or not _is_finite_number(v1) or not math.isclose(
+                        float(v0), float(v1), rel_tol=1e-9, abs_tol=1e-5,
+                    ):
+                        raise _ContinuityFailure(err_code)
+            picked = None
+            for rk in row_keys:
+                if rk in r:
+                    picked = r.get(rk)
+                    break
+            if not _is_finite_number(picked):
+                missing_row_val = True
+            else:
+                row_vals.append(float(picked))
+        if missing_row_val:
+            if raw_d is not None or raw_s is not None:
+                raise _ContinuityFailure(err_code)
+            continue
+        expected_val = round(sum(row_vals), 6) + 0.0
+        computed_totals[data_key] = expected_val
+        if raw_d is not None and not math.isclose(float(raw_d), expected_val, rel_tol=1e-9, abs_tol=1e-5):
+            raise _ContinuityFailure(err_code)
+        if raw_s is not None and not math.isclose(float(raw_s), expected_val, rel_tol=1e-9, abs_tol=1e-5):
+            raise _ContinuityFailure(err_code)
+        if (has_d and raw_d is None) or (has_s and raw_s is None):
+            if deferred_unverifiable is None:
+                deferred_unverifiable = _ContinuityUnverifiable("bff_surface_unavailable")
 
-    expected_total_cash = sum(float(r["cash"]) for r in rows)
-    if raw_data_total is not None and not math.isclose(
-        float(raw_data_total), expected_total_cash, rel_tol=1e-9, abs_tol=1e-5,
-    ):
-        raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-    if raw_sum_total is not None and not math.isclose(
-        float(raw_sum_total), expected_total_cash, rel_tol=1e-9, abs_tol=1e-5,
-    ):
-        raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
-    if single_currency_comparable and (
-        (has_data_total and raw_data_total is None) or (has_sum_total and raw_sum_total is None)
-    ):
-        raise _ContinuityUnverifiable("bff_surface_unavailable")
+    has_d_lev, raw_d_lev, has_s_lev, raw_s_lev = _validate_pair_and_unavail(
+        "leverage", "leverage", "bff_portfolio_book_scope_mismatch",
+    )
+    exp_ge = computed_totals.get("grossExposure")
+    exp_nav = computed_totals.get("totalNav")
+    if expected_currency is not None and exp_ge is not None and exp_nav is not None and exp_nav > 0:
+        expected_lev = round(exp_ge / exp_nav, 6) + 0.0
+        if raw_d_lev is not None and not math.isclose(float(raw_d_lev), expected_lev, rel_tol=1e-6, abs_tol=1e-5):
+            raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+        if raw_s_lev is not None and not math.isclose(float(raw_s_lev), expected_lev, rel_tol=1e-6, abs_tol=1e-5):
+            raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+        if (has_d_lev and raw_d_lev is None) or (has_s_lev and raw_s_lev is None):
+            if deferred_unverifiable is None:
+                deferred_unverifiable = _ContinuityUnverifiable("bff_surface_unavailable")
+    else:
+        if raw_d_lev is not None or raw_s_lev is not None:
+            raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
+
+    if deferred_unverifiable is not None:
+        raise deferred_unverifiable
 
 
 def _verify_portfolio_book_summary(pb_data, *, pb_snap_at):
     deferred_unverifiable = None
     try:
-        _verify_portfolio_book_total_cash(pb_data)
+        _verify_portfolio_book_totals(pb_data)
     except _ContinuityUnverifiable as exc:
         deferred_unverifiable = exc
 
@@ -3115,28 +3738,6 @@ def _verify_portfolio_book_summary(pb_data, *, pb_snap_at):
                 valued_fcs.append(r["fill_count"])
         elif r_counts and r_valued:
             valued_fcs.append(r_counts[0])
-
-    for data_key, sum_key in (
-        ("totalNav", "total_nav"),
-        ("grossExposure", "gross_exposure"),
-        ("leverage", "leverage"),
-        ("unrealizedPnl", "unrealized_pnl"),
-        ("pnlToday", "pnl_today"),
-        ("total_pnl", "total_pnl"),
-    ):
-        if data_key in pb_data and sum_key in pb_summary:
-            d_val = pb_data.get(data_key)
-            s_val = pb_summary.get(sum_key)
-            if d_val is not None and not _is_finite_number(d_val):
-                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
-            if s_val is not None and not _is_finite_number(s_val):
-                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
-            if (d_val is None) != (s_val is None):
-                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
-            if d_val is not None and not math.isclose(
-                float(d_val), float(s_val), rel_tol=1e-9, abs_tol=1e-5,
-            ):
-                raise _ContinuityFailure("bff_portfolio_book_scope_mismatch")
 
     if "unavailable_reasons" in pb_data and "unavailable_reasons" in pb_summary:
         if (
@@ -5735,6 +6336,30 @@ def _audit_single_replacement_account(
     _verify_history_attribution(before_history, before_lineage, identity)
     _verify_history_attribution(after_history, after_lineage, identity)
 
+    observed_pcb_by_bid = {}
+    for b_seq in (
+        before_lineage,
+        before_history.get("bindings") or [],
+        after_lineage,
+        after_history.get("bindings") or [],
+    ):
+        for b_item in b_seq:
+            if not isinstance(b_item, dict):
+                continue
+            b_id = b_item.get("binding_id")
+            if not isinstance(b_id, str) or not b_id.strip():
+                continue
+            pcb = _extract_persona_capital_binding_id(
+                b_item,
+                error_cls=_ContinuityFailure,
+                error_code="replacement_identity_mismatch",
+            )
+            if pcb is not None:
+                norm_bid = b_id.strip()
+                if norm_bid in observed_pcb_by_bid and observed_pcb_by_bid[norm_bid] != pcb:
+                    raise _ContinuityFailure("replacement_identity_mismatch")
+                observed_pcb_by_bid[norm_bid] = pcb
+
     if not math.isclose(
         float(before_history["initial_cash"]),
         float(after_history["initial_cash"]),
@@ -5861,27 +6486,33 @@ def _audit_single_replacement_account(
         ordered_corporate_actions=after_ca_list,
     )
 
-    before_ledger, _before_expected = _verify_ledger_against_history(
-        before_binding,
-        before_lineage,
-        before_history,
-        before_state_root,
-        identity,
-        snapshot_captured_at_dt=before_captured_at_dt,
-        sorted_events=sorted_before,
-        corporate_actions_by_id=before_ca_by_id,
-        ordered_corporate_actions=before_ca_list,
+    before_ledger, _before_expected, before_ledger_unverifiable, before_unadmitted_count = (
+        _verify_ledger_against_history(
+            before_binding,
+            before_lineage,
+            before_history,
+            before_state_root,
+            identity,
+            snapshot_captured_at_dt=before_captured_at_dt,
+            sorted_events=sorted_before,
+            corporate_actions_by_id=before_ca_by_id,
+            ordered_corporate_actions=before_ca_list,
+            expected_persona=expected_persona,
+        )
     )
-    after_ledger, after_expected = _verify_ledger_against_history(
-        after_binding,
-        after_lineage,
-        after_history,
-        after_state_root,
-        identity,
-        snapshot_captured_at_dt=after_captured_at_dt,
-        sorted_events=sorted_after,
-        corporate_actions_by_id=after_ca_by_id,
-        ordered_corporate_actions=after_ca_list,
+    after_ledger, after_expected, after_ledger_unverifiable, after_unadmitted_count = (
+        _verify_ledger_against_history(
+            after_binding,
+            after_lineage,
+            after_history,
+            after_state_root,
+            identity,
+            snapshot_captured_at_dt=after_captured_at_dt,
+            sorted_events=sorted_after,
+            corporate_actions_by_id=after_ca_by_id,
+            ordered_corporate_actions=after_ca_list,
+            expected_persona=expected_persona,
+        )
     )
 
     pending_fill_unverifiable = _verify_fill_event_booked_states(
@@ -6001,7 +6632,11 @@ def _audit_single_replacement_account(
     retired_expected_injected = float(getattr(retired_replay, "_injected_equity_capital", 0.0))
     retired_expected_effective_cash = float(retired_expected["cash"]) - retired_expected_injected
 
-    if len(pre_retirement_events) == len(sorted_before) and len(retired_corporate_actions) == len(before_ca_list):
+    if (
+        before_unadmitted_count == 0
+        and len(pre_retirement_events) == len(sorted_before)
+        and len(retired_corporate_actions) == len(before_ca_list)
+    ):
         before_holdings = dict(before_ledger.get("holdings") or {})
         for field in ("cash", "realized_pnl", "total_costs"):
             if not math.isclose(
@@ -6021,7 +6656,7 @@ def _audit_single_replacement_account(
             raise _ContinuityFailure("retired_state_carry_mismatch")
         _assert_retired_book_matches(before_ledger, before_ids)
 
-    if not post_retirement_events and not post_retirement_corporate_actions:
+    if after_unadmitted_count == 0 and not post_retirement_events and not post_retirement_corporate_actions:
         for field in ("cash", "realized_pnl", "total_costs"):
             if not math.isclose(
                 float(after_ledger[field]), float(retired_expected[field]), rel_tol=1e-12, abs_tol=1e-8,
@@ -6040,7 +6675,7 @@ def _audit_single_replacement_account(
             raise _ContinuityFailure("retired_state_carry_mismatch")
         _assert_retired_book_matches(after_ledger, after_ids)
     else:
-        if after_ledger["fill_count"] != retired_expected["fill_count"] + len(post_retirement_events):
+        if after_ledger["fill_count"] != retired_expected["fill_count"] + len(post_retirement_events) + after_unadmitted_count:
             raise _ContinuityFailure("retired_state_carry_mismatch")
         if after_applied_ca[:len(retired_applied_ca)] != retired_applied_ca:
             raise _ContinuityFailure("retired_state_carry_mismatch")
@@ -6053,7 +6688,52 @@ def _audit_single_replacement_account(
     after_holdings = {item["symbol"]: item["quantity"] for item in after_expected["positions"]}
     before_holdings = dict(before_ledger.get("holdings") or {})
 
-    pending_unverifiable = pending_fill_unverifiable or pending_pnl_snapshot_unverifiable
+    if before_unadmitted_count > 0:
+        try:
+            before_admitted_replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                before_ids,
+                before_history["events"],
+                before_history["initial_cash"],
+                pnl_snapshots=before_history.get("pnl_snapshots"),
+                corporate_actions=before_ca_list or None,
+            )
+            before_bff_ledger = before_admitted_replay.performance_ledger()
+            before_bff_holdings = {
+                item["symbol"]: item["quantity"] for item in before_bff_ledger["positions"]
+            }
+        except (ValueError, KeyError, TypeError) as exc:
+            raise _ContinuityFailure("ledger_replay_invalid") from exc
+    else:
+        before_bff_ledger = before_ledger
+        before_bff_holdings = before_holdings
+
+    if after_unadmitted_count > 0:
+        try:
+            after_admitted_replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                after_ids,
+                after_history["events"],
+                after_history["initial_cash"],
+                pnl_snapshots=after_history.get("pnl_snapshots"),
+                corporate_actions=after_ca_list or None,
+            )
+            after_bff_ledger = after_admitted_replay.performance_ledger()
+            after_bff_holdings = {
+                item["symbol"]: item["quantity"] for item in after_bff_ledger["positions"]
+            }
+        except (ValueError, KeyError, TypeError) as exc:
+            raise _ContinuityFailure("ledger_replay_invalid") from exc
+    else:
+        after_bff_ledger = after_ledger
+        after_bff_holdings = after_holdings
+
+    pending_unverifiable = (
+        before_ledger_unverifiable
+        or after_ledger_unverifiable
+        or pending_fill_unverifiable
+        or pending_pnl_snapshot_unverifiable
+    )
     before_parent_retired_at_dt = before_parent_retired[before_binding["binding_id"]]
     after_parent_retired_at_dt = after_parent_retired[after_binding["binding_id"]]
     after_predecessor_id_set = set(after_ids[:-1])
@@ -6082,8 +6762,8 @@ def _audit_single_replacement_account(
                 baseline_ca_list=before_ca_list,
                 baseline_ca_by_id=before_ca_by_id,
                 baseline_captured_at_dt=before_captured_at_dt,
-                baseline_ledger=before_ledger,
-                baseline_holdings=before_holdings,
+                baseline_ledger=before_bff_ledger,
+                baseline_holdings=before_bff_holdings,
                 retired_at_dt=retired_at_dt,
                 binding_effective_at_dt=before_eff_dt,
                 parent_retired_at_dt=before_parent_retired_at_dt,
@@ -6118,8 +6798,8 @@ def _audit_single_replacement_account(
             baseline_ca_list=after_ca_list,
             baseline_ca_by_id=after_ca_by_id,
             baseline_captured_at_dt=after_captured_at_dt,
-            baseline_ledger=after_ledger,
-            baseline_holdings=after_holdings,
+            baseline_ledger=after_bff_ledger,
+            baseline_holdings=after_bff_holdings,
             retired_at_dt=after_parent_retired_at_dt,
             binding_effective_at_dt=after_eff_dt,
             pb_last_fill_out=after_pb_last_fill_out,
@@ -6169,8 +6849,17 @@ def _canonical_event_fingerprint(event):
     return json.dumps(event, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _verify_cross_account_event_id_uniqueness(cleaned_runtime_ids, before_snapshot, after_snapshot):
-    """Enforce globally unique immutable event_id across audited accounts and both snapshots."""
+def _verify_cross_account_event_id_uniqueness(
+    cleaned_runtime_ids,
+    before_snapshot,
+    after_snapshot,
+    *,
+    before_state_root=None,
+    after_state_root=None,
+):
+    """Enforce globally unique immutable event_id across audited accounts, snapshots, and pending ledger publications."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
     conflicted_rids = set()
     global_registry = {}
     for _snap_label, snap_obj in (("before", before_snapshot), ("after", after_snapshot)):
@@ -6232,6 +6921,70 @@ def _verify_cross_account_event_id_uniqueness(cleaned_runtime_ids, before_snapsh
                         conflicted_rids.add(runtime_id)
                 else:
                     global_registry[cleaned_eid] = record
+
+    pending_registry = {}
+    for _snap_label, snap_obj, state_root in (
+        ("before", before_snapshot, before_state_root),
+        ("after", after_snapshot, after_state_root),
+    ):
+        if state_root is None or not isinstance(snap_obj, dict):
+            continue
+        catalog = snap_obj.get("bindings")
+        if not isinstance(catalog, list):
+            continue
+        seen_pending_in_snapshot = {}
+        for runtime_id in cleaned_runtime_ids:
+            try:
+                binding = select_current_paper_binding(catalog, runtime_id)
+                ledger_path = Path(state_root) / paper_account_state_filename(binding)
+                ledger = read_json(ledger_path)
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(ledger, dict):
+                continue
+            raw_pending = ledger.get("pending_fill_publications")
+            if not isinstance(raw_pending, list):
+                continue
+            seen_in_ledger = set()
+            for rec in raw_pending:
+                if not isinstance(rec, dict):
+                    continue
+                eid = rec.get("event_id")
+                if not isinstance(eid, str) or not eid.strip():
+                    continue
+                cleaned_eid = eid.strip()
+                kind = str(rec.get("event_type") or "paper_fill_simulated").strip() or "paper_fill_simulated"
+                if cleaned_eid in seen_in_ledger:
+                    conflicted_rids.add(runtime_id)
+                seen_in_ledger.add(cleaned_eid)
+
+                snap_owners = seen_pending_in_snapshot.setdefault(cleaned_eid, [])
+                for prev_owner in snap_owners:
+                    if prev_owner != runtime_id:
+                        conflicted_rids.add(prev_owner)
+                        conflicted_rids.add(runtime_id)
+                snap_owners.append(runtime_id)
+
+                if cleaned_eid in global_registry:
+                    hist_rid, hist_kind, _hist_bid, _hist_fp = global_registry[cleaned_eid]
+                    if hist_rid != runtime_id or hist_kind != kind:
+                        conflicted_rids.add(hist_rid)
+                        conflicted_rids.add(runtime_id)
+
+                try:
+                    fp = _canonical_event_fingerprint(rec)
+                except (TypeError, ValueError):
+                    conflicted_rids.add(runtime_id)
+                    continue
+                pend_record = (runtime_id, kind, fp)
+                existing_pend = pending_registry.get(cleaned_eid)
+                if existing_pend is not None:
+                    if existing_pend != pend_record:
+                        conflicted_rids.add(existing_pend[0])
+                        conflicted_rids.add(runtime_id)
+                else:
+                    pending_registry[cleaned_eid] = pend_record
+
     return conflicted_rids
 
 
@@ -6312,7 +7065,11 @@ def audit_replacement_continuity(
 
     cross_account_code = None
     event_id_conflicts = _verify_cross_account_event_id_uniqueness(
-        cleaned_runtime_ids, before_snapshot, after_snapshot,
+        cleaned_runtime_ids,
+        before_snapshot,
+        after_snapshot,
+        before_state_root=before_state_root,
+        after_state_root=after_state_root,
     )
     if event_id_conflicts:
         has_failed = True
