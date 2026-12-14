@@ -32,7 +32,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from services.service_token_file import configured_service_token
 
@@ -404,7 +404,11 @@ def build_gate_dataset_resolver(env: Mapping[str, str],
         if not dataset_id.startswith("gmd-") and dataset_id not in LOGICAL_DATASET_IDS:
             raise governed.GovernedMarketDatasetError(
                 "dataset_id_not_governed_market", f"{dataset_id!r} is neither a gmd- snapshot nor {LOGICAL_DATASET_IDS}")
-        from services.research.template_demand_search import market_from_dataset
+        from services.research.template_demand_search import (
+            format_fundamental_coverage_reason,
+            gate_market_fundamental_coverage_gaps,
+            market_from_dataset,
+        )
 
         as_of = now() if callable(now) else datetime.now(timezone.utc)
         current = governed.load_settled_market_dataset(strategy_id=dataset_id, as_of=as_of, env=env)
@@ -422,6 +426,13 @@ def build_gate_dataset_resolver(env: Mapping[str, str],
         if not market_survivorship_attested(market):
             # Same rule template search applies: unattested data is unavailable, not evidence. Named, nothing spent.
             raise governed.GovernedMarketDatasetError("survivorship_unattested", _survivorship_refusal(market))
+        strategy_inputs = binding.get("strategy_inputs")
+        if isinstance(strategy_inputs, Sequence) and not isinstance(strategy_inputs, (str, bytes)):
+            cov_reason = format_fundamental_coverage_reason(
+                gate_market_fundamental_coverage_gaps(strategy_inputs, market, dataset=resolved)
+            )
+            if cov_reason:
+                raise governed.GovernedMarketDatasetError("needs_data", cov_reason)
         resolved["candidate_pool_market"] = market
         return resolved
 
