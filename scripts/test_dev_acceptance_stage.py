@@ -4450,9 +4450,10 @@ def test_paper_ledger_replacement_continuity_verifies_corporate_actions_carry_an
     assert by_rt2["rt-3b65a843"]["code"] == "corporate_action_prefix_mismatch"
 
     # 3. Split carried faithfully across replacement (430 -> 430) -> exit 0 passed.
+    booked_1204 = {**split_1204, "applied_at": "2026-12-04T01:00:00Z"}
     s3 = _build_three_account_replacement_scenario(tmp_path / "ca_carried_pass")
-    _rebuild_before_with_split(s3, tmp_path / "ca_carried_pass" / "before_split_state", split_1204)
-    _rebuild_after_with_split(s3, tmp_path / "ca_carried_pass" / "after_split_state", [split_1204])
+    _rebuild_before_with_split(s3, tmp_path / "ca_carried_pass" / "before_split_state", booked_1204)
+    _rebuild_after_with_split(s3, tmp_path / "ca_carried_pass" / "after_split_state", [booked_1204])
     r3 = _run_continuity_cli(tmp_path / "ca_carried_pass", s3)
     assert r3.returncode == 0, r3.stdout + r3.stderr
     by_rt3 = {a["runtime_id"]: a for a in json.loads(r3.stdout)["accounts"]}
@@ -4462,6 +4463,7 @@ def test_paper_ledger_replacement_continuity_verifies_corporate_actions_carry_an
     # 4. Post-retirement split (12/10 > retired_tw_date 12/09) -> retired=215, after=430, exit 0 passed.
     s4 = _build_three_account_replacement_scenario(tmp_path / "ca_post_retire_pass")
     split_1210 = _split_action(action_id="ca-0050-20261210-split", effective_date="2026-12-10")
+    split_1210["applied_at"] = "2026-12-10T01:00:00Z"
     _rebuild_after_with_split(s4, tmp_path / "ca_post_retire_pass" / "after_split_state", [split_1210])
     r4 = _run_continuity_cli(tmp_path / "ca_post_retire_pass", s4)
     assert r4.returncode == 0, r4.stdout + r4.stderr
@@ -12190,3 +12192,101 @@ def test_paper_ledger_equal_capture_stamp_does_not_order_fill():
         baseline_sorted_events=events, baseline_ca_list=[], baseline_ledger=ledger, baseline_holdings={},
     )
     assert (time_ambiguous, ca_ambiguous, len(candidates)) == (True, False, 2)
+
+
+def test_paper_ledger_replacement_continuity_unknown_booking_bound_does_not_order_readback(tmp_path):
+    """Losing the mark that dates a split must not make a readback at the capture stamp definite."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-10", booked_at="2026-12-10T10:00:00Z", ack=True,
+        extra_mark=("runtime_price", "2026-12-10T10:00:00Z"),
+    )
+    assert _split_account(tmp_path, sc, 77)["code"] == "corporate_action_time_ambiguous"
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        sc["after_snapshot"][key] = sc["after_bff"][key]
+    assert _split_account(tmp_path, sc, 77)["code"] == "corporate_action_time_ambiguous"
+
+
+@pytest.mark.parametrize("pre_fill_readback", [False, True])
+@pytest.mark.parametrize("readback_at", ["2026-12-10T02:00:00Z", "2026-12-10T02:00:00.100000Z"])
+def test_paper_ledger_replacement_continuity_bff_readback_in_fill_second(
+    tmp_path, pre_fill_readback, readback_at,
+):
+    """The owner truncates fill times, so a fractional readback in that second may precede it."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    bindings = sc["after_snapshot"]["bindings"]
+    ledgers = [
+        json.loads((sc["after_root"] / paper_account_state_filename(b)).read_text(encoding="utf-8"))
+        for b in (bindings[1], bindings[3], bindings[5])
+    ]
+    if pre_fill_readback:
+        history = sc["after_snapshot"]["histories"]["rt-ad81501b"]
+        ledgers[2], _ = _write_continuity_ledger(
+            tmp_path / "pre_fill", bindings[5], bindings, {**history, "events": history["events"][:1]},
+        )
+    bff = _build_bff_bundle(
+        [{"binding": b, "ledger": l} for b, l in zip((bindings[1], bindings[3], bindings[5]), ledgers)],
+        snapshot_at=readback_at,
+    )
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        sc["after_snapshot"][key] = bff[key]
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == 77, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("seen, cash_drift, expected_exit", [
+    (0, 0.0, 77), (1, 0.0, 77), (2, 0.0, 77), (1, 1.0, 1),
+])
+def test_paper_ledger_replacement_continuity_bff_sees_prefix_of_same_second_fills(
+    tmp_path, seen, cash_drift, expected_exit,
+):
+    """Two buys share a second: the before readback may hold neither, the first, or both."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    at = "2026-12-09T05:00:00Z"
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    fills = [
+        _continuity_fill(
+            event_id, binding_id="rb-hy-old", runtime_id="rt-3b65a843", pool_id="pool-hy",
+            symbol="0050.TWSE", quantity=10.0, price=205.0, created_at=at,
+            ledger_fill_count=2 + n, fee=10.0,
+            position_quantity_before=215.0 + 10 * n, position_quantity_after=225.0 + 10 * n,
+            position_quantity=225.0 + 10 * n, cash_before=56938.73 - 2060 * n,
+            cash_after=54878.73 - 2060 * n, ledger_cash=54878.73 - 2060 * n,
+        )
+        for n, event_id in enumerate(("ev-hy-2", "ev-hy-3"))
+    ]
+    history = sc["after_snapshot"]["histories"]["rt-3b65a843"]
+    base_events = list(history["events"])
+    history["events"] = base_events + fills
+    after_bindings = sc["after_snapshot"]["bindings"]
+    ledger, _ = _write_continuity_ledger(sc["after_root"], after_bindings[1], after_bindings, history)
+    assert ledger["positions"][0]["quantity"] == 235.0
+    others = [
+        {"binding": b, "ledger": json.loads(
+            (sc["after_root"] / paper_account_state_filename(b)).read_text(encoding="utf-8"))}
+        for b in (after_bindings[3], after_bindings[5])
+    ]
+    refreshed = _build_bff_bundle(
+        [{"binding": after_bindings[1], "ledger": ledger}, *others], snapshot_at=sc["after_captured"],
+    )
+    before_bindings = sc["before_snapshot"]["bindings"]
+    partial, _ = _write_continuity_ledger(
+        tmp_path / "partial", before_bindings[0], before_bindings,
+        {**sc["before_snapshot"]["histories"]["rt-3b65a843"], "events": base_events + fills[:seen]},
+    )
+    partial["cash"] += cash_drift
+    before_others = [
+        {"binding": b, "ledger": json.loads(
+            (sc["before_root"] / paper_account_state_filename(b)).read_text(encoding="utf-8"))}
+        for b in before_bindings[1:]
+    ]
+    late = _build_bff_bundle(
+        [{"binding": before_bindings[0], "ledger": partial}, *before_others], snapshot_at=at,
+    )
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        sc["after_snapshot"][key] = refreshed[key]
+        sc["before_snapshot"][key] = late[key]
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == expected_exit, res.stdout + res.stderr

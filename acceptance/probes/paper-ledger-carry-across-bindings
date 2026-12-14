@@ -2001,7 +2001,7 @@ def _resolve_corporate_action_booking(
                 raise _ContinuityUnverifiable("snapshot_time_unaligned")
             if (
                 not in_before and booked < before_captured_at_dt
-                and not _corporate_action_shares_second(booked, before_captured_at_dt)
+                and not _shares_owner_second(booked, before_captured_at_dt)
             ):
                 raise _ContinuityFailure("corporate_action_prefix_mismatch")
             window = (booked, booked)
@@ -2016,16 +2016,16 @@ def _resolve_corporate_action_booking(
 def _corporate_action_booked_by(window, at):
     """True/False when the action was/was not booked at ``at``; None when unalignable."""
     earliest, latest = window
-    if earliest == latest and _corporate_action_shares_second(latest, at):
+    if _shares_owner_second(latest, at):
         return None
     if at >= latest:
         return True
     return False if at < earliest else None
 
 
-def _corporate_action_shares_second(booked, at):
-    """True when an owner booking time, truncated to seconds, cannot be ordered against ``at``."""
-    return booked == at or (booked.microsecond == 0 and booked == at.replace(microsecond=0))
+def _shares_owner_second(stamp, at):
+    """True when an owner time, truncated to seconds, cannot be ordered against ``at``."""
+    return stamp == at or (stamp.microsecond == 0 and stamp == at.replace(microsecond=0))
 
 
 def _corporate_action_claimed_bindings(action_id, history, ledgers):
@@ -2066,7 +2066,7 @@ def _verify_corporate_action_history_claims(histories, ledgers, *, actions_by_id
             starts.append(windows[lineage_ids[index - 1]][1])
         retired = windows[bid][1]
         if any(
-            latest < start and not (earliest == latest and _corporate_action_shares_second(latest, start))
+            latest < start and not _shares_owner_second(latest, start)
             for start in starts
         ) or (retired is not None and earliest > retired):
             raise _ContinuityFailure("corporate_action_conflict")
@@ -2264,7 +2264,7 @@ def _verify_retained_pre_action_quantities(
         first = sum(1 for ts, _eid, _ev in sorted_events if ts < earliest)
         last = sum(
             1 for ts, _eid, _ev in sorted_events
-            if ts <= latest or (earliest == latest and _corporate_action_shares_second(latest, ts))
+            if ts <= latest or _shares_owner_second(latest, ts)
         )
         choices.append(range(first, last + 1))
     if math.prod(len(c) for c in choices) > _MAX_CORPORATE_ACTION_BOOKING_ORDERS:
@@ -2376,7 +2376,7 @@ def _reconcile_ledger_pending_fill_publications(
             parent_retired = windows[ids[ids.index(bid) - 1]][1] if ids.index(bid) else None
 
             def _precedes(start):
-                if ev_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE and _corporate_action_shares_second(
+                if ev_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE and _shares_owner_second(
                     booked_dt, start,
                 ):
                     return False
@@ -5654,14 +5654,13 @@ def _resolve_bff_expected_candidates(
 ):
     from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
 
-    strictly_before = [it for it in known_events if it[0] < snap_at]
-    at_or_before = [it for it in known_events if it[0] <= snap_at]
-    if len(strictly_before) == len(at_or_before):
-        event_variants = [at_or_before]
-        time_ambiguous = False
-    else:
-        event_variants = [strictly_before, at_or_before]
-        time_ambiguous = True
+    # Fills stamped within the readback's second were booked in order: it saw some prefix of them.
+    boundary_ids = [it[1] for it in known_events if _shares_owner_second(it[0], snap_at)]
+    event_variants = []
+    for seen in range(len(boundary_ids) + 1):
+        unseen = set(boundary_ids[seen:])
+        event_variants.append([it for it in known_events if it[0] <= snap_at and it[1] not in unseen])
+    time_ambiguous = bool(boundary_ids)
 
     definite_cas = []
     boundary_cas = []
@@ -5681,11 +5680,14 @@ def _resolve_bff_expected_candidates(
     else:
         # The BFF and owner reads are independent; equal stamps do not order them.
         ca_ambiguous = True
-        combined_cas = sorted(
-            definite_cas + boundary_cas,
-            key=lambda c: (c["effective_date"], c["action_id"]),
-        )
-        ca_variants = [definite_cas, combined_cas]
+        # Their booking order is unknown too, so any subset may have been visible.
+        if 2 ** len(boundary_cas) > _MAX_CORPORATE_ACTION_BOOKING_ORDERS:
+            raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
+        ca_variants = [
+            sorted([*definite_cas, *seen], key=lambda c: (c["effective_date"], c["action_id"]))
+            for size in range(len(boundary_cas) + 1)
+            for seen in itertools.combinations(boundary_cas, size)
+        ]
 
     baseline_ev_ids = [it[1] for it in baseline_sorted_events]
     baseline_ca_ids = [c["action_id"] for c in baseline_ca_list]
@@ -8355,7 +8357,7 @@ def _audit_single_replacement_account(
     for a_ca in after_ca_list:
         aid = a_ca["action_id"]
         earliest, latest = after_ca_by_id[aid][1]
-        if aid not in before_ca_by_id and earliest == latest and _corporate_action_shares_second(
+        if aid not in before_ca_by_id and earliest == latest and _shares_owner_second(
             latest, retired_at_dt,
         ):
             # The time cannot say which side of retirement booked it; only attribution can.
