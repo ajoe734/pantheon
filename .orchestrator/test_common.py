@@ -6184,3 +6184,161 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
         q_d_cross = copy.deepcopy(q_disp)
         q_d_cross[common.RECOVERY_RETRY_LINEAGE_KEY] = {"schema_version": 1}
         self.assertFalse(common.mark_dispatch_retry_lineage_requeued_from_started(rt_d_ev1, q_d_cross, run_id="run-d2"))
+
+    def test_has_unresolved_launch_reservation_for_candidate_same_run_and_winner_modes(self) -> None:
+        base_state = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "poll_workers_before_plan": {
+                        "token": "poll-only",
+                    },
+                    "process_queue": {
+                        "token": "pq-1",
+                        "launch_intent": {
+                            "task_id": "TASK-A",
+                            "queue_event_id": "evt-a",
+                            "recovery_receipt_id": "rcpt-a",
+                            "event": {"event_id": "evt-a", "task_id": "TASK-A"},
+                            "request_snapshot": {
+                                "task_id": "TASK-A",
+                                "metadata": {"queue_event_id": "evt-a", "recovery_receipt_id": "rcpt-a"},
+                            },
+                        },
+                        "launch_receipt": {
+                            "worker": {
+                                "run_id": "old-run",
+                                "task_id": "TASK-A",
+                                "queue_event_id": "evt-a",
+                                "recovery_receipt_id": "rcpt-a",
+                                "parent_run_id": "unrelated-parent",
+                            }
+                        },
+                    },
+                }
+            }
+        }
+
+        # Non-launch poll reservation alone never blocks.
+        poll_only = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "poll_workers_before_plan": {"token": "poll-only"},
+                }
+            }
+        }
+        self.assertFalse(
+            common.has_unresolved_launch_reservation_for_candidate(
+                poll_only,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="old-run",
+                receipt_id="rcpt-a",
+                same_run_only=False,
+            )
+        )
+        self.assertFalse(
+            common.has_unresolved_launch_reservation_for_candidate(
+                poll_only,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="old-run",
+                receipt_id="rcpt-a",
+                same_run_only=True,
+            )
+        )
+
+        # Unrelated task is never blocked in either mode.
+        for same_run_only in (False, True):
+            self.assertFalse(
+                common.has_unresolved_launch_reservation_for_candidate(
+                    base_state,
+                    event_id="evt-b",
+                    task_id="TASK-B",
+                    run_id="run-b",
+                    receipt_id="rcpt-b",
+                    same_run_only=same_run_only,
+                )
+            )
+
+        # Same-run candidate is blocked in both modes (and parent_run_id is NOT treated as reservation run_id).
+        for same_run_only in (False, True):
+            self.assertTrue(
+                common.has_unresolved_launch_reservation_for_candidate(
+                    base_state,
+                    event_id="evt-a",
+                    task_id="TASK-A",
+                    run_id="old-run",
+                    receipt_id="rcpt-a",
+                    same_run_only=same_run_only,
+                )
+            )
+
+        # Competing winner with distinct run_id is blocked when same_run_only=False,
+        # but preserved when same_run_only=True.
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                base_state,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                same_run_only=False,
+            )
+        )
+        self.assertFalse(
+            common.has_unresolved_launch_reservation_for_candidate(
+                base_state,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                same_run_only=True,
+            )
+        )
+        # parent_run_id does not trigger same-run match.
+        self.assertFalse(
+            common.has_unresolved_launch_reservation_for_candidate(
+                base_state,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="unrelated-parent",
+                receipt_id="rcpt-a",
+                same_run_only=True,
+            )
+        )
+
+        # Run-id-less launch_receipt overlapping scope fails closed, without blocking unrelated TASK-B.
+        runless_receipt_state = copy.deepcopy(base_state)
+        del runless_receipt_state["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"]["run_id"]
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                runless_receipt_state,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                same_run_only=True,
+            )
+        )
+        self.assertFalse(
+            common.has_unresolved_launch_reservation_for_candidate(
+                runless_receipt_state,
+                event_id="evt-b",
+                task_id="TASK-B",
+                run_id="run-b",
+                receipt_id="rcpt-b",
+                same_run_only=True,
+            )
+        )
+
+        # Malformed reservation fails closed.
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                {"supervisor": {"runtime_phase_reservations": {"process_queue": "bad"}}},
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                same_run_only=True,
+            )
+        )

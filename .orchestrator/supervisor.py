@@ -78,6 +78,7 @@ from common import (
     mark_recovery_retry_lineage_requeued_from_started,
     new_runtime_id,
     first_symlink_component,
+    has_unresolved_launch_reservation_for_candidate,
     normalize_agent_id,
     normalize_github_repo_slug,
     record_dispatch_retry_lineage_requeue,
@@ -10570,6 +10571,19 @@ def prepare_dispatched_task_status_mutation(
     if event_receipt_id and meta_receipt_id and event_receipt_id != meta_receipt_id:
         return None
     recovery_receipt_id = event_receipt_id or meta_receipt_id
+    if (
+        lease_run_id
+        and isinstance(runtime_state, Mapping)
+        and _has_unresolved_launch_reservation_for_candidate(
+            runtime_state,
+            event_id=queue_event_id,
+            task_id=task_id,
+            run_id=lease_run_id,
+            receipt_id=recovery_receipt_id,
+            same_run_only=True,
+        )
+    ):
+        return None
     if canonical_status is not None:
         canonical_receipt = _canonical_worker_recovery_receipt(canonical_status, task)
         if (
@@ -12636,95 +12650,18 @@ def _has_unresolved_launch_reservation_for_candidate(
     task_id: str,
     run_id: str,
     receipt_id: str,
+    same_run_only: bool = False,
 ) -> bool:
     """Return True when an unresolved launch reservation covers or conflicts with this candidate."""
 
-    raw_sup = state.get("supervisor")
-    if raw_sup is not None and not isinstance(raw_sup, Mapping):
-        return True
-    if not isinstance(raw_sup, Mapping):
-        return False
-    raw_reservations = raw_sup.get("runtime_phase_reservations")
-    if raw_reservations is not None and not isinstance(raw_reservations, Mapping):
-        return True
-    if not isinstance(raw_reservations, Mapping):
-        return False
-
-    for reservation in raw_reservations.values():
-        if not isinstance(reservation, Mapping):
-            return True
-        launch_intent = reservation.get("launch_intent")
-        launch_receipt = reservation.get("launch_receipt")
-        if launch_intent is None and launch_receipt is None:
-            continue
-        if launch_intent is not None and not isinstance(launch_intent, Mapping):
-            return True
-        if launch_receipt is not None and not isinstance(launch_receipt, Mapping):
-            return True
-
-        task_ids: set[str] = set()
-        event_ids: set[str] = set()
-        run_ids: set[str] = set()
-        receipt_ids: set[str] = set()
-
-        def _collect_ids(mapping: Mapping[str, Any]) -> None:
-            tid = str(mapping.get("task_id") or "").strip()
-            if tid:
-                task_ids.add(tid)
-            for qk in ("queue_event_id", "event_id"):
-                qid = str(mapping.get(qk) or "").strip()
-                if qid:
-                    event_ids.add(qid)
-            rid = str(mapping.get("run_id") or "").strip()
-            if rid:
-                run_ids.add(rid)
-            rcpt = str(mapping.get("recovery_receipt_id") or "").strip()
-            if rcpt:
-                receipt_ids.add(rcpt)
-
-        if isinstance(launch_intent, Mapping):
-            _collect_ids(launch_intent)
-            for sub_key in ("event", "request_snapshot"):
-                sub = launch_intent.get(sub_key)
-                if sub is not None and not isinstance(sub, Mapping):
-                    return True
-                if isinstance(sub, Mapping):
-                    _collect_ids(sub)
-                    sub_meta = sub.get("metadata")
-                    if sub_meta is not None and not isinstance(sub_meta, Mapping):
-                        return True
-                    if isinstance(sub_meta, Mapping):
-                        _collect_ids(sub_meta)
-
-        if isinstance(launch_receipt, Mapping):
-            rec_worker = launch_receipt.get("worker")
-            if rec_worker is not None and not isinstance(rec_worker, Mapping):
-                return True
-            if isinstance(rec_worker, Mapping):
-                _collect_ids(rec_worker)
-                for sub_key in ("metadata", "request_snapshot"):
-                    sub = rec_worker.get(sub_key)
-                    if sub is not None and not isinstance(sub, Mapping):
-                        return True
-                    if isinstance(sub, Mapping):
-                        _collect_ids(sub)
-                        if sub_key == "request_snapshot":
-                            sub_meta = sub.get("metadata")
-                            if sub_meta is not None and not isinstance(sub_meta, Mapping):
-                                return True
-                            if isinstance(sub_meta, Mapping):
-                                _collect_ids(sub_meta)
-
-        if not (task_ids or event_ids or run_ids or receipt_ids):
-            return True
-        if (
-            (event_id and event_id in event_ids)
-            or (task_id and task_id in task_ids)
-            or (run_id and run_id in run_ids)
-            or (receipt_id and receipt_id in receipt_ids)
-        ):
-            return True
-    return False
+    return has_unresolved_launch_reservation_for_candidate(
+        state,
+        event_id=event_id,
+        task_id=task_id,
+        run_id=run_id,
+        receipt_id=receipt_id,
+        same_run_only=same_run_only,
+    )
 
 
 def _recover_runtime_phase_reservation(
@@ -21089,6 +21026,15 @@ def _match_worker_recovery_backfill_candidate(
                 worker = workers_map.get(queue_run_id)
                 if not isinstance(worker, Mapping) or not _worker_matches(queue_run_id, worker):
                     continue
+                if _has_unresolved_launch_reservation_for_candidate(
+                    state,
+                    event_id=event_id,
+                    task_id=task_id,
+                    run_id=queue_run_id,
+                    receipt_id=receipt_id,
+                    same_run_only=True,
+                ):
+                    continue
                 started_matches.append((event_id, queue_run_id))
             elif (
                 allow_queued_adoption
@@ -21260,6 +21206,24 @@ def reconcile_pending_worker_recoveries(
                 if intent_ok and intent_receipt == receipt_id:
                     replacement_records.append((norm_raw_event_id, raw_record))
 
+            if _has_unresolved_launch_reservation_for_candidate(
+                state,
+                event_id="",
+                task_id=task_id,
+                run_id="",
+                receipt_id=receipt_id,
+            ) or any(
+                _has_unresolved_launch_reservation_for_candidate(
+                    state,
+                    event_id=rec_event_id,
+                    task_id=task_id,
+                    run_id=str(rec.get("run_id") or "").strip(),
+                    receipt_id=receipt_id,
+                )
+                for rec_event_id, rec in replacement_records
+            ):
+                continue
+
             # Do not count this receipt's own reservation against the lane
             # whose health/capacity we are re-evaluating.
             retry_state = deepcopy(state)
@@ -21412,7 +21376,10 @@ def reconcile_pending_worker_recoveries(
                 elif item.require_started_binding and not deferred_materializations[existing_idx].require_started_binding:
                     deferred_materializations[existing_idx] = item
         elif _commit_worker_recovery_materializations(
-            config, pending_materializations, sync_projection=True
+            config,
+            pending_materializations,
+            sync_projection=True,
+            runtime_state_snapshot=state,
         ):
             status = load_status(config)
             refreshed_index = task_index_from_status(config, status)
@@ -21569,6 +21536,20 @@ def _collect_pending_dispatched_task_starts(
 
         worker_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
         record_receipt_id = str(record.get("recovery_receipt_id") or "").strip()
+        if _has_unresolved_launch_reservation_for_candidate(
+            state,
+            event_id=event_id,
+            task_id=task_id,
+            run_id=run_id,
+            receipt_id=(
+                intent_receipt_id
+                or worker_receipt_id
+                or nested_worker_receipt_id
+                or record_receipt_id
+            ),
+            same_run_only=True,
+        ):
+            continue
         any_runtime_receipt = any(
             (intent_receipt_id, worker_receipt_id, nested_worker_receipt_id, record_receipt_id)
         )

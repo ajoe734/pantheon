@@ -3757,6 +3757,238 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
             )
         self.assertEqual(ai_status.get_task(st_hist, "BATCH-ONE")["status"], "in_progress")
 
+    def test_batch_authority_blocks_same_run_unresolved_launch_reservation_and_preserves_winner(
+        self,
+    ) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        commands = {"start": ai_status.command_start}
+
+        def _build_state(*, q_status: str, active_run_id: str, receipt_worker_run_id: str):
+            st = deepcopy(self.state)
+            st["tasks"][0]["generation"] = 3
+            st["tasks"][0]["owner"] = "Codex"
+            st["tasks"][0]["reviewer"] = "Codex2"
+            st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": "rcpt-one",
+                "status": "materialized",
+                "task_generation": 1,
+                "fence_generation": 2,
+                "replacement_generation": 3,
+                "target_agent": "Codex",
+            }
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY] = {
+                "rcpt-one": {
+                    "receipt_id": "rcpt-one",
+                    "task_id": "BATCH-ONE",
+                    "task_generation": 1,
+                    "fence_generation": 2,
+                    "status": "materialized",
+                    "recovery_role": "owner",
+                    "replacement": {
+                        "task_generation": 3,
+                        "role": "owner",
+                        "agent": "Codex",
+                        "owner": "Codex",
+                        "reviewer": "Codex2",
+                        "queue_event_id": "evt-one",
+                        "worker_run_id": active_run_id,
+                    },
+                }
+            }
+            mut_one = {
+                **self.mutations[0],
+                "actor": "Codex",
+                "run_id": active_run_id,
+                "queue_event_id": "evt-one",
+                "task_generation": 3,
+                "recovery_receipt_id": "rcpt-one",
+            }
+            mut_two = {
+                **self.mutations[1],
+                "actor": "Codex2",
+                "run_id": "run-two",
+                "queue_event_id": "evt-two",
+                "task_generation": 1,
+            }
+            rt = {
+                "supervisor": {
+                    "runtime_phase_reservations": {
+                        "process_queue": {
+                            "token": "res-tok",
+                            "launch_intent": {
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 3,
+                                "queue_event_id": "evt-one",
+                                "recovery_receipt_id": "rcpt-one",
+                            },
+                            "launch_receipt": {
+                                "worker": {
+                                    "run_id": receipt_worker_run_id,
+                                    "task_id": "BATCH-ONE",
+                                    "task_generation": 3,
+                                    "queue_event_id": "evt-one",
+                                    "recovery_receipt_id": "rcpt-one",
+                                }
+                            },
+                        }
+                    }
+                },
+                "workers": {
+                    active_run_id: {
+                        "run_id": active_run_id,
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 3,
+                        "queue_event_id": "evt-one",
+                        "agent_id": "codex",
+                        "logical_agent_id": "codex",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "recovery_receipt_id": "rcpt-one",
+                        "request_snapshot": {
+                            "task_id": "BATCH-ONE",
+                            "task_generation": 3,
+                            "queue_event_id": "evt-one",
+                            "agent_id": "codex",
+                            "metadata": {
+                                "task_generation": 3,
+                                "queue_event_id": "evt-one",
+                                "recovery_receipt_id": "rcpt-one",
+                                "logical_agent_id": "codex",
+                            },
+                        },
+                    },
+                    "run-two": {
+                        "run_id": "run-two",
+                        "task_id": "BATCH-TWO",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-two",
+                        "agent_id": "codex2",
+                        "logical_agent_id": "codex2",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "request_snapshot": {
+                            "task_id": "BATCH-TWO",
+                            "task_generation": 1,
+                            "queue_event_id": "evt-two",
+                            "agent_id": "codex2",
+                            "metadata": {
+                                "task_generation": 1,
+                                "queue_event_id": "evt-two",
+                                "logical_agent_id": "codex2",
+                            },
+                        },
+                    },
+                },
+                "queue": {
+                    "events": {
+                        "evt-one": {
+                            "status": q_status,
+                            "run_id": active_run_id,
+                            "lease_owner": active_run_id,
+                            "lease_expires_at": future_iso,
+                            "recovery_receipt_id": "rcpt-one",
+                            "intent": {
+                                "event_id": "evt-one",
+                                "queue_event_id": "evt-one",
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 3,
+                                "reason": "owned_ready_dispatch",
+                                "target_agent": "Codex",
+                                "target_display_name": "Codex",
+                                "delivery_endpoint_id": "codex",
+                                "recovery_receipt_id": "rcpt-one",
+                                "metadata": {
+                                    "task_generation": 3,
+                                    "queue_event_id": "evt-one",
+                                    "recovery_receipt_id": "rcpt-one",
+                                    "logical_agent_id": "codex",
+                                },
+                            },
+                        },
+                        "evt-two": {
+                            "status": "started",
+                            "run_id": "run-two",
+                            "lease_owner": "run-two",
+                            "lease_expires_at": future_iso,
+                            "intent": {
+                                "event_id": "evt-two",
+                                "queue_event_id": "evt-two",
+                                "task_id": "BATCH-TWO",
+                                "task_generation": 1,
+                                "reason": "owned_ready_dispatch",
+                                "target_agent": "Codex2",
+                                "target_display_name": "Codex2",
+                                "delivery_endpoint_id": "codex2",
+                                "metadata": {
+                                    "task_generation": 1,
+                                    "queue_event_id": "evt-two",
+                                    "logical_agent_id": "codex2",
+                                },
+                            },
+                        },
+                    }
+                },
+            }
+            return st, mut_one, mut_two, rt
+
+        for q_status in ("started", "waiting_approval"):
+            with self.subTest(mode="same_run_blocked", q_status=q_status):
+                st, mut_one, mut_two, rt = _build_state(
+                    q_status=q_status,
+                    active_run_id="run-one",
+                    receipt_worker_run_id="run-one",
+                )
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaisesRegex(RuntimeError, "unresolved launch reservation"),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st,
+                        [mut_one],
+                        commands=commands,
+                        runtime_snapshot=rt,
+                        config={},
+                    )
+
+                # Unrelated BATCH-TWO still succeeds under the same runtime snapshot.
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st,
+                        [mut_two],
+                        commands=commands,
+                        runtime_snapshot=rt,
+                        config={},
+                    )
+                self.assertEqual(ai_status.get_task(st, "BATCH-ONE")["status"], "todo")
+                self.assertEqual(ai_status.get_task(st, "BATCH-TWO")["status"], "in_progress")
+
+            with self.subTest(mode="competing_winner_preserved", q_status=q_status):
+                st_w, mut_w, _mut_two, rt_w = _build_state(
+                    q_status=q_status,
+                    active_run_id="run-winner",
+                    receipt_worker_run_id="run-old",
+                )
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st_w,
+                        [mut_w],
+                        commands=commands,
+                        runtime_snapshot=rt_w,
+                        config={},
+                    )
+                self.assertEqual(ai_status.get_task(st_w, "BATCH-ONE")["status"], "in_progress")
+
 
 class TerminalFactRepairTests(unittest.TestCase):
     def test_local_human_ops_records_missing_historical_terminal_dependency(self) -> None:

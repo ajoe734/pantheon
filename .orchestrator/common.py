@@ -7439,6 +7439,124 @@ def worker_retry_parent_matches_dispatch_lineage(
     return False
 
 
+def has_unresolved_launch_reservation_for_candidate(
+    state: Mapping[str, Any],
+    *,
+    event_id: str,
+    task_id: str,
+    run_id: str,
+    receipt_id: str,
+    same_run_only: bool = False,
+) -> bool:
+    """Return True when an unresolved launch reservation covers or conflicts with this candidate."""
+
+    raw_sup = state.get("supervisor")
+    if raw_sup is not None and not isinstance(raw_sup, Mapping):
+        return True
+    if not isinstance(raw_sup, Mapping):
+        return False
+    raw_reservations = raw_sup.get("runtime_phase_reservations")
+    if raw_reservations is not None and not isinstance(raw_reservations, Mapping):
+        return True
+    if not isinstance(raw_reservations, Mapping):
+        return False
+
+    norm_event_id = str(event_id or "").strip()
+    norm_task_id = str(task_id or "").strip()
+    norm_run_id = str(run_id or "").strip()
+    norm_receipt_id = str(receipt_id or "").strip()
+
+    for reservation in raw_reservations.values():
+        if not isinstance(reservation, Mapping):
+            return True
+        launch_intent = reservation.get("launch_intent")
+        launch_receipt = reservation.get("launch_receipt")
+        if launch_intent is None and launch_receipt is None:
+            continue
+        if launch_intent is not None and not isinstance(launch_intent, Mapping):
+            return True
+        if launch_receipt is not None and not isinstance(launch_receipt, Mapping):
+            return True
+
+        task_ids: set[str] = set()
+        event_ids: set[str] = set()
+        run_ids: set[str] = set()
+        receipt_ids: set[str] = set()
+
+        def _collect_ids(mapping: Mapping[str, Any]) -> None:
+            tid = str(mapping.get("task_id") or "").strip()
+            if tid:
+                task_ids.add(tid)
+            for qk in ("queue_event_id", "event_id"):
+                qid = str(mapping.get(qk) or "").strip()
+                if qid:
+                    event_ids.add(qid)
+            for rk in ("run_id", "worker_run_id"):
+                rid = str(mapping.get(rk) or "").strip()
+                if rid:
+                    run_ids.add(rid)
+            rcpt = str(mapping.get("recovery_receipt_id") or "").strip()
+            if rcpt:
+                receipt_ids.add(rcpt)
+
+        def _collect_nested_sub(parent: Mapping[str, Any], sub_key: str) -> bool:
+            sub = parent.get(sub_key)
+            if sub is not None and not isinstance(sub, Mapping):
+                return False
+            if isinstance(sub, Mapping):
+                _collect_ids(sub)
+                sub_meta = sub.get("metadata")
+                if sub_meta is not None and not isinstance(sub_meta, Mapping):
+                    return False
+                if isinstance(sub_meta, Mapping):
+                    _collect_ids(sub_meta)
+            return True
+
+        if isinstance(launch_intent, Mapping):
+            _collect_ids(launch_intent)
+            for sub_key in ("event", "request_snapshot"):
+                if not _collect_nested_sub(launch_intent, sub_key):
+                    return True
+
+        if isinstance(launch_receipt, Mapping):
+            _collect_ids(launch_receipt)
+            rec_worker = launch_receipt.get("worker")
+            if rec_worker is not None and not isinstance(rec_worker, Mapping):
+                return True
+            if isinstance(rec_worker, Mapping):
+                _collect_ids(rec_worker)
+                w_meta = rec_worker.get("metadata")
+                if w_meta is not None and not isinstance(w_meta, Mapping):
+                    return True
+                if isinstance(w_meta, Mapping):
+                    _collect_ids(w_meta)
+                if not _collect_nested_sub(rec_worker, "request_snapshot"):
+                    return True
+
+        if not (task_ids or event_ids or run_ids or receipt_ids):
+            return True
+
+        candidate_matches_scope = bool(
+            (norm_event_id and norm_event_id in event_ids)
+            or (norm_task_id and norm_task_id in task_ids)
+            or (norm_run_id and norm_run_id in run_ids)
+            or (norm_receipt_id and norm_receipt_id in receipt_ids)
+        )
+        if not same_run_only:
+            if candidate_matches_scope:
+                return True
+            continue
+
+        if norm_run_id and norm_run_id in run_ids:
+            return True
+        if candidate_matches_scope and (
+            not norm_run_id or (launch_receipt is not None and not run_ids)
+        ):
+            return True
+
+    return False
+
+
 if __name__ == "__main__":
     print("This module is shared by the orchestrator scripts and is not meant to be run directly.", file=sys.stderr)
     raise SystemExit(1)

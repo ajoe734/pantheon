@@ -210,6 +210,7 @@ from common import (
     github_review_bridge_required,
     github_review_identity,
     git_toplevel,
+    has_unresolved_launch_reservation_for_candidate,
     normalize_github_repo_slug,
     prepare_activity_audit_unlocked,
     read_activity_log_tail_bytes,
@@ -11953,6 +11954,24 @@ def _validate_supervisor_dispatch_batch_authority(
 
         worker_receipt_id = str(worker.get("recovery_receipt_id") or "").strip()
         record_receipt_id = str(queue_record.get("recovery_receipt_id") or "").strip()
+        if has_unresolved_launch_reservation_for_candidate(
+            runtime_snapshot,
+            event_id=queue_event_id,
+            task_id=task_id,
+            run_id=expected_run_id,
+            receipt_id=(
+                mutation_receipt_id
+                or intent_receipt_id
+                or worker_receipt_id
+                or nested_worker_receipt_id
+                or record_receipt_id
+            ),
+            same_run_only=True,
+        ):
+            raise RuntimeError(
+                f"Supervisor dispatch batch blocked by unresolved launch reservation "
+                f"for {task_id} run {expected_run_id}"
+            )
 
     any_runtime_receipt = any(
         (
