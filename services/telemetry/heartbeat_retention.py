@@ -52,7 +52,6 @@ log = logging.getLogger(__name__)
 
 CANONICAL_TELEMETRY_TABLE = "public.telemetry_events"
 HEARTBEAT_SUMMARY_TABLE = "public.telemetry_heartbeat_hourly_summaries"
-RETENTION_14D_ANCHORS_TABLE = "public.telemetry_retention_14d_anchors"
 RETENTION_14D_STATE_TABLE = "public.telemetry_retention_14d_state"
 HEARTBEAT_EVENT_TYPE = "heartbeat"
 INFRA_HEALTH_EVENT_TYPE = "infrastructure_health"
@@ -199,7 +198,12 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_heartbeat_hourly_summaries_hour_bucket
 # anchor table and single-row checkpoint/cursor state table. Each row in
 # telemetry_retention_14d_anchors holds the current winning anchor event for one
 # (rule_name, group_key) pair and is updated in place via ON CONFLICT.
-CREATE_RETENTION_14D_ANCHORS_TABLE_SQL = """
+# The digest prefix only selects a bucket. Full keys stay in the heap and
+# decide equality. A generated column keeps the bucket tied to the original
+# text even on an out-of-band edit. No extension or auxiliary relation.
+_ANCHOR_BUCKET_SQL = "('x' || left(md5(rule_name || group_key), 8))::bit(32)::integer"
+_ANCHOR_BUCKET_COLUMN = f"key_hash INTEGER GENERATED ALWAYS AS ({_ANCHOR_BUCKET_SQL}) STORED NOT NULL"
+CREATE_RETENTION_14D_ANCHORS_TABLE_SQL = f"""
 CREATE TABLE IF NOT EXISTS telemetry_retention_14d_anchors (
     rule_name        TEXT        NOT NULL,
     group_key        TEXT        NOT NULL,
@@ -208,7 +212,9 @@ CREATE TABLE IF NOT EXISTS telemetry_retention_14d_anchors (
     ingested_seq     BIGINT      NOT NULL,
     metric_as_of_key TEXT        NOT NULL DEFAULT '',
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (rule_name, group_key)
+    {_ANCHOR_BUCKET_COLUMN},
+    collision_slot   INTEGER     NOT NULL,
+    PRIMARY KEY (key_hash, collision_slot)
 );
 """
 
@@ -237,20 +243,6 @@ CREATE TABLE IF NOT EXISTS telemetry_retention_14d_state (
     CHECK (state_id = 'default')
 );
 """
-
-_RETENTION_14D_MIN_RULES: tuple[str, ...] = (
-    "oldest_per_binding",
-    "distinct_pnl_observations",
-)
-_RETENTION_14D_MAX_RULES: tuple[str, ...] = (
-    "newest_per_binding",
-    "newest_lifecycle_per_binding",
-    "latest_snapshot_by_created",
-    "latest_snapshot_by_as_of",
-    "latest_reconciliation_per_binding",
-    "latest_member_books_per_binding",
-)
-
 
 # ---------------------------------------------------------------------------
 # Canonical inventories for AC-3 (ingested_seq consumers) and AC-4 (heartbeat readers)
@@ -981,9 +973,18 @@ async def resolve_protected_infrastructure_health_event_ids(
 resolve_protected_telemetry_event_ids = resolve_protected_infrastructure_health_event_ids
 
 
+async def _has_anchor_buckets(conn: Any) -> bool:
+    return bool(await conn.fetchval("""
+        SELECT EXISTS (
+            SELECT FROM pg_attribute
+            WHERE attrelid = to_regclass('public.telemetry_retention_14d_anchors')
+              AND attname = 'key_hash' AND attgenerated = 's' AND NOT attisdropped
+        )
+    """))
+
+
 async def ensure_retention_14d_schema(conn: Any) -> None:
     """Idempotently ensure the bounded 14-day keep-set anchor and state tables exist."""
-    anchors_reg = await conn.fetchval("SELECT to_regclass($1)", RETENTION_14D_ANCHORS_TABLE)
     state_reg = await conn.fetchval("SELECT to_regclass($1)", RETENTION_14D_STATE_TABLE)
     expected_state_cols = [
         "anchor_row_count",
@@ -1009,7 +1010,7 @@ async def ensure_retention_14d_schema(conn: Any) -> None:
             or 0
         )
         has_state_cols = col_count == len(expected_state_cols)
-    if anchors_reg is not None and state_reg is not None and has_state_cols:
+    if has_state_cols and await _has_anchor_buckets(conn):
         await conn.execute(
             """
             INSERT INTO public.telemetry_retention_14d_state (state_id)
@@ -1019,11 +1020,11 @@ async def ensure_retention_14d_schema(conn: Any) -> None:
         )
         return
     async with conn.transaction():
+        await conn.execute("SET LOCAL statement_timeout = '15s'")
         await conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext('pantheon_telemetry_retention_14d_schema'))"
         )
         await conn.execute(CREATE_RETENTION_14D_ANCHORS_TABLE_SQL)
-        await conn.execute(CREATE_RETENTION_14D_ANCHORS_EVENT_ID_INDEX_SQL)
         await conn.execute(CREATE_RETENTION_14D_STATE_TABLE_SQL)
         if state_reg is not None and not has_state_cols:
             await conn.execute(
@@ -1043,6 +1044,27 @@ async def ensure_retention_14d_schema(conn: Any) -> None:
             ON CONFLICT (state_id) DO NOTHING
             """
         )
+
+        # Recheck after the schema lock. Fence readers/writers in their usual
+        # lock order (state before cache). Keep grants and the event_id index.
+        # An interrupted DDL transaction restores both legacy rows and state.
+        if not await _has_anchor_buckets(conn):
+            await conn.execute("""
+                UPDATE public.telemetry_retention_14d_state
+                SET anchor_ready = FALSE, anchor_checkpoint_seq = 0,
+                    anchor_row_count = NULL, anchor_generation = anchor_generation + 1,
+                    anchor_rebuild_epoch = anchor_rebuild_epoch + 1
+                WHERE state_id = 'default'
+            """)
+            await conn.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+            await conn.execute(f"""
+                ALTER TABLE public.telemetry_retention_14d_anchors
+                    DROP CONSTRAINT telemetry_retention_14d_anchors_pkey,
+                    ADD COLUMN {_ANCHOR_BUCKET_COLUMN},
+                    ADD COLUMN collision_slot INTEGER NOT NULL,
+                    ADD PRIMARY KEY (key_hash, collision_slot)
+            """)
+        await conn.execute(CREATE_RETENTION_14D_ANCHORS_EVENT_ID_INDEX_SQL)
 
 
 _ANCHOR_CHUNK_COMMON_CTES_SQL = """
@@ -1237,146 +1259,7 @@ max_upserts AS (
         WHERE has_member_books
         ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
     ) latest_member_books_per_binding
-)
-"""
-
-def _anchor_row_md5_expr(alias: str) -> str:
-    """Return a deterministic SQL md5 expression over all canonical columns of an anchor row."""
-    a = alias
-    return (
-        f"md5({a}.rule_name || E'\\x1f' || {a}.group_key || E'\\x1f' || "
-        f"{a}.event_id || E'\\x1f' || "
-        f"to_char({a}.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || E'\\x1f' || "
-        f"{a}.ingested_seq::text || E'\\x1f' || "
-        f"COALESCE({a}.metric_as_of_key, ''))"
-    )
-
-
-_ANCHOR_CHUNK_UPSERT_SQL = f"""
-WITH
-{_ANCHOR_CHUNK_COMMON_CTES_SQL},
-prev_min AS (
-    SELECT a.rule_name,
-           a.group_key,
-           a.event_id,
-           a.created_at,
-           a.ingested_seq,
-           a.metric_as_of_key,
-           u.event_id AS new_event_id
-    FROM public.telemetry_retention_14d_anchors a
-    JOIN min_upserts u
-      ON a.rule_name = u.rule_name
-     AND a.group_key = u.group_key
-    WHERE (u.created_at, u.ingested_seq, u.event_id)
-        < (a.created_at, a.ingested_seq, a.event_id)
 ),
-prev_max AS (
-    SELECT a.rule_name,
-           a.group_key,
-           a.event_id,
-           a.created_at,
-           a.ingested_seq,
-           a.metric_as_of_key,
-           u.event_id AS new_event_id
-    FROM public.telemetry_retention_14d_anchors a
-    JOIN max_upserts u
-      ON a.rule_name = u.rule_name
-     AND a.group_key = u.group_key
-    WHERE (u.metric_as_of_key, u.created_at, u.ingested_seq, u.event_id)
-        > (a.metric_as_of_key, a.created_at, a.ingested_seq, a.event_id)
-),
-superseded_min AS (
-    SELECT event_id
-    FROM prev_min
-    WHERE event_id <> new_event_id
-      AND ingested_seq <= $6
-),
-superseded_max AS (
-    SELECT event_id
-    FROM prev_max
-    WHERE event_id <> new_event_id
-      AND ingested_seq <= $6
-),
-ins_min AS (
-    INSERT INTO public.telemetry_retention_14d_anchors (
-        rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, updated_at
-    )
-    SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, clock_timestamp()
-    FROM min_upserts
-    ON CONFLICT (rule_name, group_key) DO UPDATE SET
-        event_id         = EXCLUDED.event_id,
-        created_at       = EXCLUDED.created_at,
-        ingested_seq     = EXCLUDED.ingested_seq,
-        metric_as_of_key = EXCLUDED.metric_as_of_key,
-        updated_at       = clock_timestamp()
-    WHERE (EXCLUDED.created_at, EXCLUDED.ingested_seq, EXCLUDED.event_id)
-        < (telemetry_retention_14d_anchors.created_at,
-           telemetry_retention_14d_anchors.ingested_seq,
-           telemetry_retention_14d_anchors.event_id)
-    RETURNING rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
-),
-ins_max AS (
-    INSERT INTO public.telemetry_retention_14d_anchors (
-        rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, updated_at
-    )
-    SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, clock_timestamp()
-    FROM max_upserts
-    ON CONFLICT (rule_name, group_key) DO UPDATE SET
-        event_id         = EXCLUDED.event_id,
-        created_at       = EXCLUDED.created_at,
-        ingested_seq     = EXCLUDED.ingested_seq,
-        metric_as_of_key = EXCLUDED.metric_as_of_key,
-        updated_at       = clock_timestamp()
-    WHERE (EXCLUDED.metric_as_of_key, EXCLUDED.created_at, EXCLUDED.ingested_seq, EXCLUDED.event_id)
-        > (telemetry_retention_14d_anchors.metric_as_of_key,
-           telemetry_retention_14d_anchors.created_at,
-           telemetry_retention_14d_anchors.ingested_seq,
-           telemetry_retention_14d_anchors.event_id)
-    RETURNING rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
-),
-changed_hashes AS (
-    SELECT
-        ('x' || substr(h, 1, 16))::bit(64)::bigint AS hash_lo,
-        ('x' || substr(h, 17, 16))::bit(64)::bigint AS hash_hi
-    FROM (
-        SELECT {_anchor_row_md5_expr('r')} AS h
-        FROM (
-            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key FROM prev_min
-            UNION ALL
-            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key FROM prev_max
-            UNION ALL
-            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key FROM ins_min
-            UNION ALL
-            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key FROM ins_max
-        ) r
-    ) x
-)
-SELECT
-    b.scanned_rows,
-    b.max_seq,
-    b.min_seq,
-    COALESCE(
-        (
-            SELECT array_agg(DISTINCT s.event_id)
-            FROM (
-                SELECT event_id FROM superseded_min
-                UNION
-                SELECT event_id FROM superseded_max
-            ) s
-        ),
-        ARRAY[]::text[]
-    ) AS superseded_event_ids,
-    (SELECT COUNT(*)::bigint FROM ins_min) + (SELECT COUNT(*)::bigint FROM ins_max) AS upserted_rows,
-    ((SELECT COUNT(*)::bigint FROM ins_min) - (SELECT COUNT(*)::bigint FROM prev_min))
-        + ((SELECT COUNT(*)::bigint FROM ins_max) - (SELECT COUNT(*)::bigint FROM prev_max)) AS row_count_delta,
-    COALESCE((SELECT bit_xor(hash_lo) FROM changed_hashes), 0)::bigint AS digest_delta_lo,
-    COALESCE((SELECT bit_xor(hash_hi) FROM changed_hashes), 0)::bigint AS digest_delta_hi
-FROM chunk_bounds b
-"""
-
-_ANCHOR_CHUNK_READONLY_SQL = f"""
-WITH
-{_ANCHOR_CHUNK_COMMON_CTES_SQL},
 combined AS (
     SELECT 'min'::text AS direction, rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
     FROM min_upserts
@@ -1384,6 +1267,90 @@ combined AS (
     SELECT 'max'::text AS direction, rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
     FROM max_upserts
 )
+"""
+
+def _anchor_row_md5_expr(alias: str) -> str:
+    """Return a deterministic SQL md5 expression over all canonical columns of an anchor row."""
+    a = alias
+    return (
+        f"md5({a}.key_hash::text || E'\\x1f' || {a}.collision_slot::text || E'\\x1f' || "
+        f"{a}.rule_name || E'\\x1f' || {a}.group_key || E'\\x1f' || "
+        f"{a}.event_id || E'\\x1f' || "
+        f"to_char({a}.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || E'\\x1f' || "
+        f"{a}.ingested_seq::text || E'\\x1f' || "
+        f"COALESCE({a}.metric_as_of_key, ''))"
+    )
+
+
+# The state row is locked FOR UPDATE for the entire chunk. Probe only the
+# candidate's bucket, reuse the slot for an exact match, and allocate distinct
+# slots above its high water mark for same-chunk collisions. Never overwrite
+# a different identity, even on an unexpected concurrent insert.
+_ANCHOR_CHUNK_UPSERT_SQL = f"""
+WITH
+{_ANCHOR_CHUNK_COMMON_CTES_SQL},
+candidates AS (
+    SELECT c.*, {_ANCHOR_BUCKET_SQL} AS key_hash FROM combined c
+),
+changes AS MATERIALIZED (
+    SELECT u.*, a.collision_slot, a.event_id AS old_id, a.ingested_seq AS old_seq,
+           {_anchor_row_md5_expr('a')} AS old_hash
+    FROM candidates u
+    LEFT JOIN LATERAL (
+        SELECT * FROM public.telemetry_retention_14d_anchors stored
+        WHERE stored.key_hash = u.key_hash
+          AND stored.rule_name = u.rule_name AND stored.group_key = u.group_key
+        LIMIT 1
+    ) a ON TRUE
+    WHERE a.collision_slot IS NULL
+       OR CASE WHEN u.direction = 'min' THEN
+              (u.created_at, u.ingested_seq, u.event_id)
+            < (a.created_at, a.ingested_seq, a.event_id)
+          ELSE
+              (u.metric_as_of_key, u.created_at, u.ingested_seq, u.event_id)
+            > (a.metric_as_of_key, a.created_at, a.ingested_seq, a.event_id)
+          END
+),
+written AS (
+    INSERT INTO public.telemetry_retention_14d_anchors AS dest (
+        rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, collision_slot
+    )
+    SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key,
+           COALESCE(c.collision_slot,
+               COALESCE((
+                   SELECT prior.collision_slot FROM public.telemetry_retention_14d_anchors prior
+                   WHERE prior.key_hash = c.key_hash ORDER BY prior.collision_slot DESC LIMIT 1
+               ), 0) + row_number() OVER (PARTITION BY c.key_hash ORDER BY rule_name, group_key))
+    FROM changes c
+    ON CONFLICT (key_hash, collision_slot) DO UPDATE SET
+        event_id         = EXCLUDED.event_id,
+        created_at       = EXCLUDED.created_at,
+        ingested_seq     = EXCLUDED.ingested_seq,
+        metric_as_of_key = EXCLUDED.metric_as_of_key,
+        updated_at       = clock_timestamp()
+    WHERE dest.rule_name = EXCLUDED.rule_name AND dest.group_key = EXCLUDED.group_key
+    RETURNING {_anchor_row_md5_expr('dest')} AS new_hash
+),
+changed_hashes AS (
+    SELECT old_hash AS h FROM changes WHERE old_hash IS NOT NULL
+    UNION ALL
+    SELECT new_hash FROM written
+)
+SELECT b.scanned_rows, b.max_seq, b.min_seq,
+       ARRAY(SELECT DISTINCT old_id FROM changes WHERE old_id <> event_id AND old_seq <= $6)
+           AS superseded_event_ids,
+       (SELECT COUNT(*) FROM written) = (SELECT COUNT(*) FROM changes) AS all_written,
+       (SELECT COUNT(*) FROM changes WHERE collision_slot IS NULL) AS row_count_delta,
+       COALESCE((SELECT bit_xor(('x' || substr(h, 1, 16))::bit(64)::bigint) FROM changed_hashes), 0)
+           AS digest_delta_lo,
+       COALESCE((SELECT bit_xor(('x' || substr(h, 17, 16))::bit(64)::bigint) FROM changed_hashes), 0)
+           AS digest_delta_hi
+FROM chunk_bounds b
+"""
+
+_ANCHOR_CHUNK_READONLY_SQL = f"""
+WITH
+{_ANCHOR_CHUNK_COMMON_CTES_SQL}
 SELECT
     b.scanned_rows,
     b.max_seq,
@@ -1433,28 +1400,28 @@ def _merge_anchor_entry_in_memory(
 def _anchor_page_sql(*, first: bool) -> str:
     # An OR for the first page turns the seek into a filter on generic plans.
     # A scalar subquery keeps the cursor as an index bound even on custom
-    # plans where a skewed rule_name can favor a bitmap scan and full sort.
-    seek = "" if first else "WHERE (rule_name, group_key) > (SELECT $2::text, $3::text)"
+    # plans where a skewed key distribution can favor a bitmap scan and full sort.
+    seek = "" if first else "WHERE (key_hash, collision_slot) > (SELECT $2::int, $3::int)"
     return f"""
-        SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+        SELECT key_hash, collision_slot, rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
         FROM public.telemetry_retention_14d_anchors
         {seek}
-        ORDER BY rule_name, group_key
+        ORDER BY key_hash, collision_slot
         LIMIT $1
     """
 
 
 def _anchor_integrity_sql(*, first: bool) -> str:
-    # Materialize one hash per row. Text arrays compare lexicographically
+    # Materialize one hash per row. Integer arrays compare lexicographically
     # in the same order as the two non-null primary-key columns. A scalar
     # lookup by event PK avoids building an anti-join over the event table.
     return f"""
         WITH anchor_slice AS MATERIALIZED (
-            SELECT s.rule_name, s.group_key, s.event_id, {_anchor_row_md5_expr('s')} AS h
+            SELECT s.key_hash, s.collision_slot, s.event_id, {_anchor_row_md5_expr('s')} AS h
             FROM ({_anchor_page_sql(first=first)}) s
         )
         SELECT COUNT(*) AS checked_rows,
-               MAX(ARRAY[rule_name, group_key]) AS last_key,
+               MAX(ARRAY[key_hash, collision_slot]) AS last_key,
                COALESCE(bit_xor(('x' || substr(h, 1, 16))::bit(64)::bigint), 0) AS slice_digest_lo,
                COALESCE(bit_xor(('x' || substr(h, 17, 16))::bit(64)::bigint), 0) AS slice_digest_hi,
                bool_or((
@@ -1490,7 +1457,7 @@ async def _verify_stored_anchors_integrity(
     ):
         return False
 
-    cursor: tuple[str, ...] = ()
+    cursor: tuple[int, ...] = ()
     eff_chunk = max(1, int(chunk_size))
     total_rows = 0
     actual_digest_lo = 0
@@ -1553,7 +1520,7 @@ async def _load_stored_anchors_map_if_valid(
 ) -> tuple[int, dict[tuple[str, str], tuple[str, datetime, int, str]]] | None:
     """Load stored anchors in bounded slices under FOR SHARE on state iff state is still valid."""
     anchors: dict[tuple[str, str], tuple[str, datetime, int, str]] = {}
-    cursor: tuple[str, ...] = ()
+    cursor: tuple[int, ...] = ()
     eff_chunk = max(1, int(chunk_size))
     async with conn.transaction():
         if statement_timeout_ms is not None:
@@ -1598,7 +1565,7 @@ async def _load_stored_anchors_map_if_valid(
                 )
             if len(rows) < eff_chunk:
                 break
-            cursor = (str(rows[-1]["rule_name"]), str(rows[-1]["group_key"]))
+            cursor = (rows[-1]["key_hash"], rows[-1]["collision_slot"])
     return loaded_checkpoint, anchors
 
 
@@ -2241,13 +2208,15 @@ async def sync_protected_telemetry_anchors(
                 prune_cursor_seq,
                 timeout=timeout,
             )
-            scanned = int(res["scanned_rows"] or 0) if res else 0
-            chunk_max_seq = int(res["max_seq"] or checkpoint_seq) if res else checkpoint_seq
-            chunk_min_seq = res["min_seq"] if res else None
-            superseded_ids = list(res["superseded_event_ids"] or []) if res else []
-            row_count_delta = int(res["row_count_delta"] or 0) if res else 0
-            digest_delta_lo = int(res["digest_delta_lo"] or 0) if res else 0
-            digest_delta_hi = int(res["digest_delta_hi"] or 0) if res else 0
+            if not res or not res["all_written"]:
+                raise RuntimeError("14-day anchor slot identity conflict")
+            scanned = int(res["scanned_rows"] or 0)
+            chunk_max_seq = int(res["max_seq"] or checkpoint_seq)
+            chunk_min_seq = res["min_seq"]
+            superseded_ids = list(res["superseded_event_ids"] or [])
+            row_count_delta = int(res["row_count_delta"] or 0)
+            digest_delta_lo = int(res["digest_delta_lo"] or 0)
+            digest_delta_hi = int(res["digest_delta_hi"] or 0)
 
             new_min_seq = recorded_min_seq
             if chunk_min_seq is not None and (new_min_seq == 0 or int(chunk_min_seq) < new_min_seq):
@@ -2265,6 +2234,15 @@ async def sync_protected_telemetry_anchors(
             new_checkpoint_seq = max(checkpoint_seq, chunk_max_seq)
             if reached_target:
                 new_checkpoint_seq = max(new_checkpoint_seq, persist_ceiling_seq)
+
+            # Publish a rebuilt cache only after verifying even the final
+            # chunk, under the same state lock. A failure rolls back this chunk.
+            if reached_target and not cur_ready and not await _verify_stored_anchors_integrity(
+                conn, expected_row_count=new_row_count,
+                expected_digest_lo=new_digest_lo, expected_digest_hi=new_digest_hi,
+                chunk_size=eff_chunk, statement_timeout_ms=statement_timeout_ms, timeout=timeout,
+            ):
+                raise RuntimeError("14-day anchor rebuild failed integrity check")
 
             upd_row = await conn.fetchrow(
                 """
