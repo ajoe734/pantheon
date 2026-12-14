@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "530b5159004eeb1ea9192e04b77ab753138440a8",
-  "validated_source": "93bc0b0d78887d0b2f5aa5d18d3dd52bd0cf5dae",
+  "validated_source": "393736e822b2cb2d837329b8b847b4b9bded9021",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -41,7 +41,8 @@
       "c3a0fc8ee9d8f8a048d5c39711a518cafb115b64",
       "09fbd6daaaf99d33d5cbfd4b75d28d31c87b61ad",
       "a6a2ae729da74fb904f89a323f1712b572ff24a8",
-      "83d422b6564817e7829a4d533294740b34d29157"
+      "83d422b6564817e7829a4d533294740b34d29157",
+      "5653ac3c9bfcfcc94f2441edba4598f72790e242"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -92,12 +93,15 @@
       "46_r14_paper_safety_flags: _validate_explicit_paper_safety_flags enforces is_real_capital=False, is_real_order=False, capital_scale_pct==0, sim_fill_flag, and runtime_package='paper_execution_runtime' across _verify_event_attribution, _verify_history_checkpoints_and_initial_cash, single-point audit(), and _verify_bff_last_fill_obj per paper_runtime.py:11366-11376,12014-12021 while preserving omitted legacy fields and legal sandbox submitted_to_broker.",
       "47_r14_readonly_effective_cash_and_reconciliation: _verify_ledger_reconciliation_readonly mirrors PaperExecutionAlgorithm.ledger_reconciliation_snapshot/assert_ledger_reconciliation read-only in _validate_ledger_load_contract, and _compare_ledger_to_replay plus _audit_single_replacement_account verify effective cash (cash - injected_equity_capital) without mutating or instantiating state_path ledgers.",
       "48_r14_ledger_fill_replay_and_event_id_precedence: _verify_ledger_fill_replay validates persisted fill_replay (event_count, first_event_id, last_event_id, verified_closed_segments) against ordered replay event IDs per BindPerformanceAccount:7351-7359 (allowing omitted/null and valid prior prefixes), and audit_replacement_continuity preserves history_event_id_conflict precedence over derived ledger_fill_replay_mismatch.",
-      "49_r14_partial_missing_currency_total_cash: _verify_portfolio_book_total_cash aligns with trading_performance.py:953-990 by rejecting numeric totalCash/summary.total_cash when row currency is partially or explicitly missing or currency_status=='unknown'/missing_currency (exit 1) while preserving legal null totals."
+      "49_r14_partial_missing_currency_total_cash: _verify_portfolio_book_total_cash aligns with trading_performance.py:953-990 by rejecting numeric totalCash/summary.total_cash when row currency is partially or explicitly missing or currency_status=='unknown'/missing_currency (exit 1) while preserving legal null totals.",
+      "50_r15_pending_fill_publications_crosscheck: _validate_pending_fill_publication_record, _check_pending_fill_matches_history_event, _reconcile_ledger_pending_fill_publications, _verify_cross_account_event_id_uniqueness Pass 2, and single-point audit() validate OrderEvent schema/paper_account/binding/safety/instrument attribution, reject cross-account event_id reuse and foreign or conflicting records (exit 1) while preserving ledger_load_state_mismatch on malformed _load_state entries, allow matching same-account redeliveries without double-counting (exit 0), and exit 77 (ledger_pending_fill_publications_unadmitted) on genuine unadmitted local fills.",
+      "51_r15_persona_capital_binding_id_parity: _extract_persona_capital_binding_id enforces same-binding_id persona_capital_binding_id parity/immutability across _verify_history_attribution, _verify_replacement_lineage, _audit_single_replacement_account 4-way check, and single-point audit() (exit 1 on mismatch) while allowing distinct binding_ids to carry distinct authorizations.",
+      "52_r15_portfolio_book_formal_aggregation: _normalize_iso_currency and _verify_portfolio_book_totals align portfolio-book currency resolution (rejecting placeholders like UNKNOWN and omitted row currencies when numeric totals are served) and formal row-sum/ratio checks for totalCash, totalNav, grossExposure, unrealizedPnl, pnlToday, total_pnl, and leverage with trading_performance.py:85-93,953-1006 while preserving legal null totals."
     ]
   },
   "counterexample_reproduction": {
     "test": "scripts/test_dev_acceptance_stage.py::test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample",
-    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity_subset'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Additional three-account CLI regression tests across 58 replacement continuity test functions reproduce and reject round-1 through round-13 PR #8916 review counterexamples via the 3-account CLI."
+    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity_subset'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Additional three-account CLI regression tests across 61 replacement continuity test functions reproduce and reject round-1 through round-14 PR #8916 review counterexamples via the 3-account CLI."
   },
   "runtime_budget": {
     "cadence": "On-demand read-only CLI only; no new recurring job or deploy gate.",
@@ -108,14 +112,14 @@
   },
   "validation": [
     {
-      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "command": "timeout 420 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "187 passed, 1 warning in 253.25s (includes 58 replacement continuity test functions including the 4 new round-14 tests covering paper safety flags on fills/zero-fill pnl_snapshots, read-only effective cash & assert_ledger_reconciliation parity, fill_replay validation & cross-account event_id precedence, and partial missing row currency numeric totalCash rejection, plus all prior counterexample, attribution, corporate_actions, timeline, BFF parity, and exit 77 vs 1 contracts)."
+      "result": "190 passed, 1 warning in 266.61s (includes 61 replacement continuity test functions including the 3 new round-15 tests covering pending_fill_publications attribution/cross-account reuse/redelivery vs unadmitted fills, same-binding_id persona_capital_binding_id parity, and formal portfolio-book currency/totals aggregation, plus all prior counterexample, attribution, corporate_actions, timeline, BFF parity, and exit 77 vs 1 contracts)."
     },
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
+      "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
       "exit_code": 0,
-      "result": "20 passed, 184 deselected, 47 subtests passed in 3.64s."
+      "result": "20 passed, 184 deselected, 47 subtests passed in 3.72s."
     },
     {
       "command": "timeout 60 python3 scripts/check_storage_manifest.py",
@@ -123,16 +127,16 @@
       "result": "394 entries, 4 waivers, 0 failures."
     },
     {
-      "command": "timeout 30 .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help",
+      "command": "timeout 30 $PANTHEON_DEPENDENCY_PYTHON acceptance/probes/paper-ledger-carry-across-bindings --help",
       "exit_code": 0
     },
     {
-      "command": "timeout 30 env -u PANTHEON_PERFORMANCE_STATE_ROOT -u PANTHEON_RUNTIME_MANAGER_URL -u PANTHEON_TELEMETRY_URL .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings",
+      "command": "timeout 30 env -u PANTHEON_PERFORMANCE_STATE_ROOT -u PANTHEON_RUNTIME_MANAGER_URL -u PANTHEON_TELEMETRY_URL $PANTHEON_DEPENDENCY_PYTHON acceptance/probes/paper-ledger-carry-across-bindings",
       "exit_code": 77,
       "result": "Unverifiable (paper_account_read_only_inputs_unavailable), preserving single-point stage skip contract."
     },
     {
-      "command": "timeout 30 .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --verify-replacement",
+      "command": "timeout 30 $PANTHEON_DEPENDENCY_PYTHON acceptance/probes/paper-ledger-carry-across-bindings --verify-replacement",
       "exit_code": 77,
       "result": "Unverifiable (scope='replacement_continuity', code='missing_before_or_after_snapshot'), never falling back to ledger_invariants."
     },
@@ -145,7 +149,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head continuity audit round-14 remediation (round-13 findings 1-4), strict separation of single-point vs subset vs 3-account continuity scopes, exit 77 vs 1 boundaries, CLI regression tests, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head continuity audit round-15 remediation (round-14 findings 1-3), strict separation of single-point vs subset vs 3-account continuity scopes, exit 77 vs 1 boundaries, CLI regression tests, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
