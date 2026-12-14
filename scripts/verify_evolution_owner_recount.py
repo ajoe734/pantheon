@@ -932,20 +932,27 @@ def _decision_subject_class(
 
 def _decision_threshold_snapshot_sig(decision: Mapping[str, Any]) -> Tuple[Any, ...]:
     """Return canonical normalized threshold_snapshots signature for decision comparison."""
-    snaps = decision.get("threshold_snapshots")
+    if "threshold_snapshots" not in decision:
+        return (("MISSING",),)
+    snaps = decision["threshold_snapshots"]
+    if snaps is None:
+        return (("NULL",),)
+    if not isinstance(snaps, list):
+        return (("INVALID", type(snaps).__name__),)
     norm_snaps: List[Tuple[Any, ...]] = []
-    if isinstance(snaps, list):
-        for s in snaps:
-            if isinstance(s, Mapping):
-                found_m, m_errs = _extract_explicit_metrics(s, prefix="snap_eq")
-                norm_snaps.append(
-                    (
-                        str(s.get("signal_type") or s.get("signal") or "").strip().lower(),
-                        tuple(sorted({v for _, v in found_m})),
-                        bool(m_errs),
-                        True if s.get("breached") is None else bool(s.get("breached")),
-                    )
+    for s in snaps:
+        if isinstance(s, Mapping):
+            found_m, m_errs = _extract_explicit_metrics(s, prefix="snap_eq")
+            norm_snaps.append(
+                (
+                    str(s.get("signal_type") or s.get("signal") or "").strip().lower(),
+                    tuple(sorted({v for _, v in found_m})),
+                    bool(m_errs),
+                    True if s.get("breached") is None else bool(s.get("breached")),
                 )
+            )
+        else:
+            norm_snaps.append(("INVALID_ITEM", type(s).__name__))
     return tuple(norm_snaps)
 
 
@@ -1195,19 +1202,24 @@ def _program_equivalence_key(program: Mapping[str, Any]) -> Tuple[Any, ...]:
         qual_metric = qual_dec
         qual_criteria = qual_dec
 
+    present_src_keys = [k for k in ("source_decision_ids", "sourceDecisionIds") if k in program]
     src_groups: List[Tuple[Any, ...]] = []
     src_err: Any = None
-    for src_key in ("source_decision_ids", "sourceDecisionIds"):
-        if src_key in program and program.get(src_key) is not None:
+    if not present_src_keys:
+        src_err = ("MISSING",)
+    else:
+        for src_key in present_src_keys:
             raw_src = program.get(src_key)
-            if isinstance(raw_src, list) and all(isinstance(x, str) for x in raw_src):
-                src_groups.append(tuple(sorted(x.strip() for x in raw_src if x.strip())))
+            if raw_src is None:
+                src_err = ("NULL", src_key)
+                break
+            if isinstance(raw_src, list) and all(isinstance(x, str) and x.strip() for x in raw_src):
+                src_groups.append(tuple(sorted(x.strip() for x in raw_src)))
             else:
-                src_err = ("INVALID", type(raw_src).__name__, repr(raw_src))
+                src_err = ("INVALID", src_key, type(raw_src).__name__)
+                break
     if src_err is not None:
         src_ids: Tuple[Any, ...] = src_err
-    elif not src_groups:
-        src_ids = ()
     elif len(set(src_groups)) > 1:
         src_ids = ("CONFLICT", tuple(src_groups))
     else:
@@ -5323,10 +5335,14 @@ def verify_snapshot(
         raw_meta = dec.get("metadata")
         if "metadata" in dec and raw_meta is not None and not isinstance(raw_meta, Mapping):
             failures.append(f"malformed_decision:{src_label}:{dec_id}:metadata_not_object")
-        if "threshold_snapshots" in dec and dec["threshold_snapshots"] is not None:
+        if "threshold_snapshots" not in dec:
+            failures.append(f"malformed_decision:{src_label}:{s_dec_id}:missing_threshold_snapshots")
+        elif dec["threshold_snapshots"] is None:
+            failures.append(f"malformed_decision:{src_label}:{s_dec_id}:threshold_snapshots_null")
+        else:
             snaps = dec["threshold_snapshots"]
             if not isinstance(snaps, list):
-                failures.append(f"malformed_decision:{src_label}:{dec_id}:threshold_snapshots_not_list")
+                failures.append(f"malformed_decision:{src_label}:{s_dec_id}:threshold_snapshots_not_list")
             else:
                 for snap_idx, snap_item in enumerate(snaps):
                     if not isinstance(snap_item, Mapping):
@@ -5512,24 +5528,47 @@ def verify_snapshot(
                 norm_origin = ""
             else:
                 norm_origin = str(raw_origin or "").strip().lower()
+            s_pid = _sanitize_identifier(pid)
             source_dec_ids: Set[str] = set()
             qual_dec_ids: Set[str] = set()
             top_dec_ids: Set[str] = set()
-            for src_key in ("source_decision_ids", "sourceDecisionIds"):
-                if src_key in prog and prog[src_key] is not None:
+            present_src_keys = [k for k in ("source_decision_ids", "sourceDecisionIds") if k in prog]
+            if not present_src_keys:
+                failures.append(
+                    f"malformed_program_link:{src_label}:{s_pid}:missing_source_decision_ids"
+                )
+                has_malformed_program_link = True
+            else:
+                src_key_sets: List[Set[str]] = []
+                for src_key in present_src_keys:
                     raw_src = prog[src_key]
-                    if not isinstance(raw_src, list):
-                        failures.append(f"malformed_program_link:{src_label}:{pid}:{src_key}_not_list")
+                    if raw_src is None:
+                        failures.append(
+                            f"malformed_program_link:{src_label}:{s_pid}:{src_key}_null"
+                        )
+                        has_malformed_program_link = True
+                    elif not isinstance(raw_src, list):
+                        failures.append(
+                            f"malformed_program_link:{src_label}:{s_pid}:{src_key}_not_list"
+                        )
                         has_malformed_program_link = True
                     else:
+                        key_set: Set[str] = set()
                         for sid in raw_src:
                             if not isinstance(sid, str) or not sid.strip():
                                 failures.append(
-                                    f"malformed_program_link:{src_label}:{pid}:invalid_{src_key}_item"
+                                    f"malformed_program_link:{src_label}:{s_pid}:invalid_{src_key}_item"
                                 )
                                 has_malformed_program_link = True
                             else:
+                                key_set.add(sid.strip())
                                 source_dec_ids.add(sid.strip())
+                        src_key_sets.append(key_set)
+                if len(src_key_sets) > 1 and any(ks != src_key_sets[0] for ks in src_key_sets[1:]):
+                    failures.append(
+                        f"malformed_program_link:{src_label}:{s_pid}:conflicting_source_decision_ids"
+                    )
+                    has_malformed_program_link = True
             for dk in ("decision_id", "decisionId"):
                 if dk in prog and prog[dk] is not None:
                     d_val = prog[dk]

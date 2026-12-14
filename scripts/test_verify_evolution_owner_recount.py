@@ -5329,3 +5329,315 @@ def test_round12_finding3_cross_page_duplicate_journal_item_rejected(tmp_path: P
         in res_3c_tamper["failures"]
     )
     _assert_links_unverifiable(res_3c_tamper)
+
+
+# ---------------------------------------------------------------------------
+# 21. Review-round-13 checks (Findings 1-2: missing/null link evidence)
+# ---------------------------------------------------------------------------
+
+
+def test_round13_finding1_missing_or_null_threshold_snapshots_fail_closed(tmp_path: Path) -> None:
+    # 1a: Exact Codex repro - remove threshold_snapshots on dec-approved-8 in owner+BFF (linked by prog-manual-2)
+    snap_1a = _positive_snapshot()
+    for dec in (snap_1a["owner_decisions"][-1], snap_1a["bff_decisions_pages"][1]["items"][-1]):
+        dec.pop("threshold_snapshots", None)
+
+    rc_1a, out_1a = _run_cli_snapshot(tmp_path, "r13_f1_missing_threshold_snapshots", snap_1a)
+    assert rc_1a == 1
+    assert out_1a["passed"] is False
+    assert "malformed_decision:owner:dec-approved-8:missing_threshold_snapshots" in out_1a["failures"]
+    assert "malformed_decision:bff:dec-approved-8:missing_threshold_snapshots" in out_1a["failures"]
+    _assert_links_unverifiable(out_1a)
+
+    http_both_1a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1a),
+    )
+    assert http_both_1a["passed"] is False
+    assert http_both_1a["source_mode"] == "owner_and_bff_http"
+    assert "malformed_decision:owner:dec-approved-8:missing_threshold_snapshots" in http_both_1a["failures"]
+    assert "malformed_decision:bff:dec-approved-8:missing_threshold_snapshots" in http_both_1a["failures"]
+    _assert_links_unverifiable(http_both_1a)
+
+    http_bff_1a = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1a),
+    )
+    assert http_bff_1a["passed"] is False
+    assert http_bff_1a["source_mode"] == "bff_http"
+    assert "malformed_decision:bff:dec-approved-8:missing_threshold_snapshots" in http_bff_1a["failures"]
+    _assert_links_unverifiable(http_bff_1a)
+
+    # 1b: Exact Codex repro - threshold_snapshots=None on dec-approved-8 in owner+BFF
+    snap_1b = _positive_snapshot()
+    for dec in (snap_1b["owner_decisions"][-1], snap_1b["bff_decisions_pages"][1]["items"][-1]):
+        dec["threshold_snapshots"] = None
+
+    rc_1b, out_1b = _run_cli_snapshot(tmp_path, "r13_f1_null_threshold_snapshots", snap_1b)
+    assert rc_1b == 1
+    assert out_1b["passed"] is False
+    assert "malformed_decision:owner:dec-approved-8:threshold_snapshots_null" in out_1b["failures"]
+    assert "malformed_decision:bff:dec-approved-8:threshold_snapshots_null" in out_1b["failures"]
+    _assert_links_unverifiable(out_1b)
+
+    http_both_1b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1b),
+    )
+    assert http_both_1b["passed"] is False
+    assert "malformed_decision:owner:dec-approved-8:threshold_snapshots_null" in http_both_1b["failures"]
+    assert "malformed_decision:bff:dec-approved-8:threshold_snapshots_null" in http_both_1b["failures"]
+    _assert_links_unverifiable(http_both_1b)
+
+    http_bff_1b = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1b),
+    )
+    assert http_bff_1b["passed"] is False
+    assert "malformed_decision:bff:dec-approved-8:threshold_snapshots_null" in http_bff_1b["failures"]
+    _assert_links_unverifiable(http_bff_1b)
+
+    # 1c: Pre-normalization single-source / duplicate / journal-embedded checks
+    # (i) owner=[] vs BFF=None -> both field_differs and threshold_snapshots_null
+    snap_1c_i = _positive_snapshot()
+    snap_1c_i["owner_decisions"][-1]["threshold_snapshots"] = []
+    snap_1c_i["bff_decisions_pages"][1]["items"][-1]["threshold_snapshots"] = None
+    res_1c_i = verifier.verify_snapshot(snap_1c_i)
+    assert res_1c_i["passed"] is False
+    assert "owner_bff_mismatch:decisions:field_differs:dec-approved-8" in res_1c_i["failures"]
+    assert "malformed_decision:bff:dec-approved-8:threshold_snapshots_null" in res_1c_i["failures"]
+    _assert_links_unverifiable(res_1c_i)
+
+    # (ii) duplicate raw owner decision where second copy has threshold_snapshots=None
+    snap_1c_ii = _positive_snapshot()
+    dup_dec = copy.deepcopy(snap_1c_ii["owner_decisions"][-1])
+    dup_dec["threshold_snapshots"] = None
+    snap_1c_ii["owner_decisions"].append(dup_dec)
+    res_1c_ii = verifier.verify_snapshot(snap_1c_ii)
+    assert res_1c_ii["passed"] is False
+    assert "conflicting_duplicate_decision:owner:dec-approved-8" in res_1c_ii["failures"]
+    assert "malformed_decision:owner:dec-approved-8:threshold_snapshots_null" in res_1c_ii["failures"]
+    _assert_links_unverifiable(res_1c_ii)
+
+    # (iii) journal embedded dec-approved-8 with threshold_snapshots=None
+    from services.control_plane.bff.evolution.service import (
+        _management_prune_camel_aliases,
+        evolution_journal_decision_item,
+    )
+
+    snap_1c_iii = _positive_snapshot()
+    dec_copy = copy.deepcopy(snap_1c_iii["owner_decisions"][-1])
+    dec_copy["threshold_snapshots"] = None
+    j_item = evolution_journal_decision_item(dec_copy)
+    assert j_item is not None
+    snap_1c_iii["bff_journal"]["data"]["items"] = [_management_prune_camel_aliases(j_item)]
+    snap_1c_iii["bff_journal"]["data"]["summary"] = {
+        "total_items": 1,
+        "returned_items": 1,
+        "decision_count": 8,
+    }
+    snap_1c_iii["bff_journal"]["page_info"] = {
+        "total": 1,
+        "page_size": 4,
+        "next_page_token": None,
+    }
+    res_1c_iii = verifier.verify_snapshot(snap_1c_iii)
+    assert res_1c_iii["passed"] is False
+    assert any(
+        f.startswith("malformed_decision:bff_journal_") and f.endswith(":dec-approved-8:threshold_snapshots_null")
+        for f in res_1c_iii["failures"]
+    )
+    _assert_links_unverifiable(res_1c_iii)
+
+    # 1d: Positive companion - legal explicit threshold_snapshots=[] on dec-approved-8 passes CLI & both HTTP modes
+    snap_1d = _positive_snapshot()
+    for dec in (snap_1d["owner_decisions"][-1], snap_1d["bff_decisions_pages"][1]["items"][-1]):
+        dec["threshold_snapshots"] = []
+
+    rc_1d, out_1d = _run_cli_snapshot(tmp_path, "r13_f1_legal_empty_threshold_snapshots", snap_1d)
+    assert rc_1d == 0, out_1d["failures"]
+    assert out_1d["passed"] is True
+    assert out_1d["failures"] == []
+    assert out_1d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert out_1d["forbidden_program_links"]["unqualified_linked_count"] == 0
+    assert out_1d["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert out_1d["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    http_both_1d = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1d),
+    )
+    assert http_both_1d["passed"] is True, http_both_1d["failures"]
+    assert http_both_1d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert http_both_1d["forbidden_program_links"]["unqualified_linked_count"] == 0
+    assert http_both_1d["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert http_both_1d["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    http_bff_1d = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1d),
+    )
+    assert http_bff_1d["passed"] is True, http_bff_1d["failures"]
+    assert http_bff_1d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round13_finding2_null_or_missing_source_decision_ids_fail_closed(tmp_path: Path) -> None:
+    # 2a: Exact Codex repro - explicit source_decision_ids=None on prog-manual-2 in owner+BFF
+    snap_2a = _positive_snapshot()
+    for prog in (snap_2a["owner_programs"][1], snap_2a["bff_programs_pages"][1]["items"][0]):
+        prog["source_decision_ids"] = None
+
+    rc_2a, out_2a = _run_cli_snapshot(tmp_path, "r13_f2_null_source_decision_ids", snap_2a)
+    assert rc_2a == 1
+    assert out_2a["passed"] is False
+    assert "malformed_program_link:owner:prog-manual-2:source_decision_ids_null" in out_2a["failures"]
+    assert "malformed_program_link:bff:prog-manual-2:source_decision_ids_null" in out_2a["failures"]
+    _assert_links_unverifiable(out_2a)
+
+    http_both_2a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2a),
+    )
+    assert http_both_2a["passed"] is False
+    assert http_both_2a["source_mode"] == "owner_and_bff_http"
+    assert "malformed_program_link:owner:prog-manual-2:source_decision_ids_null" in http_both_2a["failures"]
+    assert "malformed_program_link:bff:prog-manual-2:source_decision_ids_null" in http_both_2a["failures"]
+    _assert_links_unverifiable(http_both_2a)
+
+    http_bff_2a = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2a),
+    )
+    assert http_bff_2a["passed"] is False
+    assert http_bff_2a["source_mode"] == "bff_http"
+    assert "malformed_program_link:bff:prog-manual-2:source_decision_ids_null" in http_bff_2a["failures"]
+    _assert_links_unverifiable(http_bff_2a)
+
+    # 2b: Delete source_decision_ids on prog-manual-2 in owner+BFF
+    snap_2b = _positive_snapshot()
+    for prog in (snap_2b["owner_programs"][1], snap_2b["bff_programs_pages"][1]["items"][0]):
+        prog.pop("source_decision_ids", None)
+
+    rc_2b, out_2b = _run_cli_snapshot(tmp_path, "r13_f2_missing_source_decision_ids", snap_2b)
+    assert rc_2b == 1
+    assert out_2b["passed"] is False
+    assert "malformed_program_link:owner:prog-manual-2:missing_source_decision_ids" in out_2b["failures"]
+    assert "malformed_program_link:bff:prog-manual-2:missing_source_decision_ids" in out_2b["failures"]
+    _assert_links_unverifiable(out_2b)
+
+    http_both_2b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2b),
+    )
+    assert http_both_2b["passed"] is False
+    assert "malformed_program_link:owner:prog-manual-2:missing_source_decision_ids" in http_both_2b["failures"]
+    assert "malformed_program_link:bff:prog-manual-2:missing_source_decision_ids" in http_both_2b["failures"]
+    _assert_links_unverifiable(http_both_2b)
+
+    http_bff_2b = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2b),
+    )
+    assert http_bff_2b["passed"] is False
+    assert "malformed_program_link:bff:prog-manual-2:missing_source_decision_ids" in http_bff_2b["failures"]
+    _assert_links_unverifiable(http_bff_2b)
+
+    # 2c: Pre-normalization single-source, camelCase alias null, and conflicting aliases
+    # (i) owner=[] vs BFF=None -> field_differs + source_decision_ids_null
+    snap_2c_i = _positive_snapshot()
+    snap_2c_i["owner_programs"][1]["source_decision_ids"] = []
+    snap_2c_i["bff_programs_pages"][1]["items"][0]["source_decision_ids"] = None
+    res_2c_i = verifier.verify_snapshot(snap_2c_i)
+    assert res_2c_i["passed"] is False
+    assert "owner_bff_mismatch:programs:field_differs:prog-manual-2" in res_2c_i["failures"]
+    assert "malformed_program_link:bff:prog-manual-2:source_decision_ids_null" in res_2c_i["failures"]
+    _assert_links_unverifiable(res_2c_i)
+
+    # (ii) sourceDecisionIds=None
+    snap_2c_ii = _positive_snapshot()
+    for prog in (snap_2c_ii["owner_programs"][1], snap_2c_ii["bff_programs_pages"][1]["items"][0]):
+        prog.pop("source_decision_ids", None)
+        prog["sourceDecisionIds"] = None
+    res_2c_ii = verifier.verify_snapshot(snap_2c_ii)
+    assert res_2c_ii["passed"] is False
+    assert "malformed_program_link:owner:prog-manual-2:sourceDecisionIds_null" in res_2c_ii["failures"]
+    assert "malformed_program_link:bff:prog-manual-2:sourceDecisionIds_null" in res_2c_ii["failures"]
+    _assert_links_unverifiable(res_2c_ii)
+
+    # (iii) conflicting source_decision_ids=[] vs sourceDecisionIds=["dec-approved-8"]
+    snap_2c_iii = _positive_snapshot()
+    for prog in (snap_2c_iii["owner_programs"][1], snap_2c_iii["bff_programs_pages"][1]["items"][0]):
+        prog["source_decision_ids"] = []
+        prog["sourceDecisionIds"] = ["dec-approved-8"]
+    res_2c_iii = verifier.verify_snapshot(snap_2c_iii)
+    assert res_2c_iii["passed"] is False
+    assert "malformed_program_link:owner:prog-manual-2:conflicting_source_decision_ids" in res_2c_iii["failures"]
+    assert "malformed_program_link:bff:prog-manual-2:conflicting_source_decision_ids" in res_2c_iii["failures"]
+    _assert_links_unverifiable(res_2c_iii)
+
+    # 2d: Positive companion - legal explicit source_decision_ids=[] on prog-manual-2 passes CLI & both HTTP modes
+    snap_2d = _positive_snapshot()
+    for prog in (snap_2d["owner_programs"][1], snap_2d["bff_programs_pages"][1]["items"][0]):
+        prog["source_decision_ids"] = []
+
+    rc_2d, out_2d = _run_cli_snapshot(tmp_path, "r13_f2_legal_empty_source_decision_ids", snap_2d)
+    assert rc_2d == 0, out_2d["failures"]
+    assert out_2d["passed"] is True
+    assert out_2d["failures"] == []
+    assert out_2d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert out_2d["forbidden_program_links"]["unqualified_linked_count"] == 0
+    assert out_2d["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert out_2d["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    http_both_2d = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2d),
+    )
+    assert http_both_2d["passed"] is True, http_both_2d["failures"]
+    assert http_both_2d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert http_both_2d["forbidden_program_links"]["unqualified_linked_count"] == 0
+    assert http_both_2d["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert http_both_2d["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    http_bff_2d = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2d),
+    )
+    assert http_bff_2d["passed"] is True, http_bff_2d["failures"]
+    assert http_bff_2d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
