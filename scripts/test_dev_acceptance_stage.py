@@ -11345,3 +11345,77 @@ def test_paper_ledger_replacement_continuity_rejects_bff_cash_currency_conflict(
     assert report["complete_proof"] is (expected_exit == 0), report
     if expected_exit:
         assert account["code"] == "bff_cash_currency_mismatch", report
+
+
+@pytest.mark.parametrize("side", ["before_snapshot", "after_snapshot"])
+@pytest.mark.parametrize(
+    "name, expected_exit",
+    [
+        ("aligned_twd", 0),
+        ("undeclared", 0),
+        ("other_account_usd", 0),
+        ("currency_only", 1),
+        ("all_ranking_fields", 1),
+        ("perf_ctx_only", 1),
+        ("metric_units_only", 1),
+        ("usd_without_runtime_id", 1),
+        ("usd_with_runtime_row_deferred", 1),
+    ],
+)
+def test_paper_ledger_replacement_continuity_rejects_bff_ranking_currency_conflict(tmp_path, side, name, expected_exit):
+    """Covers PR #8916 round-22: Trading Pulse rankings repeat the account's cash and currency."""
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(tmp_path))
+    tp_data = sc[side]["trading_pulse"]["data"]
+    rows = tp_data["runtime_rows"]
+    for item in rows:
+        _declare_tp_row_currency(item, "TWD")
+    tp_data["rankings"] = json.loads(json.dumps([
+        {**item, "last_fill_at": item["performance_context"].get("last_fill_at"),
+         "total_trades": item["telemetry_summary"]["metrics"].get("total_trades")}
+        for item in rows
+    ]))
+    for ranked in tp_data["rankings"]:
+        ranked.pop("telemetry_summary", None)
+        ranked.pop("positions", None)
+    ranked = tp_data["rankings"][0]
+    runtime_id = ranked["runtime_id"]
+    if name == "undeclared":
+        for obj in (ranked, ranked["performance_context"]):
+            obj.pop("currency", None)
+            obj.pop("pnl_currency", None)
+    elif name == "other_account_usd":
+        # A different account may hold a different currency, unchanged across the rebinding.
+        other = tp_data["rankings"][1]["runtime_id"]
+        other_side = "after_snapshot" if side == "before_snapshot" else "before_snapshot"
+        other_tp = sc[other_side]["trading_pulse"]["data"]
+        for item in (rows[1], tp_data["rankings"][1],
+                     next(r for r in other_tp["runtime_rows"] if r["runtime_id"] == other)):
+            _declare_tp_row_currency(item, "USD")
+        for snapshot_side in ("before_snapshot", "after_snapshot"):
+            pb = sc[snapshot_side]["portfolio_book"]["data"]
+            next(r for r in pb["persona_breakdown"] if r["runtime_id"] == other)["currency"] = "USD"
+            pb.update({"totalCash": None, "currency": None, "currency_status": "mixed"})
+            pb["summary"].update({"total_cash": None, "currency": None, "pnl_currency": None})
+    elif name == "currency_only":
+        ranked["currency"] = "USD"
+    elif name == "all_ranking_fields":
+        ranked.update({"currency": "USD", "pnl_currency": "USD"})
+        ranked["performance_context"].update({"pnl_currency": "USD", "metric_units": {"pnl": "USD"}})
+    elif name == "perf_ctx_only":
+        ranked["performance_context"]["pnl_currency"] = "USD"
+    elif name == "metric_units_only":
+        ranked["performance_context"]["metric_units"] = {"pnl": "USD"}
+    elif name == "usd_without_runtime_id":
+        ranked["currency"] = "USD"
+        ranked.pop("runtime_id")
+    elif name == "usd_with_runtime_row_deferred":
+        ranked["currency"] = "USD"
+        rows[0].pop("executed_trade_count")
+
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    account = {a["runtime_id"]: a for a in report["accounts"]}[runtime_id]
+    assert res.returncode == expected_exit, report
+    assert report["complete_proof"] is (expected_exit == 0), report
+    if expected_exit:
+        assert account["code"] == "bff_cash_currency_mismatch", report

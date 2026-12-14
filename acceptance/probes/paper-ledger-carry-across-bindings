@@ -6488,6 +6488,17 @@ def _verify_bff_readbacks(
             if not isinstance(tp_data, dict) or not isinstance(tp_data.get("runtime_rows"), list):
                 raise _ContinuityUnverifiable("bff_readback_missing")
 
+            # Rankings repeat this account's cash and currency. Claim them before anything
+            # can defer the row, so a conflict is never reported as merely unobserved.
+            for ranked in tp_data["rankings"] if isinstance(tp_data.get("rankings"), list) else []:
+                if not isinstance(ranked, dict):
+                    continue
+                ranked_rid = str(ranked.get("runtime_id") or "").strip()
+                if ranked_rid == runtime_id or (
+                    not ranked_rid and _extract_single_binding_id(ranked) == expected_binding_id
+                ):
+                    _claim_bff_cash_currency(account_currencies, ranked)
+
             tp_candidates, tp_time_amb, tp_ca_amb = _resolve_bff_expected_candidates(
                 snap_at=tp_snap_at,
                 identity=identity,
