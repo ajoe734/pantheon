@@ -53,6 +53,7 @@ AUTO_PROPOSAL_PARTS: Tuple[str, ...] = (
     "other",
     "infrastructure",
 )
+AUTO_PROPOSAL_COUNT_KEYS: Tuple[str, ...] = (*AUTO_PROPOSAL_PARTS, "total", "postmortem_draft")
 
 THRESHOLD_SIGNAL_TYPES: frozenset[str] = frozenset(
     {
@@ -89,6 +90,38 @@ DEFAULT_MAX_PAGES = 100
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _safe_nonneg_int(value: Any) -> Optional[int]:
+    return int(value) if _is_int(value) and value >= 0 else None
+
+
+def _safe_criteria_counts(value: Any) -> Optional[Dict[str, int]]:
+    if not isinstance(value, Mapping):
+        return None
+    sanitized: Dict[str, int] = {}
+    for ck, cv in value.items():
+        if not isinstance(ck, str) or ck not in CRITERIA or not _is_int(cv) or cv < 0:
+            return None
+        sanitized[ck] = int(cv)
+    return sanitized
+
+
+def _safe_format_scalar(value: Any) -> str:
+    if value is None or isinstance(value, bool) or _is_int(value):
+        return str(value)
+    return f"<{type(value).__name__}>"
+
+
+def _safe_format_criteria_counts(value: Any) -> str:
+    if not isinstance(value, Mapping):
+        return "<invalid>"
+    sanitized: Dict[str, Any] = {}
+    for ck, cv in value.items():
+        if not isinstance(ck, str) or ck not in CRITERIA or not (isinstance(cv, bool) or _is_int(cv)):
+            return "<invalid>"
+        sanitized[ck] = cv
+    return str(sanitized)
 
 
 def _strict_json_equal(a: Any, b: Any) -> bool:
@@ -293,6 +326,20 @@ def _extract_explicit_tenants(
         if isinstance(m, Mapping):
             candidates.append(("meta.tenant_id", m.get("tenant_id")))
             candidates.append(("meta.tenantId", m.get("tenantId")))
+            surfaces = m.get("surfaces")
+            if isinstance(surfaces, Mapping):
+                for s_key, s_val in surfaces.items():
+                    if isinstance(s_val, Mapping):
+                        candidates.append((f"meta.surfaces.{s_key}.tenant_id", s_val.get("tenant_id")))
+                        candidates.append((f"meta.surfaces.{s_key}.tenantId", s_val.get("tenantId")))
+                        s_meta = s_val.get("metadata")
+                        if isinstance(s_meta, Mapping):
+                            candidates.append(
+                                (f"meta.surfaces.{s_key}.metadata.tenant_id", s_meta.get("tenant_id"))
+                            )
+                            candidates.append(
+                                (f"meta.surfaces.{s_key}.metadata.tenantId", s_meta.get("tenantId"))
+                            )
 
     found: List[Tuple[str, str]] = []
     errs: List[str] = []
@@ -1499,7 +1546,11 @@ def _collect_qualification_pages(
             )
         else:
             for ck, cv in raw_cbf.items():
-                if not isinstance(ck, str) or ck not in CRITERIA or not _is_int(cv) or cv < 0:
+                if not isinstance(ck, str) or ck not in CRITERIA:
+                    failures.append(
+                        f"malformed_source:{source_name}:page_{idx}_invalid_counts_by_first_failing_criterion:unknown_key"
+                    )
+                elif not _is_int(cv) or cv < 0:
                     failures.append(
                         f"malformed_source:{source_name}:page_{idx}_invalid_counts_by_first_failing_criterion:{ck}"
                     )
@@ -2212,12 +2263,16 @@ def verify_snapshot(
                 continue
             if require_tenant_field and not _decision_tenant(rec):
                 failures.append(f"tenant_missing:{source_label}:decision:{dec_id}")
-            _, st_errs = _extract_explicit_statuses(
+            explicit_statuses, st_errs = _extract_explicit_statuses(
                 rec,
                 fields=("status", "decision_state", "state"),
                 prefix=f"{source_label}_decision:{dec_id}",
             )
             failures.extend(st_errs)
+            if not explicit_statuses and not st_errs:
+                failures.append(f"malformed_status:{source_label}_decision:{dec_id}:missing_status")
+            elif any(st_val == "unknown" for _, st_val in explicit_statuses):
+                failures.append(f"malformed_status:{source_label}_decision:{dec_id}:unknown_status")
             key = _decision_equivalence_key(rec)
             if dec_id in dedup:
                 if not _strict_json_equal(eq_keys[dec_id], key):
@@ -2372,7 +2427,8 @@ def verify_snapshot(
     # --- 3. BFF Evolution Journal & Postmortem drafts ---
     bff_journal = snapshot.get("bff_journal")
     journal_data: Dict[str, Any] = {}
-    bff_auto_counts: Optional[Dict[str, Any]] = None
+    raw_bff_auto_counts: Optional[Mapping[str, Any]] = None
+    bff_auto_counts: Optional[Dict[str, int]] = None
     if bff_journal is None:
         failures.append("missing_source:bff_journal")
     elif not isinstance(bff_journal, Mapping):
@@ -2448,7 +2504,12 @@ def verify_snapshot(
             if not isinstance(raw_counts, Mapping):
                 failures.append("malformed_source:bff_journal:missing_auto_proposal_counts")
             else:
-                bff_auto_counts = dict(raw_counts)
+                raw_bff_auto_counts = raw_counts
+                bff_auto_counts = {
+                    key: int(raw_counts[key])
+                    for key in AUTO_PROPOSAL_COUNT_KEYS
+                    if key in raw_counts and _is_int(raw_counts[key]) and raw_counts[key] >= 0
+                }
 
     bff_pm_source = (
         snapshot["postmortem_drafts_pages"]
@@ -2624,6 +2685,8 @@ def verify_snapshot(
             if pid in dedup:
                 if not _strict_json_equal(eq_keys[pid], key):
                     failures.append(f"conflicting_duplicate_program:{source_label}:{pid}")
+                else:
+                    failures.append(f"duplicate_program:{source_label}:{pid}")
                 continue
             dedup[pid] = rec
             eq_keys[pid] = key
@@ -2650,6 +2713,20 @@ def verify_snapshot(
                 if not _strict_json_equal(_program_equivalence_key(o_prog)[2:], _program_equivalence_key(b_prog)[2:]):
                     failures.append(f"owner_bff_mismatch:programs:field_differs:{pid}")
                     break
+                o_qual = o_prog.get("qualification")
+                b_qual = b_prog.get("qualification")
+                if isinstance(o_qual, Mapping) and isinstance(b_qual, Mapping):
+                    o_q_tenants, _ = _extract_explicit_tenants(
+                        o_qual, prefix="prog_qual_owner", include_meta=True, include_metadata=True
+                    )
+                    b_q_tenants, _ = _extract_explicit_tenants(
+                        b_qual, prefix="prog_qual_bff", include_meta=True, include_metadata=True
+                    )
+                    o_t_set = {v for _, v in o_q_tenants}
+                    b_t_set = {v for _, v in b_q_tenants}
+                    if o_t_set and b_t_set and o_t_set != b_t_set:
+                        failures.append(f"owner_bff_mismatch:programs:qualification_tenant_differs:{pid}")
+                        break
     programs_dedup_ok = len(failures) == pre_prog_dedup_failures
 
     programs_by_id = owner_programs_by_id if owner_programs_raw is not None else bff_programs_by_id
@@ -2728,14 +2805,20 @@ def verify_snapshot(
     if bff_qual is not None and str(bff_qual.get("tenant_id") or "").strip():
         candidate_tenants.append(("bff_qualification_report", str(bff_qual["tenant_id"]).strip()))
 
+    linkage_tenant_unverifiable = False
     expected_tenant = candidate_tenants[0][1] if candidate_tenants else ""
     if not expected_tenant:
         failures.append("tenant_missing:unresolved")
+        linkage_tenant_unverifiable = True
     else:
+        if snap_errs:
+            linkage_tenant_unverifiable = True
         for src_label, t_val in candidate_tenants[1:]:
             if t_val != expected_tenant:
                 failures.append(f"tenant_mismatch:{src_label}:{t_val}!={expected_tenant}")
+                linkage_tenant_unverifiable = True
 
+        pre_link_tenant_failures = len(failures)
         for src_label, q_rep in (
             ("owner_qualification_report", owner_qual),
             ("bff_qualification_report", bff_qual),
@@ -2761,16 +2844,59 @@ def verify_snapshot(
         for src_label, p_tenant in page_tenants:
             if p_tenant != expected_tenant:
                 failures.append(f"tenant_mismatch:{src_label}:{p_tenant}!={expected_tenant}")
+                if src_label.startswith(
+                    (
+                        "owner_decisions",
+                        "bff_decisions",
+                        "owner_qualification",
+                        "bff_qualification",
+                        "owner_programs",
+                        "bff_programs",
+                    )
+                ):
+                    linkage_tenant_unverifiable = True
 
         for dec in owner_decisions_raw or []:
             dec_id = _record_id(dec, "decision_id", "id", "evolution_decision_id") or "<missing>"
             _check_record_tenants(dec, label="owner_decision", rec_id=dec_id, expected=expected_tenant)
+            if isinstance(dec.get("threshold_snapshots"), list):
+                for ts_idx, ts_item in enumerate(dec["threshold_snapshots"]):
+                    if isinstance(ts_item, Mapping):
+                        _check_record_tenants(
+                            ts_item,
+                            label="owner_decision.threshold_snapshot",
+                            rec_id=f"{dec_id}[{ts_idx}]",
+                            expected=expected_tenant,
+                        )
+            if isinstance(dec.get("risk_assessment"), Mapping):
+                _check_record_tenants(
+                    dec["risk_assessment"],
+                    label="owner_decision.risk_assessment",
+                    rec_id=dec_id,
+                    expected=expected_tenant,
+                )
 
         for b_idx, dec in enumerate(bff_decisions_raw or []):
             dec_id = _record_id(dec, "decision_id", "id", "evolution_decision_id") or "<missing>"
             found_tenants = _check_record_tenants(
                 dec, label="bff_decision", rec_id=dec_id, expected=expected_tenant
             )
+            if isinstance(dec.get("threshold_snapshots"), list):
+                for ts_idx, ts_item in enumerate(dec["threshold_snapshots"]):
+                    if isinstance(ts_item, Mapping):
+                        _check_record_tenants(
+                            ts_item,
+                            label="bff_decision.threshold_snapshot",
+                            rec_id=f"{dec_id}[{ts_idx}]",
+                            expected=expected_tenant,
+                        )
+            if isinstance(dec.get("risk_assessment"), Mapping):
+                _check_record_tenants(
+                    dec["risk_assessment"],
+                    label="bff_decision.risk_assessment",
+                    rec_id=dec_id,
+                    expected=expected_tenant,
+                )
             if not found_tenants:
                 page_t = bff_dec_page_tenants[b_idx] if b_idx < len(bff_dec_page_tenants) else ""
                 owner_traceable = (
@@ -2784,12 +2910,26 @@ def verify_snapshot(
         for prog in owner_programs_raw or []:
             pid = _program_id(prog) or "<missing>"
             _check_record_tenants(prog, label="owner_program", rec_id=pid, expected=expected_tenant)
+            if isinstance(prog.get("qualification"), Mapping):
+                _check_record_tenants(
+                    prog["qualification"],
+                    label="owner_program.qualification",
+                    rec_id=pid,
+                    expected=expected_tenant,
+                )
 
         for b_idx, prog in enumerate(bff_programs_raw or []):
             pid = _program_id(prog) or "<missing>"
             found_tenants = _check_record_tenants(
                 prog, label="bff_program", rec_id=pid, expected=expected_tenant
             )
+            if isinstance(prog.get("qualification"), Mapping):
+                _check_record_tenants(
+                    prog["qualification"],
+                    label="bff_program.qualification",
+                    rec_id=pid,
+                    expected=expected_tenant,
+                )
             if not found_tenants:
                 page_t = bff_prog_page_tenants[b_idx] if b_idx < len(bff_prog_page_tenants) else ""
                 owner_traceable = (
@@ -2799,6 +2939,9 @@ def verify_snapshot(
                 )
                 if page_t != expected_tenant and not owner_traceable:
                     failures.append(f"tenant_unverifiable:bff_program:{pid}")
+
+        if len(failures) > pre_link_tenant_failures:
+            linkage_tenant_unverifiable = True
 
         for src_label, pm_rows in (
             ("postmortem_drafts", bff_pm_raw_rows),
@@ -2868,24 +3011,41 @@ def verify_snapshot(
                                     rec_id=ji_id,
                                     expected=expected_tenant,
                                 )
-        if isinstance(bff_journal, Mapping) and isinstance(bff_journal.get("meta"), Mapping):
-            j_surfaces = bff_journal["meta"].get("surfaces")
-            if isinstance(j_surfaces, Mapping):
-                for s_key, s_val in j_surfaces.items():
-                    if isinstance(s_val, Mapping):
-                        _check_record_tenants(
-                            s_val,
-                            label="bff_journal.meta.surfaces",
-                            rec_id=str(s_key),
-                            expected=expected_tenant,
-                        )
+    # Collect explicit observation timestamps from program.qualification blocks before Section 6.
+    for src_label, raw_prog_list in (
+        ("owner", owner_programs_raw),
+        ("bff", bff_programs_raw),
+    ):
+        for idx, prog in enumerate(raw_prog_list or []):
+            if isinstance(prog.get("qualification"), Mapping):
+                _collect_meta_observation_timestamps(
+                    prog["qualification"],
+                    ts_prefix=f"{src_label}_program[{idx}].qualification",
+                    unavailable_prefix=f"{src_label}_program",
+                    snapshot_timestamps=snapshot_timestamps,
+                    failures=failures,
+                )
 
     # --- 6. Observation window consistency ---
+    linkage_ts_prefixes = (
+        "snapshot.",
+        "owner_decisions",
+        "bff_decisions",
+        "owner_qualification",
+        "bff_qualification",
+        "owner_programs",
+        "bff_programs",
+        "owner_program[",
+        "bff_program[",
+    )
+    linkage_window_unverifiable = False
     parsed_snapshots: List[Tuple[str, datetime]] = []
     for label, raw_ts in snapshot_timestamps:
         parsed = _parse_rfc3339(raw_ts)
         if parsed is None:
             failures.append(f"window_drift:invalid_timestamp:{label}")
+            if label.startswith(linkage_ts_prefixes):
+                linkage_window_unverifiable = True
         else:
             parsed_snapshots.append((label, parsed))
 
@@ -2894,10 +3054,12 @@ def verify_snapshot(
     latest_snapshot_dt: Optional[datetime] = None
     if not parsed_snapshots:
         failures.append("window_drift:missing_observation_timestamp")
+        linkage_window_unverifiable = True
     else:
         has_surface_snapshot_dt = any(label != "snapshot.captured_at" for label, _ in parsed_snapshots)
         if not has_surface_snapshot_dt:
             failures.append("window_drift:missing_surface_observation_timestamp")
+            linkage_window_unverifiable = True
         earliest_snapshot_dt = min(dt for _, dt in parsed_snapshots)
         latest_snapshot_dt = max(dt for _, dt in parsed_snapshots)
         if len(parsed_snapshots) >= 2:
@@ -2906,7 +3068,9 @@ def verify_snapshot(
                 failures.append(
                     f"window_drift:snapshot_skew_exceeded:{skew_seconds:.1f}s>{max_window_skew_seconds}s"
                 )
+                linkage_window_unverifiable = True
 
+    pre_link_window_failures = len(failures)
     evaluated_at_str = str(qual_report.get("evaluated_at") or "").strip() if qual_report else ""
     qual_eval_dts: List[Tuple[str, datetime]] = []
     for src_label, q_rep, q_page_snaps in (
@@ -3006,6 +3170,29 @@ def verify_snapshot(
                         failures.append(
                             f"window_drift:{src_label}_program_updated_after_observation_window:{pid}"
                         )
+            qual_block = prog.get("qualification")
+            if (
+                isinstance(qual_block, Mapping)
+                and "evaluated_at" in qual_block
+                and qual_block.get("evaluated_at") not in (None, "")
+            ):
+                pq_eval_dt = _parse_rfc3339(qual_block.get("evaluated_at"))
+                if pq_eval_dt is None:
+                    failures.append(
+                        f"window_drift:{src_label}_program_qualification_invalid_evaluated_at:{pid}"
+                    )
+                else:
+                    if page_snap_dt is not None and pq_eval_dt > page_snap_dt:
+                        failures.append(
+                            f"window_drift:{src_label}_program_qualification_evaluated_at_after_page_snapshot:{pid}:{page_label}"
+                        )
+                    if latest_snapshot_dt is not None and pq_eval_dt > latest_snapshot_dt:
+                        failures.append(
+                            f"window_drift:{src_label}_program_qualification_evaluated_at_after_observation_window:{pid}"
+                        )
+
+    if len(failures) > pre_link_window_failures:
+        linkage_window_unverifiable = True
 
     for src_label, pm_rows, pm_page_snaps in (
         ("postmortem_drafts", bff_pm_raw_rows, bff_pm_page_snapshots),
@@ -3070,9 +3257,9 @@ def verify_snapshot(
             f"unresolved_persona_classification:{','.join(sorted(needed_persona_ids)[:5])}"
         )
 
-    if bff_auto_counts is not None:
+    if raw_bff_auto_counts is not None:
         for key in (*AUTO_PROPOSAL_PARTS, "total", "postmortem_draft"):
-            val = bff_auto_counts.get(key)
+            val = raw_bff_auto_counts.get(key)
             if not _is_int(val) or val < 0:
                 failures.append(f"journal_recount_invalid_field:{key}")
             elif effective_pm_draft_count is not None and val != recounted_journal[key]:
@@ -3080,13 +3267,13 @@ def verify_snapshot(
                     f"journal_recount_mismatch:{key}:bff={val}!=recounted={recounted_journal[key]}"
                 )
         bff_parts_sum = sum(
-            bff_auto_counts[k]
+            raw_bff_auto_counts[k]
             for k in AUTO_PROPOSAL_PARTS
-            if _is_int(bff_auto_counts.get(k))
+            if _is_int(raw_bff_auto_counts.get(k))
         )
-        if _is_int(bff_auto_counts.get("total")) and bff_parts_sum != bff_auto_counts["total"]:
+        if _is_int(raw_bff_auto_counts.get("total")) and bff_parts_sum != raw_bff_auto_counts["total"]:
             failures.append(
-                f"journal_bff_parts_sum_mismatch:{bff_parts_sum}!={bff_auto_counts['total']}"
+                f"journal_bff_parts_sum_mismatch:{bff_parts_sum}!={raw_bff_auto_counts['total']}"
             )
 
     # --- 8. Independent Qualification Report recount & decision-window alignment ---
@@ -3121,7 +3308,7 @@ def verify_snapshot(
             has_unverifiable_qual_row = True
             continue
         results = [c.get("result") for c in criteria_list]
-        if any(res not in ALLOWED_CRITERION_RESULTS for res in results):
+        if any(not isinstance(res, str) or res not in ALLOWED_CRITERION_RESULTS for res in results):
             failures.append(f"malformed_qualification_row:{dec_id}:invalid_criterion_result")
             has_unverifiable_qual_row = True
             continue
@@ -3138,11 +3325,13 @@ def verify_snapshot(
             has_unverifiable_qual_row = True
         if row.get("qualified") is not row_qualified:
             failures.append(
-                f"qualification_row_mismatch:{dec_id}:qualified={row.get('qualified')}!=recounted={row_qualified}"
+                f"qualification_row_mismatch:{dec_id}:qualified={_safe_format_scalar(row.get('qualified'))}!=recounted={row_qualified}"
             )
         if row.get("first_failing_criterion") != row_first_failing:
+            raw_ff = row.get("first_failing_criterion")
+            safe_ff = raw_ff if (raw_ff is None or (isinstance(raw_ff, str) and raw_ff in CRITERIA)) else _safe_format_scalar(raw_ff)
             failures.append(
-                f"qualification_row_mismatch:{dec_id}:first_failing={row.get('first_failing_criterion')}!=recounted={row_first_failing}"
+                f"qualification_row_mismatch:{dec_id}:first_failing={safe_ff}!=recounted={row_first_failing}"
             )
 
         if row_first_failing is not None:
@@ -3193,17 +3382,18 @@ def verify_snapshot(
             reported_val = qual_report.get(field)
             if not _is_int(reported_val) or reported_val != expected_val:
                 failures.append(
-                    f"qualification_summary_mismatch:{field}:reported={reported_val}!=recounted={expected_val}"
+                    f"qualification_summary_mismatch:{field}:reported={_safe_format_scalar(reported_val)}!=recounted={expected_val}"
                 )
         reported_counts = qual_report.get("counts_by_first_failing_criterion")
         if (
             not isinstance(reported_counts, Mapping)
+            or any(not isinstance(k, str) or k not in CRITERIA for k in reported_counts.keys())
             or any(not _is_int(v) or v < 0 for v in reported_counts.values())
             or not _strict_json_equal(dict(reported_counts), recounted_counts_by_fail)
         ):
             failures.append(
                 f"qualification_summary_mismatch:counts_by_first_failing_criterion:"
-                f"reported={reported_counts}!=recounted={recounted_counts_by_fail}"
+                f"reported={_safe_format_criteria_counts(reported_counts)}!=recounted={recounted_counts_by_fail}"
             )
         recounted_unqualified = recounted_evaluated - recounted_qualified
         if sum(recounted_counts_by_fail.values()) != recounted_unqualified:
@@ -3239,7 +3429,7 @@ def verify_snapshot(
         if not _is_int(rep_excl) or rep_excl != excluded_infra_recount:
             failures.append(
                 f"qualification_summary_mismatch:excluded_infrastructure:"
-                f"reported={rep_excl}!=recounted={excluded_infra_recount}"
+                f"reported={_safe_format_scalar(rep_excl)}!=recounted={excluded_infra_recount}"
             )
 
         if owner_qual is not None and bff_qual is not None:
@@ -3253,17 +3443,18 @@ def verify_snapshot(
                 b_val = bff_qual.get(field)
                 if not _is_int(b_val) or b_val != expected_val:
                     failures.append(
-                        f"qualification_summary_mismatch:bff_qualification:{field}:reported={b_val}!=recounted={expected_val}"
+                        f"qualification_summary_mismatch:bff_qualification:{field}:reported={_safe_format_scalar(b_val)}!=recounted={expected_val}"
                     )
             b_counts = bff_qual.get("counts_by_first_failing_criterion")
             if (
                 not isinstance(b_counts, Mapping)
+                or any(not isinstance(k, str) or k not in CRITERIA for k in b_counts.keys())
                 or any(not _is_int(v) or v < 0 for v in b_counts.values())
                 or not _strict_json_equal(dict(b_counts), recounted_counts_by_fail)
             ):
                 failures.append(
                     f"qualification_summary_mismatch:bff_qualification:counts_by_first_failing_criterion:"
-                    f"reported={b_counts}!=recounted={recounted_counts_by_fail}"
+                    f"reported={_safe_format_criteria_counts(b_counts)}!=recounted={recounted_counts_by_fail}"
                 )
 
     # --- 9. Zero forbidden program linkages ---
@@ -3313,6 +3504,7 @@ def verify_snapshot(
     severity_links: List[Dict[str, str]] = []
     untraceable_links: List[Dict[str, str]] = []
     has_malformed_program_link = False
+    has_untraceable_auto_program = False
     has_program_link_contradiction = False
     has_nonforbidden_metric_mismatch = False
 
@@ -3345,6 +3537,13 @@ def verify_snapshot(
             pid = _program_id(prog) or "<missing>"
             if "metadata" in prog and prog["metadata"] is not None and not isinstance(prog["metadata"], Mapping):
                 failures.append(f"malformed_program:{src_label}:{pid}:metadata_not_object")
+            raw_origin = prog.get("origin")
+            if "origin" in prog and raw_origin is not None and not isinstance(raw_origin, str):
+                failures.append(f"malformed_program:{src_label}:{pid}:invalid_origin")
+                has_malformed_program_link = True
+                norm_origin = ""
+            else:
+                norm_origin = str(raw_origin or "").strip().lower()
             source_dec_ids: Set[str] = set()
             qual_dec_ids: Set[str] = set()
             top_dec_ids: Set[str] = set()
@@ -3457,7 +3656,16 @@ def verify_snapshot(
                                 f"malformed_program_link:{src_label}:{pid}:invalid_qualification_criteria"
                             )
                             has_malformed_program_link = True
-                        elif any(str(c.get("result") or "").strip().lower() != "passed" for c in q_crit):
+                        elif any(
+                            not isinstance(c.get("result"), str)
+                            or c.get("result").strip().lower() not in ALLOWED_CRITERION_RESULTS
+                            for c in q_crit
+                        ):
+                            failures.append(
+                                f"malformed_program_link:{src_label}:{pid}:invalid_qualification_criteria_result"
+                            )
+                            has_malformed_program_link = True
+                        elif any(c.get("result").strip().lower() != "passed" for c in q_crit):
                             for q_did in qual_metric_targets:
                                 _record_forbidden_link(
                                     unqualified_links,
@@ -3466,6 +3674,23 @@ def verify_snapshot(
                                     q_did,
                                     "program_qualification_criteria",
                                 )
+
+            if norm_origin == "auto_qualified":
+                if not source_dec_ids:
+                    failures.append(
+                        f"untraceable_auto_qualified_program:{src_label}:{pid}:missing_source_decision_ids"
+                    )
+                    has_untraceable_auto_program = True
+                if "qualification" not in prog or prog.get("qualification") is None:
+                    failures.append(
+                        f"untraceable_auto_qualified_program:{src_label}:{pid}:missing_qualification"
+                    )
+                    has_untraceable_auto_program = True
+                elif isinstance(prog.get("qualification"), Mapping) and not qual_dec_ids:
+                    failures.append(
+                        f"untraceable_auto_qualified_program:{src_label}:{pid}:missing_qualification_decision_id"
+                    )
+                    has_untraceable_auto_program = True
 
             for did in sorted(linked_ids):
                 if did not in src_decisions_by_id or did not in decisions_by_id:
@@ -3665,12 +3890,15 @@ def verify_snapshot(
     links_unverifiable = (
         bool(untraceable_links)
         or has_malformed_program_link
+        or has_untraceable_auto_program
         or has_malformed_decision_or_qual_link
         or has_program_link_contradiction
         or has_nonforbidden_metric_mismatch
         or programs_sources_unverifiable
         or decisions_sources_unverifiable
         or qualification_sources_unverifiable
+        or linkage_tenant_unverifiable
+        or linkage_window_unverifiable
     )
 
     return {
@@ -3678,7 +3906,9 @@ def verify_snapshot(
         "source_mode": "snapshot",
         "tenant_id": expected_tenant or None,
         "observation_window": {
-            "qualification_evaluated_at": evaluated_at_str or None,
+            "qualification_evaluated_at": (
+                evaluated_at_str if _parse_rfc3339(evaluated_at_str) is not None else None
+            ),
             "snapshot_timestamps_checked": len(parsed_snapshots),
             "snapshot_skew_seconds": skew_seconds,
             "max_window_skew_seconds": max_window_skew_seconds,
@@ -3700,12 +3930,16 @@ def verify_snapshot(
             "drafted": recounted_drafted,
             "counts_by_first_failing_criterion": recounted_counts_by_fail,
             "reported_summary": {
-                "evaluated": qual_report.get("evaluated") if qual_report else None,
-                "qualified": qual_report.get("qualified") if qual_report else None,
-                "drafted": qual_report.get("drafted") if qual_report else None,
-                "excluded_infrastructure": qual_report.get("excluded_infrastructure") if qual_report else None,
+                "evaluated": _safe_nonneg_int(qual_report.get("evaluated")) if qual_report else None,
+                "qualified": _safe_nonneg_int(qual_report.get("qualified")) if qual_report else None,
+                "drafted": _safe_nonneg_int(qual_report.get("drafted")) if qual_report else None,
+                "excluded_infrastructure": (
+                    _safe_nonneg_int(qual_report.get("excluded_infrastructure")) if qual_report else None
+                ),
                 "counts_by_first_failing_criterion": (
-                    qual_report.get("counts_by_first_failing_criterion") if qual_report else None
+                    _safe_criteria_counts(qual_report.get("counts_by_first_failing_criterion"))
+                    if qual_report
+                    else None
                 ),
             },
         },

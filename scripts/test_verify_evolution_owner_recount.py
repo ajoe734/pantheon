@@ -2819,3 +2819,441 @@ def test_round6_finding5_criteria_with_null_entry_returns_structured_failure(
     assert http_nc["passed"] is False
     assert "malformed_qualification_row:dec-qual-1:invalid_criteria_list" in http_nc["failures"]
     assert http_nc["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+
+
+# ---------------------------------------------------------------------------
+# 14. Review-round-7 regression checks (Findings 1-5)
+# ---------------------------------------------------------------------------
+
+
+def _assert_links_unverifiable(report: Mapping[str, Any]) -> None:
+    links = report["forbidden_program_links"]
+    assert links["zero_forbidden_links_verified"] is False
+    assert links["unqualified_linked_count"] is None
+    assert links["incident_followup_linked_count"] is None
+    assert links["incident_severity_linked_count"] is None
+
+
+def test_round7_finding1_rejects_duplicate_program_id_across_pages_and_preserves_decision_dedup(
+    tmp_path: Path,
+) -> None:
+    snap_base = _make_bff_only_request_snapshot(_positive_snapshot())
+    pages4 = _build_4page_programs_via_router_slice()
+    assert len(pages4) == 4
+    for idx, page in enumerate(pages4):
+        page["_request"] = {
+            "offset": idx,
+            "page_size": 1,
+            "page_token": None if idx == 0 else str(idx),
+        }
+
+    # Baseline 4 pages catches prog-bad-2 forbidden link
+    snap_4page_orig = copy.deepcopy(snap_base)
+    snap_4page_orig["bff_programs_pages"] = copy.deepcopy(pages4)
+    rc_orig, out_orig = _run_cli_snapshot(tmp_path, "r7_f1_4page_orig", snap_4page_orig)
+    assert rc_orig == 1
+    assert "forbidden_program_link:incident_followup_required:1" in out_orig["failures"]
+
+    # Exact Codex repro: replace pages[1].items with pages[2].items (hiding prog-bad-2 via duplicate prog-manual-3)
+    pages_dup = copy.deepcopy(pages4)
+    pages_dup[1]["items"] = copy.deepcopy(pages_dup[2]["items"])
+    snap_dup = copy.deepcopy(snap_base)
+    snap_dup["bff_programs_pages"] = pages_dup
+
+    rc_dup, out_dup = _run_cli_snapshot(tmp_path, "r7_f1_bff_dup_prog", snap_dup)
+    assert rc_dup == 1
+    assert out_dup["passed"] is False
+    assert "duplicate_program:bff:prog-manual-3" in out_dup["failures"]
+    _assert_links_unverifiable(out_dup)
+
+    live_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    live_now = live_dt.isoformat().replace("+00:00", "Z")
+    live_eval = (live_dt - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    http_snap = copy.deepcopy(snap_dup)
+    http_snap["captured_at"] = live_now
+    http_snap["bff_journal"]["meta"]["snapshot_at"] = live_now
+    for p in http_snap["bff_decisions_pages"]:
+        p["meta"]["snapshot_at"] = live_now
+    for p in http_snap["bff_qualification_pages"]:
+        p["meta"]["snapshot_at"] = live_now
+        p["data"]["evaluated_at"] = live_eval
+    for p in http_snap["bff_programs_pages"]:
+        p["meta"]["snapshot_at"] = live_now
+    for p in http_snap["postmortem_drafts_pages"]:
+        p["meta"]["snapshot_at"] = live_now
+
+    def _bff_4page_requester(kind: str, path: str) -> Any:
+        assert kind == "bff"
+        parsed = urlparse(path)
+        qs = parse_qs(parsed.query)
+        if parsed.path == "/bff/management/evolution-journal":
+            return http_snap["bff_journal"]
+        if parsed.path == "/api/v1/evolution-decisions":
+            idx = 1 if qs.get("page_token") == ["4"] else 0
+            return http_snap["bff_decisions_pages"][idx]
+        if parsed.path == "/bff/management/evolution-qualification":
+            offset = int(qs.get("offset", ["0"])[0])
+            idx = 1 if offset >= 3 else 0
+            return http_snap["bff_qualification_pages"][idx]
+        if parsed.path == "/bff/evolution-programs":
+            tok = qs.get("page_token", [None])[0]
+            idx = int(tok) if tok is not None else 0
+            return http_snap["bff_programs_pages"][idx]
+        if parsed.path == "/api/v1/postmortems":
+            idx = 1 if qs.get("page_token") == ["2"] else 0
+            return http_snap["postmortem_drafts_pages"][idx]
+        if parsed.path == "/api/v1/personas":
+            return {"data": []}
+        if parsed.path == "/api/v1/incidents/inc-infra-99":
+            return {"data": http_snap["incidents"]["inc-infra-99"]}
+        raise AssertionError(f"unexpected request: {kind} {path}")
+
+    http_dup = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=1,
+        requester=_bff_4page_requester,
+    )
+    assert http_dup["passed"] is False
+    assert "duplicate_program:bff:prog-manual-3" in http_dup["failures"]
+    _assert_links_unverifiable(http_dup)
+
+    # Duplicate program_id in owner_programs also fails closed
+    snap_owner_dup = _positive_snapshot()
+    snap_owner_dup["owner_programs"].append(copy.deepcopy(snap_owner_dup["owner_programs"][0]))
+    res_owner_dup = verifier.verify_snapshot(snap_owner_dup)
+    assert res_owner_dup["passed"] is False
+    assert "duplicate_program:owner:prog-auto-1" in res_owner_dup["failures"]
+    _assert_links_unverifiable(res_owner_dup)
+
+    # Legal decision deduplication remains preserved on both owner and BFF-only paths
+    snap_dec_dup = _make_bff_only_request_snapshot(_positive_snapshot())
+    snap_dec_dup["bff_decisions_pages"][1]["page_info"]["next_page_token"] = "8"
+    snap_dec_dup["bff_decisions_pages"].append(
+        {
+            "items": [copy.deepcopy(snap_dec_dup["bff_decisions_pages"][0]["items"][0])],
+            "page_info": {"next_page_token": None},
+            "meta": {"snapshot_at": NOW_STR},
+            "_request": {"page_token": "8", "offset": 8, "page_size": 4},
+        }
+    )
+    rc_dec_dup, out_dec_dup = _run_cli_snapshot(tmp_path, "r7_f1_legal_dec_dup", snap_dec_dup)
+    assert rc_dec_dup == 0, out_dec_dup["failures"]
+    assert out_dec_dup["decisions"]["duplicates_removed"] == 1
+    assert out_dec_dup["decisions"]["unique_count"] == 8
+    assert out_dec_dup["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round7_finding2_unified_linkage_tenant_and_window_checks_invalidate_zero_links(
+    tmp_path: Path,
+) -> None:
+    # 2a: bff_programs_pages[1].meta.surfaces.evolution_programs.tenant_id = "other-tenant"
+    snap_surf = _positive_snapshot()
+    snap_surf["bff_programs_pages"][1]["meta"]["surfaces"]["evolution_programs"]["tenant_id"] = "other-tenant"
+    rc_s, out_s = _run_cli_snapshot(tmp_path, "r7_f2_prog_surface_tenant", snap_surf)
+    assert rc_s == 1
+    assert out_s["passed"] is False
+    assert any("other-tenant" in f for f in out_s["failures"]), out_s["failures"]
+    _assert_links_unverifiable(out_s)
+
+    http_s = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_surf),
+    )
+    assert http_s["passed"] is False
+    assert any("other-tenant" in f for f in http_s["failures"]), http_s["failures"]
+    _assert_links_unverifiable(http_s)
+
+    # 2b: bff_programs_pages[0].items[0].qualification.tenant_id = "other-tenant"
+    snap_pq = _positive_snapshot()
+    snap_pq["bff_programs_pages"][0]["items"][0]["qualification"]["tenant_id"] = "other-tenant"
+    rc_pq, out_pq = _run_cli_snapshot(tmp_path, "r7_f2_prog_qual_tenant", snap_pq)
+    assert rc_pq == 1
+    assert out_pq["passed"] is False
+    assert (
+        f"tenant_mismatch:bff_program.qualification:prog-auto-1:other-tenant!={TENANT}"
+        in out_pq["failures"]
+    )
+    _assert_links_unverifiable(out_pq)
+
+    http_pq = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_pq),
+    )
+    assert http_pq["passed"] is False
+    assert (
+        f"tenant_mismatch:bff_program.qualification:prog-auto-1:other-tenant!={TENANT}"
+        in http_pq["failures"]
+    )
+    _assert_links_unverifiable(http_pq)
+
+    # 2c: bff_programs_pages[1].meta.tenant_id = "other-tenant" -> zero_forbidden_links_verified=False & None counts
+    snap_meta_t = _positive_snapshot()
+    snap_meta_t["bff_programs_pages"][1]["meta"]["tenant_id"] = "other-tenant"
+    rc_mt, out_mt = _run_cli_snapshot(tmp_path, "r7_f2_prog_meta_tenant", snap_meta_t)
+    assert rc_mt == 1
+    assert out_mt["passed"] is False
+    assert f"tenant_mismatch:bff_programs[1].meta.tenant_id:other-tenant!={TENANT}" in out_mt["failures"]
+    _assert_links_unverifiable(out_mt)
+
+    http_mt = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_meta_t),
+    )
+    assert http_mt["passed"] is False
+    _assert_links_unverifiable(http_mt)
+
+    # 2d: bff_programs_pages[1].meta.snapshot_at = "2026-12-14T12:00:00Z" -> zero_forbidden_links_verified=False & None counts
+    snap_skew = _positive_snapshot()
+    snap_skew["bff_programs_pages"][1]["meta"]["snapshot_at"] = "2026-12-14T12:00:00Z"
+    rc_sk, out_sk = _run_cli_snapshot(tmp_path, "r7_f2_prog_meta_skew", snap_skew)
+    assert rc_sk == 1
+    assert out_sk["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in out_sk["failures"])
+    _assert_links_unverifiable(out_sk)
+
+    base_requester = _make_live_http_requester(_positive_snapshot())
+
+    def _drifted_prog_requester(kind: str, path: str) -> Any:
+        res = copy.deepcopy(base_requester(kind, path))
+        parsed = urlparse(path)
+        qs = parse_qs(parsed.query)
+        if kind == "bff" and parsed.path == "/bff/evolution-programs" and qs.get("page_token") == ["1"]:
+            res["meta"]["snapshot_at"] = (
+                (datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=10))
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+        return res
+
+    http_sk = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_drifted_prog_requester,
+    )
+    assert http_sk["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_sk["failures"])
+    _assert_links_unverifiable(http_sk)
+
+
+def test_round7_finding3_requires_auto_qualified_provenance_and_known_decision_status(
+    tmp_path: Path,
+) -> None:
+    # 3a: prog-manual-2 changed to origin=auto_qualified with source_decision_ids=[] and no qualification
+    snap_auto = _positive_snapshot()
+    for prog in (snap_auto["owner_programs"][1], snap_auto["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "auto_qualified"
+        prog["source_decision_ids"] = []
+        prog.pop("qualification", None)
+
+    rc_a, out_a = _run_cli_snapshot(tmp_path, "r7_f3_untraceable_auto_prog", snap_auto)
+    assert rc_a == 1
+    assert out_a["passed"] is False
+    assert (
+        "untraceable_auto_qualified_program:owner:prog-manual-2:missing_source_decision_ids"
+        in out_a["failures"]
+    )
+    assert "untraceable_auto_qualified_program:owner:prog-manual-2:missing_qualification" in out_a["failures"]
+    _assert_links_unverifiable(out_a)
+
+    http_a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_auto),
+    )
+    assert http_a["passed"] is False
+    assert (
+        "untraceable_auto_qualified_program:bff:prog-manual-2:missing_source_decision_ids"
+        in http_a["failures"]
+    )
+    _assert_links_unverifiable(http_a)
+
+    # Companion: legal origin=manual with empty source_decision_ids and no qualification still passes
+    snap_manual = _positive_snapshot()
+    for prog in (snap_manual["owner_programs"][1], snap_manual["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "manual"
+        prog["source_decision_ids"] = []
+        prog.pop("qualification", None)
+    rc_m, out_m = _run_cli_snapshot(tmp_path, "r7_f3_legal_manual_empty", snap_manual)
+    assert rc_m == 0, out_m["failures"]
+    assert out_m["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    # 3b: dec-approved-8 with both status and decision_state removed fails closed
+    snap_nost = _positive_snapshot()
+    for dec in (snap_nost["owner_decisions"][-1], snap_nost["bff_decisions_pages"][1]["items"][-1]):
+        dec.pop("status", None)
+        dec.pop("decision_state", None)
+
+    rc_ns, out_ns = _run_cli_snapshot(tmp_path, "r7_f3_missing_dec_status", snap_nost)
+    assert rc_ns == 1
+    assert out_ns["passed"] is False
+    assert "malformed_status:owner_decision:dec-approved-8:missing_status" in out_ns["failures"]
+    assert "malformed_status:bff_decision:dec-approved-8:missing_status" in out_ns["failures"]
+    _assert_links_unverifiable(out_ns)
+
+    http_ns = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_nost),
+    )
+    assert http_ns["passed"] is False
+    assert "malformed_status:owner_decision:dec-approved-8:missing_status" in http_ns["failures"]
+    _assert_links_unverifiable(http_ns)
+
+    # Companion: explicit "unknown" status also fails closed
+    snap_unk = _positive_snapshot()
+    for dec in (snap_unk["owner_decisions"][-1], snap_unk["bff_decisions_pages"][1]["items"][-1]):
+        dec["status"] = "unknown"
+        dec["decision_state"] = "unknown"
+    res_unk = verifier.verify_snapshot(snap_unk)
+    assert res_unk["passed"] is False
+    assert "malformed_status:owner_decision:dec-approved-8:unknown_status" in res_unk["failures"]
+    _assert_links_unverifiable(res_unk)
+
+
+def test_round7_finding4_unhashable_criterion_result_returns_structured_failure(
+    tmp_path: Path,
+) -> None:
+    snap_list_res = _positive_snapshot()
+    snap_list_res["owner_qualification_pages"][0]["items"][0]["criteria"][0]["result"] = []
+    snap_list_res["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["result"] = []
+
+    snap_file = tmp_path / "r7_f4_unhashable_result.json"
+    snap_file.write_text(json.dumps(snap_list_res), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(Path(verifier.__file__).resolve()),
+            "--snapshot",
+            str(snap_file),
+            "--tenant-id",
+            TENANT,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "TypeError" not in proc.stderr
+    assert proc.stdout.strip() != ""
+    out_lr = json.loads(proc.stdout)
+    assert out_lr["passed"] is False
+    assert "malformed_qualification_row:dec-qual-1:invalid_criterion_result" in out_lr["failures"]
+    _assert_links_unverifiable(out_lr)
+
+    http_lr = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_list_res),
+    )
+    assert http_lr["passed"] is False
+    assert "malformed_qualification_row:dec-qual-1:invalid_criterion_result" in http_lr["failures"]
+    _assert_links_unverifiable(http_lr)
+
+
+def test_round7_finding5_never_echoes_extra_or_sensitive_fields_from_counts(
+    tmp_path: Path,
+) -> None:
+    # 5a: Extra authorization marker in auto_proposal_counts is stripped from CLI stdout and HTTP report
+    snap_extra = _positive_snapshot()
+    snap_extra["bff_journal"]["data"]["auto_proposal_counts"]["authorization"] = "SYNTHETIC_MARKER"
+
+    snap_file = tmp_path / "r7_f5_extra_auth_marker.json"
+    snap_file.write_text(json.dumps(snap_extra), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(Path(verifier.__file__).resolve()),
+            "--snapshot",
+            str(snap_file),
+            "--tenant-id",
+            TENANT,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "SYNTHETIC_MARKER" not in proc.stdout
+    assert "SYNTHETIC_MARKER" not in proc.stderr
+    assert "authorization" not in proc.stdout
+    out_extra = json.loads(proc.stdout)
+    assert out_extra["passed"] is True
+    assert set(out_extra["journal_recount"]["bff_reported"].keys()) == set(verifier.AUTO_PROPOSAL_COUNT_KEYS)
+
+    http_extra = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_extra),
+    )
+    assert http_extra["passed"] is True
+    http_json = json.dumps(http_extra)
+    assert "SYNTHETIC_MARKER" not in http_json
+    assert "authorization" not in http_json
+
+    # 5b: Sensitive marker inside count values or unknown criteria keys never echoes in failure strings or summary
+    snap_bad_val = _positive_snapshot()
+    snap_bad_val["bff_journal"]["data"]["auto_proposal_counts"]["threshold"] = "SYNTHETIC_MARKER"
+    for qpage in snap_bad_val["owner_qualification_pages"]:
+        qpage["counts_by_first_failing_criterion"]["authorization"] = "SYNTHETIC_MARKER"
+    for qpage in snap_bad_val["bff_qualification_pages"]:
+        qpage["data"]["counts_by_first_failing_criterion"]["authorization"] = "SYNTHETIC_MARKER"
+
+    snap_bad_file = tmp_path / "r7_f5_bad_count_marker.json"
+    snap_bad_file.write_text(json.dumps(snap_bad_val), encoding="utf-8")
+    proc_bad = subprocess.run(
+        [
+            sys.executable,
+            str(Path(verifier.__file__).resolve()),
+            "--snapshot",
+            str(snap_bad_file),
+            "--tenant-id",
+            TENANT,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad.returncode == 1
+    assert "SYNTHETIC_MARKER" not in proc_bad.stdout
+    assert "SYNTHETIC_MARKER" not in proc_bad.stderr
+    out_bad = json.loads(proc_bad.stdout)
+    assert out_bad["passed"] is False
+
+    http_bad = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_bad_val),
+    )
+    assert http_bad["passed"] is False
+    assert "SYNTHETIC_MARKER" not in json.dumps(http_bad)
