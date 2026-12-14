@@ -11,8 +11,8 @@
   "reviewer": "Codex",
   "base_sha": "c4a24512fde57b9518bb05be71162309e9db6987",
   "source_blobs": {
-    "scripts/verify_evolution_owner_recount.py": "8cfc39c91571850687bace5eaab59675a741efb9",
-    "scripts/test_verify_evolution_owner_recount.py": "3b2029e7c535da371aeb1e530cd3371b5f078ed6"
+    "scripts/verify_evolution_owner_recount.py": "c26b3a0bbc6ce3ad0b3e416e99a0d9ccd5de2502",
+    "scripts/test_verify_evolution_owner_recount.py": "175121e00f72b3ea1b2234016aad391b1beaf5da"
   },
   "contracts_verified": [
     "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
@@ -36,7 +36,8 @@
     "Round 7 Findings 1-5: Reject duplicate program_id across pages in _dedup_programs while preserving legal decision deduplication; unify explicit tenant (including meta.surfaces.* and program.qualification) and observation-window timestamp checks across all linkage sources and force zero_forbidden_links_verified=false with null linked counts whenever tenant or window validation is unverifiable; require source_decision_ids and qualification.decision_id provenance on origin=auto_qualified programs (preserving legal manual programs) and reject missing/unknown decision status; validate string types before set membership on criteria[*].result to avoid TypeError; emit only allowlisted validated count fields in bff_reported/reported_summary and sanitize failure formatting so extra/sensitive fields are never echoed.",
     "Round 8 Findings 1-5: Replace arbitrary qualification failure_reason echoing with fixed error codes (failure_reason_present / malformed_failure_reason) and sanitize status tokens in failures; unify _resolve_decision_status and _decision_status across verification, deduplication, and counting while enforcing EvolutionDecisionState allowlist and rejecting blank status fields; collect explicit row-level observation timestamps across decision, program, qualification, postmortem, and journal items while preserving legal timestamp-less rows; inspect all metric aliases (metric_name, metricName, metric) without or-shadowing and reject conflicting aliases; reject incomplete personas pagination (has_more/hasMore/next_offset/offset/inconsistent_total) and reject empty, incomplete, or omitted qualification.criteria on auto_qualified programs.",
     "Round 9 Findings 1-4: Extract and cross-check real_threshold_signal.criteria[0].observed metric aliases against qualification outer fields, raw decision metrics, and program.qualification metrics (recording denied incident metrics in linkage checks and marking contradictions unverifiable); validate next_offset/nextOffset continuation signals across envelope, page_info, and meta (including owner {items, next_offset} envelopes) and fail closed on unfetched continuations; paginate BFF Evolution Journal reads in HTTP mode, validate Journal page completeness separately from global auto_proposal_counts, and collect explicit observation timestamps across all Journal pages and embedded item sub-objects; replace arbitrary token, raw dict offset, and lowercased metric echoing in CLI/HTTP diagnostics with fixed diagnostic codes or validated integers.",
-    "Round 10 Findings 1-4: Validate Journal data.summary.total_items/totalItems and returned_items/returnedItems against rows, page_info.total, and termination signals (without requiring them when absent or conflating displayed history totals with global auto_proposal_counts); require explicit metric_name on raw ThresholdSnapshot and real_threshold_signal.observed dicts while preserving legitimate absent snapshots on failed signals, and reject missing/contradictory outer/observed/decision metrics while invalidating zero_forbidden_links_verified; validate explicit tenants and observation-window timestamps on nested linkage evidence (criteria, criteria.observed/threshold, threshold_snapshots, risk_assessment.threshold_triggers, evidence_refs, review_chain, execution_result); enforce central output sanitization across report IDs, tenant values, unresolved_incident_refs, forbidden_program_links details, and diagnostic failures so synthetic Bearer markers are never echoed."
+    "Round 10 Findings 1-4: Validate Journal data.summary.total_items/totalItems and returned_items/returnedItems against rows, page_info.total, and termination signals (without requiring them when absent or conflating displayed history totals with global auto_proposal_counts); require explicit metric_name on raw ThresholdSnapshot and real_threshold_signal.observed dicts while preserving legitimate absent snapshots on failed signals, and reject missing/contradictory outer/observed/decision metrics while invalidating zero_forbidden_links_verified; validate explicit tenants and observation-window timestamps on nested linkage evidence (criteria, criteria.observed/threshold, threshold_snapshots, risk_assessment.threshold_triggers, evidence_refs, review_chain, execution_result); enforce central output sanitization across report IDs, tenant values, unresolved_incident_refs, forbidden_program_links details, and diagnostic failures so synthetic Bearer markers are never echoed.",
+    "Round 11 Findings 1-3: Validate happened-event timestamps on formal ReviewStep.timestamp and ExecutionResult.executed_at (plus cooldown_started_at/observation_window_started_at and nested decision evidence) against page/observation cutoffs while preserving earlier historical events and excluding scheduled window end times (cooldown_ends_at, observation_window_ends_at); apply shared nested evidence validation (tenants, observation timestamps, event timestamps, explicit metrics, reverse links) to Journal embedded decision/record objects and cross-check them against raw owner/BFF decisions without double-counting, invalidating zero_forbidden_links_verified and setting linked counts to null on contradiction; require formal page_info/next_page_token/termination proof on single-page BFF Evolution Journal responses and unify explicit offset/page_size/limit validation across page, page_info, meta, and extra containers so program pagination mismatches (including bff_programs_pages[1].meta.offset) fail closed with zero_forbidden_links_verified=false and null linked counts."
   ],
   "executable_commands": {
     "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
@@ -47,13 +48,13 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
       "exit": 0,
-      "passed": 55,
+      "passed": 58,
       "failed": 0,
       "skipped": 0,
-      "seconds": 28.20,
-      "junit_sha256": "e08f580240cbf3820eeac68f0a403d74a0952600140e370970ab7b9dd67f70ac",
+      "seconds": 27.44,
+      "junit_sha256": "d86a0c97bdabf739e7fcb3468f1fc128a7571b9e97d6345c38d163878f748a3f",
       "by_module": {
-        "scripts.test_verify_evolution_owner_recount": 55
+        "scripts.test_verify_evolution_owner_recount": 58
       }
     },
     {
@@ -62,8 +63,8 @@
       "passed": 40,
       "failed": 0,
       "skipped": 0,
-      "seconds": 66.20,
-      "junit_sha256": "0af76c322411cbb4af7cc391dd527778dcd3f13c5567756e36fdb9f73c41ec53",
+      "seconds": 58.69,
+      "junit_sha256": "77b20af4c2326f433658a32460eeffd062277f160c1375b06cc0312b6f36f7ea",
       "by_module": {
         "acceptance.test_mgmt_evolution_pages_readable": 10,
         "scripts.test_run_evolution_program_simulation": 20,
@@ -71,14 +72,17 @@
       }
     },
     {
-      "command": "CLI check against isolated positive snapshot and round-10 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a); all round-10 HTTP cases covered by pytest",
+      "command": "CLI check against isolated positive snapshot and round-11 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a); all round-11 HTTP cases covered by pytest",
       "positive_exit": 0,
       "positive_passed": true,
       "negative_cases_exit_1": [
-        "r10_f1: pagination_incomplete:bff_journal:page_0_summary_total_mismatch:5!=1",
-        "r10_f2: malformed_metric:owner_decision:dec-approved-8:threshold_snapshots[0]:missing_metric_name, zero_forbidden_links_verified=False",
-        "r10_f3: window_drift:snapshot_skew_exceeded:86400.0s>300s, zero_forbidden_links_verified=False",
-        "r10_f4: untraceable_decision_links=[{'program_id': 'prog-manual-2', 'decision_id': '<redacted>', 'via': 'bff_program'}] (no Bearer/REVIEW_MARKER_R10_CLI echoed in stdout/stderr), zero_forbidden_links_verified=False"
+        "r11_f1_review_step: window_drift:owner_decision_dec-approved-8_review_step_0_timestamp_after_observation_window, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
+        "r11_f1_exec_result: window_drift:owner_decision_dec-approved-8_execution_result_executed_at_after_observation_window, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
+        "r11_f2_tenant: tenant_mismatch:bff_journal_item.decision.threshold_snapshot:dec-approved-8[0]:foreign!=tenant-recount-a, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
+        "r11_f2_snapshot_at: window_drift:snapshot_skew_exceeded:349200.0s>300s, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
+        "r11_f2_metric: journal_decision_mismatch:owner:decision:dec-approved-8:metrics_differ & forbidden_program_link:severity1_incident_count:1, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
+        "r11_f3_journal_no_pinfo: pagination_incomplete:bff_journal:page_0_missing_page_info & pagination_incomplete:bff_journal:unverifiable_page_positions, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
+        "r11_f3_prog_meta_offset: pagination_incomplete:bff_programs:page_1_unexpected_offset:2!=1, zero_forbidden_links_verified=False, linked_counts=(None, None, None)"
       ]
     }
   ],
