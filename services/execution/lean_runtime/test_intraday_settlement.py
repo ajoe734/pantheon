@@ -550,9 +550,12 @@ def test_retirement_acceptance_cli_retained_telemetry(monkeypatch, capsys, seq, 
     if seq != 15000000:
         event.pop("quantity")
 
-    async def snapshot(self):
-        return seq, [{"ingested_seq": seq, "event_id": event["event_id"],
-                      "event_type": event["event_type"], "payload": event}]
+    scopes = []
+
+    async def snapshot_signals(self, signal_ids):
+        scopes.append(list(signal_ids))
+        return [{"ingested_seq": seq, "event_id": event["event_id"],
+                 "event_type": event["event_type"], "payload": event}]
 
     def runtime_for(rid, bid):
         assert (rid, bid) == ("rt-qinghe", "rb-new")
@@ -570,12 +573,13 @@ def test_retirement_acceptance_cli_retained_telemetry(monkeypatch, capsys, seq, 
     monkeypatch.setattr(producer, "fetch_eligible_paper_bindings", lambda *a, **kw: bindings)
     monkeypatch.setattr(producer, "_redis_store_factory", lambda url: stores.__getitem__)
     monkeypatch.setattr(producer, "_retirement_runtime", runtime_for)
-    monkeypatch.setattr(AsyncpgTelemetrySource, "snapshot", snapshot)
+    monkeypatch.setattr(AsyncpgTelemetrySource, "snapshot_signals", snapshot_signals)
     status = producer.retirement_acceptance_main()
     output = capsys.readouterr().out
     assert "private-config" not in output
     report = json.loads(output)
     assert status == expected, report
+    assert scopes == [[event["signal_id"]]]
     [row] = report["decisions"]
     if expected == 0:
         assert row["no_trade_reason"] == "position_already_closed" and row["quantity"] == 0
@@ -592,7 +596,7 @@ def test_retirement_acceptance_requires_original_outcome():
     sid = event["signal_id"]
 
     def check(*orders):
-        return _retirement_report_world(events=[], history=lambda: {sid: orders})["exit_code"]
+        return _retirement_report_world(events=[], history=lambda _: {sid: orders})["exit_code"]
 
     assert check() == 77
     assert check(event, dict(event, event_id="other")) == 1
@@ -614,7 +618,7 @@ def test_retirement_acceptance_cross_checks_recent_and_retained():
     sid = event["signal_id"]
 
     def check(recent, history, expected, failure=None):
-        report = _retirement_report_world(events=recent, history=lambda: {sid: history})
+        report = _retirement_report_world(events=recent, history=lambda _: {sid: history})
         assert report["exit_code"] == expected, report
         if failure:
             assert report["failures"] == [failure + ":" + event["decision_id"]]
@@ -677,7 +681,7 @@ def test_retirement_acceptance_shares_one_snapshot_across_decisions():
         bindings, stores.__getitem__, lambda *_: runtime, history=history,
         now=datetime(2026, 12, 3, 1, tzinfo=timezone.utc), since=datetime(2026, 12, 2, 10, tzinfo=timezone.utc),
     )
-    history.assert_called_once_with()
+    history.assert_called_once_with(sorted([first["signal_id"], "sid2"]))
     assert report["exit_code"] == 0, report
     assert [r["signal_id"] for r in report["decisions"]] == [first["signal_id"], "sid2"]
 
@@ -723,7 +727,7 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
     payload["authority_refs"]["persona_id"] = "persona-qinghe"
     for field in ("signal_id", "decision_id", "journey_id"):
         payload[field] = payload["metadata"][field] = published["metadata"][field]
-    overlap = _retirement_report_world(events=[published], history=lambda: {payload["signal_id"]: [payload]})
+    overlap = _retirement_report_world(events=[published], history=lambda _: {payload["signal_id"]: [payload]})
     assert overlap == report
 
     at_target_events, _, _, _ = pub_test.produce_case("already_at_target", tmp_path / "at-target", monkeypatch)
