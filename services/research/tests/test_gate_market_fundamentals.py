@@ -2390,3 +2390,135 @@ def test_multi_dataset_coverage_hold_tallies_each_dataset_once_in_both_paths(
     snap_2 = config_2.card_draft_holds.snapshot()
     assert snap_2 == {"held_drafts": 2, "missing_datasets": {MONTHLY: 2, QUARTERLY: 2}}
     assert "needs_data" not in snap_2["missing_datasets"]
+
+
+def test_non_card_factor_rule_inline_features_by_instrument_and_resolver_preserved(
+    tmp_path: Path,
+) -> None:
+    import copy
+
+    from services.registry.test_factor_rule import _sample_factor_rule_artifact
+    from services.research.alpha_replication.revalidation_worker import EvaluationDeferred
+    from services.research.tests.test_card_gate_evaluation_ready import Probe
+    from services.research.vectorbt.adapter.vectorbt_adapter import build_governed_tw_replication_dataset
+
+    art = copy.deepcopy(_sample_factor_rule_artifact())
+    art["parameters"]["symbols"] = ["2330.TW"]
+    assert "screen" not in art["strategy_logic"]
+
+    dataset = build_governed_tw_replication_dataset(
+        strategy_id=art["strategy_id"],
+        trading_days=756,
+    )
+    assert "candidate_pool_market" not in dataset
+    instruments = sorted({str(rec["instrument"]) for rec in dataset["records"]})
+    assert instruments == ["0050.TWSE", "2330.TWSE"]
+
+    monthly_obs: list[dict[str, Any]] = []
+    year, month = 2022, 1
+    for idx in range(38):
+        next_y, next_m = (year + 1, 1) if month == 12 else (year, month + 1)
+        month_end = date(next_y, next_m, 1) - timedelta(days=1)
+        avail = datetime(next_y, next_m, 10, 10, 0, tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+        monthly_obs.append(
+            {
+                "event_time": month_end.isoformat(),
+                "available_time": avail,
+                "value": round(8.0 + (idx % 7) * 3.0 + idx * 0.2, 4),
+            }
+        )
+        year, month = next_y, next_m
+    dataset["features_by_instrument"] = {
+        inst: {f"{MONTHLY}.yoy": list(monthly_obs)}
+        for inst in instruments
+    }
+
+    pit_days, pit_bars, details = _measure_pit_history(dataset, art)
+    assert pit_days >= 700 and pit_bars == 756, (pit_days, pit_bars, details)
+
+    bt = run_replication_backtest_protocol(dataset, art, run_id="bt-non-card-inline")
+    assert bt["status"] == "completed", bt
+    assert bt["history_check"]["sufficient"] is True
+
+    mib = 1024 * 1024
+    authority = FakeAuthority()
+    queue = AlphaReplicationQueue(tmp_path)
+    worker = AlphaRevalidationWorker(
+        queue,
+        tmp_path,
+        authority=authority,
+        registry_url="http://registry.test",
+        lease_seconds=300,
+        dataset_resolver=None,
+        memory_probe=lambda: (100 * mib, 768 * mib),
+    )
+    worker._backtest_run_store = mock.Mock()
+
+    payload = _queue_payload(
+        strategy_spec_id="reg-non-card-inline-1.0.0",
+        strategy_id=art["strategy_id"],
+    )
+    payload["source_kind"] = "spec"
+    spec = _strategy_spec(strategy_id=art["strategy_id"])
+    spec["data_dependencies"] = [{"ref": dataset["dataset_id"], "kind": "dataset"}]
+    spec["metadata"] = {
+        "strategy_artifact": art,
+        "strategy_artifact_checksum": strategy_artifact_checksum(art),
+        "backtest_dataset": dataset,
+    }
+    reg_entry = _registry_entry(payload, spec)
+    queue.enqueue(payload)
+
+    pr = Probe(tmp_path, {payload["strategy_spec_id"]: reg_entry})
+    tick1 = pr.run(worker, tenant="tenant-a")
+    assert tick1["deferred"] == []
+    assert tick1["errors"] == []
+    assert len(pr.protocol_datasets) == 1
+    assert len(pr.gate_requests) == 1
+    stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+    assert stored is not None and stored["attempt_count"] == 1 and stored["status"] != "pending"
+
+    # Direct _lift_card_inputs checks: non-card resolver receives no strategy_inputs and needs no candidate_pool_market;
+    # non-card with resolver=None pops reference backtest_dataset without NeedsData deferral;
+    # card spec retains strategy_inputs forwarding and missing-market deferral.
+    seen_bindings: list[dict[str, Any]] = []
+
+    def _recording_resolver(binding: dict[str, Any]) -> dict[str, Any]:
+        seen_bindings.append(dict(binding))
+        return dataset
+
+    resolver_worker = AlphaRevalidationWorker(
+        queue,
+        tmp_path,
+        authority=authority,
+        registry_url="http://registry.test",
+        lease_seconds=300,
+        dataset_resolver=_recording_resolver,
+        memory_probe=lambda: (100 * mib, 768 * mib),
+    )
+    non_card_ref_spec = _strategy_spec(strategy_id=art["strategy_id"])
+    non_card_ref_spec["data_dependencies"] = [{"ref": dataset["dataset_id"], "kind": "dataset"}]
+    non_card_ref_spec["metadata"] = {
+        "strategy_artifact": art,
+        "backtest_dataset": {"dataset_id": dataset["dataset_id"]},
+    }
+    lifted_resolved = resolver_worker._lift_card_inputs(non_card_ref_spec)
+    assert len(seen_bindings) == 1
+    assert "strategy_inputs" not in seen_bindings[0]
+    assert lifted_resolved["backtest_dataset"]["dataset_id"] == dataset["dataset_id"]
+
+    lifted_no_resolver = worker._lift_card_inputs(non_card_ref_spec)
+    assert "backtest_dataset" not in lifted_no_resolver
+
+    card_ref_spec = _strategy_spec(strategy_id=art["strategy_id"])
+    card_ref_spec["data_dependencies"] = [{"ref": dataset["dataset_id"], "kind": "dataset"}]
+    card_ref_spec["metadata"] = {
+        "card_wiring": {"status": "gate_ready", "reason": "compiled_rule_bound"},
+        "strategy_artifact": art,
+        "backtest_dataset": {"dataset_id": dataset["dataset_id"]},
+    }
+    with pytest.raises(EvaluationDeferred) as card_exc:
+        resolver_worker._lift_card_inputs(card_ref_spec)
+    assert len(seen_bindings) == 2
+    assert seen_bindings[1]["strategy_inputs"] == art["strategy_logic"]["inputs"]
+    assert card_exc.value.reason.startswith(f"needs_data:{MONTHLY}.yoy:coverage=0/2:")

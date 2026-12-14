@@ -1782,6 +1782,7 @@ class AlphaRevalidationWorker:
         (fail closed), never synthesised.
         """
         raw = dict(spec)
+        is_card = _is_card_spec(spec)
         meta = spec.get("metadata")
         if isinstance(meta, Mapping):
             for key in (
@@ -1795,21 +1796,23 @@ class AlphaRevalidationWorker:
         if isinstance(dataset, Mapping) and not dataset.get("records"):
             if self._dataset_resolver is None:
                 raw.pop("backtest_dataset", None)  # no resolver configured: fail closed, the gate refuses
+                if not is_card:
+                    return raw
             else:
                 artifact = raw.get("strategy_artifact")
                 params = artifact.get("parameters") if isinstance(artifact, Mapping) else None
                 symbols = params.get("symbols") if isinstance(params, Mapping) else None
-                logic = artifact.get("strategy_logic") if isinstance(artifact, Mapping) else None
-                strategy_inputs = logic.get("inputs") if isinstance(logic, Mapping) else None
                 resolver_binding = {
                     **dataset,
                     **({"symbols": list(symbols)} if symbols else {}),
-                    **(
-                        {"strategy_inputs": [dict(i) for i in strategy_inputs if isinstance(i, Mapping)]}
-                        if isinstance(strategy_inputs, Sequence) and not isinstance(strategy_inputs, (str, bytes))
-                        else {}
-                    ),
                 }
+                if is_card:
+                    logic = artifact.get("strategy_logic") if isinstance(artifact, Mapping) else None
+                    strategy_inputs = logic.get("inputs") if isinstance(logic, Mapping) else None
+                    if isinstance(strategy_inputs, Sequence) and not isinstance(strategy_inputs, (str, bytes)):
+                        resolver_binding["strategy_inputs"] = [
+                            dict(i) for i in strategy_inputs if isinstance(i, Mapping)
+                        ]
                 try:
                     # the rule's own symbols tell the resolver which bars the gate needs
                     resolved = self._dataset_resolver(resolver_binding)
@@ -1817,7 +1820,7 @@ class AlphaRevalidationWorker:
                     code = getattr(exc, "code", None)
                     if code in _BINDING_DATASET_CODES:
                         raise TerminalSpecRejection(f"card_dataset_binding_invalid:{exc}"[:500]) from exc
-                    if code == "needs_data":
+                    if is_card and code == "needs_data":
                         text = str(exc)
                         if text.startswith("needs_data: "):
                             text = text.removeprefix("needs_data: ")
@@ -1833,14 +1836,15 @@ class AlphaRevalidationWorker:
                     raise TerminalSpecRejection("card_dataset_binding_invalid:resolved_dataset_does_not_answer_binding")
                 raw["backtest_dataset"] = dict(resolved)
 
-        from services.research.alpha_replication.admission import card_fundamental_coverage_reason
+        if is_card:
+            from services.research.alpha_replication.admission import card_fundamental_coverage_reason
 
-        effective_dataset = raw.get("backtest_dataset")
-        dataset_mapping = effective_dataset if isinstance(effective_dataset, Mapping) else None
-        market = dataset_mapping.get("candidate_pool_market") if dataset_mapping is not None else None
-        cov_reason = card_fundamental_coverage_reason(raw, market, dataset=dataset_mapping)
-        if cov_reason:
-            raise EvaluationDeferred(cov_reason[:2048], market_scoped=True)
+            effective_dataset = raw.get("backtest_dataset")
+            dataset_mapping = effective_dataset if isinstance(effective_dataset, Mapping) else None
+            market = dataset_mapping.get("candidate_pool_market") if dataset_mapping is not None else None
+            cov_reason = card_fundamental_coverage_reason(raw, market, dataset=dataset_mapping)
+            if cov_reason:
+                raise EvaluationDeferred(cov_reason[:2048], market_scoped=True)
         return raw
 
     @staticmethod
