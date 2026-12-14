@@ -240,6 +240,61 @@ def card_unserved_datasets(entry_or_spec: Mapping[str, Any]) -> tuple[str, ...]:
     return tds.unserved_gate_market_datasets(_card_strategy_inputs(entry_or_spec))
 
 
+def card_fundamental_coverage_gaps(
+    entry_or_spec: Mapping[str, Any],
+    market: Mapping[str, Any] | None,
+    *,
+    dataset: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Coverage gaps for fundamental inputs declared in ``strategy_logic.inputs`` against ``market``."""
+    from services.research import template_demand_search as tds
+
+    return tds.gate_market_fundamental_coverage_gaps(
+        _card_strategy_inputs(entry_or_spec),
+        market,
+        dataset=dataset,
+    )
+
+
+def card_fundamental_coverage_reason(
+    entry_or_spec: Mapping[str, Any],
+    market: Mapping[str, Any] | None,
+    *,
+    dataset: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Formatted ``needs_data:...`` reason when any fundamental input lacks full pre-IS boundary coverage."""
+    from services.research import template_demand_search as tds
+
+    return tds.format_fundamental_coverage_reason(
+        card_fundamental_coverage_gaps(entry_or_spec, market, dataset=dataset)
+    )
+
+
+def needs_data_missing_datasets(reason: str) -> list[str]:
+    """Extract unique sorted dataset names from either static or coverage ``needs_data:...`` reasons."""
+    text = str(reason or "").strip()
+    if not text.startswith("needs_data:"):
+        return []
+    datasets: set[str] = set()
+    for raw_clause in text.split(";"):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        if clause.startswith("needs_data:"):
+            clause = clause.removeprefix("needs_data:").strip()
+        head = clause.split(":", 1)[0].strip()
+        if not head:
+            continue
+        for part in head.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            ds = token.split(".", 1)[0].strip()
+            if ds:
+                datasets.add(ds)
+    return sorted(datasets)
+
+
 class CardSpecAdmissionOwner:
     """Research-owned admission of a card-derived StrategySpec (paper research only).
 
@@ -288,7 +343,12 @@ class CardSpecAdmissionOwner:
         if self._readiness is not None:
             not_ready = self._readiness(entry, demand)
             if not_ready:
-                return {"status": "deferred", "reason": not_ready, "registry_id": registry_id}
+                status = "draft" if str(not_ready).startswith("needs_data:") else "deferred"
+                return {"status": status, "reason": not_ready, "registry_id": registry_id}
+        else:
+            not_ready = card_fundamental_coverage_reason(entry, None)
+            if not_ready:
+                return {"status": "draft", "reason": not_ready, "registry_id": registry_id}
 
         import hashlib, urllib.parse
         r = self._r
@@ -494,6 +554,7 @@ def evaluate_template_candidate(*, gate, artifact, dataset, demand, family_id, s
 
 
 __all__ = ["CardAdmissionError", "CardSpecAdmissionOwner", "ReplicationAdmissionStore",
+           "card_fundamental_coverage_gaps", "card_fundamental_coverage_reason",
            "card_run_registered", "card_unserved_datasets", "discard_card_evaluation",
-           "evaluate_template_candidate", "load_card_evaluation", "persist_card_evaluation",
-           "register_card_pass"]
+           "evaluate_template_candidate", "load_card_evaluation", "needs_data_missing_datasets",
+           "persist_card_evaluation", "register_card_pass"]
