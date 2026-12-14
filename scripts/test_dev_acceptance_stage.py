@@ -12290,3 +12290,144 @@ def test_paper_ledger_replacement_continuity_bff_sees_prefix_of_same_second_fill
         sc["before_snapshot"][key] = late[key]
     res = _run_continuity_cli(tmp_path, sc)
     assert res.returncode == expected_exit, res.stdout + res.stderr
+
+
+def _r32_refresh_after(sc: dict, *, snapshot_at: str) -> dict:
+    """Rewrite the three successor ledgers and BFF bundle from the after histories."""
+    after = sc["after_snapshot"]
+    accounts = []
+    for index, runtime_id in ((1, "rt-3b65a843"), (3, "rt-3252fa75"), (5, "rt-ad81501b")):
+        binding = after["bindings"][index]
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+        (sc["after_root"] / paper_account_state_filename(binding)).unlink(missing_ok=True)
+        ledger, _ = _write_continuity_ledger(
+            sc["after_root"], binding, after["bindings"], after["histories"][runtime_id],
+        )
+        accounts.append({"binding": binding, "ledger": ledger})
+    bundle = _build_bff_bundle(accounts, snapshot_at=snapshot_at)
+    after.update(bundle)
+    return bundle
+
+
+@pytest.mark.parametrize(("captured_at", "expected"), [
+    ("2026-12-09T04:59:59Z", 0),
+    ("2026-12-09T05:00:00Z", 77),
+    ("2026-12-09T05:00:00.100000Z", 77),
+    ("2026-12-09T05:00:01Z", 1),
+])
+def test_paper_ledger_replacement_continuity_before_capture_within_fill_second(tmp_path, captured_at, expected):
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(tmp_path))
+    sc["after_snapshot"]["histories"]["rt-3b65a843"]["events"].append(_continuity_fill(
+        "ev-hy-2", binding_id="rb-hy-old", runtime_id="rt-3b65a843", pool_id="pool-hy",
+        symbol="0050.TWSE", quantity=10.0, price=205.0, created_at="2026-12-09T05:00:00Z",
+        ledger_fill_count=2, fee=10.0,
+        position_quantity_before=215.0, position_quantity_after=225.0, position_quantity=225.0,
+        cash_before=56938.73, cash_after=54878.73, ledger_cash=54878.73,
+    ))
+    _r32_refresh_after(sc, snapshot_at=sc["after_captured"])
+    sc["before_snapshot"] = json.loads(
+        json.dumps(sc["before_snapshot"]).replace(sc["before_captured"], captured_at)
+    )
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == expected, res.stdout + res.stderr
+
+
+def _r32_qh_same_second_buy(sc: dict, event_id: str) -> None:
+    sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"].append(_continuity_fill(
+        event_id, binding_id="rb-qh-new", runtime_id="rt-ad81501b", pool_id="pool-qh",
+        symbol="2330.TWSE", quantity=1.0, price=1050.0, created_at="2026-12-10T02:00:00Z",
+        ledger_fill_count=3, fee=1.0,
+        paper_account={
+            "tenant_id": "tenant-dev", "runtime_id": "rt-ad81501b",
+            "capital_pool_id": "pool-qh", "deployment_mode": "paper",
+        },
+        position_quantity_before=0.0, position_quantity_after=1.0, position_quantity=1.0,
+        cash_before=100439.29, cash_after=99388.29, ledger_cash=99388.29,
+    ))
+    _r32_refresh_after(sc, snapshot_at=sc["after_captured"])
+
+
+@pytest.mark.parametrize("record", ["checkpoint", "outbox"])
+@pytest.mark.parametrize(("cash_offset", "expected"), [(0.0, 0), (1.0, 1)])
+def test_paper_ledger_replacement_continuity_valuation_between_same_second_fills(
+    tmp_path, record, cash_offset, expected,
+):
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    at = "2026-12-10T02:00:00Z"
+    if record == "checkpoint":
+        legs = [_qh_valuation_leg("pnl_snapshot", valuation_as_of=at, recorded_at=at)]
+        value = legs[0]
+    else:
+        value = _qh_outbox(valuation_as_of=at, staged_at=at)
+        legs = [leg["payload"] for leg in value["events"].values()]
+    for leg in legs:
+        if record == "checkpoint":
+            leg["tenant_id"] = "tenant-dev"
+        leg["metrics"]["cash"] += cash_offset
+        leg["metrics"]["portfolio_value"] += cash_offset
+        if "pnl" in leg["metrics"]:
+            leg["metrics"]["pnl"] += cash_offset
+
+    def mutate(sc):
+        _r32_qh_same_second_buy(sc, "ev-qh-3")
+        if record == "checkpoint":
+            sc["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {"rb-qh-new": value}
+            return
+        path = sc["after_root"] / paper_account_state_filename(sc["after_snapshot"]["bindings"][5])
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        ledger["pending_performance_pair"] = value
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+
+    sc, res = _r17_run(tmp_path, mutate=mutate)
+    assert res.returncode == expected, res.stdout + res.stderr
+    if record == "outbox":
+        probe = _load_paper_ledger_probe()
+        snapshot = {
+            "bindings": sc["after_snapshot"]["bindings"], "histories": sc["after_snapshot"]["histories"],
+        }
+        if expected:
+            with pytest.raises(ValueError, match="pending_performance_pair_mismatch"):
+                probe.audit(snapshot, str(sc["after_root"]), ["rt-ad81501b"])
+        else:
+            assert probe.audit(snapshot, str(sc["after_root"]), ["rt-ad81501b"])[0]["status"] == "passed"
+
+
+def test_paper_ledger_replacement_continuity_uncounted_checkpoint_between_same_second_fills(tmp_path):
+    at = "2026-12-10T02:00:00Z"
+    checkpoint = _qh_valuation_leg("pnl_snapshot", valuation_as_of=at, recorded_at=at)
+    checkpoint["tenant_id"] = "tenant-dev"
+    del checkpoint["metrics"]["fill_count"]
+
+    def mutate(sc):
+        _r32_qh_same_second_buy(sc, "ev-qh-3")
+        sc["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {"rb-qh-new": checkpoint}
+
+    _sc, res = _r17_run(tmp_path, mutate=mutate)
+    assert res.returncode == 77, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("stale_surfaces", [
+    ("trading_pulse",),
+    ("portfolio_book", "portfolio_book_holdings"),
+])
+@pytest.mark.parametrize(("read_at", "expected"), [
+    ("2026-12-10T02:00:00Z", 77),
+    ("2026-12-10T02:00:00.100000Z", 77),
+    ("2026-12-10T02:00:01Z", 1),
+])
+def test_paper_ledger_replacement_continuity_independent_reads_within_fill_second(
+    tmp_path, stale_surfaces, read_at, expected,
+):
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(tmp_path))
+    events = sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"]
+    exit_fill = events.pop()
+    stale = _r32_refresh_after(sc, snapshot_at=read_at)
+    events.append(exit_fill)
+    _r32_refresh_after(sc, snapshot_at=read_at)
+    sc["after_snapshot"]["captured_at"] = read_at
+    for surface in stale_surfaces:
+        sc["after_snapshot"][surface] = stale[surface]
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == expected, res.stdout + res.stderr

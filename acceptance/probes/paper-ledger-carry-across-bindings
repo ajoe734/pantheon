@@ -158,12 +158,26 @@ def _fills_required_by_valuation(eligible, valuation_dt, recorded_dt):
 
     A fill sharing the valuation second is optional only when it may also
     postdate the record itself; one committed before the record was created
-    (or staged) is part of that valuation.
+    (or staged) is part of that valuation. A truncated owner second is not
+    "before" a sub-second time inside it.
     """
     return [
         it for it in eligible
-        if it[0] < valuation_dt or (recorded_dt is not None and it[0] < recorded_dt)
+        if any(
+            at is not None and it[0] < at and not _shares_owner_second(it[0], at)
+            for at in (valuation_dt, recorded_dt)
+        )
     ]
+
+
+def _valuation_fill_prefixes(strictly_before, eligible, count):
+    """Ordered fill prefixes that a valuation may have observed.
+
+    A fill count inside the window names one prefix; otherwise every one is possible.
+    """
+    if count is not None and len(strictly_before) <= count <= len(eligible):
+        return [eligible[:count]]
+    return [eligible[:size] for size in range(len(strictly_before), len(eligible) + 1)]
 
 
 def _tenant_bound_fingerprint(payload, tenant_id):
@@ -2833,7 +2847,7 @@ def _verify_ledger_pending_performance_pair(
             parsed_pos_facts = leg_info["parsed_pos_facts"]
             global_count = bool(pa) and not pa_missing_field
             scope_all = global_prefix_all if (global_count or is_successor) else local_bid_all
-            strict_created_fills = [it for it in scope_all if it[0] < staged_dt]
+            strict_created_fills = _fills_required_by_valuation(scope_all, staged_dt, None)
             if strict_created_fills and val_dt < strict_created_fills[-1][0]:
                 raise error_cls(error_code)
 
@@ -2877,16 +2891,14 @@ def _verify_ledger_pending_performance_pair(
                     if not prior_ancestor_fills_present else {}
                 )
 
-            cand_runs = []
-            if len(strict_list) == len(elig_list):
-                cand_runs.append(([ev for _ts, _eid, ev in elig_list], replay_lineage_ids, replay_prior_snaps))
-            elif (global_count or not is_successor) and count is not None and count in (len(strict_list), len(elig_list)):
-                chosen = strict_list if count == len(strict_list) else elig_list
-                cand_runs.append(([ev for _ts, _eid, ev in chosen], replay_lineage_ids, replay_prior_snaps))
-            else:
-                pair_time_ambiguous = True
-                cand_runs.append(([ev for _ts, _eid, ev in strict_list], replay_lineage_ids, replay_prior_snaps))
-                cand_runs.append(([ev for _ts, _eid, ev in elig_list], replay_lineage_ids, replay_prior_snaps))
+            prefixes = _valuation_fill_prefixes(
+                strict_list, elig_list, count if global_count or not is_successor else None,
+            )
+            pair_time_ambiguous = pair_time_ambiguous or len(prefixes) > 1
+            cand_runs = [
+                ([ev for _ts, _eid, ev in prefix], replay_lineage_ids, replay_prior_snaps)
+                for prefix in prefixes
+            ]
 
             if (
                 not global_count
@@ -2896,9 +2908,10 @@ def _verify_ledger_pending_performance_pair(
             ):
                 pair_attribution_missing = True
                 prefix_prior_snaps = {k: v for k, v in hist_snaps.items() if k != binding_id}
-                cand_runs.append(([ev for _ts, _eid, ev in global_eligible], ids, prefix_prior_snaps))
-                if len(global_strictly_before) != len(global_eligible):
-                    cand_runs.append(([ev for _ts, _eid, ev in global_strictly_before], ids, prefix_prior_snaps))
+                cand_runs.extend(
+                    ([ev for _ts, _eid, ev in prefix], ids, prefix_prior_snaps)
+                    for prefix in _valuation_fill_prefixes(global_strictly_before, global_eligible, None)
+                )
 
             def _check_pair_candidate(candidate_events, cand_lineage_ids, cand_prior_snaps):
                 try:
@@ -3917,7 +3930,7 @@ def _verify_history_checkpoints_and_initial_cash(
 
             if val_dt is not None and snap_dt is not None:
                 scope_all = global_prefix_all if (global_count or is_successor_snap) else local_bid_all
-                strict_created_fills = [it for it in scope_all if it[0] < snap_dt]
+                strict_created_fills = _fills_required_by_valuation(scope_all, snap_dt, None)
                 if strict_created_fills and val_dt < strict_created_fills[-1][0]:
                     raise _ContinuityFailure("history_checkpoint_time_mismatch")
 
@@ -3951,18 +3964,10 @@ def _verify_history_checkpoints_and_initial_cash(
                         if not prior_ancestor_fills_present else {}
                     )
 
-                snap_ev_list = None
-                if len(strict_list) == len(elig_list):
-                    snap_ev_list = [ev for _ts, _eid, ev in elig_list]
-                elif (global_count or not is_successor_snap) and count is not None:
-                    if count == len(strict_list):
-                        snap_ev_list = [ev for _ts, _eid, ev in strict_list]
-                    elif count == len(elig_list):
-                        snap_ev_list = [ev for _ts, _eid, ev in elig_list]
-                    else:
-                        snap_time_ambiguous = True
-                else:
-                    snap_time_ambiguous = True
+                prefixes = _valuation_fill_prefixes(
+                    strict_list, elig_list, count if global_count or not is_successor_snap else None,
+                )
+                snap_time_ambiguous = len(prefixes) > 1
 
                 snap_cas = []
                 for ca in (ordered_corporate_actions or []):
@@ -4043,11 +4048,11 @@ def _verify_history_checkpoints_and_initial_cash(
                             (local_strictly_before, local_eligible, [map_bid], {}),
                             (global_strictly_before, global_eligible, prefix_ids, prefix_prior_snaps),
                         ]
-                        cand_runs = []
-                        for s_list, e_list, c_lineage, c_snaps in scope_specs:
-                            cand_runs.append(([ev for _ts, _eid, ev in e_list], c_lineage, c_snaps))
-                            if len(s_list) != len(e_list):
-                                cand_runs.append(([ev for _ts, _eid, ev in s_list], c_lineage, c_snaps))
+                        cand_runs = [
+                            ([ev for _ts, _eid, ev in prefix], c_lineage, c_snaps)
+                            for s_list, e_list, c_lineage, c_snaps in scope_specs
+                            for prefix in _valuation_fill_prefixes(s_list, e_list, None)
+                        ]
                         cand_failures = []
                         for c_events, c_lineage, c_snaps in cand_runs:
                             try:
@@ -4060,20 +4065,14 @@ def _verify_history_checkpoints_and_initial_cash(
                                 cand_failures.append(exc)
                         if len(cand_failures) == len(cand_runs):
                             raise cand_failures[0]
-                    elif snap_ev_list is not None:
-                        _check_snap_candidate(snap_ev_list)
-                    elif snap_time_ambiguous and strict_list is not None and elig_list is not None:
-                        cand_lists = [
-                            [ev for _ts, _eid, ev in strict_list],
-                            [ev for _ts, _eid, ev in elig_list],
-                        ]
+                    else:
                         cand_failures = []
-                        for c_events in cand_lists:
+                        for prefix in prefixes:
                             try:
-                                _check_snap_candidate(c_events)
+                                _check_snap_candidate([ev for _ts, _eid, ev in prefix])
                             except _ContinuityFailure as exc:
                                 cand_failures.append(exc)
-                        if len(cand_failures) == len(cand_lists):
+                        if len(cand_failures) == len(prefixes):
                             raise cand_failures[0]
 
             if ev_type is None:
@@ -8166,7 +8165,11 @@ def _audit_single_replacement_account(
                 raise _ContinuityFailure("fill_before_binding_effective_at")
             if (b_ret is not None and ts > b_ret) or ts > retired_at_dt:
                 raise _ContinuityFailure("predecessor_fill_after_retired_at")
-            if eid not in before_event_ids and ts < before_captured_at_dt:
+            if (
+                eid not in before_event_ids
+                and ts < before_captured_at_dt
+                and not _shares_owner_second(ts, before_captured_at_dt)
+            ):
                 raise _ContinuityFailure("history_prefix_mismatch")
             pre_retirement_events.append(event)
             sorted_pre_retire.append((ts, eid, event))
@@ -8903,6 +8906,23 @@ def _verify_cross_account_event_id_uniqueness(
     return conflicted_rids
 
 
+def _count_fills_sharing_second(snapshots, runtime_ids, at):
+    """Distinct recorded fills of these runtimes that cannot be ordered against ``at``."""
+    found = set()
+    for snapshot in snapshots:
+        histories = snapshot.get("histories")
+        for runtime_id in runtime_ids:
+            history = histories.get(runtime_id) if isinstance(histories, dict) else None
+            events = history.get("events") if isinstance(history, dict) else None
+            for event in events if isinstance(events, list) else []:
+                if not isinstance(event, dict):
+                    continue
+                stamp = _parse_utc_timestamp(event.get("created_at"))
+                if stamp is not None and _shares_owner_second(stamp, at):
+                    found.add((runtime_id, str(event.get("event_id"))))
+    return len(found)
+
+
 def audit_replacement_continuity(
     before_snapshot,
     before_state_root,
@@ -9072,9 +9092,19 @@ def audit_replacement_continuity(
                     and not isinstance(pb_trades, bool)
                     and pb_trades != tp_trades
                 ):
-                    has_failed = True
+                    # The two reads are independent: an equal stamp does not say
+                    # which of them saw a fill booked within that second.
+                    unordered = _count_fills_sharing_second(
+                        (before_snapshot, after_snapshot), tp_rids, tp_meta_snap,
+                    )
+                    if abs(pb_trades - tp_trades) <= unordered:
+                        has_unverifiable = True
+                        code = "bff_snapshot_time_unaligned"
+                    else:
+                        has_failed = True
+                        code = "bff_portfolio_book_trade_count_mismatch"
                     if cross_account_code is None:
-                        cross_account_code = "bff_portfolio_book_trade_count_mismatch"
+                        cross_account_code = code
 
     report = {
         "scope": scope,
