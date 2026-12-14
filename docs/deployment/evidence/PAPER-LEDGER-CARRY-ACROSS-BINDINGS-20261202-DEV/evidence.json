@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
-  "validated_source": "2e6419e43d356c925c45a38d98e21bf125af06dc",
+  "validated_source": "a934f4ca6b4ee314c05db9a738623c86e7acc71d",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -51,7 +51,8 @@
       "23f4ebefb0ceb8e14af9c5ca33fe1dc464036bcf",
       "eac7b7f95a2ecd6d3b7386aada1d4355eae0994f",
       "5202b587f174c7744fee4bcf737aa9789eb148c5",
-      "0d2708328fea2df01d1337000098f786879f6116"
+      "0d2708328fea2df01d1337000098f786879f6116",
+      "dd1ccb65fe848d6513f71973a1f647185c892a2b"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -121,7 +122,8 @@
       "62_r21_bff_cash_currency: _claim_bff_cash_currency requires every currency declared on one paper account's Trading Pulse and Portfolio Book rows, before and after the rebinding, to agree; a contradiction is exit 1 bff_cash_currency_mismatch. Undeclared values are not guessed and different accounts may use different currencies (totals stay null).",
       "63_r22_bff_ranking_cash_currency: Trading Pulse data.rankings rows for the account (by runtime_id, or binding id when runtime_id is omitted) and their performance_context join the same per-account currency set, claimed before any check can defer the runtime row; a contradiction before or after the rebinding is exit 1 bff_cash_currency_mismatch.",
       "64_r23_position_trade_sessions: --verify-replacement checks every open position's opened_session/last_fill_session in both ledgers against the fill replay. A date after the snapshot, an unreadable date, an after-ledger date later than the history (adoption rewrites it), or a date earlier than the history is exit 1 ledger_position_session_mismatch. An earlier date is exit 77 ledger_position_session_unverifiable when a market fill of that instrument records no market_price_as_of. Missing dates (legacy) and a not-yet-adopted before-ledger's later commit-clock date stay accepted. Single-point audit() is unchanged.",
-      "65_r24_market_price_time: --verify-replacement checks every market fill's explicit market_price_as_of (history fills of both snapshots, including closed positions, and pending redeliveries) against that record's created_at. A later time, or a later Taiwan date for a date-only value, is exit 1 market_price_after_fill; an unreadable or timezone-less value is exit 77 market_price_time_unverifiable. Earlier quotes, sub-second precision within the record second, omitted values and limit fills stay accepted."
+      "65_r24_market_price_time: --verify-replacement checks every market fill's explicit market_price_as_of (history fills of both snapshots, including closed positions, and pending redeliveries) against that record's created_at. A later time, or a later Taiwan date for a date-only value, is exit 1 market_price_after_fill; an unreadable or timezone-less value is exit 77 market_price_time_unverifiable. Earlier quotes, sub-second precision within the record second, omitted values and limit fills stay accepted.",
+      "r25_null_readback_price_precision_and_precedence: an explicit BFF override file containing JSON null exits 77 instead of falling back to the embedded surface; redelivery price times are compared at the coarser recorded precision (date-only by Taiwan date) and unreadable values exit 77 while single-point keeps accepting them; market_price_time_unverifiable is raised only after ledger and BFF checks, so provable conflicts still exit 1."
     ]
   },
   "counterexample_reproduction": {
@@ -139,7 +141,7 @@
     {
       "command": "timeout 580 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "278 passed, 1 warning in 447.73s."
+      "result": "295 passed, 1 warning in 431.53s."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
@@ -174,7 +176,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head remediation of the round-24 finding (market price time later than the fill, retirement or snapshot), preserved single-point behaviour, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head remediation of the three dd1ccb65 findings (explicit null BFF override, date-only price time precision, unverifiable price time masking provable conflicts), preserved single-point behaviour, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
