@@ -1,0 +1,104 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register_class": "RC2 binding replacement",
+  "base_dev": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+  "delivery": {
+    "scope": "Offline development and independent source review only. No change to either original candidate or acceptance task.",
+    "hosted_acceptance": "pending original owners",
+    "hosted_operations": false
+  },
+  "handback": [
+    {
+      "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
+      "pr": 8396,
+      "merge": "4e819a0a4836acc6d6f6d9eb0cf4cd0cc79be054",
+      "resume": "AC5. Use the original 2026-12-02T10:00:00Z retirement cutoff. Both named SELL decisions still require the exact original quantity."
+    },
+    {
+      "task_id": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+      "pr": 8399,
+      "merge": "91e65ffd7d480a21f9fc6a384c7ed3fa54d30f05",
+      "resume": "AC9. Preserve the original deployment cutoff and December 9 replacement evidence. A hold is neither a fill nor a zero resize."
+    }
+  ],
+  "readback": {
+    "entry": "ACCEPTANCE_RETIREMENTS_SINCE=<original switch timestamp> python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+    "execution": "SignalConsumer._execute_one commits the destination fence after execute returns. Dry runs, filters and failures can mark processed without this commit. The processed cache expires after 24 hours. A GET of RedisPendingSignalStore._execution_key returns only a boolean to the report. Never reserve, complete, ack, or renew a claim during readback.",
+    "worker": "One cached snapshot per runtime and destination binding. GET /api/fleet/state on PANTHEON_PAPER_FLEET_RECONCILER_URL (default http://paper-fleet-reconciler:8011), GET /api/runtime/state on the advertised worker port at that host, then confirm the same leader and worker. Verify paper runtime package, mode, binding, active status, pool and loaded context. Never print fence values or credentials.",
+    "source": "Read recent_order_events first (20 in process). When no substantive event remains, use the producer's existing TELEMETRY_DB_DSN and services.trade_journey.hosted_lifecycle_probe.AsyncpgTelemetrySource.snapshot once. Its read-only repeatable-read transaction uses decode_event_payload. The 20-second, 2000-row snapshot covers retained paper orders, fills and rejections across the source. Refuse a partial high watermark. Compare payload and row event identity, tenant, execution mode, binding, runtime, capital pool, signal, decision and journey.",
+    "contract": "OrderEvent.to_dict already retains quantity. RuntimeTelemetryEmitter.build_event now carries it to the existing top-level number in services/telemetry/telemetry_event.schema.json. The canonical lifecycle outbox sends this exact payload, removes it on acknowledgement and keeps a chain checkpoint. TelemetryIngestService.get_accepted_event serves the tenant-scoped payload by event UUID at GET /api/telemetry/events/<event_id>. An ingested sequence is not that UUID. runtime_summary._order_execution_observations excludes paper_order_simulated.",
+    "bounds": "45 discovery days and 2000 indexed decisions per retired binding. Decision records have a 30-day Redis TTL. Missing original events or quantities remain unproven. A rejected, conflicting, duplicate substantive or hold outcome fails. No reconstruction from fill, request, position or sizing values.",
+    "receipts": "Read only the original local paper-hosted-read-017d7bb91a.json and paper-history-lookup-4b4475b5bf.json receipt shapes and original task notes. No hosted connection or replay."
+  },
+  "cases": [
+    {
+      "ingested_seq": [
+        14240056,
+        14240064
+      ],
+      "event_type": "paper_order_simulated",
+      "reason_code": "position_already_closed",
+      "order_status": "not_submitted",
+      "fill_quantity": 0,
+      "quantity_present": false,
+      "offline_expected": 77
+    },
+    {
+      "ingested_seq": [
+        14418493,
+        14446061
+      ],
+      "event_type": "paper_order_simulated",
+      "reason_code": "no_feasible_instrument",
+      "noop_reason": "hold_signal",
+      "order_status": "not_submitted",
+      "fill_quantity": 0,
+      "quantity_present": false,
+      "offline_expected": 1
+    }
+  ],
+  "runtime_budget": {
+    "manifest": "docs/operations/storage-manifest.json",
+    "cadence": "Existing paper_order_simulated emits once per outcome. No scheduled job or extra rows.",
+    "size": "A zero float adds 15 compact or 17 default JSON bytes. The default-spacing maximum is 38 bytes per finite binary64 quantity per copy.",
+    "count_at_hosted_scale": "3 enrolled dev personas. Estimate 3 no-trades per session at one decision each. Actual event count varies.",
+    "growth_per_day": "45 compact JSON bytes per day at three zero events. Stress estimate 3724 bytes per copy per day at 98 orders using the manifest's non-dedicated telemetry daily high.",
+    "cap": "One field per order. Existing 14-day unreferenced non-permanent telemetry retention, subject to protected rows and watermarks. No separate pending delivery time cap.",
+    "cleanup": "Existing bounded HeartbeatRetentionJob every 300 seconds. Outbox acknowledgement removes pending payloads. Chain pruning defaults to 35 days."
+  },
+  "residual_findings": [
+    {
+      "owner": "RC2 persona-loop original acceptance owners",
+      "finding": "The supplied four historical receipts lack quantity. Two also record hold_signal. The original hosted requirements remain unresolved. Only new emissions gain the field. If more than 2000 relevant retained rows exist, the historical fallback refuses incomplete coverage."
+    }
+  ],
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter provisioned."
+    },
+    {
+      "command": "set -e; export TMPDIR=$(mktemp -d); export TMP=$TMPDIR TEMP=$TMPDIR; timeout 240 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --basetemp=\"$TMPDIR/pytest\" services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_parked_operator_pause.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_signal_consumer.py services/trade_journey/test_hosted_lifecycle_probe.py::test_asyncpg_telemetry_source_filters_watermark_and_snapshot",
+      "exit_code": 0,
+      "result": "557 passed, 47 warnings, 128 subtests passed in 102.76s. The first six-file run exposed an overbroad submitted_to_broker restriction on paper fills. Corrected before this successful run."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "394 entries, 4 waivers, 0 failures."
+    },
+    {
+      "command": "timeout 30 env -u ACCEPTANCE_RETIREMENTS_SINCE -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL -u TELEMETRY_DB_DSN .venv-pantheon/bin/python3 -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+      "exit_code": 77,
+      "result": "skipped, missing_read_configuration. Offline smoke only."
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    }
+  ]
+}
