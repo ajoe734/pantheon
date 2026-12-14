@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
-  "validated_source": "58ac0e47437b315f263eaec25f4c982db8510211",
+  "validated_source": "4b0c8778520a79cafc7556365c36af5eb4abd686",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -57,7 +57,8 @@
       "bec1e221ff6d436e06884e7cfa3e7a55f979f549",
       "beaf2a1e65cbc3026b43d909d57413f9284d751d",
       "e9e39f2ee2a308baa1b6a5be88540caefe59e763",
-      "09f5d8a5721b9575e1225653879650fd6f3425fc"
+      "09f5d8a5721b9575e1225653879650fd6f3425fc",
+      "527da2659384d98a299115cd82196621de2fcdef"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -131,7 +132,8 @@
       "r25_null_readback_price_precision_and_precedence: an explicit BFF override file containing JSON null exits 77 instead of falling back to the embedded surface; redelivery price times are compared at the coarser recorded precision (date-only by Taiwan date) and unreadable values exit 77 while single-point keeps accepting them; market_price_time_unverifiable is raised only after ledger and BFF checks, so provable conflicts still exit 1.",
       "70_r27_one_booking_window_and_pending_owner_interval: _resolve_corporate_action_booking gives each action one booking window from owner history and both persisted ledgers, shared by the BFF, checkpoint, pending performance pair and retirement replays (no booking time: between effective date and the first snapshot citing it, unalignable replays exit 77); explicitly attributed pending records must be booked inside that binding's ownership interval (exit 1).",
       "29_split_proof: stored applied_corporate_action_units must match the owner action of the same action_id (truncated history stays valid); a binding named on an owner corporate_actions row must be in the lineage, own the booking time and agree with pending records; a split that cannot be ordered against retirement is audited on both sides and exits 1 when both contradict, else 77; a shared booking second is unordered for the before-capture prefix check and every replay.",
-      "30_split_proof: each raw owner corporate_actions row's declared tenant/runtime/pool/paper, paper_account, binding aliases and governance identity are admitted before use (exit 1), and persona_binding_id counts as a binding claim; a BFF readback stamped equal to the owner capture no longer orders a fill or a booking (77, or 1 when both sides contradict); retained applied_corporate_action_units.pre_quantities must be produced by the replayed ex-date order or a live booking order inside each action's window, including late-fill adjustment, while omitted units or symbols stay valid."
+      "30_split_proof: each raw owner corporate_actions row's declared tenant/runtime/pool/paper, paper_account, binding aliases and governance identity are admitted before use (exit 1), and persona_binding_id counts as a binding claim; a BFF readback stamped equal to the owner capture no longer orders a fill or a booking (77, or 1 when both sides contradict); retained applied_corporate_action_units.pre_quantities must be produced by the replayed ex-date order or a live booking order inside each action's window, including late-fill adjustment, while omitted units or symbols stay valid.",
+      "31_split_proof: an unknown booking window's upper bound no longer orders a readback stamped in that second (77); fills stamped within a readback's second (owner times are truncated) are tried as every booked prefix and boundary corporate actions as every visible subset, so a feasible but unordered state exits 77 and only a state contradicting all of them exits 1. Two existing split carry cases now record applied_at, since they had relied on the equal-stamp bound."
     ]
   },
   "counterexample_reproduction": {
@@ -149,7 +151,7 @@
     {
       "command": "timeout 595 $PANTHEON_DEPENDENCY_PYTHON -m pytest scripts/test_dev_acceptance_stage.py -q -p no:cacheprovider -k 'replacement_continuity or paper_ledger', then the same with -k 'not (replacement_continuity or paper_ledger)'",
       "exit_code": 0,
-      "result": "371 passed (244 + 127), 1 warning."
+      "result": "380 passed (253 ledger in three batches of 89+79+85, plus 127 others), 1 warning."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
@@ -184,7 +186,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head remediation of the three 09f5d8a572 findings (raw split row attribution and persona_binding_id, equal-stamp readbacks, retained pre-action quantities), preserved single-point behaviour, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head remediation of the three 527da265 findings (unknown booking bound, fractional readback in a fill's second, readback between two same-second fills), preserved single-point behaviour, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
@@ -209,6 +211,10 @@
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
       "finding": "Retained pre_quantities that match no replayed order are unverifiable (77), not a mismatch, when some admissible booking order cannot be replayed through the live commit path or there are more than 64 combinations."
+    },
+    {
+      "owner": "RC2 (coordinator triage)",
+      "finding": "services/execution/lean_runtime/paper_runtime.py replays fills by (created_at, event_id) while created_at is truncated to seconds and event_id is a random uuid4. Two same-symbol fills in one second whose ids sort against booking order were observed to make BindPerformanceAccount refuse adoption (paper_account_committed_fill_sequence_gap) in an offline fixture. Out of scope: services/* is not changed by this task."
     }
   ]
 }
