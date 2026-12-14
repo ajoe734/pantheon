@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
-  "validated_source": "a934f4ca6b4ee314c05db9a738623c86e7acc71d",
+  "validated_source": "786812dbfbfc35f8c1162cf573e81b2c0d42dbbe",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -52,7 +52,8 @@
       "eac7b7f95a2ecd6d3b7386aada1d4355eae0994f",
       "5202b587f174c7744fee4bcf737aa9789eb148c5",
       "0d2708328fea2df01d1337000098f786879f6116",
-      "dd1ccb65fe848d6513f71973a1f647185c892a2b"
+      "dd1ccb65fe848d6513f71973a1f647185c892a2b",
+      "84020db81fff5f12e21ddd73a2be6645dbd64bed"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -139,9 +140,9 @@
   },
   "validation": [
     {
-      "command": "timeout 580 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q <node ids of scripts/test_dev_acceptance_stage.py, in bounded batches>",
       "exit_code": 0,
-      "result": "295 passed, 1 warning in 431.53s."
+      "result": "306 passed across batches of 69, 67, 30, 30, 55 and 55. A first run of the 60-test third batch hit its 190s limit (exit 124, not counted) and was rerun as two batches of 30."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
@@ -176,7 +177,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head remediation of the three dd1ccb65 findings (explicit null BFF override, date-only price time precision, unverifiable price time masking provable conflicts), preserved single-point behaviour, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head remediation of the two 84020db81f findings (corporate actions ordered by attributable booking time, 77 when none exists; pending adjustment events compared with the owner action at booking time), preserved single-point behaviour, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
@@ -189,6 +190,10 @@
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
       "finding": "Per-binding identity is compared only where it is explicitly declared: if a binding declares none of persona_capital_binding_id/plan_id/artifact_id/artifact_version and no other record on that binding contradicts the value, a fill's value cannot be checked and is accepted (legacy omitted compatibility). Hosted acceptance should confirm the owner export carries these fields on bindings."
+    },
+    {
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "finding": "The owner history export drops the corporate action booking time. Once the pending event is acked and a later mark replaces the action's mark, an action effective on or before retirement that was not already in the before export is unverifiable (77)."
     }
   ]
 }
